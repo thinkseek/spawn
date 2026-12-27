@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use spawn_core::control::{EpisodeOutcome, TaskEpisode};
 use spawn_core::grading::resource_router::{
-    EvidenceMode, PeerTaskObservation, PeerTaskStats, ResourceRoutingRequest, RoutingPolicy,
-    aggregate_peer_evidence, select_resource,
+    CandidateEvidenceSource, PeerTaskObservation, PeerTaskStats, ResourceRoutingRequest,
+    RoutingPolicy, aggregate_peer_evidence, select_resource,
 };
 use spawn_core::grading::{
     FrictionSummary, GradedPreset, PresetState, SkillGrade, TaskDifficulty, TaskUrgency,
@@ -81,7 +81,7 @@ pub(crate) fn api_evaluation(
     let attribution = build_loss_attribution(episodes, friction);
     let (drift, _) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
     let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
-    let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction);
+    let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction, &drift);
     super::drift_matrix::append_drift_and_harness_diagnostics(&mut diags, &drift, &mh_matrix);
     json!({
         "router_name": "EffectFirstRouter",
@@ -169,13 +169,12 @@ fn build_scenario_matrix(
                 ..Default::default()
             };
             let dec = select_resource(&req, &cands, &pools, now_ms);
-            let emp = matches!(dec.evidence_mode, EvidenceMode::EmpiricalPeerEvidence {});
             let sel = dec.selected.as_ref();
             let secs = sel.map(|s| s.summary.estimate.time.total_expected_secs);
-            let mode = match (sel, emp) {
-                (None, _) => "none",
-                (Some(_), true) => "empirical",
-                (Some(_), false) => "cold_start",
+            let mode = match sel.map(|s| s.summary.estimate.evidence) {
+                None => "none",
+                Some(CandidateEvidenceSource::PeerEmpirical { .. }) => "empirical",
+                Some(CandidateEvidenceSource::TrustedGradingPrior { .. }) => "cold_start",
             };
             cells.push(json!({
                 "difficulty": difficulty,
@@ -270,14 +269,17 @@ pub(super) fn push_diag(out: &mut Vec<Value>, m: [&str; 4], gain: u64, f: &str, 
     out.push(json!({"id":m[0],"severity":m[1],"category":m[2],"blame_bucket":m[2],"target":m[3],"expected_score_gain":gain,"finding":f,"recommended_action":act,"rsi_command":c}));
 }
 
-fn build_rsi_diagnostics(
-    rows: &[Value],
-    cells: &[Value],
-    score: &Value,
-    attr: &Value,
-    friction: &FrictionSummary,
-) -> Vec<Value> {
-    let mut out = Vec::new();
+fn append_model_health_diags(out: &mut Vec<Value>, rows: &[Value], drift: &[Value]) {
+    let recent_clean: BTreeMap<&str, u64> = drift
+        .iter()
+        .filter(|d| d["recent_samples"].as_u64().unwrap_or(0) >= 5)
+        .filter_map(|d| {
+            Some((
+                d["preset_id"].as_str()?,
+                d["recent_clean_pass_bps"].as_u64()?,
+            ))
+        })
+        .collect();
     for r in rows
         .iter()
         .filter(|r| r["state"] == "active" && r["evidence_sufficient"] == true)
@@ -287,14 +289,17 @@ fn build_rsi_diagnostics(
             r["clean_pass_bps"].as_u64().unwrap_or(10_000),
             r["timeout_samples"].as_u64().unwrap_or(0),
         );
-        if clean < 7_500 || to >= 2 {
+        let recent = recent_clean.get(id).copied();
+        let eff = recent.unwrap_or(clean);
+        if eff < 7_500 || to >= 2 {
+            let win = if recent.is_some() { "7d " } else { "" };
             let f = format!(
-                "{id} CleanPass {}.{}%, timeouts {to}",
-                clean / 100,
-                (clean % 100) / 10
+                "{id} {win}CleanPass {}.{}%, timeouts {to}",
+                eff / 100,
+                (eff % 100) / 10
             );
             push_diag(
-                &mut out,
+                out,
                 [
                     &format!("model-health:{id}"),
                     "high",
@@ -307,6 +312,18 @@ fn build_rsi_diagnostics(
             );
         }
     }
+}
+
+fn build_rsi_diagnostics(
+    rows: &[Value],
+    cells: &[Value],
+    score: &Value,
+    attr: &Value,
+    friction: &FrictionSummary,
+    drift: &[Value],
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    append_model_health_diags(&mut out, rows, drift);
     let rm = attr["router_misclassification"].as_u64().unwrap_or(0);
     if rm >= 2 {
         push_diag(

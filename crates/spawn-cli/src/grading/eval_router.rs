@@ -136,7 +136,7 @@ fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
         "rule-two-axis"
     };
     let n = (cases.len() as u64).max(1);
-    json!({"total":cases.len(),"method":method,"llm_cases":llm_cases,"rule_fallback_cases":rule_cases,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"mismatches":miss})
+    json!({"total":cases.len(),"method":method,"requested_llm":force_llm,"llm_cases":llm_cases,"rule_fallback_cases":rule_cases,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"mismatches":miss})
 }
 
 pub(super) fn build_gate_report(
@@ -144,23 +144,29 @@ pub(super) fn build_gate_report(
     records: Option<&[SanitizedReplayRecord]>,
     policy: RoutingPolicy,
 ) -> Value {
-    let (df, uf) = if cls["method"].as_str() == Some("llm-two-axis") {
+    let u = |k: &str| cls[k].as_u64().unwrap_or(0);
+    let req_llm = cls["requested_llm"].as_bool().unwrap_or(false);
+    let llm_used = cls["method"].as_str() == Some("llm-two-axis");
+    let llm_missing = req_llm && u("llm_cases") == 0;
+    let (df, uf) = if req_llm || llm_used {
         (8_500, 9_000)
     } else {
         (4_500, 8_000)
     };
-    let u = |k: &str| cls[k].as_u64().unwrap_or(0);
-    let cls_ok = u("fatal_l3_to_l1_misses") == 0
+    let cls_ok = !llm_missing
+        && u("fatal_l3_to_l1_misses") == 0
         && u("difficulty_acc_bps") >= df
         && u("urgency_acc_bps") >= uf;
+    let cls_fail = if llm_missing {
+        "llm-classify requested but 0 cases used llm-two-axis"
+    } else {
+        "classifier below floor or fatal l3->l1 miss"
+    };
     let Some(recs) = records else {
         let (v, r) = if cls_ok {
             ("promote", "classifier passed")
         } else {
-            (
-                "reject_regression",
-                "classifier below floor or fatal l3->l1 miss",
-            )
+            ("reject_regression", cls_fail)
         };
         return json!({"verdict":v,"reason":r,"difficulty_floor_bps":df,"urgency_floor_bps":uf,"classifier_gate":cls,"replay_gate":{"status":"skipped_by_flag"}});
     };
@@ -182,10 +188,7 @@ pub(super) fn build_gate_report(
         || base_judged < EMP_PROMOTE_MIN
         || cp_d.is_none();
     let (v, r) = if !cls_ok {
-        (
-            "reject_regression",
-            "classifier below floor or fatal l3->l1 miss",
-        )
+        ("reject_regression", cls_fail)
     } else if low {
         (
             "hold_insufficient_empirical",
