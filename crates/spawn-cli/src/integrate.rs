@@ -939,19 +939,10 @@ fn remaining_ms(due_ms: i64, now_ms: i64) -> Option<Duration> {
     (left > 0).then(|| Duration::from_millis(left.unsigned_abs()))
 }
 
-pub(crate) fn room_wait(mission: &Mission, task: i64, now_ms: i64) -> Option<Duration> {
-    let Ok(RoomRun::Active {
-        task: run_task,
-        last_ms,
-        waits,
-        ..
-    }) = mission.room_run()
-    else {
+pub(crate) fn room_wait(mission: &Mission, now_ms: i64) -> Option<Duration> {
+    let Ok(RoomRun::Active { last_ms, waits, .. }) = mission.room_run() else {
         return None;
     };
-    if run_task != task {
-        return None;
-    }
     let backoff = i64::try_from(room_backoff(waits.get()).as_millis()).ok()?;
     remaining_ms(last_ms.saturating_add(backoff), now_ms)
 }
@@ -964,18 +955,15 @@ pub(crate) fn host_fault_base(text: Option<&str>) -> Duration {
     Duration::from_secs(parse_pos_u64(text, HOST_FAULT_BACKOFF.as_secs()))
 }
 
-pub(crate) fn host_wait(mission: &Mission, task: i64, now_ms: i64) -> Option<Duration> {
+pub(crate) fn host_wait(mission: &Mission, now_ms: i64) -> Option<Duration> {
     let Ok(HostFaultRun::Active {
-        task: run_task,
         due_ms: Some(due_ms),
         ..
     }) = mission.host_fault_run()
     else {
         return None;
     };
-    (run_task == task)
-        .then(|| remaining_ms(due_ms, now_ms))
-        .flatten()
+    remaining_ms(due_ms, now_ms)
 }
 
 pub(crate) fn abort_backoff_sequence(text: Option<&str>) -> Vec<u64> {
@@ -2134,6 +2122,12 @@ struct RemoteJudged {
     given: Value,
     env: Value,
     base_check: Option<String>,
+    gate_ms: i64,
+}
+
+struct HeadNodeRun {
+    result: Result<(gate::Verdict, Value), GateFailure>,
+    gate_ms: i64,
 }
 
 fn node_unjudged(task: i64, unjudged: remote::Unjudged) -> RemoteJudged {
@@ -2144,6 +2138,7 @@ fn node_unjudged(task: i64, unjudged: remote::Unjudged) -> RemoteJudged {
         failure,
         base_check,
         log,
+        gate_ms,
     } = unjudged;
     println!("integrate: task {task}: not judged (remote_required): {why}");
     RemoteJudged {
@@ -2158,6 +2153,7 @@ fn node_unjudged(task: i64, unjudged: remote::Unjudged) -> RemoteJudged {
         given,
         env,
         base_check,
+        gate_ms,
     }
 }
 
@@ -4220,6 +4216,7 @@ struct VerdictSink<'a> {
     bound: RefCell<Option<(Value, Value)>>,
     known: RefCell<Value>,
     head_inputs: RefCell<Option<Value>>,
+    gate_ms: Cell<Option<i64>>,
     meta: RefCell<VerdictMeta>,
 }
 
@@ -4235,7 +4232,28 @@ impl<'a> VerdictSink<'a> {
             bound: RefCell::new(None),
             known: RefCell::new(inputs::known(Some(req.main), None)),
             head_inputs: RefCell::new(None),
+            gate_ms: Cell::new(None),
             meta: RefCell::new(VerdictMeta::default()),
+        }
+    }
+
+    fn add_gate_ms(&self, ms: i64) {
+        let clamped = ms.max(0);
+        self.gate_ms.set(Some(
+            self.gate_ms.get().unwrap_or(0).saturating_add(clamped),
+        ));
+    }
+
+    fn stamp_gate_ms(&self, verdict: &str, rec: &mut Value) {
+        if rec.get("gate_ms").is_some() {
+            return;
+        }
+        if let Some(ms) = self.gate_ms.get() {
+            if matches!(verdict, "accepted" | "rejected" | "host_fault" | "aborted") {
+                rec["gate_ms"] = json!(ms.max(0));
+            }
+        } else if matches!(verdict, "host_fault" | "aborted") {
+            rec["gate_ms"] = json!(0);
         }
     }
 
@@ -4245,7 +4263,8 @@ impl<'a> VerdictSink<'a> {
             .clone()
     }
 
-    fn record_verdict_fields(&self, rec: &mut Value) {
+    fn record_verdict_fields(&self, verdict: &str, rec: &mut Value) {
+        self.stamp_gate_ms(verdict, rec);
         let meta = self.meta.borrow();
         for (key, list) in [
             ("flakes", &meta.flakes),
@@ -4405,7 +4424,7 @@ impl<'a> VerdictSink<'a> {
             rec["backoff_ms"] = json!(abort_backoff_for(mission.gate_aborts));
         }
         extend_json(&mut rec, &extra);
-        self.record_verdict_fields(&mut rec);
+        self.record_verdict_fields(verdict, &mut rec);
         if let Some(err) = unread {
             rec["main_read"] = json!(err);
         }
@@ -5518,8 +5537,10 @@ impl Judge {
         if let Some(mut r) = self.remote_primary(req, candidate, spec, d6_border) {
             inputs::with_gate_script_sha256(&mut r.env, gate_script_sha256.as_deref());
             sink.bound.replace(Some((r.given, r.env)));
+            sink.gate_ms.set(Some(r.gate_ms.max(0)));
             return Ok((r.judged, r.base_check));
         }
+        let local_started = self.adopted.as_ref().map_or_else(now_ms, |a| a.started_ms);
         let start_n = u64::try_from(req.store.task_gated_count(req.task.id).unwrap_or(0))
             .unwrap_or(0)
             .saturating_add(1);
@@ -5539,6 +5560,8 @@ impl Judge {
                 &self.host_load_env,
             )
         });
+        sink.gate_ms
+            .set(Some(now_ms().saturating_sub(local_started).max(0)));
         let mut env = inputs::env_here(gate_log(&judged));
         inputs::with_gate_script_sha256(&mut env, gate_script_sha256.as_deref());
         sink.bound.replace(Some((given, env)));
@@ -5674,11 +5697,21 @@ impl Judge {
                     required_labels: &req.mission.node_labels,
                 },
             ) {
-                Some(Ok((v, given))) => {
+                Some(HeadNodeRun {
+                    result: Ok((v, given)),
+                    gate_ms,
+                }) => {
+                    sink.add_gate_ms(gate_ms);
                     sink.head_inputs.replace(Some(given));
                     Ok(v)
                 }
-                Some(Err(f)) => Err(f),
+                Some(HeadNodeRun {
+                    result: Err(f),
+                    gate_ms,
+                }) => {
+                    sink.add_gate_ms(gate_ms);
+                    Err(f)
+                }
                 None => {
                     println!(
                         "integrate: task {}: the head {} alone not judged (remote_required)",
@@ -5695,11 +5728,12 @@ impl Judge {
             head_spec.scenarios,
             head_spec.scenario,
         )));
+        let head_started = now_ms();
         let start_n = u64::try_from(req.store.task_gated_count(req.task.id).unwrap_or(0))
             .unwrap_or(0)
             .saturating_add(1);
         let scope = crate::envelope::next_gate_scope(&self.active_envelope, req.task.id, start_n);
-        judging::with_gate_scope(scope, || {
+        let res = judging::with_gate_scope(scope, || {
             gate::judge(
                 &gate::GateRequest {
                     gate: gate_path,
@@ -5714,7 +5748,9 @@ impl Judge {
                 &self.host_load_env,
             )
         })
-        .0
+        .0;
+        sink.add_gate_ms(now_ms().saturating_sub(head_started));
+        res
     }
 
     fn record_rejection(
@@ -5866,14 +5902,18 @@ impl Judge {
             spawn_host::workspace::DynRefLedger,
         )>,
     ) -> Option<RemoteJudged> {
-        let refused = |failure: GateFailure| RemoteJudged {
+        let refused = |failure: GateFailure, gate_ms: i64| RemoteJudged {
             judged: Err(failure),
             given: inputs::known(Some(req.main), Some(candidate)),
             env: Value::Null,
             base_check: None,
+            gate_ms,
         };
         if self.adopted.is_some() {
-            return self.remote.refusal("an adopted gate").map(refused);
+            return self
+                .remote
+                .refusal("an adopted gate")
+                .map(|f| refused(f, 0));
         }
         let primary = match &self.remote {
             remote::Route::Here => return None,
@@ -5883,7 +5923,7 @@ impl Judge {
                     "integrate: task {}: not judged (remote_required): {why}",
                     req.task.id
                 );
-                return Some(refused(remote::remote_required(why)));
+                return Some(refused(remote::remote_required(why), 0));
             }
         };
         if self.remote.judges_here()
@@ -5916,7 +5956,25 @@ impl Judge {
             required_labels: &req.mission.node_labels,
             d6_border,
         };
-        match primary.judge(req.store, &request, &self.stop_flag()) {
+        let outcome = primary.judge(req.store, &request, &self.stop_flag());
+        self.finish_remote_primary(req, candidate, spec, outcome)
+    }
+
+    fn finish_remote_primary(
+        &self,
+        req: &JudgeTask<'_>,
+        candidate: &str,
+        spec: &GateRunSpec<'_>,
+        outcome: remote::PrimaryOutcome,
+    ) -> Option<RemoteJudged> {
+        let refused = |failure: GateFailure, gate_ms: i64| RemoteJudged {
+            judged: Err(failure),
+            given: inputs::known(Some(req.main), Some(candidate)),
+            env: Value::Null,
+            base_check: None,
+            gate_ms,
+        };
+        match outcome {
             remote::PrimaryOutcome::Believed(b) => {
                 if remote::names_no_work_failure(&b.verdict, spec.test_database) {
                     let what = format!("{}'s rejection naming no failure of the work's", b.job_id);
@@ -5925,7 +5983,7 @@ impl Judge {
                             "integrate: task {}: {what}: not judged here (remote_required)",
                             req.task.id
                         );
-                        return Some(refused(refusal));
+                        return Some(refused(refusal, b.gate_ms));
                     }
                     println!(
                         "integrate: task {}: the node's rejection on {} names no failure of \
@@ -5939,6 +5997,7 @@ impl Judge {
                     given: b.given,
                     env: b.env,
                     base_check: b.base_check,
+                    gate_ms: b.gate_ms,
                 })
             }
             remote::PrimaryOutcome::Local { why, .. } => {
@@ -5948,17 +6007,25 @@ impl Judge {
                 );
                 None
             }
-            remote::PrimaryOutcome::Refused { why, log } => {
+            remote::PrimaryOutcome::Refused {
+                why,
+                log,
+                gate_ms,
+                class,
+            } => {
                 println!(
                     "integrate: task {}: not judged (remote_required): {why}",
                     req.task.id
                 );
-                Some(refused(remote::remote_required_with_log(&why, log)))
+                Some(refused(remote::refusal_failure(&why, log, class), gate_ms))
             }
-            remote::PrimaryOutcome::Stopped => Some(refused(GateFailure::Aborted {
-                reason: gate::STOPPED.to_string(),
-                log: String::new(),
-            })),
+            remote::PrimaryOutcome::Stopped => Some(refused(
+                GateFailure::Aborted {
+                    reason: gate::STOPPED.to_string(),
+                    log: String::new(),
+                },
+                0,
+            )),
             remote::PrimaryOutcome::Unjudged(u) => Some(node_unjudged(req.task.id, *u)),
         }
     }
@@ -5968,7 +6035,7 @@ impl Judge {
         store: &PostgresStore,
         task: &Task,
         head: &remote::HeadRequest<'_>,
-    ) -> Option<Result<(gate::Verdict, Value), GateFailure>> {
+    ) -> Option<HeadNodeRun> {
         let remote::Route::Nodes(primary) = &self.remote else {
             return None;
         };
@@ -5990,28 +6057,57 @@ impl Judge {
             required_labels: head.required_labels,
             d6_border: None,
         };
-        let refused_head = |why: &str, log: String| {
+        let refused_head = |why: &str, log: String, gate_ms: i64, class: remote::RefusalClass| {
             println!(
                 "integrate: task {}: the head {} alone not judged (remote_required): {why}",
                 task.id,
                 short_commit(head.head)
             );
-            Err(remote::remote_required_with_log(why, log))
+            HeadNodeRun {
+                result: Err(remote::refusal_failure(why, log, class)),
+                gate_ms,
+            }
         };
         Some(match primary.judge(store, &request, &self.stop_flag()) {
-            remote::PrimaryOutcome::Believed(b) => Ok((b.verdict, b.given)),
-            remote::PrimaryOutcome::Stopped => Err(GateFailure::Aborted {
-                reason: gate::STOPPED.to_string(),
-                log: String::new(),
-            }),
+            remote::PrimaryOutcome::Believed(b) => HeadNodeRun {
+                result: Ok((b.verdict, b.given)),
+                gate_ms: b.gate_ms,
+            },
+            remote::PrimaryOutcome::Stopped => HeadNodeRun {
+                result: Err(GateFailure::Aborted {
+                    reason: gate::STOPPED.to_string(),
+                    log: String::new(),
+                }),
+                gate_ms: 0,
+            },
             remote::PrimaryOutcome::Unjudged(u) => {
                 let remote::Unjudged {
-                    failure, why, log, ..
+                    failure,
+                    why,
+                    log,
+                    gate_ms,
+                    ..
                 } = *u;
-                failure.map_or_else(|| refused_head(&why, log), Err)
+                match failure {
+                    Some(f) => HeadNodeRun {
+                        result: Err(f),
+                        gate_ms,
+                    },
+                    None => refused_head(&why, log, gate_ms, remote::RefusalClass::Transient {}),
+                }
             }
-            remote::PrimaryOutcome::Refused { why, log }
-            | remote::PrimaryOutcome::Local { why, log } => refused_head(&why, log),
+            remote::PrimaryOutcome::Refused {
+                why,
+                log,
+                gate_ms,
+                class,
+            }
+            | remote::PrimaryOutcome::Local {
+                why,
+                log,
+                gate_ms,
+                class,
+            } => refused_head(&why, log, gate_ms, class),
         })
     }
 
@@ -6398,6 +6494,11 @@ fn record_unverdict_outcome(
     if rec["verdict"] == "aborted" && rec.get("backoff_ms").is_none() {
         rec["backoff_ms"] = json!(abort_backoff_for(mission.gate_aborts));
     }
+    if matches!(rec["verdict"].as_str(), Some("host_fault" | "aborted"))
+        && rec.get("gate_ms").is_none()
+    {
+        rec["gate_ms"] = json!(0);
+    }
     match mission.source.as_deref().map(|s| main_moved(s, env.main)) {
         Some(Ok(Some(now))) => {
             let reason = rec["reason"].as_str().unwrap_or_default();
@@ -6495,7 +6596,7 @@ fn now_ms() -> i64 {
 
 fn gate_wait(mission: &Mission, task: &Task) -> Option<(Wait, String)> {
     let now = mission.now_ms?;
-    if let Some(wait) = room_wait(mission, task.id, now) {
+    if let Some(wait) = room_wait(mission, now) {
         return Some((
             Wait::Room,
             format!(
@@ -6506,15 +6607,16 @@ fn gate_wait(mission: &Mission, task: &Task) -> Option<(Wait, String)> {
             ),
         ));
     }
-    if let Some(wait) = host_wait(mission, task.id, now) {
+    if let Some(wait) = host_wait(mission, now) {
+        let fault_task = mission.gate_host_task.unwrap_or(task.id);
         return Some((
             Wait::HostFault,
             format!(
-                "integrate: mission {}: the gate's last run on task {} was a host fault ({} in \
-                 a row); it is judged again in {}s",
+                "integrate: mission {}: the gate's last run on task {fault_task} was a host fault \
+                 ({} in a row); task {} is judged again in {}s",
                 mission.id,
-                task.id,
                 mission.gate_host_faults,
+                task.id,
                 wait.as_millis().div_ceil(1000)
             ),
         ));
@@ -7020,6 +7122,9 @@ pub(crate) fn gate_evidence_gap_fault(
     fault["evidence_gap"] = json!(true);
     fault["escalate"] = json!(false);
     fault["backoff_ms"] = json!(u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX));
+    if fault.get("gate_ms").is_none() {
+        fault["gate_ms"] = json!(0);
+    }
     fault["reason"] = json!(format!(
         "gate evidence contract mismatch: the node's gate was believed accepted but its verdict \
          record lacks the verified evidence this task's contract requires: {error}; this is a \

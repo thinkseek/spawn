@@ -28,7 +28,7 @@ use spawn_host::{CasMerkleStore, RefLedger};
 use spawn_postgres::{
     FaultNext, FaultOutcome, GateTmpfsSample, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS,
     MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeFailoverPolicy, PostgresStore, RemoteJob,
-    RemoteJobKind, RemoteJobSpec, RemoteJobState, SweepOutcome,
+    RemoteJobKind, RemoteJobProgress, RemoteJobSpec, RemoteJobState, SweepOutcome,
 };
 
 use crate::gate::{self, GateFailure, Shortfall};
@@ -1806,9 +1806,10 @@ impl Artifacts {
         controller_commit: &str,
         scenarios_sha256: &str,
         stopped: Stopped<'_>,
-    ) -> Result<ControllerPack, String> {
-        validate_scenarios_at(scenarios_at)?;
-        let verified = verify_controller_gate_inputs(controller)?;
+    ) -> Result<ControllerPack, PublishError> {
+        validate_scenarios_at(scenarios_at).map_err(PublishError::controller_pack)?;
+        let verified =
+            verify_controller_gate_inputs(controller).map_err(PublishError::controller_pack)?;
         let key = encode_controller_pack_key(&ControllerKeyInputs {
             label: b"controller-pack-key-v4",
             controller,
@@ -1816,7 +1817,8 @@ impl Artifacts {
             scenarios_at,
             scenarios_sha256,
             verified: Some(&verified),
-        })?;
+        })
+        .map_err(PublishError::transient)?;
         self.pack_with_verified(
             controller,
             scenarios,
@@ -1825,6 +1827,7 @@ impl Artifacts {
             verified,
             stopped,
         )
+        .map_err(PublishError::transient)
     }
 
     fn pack_with_verified(
@@ -3788,6 +3791,67 @@ impl Settlement {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefusalClass {
+    Transient {},
+    ControllerPack {},
+}
+
+#[derive(Debug)]
+pub(super) struct PublishError {
+    pub(super) class: RefusalClass,
+    pub(super) message: String,
+}
+
+impl PublishError {
+    fn transient(message: String) -> Self {
+        Self {
+            class: RefusalClass::Transient {},
+            message,
+        }
+    }
+
+    fn controller_pack(message: String) -> Self {
+        Self {
+            class: RefusalClass::ControllerPack {},
+            message,
+        }
+    }
+}
+
+pub(super) const CONTROLLER_PACK_SCENARIO: &str = "controller-pack";
+
+pub(super) fn refusal_failure(why: &str, log: String, class: RefusalClass) -> GateFailure {
+    match class {
+        RefusalClass::ControllerPack {} => GateFailure::CannotJudge {
+            scenario: CONTROLLER_PACK_SCENARIO.to_string(),
+            log: format!("! {CONTROLLER_PACK_SCENARIO}: cannot judge: {why}\n"),
+            load_sensitive: Vec::new(),
+        },
+        RefusalClass::Transient {} => remote_required_with_log(why, log),
+    }
+}
+
+pub(super) fn remote_attempt_gate_ms(row: &RemoteJob, stored: Option<&Stored>) -> i64 {
+    let from_row = match &row.progress {
+        RemoteJobProgress::Completed {
+            leased_at_ms: Some(start),
+            completion,
+            ..
+        } => Some(completion.finished_at_ms.saturating_sub(*start).max(0)),
+        _ => None,
+    };
+    let from_meta =
+        stored.map(|s| i64::try_from(s.meta.seconds.saturating_mul(1000)).unwrap_or(i64::MAX));
+    match (from_row, from_meta) {
+        (Some(r), _) if r > 0 => r,
+        (_, Some(m)) if m > 0 => m,
+        (Some(r), _) => r,
+        (None, Some(m)) => m,
+        (None, None) => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fallback {
     FallbackLocal,
     RemoteRequired,
@@ -3796,9 +3860,20 @@ pub(super) enum Fallback {
 impl Fallback {
     pub(super) fn apply(self, outcome: PrimaryOutcome) -> PrimaryOutcome {
         match (self, outcome) {
-            (Self::RemoteRequired, PrimaryOutcome::Local { why, log }) => {
-                PrimaryOutcome::Refused { why, log }
-            }
+            (
+                Self::RemoteRequired,
+                PrimaryOutcome::Local {
+                    why,
+                    log,
+                    gate_ms,
+                    class,
+                },
+            ) => PrimaryOutcome::Refused {
+                why,
+                log,
+                gate_ms,
+                class,
+            },
             (_, outcome) => outcome,
         }
     }
@@ -4016,9 +4091,19 @@ pub(super) struct HeadRequest<'a> {
 #[derive(Debug)]
 pub(super) enum PrimaryOutcome {
     Believed(Box<Believed>),
-    Local { why: String, log: String },
+    Local {
+        why: String,
+        log: String,
+        gate_ms: i64,
+        class: RefusalClass,
+    },
     Stopped,
-    Refused { why: String, log: String },
+    Refused {
+        why: String,
+        log: String,
+        gate_ms: i64,
+        class: RefusalClass,
+    },
     Unjudged(Box<Unjudged>),
 }
 
@@ -4030,6 +4115,7 @@ pub(super) struct Unjudged {
     pub(super) failure: Option<GateFailure>,
     pub(super) base_check: Option<String>,
     pub(super) log: String,
+    pub(super) gate_ms: i64,
 }
 
 #[derive(Debug)]
@@ -4040,6 +4126,7 @@ pub(super) struct Believed {
     pub(super) env: Value,
     pub(super) belief: &'static str,
     pub(super) base_check: Option<String>,
+    pub(super) gate_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4125,9 +4212,17 @@ fn of_the_base(failure: &GateFailure) -> bool {
 
 #[derive(Debug)]
 pub(super) enum Settled {
-    Believed(PrimaryOutcome),
-    Requeued { why: String, log: String },
-    Local { why: String, log: String },
+    Believed(PrimaryOutcome, i64),
+    Requeued {
+        why: String,
+        log: String,
+        attempt_ms: i64,
+    },
+    Local {
+        why: String,
+        log: String,
+        attempt_ms: i64,
+    },
     Stopped,
 }
 
@@ -4539,15 +4634,18 @@ impl Primary {
         scenarios_at: &Path,
         controller_commit: &str,
         stopped: Stopped<'_>,
-    ) -> Result<(ControllerPack, String), String> {
+    ) -> Result<(ControllerPack, String), PublishError> {
         let scenarios = request.scenarios;
-        let fingerprint = pack_fingerprint(controller, scenarios, controller_commit)?;
+        let fingerprint = pack_fingerprint(controller, scenarios, controller_commit)
+            .map_err(PublishError::transient)?;
         if let Some(cache) = lock_unpoison(&self.pack_cache).as_ref()
             && cache.fingerprint == fingerprint
         {
             return Ok((cache.pack.clone(), cache.scenarios_sha256.clone()));
         }
-        std::fs::create_dir_all(&self.work).ctx(self.work.display())?;
+        std::fs::create_dir_all(&self.work)
+            .ctx(self.work.display())
+            .map_err(PublishError::transient)?;
         let snapshot = self.work.join(unique(
             &request
                 .task
@@ -4555,9 +4653,11 @@ impl Primary {
         ));
         let snap_guard = Discard::dir(&snapshot);
         super::copy_tree(scenarios, &snapshot)
-            .ctx(format_args!("cannot copy {}", scenarios.display()))?;
-        let sha = super::inputs::scenarios_sha256(&snapshot)
-            .ok_or_else(|| format!("{} cannot be read whole", scenarios.display()))?;
+            .ctx(format_args!("cannot copy {}", scenarios.display()))
+            .map_err(PublishError::transient)?;
+        let sha = super::inputs::scenarios_sha256(&snapshot).ok_or_else(|| {
+            PublishError::transient(format!("{} cannot be read whole", scenarios.display()))
+        })?;
         let pack = self.artifacts.controller_pack_publish(
             controller,
             &snapshot,
@@ -4579,21 +4679,32 @@ impl Primary {
         &self,
         request: &PrimaryRequest<'_>,
         stopped: Stopped<'_>,
-    ) -> Result<GateJob, String> {
+    ) -> Result<GateJob, PublishError> {
         let scenarios = request.scenarios;
-        let controller = super::inputs::controller_of(scenarios)
-            .ok_or_else(|| format!("{} has no controller above it", scenarios.display()))?;
+        let controller = super::inputs::controller_of(scenarios).ok_or_else(|| {
+            PublishError::controller_pack(format!(
+                "{} has no controller above it",
+                scenarios.display()
+            ))
+        })?;
         let controller_commit = super::inputs::controller_commit(&controller).ok_or_else(|| {
-            format!(
+            PublishError::controller_pack(format!(
                 "{} names no controller commit: a node could not say what it judged",
                 controller.join(".controller").display()
-            )
+            ))
         })?;
         let scenarios_at = scenarios
             .strip_prefix(&controller)
-            .map_err(|_| format!("{} is not inside its controller", scenarios.display()))?
+            .map_err(|_| {
+                PublishError::controller_pack(format!(
+                    "{} is not inside its controller",
+                    scenarios.display()
+                ))
+            })?
             .to_path_buf();
-        let registry = self.registry(&controller, stopped)?;
+        let registry = self
+            .registry(&controller, stopped)
+            .map_err(PublishError::transient)?;
         let (pack, scenarios_sha256) = self.gate_pack(
             request,
             &controller,
@@ -4601,7 +4712,9 @@ impl Primary {
             &controller_commit,
             stopped,
         )?;
-        let (delta, baseline) = self.publish_bundles(request, stopped)?;
+        let (delta, baseline) = self
+            .publish_bundles(request, stopped)
+            .map_err(PublishError::transient)?;
         let inputs = json!({
             "base": request.base,
             "candidate": request.candidate,
@@ -4609,12 +4722,14 @@ impl Primary {
             "scenarios_sha256": scenarios_sha256,
             "scenario": request.scenario.and_then(Path::file_name).map(|n| n.to_string_lossy().to_string()),
         });
-        let requires = self.requires_of(
-            &controller,
-            registry.registry,
-            pack.gate_requires.clone(),
-            stopped,
-        )?;
+        let requires = self
+            .requires_of(
+                &controller,
+                registry.registry,
+                pack.gate_requires.clone(),
+                stopped,
+            )
+            .map_err(PublishError::transient)?;
         let forward_new_env = new_node_gate_env_enabled(crate::config::env_value);
         let grant_env = grant_env_compat(request.gate_env, forward_new_env);
         if !forward_new_env
@@ -4665,13 +4780,17 @@ impl Primary {
             match self.publish(request, stopped) {
                 _ if stopped() => PrimaryOutcome::Stopped,
                 Err(e) => PrimaryOutcome::Local {
-                    why: format!("not queued for a node: {e}"),
+                    why: format!("not queued for a node: {}", e.message),
                     log: String::new(),
+                    gate_ms: 0,
+                    class: e.class,
                 },
                 Ok(job) => match enqueue(store, &job) {
                     Err(e) => PrimaryOutcome::Local {
                         why: format!("not queued for a node: {e}"),
                         log: String::new(),
+                        gate_ms: 0,
+                        class: RefusalClass::Transient {},
                     },
                     Ok(job_id) => {
                         println!(
@@ -4694,16 +4813,96 @@ impl Primary {
         self.settings.fallback.apply(outcome)
     }
 
-    fn with_last_fault(base_why: String, last_fault: Option<(String, String)>) -> PrimaryOutcome {
-        match last_fault {
-            Some((prev_why, prev_log)) => PrimaryOutcome::Local {
-                why: format!("{base_why}; last fault: {prev_why}"),
-                log: prev_log,
-            },
-            None => PrimaryOutcome::Local {
-                why: base_why,
-                log: String::new(),
-            },
+    fn with_last_fault(
+        base_why: String,
+        last_fault: Option<(String, String)>,
+        gate_ms: i64,
+    ) -> PrimaryOutcome {
+        let (why, log) = match last_fault {
+            Some((prev_why, prev_log)) => (format!("{base_why}; last fault: {prev_why}"), prev_log),
+            None => (base_why, String::new()),
+        };
+        PrimaryOutcome::Local {
+            why,
+            log,
+            gate_ms,
+            class: RefusalClass::Transient {},
+        }
+    }
+
+    fn finish_settled(
+        store: &PostgresStore,
+        job_id: &str,
+        settled: Settled,
+        accumulated_gate_ms: i64,
+    ) -> Result<PrimaryOutcome, (String, String, i64)> {
+        match settled {
+            Settled::Believed(mut outcome, attempt_ms) => {
+                let total_ms = accumulated_gate_ms.saturating_add(attempt_ms);
+                match &mut outcome {
+                    PrimaryOutcome::Believed(b) => b.gate_ms = total_ms,
+                    PrimaryOutcome::Unjudged(u) => u.gate_ms = total_ms,
+                    _ => {}
+                }
+                Ok(outcome)
+            }
+            Settled::Requeued {
+                why,
+                log,
+                attempt_ms,
+            } => Err((why, log, accumulated_gate_ms.saturating_add(attempt_ms))),
+            Settled::Local {
+                why,
+                log,
+                attempt_ms,
+            } => Ok(PrimaryOutcome::Local {
+                why,
+                log,
+                gate_ms: accumulated_gate_ms.saturating_add(attempt_ms),
+                class: RefusalClass::Transient {},
+            }),
+            Settled::Stopped => {
+                Self::abandon(store, job_id);
+                Ok(PrimaryOutcome::Stopped)
+            }
+        }
+    }
+
+    fn elapsed_gate_ms(acc: i64, active: Option<(i64, Instant)>) -> i64 {
+        let live = active.map_or(0, |(_, s)| {
+            i64::try_from(s.elapsed().as_millis()).unwrap_or(i64::MAX)
+        });
+        acc.saturating_add(live)
+    }
+
+    fn poll_job(
+        &self,
+        store: &PostgresStore,
+        whose: &str,
+        job_id: &str,
+        since: Instant,
+        failures: &mut u32,
+    ) -> Result<Option<(Look, RemoteJob)>, String> {
+        let looked = store.remote_job(job_id).se().and_then(|opt| {
+            opt.map(|row| look(store, &row, since, self.settings.queue_wait).map(|l| (l, row)))
+                .transpose()
+        });
+        match looked {
+            Ok(Some(v)) => {
+                *failures = 0;
+                Ok(Some(v))
+            }
+            Ok(None) => Err(format!("{job_id} is gone from the ledger")),
+            Err(e) => {
+                *failures += 1;
+                eprintln!("integrate: {whose}'s node gate {job_id}: {e}");
+                if *failures >= PRIMARY_READ_FAILURES {
+                    Self::abandon(store, job_id);
+                    return Err(format!("the ledger cannot be read: {e}"));
+                }
+                std::thread::sleep(self.settings.every);
+                Ok(None)
+            }
         }
     }
 
@@ -4724,11 +4923,8 @@ impl Primary {
             stopped,
         };
         let (queue_wait, limit) = (self.settings.queue_wait, self.settings.limit);
-        let mut since = Instant::now();
-        let mut deadline = since + queue_wait + limit;
-        let mut leased: Option<i64> = None;
-        let mut failures = 0u32;
-        let mut last_fault: Option<(String, String)> = None;
+        let (mut since, mut leased, mut accumulated_gate_ms) = (Instant::now(), None, 0i64);
+        let (mut deadline, mut failures, mut last_fault) = (since + queue_wait + limit, 0u32, None);
         loop {
             if stopped() {
                 Self::abandon(store, job_id);
@@ -4736,81 +4932,67 @@ impl Primary {
             }
             if Instant::now() >= deadline {
                 Self::abandon(store, job_id);
+                let why = format!("no node's result for {job_id} within {} s", limit.as_secs());
                 return Self::with_last_fault(
-                    format!("no node's result for {job_id} within {} s", limit.as_secs()),
+                    why,
                     last_fault,
+                    Self::elapsed_gate_ms(accumulated_gate_ms, leased),
                 );
             }
-            let looked = store.remote_job(job_id).se().and_then(|opt| {
-                opt.map(|row| look(store, &row, since, queue_wait).map(|l| (l, row)))
-                    .transpose()
-            });
-            let (looked, row) = match looked {
-                Ok(Some(v)) => {
-                    failures = 0;
-                    v
-                }
-                Ok(None) => {
+            let (looked, row) = match self.poll_job(store, whose, job_id, since, &mut failures) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(why) => {
                     return Self::with_last_fault(
-                        format!("{job_id} is gone from the ledger"),
+                        why,
                         last_fault,
+                        Self::elapsed_gate_ms(accumulated_gate_ms, leased),
                     );
-                }
-                Err(e) => {
-                    failures += 1;
-                    eprintln!("integrate: {whose}'s node gate {job_id}: {e}");
-                    if failures >= PRIMARY_READ_FAILURES {
-                        Self::abandon(store, job_id);
-                        return Self::with_last_fault(
-                            format!("the ledger cannot be read: {e}"),
-                            last_fault,
-                        );
-                    }
-                    std::thread::sleep(self.settings.every);
-                    continue;
                 }
             };
             match looked {
                 Look::Queued => std::thread::sleep(self.settings.every),
                 Look::Leased(epoch) => {
                     since = Instant::now();
-                    if leased != Some(epoch) {
-                        leased = Some(epoch);
+                    if leased.map(|(e, _)| e) != Some(epoch) {
+                        leased = Some((epoch, since));
                         deadline = since + limit;
                     }
                     std::thread::sleep(self.settings.every);
                 }
                 Look::Raced => {
                     println!(
-                        "integrate: {whose}'s node gate {job_id}: a node leased it as it \
-                         was taken back; its result is waited for"
+                        "integrate: {whose}'s node gate {job_id}: a node leased it as it was taken back; its result is waited for"
                     );
                     since = Instant::now();
                 }
                 Look::TakenLocal => {
-                    return Self::with_last_fault(
-                        format!(
-                            "no node leased {job_id} within {} s: taken back (fallback_local)",
-                            queue_wait.as_secs()
-                        ),
-                        last_fault,
+                    let why = format!(
+                        "no node leased {job_id} within {} s: taken back (fallback_local)",
+                        queue_wait.as_secs()
                     );
+                    return Self::with_last_fault(why, last_fault, accumulated_gate_ms);
                 }
-                Look::Completed => match self.completed(&ctx, &row, deadline) {
-                    Settled::Believed(outcome) => return outcome,
-                    Settled::Requeued { why, log } => {
-                        last_fault = Some((why, log));
+                Look::Completed => match Self::finish_settled(
+                    store,
+                    job_id,
+                    self.completed(&ctx, &row, deadline),
+                    accumulated_gate_ms,
+                ) {
+                    Ok(outcome) => return outcome,
+                    Err((why, log, next_acc)) => {
+                        (accumulated_gate_ms, leased, last_fault) =
+                            (next_acc, None, Some((why, log)));
                         since = Instant::now();
                         deadline = since + queue_wait + limit;
                     }
-                    Settled::Local { why, log } => return PrimaryOutcome::Local { why, log },
-                    Settled::Stopped => {
-                        Self::abandon(store, job_id);
-                        return PrimaryOutcome::Stopped;
-                    }
                 },
                 Look::Ended(state) => {
-                    return Self::with_last_fault(format!("{job_id} ended {state:?}"), last_fault);
+                    return Self::with_last_fault(
+                        format!("{job_id} ended {state:?}"),
+                        last_fault,
+                        Self::elapsed_gate_ms(accumulated_gate_ms, leased),
+                    );
                 }
             }
         }
@@ -4866,6 +5048,7 @@ impl Primary {
                 return Settled::Local {
                     why: format!("{job_id}'s result cannot be read: {e}"),
                     log: String::new(),
+                    attempt_ms: remote_attempt_gate_ms(row, None),
                 };
             }
             Err(Unread::Unreached(e)) => {
@@ -4875,50 +5058,71 @@ impl Primary {
                          judging's deadline (its node is not struck): {e}"
                     ),
                     log: String::new(),
+                    attempt_ms: remote_attempt_gate_ms(row, None),
                 };
             }
             Err(Unread::Stopped) => return Settled::Stopped,
         };
+        let attempt_ms = remote_attempt_gate_ms(row, Some(&stored));
         let judged = judge_stored(&stored, ctx.given);
         let node = node_name_of(ctx.store, row, &stored);
         if (ctx.stopped)() {
             return Settled::Stopped;
         }
         if let Some(verdict) = judged.verdict.clone() {
-            if names_no_work_failure(&verdict, ctx.test_database) {
+            return self.settle_verdict(ctx, row, &stored, &judged, (verdict, &node, attempt_ms));
+        }
+        let Some(settled) = self.settle_and_reclaim(ctx, row, &judged, None) else {
+            return Settled::Stopped;
+        };
+        self.without_verdict(ctx, row, &stored, judged, &node, &settled)
+    }
+
+    fn settle_verdict(
+        &self,
+        ctx: &FollowCtx<'_>,
+        row: &RemoteJob,
+        stored: &Stored,
+        judged: &Judged,
+        (verdict, node, attempt_ms): (gate::Verdict, &str, i64),
+    ) -> Settled {
+        let job_id = &row.job_id;
+        if names_no_work_failure(&verdict, ctx.test_database) {
+            println!(
+                "integrate: {}: node {node}'s rejection on {job_id} names no \
+                 failure of the work's: its strikes are not reset",
+                ctx.whose
+            );
+            if self.settings.fallback == Fallback::RemoteRequired {
+                return Settled::Local {
+                    why: format!(
+                        "node {node}'s rejection on {job_id} names no failure of the work's"
+                    ),
+                    log: redacted_log_tail(&stored.log),
+                    attempt_ms,
+                };
+            }
+        } else if self
+            .settle_and_reclaim(ctx, row, judged, Some(node))
+            .is_none()
+        {
+            return Settled::Stopped;
+        }
+        let word = if verdict.accepted {
+            "accepted"
+        } else {
+            "rejected"
+        };
+        match belief(judged, self.settings.believe_reject) {
+            Some(rule) => {
                 println!(
-                    "integrate: {}: node {node}'s rejection on {job_id} names no \
-                     failure of the work's: its strikes are not reset",
+                    "integrate: {}: node {node}'s verdict on {job_id} believed ({rule}): {word}",
                     ctx.whose
                 );
-                if self.settings.fallback == Fallback::RemoteRequired {
-                    return Settled::Local {
-                        why: format!(
-                            "node {node}'s rejection on {job_id} names no failure of the work's"
-                        ),
-                        log: redacted_log_tail(&stored.log),
-                    };
-                }
-            } else if self
-                .settle_and_reclaim(ctx, row, &judged, Some(&node))
-                .is_none()
-            {
-                return Settled::Stopped;
-            }
-            let word = if verdict.accepted {
-                "accepted"
-            } else {
-                "rejected"
-            };
-            return match belief(&judged, self.settings.believe_reject) {
-                Some(rule) => {
-                    println!(
-                        "integrate: {}: node {node}'s verdict on {job_id} believed ({rule}): {word}",
-                        ctx.whose
-                    );
-                    Settled::Believed(PrimaryOutcome::Believed(Box::new(Believed {
+                Settled::Believed(
+                    PrimaryOutcome::Believed(Box::new(Believed {
                         job_id: job_id.clone(),
-                        env: node_env(&stored, &node),
+                        env: node_env(stored, node),
                         given: ctx.given.clone(),
                         verdict,
                         belief: rule,
@@ -4927,21 +5131,20 @@ impl Primary {
                             .verdict_raw
                             .as_deref()
                             .and_then(gate::seen_base_check),
-                    })))
-                }
-                None => Settled::Local {
-                    why: format!(
-                        "node {node} rejected it on {job_id}, a valid run (M3a believes only an \
-                         acceptance): judged again here"
-                    ),
-                    log: redacted_log_tail(&stored.log),
-                },
-            };
+                        gate_ms: attempt_ms,
+                    })),
+                    attempt_ms,
+                )
+            }
+            None => Settled::Local {
+                why: format!(
+                    "node {node} rejected it on {job_id}, a valid run (M3a believes only an \
+                     acceptance): judged again here"
+                ),
+                log: redacted_log_tail(&stored.log),
+                attempt_ms,
+            },
         }
-        let Some(settled) = self.settle_and_reclaim(ctx, row, &judged, None) else {
-            return Settled::Stopped;
-        };
-        self.without_verdict(ctx, row, &stored, judged, &node, &settled)
     }
 
     fn without_verdict(
@@ -4954,6 +5157,7 @@ impl Primary {
         settled: &Result<Settlement, String>,
     ) -> Settled {
         let job_id = &row.job_id;
+        let attempt_ms = remote_attempt_gate_ms(row, Some(stored));
         match settled {
             Ok(Settlement::Fault(FaultOutcome::Applied { next, poison, .. })) => println!(
                 "integrate: {}'s node gate {job_id} on {node}: {} ({}): strike {}, next {:?}{}",
@@ -4983,12 +5187,20 @@ impl Primary {
                 ..
             }))
         ) {
-            return Settled::Requeued { why, log };
+            return Settled::Requeued {
+                why,
+                log,
+                attempt_ms,
+            };
         }
         if self.settings.fallback != Fallback::RemoteRequired
             || !inputs_verified(&stored.meta, ctx.given)
         {
-            return Settled::Local { why, log };
+            return Settled::Local {
+                why,
+                log,
+                attempt_ms,
+            };
         }
         let failure = judged.failure.filter(of_the_base);
         let base_check = stored
@@ -4997,16 +5209,24 @@ impl Primary {
             .as_deref()
             .and_then(gate::seen_base_check);
         if failure.is_none() && base_check.is_none() {
-            return Settled::Local { why, log };
+            return Settled::Local {
+                why,
+                log,
+                attempt_ms,
+            };
         }
-        Settled::Believed(PrimaryOutcome::Unjudged(Box::new(Unjudged {
-            given: ctx.given.clone(),
-            env: node_env(stored, node),
-            why,
-            failure,
-            base_check,
-            log,
-        })))
+        Settled::Believed(
+            PrimaryOutcome::Unjudged(Box::new(Unjudged {
+                given: ctx.given.clone(),
+                env: node_env(stored, node),
+                why,
+                failure,
+                base_check,
+                log,
+                gate_ms: attempt_ms,
+            })),
+            attempt_ms,
+        )
     }
 
     pub(super) fn reclaim_if_settled(

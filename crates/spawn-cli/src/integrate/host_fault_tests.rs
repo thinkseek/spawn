@@ -300,17 +300,18 @@ fn host_fault_backoff_wait_escalation_and_mission_halt_contracts() {
     let due = 10_000_000;
     let waiting = with_host_faults(1, Some(4), Some(due));
     assert_eq!(
-        host_wait(&waiting, 4, due - 4_500),
+        host_wait(&waiting, due - 4_500),
         Some(Duration::from_millis(4_500))
     );
-    for (mission, task, now) in [
-        (waiting.clone(), 4, due),
-        (waiting.clone(), 4, due + 1),
-        (waiting, 5, 0),
-        (with_host_faults(0, Some(4), Some(due)), 4, 0),
-        (with_host_faults(2, Some(4), None), 4, 0),
+    // Mission-wide host_wait: even when another task (e.g. task 5) is evaluated before `due`,
+    // `host_wait` still holds the mission instead of letting task 5 bypass and overwrite `due_ms`.
+    for (mission, now) in [
+        (waiting.clone(), due),
+        (waiting, due + 1),
+        (with_host_faults(0, Some(4), Some(due)), 0),
+        (with_host_faults(2, Some(4), None), 0),
     ] {
-        assert_eq!(host_wait(&mission, task, now), None);
+        assert_eq!(host_wait(&mission, now), None);
     }
     for faults in [1, 2, 3, 10, 1000, u32::MAX] {
         assert_eq!(
@@ -476,4 +477,49 @@ fn check_tests_rejection_summary_truncation_and_redaction_contracts() {
     let checks = host::rejected_checks(&cut).unwrap();
     assert_eq!(checks.first, "é".repeat(host::CHECK_CHARS));
     assert_eq!((checks.first.chars().count(), checks.count), (200, 1));
+}
+
+#[test]
+fn multi_task_mission_host_and_room_wait_prevent_ping_pong() {
+    let due = 10_000_000_i64;
+    let task_b: super::Task = serde_json::from_value(json!({
+        "id": 1886,
+        "agent_id": "agent_b",
+        "session_id": "session_b",
+        "state": "reported",
+    }))
+    .unwrap();
+    let host_mission: Mission = serde_json::from_value(json!({
+        "id": 1,
+        "gate": "/g",
+        "accept": "gate",
+        "now_ms": due - 3_600_000,
+        "gate_host_faults": 5,
+        "gate_host_task": 1885,
+        "gate_host_due_ms": due,
+    }))
+    .unwrap();
+    let held = super::gate_wait(&host_mission, &task_b);
+    assert!(
+        matches!(held, Some((super::Wait::HostFault, _))),
+        "task 1886 must be held by task 1885's mission host_fault backoff, got {held:?}"
+    );
+
+    let room_mission: Mission = serde_json::from_value(json!({
+        "id": 1,
+        "gate": "/g",
+        "accept": "gate",
+        "now_ms": 1_000 + 60_000,
+        "gate_room_task": 1885,
+        "gate_room_since_ms": 1_000,
+        "gate_room_last_ms": 1_000,
+        "gate_room_waits": 1,
+        "gate_room_escalated": false,
+    }))
+    .unwrap();
+    let room_held = super::gate_wait(&room_mission, &task_b);
+    assert!(
+        matches!(room_held, Some((super::Wait::Room, _))),
+        "task 1886 must be held by task 1885's mission room backoff, got {room_held:?}"
+    );
 }

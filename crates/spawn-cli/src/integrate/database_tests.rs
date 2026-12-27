@@ -1342,3 +1342,176 @@ fn a_gated_owner_push_is_judged_after_the_running_gate_and_before_the_next_task(
     drop(release);
     cleanup_paths(&[&base, &marks]);
 }
+
+#[test]
+fn two_tasks_in_same_mission_do_not_ping_pong_past_host_fault_backoff() {
+    let marks = scratch_dir("spawn-pingpong-marks");
+    let gate = format!(
+        "echo \"$3\" >>'{}/started'\n\
+         echo '| == regression: check-tests.sh must still pass'\n\
+         echo '| FAILED api::tests::one: error connecting to server: Connection refused (os error 111)'\n\
+         echo '| stage gate rejected 5ms regression: check-tests.sh must still pass'\n\
+         printf '{{\"verdict\":\"rejected\",\"reason\":\"regression: check-tests.sh fails on the candidate\"}}\\n' >\"$SPAWN_GATE_VERDICT\"\n",
+        marks.display()
+    );
+    let (base, source, scenarios, mut integrator) = world("host-fault-pingpong", &gate);
+    integrator.judge.host = super::HostSettings {
+        server_log: None,
+        backoff: Duration::from_hours(1),
+        cap: 5,
+    };
+    let db = Db::new("host_fault_pingpong");
+    let (mission, task_a, agent_a) = reported_w(&db, &source, &scenarios);
+    push_work(&base, &source, &agent_a, "work_a.txt");
+    let task_b = db.reported_task(mission, "w2");
+    let agent_b = db.task_field(mission, task_b, "agent_id");
+    push_work(&base, &source, &agent_b, "work_b.txt");
+
+    pass_settle(&integrator, &db.store).expect("first pass");
+    let first = db.last_verdict();
+    assert_eq!(first["verdict"], "host_fault", "{first}");
+    assert_eq!(first["id"], task_a);
+    assert!(
+        first["gate_ms"].as_i64().is_some_and(|ms| ms >= 0),
+        "host_fault task.gated must carry integer gate_ms: {first}"
+    );
+    let after_first = db.gated(mission);
+    assert_eq!(after_first.gate_host_task, Some(task_a));
+    let due = after_first.gate_host_due_ms.expect("due_ms set");
+    assert_eq!(started(&marks).len(), 1);
+
+    // Second pass immediately before due_ms: task B must NOT run, must NOT overwrite
+    // gate_host_task, and must NOT unlock task A.
+    pass_settle(&integrator, &db.store).expect("second pass");
+    assert_eq!(
+        started(&marks).len(),
+        1,
+        "task B must not bypass mission host_fault backoff"
+    );
+    assert!(db.verdicts(task_b).is_empty());
+    let after_second = db.gated(mission);
+    assert_eq!(after_second.gate_host_task, Some(task_a));
+    assert_eq!(after_second.gate_host_due_ms, Some(due));
+    cleanup_paths(&[&base, &marks]);
+}
+
+#[test]
+fn missing_controller_gate_binary_backs_off_as_cannot_judge_with_zero_gate_ms() {
+    let (base, source, _scenarios, mut integrator) = world("missing-pack-bin", "exit 0\n");
+    let controller = base.join("controller");
+    let scenarios = controller.join("rsi/scenarios");
+    std::fs::create_dir_all(&scenarios).expect("scenarios");
+    std::fs::write(
+        controller.join(".controller"),
+        format!("{}\n", "a".repeat(40)),
+    )
+    .expect(".controller");
+    std::fs::write(controller.join("Cargo.lock"), "version = 3\n").expect("Cargo.lock");
+    let artifacts = base.join("artifacts");
+    let results = base.join("results");
+    let cargo_home = base.join("cargo");
+    std::fs::create_dir_all(&artifacts).expect("artifacts");
+    std::fs::create_dir_all(&results).expect("results");
+    std::fs::create_dir_all(cargo_home.join("registry")).expect("cargo registry");
+
+    integrator.judge.remote = super::remote::Route::Nodes(Arc::new(super::remote::Primary::new(
+        super::remote::PrimarySettings {
+            fallback: super::remote::Fallback::RemoteRequired,
+            believe_reject: true,
+            spool: super::remote::Spool::Shared { artifacts, results },
+            cargo_home,
+            queue_wait: Duration::from_secs(5),
+            every: Duration::from_millis(20),
+            limit: Duration::from_secs(30),
+        },
+        base.join("remote-work"),
+    )));
+
+    let db = Db::new("missing_pack_bin");
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
+    push_work(&base, &source, &agent, "work.txt");
+
+    pass_settle(&integrator, &db.store).expect("pass");
+    let rec = db.last_verdict();
+    assert_eq!(rec["id"], task);
+    assert_eq!(
+        rec["verdict"], "host_fault",
+        "deterministic missing gate binary must route to host_fault, not rapid abort: {rec}"
+    );
+    assert_eq!(rec["evidence"], "cannot_judge", "{rec}");
+    assert_eq!(rec["scenario"], "controller-pack", "{rec}");
+    assert_eq!(
+        rec["gate_ms"], 0,
+        "unqueued local failure must write gate_ms=0: {rec}"
+    );
+    assert!(
+        rec["backoff_ms"].as_i64().is_some_and(|ms| ms >= 300_000),
+        "must start at host_fault 5m backoff instead of 15s abort backoff: {rec}"
+    );
+    assert!(
+        rec["cause"]
+            .as_str()
+            .is_some_and(|c| c.contains("carries no gate binary")),
+        "{rec}"
+    );
+    let after = db.gated(mission);
+    assert_eq!(after.gate_aborts, 0);
+    assert_eq!(after.gate_host_faults, 1);
+    assert!(after.halted.is_none());
+
+    // Immediate retry is held by mission-wide host_wait (no 15s/60s rapid loop).
+    pass_settle(&integrator, &db.store).expect("held pass");
+    assert_eq!(db.control_records("task.gated").len(), 1);
+
+    // After due_ms passes, the 2nd deterministic failure escalates at 10m backoff without halting.
+    db.admin()
+        .execute(
+            "update mission_missions set gate_host_due_ms = 0 where id = $1",
+            &[&mission],
+        )
+        .unwrap();
+    integrator.reads.replace(super::reads::PassReads::default());
+    pass_settle(&integrator, &db.store).expect("second pass");
+    let second = db.last_verdict();
+    assert_eq!(second["verdict"], "host_fault", "{second}");
+    assert_eq!(second["escalate"], true, "{second}");
+    assert_eq!(second["backoff_ms"], 600_000, "{second}");
+    assert_eq!(second["gate_ms"], 0, "{second}");
+    assert_eq!(db.gated(mission).gate_aborts, 0);
+    cleanup_paths(&[&base]);
+}
+
+#[test]
+fn unqueued_remote_refusal_and_aborted_gate_always_record_integer_gate_ms() {
+    let (base, source, scenarios, mut integrator) = world("gate-ms-aborted", "exit 3\n");
+    integrator.judge.remote = super::remote::Route::Refused("remote spool unavailable".to_string());
+    let db = Db::new("gate_ms_aborted");
+    let (mission, task, agent) = reported_w(&db, &source, &scenarios);
+    push_work(&base, &source, &agent, "work.txt");
+
+    pass_settle(&integrator, &db.store).expect("unqueued abort");
+    let first = db.last_verdict();
+    assert_eq!(first["id"], task);
+    assert_eq!(first["verdict"], "aborted", "{first}");
+    assert_eq!(
+        first["gate_ms"], 0,
+        "unqueued remote refusal must record gate_ms=0: {first}"
+    );
+
+    // Clear abort backoff and run locally with a gate that exits 3 (real aborted run).
+    db.admin()
+        .execute(
+            "update mission_missions set gate_abort_due_ms = null where id = $1",
+            &[&mission],
+        )
+        .unwrap();
+    integrator.judge.remote = super::remote::Route::Here;
+    pass_settle(&integrator, &db.store).expect("local aborted run");
+    let second = db.last_verdict();
+    assert_eq!(second["verdict"], "aborted", "{second}");
+    assert!(
+        second["gate_ms"].as_i64().is_some_and(|ms| ms >= 0),
+        "local aborted run must record integer gate_ms: {second}"
+    );
+    cleanup_paths(&[&base]);
+}

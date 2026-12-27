@@ -815,11 +815,16 @@ fn a_remote_required_judging_no_node_takes_is_refused_never_local() {
     let never = || false;
     assert!(matches!(
         primary(Fallback::RemoteRequired).judge(&ledger.store, &request, &never),
-        PrimaryOutcome::Refused { why, .. } if why.contains("not queued")
+        PrimaryOutcome::Refused {
+            why,
+            gate_ms: 0,
+            class: RefusalClass::ControllerPack {},
+            ..
+        } if why.contains("not queued")
     ));
     assert!(matches!(
         primary(Fallback::FallbackLocal).judge(&ledger.store, &request, &never),
-        PrimaryOutcome::Local { .. }
+        PrimaryOutcome::Local { gate_ms: 0, .. }
     ));
     let remote_required = primary(Fallback::RemoteRequired);
     let job = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
@@ -827,12 +832,131 @@ fn a_remote_required_judging_no_node_takes_is_refused_never_local() {
         remote_required.follow(&ledger.store, "task 7", &job, &job_inputs(), false, &never);
     assert!(matches!(
         remote_required.settings.fallback.apply(followed),
-        PrimaryOutcome::Refused { why, .. } if why.contains("taken back")
+        PrimaryOutcome::Refused {
+            why,
+            gate_ms: 0,
+            class: RefusalClass::Transient {},
+            ..
+        } if why.contains("taken back")
     ));
     assert_eq!(
         ledger.store.remote_job(&job).unwrap().unwrap().state(),
         RemoteJobState::FallbackLocal
     );
+}
+
+#[test]
+fn controller_pack_refusal_class_contracts() {
+    let pack_failure = refusal_failure(
+        "not queued for a node: controller pack for /c carries no gate binary",
+        String::new(),
+        RefusalClass::ControllerPack {},
+    );
+    assert!(
+        matches!(
+            &pack_failure,
+            GateFailure::CannotJudge {
+                scenario,
+                log,
+                load_sensitive,
+            } if scenario == CONTROLLER_PACK_SCENARIO
+                && log.contains("carries no gate binary")
+                && load_sensitive.is_empty()
+        ),
+        "{pack_failure:?}"
+    );
+    let transient = refusal_failure(
+        "no node leased gate-1 within 30 s: taken back",
+        "tail".to_string(),
+        RefusalClass::Transient {},
+    );
+    assert!(
+        matches!(
+            &transient,
+            GateFailure::Aborted { reason, log }
+                if reason.contains("taken back") && log == "tail"
+        ),
+        "{transient:?}"
+    );
+}
+
+#[test]
+fn remote_attempt_gate_ms_contracts() {
+    let make_row = |leased_at_ms: Option<i64>, finished_at_ms: i64| RemoteJob {
+        job_id: "gate-1".to_string(),
+        cell_id: "default".to_string(),
+        kind: RemoteJobKind::Gate,
+        priority: 0,
+        judging_id: None,
+        mission_id: None,
+        task_id: Some(1),
+        spec: json!({}),
+        requires: json!({}),
+        cost: json!({}),
+        base_commit: None,
+        attended_on: None,
+        excluded_nodes: Vec::new(),
+        fault_nodes: Vec::new(),
+        lease_epoch: 1,
+        attempts: 1,
+        max_attempts: 3,
+        enqueued_at_ms: 1000,
+        progress: RemoteJobProgress::Completed {
+            node_id: "node-1".to_string(),
+            leased_at_ms,
+            completion: spawn_postgres::RemoteJobResult {
+                finished_at_ms,
+                exit_code: Some(6),
+                result: json!({}),
+                result_sha256: "0".repeat(64),
+                log_sha256: "0".repeat(64),
+                log_bytes: 0,
+            },
+        },
+    };
+    let make_stored = |seconds: u64| Stored {
+        meta: ResultMeta {
+            v: 1,
+            job_id: "gate-1".to_string(),
+            lease_epoch: 1,
+            exit_code: Some(6),
+            signal: None,
+            termination: Termination::Ran,
+            seconds,
+            verdict_raw: None,
+            stdout_bytes: 0,
+            log_bytes: 0,
+            log_sha256: spawn_core::node_proto::codec::EMPTY_SHA256.to_string(),
+            truncated: None,
+            inputs: None,
+            env: None,
+            wrapper_error: None,
+            agent_return: None,
+            tmpfs_peak_mb: None,
+        },
+        log: Vec::new(),
+    };
+    // Row lease-to-finish ms takes precedence when > 0.
+    assert_eq!(
+        remote_attempt_gate_ms(&make_row(Some(10_000), 614_321), Some(&make_stored(604))),
+        604_321
+    );
+    // Falls back to meta.seconds * 1000 when leased_at_ms is absent or instant.
+    assert_eq!(
+        remote_attempt_gate_ms(&make_row(None, 614_321), Some(&make_stored(971))),
+        971_000
+    );
+    assert_eq!(
+        remote_attempt_gate_ms(&make_row(Some(5000), 5000), Some(&make_stored(42))),
+        42_000
+    );
+    // Still returns row ms when stored result could not be read.
+    assert_eq!(
+        remote_attempt_gate_ms(&make_row(Some(10_000), 25_500), None),
+        15_500
+    );
+    // Returns 0 when neither source has elapsed time.
+    assert_eq!(remote_attempt_gate_ms(&make_row(None, 10_000), None), 0);
 }
 
 fn elf_header(machine: u16, class: u8, data: u8) -> Vec<u8> {

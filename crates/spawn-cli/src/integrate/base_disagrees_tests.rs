@@ -114,17 +114,29 @@ fn base_disagrees_record_escalation_backoff_hold_and_no_halt_contract() {
         Duration::from_secs(16)
     );
     assert_eq!(host_fault_backoff(base, u32::MAX), Duration::from_hours(1));
+}
 
-    // Task hold until due_ms and zero mission halts for any count.
+#[test]
+fn base_disagrees_host_wait_is_mission_wide_and_never_halts() {
+    // Mission-wide hold until due_ms (another task in the same mission cannot bypass and
+    // overwrite `due_ms`) and zero mission halts for any count.
     let due = 10_000_000;
-    let waiting: Mission = serde_json::from_value(json!({"id": 1, "gate": "/g", "accept": "gate", "gate_host_faults": 2, "gate_host_task": 4, "gate_host_due_ms": due, "gate_base_disagrees": 2})).unwrap();
+    let waiting: Mission = serde_json::from_value(json!({"id": 1, "gate": "/g", "accept": "gate", "now_ms": due - 8_000, "gate_host_faults": 2, "gate_host_task": 4, "gate_host_due_ms": due, "gate_base_disagrees": 2})).unwrap();
+    let other_task: super::Task = serde_json::from_value(
+        json!({"id": 5, "agent_id": "agent_5", "session_id": "session_5", "state": "reported"}),
+    )
+    .unwrap();
     assert_eq!(
         (
-            host_wait(&waiting, 4, due - 8_000),
-            host_wait(&waiting, 4, due),
-            host_wait(&waiting, 5, 0)
+            host_wait(&waiting, due - 8_000),
+            host_wait(&waiting, due),
+            super::gate_wait(&waiting, &other_task).map(|(w, _)| w)
         ),
-        (Some(Duration::from_secs(8)), None, None)
+        (
+            Some(Duration::from_secs(8)),
+            None,
+            Some(super::Wait::HostFault)
+        )
     );
     for count in [1, 2, 3, 10, 1000, u32::MAX] {
         let m: Mission = serde_json::from_value(json!({"id": 1, "gate": "/g", "accept": "gate", "gate_rejections": 2, "gate_aborts": 2, "gate_host_faults": count, "gate_base_disagrees": count})).unwrap();
