@@ -1592,7 +1592,7 @@ fn low_risk_markers(words: &[&str], text: &str) -> Vec<String> {
     markers
 }
 
-const ASYNC_URGENCY_TOKENS: &str = "overnight nightly background non-urgent scheduled batch async cron 今晚 明早 明天 后台 不急 不着急 异步 定期 巡检 下班前 本周 空闲 夜间 离线 不用盯着 不用实时 下个周期 批跑 批量 队列";
+const ASYNC_URGENCY_TOKENS: &str = "overnight nightly background non-urgent scheduled batch async cron 今晚 明早 明天 后台 不急 不着急 异步 定期 巡检 下班前 今天之内 今日内 本周 空闲 夜间 离线 不用盯着 不用实时 下个周期 批跑 批量 队列";
 const INTERACTIVE_OVERRIDE: &str =
     "incident|urgent now|immediately|right now|线上报警|正在报警|立刻|马上|立即|现在就要";
 
