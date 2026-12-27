@@ -174,7 +174,8 @@ pub use acks::{AckRecord, ReportAnswer};
 pub use activity::ObservedEventRow;
 pub use admission::{
     BudgetAccountSummary, BudgetAccountUpsert, BudgetReserveOutcome, BudgetReserveRequest,
-    DispatchAuditEntry, DispatchAuditRecord, GrantIssueParams, OutboundMarkOutcome,
+    DispatchAuditEntry, DispatchAuditRecord, DispatchFenceClaimRequest, GrantIssueParams,
+    OutboundMarkOutcome,
 };
 pub use agent_queue::{AgentQueueEnqueueParams, AgentQueueError, AgentQueueKeyMatch};
 pub use attention_triage::{

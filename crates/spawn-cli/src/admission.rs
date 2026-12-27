@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use spawn_core::admission::{
@@ -14,17 +14,16 @@ use spawn_core::admission::{
     evaluate_admission, resolve_base_policy, sanitize_text, usd_to_micro_usd,
 };
 use spawn_core::command::CommandAction;
-use spawn_core::time::{Clock, SystemClock};
 use spawn_postgres::{
     BudgetAccountSummary, BudgetAccountUpsert, BudgetReserveOutcome, BudgetReserveRequest,
-    DispatchAuditRecord, GrantIssueParams, OutboundMarkOutcome, PostgresStore,
+    DispatchAuditRecord, DispatchFenceClaimRequest, GrantIssueParams, OutboundMarkOutcome,
+    PostgresStore,
 };
 
 use crate::{Flags, open_store};
 
 pub(crate) const DEFAULT_RESERVATION_TTL_MS: i64 = 4 * 60 * 60 * 1000;
 const DAY_MS: i64 = 86_400_000;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) const USAGE: &str = "usage:
   spawn policy show [--mission N]
@@ -108,10 +107,12 @@ impl DispatchRequest {
 pub(crate) struct AdmittedDispatch {
     pub(crate) audit_id: i64,
     pub(crate) reservation_id: Option<String>,
+    pub(crate) owns_reservation: bool,
     pub(crate) grant_id: Option<String>,
     pub(crate) effective_max_spend_micro_usd: Option<i64>,
     pub(crate) effective_policy: EffectivePolicy,
     pub(crate) billing_kind: BillingKind,
+    pub(crate) fence_claim_token: Option<String>,
     req: DispatchRequest,
 }
 
@@ -185,10 +186,12 @@ struct ResolvedContext {
     missing_grant_reason: Option<String>,
 }
 
-fn fresh_id(prefix: &str) -> String {
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let now = Clock::now(&SystemClock).0;
-    format!("{prefix}_{now:x}_{:x}_{seq:x}", std::process::id())
+fn fresh_id(prefix: &str) -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| format!("generate random {prefix} id: OS CSPRNG unavailable"))?;
+    Ok(format!("{prefix}_{:032x}", u128::from_be_bytes(bytes)))
 }
 
 fn parse_account_status(s: &BudgetAccountSummary) -> AccountStatus {
@@ -426,6 +429,7 @@ fn map_reserve_deny_code(code: &str) -> AdmissionReasonCode {
         "account_unavailable" => AdmissionReasonCode::AccountUnavailable {},
         "unverifiable_budget" => AdmissionReasonCode::UnverifiableBudget {},
         "exceeds_project_daily_cap" => AdmissionReasonCode::ExceedsProjectDailyCap {},
+        "idempotency_key_conflict" => AdmissionReasonCode::IdempotencyKeyConflict {},
         _ => AdmissionReasonCode::InsufficientBudget {},
     }
 }
@@ -437,7 +441,7 @@ fn reserve_paid_budget(
     effective_policy: &EffectivePolicy,
     grant_id: Option<&str>,
     max_spend: i64,
-) -> Result<Result<(String, Value), AdmissionGateOutcome>, String> {
+) -> Result<Result<(String, bool, Value), AdmissionGateOutcome>, String> {
     let deny = |code: AdmissionReasonCode, reason: String, evidence: Value| {
         let meta = AuditMeta {
             decision: "deny",
@@ -464,7 +468,7 @@ fn reserve_paid_budget(
         );
     };
     let reserve_req = BudgetReserveRequest {
-        reservation_id: fresh_id("res"),
+        reservation_id: fresh_id("res")?,
         idempotency_key: req.idempotency_key.clone(),
         account_id,
         mission_id: req.mission_id,
@@ -487,6 +491,7 @@ fn reserve_paid_budget(
             accounting,
         } => Ok(Ok((
             reservation_id,
+            !idempotent,
             json!({ "pricing": ctx.pricing, "idempotent": idempotent, "accounting": accounting }),
         ))),
         BudgetReserveOutcome::Denied {
@@ -647,23 +652,48 @@ fn finish_admitted(
     reason: &str,
     (max_spend, grant_id, effective_policy): (Option<i64>, Option<String>, EffectivePolicy),
 ) -> Result<AdmissionGateOutcome, String> {
-    let (reservation_id, evidence) = match max_spend {
-        Some(max) => match reserve_paid_budget(
-            store,
-            req,
-            &ctx,
-            &effective_policy,
-            grant_id.as_deref(),
-            max,
-        )? {
-            Ok((res_id, ev)) => (Some(res_id), ev),
-            Err(denied) => return Ok(denied),
-        },
-        None => (
-            None,
-            json!({ "pricing": ctx.pricing, "budget": ctx.budget }),
-        ),
-    };
+    let (reservation_id, owns_reservation, evidence, fence_claim_token) =
+        if let Some(max) = max_spend {
+            match reserve_paid_budget(
+                store,
+                req,
+                &ctx,
+                &effective_policy,
+                grant_id.as_deref(),
+                max,
+            )? {
+                Ok((res_id, owns_res, ev)) => (Some(res_id), owns_res, ev, None),
+                Err(denied) => return Ok(denied),
+            }
+        } else {
+            let fence_token = fresh_id("fence")?;
+            let fence = store
+                .dispatch_fence_claim(&DispatchFenceClaimRequest {
+                    idempotency_key: req.idempotency_key.clone(),
+                    claim_token: fence_token.clone(),
+                    billing_kind: ctx.billing_kind.as_str().to_string(),
+                    account_id: ctx.account_id.clone(),
+                    mission_id: req.mission_id,
+                    task_id: req.task_id,
+                    grant_id: grant_id.clone(),
+                })
+                .map_err(|e| format!("claim dispatch idempotency fence: {e}"))?;
+            let idempotent = fence
+                .get("idempotent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (
+                None,
+                false,
+                json!({
+                    "pricing": ctx.pricing,
+                    "budget": ctx.budget,
+                    "idempotent": idempotent,
+                    "fence_state": fence.get("state").cloned().unwrap_or(Value::Null),
+                }),
+                Some(fence_token),
+            )
+        };
     let meta = AuditMeta {
         decision: "allow",
         code: code.as_str(),
@@ -674,7 +704,15 @@ fn finish_admitted(
         effective_policy: Value::Null,
         evidence,
     };
-    let audit_id = record_audit(store, req, &ctx, &effective_policy, meta)?;
+    let audit_id = record_audit(store, req, &ctx, &effective_policy, meta).inspect_err(|_| {
+        release_pre_outbound(
+            store,
+            reservation_id.as_deref(),
+            owns_reservation,
+            &req.idempotency_key,
+            fence_claim_token.as_deref(),
+        );
+    })?;
     let resolved_req = DispatchRequest {
         account_id: ctx.account_id,
         model: ctx.model,
@@ -687,18 +725,40 @@ fn finish_admitted(
     Ok(AdmissionGateOutcome::Admitted(Box::new(AdmittedDispatch {
         audit_id,
         reservation_id,
+        owns_reservation,
         grant_id,
         effective_max_spend_micro_usd: max_spend,
         effective_policy,
         billing_kind: ctx.billing_kind,
+        fence_claim_token,
         req: resolved_req,
     })))
 }
 
-pub(crate) fn cancel_before_outbound(store: &PostgresStore, admitted: &AdmittedDispatch) {
-    if let Some(res_id) = admitted.reservation_id.as_deref() {
-        let _ = store.budget_cancel_before_outbound(res_id);
+fn release_pre_outbound(
+    store: &PostgresStore,
+    res_id: Option<&str>,
+    owns_res: bool,
+    key: &str,
+    token: Option<&str>,
+) {
+    if let Some(id) = res_id {
+        if owns_res {
+            let _ = store.budget_cancel_before_outbound(id);
+        }
+    } else {
+        let _ = store.dispatch_fence_cancel(key, token.unwrap_or(""));
     }
+}
+
+pub(crate) fn cancel_before_outbound(store: &PostgresStore, admitted: &AdmittedDispatch) {
+    release_pre_outbound(
+        store,
+        admitted.reservation_id.as_deref(),
+        admitted.owns_reservation,
+        &admitted.req.idempotency_key,
+        admitted.fence_claim_token.as_deref(),
+    );
 }
 
 fn record_pre_outbound_block(
@@ -733,7 +793,8 @@ fn revalidate_before_outbound(
     store: &PostgresStore,
     admitted: &AdmittedDispatch,
 ) -> Result<(), String> {
-    let mut ctx = resolve_context(store, &admitted.req, true)?;
+    let mut ctx = resolve_context(store, &admitted.req, true)
+        .inspect_err(|_| cancel_before_outbound(store, admitted))?;
     if let Some(g) = ctx.grant.as_mut() {
         g.uses_consumed = g.uses_consumed.saturating_sub(1);
     }
@@ -784,11 +845,37 @@ where
     F: FnOnce(&AdmittedDispatch) -> Result<OutboundOutcome<T>, String>,
 {
     revalidate_before_outbound(store, admitted)?;
-    if let Some(res_id) = admitted.reservation_id.as_deref()
-        && let OutboundMarkOutcome::Blocked { code, reason, .. } = store
+    let blocked = if let Some(res_id) = admitted.reservation_id.as_deref() {
+        match store
             .budget_mark_outbound(res_id)
+            .inspect_err(|_| cancel_before_outbound(store, admitted))
             .map_err(|e| format!("mark outbound {res_id}: {e}"))?
-    {
+        {
+            OutboundMarkOutcome::Blocked { code, reason, .. } => Some((code, reason)),
+            OutboundMarkOutcome::Ready { .. } => None,
+        }
+    } else {
+        let token = admitted.fence_claim_token.as_deref().unwrap_or("");
+        let fence = store
+            .dispatch_fence_mark_outbound(&admitted.req.idempotency_key, token)
+            .inspect_err(|_| cancel_before_outbound(store, admitted))
+            .map_err(|e| format!("mark dispatch fence outbound: {e}"))?;
+        (!fence.get("ok").and_then(Value::as_bool).unwrap_or(false)).then(|| {
+            let code = fence
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("fence_not_active")
+                .to_string();
+            let reason = sanitize_text(
+                fence
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("outbound blocked"),
+            );
+            (code, reason)
+        })
+    };
+    if let Some((code, reason)) = blocked {
         let policy_json = serde_json::to_value(&admitted.effective_policy).unwrap_or(json!({}));
         record_pre_outbound_block(
             store,
@@ -932,7 +1019,9 @@ pub(crate) fn admit_local_order(
             entry,
             "spawn-dispatch",
             engine,
-            format!("local:{}", order.key),
+            // Per-attempt fence key; durable exact-once dedup lives on
+            // agent_commands.idempotency_key = order.key so submit() -> Ok(false) retries.
+            fresh_id("local")?,
         )
     };
     require_admitted(store, &req, "admission blocked").map(Some)
@@ -997,7 +1086,7 @@ pub(crate) fn admit_revival(
             DispatchEntry::Redispatch {},
             "spawn-recover",
             engine,
-            fresh_id("revive"),
+            fresh_id("revive")?,
         )
     };
     require_admitted(store, &req, "revival blocked").map(Some)
@@ -1018,7 +1107,7 @@ pub(crate) fn admit_automation_assignment(
             DispatchEntry::Automation {},
             "spawn-integrate",
             engine.to_string(),
-            fresh_id("auto"),
+            fresh_id("auto")?,
         )
     };
     let admitted = require_admitted(store, &req, "automation assignment blocked")?;
@@ -1089,7 +1178,9 @@ fn cmd_grant(rest: &[String]) -> Result<Value, String> {
     let expires_in_s = parse_optional_i64(&flags, "expires-in")?
         .filter(|&s| s > 0)
         .ok_or_else(|| format!("--expires-in <positive seconds> is required\n{USAGE}"))?;
-    let grant_id = flags.get("grant-id").unwrap_or_else(|| fresh_id("grant"));
+    let grant_id = flags
+        .get("grant-id")
+        .map_or_else(|| fresh_id("grant"), Ok)?;
     let expires_at_ms = store
         .db_now_ms()
         .map_err(|e| e.to_string())?
@@ -1286,13 +1377,17 @@ fn build_cli_dispatch_request(flags: &Flags) -> Result<DispatchRequest, String> 
             flags.get("engine").unwrap_or_else(|| "claude".into()),
             flags
                 .get("idempotency-key")
-                .unwrap_or_else(|| fresh_id("cli")),
+                .map_or_else(|| fresh_id("cli"), Ok)?,
         )
     })
 }
 
 fn cmd_dispatch(rest: &[String]) -> Result<(i32, Value), String> {
     let flags = Flags::parse_with_switches(rest, &["external-relay", "unavailable"])?;
+    let timeout_ms = parse_optional_i64(&flags, "timeout-ms")?
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(5_000);
+    let url = flags.get("outbound-url");
     let store = open_store()?;
     let req = build_cli_dispatch_request(&flags)?;
     let admitted = match admit_dispatch(&store, &req)? {
@@ -1318,7 +1413,7 @@ fn cmd_dispatch(rest: &[String]) -> Result<(i32, Value), String> {
             ));
         }
     };
-    let Some(url) = flags.get("outbound-url") else {
+    let Some(url) = url else {
         cancel_before_outbound(&store, &admitted);
         return Ok((
             0,
@@ -1331,9 +1426,6 @@ fn cmd_dispatch(rest: &[String]) -> Result<(i32, Value), String> {
             }),
         ));
     };
-    let timeout_ms = parse_optional_i64(&flags, "timeout-ms")?
-        .and_then(|v| u64::try_from(v).ok())
-        .unwrap_or(5_000);
     let payload = json!({
         "audit_id": admitted.audit_id, "reservation_id": admitted.reservation_id,
         "grant_id": admitted.grant_id, "mission_id": admitted.req.mission_id,
