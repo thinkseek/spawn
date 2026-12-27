@@ -8,11 +8,21 @@
 
 <div align="center">
 
-以**链式验证体系**、**纯 Rust 且完全兼容 Git 的自建内容寻址代码管理器（D6）**，以及**单一防崩溃 PostgreSQL 事件日志**为底座的自主编码 Agent 系统。
+以**链式验证体系**（12 突变体反向校准漏放率 `100% → 0%`；`302` 次现网 `task.gated` 事件中实质性交付进 `main` 前实拦 `64.9%`（`74/114`）缺陷）、**纯 Rust 且完全兼容 Git 的自建内容寻址代码管理器（D6）**（`O(1)` 瞬时分叉、工作区零 `git` 子进程），以及**单一防崩溃 PostgreSQL 事件日志**为底座的自主编码 Agent 系统。
 
-[English](./README.md) · 简体中文 · [验证基准报告](./evals/verify-bench/REPORT.md) · [唯一设计手册 (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [运维配置](./docs/ops.md) · [快速开始](#快速开始)
+[English](./README.md) · 简体中文 · [验证基准报告](./evals/verify-bench/REPORT.md) · [唯一设计手册 (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [运维配置](./docs/ops.md) · [零密钥本地体验](#零密钥本地体验无需-llm-api-key)
 
 </div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/spawn-ui-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/spawn-ui-light.png">
+    <img alt="Spawn 驾驶舱控制台（桌面端，自适应深浅色主题）" src="./docs/assets/spawn-ui-dark.png" width="710">
+  </picture>
+  &nbsp;
+  <img alt="Spawn 驾驶舱控制台（移动端 390×844）" src="./docs/assets/spawn-ui-mobile.png" width="185">
+</p>
 
 Spawn 在隔离的 **D6 工作区**中编排多引擎编码 Agent 舰队（`claude`、`codex`、`agy`、`gemini`），将每条 transcript、终端屏幕、任务契约、门禁裁决与落地提交写入同一个 PostgreSQL 事件日志。任何控制面进程崩溃重启都能无损重建视图，且任何变更都必须穿过 Spawn 的确定性验证链才能合入 `main`。
 
@@ -27,6 +37,15 @@ Spawn 从系统层一次性根治这三类问题：
 | **链式与级联验证体系**（`spawn-gate v0.3.0` + `verify-chain`） | 粗糙的 0/1 终点冒烟测试 | 四层正交漏斗（`L1` LOC/卫生红线 → `L1.5` 静态 ADT/膨胀棘轮 → `L2` `bwrap`+PG16 对抗不变量 → `L2.5` 交错 `paired_ab`）+ `ProgressDelta` 梯度返工 + Ed25519/Merkle 密码学链证明（[完整报告](./evals/verify-bench/REPORT.md)） |
 | **D6 自建内容寻址代码管理器**（`crates/spawn-cas` + `D6Workspace` + `GraftPrimary`） | 逐 Agent `.git` 检出与包膨胀 | 纯 Rust（`#![forbid(unsafe_code)]`）SHA-256 Merkle 树、工作区路径零 `git` 子进程、`O(1)` 瞬时分叉、`FICLONE` COW 写时复制、FastCDC 大文件分块、有界 `tmpfs` L1 内存层、**100% 双向兼容 Git 边界**并支持直接替代 Git 上游（[`docs/storage.md`](./docs/storage.md#d6-cas-v1)） |
 | **防崩溃单一真相日志与同构舰队**（`spawn-postgres` + `spawn-hc` + `spawn-node`） | 脆弱的内存态编排器 | PostgreSQL 单一真相（`spawn_events`）、零 DB 凭据 Herdr 终端隔离（`spawn-hc`）、只出站 Go `spawn-node` 节点舰队、FeatureMap 密码学四态真相（[`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md)） |
+
+## 非目标（何时不该用 Spawn）
+
+Spawn 面向需要确定性落地门禁与防崩溃舰队状态的多 Agent 工程团队。如果您的诉求如下，**不建议使用 Spawn**：
+
+- **单机单轮对话助手或 IDE Copilot 壳**：若只在本地跑一个交互式终端会话，直接使用 `claude`、`codex` 或 `gemini` 更轻便。
+- **零数据库轻量脚本工具**：Spawn 依赖 PostgreSQL 16+ 承载只追加事件日志、命令队列与 `RefLedger`，不提供 SQLite 或纯内存回退模式。
+- **托管式 SaaS 或主观打分榜**：控制面与只出站 `spawn-node` 节点全部运行在自有宿主机；合入裁决严格依赖确定性构建、静态棘轮、沙箱对抗不变量与交错 `paired_ab` 基准，而非主观 LLM 打分。
+- **跨 SVN/Mercurial/Perforce 的通用 VCS 抽象层**：D6 为内容寻址存储，仅在 Git 与 Graft 边界保持 100% 双向兼容。
 
 ## 链式验证体系与实测基准
 
@@ -132,7 +151,7 @@ D6 在语义与对象边界上**与 Git 完全一致**，既可无缝衔接现�
 | PostgreSQL | 16+ | 事件日志、命令队列、`RefLedger`、视图 |
 | git | 2.43+（启动时检查） | Git 边界投影、外部镜像、落地提交 |
 | Claude Code | 当前版本 | 默认引擎 |
-| `agy`、`codex`、`bwrap` | 可选 | 备选引擎与沙箱视图 |
+| `agy`、`codex`、`gemini`、`bwrap` | 可选 | 备选引擎与沙箱视图 |
 
 ## 安装
 
@@ -142,6 +161,27 @@ cargo install --path crates/spawn-hc    # spawn-hc，安装在 spawn 同目录
 ```
 
 ## 快速开始
+
+### 零密钥本地体验（无需 LLM API Key）
+
+只需本地 **PostgreSQL 16+**（已预建 `spawn` 角色与数据库）加 **Node.js + pnpm**（一次性编译前端资源）即可完整体验数据库初始化、宿主机体检、CLI 状态视图与实时 Web 控制台——回环地址无需任何 LLM API Key、远端节点或 `SPAWN_SERVE_TOKEN`：
+
+```bash
+# 1. 指向本地 PostgreSQL 16+ 数据库（必须带密码，受限角色密码由其派生）
+export SPAWN_DATABASE_URL=postgres://spawn:demo_local_pass@127.0.0.1:5432/spawn
+
+# 2. 初始化事件日志与 mission 表结构、探测宿主机能力、查看实时状态
+spawn init-db
+spawn doctor
+spawn status
+
+# 3. 编译一次前端静态资源并在回环地址启动本地控制台
+(cd web && pnpm install --frozen-lockfile && pnpm build)
+spawn serve --address 127.0.0.1:8787 --web web/dist
+# 在浏览器打开 http://127.0.0.1:8787/#/fleet
+```
+
+### 启动首个 Agent
 
 ```bash
 # 必须带密码：受限登录的密码由它派生。
@@ -172,7 +212,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | `SPAWN_DATABASE_URL` | 必填 | PostgreSQL 连接串 |
 | `SPAWN_GIT_REPO` | 必填 | 不属于任何 mission 的 agent 用的裸仓库 |
 | `SPAWN_WORKSPACE_ROOT` | 必填 | 工作区根目录（`--root` 覆盖） |
-| `SPAWN_ENGINES` | `claude` | 启用的引擎列表（逗号分隔）；已注册驱动为 `claude`（默认）、`agy` 与 `codex`（`crates/spawn-core/src/driver_codex.rs`） |
+| `SPAWN_ENGINES` | `claude` | 启用的引擎列表（逗号分隔）；已注册驱动为 `claude`（默认）、`agy`、`codex` 与 `gemini`（`crates/spawn-core/src/driver.rs`） |
 | `SPAWN_AGY_MODEL` | 不设 | agy 的模型；不设时拒绝启动 agy |
 | `SPAWN_ENGINE_VIEW` | `required` | 沙箱策略：`required`、`container` 或 `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `d6` | 仅接受 `d6`（或未设/空串）；已退役值（`git`、`auto`、`cow`、`overlay`、`d6-shadow`）fail-closed 拒绝 |

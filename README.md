@@ -8,11 +8,21 @@
 
 <div align="center">
 
-Autonomous coding agents backed by a **chained verification harness**, a **pure-Rust Git-compatible content-addressed code manager (D6)**, and **one crash-safe PostgreSQL event log**.
+Autonomous coding agents backed by a **chained verification harness** (`100% → 0%` false-accept rate on 12 adversarial mutants; `64.9%` (`74/114` substantive deliveries) pre-`main` defect interception across `302` prod `task.gated` runs), a **pure-Rust Git-compatible content-addressed code manager (D6)** (`O(1)` workspace forks, zero `git` subprocesses), and **one crash-safe PostgreSQL event log**.
 
-English · [简体中文](./README.zh-CN.md) · [Verify Benchmarks](./evals/verify-bench/REPORT.md) · [Design Manual (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [Ops](./docs/ops.md) · [Quick start](#quick-start)
+English · [简体中文](./README.zh-CN.md) · [Verify Benchmarks](./evals/verify-bench/REPORT.md) · [Design Manual (SSOT)](./docs/SPAWN-MANUAL.tree.md) · [API](./docs/api.md) · [Ops](./docs/ops.md) · [Zero-key tryout](#zero-key-local-tryout-no-llm-api-key)
 
 </div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/spawn-ui-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/spawn-ui-light.png">
+    <img alt="Spawn Cockpit UI (Desktop — adapts to dark/light mode)" src="./docs/assets/spawn-ui-dark.png" width="710">
+  </picture>
+  &nbsp;
+  <img alt="Spawn Cockpit UI (Mobile 390×844)" src="./docs/assets/spawn-ui-mobile.png" width="185">
+</p>
 
 Spawn runs fleets of coding agents (`claude`, `codex`, `agy`, `gemini`) inside isolated **D6 workspaces** and records every transcript, terminal screen, contract, gate verdict, and landing in a single PostgreSQL event log. Any control-plane process can crash and rebuild its full view without losing state, and nothing reaches `main` without passing Spawn's deterministic verification chain.
 
@@ -27,6 +37,15 @@ Spawn solves all three at the systems layer:
 | **Chained & Cascaded Verification** (`spawn-gate v0.3.0` + `verify-chain`) | Ad-hoc binary smoke tests | 4-layer orthogonal gate (`L1` LOC/hygiene → `L1.5` static ADT/bloat ratchets → `L2` adversarial invariants in `bwrap`+PG16 → `L2.5` interleaved `paired_ab`) + `ProgressDelta` rework gradients + Ed25519/Merkle proof chains ([Report](./evals/verify-bench/REPORT.md)) |
 | **D6 Content-Addressed Code Manager** (`crates/spawn-cas` + `D6Workspace` + `GraftPrimary`) | Per-agent `.git` checkouts & pack bloat | Pure-Rust (`#![forbid(unsafe_code)]`) SHA-256 Merkle trees, zero `git` subprocesses in the workspace path, `O(1)` branch forks, `FICLONE` COW reflinks, FastCDC large-file chunking, bounded `tmpfs` L1, **100% bijective Git border**, and drop-in Git upstream replacement ([`docs/storage.md`](./docs/storage.md#d6-cas-v1)) |
 | **Crash-Safe Event Log & Isomorphic Fleet** (`spawn-postgres` + `spawn-hc` + `spawn-node`) | Fragile in-memory orchestrators | Single PostgreSQL truth (`spawn_events`), credential-free Herdr PTY isolation (`spawn-hc`), outbound-only Go `spawn-node` workers, and cryptographic FeatureMap single truth ([`docs/SPAWN-MANUAL.tree.md`](./docs/SPAWN-MANUAL.tree.md)) |
+
+## Non-Goals
+
+Spawn is built for multi-agent engineering teams that need deterministic landing gates and crash-safe fleet state. Do **not** adopt Spawn if you want:
+
+- **A single-prompt IDE copilot or chat wrapper:** If you only run one interactive session on one laptop, use `claude`, `codex`, or `gemini` directly.
+- **A zero-database script runner:** Spawn requires PostgreSQL 16+ for its append-only event log, command queue, and `RefLedger`. There is no SQLite or in-memory fallback.
+- **A hosted SaaS or LLM-as-a-judge leaderboard:** You run the control plane and outbound `spawn-node` workers on your own hosts; landing decisions come from deterministic builds, static ratchets, sandbox invariants, and interleaved `paired_ab` benchmarks.
+- **A generic VCS abstraction over SVN/Mercurial/Perforce:** D6 is content-addressed and 100% bijective at the Git / Graft boundary only.
 
 ## Chained Verification Harness & Empirical Benchmarks
 
@@ -132,7 +151,7 @@ The standalone repositories have no path/git Cargo dependency or submodule edge 
 | PostgreSQL | 16+ | Event log, command queue, `RefLedger`, views |
 | git | 2.43+ (checked at start) | Git border projection, external mirrors, landings |
 | Claude Code | current | Default engine |
-| `agy`, `codex`, `bwrap` | optional | Alternative engines and sandbox view |
+| `agy`, `codex`, `gemini`, `bwrap` | optional | Alternative engines and sandbox view |
 
 ## Install
 
@@ -142,6 +161,27 @@ cargo install --path crates/spawn-hc    # spawn-hc, installed beside spawn
 ```
 
 ## Quick Start
+
+### Zero-Key Local Tryout (No LLM API Key)
+
+You can inspect the schema, host diagnostics, CLI status, and live Web UI locally with a local **PostgreSQL 16+** instance (with a pre-created `spawn` role and database) plus **Node.js + pnpm** to build the Web UI once — no LLM API keys, no remote nodes, and no `SPAWN_SERVE_TOKEN` required on loopback:
+
+```bash
+# 1. Point at a local PostgreSQL 16+ database (password required for derived restricted roles)
+export SPAWN_DATABASE_URL=postgres://spawn:demo_local_pass@127.0.0.1:5432/spawn
+
+# 2. Install the event-log & mission schema, probe host capabilities, and inspect live status
+spawn init-db
+spawn doctor
+spawn status
+
+# 3. Build the Web UI once and launch the local dashboard on loopback
+(cd web && pnpm install --frozen-lockfile && pnpm build)
+spawn serve --address 127.0.0.1:8787 --web web/dist
+# Open http://127.0.0.1:8787/#/fleet in your browser
+```
+
+### Run Your First Agent
 
 ```bash
 # The password is required: restricted logins derive theirs from it.
@@ -172,7 +212,7 @@ Configuration is environment first. A `spawn.toml` can supply the same settings:
 | `SPAWN_DATABASE_URL` | required | PostgreSQL connection string |
 | `SPAWN_GIT_REPO` | required | Bare repository for agents no mission owns |
 | `SPAWN_WORKSPACE_ROOT` | required | Root for workspaces (`--root` overrides) |
-| `SPAWN_ENGINES` | `claude` | Enabled engines (comma-separated); registered drivers are `claude` (default), `agy`, and `codex` (`crates/spawn-core/src/driver_codex.rs`) |
+| `SPAWN_ENGINES` | `claude` | Enabled engines (comma-separated); registered drivers are `claude` (default), `agy`, `codex`, and `gemini` (`crates/spawn-core/src/driver.rs`) |
 | `SPAWN_AGY_MODEL` | unset | Model for agy; a start of agy is refused without it |
 | `SPAWN_ENGINE_VIEW` | `required` | Sandbox policy: `required`, `container` or `off` |
 | `SPAWN_WORKSPACE_BACKEND` | `d6` | `d6` (or unset/empty) only; retired values (`git`, `auto`, `cow`, `overlay`, `d6-shadow`) fail closed |
