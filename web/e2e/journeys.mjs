@@ -1063,6 +1063,46 @@ const ALL_PRIMARY_ROUTES = [
 ];
 const ZH_RAW_LEAKS = /疑似|\b(Show the whole |Could not read the |agents running|events \/ min|git-tracked|Suppressed within cycle)\b/;
 
+for (const vp of [VIEWPORTS.desktop, VIEWPORTS.mobile]) {
+  describe(`${vp.name} ${vp.width}×${vp.height}`, { skip: chrome ? false : "no Chrome or Chromium on this host" }, () => {
+    test("J-UI-13 Cost 4-tier/node_usage and Subscriptions split future resets render accurately", async () => {
+      await journey("J-UI-13", vp, "remote-operator", "#/cost", async (page) => {
+        await page.waitForElement('[data-testid="cost-billing-tiers"]');
+        await page.waitForElement('[data-testid="cost-node-usage"]');
+        const costText = await bodyText(page);
+        for (const chip of ["reported", "stale", "no_collector", "unreachable"]) {
+          assert.ok(await page.exists(`[data-node-status="${chip}"]`), `${vp.name} #/cost missing status chip ${chip}`);
+        }
+        assert.ok(await page.exists('[data-testid="cost-node-usage"] [data-cost-unpriced]'), `${vp.name} #/cost missing unpriced mark on node_usage`);
+        assert.ok(costText.includes("deepseek-v4p1-flash-1214-ultrafast"), `${vp.name} #/cost missing normalized model`);
+        assert.ok(costText.includes("Owner"), `${vp.name} #/cost missing owner cash estimate`);
+        await assertNoOverflow(page, `${vp.name} #/cost`);
+        assert.deepEqual(page.errors, [], `${vp.name} #/cost console errors`);
+
+        await setHash(page, "#/settings/subscriptions");
+        await page.waitForElement('[data-testid="subscriptions-frontier-grid"]');
+        await page.waitForElement('[data-testid="subscriptions-other-grid"]');
+        const subText = await bodyText(page);
+        assert.ok(!/重置 刚刚|resets just now/.test(subText), `${vp.name} #/settings/subscriptions showed resets just now for future reset`);
+        assert.ok(/小时后|in \d+h/.test(subText), `${vp.name} #/settings/subscriptions missing 5h future countdown`);
+        assert.ok(/天后|in \d+d/.test(subText), `${vp.name} #/settings/subscriptions missing weekly future countdown`);
+        assert.ok(subText.includes("节点采集流量") || subText.includes("Fleet node usage"), `${vp.name} #/settings/subscriptions missing fleet node usage traffic`);
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="subscriptions-ops-details"]');
+          if (el) el.open = true;
+        });
+        await sleep(150);
+        const opsText = await page.evaluate(() => document.querySelector('[data-testid="subscriptions-ops-details"]')?.innerText ?? "");
+        assert.ok(!/重置 刚刚|resets just now/.test(opsText), `${vp.name} local_quotas showed resets just now`);
+        assert.ok(/5h\s+85%.*(?:小时后|in \d+h)/.test(opsText), `${vp.name} local_quotas missing 5h future reset`);
+        assert.ok(/(?:周|wk)\s+72%.*(?:天后|in \d+d)/.test(opsText), `${vp.name} local_quotas missing weekly future reset`);
+        await assertNoOverflow(page, `${vp.name} #/settings/subscriptions`);
+        assert.deepEqual(page.errors, [], `${vp.name} #/settings/subscriptions console errors`);
+      });
+    });
+  });
+}
+
 for (const vp of [VIEWPORTS.tablet, VIEWPORTS.narrow]) {
   describe(`${vp.name} ${vp.width}×${vp.height}`, { skip: chrome ? false : "no Chrome or Chromium on this host" }, () => {
     test("J-UI-11 Full 16-route layout, card containment, and zh-i18n sweep", async () => {

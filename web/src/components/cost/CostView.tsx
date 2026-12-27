@@ -254,9 +254,16 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                 icon={<CircleDollarSign size={14} />}
                 title={t("四态分账（现金 vs 零售等值 vs 免费 vs 外部）", "4-tier billing split")}
                 meta={
-                  <span className="tnum text-caption text-muted-foreground">
-                    {t("Owner 现金估算 ", "Owner cash est ")}
-                    <strong className="text-foreground">{formatUsd(data.billing_tiers.owner_cash_estimated_usd)}</strong>
+                  <span className="tnum flex flex-wrap items-center gap-2 text-caption text-muted-foreground">
+                    {missionId !== null && (
+                      <span className="rounded bg-info-tint px-1.5 py-0.5 text-micro font-medium text-info">
+                        {t("仅本项目", "Mission only")}
+                      </span>
+                    )}
+                    <span>
+                      {t("Owner 现金估算 ", "Owner cash est ")}
+                      <strong className="text-foreground">{formatUsd(data.billing_tiers.owner_cash_estimated_usd)}</strong>
+                    </span>
                   </span>
                 }
               />
@@ -279,8 +286,15 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                 icon={<CircleDollarSign size={14} />}
                 title={`${t("节点本机用量覆盖", "Fleet node usage ingest")} · ${formatTokens(data.node_usage.total.tokens.input + data.node_usage.total.tokens.output + data.node_usage.total.tokens.cache_write + data.node_usage.total.tokens.cache_read)} tok`}
                 meta={
-                  <span className="tnum text-caption text-faint-foreground">
-                    {t(`${data.node_usage.by_node.length} 台活跃节点`, `${data.node_usage.by_node.length} active nodes`)}
+                  <span className="tnum flex flex-wrap items-center gap-2 text-caption text-faint-foreground">
+                    {data.node_usage.total.unpriced_tokens > 0 && (
+                      <UnpricedMark
+                        text={unpricedShort(data.node_usage.total.unpriced_tokens, locale) ?? ""}
+                      />
+                    )}
+                    <span>
+                      {t(`${data.node_usage.by_node.length} 台活跃节点`, `${data.node_usage.by_node.length} active nodes`)}
+                    </span>
                   </span>
                 }
               />
@@ -292,6 +306,8 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                     {data.node_usage.by_node.map((n) => (
                       <span
                         key={n.node}
+                        data-node-status={n.status}
+                        title={`${n.messages} msgs${n.sources.length ? ` · ${n.sources.join(", ")}` : ""}`}
                         className={cx(
                           "tnum inline-flex items-center gap-1.5 rounded-chip border border-surface-border px-2.5 py-1 text-micro",
                           n.status === "reported"
@@ -315,10 +331,17 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                         <span className="min-w-0 truncate font-mono text-muted-foreground">
                           {m.source} · {m.model}
                         </span>
-                        <span className="tnum shrink-0 text-micro text-foreground">
-                          {formatTokens(m.tokens.input + m.tokens.output + m.tokens.cache_write + m.tokens.cache_read)} tok
-                          {" · "}
-                          {m.usd === null ? unpricedWord(locale) : formatUsd(m.usd)}
+                        <span className="tnum flex shrink-0 items-center gap-1.5 text-micro text-foreground">
+                          <span>
+                            {formatTokens(m.tokens.input + m.tokens.output + m.tokens.cache_write + m.tokens.cache_read)} tok
+                            {" · "}
+                            {m.usd === null ? unpricedWord(locale) : formatUsd(m.usd)}
+                          </span>
+                          {m.usd !== null && m.unpriced_tokens > 0 && (
+                            <UnpricedMark
+                              text={unpricedShort(m.unpriced_tokens, locale) ?? ""}
+                            />
+                          )}
                         </span>
                       </li>
                     ))}

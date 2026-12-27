@@ -97,9 +97,12 @@ export function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
 }
 
-export function Card(p: { className?: string; children: ReactNode }) {
+export function Card(p: { className?: string; "data-testid"?: string; children: ReactNode }) {
   return (
-    <section className={cx("min-w-0 rounded-card bg-surface shadow-card", p.className)}>
+    <section
+      data-testid={p["data-testid"]}
+      className={cx("min-w-0 rounded-card bg-surface shadow-card", p.className)}
+    >
       {p.children}
     </section>
   );

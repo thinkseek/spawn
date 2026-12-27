@@ -16,15 +16,21 @@ const validTs = (ms: number | null | undefined): ms is number =>
 export function relativeTime(ms: number | null | undefined, locale: Locale = "en", now = Date.now()): string {
   if (!validTs(ms)) return "—";
   const zh = locale === "zh";
-  const seconds = Math.floor(Math.max(0, now - ms) / 1000);
+  const delta = now - ms;
+  const future = delta < -999;
+  const seconds = Math.floor(Math.abs(delta) / 1000);
   if (seconds < 1) return zh ? "刚刚" : "just now";
-  if (seconds < 60) return zh ? `${seconds}秒前` : `${seconds}s ago`;
+  const fmt = (n: number, zhUnit: string, enUnit: string) =>
+    future
+      ? (zh ? `${n}${zhUnit}后` : `in ${n}${enUnit}`)
+      : (zh ? `${n}${zhUnit}前` : `${n}${enUnit} ago`);
+  if (seconds < 60) return fmt(seconds, "秒", "s");
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return zh ? `${minutes}分钟前` : `${minutes}m ago`;
+  if (minutes < 60) return fmt(minutes, "分钟", "m");
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return zh ? `${hours}小时前` : `${hours}h ago`;
+  if (hours < 24) return fmt(hours, "小时", "h");
   const days = Math.floor(hours / 24);
-  return zh ? `${days}天前` : `${days}d ago`;
+  return fmt(days, "天", "d");
 }
 
 export function sinceText(ms: number | null | undefined, locale: Locale = "en"): string {

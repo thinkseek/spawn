@@ -344,8 +344,16 @@ const SESSIONS: &str = concat!(
 
 const NODE_USAGE: &str = r#"
 with rows as materialized (
-    select node, source, model, messages, input_tokens, output_tokens,
-           cache_write_tokens, cache_read_tokens, usd, recorded_at_ms,
+    select node, source,
+           case
+               when lower(btrim(model)) ~ '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/(deepseek|glm-|coze-|qwen|kimi)'
+                 then regexp_replace(lower(btrim(model)), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/', '')
+               when lower(btrim(model)) ~ '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/.+'
+                 then regexp_replace(lower(btrim(model)), '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', '')
+               else lower(btrim(model))
+           end as model,
+           messages, input_tokens, output_tokens,
+           cache_write_tokens, cache_read_tokens, usd,
            (input_tokens::numeric + output_tokens::numeric + cache_write_tokens::numeric + cache_read_tokens::numeric) as total
       from spawn_node_usage_buckets
      where bucket_ms >= ($1::bigint - ($1::bigint % 3600000))
@@ -361,7 +369,6 @@ node_agg as (
                'cache_write', coalesce(sum(cache_write_tokens), 0),
                'cache_read', coalesce(sum(cache_read_tokens), 0)
            ) as tokens,
-           max(recorded_at_ms) as last_recorded_at_ms,
            coalesce(jsonb_agg(distinct source order by source), '[]'::jsonb) as sources
       from rows group by node
 ),
@@ -727,7 +734,8 @@ impl PostgresStore {
         pub fn cost_sessions(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
             query_json(SESSIONS, &since_ms, &until_ms)
         }
-        /// Hourly node-side local token usage buckets and fleet ingest status for `[since_ms, until_ms)`.
+        /// Hourly node-side local token usage buckets and fleet ingest status for
+        /// `[floor_hour(since_ms), until_ms)` (includes the full UTC hour containing `since_ms`).
         pub fn cost_node_usage(&self, since_ms: i64, until_ms: i64, now_ms: i64) -> Result<Value, StoreError> {
             query_json(NODE_USAGE, &since_ms, &until_ms, &now_ms)
         }

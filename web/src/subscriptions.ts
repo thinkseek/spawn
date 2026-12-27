@@ -312,6 +312,7 @@ export interface SubscriptionTraffic {
   output_tokens: number;
   cache_tokens: number;
   sessions_tokens: number;
+  node_usage_tokens: number;
   usd: number;
   models: TrafficRow[];
 }
@@ -336,6 +337,7 @@ export function normalizeSubscriptionTraffic(raw: unknown): SubscriptionTraffic 
   const total = readObject(root.total);
   const tot = readTokenSum(total.tokens);
   const sess = readTokenSum(readObject(readObject(root.sessions).total).tokens);
+  const nu = readTokenSum(readObject(readObject(root.node_usage).total).tokens);
   const models: TrafficRow[] = [];
   if (Array.isArray(root.models)) {
     for (const item of root.models) {
@@ -359,6 +361,7 @@ export function normalizeSubscriptionTraffic(raw: unknown): SubscriptionTraffic 
     output_tokens: tot.output,
     cache_tokens: tot.cache_read + tot.cache_write,
     sessions_tokens: sess.total_tokens,
+    node_usage_tokens: nu.total_tokens,
     usd: typeof total.usd === "number" && Number.isFinite(total.usd) ? total.usd : 0,
     models: models.slice(0, 8),
   };
