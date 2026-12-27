@@ -793,7 +793,8 @@ fn revalidate_before_outbound(
     store: &PostgresStore,
     admitted: &AdmittedDispatch,
 ) -> Result<(), String> {
-    let mut ctx = resolve_context(store, &admitted.req, true)?;
+    let mut ctx = resolve_context(store, &admitted.req, true)
+        .inspect_err(|_| cancel_before_outbound(store, admitted))?;
     if let Some(g) = ctx.grant.as_mut() {
         g.uses_consumed = g.uses_consumed.saturating_sub(1);
     }
@@ -844,29 +845,22 @@ where
     F: FnOnce(&AdmittedDispatch) -> Result<OutboundOutcome<T>, String>,
 {
     revalidate_before_outbound(store, admitted)?;
-    if let Some(res_id) = admitted.reservation_id.as_deref() {
-        if let OutboundMarkOutcome::Blocked { code, reason, .. } = store
+    let blocked = if let Some(res_id) = admitted.reservation_id.as_deref() {
+        match store
             .budget_mark_outbound(res_id)
+            .inspect_err(|_| cancel_before_outbound(store, admitted))
             .map_err(|e| format!("mark outbound {res_id}: {e}"))?
         {
-            let policy_json = serde_json::to_value(&admitted.effective_policy).unwrap_or(json!({}));
-            record_pre_outbound_block(
-                store,
-                admitted,
-                "deny",
-                &code,
-                &reason,
-                policy_json,
-                "mark_outbound",
-            );
-            return Err(format!("outbound blocked ({code}): {reason}"));
+            OutboundMarkOutcome::Blocked { code, reason, .. } => Some((code, reason)),
+            OutboundMarkOutcome::Ready { .. } => None,
         }
     } else {
         let token = admitted.fence_claim_token.as_deref().unwrap_or("");
         let fence = store
             .dispatch_fence_mark_outbound(&admitted.req.idempotency_key, token)
+            .inspect_err(|_| cancel_before_outbound(store, admitted))
             .map_err(|e| format!("mark dispatch fence outbound: {e}"))?;
-        if !fence.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        (!fence.get("ok").and_then(Value::as_bool).unwrap_or(false)).then(|| {
             let code = fence
                 .get("code")
                 .and_then(Value::as_str)
@@ -878,18 +872,21 @@ where
                     .and_then(Value::as_str)
                     .unwrap_or("outbound blocked"),
             );
-            let policy_json = serde_json::to_value(&admitted.effective_policy).unwrap_or(json!({}));
-            record_pre_outbound_block(
-                store,
-                admitted,
-                "deny",
-                &code,
-                &reason,
-                policy_json,
-                "mark_outbound",
-            );
-            return Err(format!("outbound blocked ({code}): {reason}"));
-        }
+            (code, reason)
+        })
+    };
+    if let Some((code, reason)) = blocked {
+        let policy_json = serde_json::to_value(&admitted.effective_policy).unwrap_or(json!({}));
+        record_pre_outbound_block(
+            store,
+            admitted,
+            "deny",
+            &code,
+            &reason,
+            policy_json,
+            "mark_outbound",
+        );
+        return Err(format!("outbound blocked ({code}): {reason}"));
     }
     let mark_timeout = || {
         if let Some(res_id) = admitted.reservation_id.as_deref() {

@@ -1714,3 +1714,130 @@ fn paid_owner_audit_failure_cancels_its_own_reservation() {
     assert_eq!(state, "cancelled_before_outbound");
     assert_eq!(uses, 0);
 }
+
+fn assert_paused_revalidation_err(
+    db: &mut postgres::Client,
+    store: &PostgresStore,
+    admitted: &super::AdmittedDispatch,
+) {
+    db.batch_execute(
+        "alter table spawn_dispatch_policies rename to spawn_dispatch_policies_paused;",
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let err = execute_outbound_guarded(store, admitted, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .unwrap_err();
+    db.batch_execute(
+        "alter table spawn_dispatch_policies_paused rename to spawn_dispatch_policies;",
+    )
+    .unwrap();
+    assert!(err.contains("read dispatch policies"), "{err}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn revalidation_read_error_releases_owners_fence_and_preserves_concurrent_owners() {
+    let schema = TestSchema::new("reval_read_err_cleanup");
+    let store = schema.store();
+    let (acct, grant, sub_acct) = (
+        "acct_reval_read_err",
+        "grant_reval_read_err",
+        "acct_reval_sub_err",
+    );
+    let mission = setup_env(&store, "/tmp/repo-reval-read-err", acct, grant, 5, true);
+    upsert_subscription_account(&store, sub_acct, "anthropic:keep:sim-reval-err");
+    let mut db = postgres::Client::connect(&schema_url(&schema), postgres::NoTls).unwrap();
+
+    // 1. Owner subscription revalidation read error releases its own fence for retry.
+    let key_owner = "reval-err-owner-sub";
+    let req_owner = subscription_request(mission, 707, sub_acct, key_owner);
+    let AdmissionGateOutcome::Admitted(sub_owner) = admit_dispatch(&store, &req_owner).unwrap()
+    else {
+        panic!("sub owner admitted");
+    };
+    assert_paused_revalidation_err(&mut db, &store, &sub_owner);
+    assert_eq!(fence_state(&schema, key_owner), "cancelled_before_outbound");
+    let AdmissionGateOutcome::Admitted(sub_retry) = admit_dispatch(&store, &req_owner).unwrap()
+    else {
+        panic!("sub retry admitted");
+    };
+    execute_outbound_guarded(&store, &sub_retry, |_| Ok(outbound_completed()))
+        .expect("retry after revalidation read error succeeds without fence_claim_mismatch");
+    assert_eq!(fence_state(&schema, key_owner), "outbound");
+
+    // 2. Concurrent non-owner subscription replay read error preserves owner's fence.
+    let key_sub_replay = "reval-err-replay-sub";
+    let req_sub_replay = subscription_request(mission, 708, sub_acct, key_sub_replay);
+    let AdmissionGateOutcome::Admitted(first_sub) =
+        admit_dispatch(&store, &req_sub_replay).unwrap()
+    else {
+        panic!("first sub owner admitted");
+    };
+    let AdmissionGateOutcome::Admitted(second_sub) =
+        admit_dispatch(&store, &req_sub_replay).unwrap()
+    else {
+        panic!("second sub replay admitted");
+    };
+    assert_paused_revalidation_err(&mut db, &store, &second_sub);
+    assert_eq!(fence_state(&schema, key_sub_replay), "admitted");
+    execute_outbound_guarded(&store, &first_sub, |_| Ok(outbound_completed()))
+        .expect("first sub owner outbound succeeds");
+    assert_eq!(fence_state(&schema, key_sub_replay), "outbound");
+
+    // 3. Concurrent non-owner paid replay read error preserves owner's reservation.
+    let req_paid = paid_request(
+        mission,
+        709,
+        acct,
+        "claude-sonnet-4-6",
+        Some(grant),
+        DispatchEntry::Initial {},
+        "reval-err-replay-paid",
+    );
+    let AdmissionGateOutcome::Admitted(paid_owner) = admit_dispatch(&store, &req_paid).unwrap()
+    else {
+        panic!("paid owner admitted");
+    };
+    let res_id = paid_owner
+        .reservation_id
+        .clone()
+        .expect("owner reservation");
+    assert!(paid_owner.owns_reservation);
+    let AdmissionGateOutcome::Admitted(paid_replay) = admit_dispatch(&store, &req_paid).unwrap()
+    else {
+        panic!("paid replay admitted");
+    };
+    assert!(!paid_replay.owns_reservation);
+    assert_paused_revalidation_err(&mut db, &store, &paid_replay);
+    let row = db
+        .query_one(
+            "select r.state, g.uses_consumed from spawn_budget_reservations r \
+             join spawn_dispatch_grants g on g.grant_id = r.grant_id where r.reservation_id = $1",
+            &[&res_id],
+        )
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, String>(0).as_str(), row.get::<_, i32>(1)),
+        ("reserved", 1)
+    );
+    execute_outbound_guarded(&store, &paid_owner, |_| {
+        Ok(OutboundOutcome::Completed {
+            output: (),
+            receipt_id: Some("rcpt-reval-owner".into()),
+            actual_micro_usd: Some(220_000),
+        })
+    })
+    .expect("paid owner succeeds and settles");
+    let final_state: String = db
+        .query_one(
+            "select state from spawn_budget_reservations where reservation_id = $1",
+            &[&res_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(final_state, "settled");
+}
