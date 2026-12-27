@@ -40,6 +40,7 @@
     { "method": "GET", "pattern": "/api/verifications", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/nodes", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/grading", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
+    { "method": "POST", "pattern": "/api/grading/ui-eval", "pool": "writes", "pg_role": "spawn_human", "idempotency_key": true },
     { "method": "GET", "pattern": "/api/capabilities", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/features", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/features/coverage", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },

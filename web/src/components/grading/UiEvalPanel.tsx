@@ -1,0 +1,70 @@
+// Cross-project Web & UI evaluation panel: five sites, zero-based anti-inflation
+// ratchet. L1 is only Pass/Warn/Veto counts — never a fabricated "100".
+import { AlertTriangle, Gauge } from "lucide-react";
+import type { UiEvalGradeKind, UiEvalProject, UiEvalSnapshot } from "../../grading.ts";
+import { Badge } from "../ui/badge";
+import { Card, CardHeader, useLocale } from "../ui";
+
+const GRADE_TONE: Record<UiEvalGradeKind, "danger" | "warning" | "info" | "success" | "purple"> = { L0_Broken: "danger", L1_Functional: "warning", L2_Clear: "info", L3_Crafted: "success", L4_Signature: "purple" };
+const GRADE_COPY: Record<UiEvalGradeKind, [string, string]> = { L0_Broken: ["L0 破损", "L0 Broken"], L1_Functional: ["L1 可用", "L1 Functional"], L2_Clear: ["L2 清晰", "L2 Clear"], L3_Crafted: ["L3 精修", "L3 Crafted"], L4_Signature: ["L4 签名级", "L4 Signature"] };
+const AXES: Array<[keyof UiEvalProject["axes"], string, string]> = [["hierarchy_signal", "层级", "Hierarchy"], ["rhythm_optical", "节奏", "Rhythm"], ["feel_ergonomics", "手感", "Feel"], ["type_surface", "排版", "Type"], ["mobile_resilience", "移动", "Mobile"], ["benchmark_fit", "标杆", "Benchmark"]];
+const capTone = (c: number): "danger" | "warning" | "info" | "neutral" =>
+  c <= 49 ? "danger" : c <= 69 ? "warning" : c <= 74 ? "info" : "neutral";
+
+function SiteCard({ p }: { p: UiEvalProject }) {
+  const { locale, t } = useLocale();
+  const v = p.l1_verdict;
+  return (
+    <article data-ui-eval-project={p.project} className="flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-page-canvas p-3">
+      <div className="flex min-w-0 items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h4 className="truncate text-label font-semibold text-foreground" title={`${p.project}${p.evaluated_commit ? ` · ${p.evaluated_commit.slice(0, 12)}` : ""}`}>{p.project}</h4>
+          {p.target_url && (/^https?:\/\//i.test(p.target_url)
+            ? <a href={p.target_url} target="_blank" rel="noreferrer" className="block truncate text-micro text-info hover:underline" title={p.target_url}>{p.target_url.replace(/^https?:\/\//, "")}</a>
+            : <span className="block truncate text-micro text-muted-foreground" title={p.target_url}>{p.target_url}</span>)}
+        </div>
+        <Badge tone={GRADE_TONE[p.grade]}>{t(...GRADE_COPY[p.grade])}</Badge>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="tnum font-mono text-2xl font-semibold text-foreground">{p.score}<span className="text-micro font-normal text-faint-foreground">/100</span></span>
+        <Badge tone={capTone(p.ceiling_cap)} title={p.ceiling_reason}>{t(`封顶 ≤${p.ceiling_cap}`, `cap ≤${p.ceiling_cap}`)}</Badge>
+        <span className="tnum text-micro text-faint-foreground">{t(`${p.views_checked} 视口`, `${p.views_checked} views`)}</span>
+        <Badge tone="success">PASS {p.l1_counts.pass}</Badge><Badge tone="warning">WARN {p.l1_counts.warn}</Badge><Badge tone="danger">VETO {p.l1_counts.veto}</Badge>
+        {v.kind === "Warn" && <span className="text-micro text-warning">{t(`${v.count} 项缺陷`, `${v.count} findings`)}</span>}
+        {v.kind === "Veto" && <span className="inline-flex min-w-0 items-center gap-1 text-micro text-danger" title={`${v.redline} · ${v.view}`}><AlertTriangle size={11} aria-hidden="true" /><span className="truncate">{t("一票否决", "Veto")}: {v.redline || v.view}</span></span>}
+      </div>
+      {p.ceiling_reason && <p className="truncate text-micro text-muted-foreground" title={p.ceiling_reason}>{p.ceiling_reason}</p>}
+      <div className="grid grid-cols-6 gap-1" aria-label={t("六轴零基评分（0–5）", "Six zero-based axes (0–5)")}>
+        {AXES.map(([key, zh, en]) => (
+          <div key={key} className="flex flex-col items-center gap-0.5" title={`${locale === "zh" ? zh : en} ${p.axes[key]}/5`}>
+            <span className="h-1 w-full overflow-hidden rounded-full bg-inset"><span className="block h-full rounded-full bg-info" style={{ width: `${(p.axes[key] / 5) * 100}%` }} /></span><span className="tnum text-micro text-faint-foreground">{p.axes[key]}</span>
+          </div>
+        ))}
+      </div>
+      <p className="flex items-start gap-1 text-caption text-muted-foreground" title={p.top_bottleneck}><Gauge size={12} className="mt-0.5 shrink-0 text-warning" aria-hidden="true" /><span className="min-w-0 truncate">{p.top_bottleneck || t("未记录首要瓶颈", "No bottleneck recorded")}</span></p>
+      {p.next_upgrade && <p className="truncate text-micro text-faint-foreground" title={p.next_upgrade}>{p.next_upgrade}</p>}
+    </article>
+  );
+}
+
+export function UiEvalPanel({ snapshot }: { snapshot: UiEvalSnapshot | null }) {
+  const { locale, t } = useLocale();
+  const empty = !snapshot || snapshot.projects.length === 0;
+  const when = (ms: number) => ms ? new Date(ms).toLocaleString(locale === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
+  return (
+    <Card data-testid="ui-eval-panel">
+      <CardHeader icon={<Gauge size={14} />} title={t("跨项目 Web & UI 评估（5 站 · 零基反通胀）", "Cross-project Web & UI evaluation (5 sites · zero-based anti-inflation)")} meta={snapshot ? <span className="tnum min-w-0 truncate text-caption text-muted-foreground">{snapshot.evaluator_version} · {when(snapshot.generated_at_ms)}</span> : <span className="text-caption text-faint-foreground">{t("暂无报告", "No report")}</span>} />
+      <div className="p-3">
+        {empty ? (
+          <div className="flex flex-col items-center gap-1.5 rounded-card border border-dashed border-surface-border px-4 py-6 text-center">
+            <Gauge size={20} className="text-faint-foreground" aria-hidden="true" />
+            <p className="text-label font-medium text-foreground">{t("尚无跨项目 UI 评估快照", "No cross-project UI evaluation snapshot yet")}</p>
+            <p className="max-w-xl text-caption text-muted-foreground">{t("零基六轴分与纯 L1 门禁计数；配置 SPAWN_UI_EVAL_REPORT_PATH 或经 POST /api/grading/ui-eval 写入后显示。未评估站点不补造分数。", "Zero-based six-axis scores with pure L1 counts; set SPAWN_UI_EVAL_REPORT_PATH or POST /api/grading/ui-eval. Unassessed sites are never padded.")}</p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">{snapshot.projects.map((p) => <SiteCard key={p.project} p={p} />)}</div>
+        )}
+      </div>
+    </Card>
+  );
+}

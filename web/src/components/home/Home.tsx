@@ -1349,7 +1349,7 @@ export function AgentsNowCard(p: {
                 >
                   <span className="inline-flex min-w-0 items-center gap-2">
                     <PixelGridLoader tone={loaderTone} size="xs" />
-                    <span className="truncate text-label font-medium text-foreground">{homeAgentName(agent, locale)}</span>
+                    <span className="truncate text-label font-medium text-foreground" title={homeAgentName(agent, locale)}>{homeAgentName(agent, locale)}</span>
                   </span>
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span className="truncate text-caption text-muted-foreground" title={title}>{title}</span>

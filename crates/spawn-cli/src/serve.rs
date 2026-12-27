@@ -46,7 +46,10 @@ mod subscriptions;
 #[cfg(test)]
 mod support_tests;
 mod transport;
+mod ui_eval;
 mod workers;
+
+use ui_eval::respond_ingest as ui_eval_ingest;
 
 use auth_token::AuthPrincipal;
 use input_cache::{Freshness, TtlCache};
@@ -2208,6 +2211,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/push/settings"),
     ("POST", "/api/push/subscriptions"),
     ("POST", "/api/push/subscriptions/unregister"),
+    ("POST", "/api/grading/ui-eval"),
 ];
 
 const ALIASES: &[(&str, &str)] = &[
@@ -2460,10 +2464,10 @@ pub(in crate::serve) fn shared_answer(
     let freshness = Freshness::of(accepted);
     let stamp = || {
         let mark = serve_watermark(pool)?;
-        let anchors = if path == "/api/features" {
-            trust_anchors_mtime_ns()
-        } else {
-            0
+        let anchors = match path {
+            "/api/features" => trust_anchors_mtime_ns(),
+            "/api/grading" => ui_eval::report_mtime_ns(),
+            _ => 0,
         };
         Some(answers::stamp(path, &mark, now_ms(), anchors))
     };
@@ -2635,6 +2639,18 @@ fn dispatch_pattern_route(
                 push::unsubscribe(b, &access.identity_tag(), p)
             })
         }
+        "/api/grading/ui-eval" => finish(guarded, |r| {
+            respond_post(r, |req| {
+                authorize_mutation_request(req, access, shared, "a ui-eval report")?;
+                if !is_json(header(req, "Content-Type")) {
+                    return Err((
+                        415,
+                        "a ui-eval report requires Content-Type: application/json".into(),
+                    ));
+                }
+                ui_eval::ingest_request(req)
+            })
+        }),
         _ => Ok(Some(guarded)),
     }
 }
@@ -2661,6 +2677,9 @@ fn handle_api_request(
         && graft_monitor::has_valid_ingest_token(guarded.request())
     {
         return finish(guarded, graft_monitor::respond_ingest);
+    }
+    if ui_eval::token_ingest(path, guarded.request()) {
+        return finish(guarded, ui_eval_ingest);
     }
     let dom = shared.cookie_domain.as_deref();
     let access = match access(
@@ -2711,10 +2730,7 @@ fn handle_api_request(
         return respond_get_answer(guarded, shared, || hardware_or_delivery_answer(path, query));
     }
     if path == "/api/graft/monitor" {
-        if guarded.request().method() == &Method::Post {
-            return finish(guarded, graft_monitor::respond_ingest);
-        }
-        return respond_get_answer(guarded, shared, || graft_monitor::monitor_answer(query));
+        return graft_monitor::answer(guarded, query, shared);
     }
     if is_storage_read_route(path) {
         return finish(guarded, |r| respond_storage_read(r, path, query, shared));
@@ -4944,6 +4960,7 @@ fn grading() -> Result<Value, String> {
             &catalog, &nodes, &episodes, &prices, &friction, now,
         );
     }
+    payload["ui_eval"] = ui_eval::snapshot_json();
     Ok(payload)
 }
 

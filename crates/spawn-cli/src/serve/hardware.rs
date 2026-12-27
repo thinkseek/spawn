@@ -556,7 +556,7 @@ impl HardwareTelemetryStore {
     }
 }
 
-fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }

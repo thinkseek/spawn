@@ -52,6 +52,7 @@ import {
 import { SystemFrictionPanel } from "../scorecard/SystemFriction";
 import { hasSystemFriction } from "../../systemFriction.ts";
 import { EvaluatorOverview } from "./EvaluatorOverview";
+import { UiEvalPanel } from "./UiEvalPanel";
 
 const POLL_MS = 10_000;
 const EPISODE_PREVIEW = 5;
@@ -183,6 +184,7 @@ export function GradingView({
       ) : (
         <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
           <EvaluatorOverview catalog={data} />
+          <UiEvalPanel snapshot={data.uiEval} />
           {hasSystemFriction(data.systemFriction) && (
             <Card>
               <div className="px-4 py-3">

@@ -989,7 +989,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               data-effective-density={density}
               role="group"
               aria-label={t("密度切换", "Density switch")}
-              className="inline-flex h-7 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:h-10"
+              className="inline-flex min-h-7 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-11 max-sm:min-h-11"
             >
               {(
                 [
@@ -1007,7 +1007,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     aria-pressed={active}
                     onClick={() => p.onDensityModeChange(mode)}
                     className={cx(
-                      "inline-flex h-full items-center gap-1 rounded-[5px] px-2 font-medium transition-colors",
+                      "inline-flex h-full min-h-7 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-11 max-sm:min-h-11",
                       active
                         ? "bg-surface-selected text-foreground shadow-hairline"
                         : "text-muted-foreground hover:text-foreground",
