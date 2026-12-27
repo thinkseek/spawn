@@ -425,10 +425,7 @@ fn assemble_candidates(
     let mut candidates = Vec::new();
     for preset in catalog {
         let engine = preset.driver_id().driver;
-        let peer_evidence = peer_map
-            .get(&(preset.preset_id.clone(), difficulty))
-            .cloned()
-            .unwrap_or_default();
+        let peer_evidence = resolve_peer_evidence(peer_map, &preset.preset_id, difficulty);
         let base_billing = billing_for_preset(preset, prices, preset_pools);
         let cash_opp = per_pass_micro_usd(prices, &preset.model_label).unwrap_or(25_000);
         let quota_family = local_quota_family(engine, &preset.model_label);
@@ -772,7 +769,31 @@ fn per_pass_micro_usd(prices: &Prices, model_label: &str) -> Option<u64> {
     Some((usd * 1_000_000.0).round() as u64)
 }
 
-fn billing_for_preset(
+pub(super) fn resolve_peer_evidence(
+    peer_map: &BTreeMap<(String, TaskDifficulty), PeerTaskStats>,
+    preset_id: &str,
+    difficulty: TaskDifficulty,
+) -> PeerTaskStats {
+    let exact = peer_map
+        .get(&(preset_id.to_string(), difficulty))
+        .cloned()
+        .unwrap_or_default();
+    if exact.is_sufficient() {
+        return exact;
+    }
+    TaskDifficulty::ALL
+        .into_iter()
+        .filter(|d| d.rank() > difficulty.rank())
+        .find_map(|d| {
+            peer_map
+                .get(&(preset_id.to_string(), d))
+                .filter(|s| s.is_sufficient())
+                .cloned()
+        })
+        .unwrap_or(exact)
+}
+
+pub(super) fn billing_for_preset(
     preset: &GradedPreset,
     prices: &Prices,
     preset_pools: &BTreeMap<String, String>,
@@ -789,7 +810,7 @@ fn billing_for_preset(
         BillingSpec::Subscription {
             pool_id: format!("included:{}", preset.preset_id),
             unit_cost_units: 1,
-            base_opportunity_micro_usd: 25_000,
+            base_opportunity_micro_usd: 0,
         }
     } else {
         BillingSpec::PayPerUse {

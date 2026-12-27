@@ -680,15 +680,21 @@ pub fn aggregate_peer_evidence(
         judged: u32,
         first_pass: u32,
         timeouts: u32,
-        reworked: u64,
         infra: u32,
         rework_rounds: u64,
-        queue_sum: u64,
-        prep_sum: u64,
-        exec_sum: u64,
+        queue_samples: Vec<u64>,
+        prep_samples: Vec<u64>,
         exec_samples: Vec<u64>,
-        verify_sum: u64,
-        rework_secs_sum: u64,
+        verify_samples: Vec<u64>,
+        rework_samples: Vec<u64>,
+    }
+
+    fn pct(samples: &mut [u64], p: usize) -> u64 {
+        if samples.is_empty() {
+            return 0;
+        }
+        samples.sort_unstable();
+        samples[(samples.len() * p).div_ceil(100).saturating_sub(1)]
     }
 
     let mut map: BTreeMap<(String, TaskDifficulty), Acc> = BTreeMap::new();
@@ -709,53 +715,39 @@ pub fn aggregate_peer_evidence(
                 rework_rounds,
                 rework_secs,
             } => {
-                entry.reworked = entry.reworked.saturating_add(1);
                 entry.rework_rounds = entry
                     .rework_rounds
                     .saturating_add(u64::from(rework_rounds.max(1)));
-                entry.rework_secs_sum = entry.rework_secs_sum.saturating_add(rework_secs);
+                entry.rework_samples.push(rework_secs);
             }
             PeerOutcome::Timeout { exec_secs } => {
                 entry.timeouts = entry.timeouts.saturating_add(1);
-                entry.reworked = entry.reworked.saturating_add(1);
                 entry.rework_rounds = entry.rework_rounds.saturating_add(1);
                 exec_obs = exec_obs.max(exec_secs);
-                entry.rework_secs_sum = entry.rework_secs_sum.saturating_add(exec_obs);
+                entry.rework_samples.push(exec_obs);
             }
         }
         entry.judged = entry.judged.saturating_add(1);
-        entry.queue_sum = entry.queue_sum.saturating_add(obs.queue_secs);
-        entry.prep_sum = entry.prep_sum.saturating_add(obs.prep_secs);
-        entry.exec_sum = entry.exec_sum.saturating_add(exec_obs);
+        entry.queue_samples.push(obs.queue_secs);
+        entry.prep_samples.push(obs.prep_secs);
         entry.exec_samples.push(exec_obs);
-        entry.verify_sum = entry.verify_sum.saturating_add(obs.verify_secs);
+        entry.verify_samples.push(obs.verify_secs);
     }
 
     map.into_iter()
         .map(|(key, mut acc)| {
-            let denom = u64::from(acc.judged);
-            acc.exec_samples.sort_unstable();
-            let p80_exec_secs = acc
-                .exec_samples
-                .get(
-                    (acc.exec_samples.len() * 80)
-                        .div_ceil(100)
-                        .saturating_sub(1),
-                )
-                .copied()
-                .unwrap_or(0);
             let stats = PeerTaskStats {
                 judged_samples: acc.judged,
                 first_pass_samples: acc.first_pass,
                 timeout_samples: acc.timeouts,
                 infra_fault_samples: acc.infra,
                 total_rework_rounds: acc.rework_rounds,
-                avg_queue_secs: rounded_div(acc.queue_sum, denom),
-                avg_prep_secs: rounded_div(acc.prep_sum, denom),
-                avg_exec_secs: rounded_div(acc.exec_sum, denom),
-                p80_exec_secs,
-                avg_verify_secs: rounded_div(acc.verify_sum, denom),
-                avg_rework_secs_when_reworked: rounded_div(acc.rework_secs_sum, acc.reworked),
+                avg_queue_secs: pct(&mut acc.queue_samples, 50),
+                avg_prep_secs: pct(&mut acc.prep_samples, 50),
+                avg_exec_secs: pct(&mut acc.exec_samples, 50),
+                p80_exec_secs: pct(&mut acc.exec_samples, 80),
+                avg_verify_secs: pct(&mut acc.verify_samples, 50),
+                avg_rework_secs_when_reworked: pct(&mut acc.rework_samples, 50),
             };
             (key, stats)
         })

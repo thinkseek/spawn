@@ -616,3 +616,121 @@ fn prior_uncertainty_penalty_prevents_cold_prior_hijack_but_escapes_broken_prese
         "agy-claude-opus-5-5"
     );
 }
+
+#[test]
+fn median_timings_resist_outliers_and_is_zero_cash_rejects_unpriced() {
+    let mut obs: Vec<PeerTaskObservation> = (0..9)
+        .map(|_| PeerTaskObservation {
+            preset_id: "ssd".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::FirstPass {},
+            queue_secs: 10,
+            prep_secs: 15,
+            exec_secs: 200,
+            verify_secs: 60,
+        })
+        .collect();
+    obs.push(PeerTaskObservation {
+        preset_id: "ssd".into(),
+        difficulty: TaskDifficulty::L2,
+        outcome: PeerOutcome::QualityRework {
+            rework_rounds: 1,
+            rework_secs: 180,
+        },
+        queue_secs: 9_999,
+        prep_secs: 500,
+        exec_secs: 17_278,
+        verify_secs: 17_278,
+    });
+    let stats = aggregate_peer_evidence(&obs)
+        .remove(&("ssd".into(), TaskDifficulty::L2))
+        .expect("ssd stats");
+    assert_eq!(stats.avg_queue_secs, 10);
+    assert_eq!(stats.avg_prep_secs, 15);
+    assert_eq!(stats.avg_exec_secs, 200);
+    assert_eq!(stats.avg_verify_secs, 60);
+    assert_eq!(stats.avg_rework_secs_when_reworked, 180);
+}
+
+#[test]
+fn is_zero_cash_rejects_unpriced_and_accepts_zero_opp_sub() {
+    let emp = stats_mix("p", TaskDifficulty::L2, 9, 1, 0, 200, 60);
+    let scarce_paid = with_evidence(
+        sample_candidate(
+            sample_preset("paid", "claude", "paid", SkillGrade::L2),
+            "n252",
+            vec!["paid"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(500_000),
+        },
+        emp.clone(),
+    );
+    let unpriced = with_evidence(
+        sample_candidate(
+            sample_preset("unpriced", "claude", "unpriced", SkillGrade::L2),
+            "n252",
+            vec!["unpriced"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: None,
+        },
+        emp.clone(),
+    );
+    let zero_sub = with_evidence(
+        sample_candidate(
+            sample_preset("zero-sub", "claude", "zero-sub", SkillGrade::L2),
+            "n252",
+            vec!["zero-sub"],
+        ),
+        BillingSpec::Subscription {
+            pool_id: "included:zero-sub".into(),
+            unit_cost_units: 1,
+            base_opportunity_micro_usd: 0,
+        },
+        emp,
+    );
+    let async_req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Async,
+        budget: BudgetConstraint {
+            paid_mode: PaidMode::AllowPaidUnbounded {},
+            max_incremental_cash_micro_usd: None,
+        },
+        ..ResourceRoutingRequest::default()
+    };
+    let d_unpriced = select_resource(&async_req, &[unpriced, scarce_paid.clone()], &[], 1_000);
+    assert_eq!(
+        d_unpriced
+            .selected
+            .expect("unpriced wins tie")
+            .summary
+            .preset_id,
+        "unpriced"
+    );
+    let base_paid = d_unpriced
+        .alternatives
+        .iter()
+        .find(|a| a.summary.preset_id == "paid")
+        .expect("paid alt")
+        .summary
+        .estimate
+        .cost
+        .effect_loss;
+    let d_zero = select_resource(&async_req, &[zero_sub, scarce_paid], &[], 1_000);
+    assert_eq!(
+        d_zero.selected.expect("zero wins").summary.preset_id,
+        "zero-sub"
+    );
+    let paid_with_unlim = d_zero
+        .alternatives
+        .iter()
+        .find(|a| a.summary.preset_id == "paid")
+        .expect("paid alt")
+        .summary
+        .estimate
+        .cost
+        .effect_loss;
+    assert_eq!(paid_with_unlim - base_paid, 350_000);
+}

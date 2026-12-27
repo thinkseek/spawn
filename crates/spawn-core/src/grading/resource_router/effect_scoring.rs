@@ -4,13 +4,18 @@
 //! and `scarce_pool_shield` (preserving finite fast/L3 pools for interactive and L3 work).
 
 use super::super::{SkillGrade, TaskDifficulty, TaskUrgency};
-use super::{BPS_SCALE, EvaluatedCandidate, QuotaFreshness, ResourceRoutingRequest};
+use super::{BPS_SCALE, BillingSpec, EvaluatedCandidate, QuotaFreshness, ResourceRoutingRequest};
 
 /// LCB risk discount against unproven `< 5`-sample priors competing with empirical peers.
 const PRIOR_UNCERTAINTY_PENALTY: u64 = 4_200_000;
 
 fn is_zero_cash(c: &EvaluatedCandidate<'_>) -> bool {
-    c.estimate.cost.incremental_cash_micro_usd == 0
+    !matches!(
+        c.candidate.billing,
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: None
+        }
+    ) && c.estimate.cost.incremental_cash_micro_usd == 0
         && c.estimate.cost.subscription_opportunity_micro_usd == 0
 }
 
