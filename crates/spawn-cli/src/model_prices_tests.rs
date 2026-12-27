@@ -52,11 +52,33 @@ fn internal_zero_marginal_cost_pools_are_explicitly_zero() {
 }
 
 #[test]
-fn undocumented_coze_rate_is_not_fabricated() {
-    // No documented built-in rate exists in the repository or its history.
-    // A database catalog override can still supply the verified price.
+fn gemini_4_hydrogen_tiered_variants_match_hydrogen_rates() {
+    for model in [
+        "gemini-4-hydrogen-tiered",
+        "gemini-4-hydrogen-tiered-high",
+        "gemini-4-hydrogen-tiered-medium",
+        "google/gemini-4-hydrogen-tiered-high",
+    ] {
+        assert_rates(model, [0.30, 2.50, 0.30, 0.075]);
+    }
+}
+
+#[test]
+fn coze_2_2_turbo_volcengine_rates_match() {
+    for model in [
+        "coze-2-2-turbo",
+        "coze-2-2-turbo-261215",
+        "passthrough/coze-2-2-turbo-261215",
+        "coze-2.2-turbo",
+    ] {
+        assert_rates(model, [0.4469, 2.2345, 0.4469, 0.0223]);
+    }
+}
+
+#[test]
+fn unknown_model_stays_unpriced() {
     assert_eq!(
-        Prices::built_in().usd("coze-2-2-turbo", [1_000_000, 0, 0, 0]),
+        Prices::built_in().usd("nonexistent-model-x", [1_000_000, 0, 0, 0]),
         None
     );
 }

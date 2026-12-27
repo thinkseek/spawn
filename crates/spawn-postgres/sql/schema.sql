@@ -2191,6 +2191,7 @@ create or replace function spawn_cost_backfill_unpriced(p_prices jsonb) returns 
 declare
     v_messages bigint;
     v_sessions bigint;
+    v_node_buckets bigint;
 begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not backfill costs', session_user using errcode = '42501';
@@ -2221,11 +2222,21 @@ begin
          where c.ctid = p.ctid and p.rates is not null
         returning 1)
     select count(*) into v_sessions from updated;
-    if v_messages + v_sessions > 0 then
+    with picks as (
+        select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
+          from spawn_node_usage_buckets c
+         where c.usd is null and c.rates is null), updated as (
+        update spawn_node_usage_buckets c set rates = p.rates, usd = spawn_cost_usd(p.rates, c.input_tokens, c.output_tokens,
+                                    c.cache_write_tokens, c.cache_read_tokens)
+          from picks p
+         where c.ctid = p.ctid and p.rates is not null
+        returning 1)
+    select count(*) into v_node_buckets from updated;
+    if v_messages + v_sessions + v_node_buckets > 0 then
         perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c
                                          where c.oid = 'spawn_cost_messages'::regclass));
     end if;
-    return v_messages + v_sessions;
+    return v_messages + v_sessions + v_node_buckets;
 end $$;
 
 -- Who may call the mission functions.
@@ -12933,6 +12944,8 @@ create table if not exists spawn_node_usage_buckets (
     recorded_at_ms     bigint not null,
     primary key (node, source, model, bucket_ms));
 create index if not exists spawn_node_usage_buckets_time on spawn_node_usage_buckets (bucket_ms);
+create index if not exists spawn_node_usage_buckets_unpriced on spawn_node_usage_buckets (model)
+    where usd is null and rates is null;
 
 -- POST /node/v1/usage: idempotent high-water upsert into spawn_node_usage_buckets.
 create or replace function spawn_node_gw_usage(
