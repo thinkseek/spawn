@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use spawn_core::admission::{
@@ -14,7 +14,6 @@ use spawn_core::admission::{
     evaluate_admission, resolve_base_policy, sanitize_text, usd_to_micro_usd,
 };
 use spawn_core::command::CommandAction;
-use spawn_core::time::{Clock, SystemClock};
 use spawn_postgres::{
     BudgetAccountSummary, BudgetAccountUpsert, BudgetReserveOutcome, BudgetReserveRequest,
     DispatchAuditRecord, DispatchFenceClaimRequest, GrantIssueParams, OutboundMarkOutcome,
@@ -25,7 +24,6 @@ use crate::{Flags, open_store};
 
 pub(crate) const DEFAULT_RESERVATION_TTL_MS: i64 = 4 * 60 * 60 * 1000;
 const DAY_MS: i64 = 86_400_000;
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) const USAGE: &str = "usage:
   spawn policy show [--mission N]
@@ -188,10 +186,12 @@ struct ResolvedContext {
     missing_grant_reason: Option<String>,
 }
 
-fn fresh_id(prefix: &str) -> String {
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let now = Clock::now(&SystemClock).0;
-    format!("{prefix}_{now:x}_{:x}_{seq:x}", std::process::id())
+fn fresh_id(prefix: &str) -> Result<String, String> {
+    let mut bytes = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| format!("generate random {prefix} id: OS CSPRNG unavailable"))?;
+    Ok(format!("{prefix}_{:032x}", u128::from_be_bytes(bytes)))
 }
 
 fn parse_account_status(s: &BudgetAccountSummary) -> AccountStatus {
@@ -468,7 +468,7 @@ fn reserve_paid_budget(
         );
     };
     let reserve_req = BudgetReserveRequest {
-        reservation_id: fresh_id("res"),
+        reservation_id: fresh_id("res")?,
         idempotency_key: req.idempotency_key.clone(),
         account_id,
         mission_id: req.mission_id,
@@ -666,7 +666,7 @@ fn finish_admitted(
                 Err(denied) => return Ok(denied),
             }
         } else {
-            let fence_token = fresh_id("fence");
+            let fence_token = fresh_id("fence")?;
             let fence = store
                 .dispatch_fence_claim(&DispatchFenceClaimRequest {
                     idempotency_key: req.idempotency_key.clone(),
@@ -1021,7 +1021,7 @@ pub(crate) fn admit_local_order(
             engine,
             // Per-attempt fence key; durable exact-once dedup lives on
             // agent_commands.idempotency_key = order.key so submit() -> Ok(false) retries.
-            fresh_id("local"),
+            fresh_id("local")?,
         )
     };
     require_admitted(store, &req, "admission blocked").map(Some)
@@ -1086,7 +1086,7 @@ pub(crate) fn admit_revival(
             DispatchEntry::Redispatch {},
             "spawn-recover",
             engine,
-            fresh_id("revive"),
+            fresh_id("revive")?,
         )
     };
     require_admitted(store, &req, "revival blocked").map(Some)
@@ -1107,7 +1107,7 @@ pub(crate) fn admit_automation_assignment(
             DispatchEntry::Automation {},
             "spawn-integrate",
             engine.to_string(),
-            fresh_id("auto"),
+            fresh_id("auto")?,
         )
     };
     let admitted = require_admitted(store, &req, "automation assignment blocked")?;
@@ -1178,7 +1178,9 @@ fn cmd_grant(rest: &[String]) -> Result<Value, String> {
     let expires_in_s = parse_optional_i64(&flags, "expires-in")?
         .filter(|&s| s > 0)
         .ok_or_else(|| format!("--expires-in <positive seconds> is required\n{USAGE}"))?;
-    let grant_id = flags.get("grant-id").unwrap_or_else(|| fresh_id("grant"));
+    let grant_id = flags
+        .get("grant-id")
+        .map_or_else(|| fresh_id("grant"), Ok)?;
     let expires_at_ms = store
         .db_now_ms()
         .map_err(|e| e.to_string())?
@@ -1375,7 +1377,7 @@ fn build_cli_dispatch_request(flags: &Flags) -> Result<DispatchRequest, String> 
             flags.get("engine").unwrap_or_else(|| "claude".into()),
             flags
                 .get("idempotency-key")
-                .unwrap_or_else(|| fresh_id("cli")),
+                .map_or_else(|| fresh_id("cli"), Ok)?,
         )
     })
 }

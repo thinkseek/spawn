@@ -1841,3 +1841,71 @@ fn revalidation_read_error_releases_owners_fence_and_preserves_concurrent_owners
         .get(0);
     assert_eq!(final_state, "settled");
 }
+
+#[test]
+fn fence_claim_tokens_are_128bit_csprng_and_isolated_across_clients() {
+    let parse_fence_hex = |tok: &str| -> u128 {
+        let hex = tok.strip_prefix("fence_").expect("fence token prefix");
+        assert_eq!(hex.len(), 32, "expected 128-bit hex token: {tok}");
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "expected lowercase hex token: {tok}"
+        );
+        u128::from_str_radix(hex, 16).unwrap()
+    };
+
+    let tokens: Vec<String> = (0..64).map(|_| super::fresh_id("fence").unwrap()).collect();
+    let vals: Vec<u128> = tokens.iter().map(|t| parse_fence_hex(t)).collect();
+    let unique: BTreeSet<&str> = tokens.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), 64, "all 64 CSPRNG tokens must be distinct");
+    assert!(
+        vals.windows(2).any(|w| w[0] > w[1]),
+        "CSPRNG sequence must not be strictly monotonic"
+    );
+
+    let schema = TestSchema::new("fence_csprng_dual_client");
+    let client_a = schema.store();
+    let client_b =
+        PostgresStore::connect_with_options(&schema_url(&schema), &ConnectOptions::default())
+            .unwrap();
+    let acct = "acct_csprng_clients";
+    let mission = setup_env(
+        &client_a,
+        "/tmp/repo-csprng-clients",
+        acct,
+        "grant_csprng_unused",
+        1,
+        true,
+    );
+    upsert_subscription_account(&client_a, acct, "anthropic:keep:sim-csprng");
+    let key = "cross-client-fence-key";
+    let req = subscription_request(mission, 710, acct, key);
+
+    let AdmissionGateOutcome::Admitted(owner) = admit_dispatch(&client_a, &req).unwrap() else {
+        panic!("client_a admitted as owner");
+    };
+    let AdmissionGateOutcome::Admitted(replay) = admit_dispatch(&client_b, &req).unwrap() else {
+        panic!("client_b admitted as concurrent replay");
+    };
+    let tok_owner = owner.fence_claim_token.as_deref().unwrap();
+    let tok_replay = replay.fence_claim_token.as_deref().unwrap();
+    assert_ne!(parse_fence_hex(tok_owner), parse_fence_hex(tok_replay));
+
+    cancel_before_outbound(&client_b, &replay);
+    assert_eq!(fence_state(&schema, key), "admitted");
+    let err =
+        execute_outbound_guarded(&client_b, &replay, |_| Ok(outbound_completed())).unwrap_err();
+    assert!(err.contains("fence_claim_mismatch"), "{err}");
+    assert_eq!(fence_state(&schema, key), "admitted");
+
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&sent);
+    execute_outbound_guarded(&client_a, &owner, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Ok(outbound_completed())
+    })
+    .expect("owner executes once");
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    assert_eq!(fence_state(&schema, key), "outbound");
+}
