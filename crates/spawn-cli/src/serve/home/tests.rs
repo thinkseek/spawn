@@ -789,3 +789,27 @@ fn reader_pool_helpers_stay_serial_outside_pooled_context_and_scope_cleanly() {
     assert_eq!(seen, Ok(true));
     assert!(super::super::clone_reader_pool().is_none());
 }
+
+#[test]
+fn merge_nodes_with_v1_emits_explicit_guardian_fallback_false() {
+    let mut omitted = v1_node("n-omitted");
+    omitted.guardian = Some(json!({"enabled": true, "state": "live", "mode": "on_demand"}));
+    let mut switched = v1_node("n-switched");
+    switched.guardian = Some(json!({"enabled": true, "state": "live", "fallback": true}));
+    let mut absent = v1_node("n-absent");
+    absent.guardian = None;
+
+    let merged = super::super::merge_nodes_with_v1(
+        json!([]),
+        &[omitted, switched, absent],
+        1_000_000,
+        0,
+        spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
+    );
+    let nodes = merged.as_array().expect("merged array");
+    let find = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap();
+    assert_eq!(find("n-omitted")["guardian"]["fallback"], json!(false));
+    assert_eq!(find("n-switched")["guardian"]["fallback"], json!(true));
+    assert_eq!(find("n-absent")["guardian"], Value::Null);
+}
