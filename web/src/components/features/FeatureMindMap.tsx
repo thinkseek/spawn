@@ -316,9 +316,7 @@ export function FeatureMindMap({
       setPortrait(isPortrait);
       const { x: left, y: top, width, height } = layoutSizeRef.current;
       const topHud = el.querySelector("[data-mindmap-top-hud]")?.clientHeight ?? 0;
-      const bottomHudEl = el.closest("[data-mindmap-root]")?.querySelector("[data-mindmap-bottom-hud]");
-      const bottomHud =
-        bottomHudEl && getComputedStyle(bottomHudEl).position === "absolute" ? bottomHudEl.clientHeight : 0;
+      const bottomHud = floatingBottomHudHeight(el);
       const topPad = topHud + 12;
       const bottomPad = bottomHud + 20;
       const sidePad = 16;
@@ -406,7 +404,7 @@ export function FeatureMindMap({
     );
     const topHud = el.querySelector("[data-mindmap-top-hud]")?.clientHeight ?? 0;
     const bottomCovered = Boolean(overlay && overlay.top < rect.bottom - 10 && overlay.left <= rect.left + 10);
-    const bottomHud = bottomCovered ? 0 : (el.querySelector("[data-mindmap-bottom-hud]")?.clientHeight ?? 0);
+    const bottomHud = bottomCovered ? 0 : floatingBottomHudHeight(el);
     const topPad = topHud + 12;
     const bottomPad = bottomHud + 12;
     return {
@@ -1241,6 +1239,11 @@ export function FeatureMindMap({
       )}
     </div>
   );
+}
+
+function floatingBottomHudHeight(el: HTMLElement): number {
+  const hud = el.closest("[data-mindmap-root]")?.querySelector("[data-mindmap-bottom-hud]");
+  return hud && getComputedStyle(hud).position === "absolute" ? hud.clientHeight : 0;
 }
 
 /** The map's content: hierarchy curves, typed relation arcs, and cards.
