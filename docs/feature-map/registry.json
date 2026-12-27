@@ -2379,6 +2379,8 @@
         "deploy/systemd/spawn-nightly-stale@.timer",
         "deploy/systemd/spawn-nightly@.service",
         "deploy/systemd/spawn-nightly@.timer",
+        "evals/epic-727/README.md",
+        "evals/epic-727/run_scenarios.py",
         "evals/runtime-stress/README.md",
         "evals/runtime-stress/run_stress.py",
         "evals/verify-bench/README.md",
