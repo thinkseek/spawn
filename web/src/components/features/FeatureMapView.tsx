@@ -530,6 +530,7 @@ export function FeatureMapView({
       )}
       <PageHeader
         repeatsNav
+        singleRowMobile
         title={
           <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
             {tr(locale, "能力地图", "Feature map")}
@@ -624,7 +625,7 @@ export function FeatureMapView({
               <span
                 title={liveUpdatedLabel}
                 aria-label={liveUpdatedLabel}
-                className="inline-flex size-2 shrink-0 rounded-full bg-ok-mark lg:hidden"
+                className="hidden size-2 shrink-0 rounded-full bg-ok-mark sm:inline-flex lg:hidden"
               />
             </>
           ))}

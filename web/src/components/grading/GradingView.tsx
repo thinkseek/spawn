@@ -238,7 +238,7 @@ export function GradingView({
                         </span>
                       </div>
                       {g.presets.length === 0 ? (
-                        <p className="px-4 py-2.5 text-caption text-faint-foreground">
+                        <p className="max-w-[65ch] px-4 py-2.5 text-caption text-faint-foreground">
                           {g.id === "t1" ? (
                             <>
                               {t("未启用。选择已定价的模型，运行 ", "Off. Choose a priced model and run ")}

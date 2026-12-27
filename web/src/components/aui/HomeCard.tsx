@@ -11,9 +11,10 @@ export const HomeCard = (p: {
   title: ReactNode;
   meta?: ReactNode;
   id?: string;
+  className?: string;
   children: ReactNode;
 }) => (
-  <Card as="section" id={p.id}>
+  <Card as="section" id={p.id} className={p.className}>
     <CardHeader titleAs="h2" icon={p.icon} title={p.title} action={p.meta || undefined} />
     {p.children}
   </Card>
