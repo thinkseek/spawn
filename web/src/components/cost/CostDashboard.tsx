@@ -37,6 +37,7 @@ function Trend(p: { bars: TrendBar[]; peakLabel: string | null; note: string; un
   const { bars, peakLabel, note, unpriced } = p;
   const { t } = useLocale();
   const allZero = bars.every((bar) => bar.height === 0);
+  const activeBuckets = bars.filter((bar) => bar.height > 0).length;
   return (
     <Card as="section" className="min-w-0">
       <CardHeader titleAs="h2" title={t("支出趋势", "Spend over the window")} description={note} />
@@ -48,7 +49,7 @@ function Trend(p: { bars: TrendBar[]; peakLabel: string | null; note: string; un
             <div className="flex items-stretch gap-2">
               <div
                 data-cost-trend
-                className={cx("relative flex h-24 min-w-0 flex-1 items-end gap-0.5", allZero && "border-b border-surface-border")}
+                className={cx("relative flex h-32 min-w-0 flex-1 items-end gap-0.5 sm:h-40", allZero && "border-b border-surface-border")}
                 role="img"
                 aria-label={`${t("支出", "Spend")}, ${note}`}
               >
@@ -86,6 +87,18 @@ function Trend(p: { bars: TrendBar[]; peakLabel: string | null; note: string; un
                   </span>
                 ))}
             </div>
+            {(peakLabel || activeBuckets > 0) && (
+              <div className="tnum mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-surface-border pt-2.5 text-micro text-muted-foreground">
+                {peakLabel && (
+                  <span>
+                    {t("单时段峰值", "Peak bucket")} <strong className="font-semibold text-foreground">{peakLabel}</strong>
+                  </span>
+                )}
+                <span>
+                  {t(`活跃时段 ${activeBuckets}/${bars.length}`, `${activeBuckets}/${bars.length} active buckets`)}
+                </span>
+              </div>
+            )}
             {unpriced > 0 && (
               <p className="mt-2 flex items-center gap-1.5 text-micro text-faint-foreground">
                 <span aria-hidden="true" className="inline-block h-1 w-3 rounded-sm bg-warning" />

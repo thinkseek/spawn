@@ -274,40 +274,12 @@ export function layoutMindMap(
 
   function placePortrait(nodeId: string, x: number, topY: number, width: number): number {
     const isRoot = nodeId === tree.rootId;
-    const portraitCardH = 72;
+    const portraitCardH = 74;
     const portraitRowGap = 10;
     const h = isRoot ? NODE_DIMENSIONS.mission.height : portraitCardH;
     const { node, expanded } = recordNode(nodeId, x, topY, width, h, !isRoot);
     const bottom = topY + h;
     if (!expanded) return bottom;
-
-    const allChildrenFolded =
-      node.children.length >= 2 &&
-      width >= 380 &&
-      node.children.every((cid) => {
-        const c = tree.nodes[cid];
-        return c !== undefined && (!effectiveExpanded.has(cid) || c.children.length === 0);
-      });
-    if (allChildrenFolded) {
-      const subGutter = 12;
-      const colW = Math.floor((width - subGutter) / 2);
-      const center = x + width / 2;
-      let subBottom = bottom;
-      node.children.forEach((cid, index) => {
-        const rowY = bottom + 16 + Math.floor(index / 2) * (portraitCardH + portraitRowGap);
-        const isRight = index % 2 === 1;
-        const edgeX = isRight ? x + colW + subGutter : x + colW;
-        const cardX = isRight ? edgeX : x;
-        subBottom = Math.max(subBottom, placePortrait(cid, cardX, rowY, colW));
-        hierarchyEdges.push({
-          id: `hier:${nodeId}->${cid}`,
-          sourceId: nodeId,
-          targetId: cid,
-          path: `M ${center} ${bottom} V ${rowY + portraitCardH / 2} H ${edgeX}`,
-        });
-      });
-      return subBottom;
-    }
 
     const railX = x + 10;
     const childX = x + 20;
