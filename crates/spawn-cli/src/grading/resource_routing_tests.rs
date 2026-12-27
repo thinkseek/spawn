@@ -353,7 +353,7 @@ fn eval_router_checks_adversarial_60_and_quarantines_cold_start_priors() {
     assert_eq!(cls["total"], 60);
     assert_eq!(cls["fatal_l3_to_l1_misses"], 0);
     assert_eq!(
-        build_gate_report(&cls, None, RoutingPolicy::Auto, false)["verdict"],
+        build_gate_report(&cls, None, RoutingPolicy::Auto)["verdict"],
         "promote"
     );
 
@@ -421,15 +421,162 @@ fn eval_router_checks_adversarial_60_and_quarantines_cold_start_priors() {
     };
     let prior_recs = vec![mk_rec(mk_cand("cold", "m-cold", Vec::new()))];
     assert_eq!(
-        build_gate_report(&cls, Some(&prior_recs), RoutingPolicy::Auto, false)["verdict"],
+        build_gate_report(&cls, Some(&prior_recs), RoutingPolicy::Auto)["verdict"],
         "hold_insufficient_empirical"
     );
     let emp_recs: Vec<_> = (0..5)
         .map(|_| mk_rec(mk_cand("emp-good", "m-good", good_obs.clone())))
         .collect();
     assert_eq!(
-        build_gate_report(&cls, Some(&emp_recs), RoutingPolicy::Auto, false)["verdict"],
+        build_gate_report(&cls, Some(&emp_recs), RoutingPolicy::Auto)["verdict"],
         "promote"
+    );
+}
+
+fn mk_eval_cand(id: &str, obs: &[PeerTaskObservation]) -> ResourceCandidate {
+    ResourceCandidate {
+        candidate_id: format!("{id}@n252"),
+        preset: test_preset(id, "claude", id, SkillGrade::L2),
+        permission: PermissionState::Authorized {},
+        capabilities: ModelCapabilities {
+            tags: vec!["tool_use".into()],
+            max_context_tokens: 200_000,
+        },
+        allowed_data_scopes: vec![DataScope::Public, DataScope::Internal],
+        billing: BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(50_000),
+        },
+        node: NodeResourceSnapshot {
+            node_id: "n252".into(),
+            node_name: "n252".into(),
+            health: NodeHealthState::Ready {},
+            isolation: NodeIsolation::Namespace {},
+            supported_engines: vec!["claude".into()],
+            engine_models: BTreeMap::new(),
+            labels: Vec::new(),
+            capacity_slots: 8,
+            free_slots: 8,
+            active_queue_depth: 0,
+            estimated_queue_wait_secs: 0,
+            load1_milli: 0,
+            mem_available_mb: 65_536,
+            warm_base: WarmBaseState::Warm {},
+        },
+        peer_evidence: aggregate_peer_evidence(obs)
+            .into_values()
+            .next()
+            .unwrap_or_default(),
+    }
+}
+
+fn mk_eval_obs(pid: &str, outcome: PeerOutcome, exec_secs: u64) -> Vec<PeerTaskObservation> {
+    (0..6)
+        .map(|_| PeerTaskObservation {
+            preset_id: pid.into(),
+            difficulty: TaskDifficulty::L2,
+            outcome,
+            queue_secs: 0,
+            prep_secs: 10,
+            exec_secs,
+            verify_secs: 20,
+        })
+        .collect()
+}
+
+#[test]
+fn eval_router_fail_closed_hardening_guards() {
+    use super::super::eval_router::{build_gate_report, load_replay_records};
+    use spawn_core::grading::resource_replay::{
+        ObservedTaskOutcome, ReplayVerdict, SanitizedReplayRecord,
+    };
+    use spawn_core::grading::resource_router::{
+        PeerOutcome, ResourceRoutingRequest, RoutingPolicy,
+    };
+
+    assert!(load_replay_records(false, None, || Err("no db".into())).is_err());
+    assert!(
+        load_replay_records(true, None, || Err("unused".into()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(load_replay_records(true, Some("r.json"), || Ok(Vec::new())).is_err());
+
+    let llm_low = json!({"method":"llm-two-axis","difficulty_acc_bps":7000,"urgency_acc_bps":9500,"fatal_l3_to_l1_misses":0});
+    let llm_ok = json!({"method":"llm-two-axis","difficulty_acc_bps":9000,"urgency_acc_bps":9500,"fatal_l3_to_l1_misses":0});
+    let rule_ok = json!({"method":"rule-two-axis","difficulty_acc_bps":5000,"urgency_acc_bps":9000,"fatal_l3_to_l1_misses":0});
+    let r_low = build_gate_report(&llm_low, None, RoutingPolicy::Auto);
+    assert_eq!(r_low["verdict"], "reject_regression");
+    assert_eq!(r_low["difficulty_floor_bps"], 8_500);
+    assert_eq!(r_low["replay_gate"]["status"], "skipped_by_flag");
+    assert_eq!(
+        build_gate_report(&llm_ok, None, RoutingPolicy::Auto)["verdict"],
+        "promote"
+    );
+    assert_eq!(
+        build_gate_report(&rule_ok, None, RoutingPolicy::Auto)["verdict"],
+        "promote"
+    );
+
+    let mk_rec = |verdict: ReplayVerdict, base: ResourceCandidate, alt: ResourceCandidate| {
+        SanitizedReplayRecord {
+            task_key: "t".into(),
+            dispatched_at_ms: 1_000,
+            baseline_preset_id: "base".into(),
+            baseline_node_name: Some("n252".into()),
+            observed: ObservedTaskOutcome {
+                verdict,
+                delivery_secs: Some(60),
+                incremental_cash_micro_usd: Some(50_000),
+            },
+            request: ResourceRoutingRequest {
+                difficulty: TaskDifficulty::L2,
+                policy: RoutingPolicy::Auto,
+                ..Default::default()
+            },
+            candidates: vec![base, alt],
+            pools: Vec::new(),
+        }
+    };
+    let good = mk_eval_cand(
+        "emp-good",
+        &mk_eval_obs("emp-good", PeerOutcome::FirstPass {}, 60),
+    );
+    let infra_recs: Vec<_> = (0..5)
+        .map(|_| {
+            mk_rec(
+                ReplayVerdict::InfraFault {
+                    bucket: spawn_core::grading::FrictionBucket::ControllerHostFault {},
+                },
+                mk_eval_cand("base", &[]),
+                good.clone(),
+            )
+        })
+        .collect();
+    let infra_rep = build_gate_report(&rule_ok, Some(&infra_recs), RoutingPolicy::Auto);
+    assert_eq!(infra_rep["verdict"], "hold_insufficient_empirical");
+    assert_eq!(infra_rep["replay_gate"]["empirical_switched_count"], 5);
+    assert_eq!(infra_rep["replay_gate"]["baseline_judged_count"], 0);
+
+    let slow_base = mk_eval_cand(
+        "base",
+        &mk_eval_obs("base", PeerOutcome::Timeout { exec_secs: 600 }, 600),
+    );
+    let reg_alt = mk_eval_cand(
+        "emp-bad",
+        &mk_eval_obs("emp-bad", PeerOutcome::Timeout { exec_secs: 60 }, 60),
+    );
+    let reg_recs: Vec<_> = (0..5)
+        .map(|_| {
+            mk_rec(
+                ReplayVerdict::FirstPass {},
+                slow_base.clone(),
+                reg_alt.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        build_gate_report(&rule_ok, Some(&reg_recs), RoutingPolicy::Auto)["verdict"],
+        "reject_regression"
     );
 }
 

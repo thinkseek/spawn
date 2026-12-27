@@ -399,3 +399,67 @@ fn replay_counts_timeouts_and_isolates_empirical_switched_subset() {
         Some(0)
     );
 }
+
+#[test]
+fn replay_preserves_zero_clean_pass_bps() {
+    use crate::grading::resource_replay::{
+        ObservedTaskOutcome, ReplayVerdict, SanitizedReplayRecord, evaluate_replay,
+    };
+
+    // True 0% clean_pass_bps (100% timeouts) must never be masked by first_pass_bps.
+    let zero_base = with_evidence(
+        sample_candidate(
+            sample_preset("slow-base", "claude", "base", SkillGrade::L2),
+            "n252",
+            vec!["base"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(50_000),
+        },
+        stats_from_obs(
+            "slow-base",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::Timeout { exec_secs: 600 }, 600); 6],
+        ),
+    );
+    let zero_emp = with_evidence(
+        sample_candidate(
+            sample_preset("emp-zero", "claude", "zero", SkillGrade::L2),
+            "n252",
+            vec!["zero"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(50_000),
+        },
+        stats_from_obs(
+            "emp-zero",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::Timeout { exec_secs: 60 }, 60); 6],
+        ),
+    );
+    let record = SanitizedReplayRecord {
+        task_key: "z0".into(),
+        dispatched_at_ms: 1_000,
+        baseline_preset_id: "slow-base".into(),
+        baseline_node_name: Some("n252".into()),
+        observed: ObservedTaskOutcome {
+            verdict: ReplayVerdict::Timeout {},
+            delivery_secs: Some(600),
+            incremental_cash_micro_usd: Some(50_000),
+        },
+        request: ResourceRoutingRequest {
+            difficulty: TaskDifficulty::L2,
+            policy: RoutingPolicy::Auto,
+            ..ResourceRoutingRequest::default()
+        },
+        candidates: vec![zero_base, zero_emp],
+        pools: Vec::new(),
+    };
+    let report = evaluate_replay(&[record], RoutingPolicy::Auto);
+    assert_eq!(
+        report
+            .counterfactual_estimates
+            .empirical_switched_first_pass_bps,
+        Some(0)
+    );
+}
