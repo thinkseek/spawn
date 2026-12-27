@@ -301,6 +301,10 @@ fn l3_tasks_never_downgrade_to_save_cash_and_urgency_classifier_handles_bilingua
         TaskUrgency::Async
     );
     assert_eq!(
+        classify_urgency("补一份回归报告，今日内发我就行"),
+        TaskUrgency::Async
+    );
+    assert_eq!(
         classify_urgency("线上报警！立刻查一下昨晚批量任务为什么把配额打满了"),
         TaskUrgency::Interactive
     );

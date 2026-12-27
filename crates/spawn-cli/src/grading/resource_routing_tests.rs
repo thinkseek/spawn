@@ -279,6 +279,83 @@ fn semantic_classifier_retries_429_and_5xx_via_http() {
 }
 
 #[test]
+fn semantic_classifier_token_file_enforces_mode_path_and_single_line() {
+    use super::super::semantic_classifier::{classify_endpoint_for_test, resolve_endpoint_token};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct Cleanup(Vec<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let base = std::env::temp_dir();
+    let valid = base.join(format!("spawn-tok-valid-{}-{nanos}", std::process::id()));
+    let open = base.join(format!("spawn-tok-0644-{}-{nanos}", std::process::id()));
+    let multiline = base.join(format!("spawn-tok-nl-{}-{nanos}", std::process::id()));
+    let link = base.join(format!("spawn-tok-link-{}-{nanos}", std::process::id()));
+    let _guard = Cleanup(vec![
+        valid.clone(),
+        open.clone(),
+        multiline.clone(),
+        link.clone(),
+    ]);
+
+    std::fs::write(&valid, "tok_valid_0123456789abcdef\n").expect("write valid");
+    std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o600)).expect("chmod valid");
+
+    std::fs::write(&open, "tok_valid_0123456789abcdef\n").expect("write open");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).expect("chmod open");
+
+    std::fs::write(&multiline, "tok_line1_01234567\ntok_line2_89abcdef\n")
+        .expect("write multiline");
+    std::fs::set_permissions(&multiline, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod multiline");
+
+    symlink(&valid, &link).expect("symlink");
+
+    let valid_s = valid.to_str().expect("utf8 path");
+    assert_eq!(
+        resolve_endpoint_token(None, Some(valid_s))
+            .as_deref()
+            .map(String::as_str),
+        Some("tok_valid_0123456789abcdef")
+    );
+    assert_eq!(
+        resolve_endpoint_token(Some("env_tok_0123456789".into()), Some(valid_s))
+            .as_deref()
+            .map(String::as_str),
+        Some("env_tok_0123456789")
+    );
+    assert!(resolve_endpoint_token(Some("env_bad\ntok".into()), Some(valid_s)).is_none());
+    assert!(resolve_endpoint_token(Some("env_bad\rtok".into()), Some(valid_s)).is_none());
+    assert!(resolve_endpoint_token(None, Some("relative/token.key")).is_none());
+    assert!(resolve_endpoint_token(None, open.to_str()).is_none());
+    assert!(resolve_endpoint_token(None, multiline.to_str()).is_none());
+    assert!(resolve_endpoint_token(None, link.to_str()).is_none());
+    assert!(
+        classify_endpoint_for_test(
+            "http://127.0.0.1:9",
+            "m",
+            "bad\nurl=http://evil",
+            "brief",
+            Duration::from_secs(1),
+            &[],
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
     use super::super::evaluator_report::api_evaluation;
     use spawn_core::control::TaskEpisode;

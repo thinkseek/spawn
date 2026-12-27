@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::grading::{TaskDifficulty, TaskUrgency, classify_difficulty, classify_urgency};
 
-use crate::config::env_value;
+use crate::config::{env_value, read_token_file};
 
 const DEFAULT_MODEL: &str = "model_api/seed-serving-dev-test-20261128";
 const DEFAULT_SETTINGS_PATH: &str =
@@ -81,28 +81,47 @@ struct EndpointConfig {
     token: zeroize::Zeroizing<String>,
 }
 
+fn sanitize_token(raw: String) -> Option<zeroize::Zeroizing<String>> {
+    let raw = zeroize::Zeroizing::new(raw);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return None;
+    }
+    Some(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+pub(super) fn resolve_endpoint_token(
+    env_token: Option<String>,
+    token_file: Option<&str>,
+) -> Option<zeroize::Zeroizing<String>> {
+    if let Some(raw) = env_token {
+        return sanitize_token(raw);
+    }
+    let path = Path::new(token_file?.trim());
+    if !path.is_absolute() {
+        return None;
+    }
+    read_token_file("SPAWN_AXIS_CLASSIFIER_TOKEN_FILE", path).ok()
+}
+
 fn load_endpoint(force_llm: bool) -> Option<EndpointConfig> {
     let model = env_value("SPAWN_AXIS_CLASSIFIER_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into());
-    let env_token = env_value("SPAWN_AXIS_CLASSIFIER_TOKEN").or_else(|| {
-        let path = env_value("SPAWN_AXIS_CLASSIFIER_TOKEN_FILE")?;
-        let raw = fs::read_to_string(path).ok()?;
-        let trimmed = raw.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    });
-    if let (Some(base), Some(tok)) = (env_value("SPAWN_AXIS_CLASSIFIER_BASE_URL"), env_token) {
+    if let Some(base) = env_value("SPAWN_AXIS_CLASSIFIER_BASE_URL") {
+        let tok = resolve_endpoint_token(
+            env_value("SPAWN_AXIS_CLASSIFIER_TOKEN"),
+            env_value("SPAWN_AXIS_CLASSIFIER_TOKEN_FILE").as_deref(),
+        )?;
         return Some(EndpointConfig {
             base_url: base.trim_end_matches('/').into(),
             model,
-            token: zeroize::Zeroizing::new(tok),
+            token: tok,
         });
     }
     let settings_path = env_value("SPAWN_AXIS_CLASSIFIER_SETTINGS")
         .or_else(|| force_llm.then(|| DEFAULT_SETTINGS_PATH.into()))?;
-    let raw = fs::read_to_string(settings_path).ok()?;
-    let env = serde_json::from_str::<Value>(&raw)
-        .ok()?
-        .get("env")?
-        .clone();
+    let raw = zeroize::Zeroizing::new(fs::read_to_string(settings_path).ok()?);
+    let parsed = serde_json::from_str::<Value>(&raw).ok()?;
+    let env = parsed.get("env")?;
     let base = env
         .get("ANTHROPIC_BASE_URL")?
         .as_str()?
@@ -111,10 +130,11 @@ fn load_endpoint(force_llm: bool) -> Option<EndpointConfig> {
         .get("ANTHROPIC_AUTH_TOKEN")
         .or_else(|| env.get("ANTHROPIC_API_KEY"))?
         .as_str()?;
+    let tok = sanitize_token(tok.into())?;
     Some(EndpointConfig {
         base_url: base.into(),
         model,
-        token: zeroize::Zeroizing::new(tok.into()),
+        token: tok,
     })
 }
 
@@ -226,17 +246,24 @@ fn call_llm_classifier_with_policy(
             let _ = fs::remove_file(&self.0);
         }
     }
+    if ep.token.is_empty() || ep.token.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return None;
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let cfg_path =
         std::env::temp_dir().join(format!("spawn-axis-{}-{nanos}.cfg", std::process::id()));
-    let escaped = ep.token.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = zeroize::Zeroizing::new(ep.token.replace('\\', "\\\\").replace('"', "\\\""));
     let mut cfg = zeroize::Zeroizing::new(String::from(
         "header = \"Content-Type: application/json\"\nheader = \"anthropic-version: 2023-06-01\"\n",
     ));
-    let _ = writeln!(cfg, "header = \"x-api-key: {escaped}\"");
-    let _ = writeln!(cfg, "header = \"Authorization: Bearer {escaped}\"");
+    let _ = writeln!(cfg, "header = \"x-api-key: {}\"", escaped.as_str());
+    let _ = writeln!(
+        cfg,
+        "header = \"Authorization: Bearer {}\"",
+        escaped.as_str()
+    );
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
