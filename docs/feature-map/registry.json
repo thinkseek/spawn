@@ -633,6 +633,9 @@
         "docs/assets/spawn-architecture.png",
         "docs/assets/spawn-banner-dark.png",
         "docs/assets/spawn-banner-light.png",
+        "docs/assets/spawn-ui-dark.png",
+        "docs/assets/spawn-ui-light.png",
+        "docs/assets/spawn-ui-mobile.png",
         "docs/ops.md"
       ],
       "relations": [
