@@ -90,7 +90,7 @@ interface CostReconciliation {
 
 export type NodeUsageStatus = "reported" | "stale" | "no_collector" | "unreachable";
 export interface CostNodeUsage {
-  total: CostEntry & { messages: number };
+  total: CostEntry & { messages: number; deduped_tokens?: number };
   by_node: Array<{
     node: string;
     status: NodeUsageStatus;
@@ -98,6 +98,7 @@ export interface CostNodeUsage {
     messages: number;
     tokens: CostTokens;
     usd: number;
+    deduped_tokens?: number;
     sources: string[];
   }>;
   by_model: Array<{
@@ -778,7 +779,10 @@ function mergeFleetModels(
     cur.unpriced_tokens += count(unpricedTokens);
   };
   for (const m of remote ?? []) add(String(m.model), m.usd, m.tokens, m.unpriced_tokens);
-  for (const m of nodeModels) add(String(m.model), m.usd, m.tokens, m.unpriced_tokens);
+  for (const m of nodeModels) {
+    if (m.tier === "external_key") continue;
+    add(String(m.model), m.usd, m.tokens, m.unpriced_tokens);
+  }
   return [...byKey.values()];
 }
 
@@ -990,7 +994,7 @@ export function nodeUsageStatusLabel(status: NodeUsageStatus, locale: Locale): s
   }
 }
 
-export type ModelTier = "payg_api" | "fixed_subscription" | "internal_free";
+export type ModelTier = "payg_api" | "fixed_subscription" | "internal_free" | "external_key";
 
 export function billingTierBadgeLabel(tier: ModelTier, locale: Locale): string {
   switch (tier) {
@@ -1000,6 +1004,8 @@ export function billingTierBadgeLabel(tier: ModelTier, locale: Locale): string {
       return tr(locale, "订阅", "Sub");
     case "internal_free":
       return tr(locale, "免费", "Free");
+    case "external_key":
+      return tr(locale, "外部 Key", "Ext");
   }
 }
 

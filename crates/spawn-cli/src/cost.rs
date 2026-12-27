@@ -16,7 +16,7 @@ const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const WINDOWS: [(&str, i64); 2] = [("24h", DAY_MS), ("7d", 7 * DAY_MS)];
 
-pub(crate) const USAGE: &str = "usage: spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path>)";
+pub(crate) const USAGE: &str = "usage: spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path> | usage-ingest --node <slug> --stdin)";
 
 pub(crate) fn record(store: &PostgresStore, prices: &Prices) -> Result<Option<String>, String> {
     let count = store
@@ -58,8 +58,51 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
             fx_set_command(currency, rate, rest)
         }
         [a, rest @ ..] if a == "attest" => attest_command(rest),
+        [u, rest @ ..] if u == "usage-ingest" => usage_ingest_command(rest),
         _ => Err(USAGE.into()),
     }
+}
+
+fn usage_ingest_command(rest: &[String]) -> Result<i32, String> {
+    use std::io::Read;
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let flags = crate::Flags::parse_with_switches(rest, &["stdin"])?;
+    if flags.names().any(|f| f != "node") || !flags.switch("stdin") {
+        return Err(USAGE.into());
+    }
+    let node = flags
+        .get("node")
+        .ok_or_else(|| "usage-ingest requires --node <slug>".to_string())?;
+    let valid_node = (1..=48).contains(&node.len())
+        && (node.as_bytes()[0].is_ascii_lowercase() || node.as_bytes()[0].is_ascii_digit())
+        && node.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if !valid_node {
+        return Err(format!("invalid --node slug {node}"));
+    }
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    if raw.len() > MAX_BYTES {
+        return Err(format!("usage-ingest payload exceeds {MAX_BYTES} bytes"));
+    }
+    let payload: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("parse usage-ingest JSON: {e}"))?;
+    if payload.get("v").and_then(Value::as_i64) != Some(1) {
+        return Err("usage-ingest payload requires {\"v\": 1, \"buckets\": [...]}".into());
+    }
+    let buckets = payload
+        .get("buckets")
+        .filter(|v| v.is_array())
+        .ok_or_else(|| "usage-ingest payload requires \"buckets\" array".to_string())?;
+    let result = crate::open_store()?
+        .cost_proxy_usage_ingest(&node, buckets, Prices::from_env()?.as_value())
+        .map_err(|e| e.to_string())?;
+    println!("{}", json!(result));
+    Ok(0)
 }
 
 fn attest_command(rest: &[String]) -> Result<i32, String> {
@@ -355,7 +398,7 @@ fn build_billing_tiers(
         for row in rows {
             let source = row["source"].as_str().unwrap_or("").to_string();
             let model = row["model"].as_str().unwrap_or("").to_string();
-            let tier = classify_billing_tier(&source, &model, false);
+            let tier = classify_billing_tier(&source, &model, source == "astergate_ext");
             if let Some(obj) = row.as_object_mut() {
                 obj.insert("tier".into(), json!(billing_tier_slug(tier)));
             }
@@ -480,21 +523,28 @@ mod tests {
             { "model": "model_api/seed-serving", "usd": 4.0, "tokens": { "input": 50, "output": 10, "cache_write": 0, "cache_read": 0 } }
         ]);
         let mut node_rows = json!([
-            { "source": "claude", "model": "deepseek/deepseek-flash", "messages": 3, "usd": 0.5, "tokens": { "input": 200, "output": 40, "cache_write": 0, "cache_read": 0 } }
+            { "source": "claude", "model": "deepseek/deepseek-flash", "messages": 3, "usd": 0.5, "tokens": { "input": 200, "output": 40, "cache_write": 0, "cache_read": 0 } },
+            { "source": "astergate_ext", "model": "gpt-6.3-astra", "messages": 2, "usd": 9.0, "tokens": { "input": 500, "output": 50, "cache_write": 0, "cache_read": 0 } }
         ]);
         let tiers = build_billing_tiers(&models, &mut node_rows, None);
         assert_eq!(node_rows[0]["tier"], "payg_api");
+        assert_eq!(node_rows[1]["tier"], "external_key");
         assert_eq!(tiers["fixed_subscription"]["retail_equiv_usd"], 10.0);
         assert_eq!(tiers["internal_free"]["usd"], 0.0);
         assert_eq!(tiers["payg_api"]["estimated_usd"], 0.5);
         assert_eq!(tiers["payg_api"]["messages"], 3);
+        assert_eq!(tiers["external_key"]["retail_equiv_usd"], 9.0);
+        assert_eq!(tiers["external_key"]["messages"], 2);
         assert_eq!(tiers["owner_cash_estimated_usd"], 0.5);
 
         let scoped = build_billing_tiers(&models, &mut node_rows, Some(42));
         assert_eq!(node_rows[0]["tier"], "payg_api");
+        assert_eq!(node_rows[1]["tier"], "external_key");
         assert_eq!(scoped["fixed_subscription"]["retail_equiv_usd"], 10.0);
         assert_eq!(scoped["payg_api"]["estimated_usd"], 0.0);
         assert_eq!(scoped["payg_api"]["messages"], 0);
+        assert_eq!(scoped["external_key"]["retail_equiv_usd"], 0.0);
+        assert_eq!(scoped["external_key"]["messages"], 0);
         assert_eq!(scoped["owner_cash_estimated_usd"], 0.0);
     }
 }

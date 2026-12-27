@@ -2139,9 +2139,9 @@ $$;
 create or replace function spawn_cost_price_lookup(p_prices jsonb, p_model text) returns jsonb language sql immutable as $$
     with forms(v_ord, v) as (
         values (1, p_model),
-               (2, regexp_replace(p_model, '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', '')),
+               (2, regexp_replace(p_model, '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor|xai)/', '')),
                (3, lower(p_model)),
-               (4, regexp_replace(lower(p_model), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', ''))),
+               (4, regexp_replace(lower(p_model), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor|xai)/', ''))),
          keys(v_ord, s_ord, k) as (
         select f.v_ord, s.s_ord, s.k from forms f cross join lateral (values
                (1, f.v),
@@ -12947,7 +12947,7 @@ end $$;
 -- Read-only hourly node-side token usage buckets pushed by active enrolled spawn-node hosts.
 create table if not exists spawn_node_usage_buckets (
     node               text   not null,
-    source             text   not null check (source in ('claude', 'codex', 'agy', 't3', 'astergate')),
+    source             text   not null check (source in ('claude', 'codex', 'agy', 't3', 'astergate', 'astergate_ext')),
     model              text   not null check (length(btrim(model)) between 1 and 160),
     bucket_ms          bigint not null check (bucket_ms > 0 and bucket_ms % 3600000 = 0),
     messages           bigint not null default 0 check (messages >= 0),
@@ -12963,6 +12963,15 @@ create table if not exists spawn_node_usage_buckets (
 create index if not exists spawn_node_usage_buckets_time on spawn_node_usage_buckets (bucket_ms);
 create index if not exists spawn_node_usage_buckets_unpriced on spawn_node_usage_buckets (model)
     where usd is null and rates is null;
+do $$ begin
+    if not exists (select 1 from pg_constraint where conrelid = 'spawn_node_usage_buckets'::regclass
+                      and conname = 'spawn_node_usage_buckets_source_check'
+                      and pg_get_constraintdef(oid) like '%''astergate_ext''%') then
+        alter table spawn_node_usage_buckets drop constraint if exists spawn_node_usage_buckets_source_check;
+        alter table spawn_node_usage_buckets add constraint spawn_node_usage_buckets_source_check
+            check (source in ('claude', 'codex', 'agy', 't3', 'astergate', 'astergate_ext'));
+    end if;
+end $$;
 
 -- POST /node/v1/usage: idempotent high-water upsert into spawn_node_usage_buckets.
 create or replace function spawn_node_gw_usage(
@@ -13042,4 +13051,88 @@ begin
         v_accepted := v_accepted + 1;
     end loop;
     return jsonb_build_object('ok', true, 'pubkey', v_pub, 'accepted', v_accepted, 'skipped', v_skipped, 'server_time_ms', v_now);
+end $$;
+
+-- Owner-only authoritative hourly upsert for reverse-proxy usage (e.g. vultr-astergate).
+create or replace function spawn_cost_proxy_usage_ingest(
+    p_node text, p_rows jsonb, p_prices jsonb default '{}'::jsonb
+) returns jsonb language plpgsql security definer as $$
+declare
+    v_now bigint := spawn_now_ms();
+    v_catalog jsonb;
+    v_row jsonb;
+    v_source text;
+    v_model text;
+    v_bucket bigint;
+    v_msgs bigint;
+    v_in bigint;
+    v_out bigint;
+    v_cw bigint;
+    v_cr bigint;
+    v_obs bigint;
+    v_rates jsonb;
+    v_accepted integer := 0;
+    v_skipped integer := 0;
+begin
+    if spawn_mission_caller() is distinct from 'owner' then
+        raise exception '% may not ingest proxy usage', session_user using errcode = '42501';
+    end if;
+    if p_node is null or p_node !~ '^[a-z0-9][a-z0-9._-]{0,47}$' then
+        raise exception 'invalid proxy usage node %', p_node;
+    end if;
+    if p_rows is null or jsonb_typeof(p_rows) is distinct from 'array' or jsonb_array_length(p_rows) > 2048 then
+        raise exception 'proxy usage rows must be a JSON array of at most 2048 objects';
+    end if;
+    perform spawn_lock_migrate_shared();
+    v_catalog := spawn_cost_catalog(coalesce(case when jsonb_typeof(p_prices) = 'object' then p_prices end, '{}'::jsonb));
+    for v_row in select value from jsonb_array_elements(p_rows) loop
+        if jsonb_typeof(v_row) is distinct from 'object' then v_skipped := v_skipped + 1; continue; end if;
+        v_source := v_row ->> 'source';
+        v_model := btrim(coalesce(v_row ->> 'model', ''));
+        if coalesce(v_source, '') not in ('astergate', 'astergate_ext')
+           or v_model = '' or char_length(v_model) > 160 or v_model ~ '[\x01-\x1f\x7f-\x9f]'
+           or coalesce(v_row ->> 'bucket_ms', '') !~ '^[0-9]{1,18}$'
+           or coalesce(v_row ->> 'messages', '0') !~ '^[0-9]{1,18}$'
+           or coalesce(v_row ->> 'input_tokens', '0') !~ '^[0-9]{1,18}$'
+           or coalesce(v_row ->> 'output_tokens', '0') !~ '^[0-9]{1,18}$'
+           or coalesce(v_row ->> 'cache_write_tokens', '0') !~ '^[0-9]{1,18}$'
+           or coalesce(v_row ->> 'cache_read_tokens', '0') !~ '^[0-9]{1,18}$'
+           or (v_row ? 'observed_at_ms' and v_row ->> 'observed_at_ms' is not null
+               and (v_row ->> 'observed_at_ms') !~ '^[0-9]{1,18}$') then
+            v_skipped := v_skipped + 1; continue;
+        end if;
+        v_bucket := (v_row ->> 'bucket_ms')::bigint;
+        if v_bucket <= 0 or v_bucket % 3600000 <> 0
+           or v_bucket < v_now - 8 * 86400000 or v_bucket > v_now + 300000 then
+            v_skipped := v_skipped + 1; continue;
+        end if;
+        v_msgs := coalesce(v_row ->> 'messages', '0')::bigint;
+        v_in := coalesce(v_row ->> 'input_tokens', '0')::bigint;
+        v_out := coalesce(v_row ->> 'output_tokens', '0')::bigint;
+        v_cw := coalesce(v_row ->> 'cache_write_tokens', '0')::bigint;
+        v_cr := coalesce(v_row ->> 'cache_read_tokens', '0')::bigint;
+        v_obs := greatest(v_bucket, coalesce(nullif(v_row ->> 'observed_at_ms', '')::bigint, v_now));
+        v_rates := spawn_cost_price_lookup(v_catalog, v_model);
+        insert into spawn_node_usage_buckets (
+            node, source, model, bucket_ms, messages, input_tokens, output_tokens,
+            cache_write_tokens, cache_read_tokens, usd, rates, observed_at_ms, recorded_at_ms
+        ) values (
+            p_node, v_source, v_model, v_bucket, v_msgs, v_in, v_out,
+            v_cw, v_cr, spawn_cost_usd(v_rates, v_in, v_out, v_cw, v_cr), v_rates, v_obs, v_now
+        ) on conflict (node, source, model, bucket_ms) do update set
+            messages = excluded.messages,
+            input_tokens = excluded.input_tokens,
+            output_tokens = excluded.output_tokens,
+            cache_write_tokens = excluded.cache_write_tokens,
+            cache_read_tokens = excluded.cache_read_tokens,
+            rates = coalesce(excluded.rates, spawn_node_usage_buckets.rates),
+            usd = spawn_cost_usd(
+                coalesce(excluded.rates, spawn_node_usage_buckets.rates),
+                excluded.input_tokens, excluded.output_tokens,
+                excluded.cache_write_tokens, excluded.cache_read_tokens),
+            observed_at_ms = greatest(spawn_node_usage_buckets.observed_at_ms, excluded.observed_at_ms),
+            recorded_at_ms = v_now;
+        v_accepted := v_accepted + 1;
+    end loop;
+    return jsonb_build_object('ok', true, 'node', p_node, 'accepted', v_accepted, 'skipped', v_skipped, 'server_time_ms', v_now);
 end $$;

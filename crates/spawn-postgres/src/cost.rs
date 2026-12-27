@@ -14,6 +14,112 @@ macro_rules! total_tokens_sql {
     };
 }
 
+macro_rules! canonical_model_sql {
+    ($col:expr) => {
+        concat!(
+            "case \
+               when lower(btrim(",
+            $col,
+            ")) ~ '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/(deepseek|glm-|coze-|qwen|kimi|doubao-)' \
+                 then regexp_replace(lower(btrim(",
+            $col,
+            ")), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/', '') \
+               when lower(btrim(",
+            $col,
+            ")) ~ '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor|xai)/.+' \
+                 then regexp_replace(lower(btrim(",
+            $col,
+            ")), '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor|xai)/', '') \
+               else lower(btrim(",
+            $col,
+            ")) \
+             end"
+        )
+    };
+}
+
+macro_rules! effective_node_usage_cte {
+    ($gate:expr) => {
+        concat!(
+            "raw_buckets as materialized ( \
+               select node, source, ",
+            canonical_model_sql!("model"),
+            " as model, bucket_ms, messages, input_tokens, output_tokens, \
+                      cache_write_tokens, cache_read_tokens, usd, \
+                      (input_tokens::numeric + output_tokens::numeric + cache_write_tokens::numeric + cache_read_tokens::numeric) as total \
+                 from spawn_node_usage_buckets \
+                where ",
+            $gate,
+            " and bucket_ms >= ($1::bigint - ($1::bigint % 3600000)) \
+                  and bucket_ms < $2::bigint \
+             ), \
+             fleet_cov as materialized ( \
+               select bucket_ms, model, sum(tok) as fleet_total \
+                 from ( \
+                   select bucket_ms, model, total as tok \
+                     from raw_buckets \
+                    where source in ('claude', 'codex', 'agy', 't3') \
+                   union all \
+                   select (c.at_ms - (c.at_ms % 3600000)) as bucket_ms, ",
+            canonical_model_sql!("c.model"),
+            " as model, (",
+            total_tokens_sql!(),
+            ") as tok \
+                     from spawn_cost_messages c \
+                    where ",
+            $gate,
+            " and c.at_ms >= ($1::bigint - ($1::bigint % 3600000)) \
+                      and c.at_ms < $2::bigint \
+                 ) fc \
+                group by bucket_ms, model \
+             ), \
+             proxy_agg as materialized ( \
+               select bucket_ms, model, sum(total) as proxy_total \
+                 from raw_buckets \
+                where source = 'astergate' \
+                group by bucket_ms, model \
+             ), \
+             scaled_raw as materialized ( \
+               select r.node, r.source, r.model, r.bucket_ms, r.usd as raw_usd, r.total as raw_total, \
+                      case when r.source = 'astergate' then \
+                        case when coalesce(pa.proxy_total, 0) > 0 \
+                             then greatest(0::numeric, pa.proxy_total - coalesce(fc.fleet_total, 0)) / pa.proxy_total \
+                             else 0::numeric end \
+                      else 1::numeric end as ratio, \
+                      r.messages as raw_messages, r.input_tokens as raw_in, \
+                      r.output_tokens as raw_out, r.cache_write_tokens as raw_cw, \
+                      r.cache_read_tokens as raw_cr \
+                 from raw_buckets r \
+                 left join proxy_agg pa on r.source = 'astergate' and pa.bucket_ms = r.bucket_ms and pa.model = r.model \
+                 left join fleet_cov fc on r.source = 'astergate' and fc.bucket_ms = r.bucket_ms and fc.model = r.model \
+             ), \
+             scaled_tokens as materialized ( \
+               select node, source, model, bucket_ms, raw_total, \
+                      case when source = 'astergate' then \
+                        case when raw_messages > 0 and ratio > 0 \
+                             then least(raw_messages, greatest(1::bigint, round(raw_messages::numeric * ratio)::bigint)) \
+                             else 0::bigint end \
+                      else raw_messages end as messages, \
+                      case when source = 'astergate' then round(raw_in::numeric * ratio)::bigint else raw_in end as input_tokens, \
+                      case when source = 'astergate' then round(raw_out::numeric * ratio)::bigint else raw_out end as output_tokens, \
+                      case when source = 'astergate' then round(raw_cw::numeric * ratio)::bigint else raw_cw end as cache_write_tokens, \
+                      case when source = 'astergate' then round(raw_cr::numeric * ratio)::bigint else raw_cr end as cache_read_tokens, \
+                      case when source = 'astergate' and raw_usd is not null then raw_usd * ratio else raw_usd end as usd \
+                 from scaled_raw \
+             ), \
+             rows as materialized ( \
+               select node, source, model, bucket_ms, messages, \
+                      input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usd, \
+                      (input_tokens::numeric + output_tokens::numeric + cache_write_tokens::numeric + cache_read_tokens::numeric) as total, \
+                      case when source = 'astergate' \
+                           then greatest(0::numeric, raw_total - (input_tokens::numeric + output_tokens::numeric + cache_write_tokens::numeric + cache_read_tokens::numeric)) \
+                           else 0::numeric end as deduped_tokens \
+                 from scaled_tokens \
+             )"
+        )
+    };
+}
+
 macro_rules! tokens_sum_sql {
     () => {
         "jsonb_build_object('input', sum(input_tokens), 'output', sum(output_tokens), 'cache_write', sum(cache_write_tokens), 'cache_read', sum(cache_read_tokens))"
@@ -287,7 +393,9 @@ const COVERAGE: &str = concat!(
 const COVERAGE_ROWS: i64 = 500;
 
 const TREND: &str = concat!(
-    "select coalesce(jsonb_agg(jsonb_build_object( \
+    "with ",
+    effective_node_usage_cte!("$4::bigint is null"),
+    " select coalesce(jsonb_agg(jsonb_build_object( \
        'since_ms', $1::bigint + s.i * $3::bigint, 'usd', coalesce(b.usd, 0), \
        'unpriced_tokens', coalesce(b.unpriced_tokens, 0)) order by s.i), '[]'::jsonb) \
      from generate_series(0::bigint, ($2::bigint - $1::bigint - 1) / $3::bigint) as s(i) \
@@ -301,13 +409,10 @@ const TREND: &str = concat!(
                            and ($4::bigint is null or c.mission_id = $4::bigint) \
                         union all \
                         select (greatest(c.bucket_ms, $1::bigint) - $1::bigint) / $3::bigint as i, c.usd, \
-                               case when c.usd is null then ",
-    total_tokens_sql!(),
-    " else 0 end as unpriced_tokens \
-                          from spawn_node_usage_buckets c \
+                               case when c.usd is null then c.total else 0 end as unpriced_tokens \
+                          from rows c \
                          where $4::bigint is null \
-                           and c.bucket_ms >= ($1::bigint - ($1::bigint % 3600000)) \
-                           and c.bucket_ms < $2::bigint) src \
+                           and c.source <> 'astergate_ext') src \
                  group by 1) b on b.i = s.i"
 );
 
@@ -331,86 +436,87 @@ const TOKEN_TREND: &str = concat!(
                  where c.at_ms >= $1::bigint and c.at_ms < $2::bigint group by 1) b on b.i = s.i"
 );
 
-const NODE_USAGE: &str = r#"
-with rows as materialized (
-    select node, source,
-           case
-               when lower(btrim(model)) ~ '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/(deepseek|glm-|coze-|qwen|kimi)'
-                 then regexp_replace(lower(btrim(model)), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/', '')
-               when lower(btrim(model)) ~ '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/.+'
-                 then regexp_replace(lower(btrim(model)), '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', '')
-               else lower(btrim(model))
-           end as model,
-           messages, input_tokens, output_tokens,
-           cache_write_tokens, cache_read_tokens, usd,
-           (input_tokens::numeric + output_tokens::numeric + cache_write_tokens::numeric + cache_read_tokens::numeric) as total
-      from spawn_node_usage_buckets
-     where bucket_ms >= ($1::bigint - ($1::bigint % 3600000))
-       and bucket_ms < $2::bigint
-),
-node_agg as (
-    select node,
-           sum(messages) as messages,
-           coalesce(sum(usd), 0) as usd,
-           jsonb_build_object(
-               'input', coalesce(sum(input_tokens), 0),
-               'output', coalesce(sum(output_tokens), 0),
-               'cache_write', coalesce(sum(cache_write_tokens), 0),
-               'cache_read', coalesce(sum(cache_read_tokens), 0)
-           ) as tokens,
-           coalesce(jsonb_agg(distinct source order by source), '[]'::jsonb) as sources
-      from rows group by node
-),
-latest_seen as (
-    select node, max(recorded_at_ms) as last_recorded_at_ms
-      from spawn_node_usage_buckets group by node
-),
-active_nodes as (
-    select name, last_beat_ms, lost_recorded
-      from spawn_node_state where status = 'active'
-)
-select jsonb_build_object(
-    'total', jsonb_build_object(
-        'usd', (select coalesce(sum(usd), 0) from rows),
-        'messages', (select coalesce(sum(messages), 0) from rows),
-        'tokens', (select jsonb_build_object(
-            'input', coalesce(sum(input_tokens), 0),
-            'output', coalesce(sum(output_tokens), 0),
-            'cache_write', coalesce(sum(cache_write_tokens), 0),
-            'cache_read', coalesce(sum(cache_read_tokens), 0)) from rows),
-        'unpriced_tokens', (select coalesce(sum(total) filter (where usd is null), 0) from rows)),
-    'by_node', coalesce((
-        select jsonb_agg(jsonb_build_object(
-            'node', n.name,
-            'status', case
-                when ls.last_recorded_at_ms >= $3::bigint - 900000 then 'reported'
-                when ls.last_recorded_at_ms is not null then 'stale'
-                when not n.lost_recorded and n.last_beat_ms >= $3::bigint - 120000 then 'no_collector'
-                else 'unreachable'
-            end,
-            'last_recorded_at_ms', ls.last_recorded_at_ms,
-            'messages', coalesce(a.messages, 0),
-            'tokens', coalesce(a.tokens, '{"input":0,"output":0,"cache_write":0,"cache_read":0}'::jsonb),
-            'usd', coalesce(a.usd, 0),
-            'sources', coalesce(a.sources, '[]'::jsonb)) order by n.name)
-          from active_nodes n
-          left join node_agg a on a.node = n.name
-          left join latest_seen ls on ls.node = n.name), '[]'::jsonb),
-    'by_model', coalesce((
-        select jsonb_agg(jsonb_build_object(
-            'model', model, 'source', source, 'messages', messages, 'tokens', tokens,
-            'usd', usd, 'unpriced_tokens', unpriced_tokens)
-            order by usd desc nulls last, model, source)
-          from (
-              select model, source, sum(messages) as messages, sum(usd) as usd,
-                     jsonb_build_object(
-                         'input', coalesce(sum(input_tokens), 0),
-                         'output', coalesce(sum(output_tokens), 0),
-                         'cache_write', coalesce(sum(cache_write_tokens), 0),
-                         'cache_read', coalesce(sum(cache_read_tokens), 0)
-                     ) as tokens,
-                     coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens
-                from rows group by model, source) g), '[]'::jsonb))"#;
+const NODE_USAGE: &str = concat!(
+    "with ",
+    effective_node_usage_cte!("true"),
+    ", \
+     owner_rows as (select * from rows where source <> 'astergate_ext'), \
+     node_agg as ( \
+       select node, \
+              coalesce(sum(messages) filter (where source <> 'astergate_ext'), 0) as messages, \
+              coalesce(sum(usd) filter (where source <> 'astergate_ext'), 0) as usd, \
+              jsonb_build_object( \
+                'input', coalesce(sum(input_tokens) filter (where source <> 'astergate_ext'), 0), \
+                'output', coalesce(sum(output_tokens) filter (where source <> 'astergate_ext'), 0), \
+                'cache_write', coalesce(sum(cache_write_tokens) filter (where source <> 'astergate_ext'), 0), \
+                'cache_read', coalesce(sum(cache_read_tokens) filter (where source <> 'astergate_ext'), 0) \
+              ) as tokens, \
+              coalesce(sum(deduped_tokens), 0) as deduped_tokens, \
+              coalesce(jsonb_agg(distinct source order by source), '[]'::jsonb) as sources \
+         from rows group by node \
+     ), \
+     latest_seen as ( \
+       select node, max(recorded_at_ms) as last_recorded_at_ms \
+         from spawn_node_usage_buckets group by node \
+     ), \
+     active_nodes as ( \
+       select name, last_beat_ms, lost_recorded \
+         from spawn_node_state where status = 'active' \
+     ), \
+     listed_nodes as ( \
+       select name, last_beat_ms, lost_recorded from active_nodes \
+       union all \
+       select distinct b.node as name, null::bigint as last_beat_ms, false as lost_recorded \
+         from spawn_node_usage_buckets b \
+        where b.source in ('astergate', 'astergate_ext') \
+          and b.node not in (select name from active_nodes) \
+     ) \
+     select jsonb_build_object( \
+       'total', jsonb_build_object( \
+         'usd', (select coalesce(sum(usd), 0) from owner_rows), \
+         'messages', (select coalesce(sum(messages), 0) from owner_rows), \
+         'tokens', (select jsonb_build_object( \
+           'input', coalesce(sum(input_tokens), 0), \
+           'output', coalesce(sum(output_tokens), 0), \
+           'cache_write', coalesce(sum(cache_write_tokens), 0), \
+           'cache_read', coalesce(sum(cache_read_tokens), 0)) from owner_rows), \
+         'unpriced_tokens', (select coalesce(sum(total) filter (where usd is null), 0) from owner_rows), \
+         'deduped_tokens', (select coalesce(sum(deduped_tokens), 0) from rows)), \
+       'by_node', coalesce(( \
+         select jsonb_agg(jsonb_build_object( \
+           'node', n.name, \
+           'status', case \
+             when ls.last_recorded_at_ms >= $3::bigint - 900000 then 'reported' \
+             when ls.last_recorded_at_ms is not null then 'stale' \
+             when not n.lost_recorded and n.last_beat_ms >= $3::bigint - 120000 then 'no_collector' \
+             else 'unreachable' \
+           end, \
+           'last_recorded_at_ms', ls.last_recorded_at_ms, \
+           'messages', coalesce(a.messages, 0), \
+           'tokens', coalesce(a.tokens, '{\"input\":0,\"output\":0,\"cache_write\":0,\"cache_read\":0}'::jsonb), \
+           'usd', coalesce(a.usd, 0), \
+           'deduped_tokens', coalesce(a.deduped_tokens, 0), \
+           'sources', coalesce(a.sources, '[]'::jsonb)) order by n.name) \
+           from listed_nodes n \
+           left join node_agg a on a.node = n.name \
+           left join latest_seen ls on ls.node = n.name), '[]'::jsonb), \
+       'by_model', coalesce(( \
+         select jsonb_agg(jsonb_build_object( \
+           'model', model, 'source', source, 'messages', messages, 'tokens', tokens, \
+           'usd', usd, 'unpriced_tokens', unpriced_tokens) \
+           order by usd desc nulls last, model, source) \
+           from ( \
+             select model, source, sum(messages) as messages, sum(usd) as usd, \
+                    jsonb_build_object( \
+                      'input', coalesce(sum(input_tokens), 0), \
+                      'output', coalesce(sum(output_tokens), 0), \
+                      'cache_write', coalesce(sum(cache_write_tokens), 0), \
+                      'cache_read', coalesce(sum(cache_read_tokens), 0) \
+                    ) as tokens, \
+                    coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
+               from rows group by model, source \
+              having sum(messages) > 0 or sum(total) > 0) g), '[]'::jsonb))"
+);
 
 const BUDGETS: &str = r"
 select coalesce(jsonb_agg(jsonb_build_object(
@@ -723,6 +829,10 @@ impl PostgresStore {
         /// `[floor_hour(since_ms), until_ms)` (includes the full UTC hour containing `since_ms`).
         pub fn cost_node_usage(&self, since_ms: i64, until_ms: i64, now_ms: i64) -> Result<Value, StoreError> {
             query_json(NODE_USAGE, &since_ms, &until_ms, &now_ms)
+        }
+        /// Owner-only authoritative hourly upsert for reverse-proxy usage buckets.
+        pub fn cost_proxy_usage_ingest(&self, node: &str, rows: &Value, prices: &Value) -> Result<Value, StoreError> {
+            query_json("select spawn_cost_proxy_usage_ingest($1, $2, $3)", &node, rows, prices)
         }
     }
 

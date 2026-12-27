@@ -3,7 +3,7 @@ import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
 import { useStorePoll } from "../../storePoll";
 import {
-  billingTierBadgeLabel, billingTiersSummary, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines, sortNodeUsageModels,
+  billingTierBadgeLabel, billingTiersSummary, compactCount, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines, sortNodeUsageModels,
   unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type ModelTier, type Row,
 } from "../../cost.ts";
 import {
@@ -283,7 +283,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
           )}
           {data.node_usage && (() => {
             const sortedModels = sortNodeUsageModels(data.node_usage.by_model);
-            const tierCounts: Record<ModelTier, number> = { payg_api: 0, fixed_subscription: 0, internal_free: 0 };
+            const tierCounts: Record<ModelTier, number> = { payg_api: 0, fixed_subscription: 0, internal_free: 0, external_key: 0 };
             for (const m of sortedModels) tierCounts[m.tier ?? "fixed_subscription"] += 1;
             const activeTier = tierFilter !== "all" && tierCounts[tierFilter] > 0 ? tierFilter : "all";
             const visibleModels = activeTier === "all"
@@ -294,8 +294,10 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
               ["payg_api", t(`按量 (${tierCounts.payg_api})`, `PAYG (${tierCounts.payg_api})`)],
               ["fixed_subscription", t(`订阅 (${tierCounts.fixed_subscription})`, `Sub (${tierCounts.fixed_subscription})`)],
               ["internal_free", t(`免费 (${tierCounts.internal_free})`, `Free (${tierCounts.internal_free})`)],
+              ["external_key", t(`外部 (${tierCounts.external_key})`, `Ext (${tierCounts.external_key})`)],
             ] as const).filter(([id]) => id === "all" || tierCounts[id] > 0);
             const nodeTotalTok = data.node_usage.total.tokens.input + data.node_usage.total.tokens.output + data.node_usage.total.tokens.cache_write + data.node_usage.total.tokens.cache_read;
+            const totalDeduped = data.node_usage.total.deduped_tokens ?? 0;
             return (
               <Card className="min-w-0" data-testid="cost-node-usage">
                 <CardHeader
@@ -303,6 +305,18 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                   title={`${t("节点本机用量覆盖", "Fleet node usage ingest")} · ${formatUsd(data.node_usage.total.usd)} · ${formatTokens(nodeTotalTok)} tok`}
                   meta={
                     <span className="tnum flex flex-wrap items-center gap-2 text-caption text-faint-foreground">
+                      {totalDeduped > 0 && (
+                        <span
+                          data-testid="cost-node-deduped"
+                          title={t(
+                            `已从反向代理流量中剔除 ${formatTokens(totalDeduped)} 个与节点/远程重复计数的 token`,
+                            `Deduped ${formatTokens(totalDeduped)} reverse-proxy tokens already covered by fleet/remote`,
+                          )}
+                          className="rounded bg-inset px-1.5 py-0.5 text-micro text-muted-foreground"
+                        >
+                          {t(`已去重 ${compactCount(totalDeduped)} tok`, `Deduped ${compactCount(totalDeduped)} tok`)}
+                        </span>
+                      )}
                       {data.node_usage.total.unpriced_tokens > 0 && (
                         <UnpricedMark
                           text={unpricedShort(data.node_usage.total.unpriced_tokens, locale) ?? ""}
@@ -322,25 +336,33 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                     <p className="text-caption text-faint-foreground">{t("暂无节点用量上报。", "No node usage rows yet.")}</p>
                   ) : (
                     <div className="flex flex-wrap gap-2">
-                      {data.node_usage.by_node.map((n) => (
-                        <span
-                          key={n.node}
-                          data-node-status={n.status}
-                          title={`${n.messages} msgs${n.sources.length ? ` · ${n.sources.join(", ")}` : ""}`}
-                          className={cx(
-                            "tnum inline-flex items-center gap-1.5 rounded-chip border border-surface-border px-2.5 py-1 text-micro",
-                            n.status === "reported"
-                              ? "bg-success/10 text-success"
-                              : n.status === "no_collector"
-                                ? "bg-inset text-muted-foreground"
-                                : "bg-wait-tint text-warning",
-                          )}
-                        >
-                          <strong className="font-mono">{n.node}</strong>
-                          <span>{nodeUsageStatusLabel(n.status, locale)}</span>
-                          <span>· {formatTokens(n.tokens.input + n.tokens.output + n.tokens.cache_write + n.tokens.cache_read)}</span>
-                        </span>
-                      ))}
+                      {data.node_usage.by_node.map((n) => {
+                        const deduped = n.deduped_tokens ?? 0;
+                        return (
+                          <span
+                            key={n.node}
+                            data-node-status={n.status}
+                            title={`${n.messages} msgs${n.sources.length ? ` · ${n.sources.join(", ")}` : ""}${deduped > 0 ? ` · ${t(`去重 ${formatTokens(deduped)}`, `deduped ${formatTokens(deduped)}`)}` : ""}`}
+                            className={cx(
+                              "tnum inline-flex items-center gap-1.5 rounded-chip border border-surface-border px-2.5 py-1 text-micro",
+                              n.status === "reported"
+                                ? "bg-success/10 text-success"
+                                : n.status === "no_collector"
+                                  ? "bg-inset text-muted-foreground"
+                                  : "bg-wait-tint text-warning",
+                            )}
+                          >
+                            <strong className="font-mono">{n.node}</strong>
+                            <span>{nodeUsageStatusLabel(n.status, locale)}</span>
+                            <span>· {formatTokens(n.tokens.input + n.tokens.output + n.tokens.cache_write + n.tokens.cache_read)}</span>
+                            {deduped > 0 && (
+                              <span className="text-muted-foreground">
+                                · {t(`去重 ${compactCount(deduped)}`, `dedup ${compactCount(deduped)}`)}
+                              </span>
+                            )}
+                          </span>
+                        );
+                      })}
                     </div>
                   )}
                   {sortedModels.length > 0 && (
@@ -382,7 +404,9 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                                       ? "bg-success/10 text-success"
                                       : tier === "payg_api"
                                         ? "bg-info-tint text-info"
-                                        : "bg-inset text-muted-foreground",
+                                        : tier === "external_key"
+                                          ? "bg-wait-tint text-warning"
+                                          : "bg-inset text-muted-foreground",
                                   )}
                                 >
                                   {billingTierBadgeLabel(tier, locale)}

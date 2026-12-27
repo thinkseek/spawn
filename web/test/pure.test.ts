@@ -16,7 +16,7 @@ import { browserStorage, readStoredJson, readStoredText, writeStoredJson, writeS
 import { commandGist, commandSummary, commandWords, foldCommands, inputAt, inputLeads, INPUT_FRESH_MS } from "../src/commands.ts";
 import { KEY_NAMES, armHint, clickArms, keyHint, keyLabel, keyName, panelKey, slashFocusesSearch } from "../src/keys.ts";
 import type { KeyPress } from "../src/keys.ts";
-import { compactCount as costCompact, costView, dashboard, sortNodeUsageModels, unpricedNote, unpricedNoteTitle } from "../src/cost.ts";
+import { billingTierBadgeLabel, compactCount as costCompact, costView, dashboard, sortNodeUsageModels, unpricedNote, unpricedNoteTitle } from "../src/cost.ts";
 import { modelCostTitle } from "../src/scorecardFormat.ts";
 import { snapshotFreshness, effectiveSnapshotFreshness, taskTitle, missionName } from "../src/ordering.ts";
 import { spanCounts } from "../src/traceWindow.ts";
@@ -355,6 +355,7 @@ test("node usage sorting and unified fleet dashboard", () => {
       by_model: [
         { source: "claude", model: "claude-opus-5-5", tier: "fixed_subscription" as const, messages: 2, tokens: tok(200), usd: 8.65, unpriced_tokens: 0 },
         { source: "agy", model: "gemini-4-neon-high", tier: "fixed_subscription" as const, messages: 3, tokens: tok(300), usd: 30.0, unpriced_tokens: 0 },
+        { source: "astergate_ext", model: "external-only-model", tier: "external_key" as const, messages: 1, tokens: tok(999), usd: 15.0, unpriced_tokens: 0 },
       ],
     },
     billing_tiers: {
@@ -371,6 +372,9 @@ test("node usage sorting and unified fleet dashboard", () => {
   assert.equal(fleetDash.models[0]?.key, "claude-opus-5-5");
   assert.equal(fleetDash.models[0]?.usd, "$49.92");
   assert.equal(fleetDash.models[1]?.key, "gemini-4-neon-high");
+  assert.equal(fleetDash.models.some((m) => m.key === "external-only-model"), false);
+  assert.equal(billingTierBadgeLabel("external_key", "zh"), "外部 Key");
+  assert.equal(billingTierBadgeLabel("external_key", "en"), "Ext");
 
   const scopedDash = dashboard({ ...fleetAnswer, mission: 4 }, "en");
   assert.equal(scopedDash.spend.value, "$41.27");
