@@ -2941,7 +2941,6 @@
         "crates/spawn-cli/src/core_lines_sample.rs",
         "crates/spawn-cli/src/cost.rs",
         "crates/spawn-cli/src/cost/archive.rs",
-        "crates/spawn-cli/src/cost/sessions.rs",
         "crates/spawn-cli/src/model_prices.rs",
         "crates/spawn-cli/src/model_prices_tests.rs",
         "crates/spawn-cli/src/scorecard.rs",

@@ -154,9 +154,7 @@ Owned copy of Claude Code JSONL transcripts (`spawn_core::transcripts` / `spawn_
   and `tokens_short` (`"window"` / `"previous"` / `null`, `tokens_from_ms`).
 - **Restore & cost**: missing transcripts restore atomically on `resume` (missing with no archive fails resume instead of starting blank); startup archive
   thread backfills `spawn_cost_messages` (Claude, `agy`, and `codex` with `turn_context` model resolution) tracked in `spawn_cost_archive_files`
-  ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)), and local session accounting scans `$CLAUDE_CONFIG_DIR/projects`, `$HOME/.claude/projects`,
-  `$HOME/.t3/*/projects`, `$HOME/.codex/sessions`, and `$HOME/.gemini/antigravity-cli/brain` into `spawn_cost_session_messages`. Host-local, never
-  auto-pruned.
+  ([SPAWN-MANUAL.tree.md](./SPAWN-MANUAL.tree.md)). Fleet-wide non-engine local session usage is collected by `spawn-node` via `POST /node/v1/usage` into `spawn_node_usage_buckets` (legacy `spawn_cost_session_messages` / `spawn_cost_session_files` tables are retained non-destructively with no active writer). Host-local archives are never auto-pruned.
 
 ## Disk room
 

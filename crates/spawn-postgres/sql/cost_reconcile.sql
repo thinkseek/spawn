@@ -44,7 +44,7 @@ returns boolean language sql immutable parallel safe as $$
                     select nullif(regexp_replace(regexp_replace(regexp_replace(regexp_replace(lower(btrim(
                                         regexp_replace(coalesce(u.raw, ''), '^\s+|\s+$', '', 'g'),
                                         E' \t\r\n\x0b\x0c' || chr(160) || chr(12288))),
-                                        '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', ''),
+                                        '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough|anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', ''),
                                         '-(low|medium|high|xhigh|max|ultrafast)$', ''),
                                 '-[0-9]{6,8}$', ''), '-(low|medium|high|xhigh|max|ultrafast)$', ''), '') as c) s
                 where s.c is not null)
@@ -170,10 +170,7 @@ begin
                             + excluded.cache_write_tokens::numeric + excluded.cache_read_tokens::numeric
                             > c.input_tokens::numeric + c.output_tokens::numeric
                               + c.cache_write_tokens::numeric + c.cache_read_tokens::numeric) as g) x)
-    returning c.usage_source, c.message_id), dropped as (
-        delete from spawn_cost_session_messages s
-         where exists (select 1 from upserted u where u.usage_source = 'claude' and u.message_id = s.message_id)
-        returning 1)
+    returning c.usage_source, c.message_id)
     select count(*) into v_count from upserted;
     if v_count > 0 then
         perform pg_notify('spawn_cost', (select c.relnamespace::regnamespace::text from pg_class c where c.oid = 'spawn_cost_messages'::regclass));
@@ -254,10 +251,7 @@ begin
                               coalesce(t.cache_write, 0), coalesce(t.cache_read, 0)), t.rates, 0, 0, spawn_now_ms(), 0
           from tasked t
         on conflict (usage_source, message_id) do nothing
-        returning message_id), dropped as (
-        delete from spawn_cost_session_messages s
-         where s.message_id in (select message_id from added)
-        returning 1)
+        returning message_id)
     select (select count(*) from added), (select count(*) from given) - (select count(*) from placed)
       into v_counted, v_unplaced;
     if v_counted > 0 then
@@ -267,94 +261,7 @@ begin
     return jsonb_build_object('counted', v_counted, 'unplaced', v_unplaced);
 end $$;
 
-create or replace function spawn_cost_session_record(p_prices jsonb, p_messages jsonb, p_files jsonb)
-returns jsonb language plpgsql security definer as $$
-declare
-    v_counted bigint;
-    v_changed bigint;
-    v_engine bigint;
-    v_invalid bigint;
-begin
-    if spawn_mission_caller() is distinct from 'owner' then
-        raise exception '% may not record costs', session_user using errcode = '42501';
-    end if;
-    if jsonb_typeof(p_prices) is distinct from 'object' then
-        raise exception 'the prices are a JSON object, not %', p_prices;
-    end if;
-    if jsonb_typeof(p_messages) is distinct from 'array' then
-        raise exception 'the messages are a JSON array, not %', p_messages;
-    end if;
-    if jsonb_typeof(p_files) is distinct from 'array' then
-        raise exception 'the files are a JSON array, not %', p_files;
-    end if;
-    perform spawn_lock_migrate_shared();
-    if jsonb_array_length(p_messages) = 0 and jsonb_array_length(p_files) = 0 then
-        return jsonb_build_object('counted', 0, 'changed', 0, 'engine', 0, 'invalid', 0);
-    end if;
-    perform pg_advisory_xact_lock(1399957341);
-    p_prices := spawn_cost_catalog(p_prices);
-    with lines as (
-        select x.message_id, x.project, x.session_id, x.model, x.at_ms,
-               coalesce(x.input, 0) as input, coalesce(x.output, 0) as output,
-               coalesce(x.cache_write, 0) as cache_write, coalesce(x.cache_read, 0) as cache_read,
-               coalesce(x.input, 0)::numeric + coalesce(x.output, 0)::numeric
-                 + coalesce(x.cache_write, 0)::numeric + coalesce(x.cache_read, 0)::numeric as total
-          from jsonb_to_recordset(p_messages) as x(message_id text, project text, session_id text, model text, at_ms bigint,
-                    input bigint, output bigint, cache_write bigint, cache_read bigint)
-         where nullif(x.message_id, '') is not null and nullif(x.project, '') is not null
-           and nullif(x.session_id, '') is not null and nullif(x.model, '') is not null and x.at_ms is not null), given as (
-        select t.message_id, t.project, t.session_id, t.model, t.at_ms, b.input, b.output, b.cache_write, b.cache_read, b.total
-          from (select distinct on (message_id) message_id, project, session_id, model, at_ms
-                  from lines order by message_id, at_ms, total desc) t
-          join (select distinct on (message_id) message_id, input, output, cache_write, cache_read, total
-                  from lines order by message_id, total desc, at_ms) b using (message_id)), engine as (
-        select g.message_id from given g
-         where exists (select 1 from spawn_cost_messages c
-                        where c.usage_source = 'claude' and c.message_id = g.message_id)), yielded as (
-        delete from spawn_cost_session_messages s
-         where s.message_id in (select message_id from engine)
-        returning 1), held as (
-        select h.message_id, h.at_ms, h.input_tokens::numeric + h.output_tokens::numeric
-                 + h.cache_write_tokens::numeric + h.cache_read_tokens::numeric as total
-          from spawn_cost_session_messages h
-         where h.message_id in (select message_id from given) and h.message_id not in (select message_id from engine)
-    ), added as (
-        insert into spawn_cost_session_messages (message_id, project, session_id, model, at_ms, input_tokens, output_tokens,
-             cache_write_tokens, cache_read_tokens, usd, rates, recorded_at_ms)
-        select g.message_id, g.project, g.session_id, g.model, g.at_ms, g.input, g.output, g.cache_write, g.cache_read,
-               spawn_cost_usd(spawn_cost_price_lookup(p_prices, g.model), g.input, g.output, g.cache_write, g.cache_read),
-               spawn_cost_price_lookup(p_prices, g.model), spawn_now_ms()
-          from given g
-         where g.message_id not in (select message_id from engine) and g.message_id not in (select message_id from held)
-        on conflict (message_id) do nothing
-        returning 1), grown as (
-        update spawn_cost_session_messages m
-           set input_tokens = case when g.total > h.total then g.input else m.input_tokens end,
-               output_tokens = case when g.total > h.total then g.output else m.output_tokens end,
-               cache_write_tokens = case when g.total > h.total then g.cache_write
-                                         else m.cache_write_tokens end,
-               cache_read_tokens = case when g.total > h.total then g.cache_read
-                                        else m.cache_read_tokens end, usd = case when g.total > h.total
-                          then spawn_cost_usd(spawn_cost_price_lookup(p_prices, m.model), g.input, g.output,
-                                              g.cache_write, g.cache_read)
-                          else m.usd end, rates = case when g.total > h.total
-                            then spawn_cost_price_lookup(p_prices, m.model) else m.rates end, at_ms = least(m.at_ms, g.at_ms),
-               recorded_at_ms = spawn_now_ms()
-          from given g join held h on h.message_id = g.message_id
-         where m.message_id = g.message_id and (g.total > h.total or g.at_ms < h.at_ms)
-        returning 1), marked as (
-        insert into spawn_cost_session_files (file, inode, offset_bytes, length, modified_ms, read_at_ms)
-        select f.file, f.inode, f.offset_bytes, f.length, f.modified_ms, spawn_now_ms()
-          from jsonb_to_recordset(p_files) as f(file text, inode bigint, offset_bytes bigint, length bigint, modified_ms bigint)
-         where nullif(f.file, '') is not null and f.inode is not null
-           and f.offset_bytes is not null and f.length is not null and f.modified_ms is not null
-        on conflict (file) do update set inode = excluded.inode, offset_bytes = excluded.offset_bytes,
-               length = excluded.length, modified_ms = excluded.modified_ms, read_at_ms = excluded.read_at_ms
-        returning 1)
-    select (select count(*) from added), (select count(*) from grown), (select count(*) from engine),
-           jsonb_array_length(p_messages) - (select count(*) from lines) into v_counted, v_changed, v_engine, v_invalid;
-    return jsonb_build_object('counted', v_counted, 'changed', v_changed, 'engine', v_engine, 'invalid', v_invalid);
-end $$;
+drop function if exists spawn_cost_session_record(jsonb, jsonb, jsonb);
 
 create or replace function spawn_task_models(p_task bigint) returns jsonb language sql stable security definer as $$
     select jsonb_build_object('served_model', coalesce(m.attested_model, m.model), 'reported_model', m.model,
@@ -443,7 +350,7 @@ declare
 begin
     foreach v_fn in array array[ 'spawn_cost_model_mismatch(text, text, text)', 'spawn_cost_task_conflict(bigint)',
         'spawn_cost_changes(bigint)', 'spawn_cost_record(jsonb)', 'spawn_cost_archive_record(jsonb, jsonb)',
-        'spawn_cost_session_record(jsonb, jsonb, jsonb)', 'spawn_task_models(bigint)', 'spawn_task_models_bulk(bigint[])' ] loop
+        'spawn_task_models(bigint)', 'spawn_task_models_bulk(bigint[])' ] loop
         execute format('alter function %s set search_path = %I, pg_temp', v_fn, current_schema());
         execute format('revoke execute on function %s from public', v_fn);
     end loop;
@@ -451,7 +358,7 @@ begin
     foreach v_login in array array[ 'spawn_reader', 'spawn_supervisor', 'spawn_human', 'spawn_node_gateway' ] loop
         foreach v_fn in array array[ 'spawn_cost_model_mismatch(text, text, text)', 'spawn_cost_task_conflict(bigint)',
             'spawn_cost_changes(bigint)', 'spawn_cost_record(jsonb)', 'spawn_cost_archive_record(jsonb, jsonb)',
-            'spawn_cost_session_record(jsonb, jsonb, jsonb)', 'spawn_task_models(bigint)', 'spawn_task_models_bulk(bigint[])'
+            'spawn_task_models(bigint)', 'spawn_task_models_bulk(bigint[])'
         ] loop
             execute format('revoke all on function %s from %I', v_fn, spawn_login_role(v_login));
         end loop;

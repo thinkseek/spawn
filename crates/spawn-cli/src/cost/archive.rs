@@ -315,10 +315,10 @@ fn files(directory: &Path) -> Result<Vec<ArchiveFile>, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Folded {
-    pub(super) at_ms: i64,
-    pub(super) model: String,
-    pub(super) usage: [u64; 4],
+struct Folded {
+    at_ms: i64,
+    model: String,
+    usage: [u64; 4],
 }
 
 impl Folded {
@@ -326,7 +326,7 @@ impl Folded {
         usage.iter().fold(0_u64, |sum, c| sum.saturating_add(*c))
     }
 
-    pub(super) fn fold(&mut self, other: Folded) {
+    fn fold(&mut self, other: Folded) {
         if other.at_ms < self.at_ms {
             self.at_ms = other.at_ms;
             self.model = other.model;
@@ -352,7 +352,7 @@ impl Folded {
     }
 }
 
-pub(super) fn line_message(line: &[u8]) -> Option<(String, Folded)> {
+fn line_message(line: &[u8]) -> Option<(String, Folded)> {
     let text = std::str::from_utf8(line).ok()?;
     match spawn_core::ingest::claude_usage(text.trim_end())?.kind {
         EventKind::ModelUsage {
@@ -380,7 +380,7 @@ pub(super) fn line_message(line: &[u8]) -> Option<(String, Folded)> {
     }
 }
 
-pub(super) fn line_message_with(
+fn line_message_with(
     line: &[u8],
     cursor: &mut spawn_core::driver::LineCursor,
     codex_model: &mut Option<String>,

@@ -181,7 +181,6 @@ impl LocalHost {
         }
         cost::archive::start(root, prices);
         crate::serve::capabilities::start();
-        cost::sessions::start(crate::config::home_dir(), root, prices);
         Ok(())
     }
 }

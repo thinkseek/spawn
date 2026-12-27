@@ -300,11 +300,12 @@ fn cost_node_usage_normalizes_vendor_prefixes_without_duplicate_keys() {
         row("claude", "passthrough/claude-opus-5-5", 1, 40),
         row("codex", "deepseek/deepseek-flash", 2, 60),
         row("codex", "deepseek-flash", 3, 90),
+        row("codex", "cursor/gpt-6.3-astra", 1, 70),
     ]);
     let res = store
         .node_gw_usage(&node, BOOT_ID, &batch, &json!({}), |a| a["ok"] == true)
         .unwrap();
-    assert_eq!(res.answer["accepted"], 9);
+    assert_eq!(res.answer["accepted"], 10);
 
     let out = store
         .cost_node_usage(now - 86_400_000, now + 60_000, now)
@@ -337,6 +338,55 @@ fn cost_node_usage_normalizes_vendor_prefixes_without_duplicate_keys() {
     );
     assert_eq!(find("claude", "ark/kuka-t")["messages"], 1);
     assert_eq!(find("claude", "passthrough/claude-opus-5-5")["messages"], 1);
+    assert_eq!(find("codex", "gpt-6.3-astra")["messages"], 1);
+}
+
+#[test]
+fn cost_trend_includes_node_usage_only_when_unscoped() {
+    let (store, schema) = store("cost_trend_fleet");
+    let mut client = admin(&schema);
+    let node = enroll_node(&store, "mac24", 91);
+    let now: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let hour = now - (now % HOUR_MS);
+    let batch = json!([{
+        "source": "agy",
+        "model": "gemini-4-neon",
+        "bucket_ms": hour,
+        "messages": 1,
+        "input_tokens": 1_000_000,
+        "output_tokens": 0,
+        "cache_write_tokens": 0,
+        "cache_read_tokens": 0,
+        "observed_at_ms": hour + 1000
+    }]);
+    let prices = json!({
+        "gemini-4-neon": {"input": 3.0, "output": 15.0, "cache_write": 3.0, "cache_read": 0.15}
+    });
+    assert_eq!(
+        store
+            .node_gw_usage(&node, BOOT_ID, &batch, &prices, |a| a["ok"] == true)
+            .unwrap()
+            .answer["accepted"],
+        1
+    );
+    let sum_usd = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["usd"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
+    };
+    let fleet = store
+        .cost_trend_for_mission(hour - HOUR_MS, hour + HOUR_MS, HOUR_MS, None)
+        .unwrap();
+    let scoped = store
+        .cost_trend_for_mission(hour - HOUR_MS, hour + HOUR_MS, HOUR_MS, Some(1))
+        .unwrap();
+    assert!((sum_usd(&fleet) - 3.0).abs() < 1e-6, "fleet={fleet}");
+    assert!(sum_usd(&scoped).abs() < 1e-9, "scoped={scoped}");
 }
 
 #[test]

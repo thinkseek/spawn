@@ -291,13 +291,24 @@ const TREND: &str = concat!(
        'since_ms', $1::bigint + s.i * $3::bigint, 'usd', coalesce(b.usd, 0), \
        'unpriced_tokens', coalesce(b.unpriced_tokens, 0)) order by s.i), '[]'::jsonb) \
      from generate_series(0::bigint, ($2::bigint - $1::bigint - 1) / $3::bigint) as s(i) \
-     left join (select (c.at_ms - $1::bigint) / $3::bigint as i, coalesce(sum(c.usd), 0) as usd, \
-                       coalesce(sum(",
+     left join (select i, coalesce(sum(usd), 0) as usd, coalesce(sum(unpriced_tokens), 0) as unpriced_tokens \
+                  from (select (c.at_ms - $1::bigint) / $3::bigint as i, c.usd, \
+                               case when c.usd is null then ",
     total_tokens_sql!(),
-    ") filter (where c.usd is null), 0) as unpriced_tokens \
-                  from spawn_cost_messages c \
-                 where c.at_ms >= $1::bigint and c.at_ms < $2::bigint \
-                   and ($4::bigint is null or c.mission_id = $4::bigint) group by 1) b on b.i = s.i"
+    " else 0 end as unpriced_tokens \
+                          from spawn_cost_messages c \
+                         where c.at_ms >= $1::bigint and c.at_ms < $2::bigint \
+                           and ($4::bigint is null or c.mission_id = $4::bigint) \
+                        union all \
+                        select (greatest(c.bucket_ms, $1::bigint) - $1::bigint) / $3::bigint as i, c.usd, \
+                               case when c.usd is null then ",
+    total_tokens_sql!(),
+    " else 0 end as unpriced_tokens \
+                          from spawn_node_usage_buckets c \
+                         where $4::bigint is null \
+                           and c.bucket_ms >= ($1::bigint - ($1::bigint % 3600000)) \
+                           and c.bucket_ms < $2::bigint) src \
+                 group by 1) b on b.i = s.i"
 );
 
 const TOKEN_TREND: &str = concat!(
@@ -320,36 +331,14 @@ const TOKEN_TREND: &str = concat!(
                  where c.at_ms >= $1::bigint and c.at_ms < $2::bigint group by 1) b on b.i = s.i"
 );
 
-const SESSIONS: &str = concat!(
-    "with m as materialized ( \
-       select c.project, c.usd, c.input_tokens, c.output_tokens, c.cache_write_tokens, c.cache_read_tokens, ",
-    total_tokens_sql!(),
-    " as total \
-         from spawn_cost_session_messages c where c.at_ms >= $1 and c.at_ms < $2 \
-     ) \
-     select jsonb_build_object( \
-       'total', ",
-    total_json_sql!(),
-    ", \
-       'rows', coalesce((select jsonb_agg(jsonb_build_object( \
-                     'project', project, 'usd', usd, 'tokens', tokens, 'unpriced_tokens', unpriced_tokens) \
-                     order by usd desc, unpriced_tokens desc, project) \
-                   from (select project, coalesce(sum(usd), 0) as usd, ",
-    tokens_sum_sql!(),
-    " as tokens, \
-                                coalesce(sum(total) filter (where usd is null), 0) as unpriced_tokens \
-                           from m group by project) g), '[]'::jsonb), \
-       'counted_since_ms', (select min(at_ms) from spawn_cost_session_messages))"
-);
-
 const NODE_USAGE: &str = r#"
 with rows as materialized (
     select node, source,
            case
                when lower(btrim(model)) ~ '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/(deepseek|glm-|coze-|qwen|kimi)'
                  then regexp_replace(lower(btrim(model)), '^((passthrough/)?accounts/fireworks/(models|routers)|passthrough)/', '')
-               when lower(btrim(model)) ~ '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/.+'
-                 then regexp_replace(lower(btrim(model)), '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini)/', '')
+               when lower(btrim(model)) ~ '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/.+'
+                 then regexp_replace(lower(btrim(model)), '^(anthropic|openai|google|deepseek|openrouter|vertex_ai|gemini|cursor)/', '')
                else lower(btrim(model))
            end as model,
            messages, input_tokens, output_tokens,
@@ -730,10 +719,6 @@ impl PostgresStore {
         pub fn cost_budgets_for_mission(&self, since_ms: i64, until_ms: i64, mission_id: Option<i64>) -> Result<Value, StoreError> {
             query_json(BUDGETS, &since_ms, &until_ms, &mission_id)
         }
-        /// External Claude Code session cost in `[since_ms, until_ms)`.
-        pub fn cost_sessions(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
-            query_json(SESSIONS, &since_ms, &until_ms)
-        }
         /// Hourly node-side local token usage buckets and fleet ingest status for
         /// `[floor_hour(since_ms), until_ms)` (includes the full UTC hour containing `since_ms`).
         pub fn cost_node_usage(&self, since_ms: i64, until_ms: i64, now_ms: i64) -> Result<Value, StoreError> {
@@ -804,43 +789,6 @@ impl PostgresStore {
     /// Missions with daily budgets and spend in `[since_ms, until_ms)`.
     pub fn cost_budgets(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
         self.cost_budgets_for_mission(since_ms, until_ms, None)
-    }
-
-    /// Record external session `messages` and `files` progress (`spawn_cost_session_record`).
-    pub fn cost_session_record(
-        &self,
-        prices: &Value,
-        messages: &[SessionMessage],
-        files: &[SessionFile],
-    ) -> Result<SessionCounted, StoreError> {
-        let messages = to_json_arg("the messages", messages)?;
-        let files = to_json_arg("the files", files)?;
-        let answer = self.query_json(
-            "select spawn_cost_session_record($1, $2, $3)",
-            &[prices, &messages, &files],
-        )?;
-        let count = |name: &str| answer[name].as_i64().unwrap_or_default();
-        Ok(SessionCounted {
-            counted: count("counted"),
-            changed: count("changed"),
-            engine: count("engine"),
-            invalid: count("invalid"),
-        })
-    }
-
-    /// All tracked external session transcript files ordered by path.
-    pub fn cost_session_files(&self) -> Result<Vec<SessionFile>, StoreError> {
-        self.query_map(
-            "select file, inode, offset_bytes, length, modified_ms from spawn_cost_session_files order by file",
-            &[],
-            |row| SessionFile {
-                file: row.get(0),
-                inode: row.get(1),
-                offset_bytes: row.get(2),
-                length: row.get(3),
-                modified_ms: row.get(4),
-            },
-        )
     }
 
     /// Count archived messages priced by `prices` (`spawn_cost_archive_record`).
@@ -1264,55 +1212,4 @@ pub struct ArchiveFile {
     pub length: i64,
     /// File modification timestamp (ms).
     pub modified_ms: i64,
-}
-
-/// Folded assistant message from an external Claude Code session.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct SessionMessage {
-    /// Encoded project directory name.
-    pub project: String,
-    /// Session transcript file stem.
-    pub session_id: String,
-    /// Provider message identifier.
-    pub message_id: String,
-    /// Reported model name.
-    pub model: String,
-    /// Earliest message timestamp (ms).
-    pub at_ms: i64,
-    /// Input token count.
-    pub input: i64,
-    /// Output token count.
-    pub output: i64,
-    /// Prompt-cache creation token count.
-    pub cache_write: i64,
-    /// Prompt-cache read token count.
-    pub cache_read: i64,
-}
-
-/// External session transcript file scan progress.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct SessionFile {
-    /// Relative path `<project>/<session>.jsonl`.
-    pub file: String,
-    /// Filesystem inode number.
-    pub inode: i64,
-    /// Byte offset of the last complete line read.
-    pub offset_bytes: i64,
-    /// File length in bytes.
-    pub length: i64,
-    /// File modification timestamp (ms).
-    pub modified_ms: i64,
-}
-
-/// Counts returned by [`PostgresStore::cost_session_record`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SessionCounted {
-    /// Newly recorded external session messages.
-    pub counted: i64,
-    /// Updated existing messages.
-    pub changed: i64,
-    /// Messages already covered by engine accounting.
-    pub engine: i64,
-    /// Skipped invalid lines.
-    pub invalid: i64,
 }
