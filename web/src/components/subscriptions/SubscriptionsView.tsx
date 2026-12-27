@@ -338,7 +338,7 @@ export function SubscriptionsView() {
       title={
         <span className="flex items-center gap-2">
           <KeyRound size={17} className="text-faint-foreground" aria-hidden="true" />
-          <h1 className="truncate text-body font-semibold text-foreground">
+          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
             {t("订阅与运行时凭据状态", "Subscriptions & runtime capacity")}
           </h1>
         </span>
@@ -471,7 +471,7 @@ export function SubscriptionsView() {
                       <a
                         href="#/cost"
                         className={cx(
-                          "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                          "inline-flex min-h-7 items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2.5",
                           FOCUS_RING,
                         )}
                       >

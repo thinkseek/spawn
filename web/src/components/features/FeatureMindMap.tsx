@@ -326,7 +326,7 @@ export function FeatureMindMap({
       const scaleY = availH / Math.max(height, 1);
       // On tall expanded portrait trees, avoid shrinking cards to ants: keep a
       // readable minimum scale and top-align so the opened branch stays crisp.
-      const portraitReadableFloor = isPortrait ? Math.min(scaleX, 0.56) : MIND_MAP_MIN_ZOOM;
+      const portraitReadableFloor = isPortrait ? Math.min(scaleX, 0.50) : MIND_MAP_MIN_ZOOM;
       const rawScale = Math.min(1.25, scaleX, Math.max(scaleY, portraitReadableFloor));
       const scale = Math.max(MIND_MAP_MIN_ZOOM, rawScale);
       const x = sidePad + Math.max(0, (availW - width * scale) / 2) - left * scale;
@@ -738,6 +738,7 @@ export function FeatureMindMap({
   }, [activeFocusId, tree, relationIndex, locale, mission]);
   const activeLinkKinds = presentRelationKinds.filter((kind) => activeRelations.has(kind)).length;
   const [linksOpen, setLinksOpen] = useState(false);
+  const [legendOpen, setLegendOpen] = useState(false);
   const linksRef = useRef<HTMLDivElement | null>(null);
   // The link filter closes on Escape or a click outside it.
   useEffect(() => {
@@ -764,7 +765,7 @@ export function FeatureMindMap({
 
   const matchCount = layout.matchedIds.size;
   const hudButton =
-    "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10";
+    "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11";
   const glassPill =
     "border border-surface-border bg-surface/92 shadow-card backdrop-blur-sm";
 
@@ -1052,6 +1053,17 @@ export function FeatureMindMap({
             selectedNodeId && "max-md:hidden md:right-[412px]",
           )}
         >
+          {mission.features.length > 0 && (
+            <button
+              type="button"
+              data-mindmap-hud="true"
+              aria-expanded={legendOpen}
+              onClick={() => setLegendOpen((v) => !v)}
+              className={cx(hudButton, glassPill, "pointer-events-auto rounded-card px-2.5 md:hidden", FOCUS_RING)}
+            >
+              {tr(locale, "图例", "Legend")}
+            </button>
+          )}
           <div
             data-mindmap-hud="true"
             className={cx(
@@ -1065,7 +1077,7 @@ export function FeatureMindMap({
               title={tr(locale, "缩小", "Zoom out")}
               aria-label={tr(locale, "缩小", "Zoom out")}
               className={cx(
-                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-10",
+                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
                 FOCUS_RING,
               )}
             >
@@ -1083,7 +1095,7 @@ export function FeatureMindMap({
               title={tr(locale, "放大", "Zoom in")}
               aria-label={tr(locale, "放大", "Zoom in")}
               className={cx(
-                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-10",
+                "grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
                 FOCUS_RING,
               )}
             >
@@ -1189,9 +1201,10 @@ export function FeatureMindMap({
           role="group"
           aria-label={tr(locale, "状态图例筛选", "Truth status highlight")}
           className={cx(
-            "pointer-events-auto flex flex-wrap items-center gap-1",
-            "max-md:relative max-md:border-x-0 max-md:border-b-0 max-md:border-t max-md:border-surface-border max-md:bg-surface max-md:px-2 max-md:py-1.5 max-md:shadow-none",
-            "md:absolute md:bottom-3 md:left-3 md:z-10 md:w-fit md:rounded-card md:px-2 md:py-1 md:shadow-card md:backdrop-blur-sm",
+            "pointer-events-auto flex flex-wrap items-center gap-1 rounded-card shadow-card backdrop-blur-sm",
+            "max-md:absolute max-md:inset-x-3 max-md:bottom-16 max-md:z-20 max-md:p-2",
+            !legendOpen && "max-md:hidden",
+            "md:absolute md:bottom-3 md:left-3 md:z-10 md:w-fit md:px-2 md:py-1",
             glassPill,
             selectedNodeId ? "md:max-w-[calc(100%-412px-14rem)]" : "md:max-w-[calc(100%-14rem)]",
           )}
@@ -1208,7 +1221,7 @@ export function FeatureMindMap({
                 onClick={() => setTruthHighlight((prev) => (prev === kind ? null : kind))}
                 title={tr(locale, `仅高亮「${featureTruthLabel(kind, locale)}」节点`, `Highlight ${featureTruthLabel(kind, locale)} nodes`)}
                 className={cx(
-                  "tnum inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 py-px text-micro transition-colors pointer-coarse:min-h-10",
+                  "tnum inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 py-px text-micro transition-colors pointer-coarse:min-h-11",
                   active
                     ? "bg-surface-selected font-semibold text-foreground ring-1 ring-info"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -1827,7 +1840,7 @@ function MindMapNodeCard({
                 )
           }
           className={cx(
-            "flex w-9 shrink-0 flex-col items-center justify-center gap-0.5 rounded-r-card border-l transition-colors",
+            "flex w-9 shrink-0 flex-col items-center justify-center gap-0.5 rounded-r-card border-l transition-colors pointer-coarse:w-15",
             isRoot
               ? "border-primary-foreground/25 hover:bg-primary-foreground/15"
               : "border-surface-border bg-page-canvas/70 text-muted-foreground hover:bg-surface-hover hover:text-foreground",

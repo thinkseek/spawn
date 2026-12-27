@@ -864,7 +864,7 @@ export function InboxView(p: InboxViewProps) {
       hideHeader
       title={
         <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-body font-semibold text-foreground">
+          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
             {t("待处理中心", "Action Inbox")}
           </h1>
         </div>
@@ -901,7 +901,7 @@ export function InboxView(p: InboxViewProps) {
                   onSelectKey?.(null);
                 }}
                 className={cx(
-                  "inline-flex h-7 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
+                  "inline-flex h-7 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
                   tab === id
                     ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",

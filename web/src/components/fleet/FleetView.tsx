@@ -169,7 +169,7 @@ export function FleetView(p: FleetViewProps) {
       <PageShell
         hideHeader
         title={
-          <h1 className="truncate text-body font-semibold text-foreground">
+          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
             {t("系统总览", "Overview")}
           </h1>
         }

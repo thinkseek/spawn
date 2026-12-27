@@ -171,11 +171,11 @@ export function GraftMonitorView() {
             onChange={setWin}
             options={GRAFT_MONITOR_WINDOWS.map((w) => ({ value: w, label: w }))}
           />
-          <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-10", FOCUS_RING)}>
+          <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-11", FOCUS_RING)}>
             <RefreshCw size={13} aria-hidden="true" />
             {t("刷新", "Refresh")}
           </button>
-          <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "h-8 gap-1.5 no-underline pointer-coarse:h-10", FOCUS_RING)}>
+          <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "h-8 gap-1.5 no-underline pointer-coarse:h-11", FOCUS_RING)}>
             <span>Graft Console</span>
             <ExternalLink size={12} aria-hidden="true" />
           </a>

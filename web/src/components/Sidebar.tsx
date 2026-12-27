@@ -261,8 +261,8 @@ function MasterAction(p: { readOnly: boolean; onOpenMaster?: () => void; variant
         className={cx(
           BTN_PRIMARY,
           mobile
-            ? "h-8 gap-1 px-2.5 pointer-coarse:h-10"
-            : cx("gap-2 pointer-coarse:min-h-10", compact ? "size-9 px-0" : "h-9 w-full text-label"),
+            ? "h-8 gap-1 px-2.5 pointer-coarse:h-11"
+            : cx("gap-2 pointer-coarse:min-h-11", compact ? "size-9 px-0" : "h-9 w-full text-label"),
           FOCUS_RING_INSET,
         )}
       >
@@ -413,7 +413,7 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
           aria-label={t("打开侧边导航", "Open side navigation")}
           className={cx(
             "relative inline-flex size-9 shrink-0 items-center justify-center rounded-control",
-            "text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:size-10",
+            "text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
             FOCUS_RING_INSET,
           )}
         >
@@ -507,7 +507,7 @@ export function LocaleSwitch({ compact = false }: { compact?: boolean }) {
           onClick={() => setLocale(opt)}
           title={opt === "zh" ? "切换为中文" : "Switch to English"}
           className={cx(
-            "inline-flex h-5 items-center justify-center rounded-[5px] px-1.5 text-micro font-medium transition-colors pointer-coarse:h-9 pointer-coarse:px-2.5",
+            "inline-flex h-5 items-center justify-center rounded-[5px] px-1.5 text-micro font-medium transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:px-3",
             FOCUS_RING_INSET,
             locale === opt
               ? "bg-surface text-foreground shadow-hairline"
@@ -632,7 +632,7 @@ export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
             aria-label={tip}
             onClick={() => selectTheme(opt)}
             className={cx(
-              "grid size-5 place-items-center rounded-[5px] pointer-coarse:size-9",
+              "grid size-5 place-items-center rounded-[5px] pointer-coarse:size-11",
               FOCUS_RING_INSET,
               choice === opt
                 ? "bg-surface-selected text-foreground"

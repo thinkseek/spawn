@@ -97,7 +97,7 @@ import { TaskPanel } from "./TaskPanel";
 import type { HaltGuards } from "./TaskGate";
 
 const LANE_H = 40;
-const SECTION_H = 24;
+const SECTION_H = 28;
 const ROW_H = 34;
 const ATTEMPT_H = 28;
 const EDGE_SETTLE_MS = 150;
@@ -212,6 +212,11 @@ export function MissionTimeline(p: {
     [folds, missionFilter, stateFilter, holdsSelection],
   );
 
+  const coarse = typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)").matches);
+  const laneH = coarse ? 44 : LANE_H;
+  const sectionH = coarse ? 44 : SECTION_H;
+  const rowH = coarse ? 44 : ROW_H;
+  const attemptH = coarse ? 44 : ATTEMPT_H;
   const rows = useMemo(() => {
     const list: Row[] = [];
     let y = 0;
@@ -221,13 +226,13 @@ export function MissionTimeline(p: {
     };
     for (const lane of lanes) {
       const laneFolded = folded(lane.key, missionClass(lane.mission) === "closed", lane.bars);
-      push({ kind: "lane", key: lane.key, lane, y, h: LANE_H, folded: laneFolded });
+      push({ kind: "lane", key: lane.key, lane, y, h: laneH, folded: laneFolded });
       if (laneFolded) continue;
       for (const { section, groups } of groupTasks(lane.bars, (b) => b.task, lane.mission)) {
         const sectionKey = `${lane.key}:${section}`;
         const sectionBars = groups.flatMap((g) => [g.item, ...g.earlier.map((a) => a.item)]);
         const sectionFolded = folded(sectionKey, section === "cancelled", sectionBars);
-        push({ kind: "section", key: sectionKey, lane, section, count: groups.length, y, h: SECTION_H, folded: sectionFolded });
+        push({ kind: "section", key: sectionKey, lane, section, count: groups.length, y, h: sectionH, folded: sectionFolded });
         if (sectionFolded) continue;
         const earlierKey = `${sectionKey}:earlier`;
         const opened = earlierShown.has(earlierKey);
@@ -240,7 +245,7 @@ export function MissionTimeline(p: {
               lane,
               bar: g.item,
               y,
-              h: ROW_H,
+              h: rowH,
               depth: 0,
               title: taskTitle(g.task, { missionName: lane.name }),
               outcome: null,
@@ -254,7 +259,7 @@ export function MissionTimeline(p: {
                 lane,
                 bar: a.item,
                 y,
-                h: ATTEMPT_H,
+                h: attemptH,
                 depth: 1,
                 title: null,
                 outcome: a.outcome,
@@ -273,7 +278,7 @@ export function MissionTimeline(p: {
             count: split.earlier.length,
             label: earlierLabel(split.earlier.length, edge, Date.now(), locale),
             y,
-            h: ATTEMPT_H,
+            h: attemptH,
             shown: opened,
           });
           if (opened) pushGroups(split.earlier, true);
@@ -281,7 +286,7 @@ export function MissionTimeline(p: {
       }
     }
     return { list, height: y };
-  }, [lanes, folded, edge, earlierShown, holdsSelection, locale]);
+  }, [lanes, folded, edge, earlierShown, holdsSelection, locale, laneH, sectionH, rowH, attemptH]);
 
   const shown = useMemo(() => {
     const bars = lanes.flatMap((l) => l.bars);
@@ -506,7 +511,7 @@ export function MissionTimeline(p: {
                       : t("线性时间轴；点击折叠空闲时段", "Linear axis; click to fold idle stretches")
                   }
                   className={cx(
-                    "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-10",
+                    "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-11",
                     folding === "on" ? "text-foreground" : "text-muted-foreground",
                     FOCUS_RING,
                   )}
@@ -876,7 +881,7 @@ function EarlierRowLabel(p: {
       expanded={row.shown}
       divExpanded
       rowClass="items-center pl-9"
-      buttonClass="inline-flex min-w-0 items-center gap-1.5 rounded px-1 text-micro text-faint-foreground hover:text-foreground"
+      buttonClass="inline-flex h-full min-w-0 items-center gap-1.5 rounded px-1 text-micro text-faint-foreground hover:text-foreground"
       buttonStyle={{ maxWidth: Math.max(0, p.labelW - 44) }}
       ariaLabel={row.label}
       title={`${row.label}: ${row.shown ? t("再次折叠", "fold them again") : t("展开显示（淡色）", "show them, dimmed")}`}
@@ -896,8 +901,8 @@ function SectionRowLabel(p: { row: Extract<Row, { kind: "section" }>; short: boo
       y={row.y}
       h={row.h}
       expanded={!row.folded}
-      rowClass="items-end pl-7"
-      buttonClass="mb-0.5 inline-flex items-center gap-1.5 rounded px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground hover:text-foreground"
+      rowClass="items-center pl-7"
+      buttonClass="inline-flex h-full items-center gap-1.5 rounded px-1 text-micro font-medium uppercase tracking-[0.08em] text-faint-foreground hover:text-foreground"
       onToggle={p.onToggle}
     >
       {locale === "zh" ? SECTION_ZH[row.section] : (p.short ? SECTION_SHORT : SECTION_LABEL)[row.section]}
@@ -930,8 +935,8 @@ function LaneLabel(p: {
       h={row.h}
       expanded={!row.folded}
       chevronSize={13}
-      rowClass="items-end px-3 pb-1.5"
-      buttonClass="flex min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-md py-0.5 pr-2 text-left"
+      rowClass="items-center px-3"
+      buttonClass="flex h-full min-w-0 max-w-full items-center gap-2 overflow-hidden rounded-md py-0.5 pr-2 text-left"
       onToggle={p.onToggle}
     >
       <span className="tnum shrink-0 font-mono text-caption text-faint-foreground">#{lane.mission.id ?? "?"}</span>

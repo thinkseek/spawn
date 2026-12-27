@@ -68,7 +68,7 @@ export function SessionsView(p: SessionsViewProps) {
                   aria-pressed={!archiveMode}
                   onClick={() => setMode(false)}
                   className={cx(
-                    "rounded-chip px-2 py-1 font-medium transition-colors pointer-coarse:min-h-10 pointer-coarse:px-2.5",
+                    "rounded-chip px-2 py-1 font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:px-2.5",
                     !archiveMode ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
                     FOCUS_RING,
                   )}
@@ -80,7 +80,7 @@ export function SessionsView(p: SessionsViewProps) {
                   aria-pressed={archiveMode}
                   onClick={() => setMode(true)}
                   className={cx(
-                    "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium transition-colors pointer-coarse:min-h-10 pointer-coarse:px-2.5",
+                    "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:px-2.5",
                     archiveMode ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
                     FOCUS_RING,
                   )}

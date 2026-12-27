@@ -241,7 +241,7 @@ export function TokenGate(p: TokenGateProps) {
                       if (error) setError(null);
                     }}
                     className={cx(
-                      "h-11 w-full min-w-0 bg-transparent pr-10 pl-3 font-mono text-body text-foreground",
+                      "h-11 w-full min-w-0 bg-transparent pr-10 pointer-coarse:pr-12 pl-3 font-mono text-body text-foreground",
                       "placeholder:font-sans placeholder:text-faint-foreground focus:outline-none disabled:cursor-not-allowed",
                     )}
                   />
@@ -251,7 +251,7 @@ export function TokenGate(p: TokenGateProps) {
                     aria-label={toggleTip}
                     title={toggleTip}
                     className={cx(
-                      "absolute right-1.5 grid size-8 place-items-center rounded-md text-muted-foreground",
+                      "absolute right-1.5 grid size-8 place-items-center rounded-md text-muted-foreground pointer-coarse:size-11",
                       "hover:bg-surface-hover hover:text-foreground",
                       FOCUS_RING,
                     )}
