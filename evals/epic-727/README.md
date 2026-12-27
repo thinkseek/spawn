@@ -1,0 +1,136 @@
+# Epic #727 isolated eight-scenario proof harness
+
+This directory contains the zero-mock implementation harness for the eight
+end-to-end scenarios in [`thinkseek/spawn#727`](https://github.com/thinkseek/spawn/issues/727).
+
+The harness drives the real `spawn` binary, a disposable PostgreSQL 16 cluster,
+and an isolated `spawn serve` process. It does **not** mock Spawn internals.
+External peers are explicit isolated simulations:
+
+- a local HTTP receiver stands in for a vendor/model endpoint;
+- a local Unix-socket HTTP server implements the minimal Keep agent state used
+  by `GET /api/subscriptions`;
+- database-backed node/job fixtures stand in for real `spawn-node` hosts.
+
+Those simulations are recorded in every scorecard result and must not be read
+as live vendor, Keep, node, or production proof.
+
+## Run
+
+Build the binaries from the exact repository HEAD first:
+
+```sh
+export PATH="$HOME/.cargo/bin:/data00/spawn-gate-toolchain/current/bin:$PATH"
+export CARGO_TARGET_DIR=/data01/autoprogram/w5-target/w5-1
+export TMPDIR=/data01/autoprogram/w5-tmp/w5-1
+cargo build --locked --bin spawn --bin spawn-hc
+
+python3 -I evals/epic-727/run_scenarios.py \
+  --out /data01/autoprogram/artifacts/wave5/epic-727-scorecard.json
+```
+
+The script:
+
+1. chooses ephemeral loopback PostgreSQL and HTTP ports outside the protected
+   host set `{5432, 15432, 15433, 55510}` (it loops until an unprotected port
+   is returned);
+2. creates `/data01/autoprogram/w5-pg/w5-1` with `initdb` and writes an
+   ownership marker `.epic727-pg-owner` inside the data directory;
+3. runs `spawn init-db` with a generated owner password held only in the child
+   process environment;
+4. starts `spawn serve` on another ephemeral loopback port;
+5. executes S1–S8 against real CLI, HTTP, and PostgreSQL paths;
+6. stops PostgreSQL with `pg_ctl -m fast -w stop`;
+7. removes the PG directory with Python `shutil.rmtree` **only** when the
+   ownership marker is present and the postmaster is confirmed stopped;
+8. writes the redacted JSON scorecard.
+
+### Fail-closed data-directory safety
+
+The harness never runs `rm -rf` and never deletes a PostgreSQL directory it
+cannot prove it created. If `--pg-root` is non-empty and lacks
+`.epic727-pg-owner`, setup fails closed with an error instead of deleting it.
+If `pg_ctl stop` returns non-zero or `postmaster.pid` still names a live
+process after the fast stop, teardown **refuses** to remove the directory,
+leaves it in place, and records the refusal in
+`isolation.teardown_errors` in the scorecard. The serve log file handle is
+closed when `spawn serve` stops.
+
+Ambient `SPAWN_DATABASE_URL` is removed from child environments. The scorecard
+never contains the database password, URL userinfo, signing key material, or
+raw credential values. Every account identifier — including all
+`observed.audit` rows and any string nested in evidence — is masked with the
+same first-character/`***@domain` form used by the subscription pool view, and
+a recursive email/secret redactor runs over the whole scorecard.
+
+## Scenario coverage
+
+| ID | Scenario | Real product paths exercised |
+| --- | --- | --- |
+| S1 | 接入即用 | `policy account/grant/dispatch`, task creation, `/api/subscriptions`, `/api/tasks`, `/api/home`, revocation |
+| S2 | 单账号耗尽 | locked-account wait; lock refuses a fallback candidate **before** it is cleared; authorized independent bounded pool; real outbound receipt; same-idempotency-key replay blocked at the reservation boundary (`vendor_calls == 1`); masked audit |
+| S3 | 所有订阅耗尽 | subscription denial, `paid_not_authorized` with the isolated vendor URL configured, zero outbound calls, durable recovery event, serve restart |
+| S4 | 节点中断 | checkpoint API **body** digest/field assertions, remote-agent enqueue/recover, lease fencing, stale result rejection, recovery onto a distinct replacement node `w5-node-s4-b`; failed recovery is a hard FAIL |
+| S5 | 模型交接 | cross-project 403 refusal, approved handoff, persisted `spec->'handoff'` goal/constraints/progress/attribution fields, CLI recovery, target-model persistence, asserted `grade route` JSON |
+| S6 | 离线一夜 | interval misfire skip/catch-up, event deduplication, automation reconciliation, draft-only outbound block |
+| S7 | 单次对账 | 17-execution coverage matrix, model mismatch, bill import/idempotency, pool-level bill allocation vs missing per-execution receipt linkage, EUR FX unreconciled state, timeout duplicate-charge flag with `auto_reversed is false` |
+| S8 | Live 可追溯 | signed feature baseline, trust-anchor reuse, tampered-proof reuse rejection, deploy facts, live anchor, runtime probe |
+
+S2's once-only replay proof runs on Spawn's real reservation-backed metered
+admission path: that is the product boundary with a unique idempotency key.
+Subscription admission does not create a budget reservation, so the harness
+does not claim outbound replay dedupe for subscription billing; that gap is
+listed as a live-only checkbox.
+
+## Status meanings
+
+Per-scenario statuses:
+
+- `VERIFIED_ISOLATED`: the asserted behavior was observed through real Spawn
+  code and the isolated fixtures.
+- `PARTIAL_ISOLATED`: the local product behavior was verified, but a required
+  live-only action cannot be proven by this harness.
+- `FAIL`: an assertion failed and the scorecard records the observed error.
+  Failures are never downgraded to partial success.
+
+`overall_status` is computed from **all eight** scenarios being present:
+
+- `FAILED`: any scenario is `FAIL`, or fewer than eight scenarios ran;
+- `ALL_VERIFIED_ISOLATED`: all eight scenarios are `VERIFIED_ISOLATED`;
+- `ISOLATED_PARTIAL_EVIDENCE_NO_FAILURES`: 8/8 scenarios ran with zero FAIL
+  and at least one `PARTIAL_ISOLATED`, with explicit `live_only_checkboxes`.
+
+The scorecard records `scenarios_expected`, `scenarios_present`, and
+`missing_scenarios` so a partial `--only` run can never be mistaken for a
+complete proof. `environment.repo_head` is the exact `git rev-parse HEAD` of the
+run; commit/amend first, then run the harness so the recorded SHA equals the
+PR head.
+
+Every scenario includes `live_only_boundary` (and, where applicable,
+`live_only_checkboxes`). The harness intentionally leaves the live-only
+checkboxes on issue #727 unchecked, including real multi-hour disconnects,
+real vendor invoices and FX, production host deploy/rollback, real
+Keep/OAuth flows, and real cross-machine CAS transfer.
+
+## Validation
+
+The new files are registered under `cap-rsi-integration-gate` in
+`docs/feature-map/registry.json`, the feature entry that already owns eval
+harnesses and fault-E2E scripts.
+
+Run the documentation and code-health gates from the repository root:
+
+```sh
+export PATH="$HOME/.cargo/bin:/data00/spawn-gate-toolchain/current/bin:$PATH"
+python3 -I scripts/check-docs.py
+python3 -I scripts/check-code-health.py --enforce
+```
+
+The repository ships `rsi/scenarios/check-features.sh` (there is no
+`scripts/check-features.sh` in this checkout). Run the shipped checker with
+the built binary in `PATH`:
+
+```sh
+PATH="/data01/autoprogram/w5-target/w5-1/debug:$PATH" \
+  bash rsi/scenarios/check-features.sh
+```
