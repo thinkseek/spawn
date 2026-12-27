@@ -127,7 +127,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                 </span>
                 <Badge tone={badgeTone}>{t(zhGrade, enGrade)}</Badge>
               </div>
-              <p className="text-caption text-muted-foreground">
+              <p className="max-w-[68ch] text-caption text-muted-foreground">
                 {t("三步决策：两轴分类 (SemanticAxisClassifier) → 净通过画像 (CleanPassEstimator) → 全局效果打分 (GlobalEffectScorer)。",
                    "3-stage pipeline: SemanticAxisClassifier → CleanPassEstimator → GlobalEffectScorer.")}
               </p>

@@ -946,7 +946,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   aria-pressed={active}
                   onClick={() => p.onStatusFilterChange(item.id)}
                   className={cx(
-                    "inline-flex h-7 items-center gap-1.5 rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
+                    "inline-flex h-7 items-center gap-1.5 rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
                     active
                       ? "border-foreground/25 bg-surface-selected text-foreground shadow-hairline"
                       : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -976,7 +976,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 placeholder={t("搜索节点或代理…", "Filter nodes or agents…")}
                 aria-label={t("搜索蜂群", "Filter swarm")}
                 className={cx(
-                  "h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 pointer-coarse:h-10",
+                  "h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 pointer-coarse:h-11",
                   "text-caption text-foreground placeholder:text-faint-foreground",
                   FOCUS_RING_INSET,
                 )}
@@ -1025,7 +1025,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               aria-expanded={moreFiltersOpen || hasSecondaryActive}
               onClick={() => setMoreFiltersOpen((v) => !v)}
               className={cx(
-                "ml-auto inline-flex h-7 items-center gap-1 rounded-control border px-2 text-caption font-medium transition-colors pointer-coarse:h-10 md:hidden",
+                "ml-auto inline-flex h-7 items-center gap-1 rounded-control border px-2 text-caption font-medium transition-colors pointer-coarse:h-11 md:hidden",
                 moreFiltersOpen || hasSecondaryActive
                   ? "border-foreground/25 bg-surface-selected text-foreground"
                   : "border-surface-border bg-surface text-muted-foreground",
@@ -1051,7 +1051,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               data-node-filter="all"
               aria-pressed={activeNodeFilter === "all"}
               onClick={() => p.onNodeFilterChange("all")}
-              className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
+              className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
             >
               {t("全部节点", "All nodes")} ({nodeOptions.length})
             </button>
@@ -1062,7 +1062,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 data-node-filter={n.name}
                 aria-pressed={activeNodeFilter === n.name}
                 onClick={() => p.onNodeFilterChange(n.name)}
-                className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
+                className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
               >
                 {n.name}
                 {n.count > 0 ? ` (${n.count})` : ""}
@@ -1077,7 +1077,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 data-toggle-external=""
                 aria-pressed={p.showExternal}
                 onClick={() => p.onShowExternalChange(!p.showExternal)}
-                className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
+                className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
               >
                 <Terminal size={11} aria-hidden="true" />
                 <span>{t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`)}</span>
@@ -1088,7 +1088,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               data-toggle-exited=""
               aria-pressed={p.showExited}
               onClick={() => p.onShowExitedChange(!p.showExited)}
-              className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-9", FOCUS_RING)}
+              className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
             >
               <History size={11} aria-hidden="true" />
               <span>{t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`)}</span>

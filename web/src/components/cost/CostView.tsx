@@ -376,7 +376,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                             aria-pressed={activeTier === id}
                             onClick={() => setTierFilter(id)}
                             className={cx(
-                              "tnum rounded-chip border px-2 py-0.5 text-micro transition-colors",
+                              "tnum inline-flex min-h-7 items-center rounded-chip border px-2 py-0.5 text-micro transition-colors pointer-coarse:min-h-11 pointer-coarse:px-3",
                               FOCUS_RING,
                               activeTier === id
                                 ? "border-info/40 bg-info-tint font-medium text-info"

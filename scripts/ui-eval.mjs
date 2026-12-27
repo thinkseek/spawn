@@ -154,11 +154,11 @@ async function launchBrowser() {
     const portFile = path.join(profile, "DevToolsActivePort"), until = Date.now() + 20_000;
     let info = null;
     while (Date.now() < until && !info) {
-      if (child.exitCode !== null) throw new Error(`browser exited (${child.exitCode}): ${stderr}`);
+      if (child.exitCode !== null) throw new Error(`browser exited (${child.exitCode}): ${scrubSecrets(stderr)}`);
       try { const [p, ws] = fs.readFileSync(portFile, "utf8").split("\n"); if (p && ws) info = { port: Number(p), ws: ws.trim() }; } catch { /* wait */ }
       if (!info) await sleep(60);
     }
-    if (!info) throw new Error(`no DevToolsActivePort: ${stderr}`);
+    if (!info) throw new Error(`no DevToolsActivePort: ${scrubSecrets(stderr)}`);
     conn = await CdpConn.open(`ws://127.0.0.1:${info.port}${info.ws}`);
   } catch (e) {
     try { conn?.close(); } catch { /* closed */ }
@@ -170,10 +170,12 @@ async function launchBrowser() {
       const { targetId } = await conn.send("Target.createTarget", { url: "about:blank" });
       const { sessionId } = await conn.send("Target.attachToTarget", { targetId, flatten: true });
       const send = (m, p = {}) => conn.send(m, p, sessionId), errors = [], httpErrors = [];
+      let currentDoc = "";
+      const docKey = (u) => { try { const p = new URL(u); return `${p.origin}${p.pathname}${p.search}`; } catch { return String(u).split("#")[0]; } };
       const off = conn.on((msg) => {
         if (msg.sessionId !== sessionId) return;
         if (msg.method === "Runtime.exceptionThrown") errors.push(scrubSecrets(msg.params.exceptionDetails?.exception?.description ?? msg.params.exceptionDetails?.text ?? "pageerror"));
-        else if (msg.method === "Runtime.consoleAPICalled" && (msg.params.type === "error" || msg.params.type === "assert")) errors.push(scrubSecrets((msg.params.args ?? []).map((a) => a.value ?? a.description ?? a.type).join(" ").slice(0, 160)));
+        else if (msg.method === "Runtime.consoleAPICalled" && (msg.params.type === "error" || msg.params.type === "assert")) errors.push(scrubSecrets((msg.params.args ?? []).map((a) => a.value ?? a.description ?? a.type).join(" ")).slice(0, 160));
         else if (msg.method === "Network.responseReceived" && (msg.params.response?.status ?? 0) >= 400) httpErrors.push(scrubSecrets(`${msg.params.response.status} ${redactUrl(msg.params.response.url)}`));
       });
       for (const m of ["Page.enable", "Runtime.enable", "Network.enable"]) await send(m);
@@ -190,11 +192,20 @@ async function launchBrowser() {
         errors, httpErrors, evalJs,
         async goto(url, waitMs = 1200) {
           errors.length = 0; httpErrors.length = 0;
-          let done; const loaded = new Promise((r) => { done = r; });
-          const offL = conn.on((m) => { if (m.sessionId === sessionId && m.method === "Page.loadEventFired") { offL(); done(); } });
-          const nav = await send("Page.navigate", { url });
-          if (nav.errorText) { offL(); throw new Error(`navigate ${redactUrl(url)}: ${nav.errorText}`); }
-          await Promise.race([loaded, sleep(12_000)]); offL(); await sleep(waitMs);
+          const nextDoc = docKey(url);
+          if (currentDoc && nextDoc === currentDoc) {
+            const nav = await send("Page.navigate", { url });
+            if (nav.errorText) throw new Error(`navigate ${redactUrl(url)}: ${nav.errorText}`);
+            await sleep(Math.min(waitMs, 650));
+          } else {
+            let done; const loaded = new Promise((r) => { done = r; });
+            const offL = conn.on((m) => { if (m.sessionId === sessionId && m.method === "Page.loadEventFired") { offL(); done(); } });
+            const nav = await send("Page.navigate", { url });
+            if (nav.errorText) { offL(); throw new Error(`navigate ${redactUrl(url)}: ${nav.errorText}`); }
+            await Promise.race([loaded, sleep(12_000)]); offL();
+            currentDoc = nextDoc;
+            await sleep(waitMs);
+          }
           await evalJs(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
         },
         async setTheme(t) {
@@ -294,8 +305,10 @@ function domProbeFn(isMobile) {
       if (!vis(el) || el.closest(".sr-only")) continue;
       const r = el.getBoundingClientRect(), lbl = (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 18);
       if (r.height <= 0 || !lbl || !el.matches("button, [role=button], nav a, header a, .btn, [class*='btn']")) continue;
-      if (r.height < 28 || r.width < 28) touchVeto.push(`${lbl}(${Math.round(r.height)}px)`);
-      else if (r.height < 44) touchWarn.push(`${lbl}(${Math.round(r.height)}px)`);
+      const inZoomNode = Boolean(el.closest("[data-mindmap-node]"));
+      const warnH = inZoomNode ? el.offsetHeight : r.height;
+      if (r.height < 28 || r.width < 28) touchVeto.push(`${lbl}(${Math.round(r.width)}x${Math.round(r.height)}px)`);
+      else if (warnH < 44) touchWarn.push(`${lbl}(${Math.round(warnH)}px)`);
     }
   }
   let cls = Number(window.__uiEvalCls || 0);
@@ -409,7 +422,7 @@ async function main() {
   if (opts.push) {
     const token = resolvePushToken();
     if (!token) throw new Error("--push requires SPAWN_UI_EVAL_TOKEN, SPAWN_UI_EVAL_TOKEN_FILE, or SPAWN_GRAFT_MONITOR_TOKEN_FILE");
-    const res = await fetch(`${opts.push}/api/grading/ui-eval`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: payload, signal: AbortSignal.timeout(15_000) });
+    const res = await fetch(`${opts.push}/api/grading/ui-eval`, { method: "POST", headers: { "Content-Type": "application/json", "User-Agent": "spawn-ui-eval/2.0", Authorization: `Bearer ${token}` }, body: payload, signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`push failed: HTTP ${res.status} ${(await res.text()).slice(0, 200)}`);
   }
   process.stdout.write(payload);

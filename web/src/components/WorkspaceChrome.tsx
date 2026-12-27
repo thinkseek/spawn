@@ -26,7 +26,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
-              "inline-flex h-8 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-10",
+              "inline-flex h-8 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
               tab.active
                 ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",

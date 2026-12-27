@@ -150,7 +150,7 @@ export function PageHeader(p: {
     >
       <div className={cx("min-w-0 items-center gap-2.5", p.repeatsNav ? "sr-only md:not-sr-only md:flex" : "flex")}>
         {typeof p.title === "string" ? (
-          <h1 className="truncate text-body font-semibold text-foreground [text-wrap:initial]">{p.title}</h1>
+          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground [text-wrap:initial]">{p.title}</h1>
         ) : (
           p.title
         )}
@@ -311,7 +311,7 @@ export function Button(
       title={title}
       {...rest}
       className={cx(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 pointer-coarse:h-10",
+        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 pointer-coarse:h-11",
         "text-caption font-medium text-muted-foreground shadow-hairline",
         "transition-[color,box-shadow,background-color] hover:bg-surface-hover",
         "hover:text-foreground hover:shadow-raised focus-visible:outline-2",
@@ -481,7 +481,7 @@ export function PageFrame({ title }: { title: ReactNode }) {
 
 export function chip(on: boolean): string {
   return cx(
-    "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-caption shadow-hairline transition-[color,background-color,box-shadow] pointer-coarse:h-10",
+    "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-caption shadow-hairline transition-[color,background-color,box-shadow] pointer-coarse:h-11",
     on
       ? "bg-surface-selected font-medium text-foreground"
       : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -630,7 +630,7 @@ const TONE_BANNER: Record<Tone, string> = {
 };
 
 export const BTN_SUBTLE = cx(
-  "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 pointer-coarse:h-10",
+  "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 pointer-coarse:h-11",
   "text-caption font-medium text-muted-foreground shadow-hairline transition-colors",
   "hover:bg-surface-hover hover:text-foreground",
 );
@@ -640,7 +640,7 @@ export const BTN_PRIMARY = cx(
   "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45",
 );
 export const BTN_ICON = cx(
-  "grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground pointer-coarse:size-10",
+  "grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground pointer-coarse:size-11",
   "transition-colors hover:bg-surface-hover hover:text-foreground",
 );
 export const BTN_DANGER = cx(
@@ -894,7 +894,7 @@ export const SelectFilter = (p: {
       value={p.value}
       onChange={(e) => p.onChange(e.target.value)}
       className={cx(
-        "min-h-8 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground pointer-coarse:min-h-10",
+        "min-h-8 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground pointer-coarse:min-h-11",
         FOCUS_RING,
       )}
     >

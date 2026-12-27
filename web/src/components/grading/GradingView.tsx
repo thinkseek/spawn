@@ -527,7 +527,7 @@ function EpisodesTimelineSection(p: {
                       `${data.drift_count} historical row difference(s) between event replay and SQL mission_tasks`,
                     )}
               </span>
-              <p className="break-words text-faint-foreground">
+              <p className="max-w-[68ch] break-words text-faint-foreground">
                 {t(
                   "这是控制面事件回放器与 SQL 表之间的内部一致性自检指标，用于研发排查历史任务投影差异，不会影响当前任务的实际执行与交付。",
                   "Internal self-check comparing control-stream replay against SQL projections for historical schema parity; does not affect active task execution.",

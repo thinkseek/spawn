@@ -1108,7 +1108,7 @@ function DashboardShellBody(p: {
         type="button"
         data-testid={testId}
         onClick={() => openNewChat(missionId)}
-        className={cx(cls, "h-8 pointer-coarse:h-10", FOCUS_RING)}
+        className={cx(cls, "h-8 pointer-coarse:h-11", FOCUS_RING)}
       >
         <MessageSquarePlus size={13} aria-hidden="true" />
         {t(zh, en)}

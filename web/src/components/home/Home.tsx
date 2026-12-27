@@ -183,7 +183,7 @@ export function AttentionEntryBanner(p: {
         onClick={() => onOpenInbox(lead?.key ?? null)}
         className={cx(
           BTN_PRIMARY,
-          "ml-auto h-8 shrink-0 gap-1.5 px-3 pointer-coarse:h-10",
+          "ml-auto h-8 shrink-0 gap-1.5 px-3 pointer-coarse:h-11",
           FOCUS_RING,
         )}
       >
@@ -409,7 +409,7 @@ export function SystemStatusHero(p: {
             <a
               href="#/hardware"
               title={t("查看硬件与资源", "Open Hardware")}
-              className={cx("tnum inline-flex items-center gap-1 rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground pointer-coarse:min-h-10 pointer-coarse:px-2.5", FOCUS_RING)}
+              className={cx("tnum inline-flex items-center gap-1 rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2.5", FOCUS_RING)}
             >
               <span>{hostSummary}</span>
               <ArrowRight size={10} className="shrink-0 opacity-60" aria-hidden="true" />
@@ -426,7 +426,7 @@ export function SystemStatusHero(p: {
               : [reason],
           ).map((reason, index) => {
             const words = reasonWords(reason, locale);
-            const pill = cx(PILL, reasonTone(reason) === "degraded" ? TONE_CHIP.fail : TONE_CHIP.warn, "pointer-coarse:min-h-9 pointer-coarse:px-2.5");
+            const pill = cx(PILL, reasonTone(reason) === "degraded" ? TONE_CHIP.fail : TONE_CHIP.warn, "pointer-coarse:min-h-11 pointer-coarse:px-2.5");
             return (
               <li key={`${reason.kind}:${index}`} className="min-w-0 max-w-full">
                 {words.href ? (
@@ -719,7 +719,7 @@ export function QuickRequestBar(p: {
                 setSent(null);
               }}
               className={cx(
-                "h-8 min-w-0 max-w-40 truncate rounded-control border border-surface-border bg-inset px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong pointer-coarse:h-10",
+                "h-8 min-w-0 max-w-40 truncate rounded-control border border-surface-border bg-inset px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong pointer-coarse:h-11",
                 FOCUS_RING,
               )}
             >
@@ -738,7 +738,7 @@ export function QuickRequestBar(p: {
               title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
               aria-label={t("策略与详单", "Options")}
               className={cx(
-                "inline-flex h-8 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10",
+                "inline-flex h-8 shrink-0 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11",
                 FOCUS_RING,
               )}
             >
@@ -749,7 +749,7 @@ export function QuickRequestBar(p: {
           <button
             type="submit"
             disabled={busy || prompt.trim() === ""}
-            className={cx(BTN_PRIMARY, "ml-auto h-8 shrink-0 px-3 pointer-coarse:h-10 md:ml-0", FOCUS_RING)}
+            className={cx(BTN_PRIMARY, "ml-auto h-8 shrink-0 px-3 pointer-coarse:h-11 md:ml-0", FOCUS_RING)}
           >
             <SendHorizontal size={12} aria-hidden="true" />
             {busy ? t("派发中…", "Sending…") : t("派发", "Dispatch")}
@@ -1117,7 +1117,7 @@ export function MissionCompletionCard(p: {
                     onClick={openProject}
                     title={t("在项目中查看", "Open in Projects")}
                     className={cx(
-                      "inline-flex min-w-0 items-center truncate rounded-chip text-left text-label font-semibold text-foreground hover:underline pointer-coarse:min-h-10",
+                      "inline-flex min-w-0 items-center truncate rounded-chip text-left text-label font-semibold text-foreground hover:underline pointer-coarse:min-h-11",
                       FOCUS_RING,
                     )}
                   >
@@ -1141,7 +1141,7 @@ export function MissionCompletionCard(p: {
                         type="button"
                         onClick={() => onOpenNewTask(row.id)}
                         className={cx(
-                          "inline-flex h-6 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-10 pointer-coarse:px-3",
+                          "inline-flex h-6 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:px-3",
                           FOCUS_RING,
                         )}
                       >
@@ -1176,7 +1176,7 @@ export function MissionCompletionCard(p: {
                               type="button"
                               onClick={openProject}
                               className={cx(
-                                "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-10",
+                                "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
                                 FOCUS_RING_INSET,
                               )}
                             >
@@ -1212,7 +1212,7 @@ export function MissionCompletionCard(p: {
                             type="button"
                             onClick={openTask}
                             className={cx(
-                              "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-10",
+                              "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
                               FOCUS_RING_INSET,
                             )}
                           >

@@ -67,7 +67,7 @@ interface MissionsViewProps {
 }
 
 const GHOST_BAR_BTN = cx(
-  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium pointer-coarse:h-10",
+  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium pointer-coarse:h-11",
   "text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
   FOCUS_RING,
 );
@@ -102,7 +102,7 @@ export function MissionsView(p: MissionsViewProps) {
 
   return (
     <PageShell
-      title={<h1 className="truncate text-body font-semibold text-foreground">{t("项目", "Projects")}</h1>}
+      title={<h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">{t("项目", "Projects")}</h1>}
       actions={
         <>
           {residents.length > 0 && (
@@ -373,7 +373,7 @@ function MissionBar(p: {
               type="button"
               data-testid="project-new-task"
               onClick={() => p.onOpenNewTask?.(mission.id)}
-              className={cx(BTN_PRIMARY, "h-7 px-2.5 pointer-coarse:h-10", FOCUS_RING)}
+              className={cx(BTN_PRIMARY, "h-7 px-2.5 pointer-coarse:h-11", FOCUS_RING)}
             >
               <MessageSquarePlus size={12} aria-hidden="true" />
               {t("下需求", "New request")}

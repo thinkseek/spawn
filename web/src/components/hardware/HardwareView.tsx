@@ -685,7 +685,7 @@ export function HardwareView({
                     onPointerEnter={() => warmScope(opt.name)}
                     onFocus={() => warmScope(opt.name)}
                     className={cx(
-                      "inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium pointer-coarse:h-9",
+                      "inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium pointer-coarse:h-11",
                       "transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                       on
                         ? "bg-surface text-foreground shadow-btn"
