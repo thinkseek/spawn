@@ -6,8 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use spawn_core::grading::{
     DifficultyClassification, RoutingDecision, RoutingError, TaskDifficulty, TaskUrgency,
-    classify_difficulty, reprobe_plan, route_preset_at, route_preset_balanced_at,
-    route_with_reprobe_balanced,
+    classify_difficulty, route_preset_at, route_preset_balanced_at, route_with_reprobe_balanced,
 };
 use spawn_core::port::StoreError;
 use spawn_postgres::{Assignment, PostgresStore};
@@ -232,6 +231,7 @@ fn route_explicit(
     preset: Option<&str>,
     explicit_urgency: Option<TaskUrgency>,
     legacy: bool,
+    reprobe_interval_ms: i64,
 ) -> Result<Placement, String> {
     let now_ms = crate::grading::now_ms();
     if let Some(d) = difficulty
@@ -244,6 +244,15 @@ fn route_explicit(
             let a = crate::grading::semantic_classifier::classify_for_dispatch(brief);
             (a.urgency, Some(a))
         };
+        if let Some(decision) = crate::grading::resource_routing::async_canary_for_assignment(
+            store,
+            d,
+            urgency,
+            None,
+            (now_ms, reprobe_interval_ms),
+        ) {
+            return Ok(Placement::Routed(decision, None, axis, None));
+        }
         if let Ok((decision, explanation)) = crate::grading::resource_routing::route_for_assignment(
             store,
             d,
@@ -410,6 +419,7 @@ pub(super) fn placement(
             preset.as_deref(),
             explicit_urgency,
             legacy,
+            reprobe_interval_ms,
         );
     }
     Ok(
@@ -495,13 +505,19 @@ pub(super) fn route_unflagged_with_reprobe(
         });
     };
     let activity = store.grading_activity().se()?;
-    let due_ids = reprobe_plan(&catalog, &activity, now_ms, reprobe_interval_ms);
-    let has_reprobe = catalog.iter().any(|p| {
-        due_ids.contains(&p.preset_id) && p.calibrated_grade == Some(target.required_grade())
-    });
     let legacy = crate::config::env_value("SPAWN_ROUTING_MODE").as_deref() == Some("legacy");
-    if !has_reprobe
-        && !legacy
+    if !legacy
+        && let Some(decision) = crate::grading::resource_routing::async_canary_for_assignment(
+            store,
+            target,
+            axis.urgency,
+            Some(&activity),
+            (now_ms, reprobe_interval_ms),
+        )
+    {
+        return Ok(CatalogRoute::Routed(decision, classified, axis));
+    }
+    if !legacy
         && let Ok((decision, _)) = crate::grading::resource_routing::route_for_assignment(
             store,
             target,
@@ -520,7 +536,11 @@ pub(super) fn route_unflagged_with_reprobe(
         &activity,
         (&in_flight, crate::grading::preset_soft_cap()),
         now_ms,
-        reprobe_interval_ms,
+        if legacy {
+            reprobe_interval_ms
+        } else {
+            i64::MAX
+        },
     )
     .map(|decision| CatalogRoute::Routed(decision, classified, axis))
     .map_err(|e| format!("agent grading: {e}"))
