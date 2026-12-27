@@ -31,15 +31,9 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
     super::only(&flags, &[])?;
     let store = open_store()?;
     let lv = load_live_routing_inputs(&store, false)?;
-    let fr = super::system_friction(&store, &lv.catalog)?;
-    let r = api_evaluation(
-        &lv.catalog,
-        &lv.nodes,
-        &lv.episodes,
-        &lv.prices,
-        &fr,
-        super::now_ms(),
-    );
+    let now = super::now_ms();
+    let fr = super::system_friction_30d(&store, &lv.catalog, now)?;
+    let r = api_evaluation(&lv.catalog, &lv.nodes, &lv.episodes, &lv.prices, &fr, now);
     if flags.switch("json") {
         super::print(&r);
         return Ok(());
@@ -90,7 +84,7 @@ pub(crate) fn api_evaluation(
     let board = build_leaderboard(catalog, &by_preset, &by_preset_diff);
     let matrix = build_scenario_matrix(catalog, nodes, episodes, prices, now_ms);
     let score = build_system_score(&board, &matrix);
-    let attribution = build_loss_attribution(episodes, friction);
+    let attribution = build_loss_attribution(episodes, friction, now_ms);
     let (drift, _) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
     let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
     let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction, &drift);
@@ -211,10 +205,13 @@ fn build_scenario_matrix(
                 "difficulty": difficulty,
                 "urgency": urgency,
                 "selected_preset_id": sel.map(|s| &s.summary.preset_id),
+                "selected_grade": sel.map(|s| s.summary.routing_grade),
                 "harness": sel.map(|s| &s.summary.engine),
                 "model": sel.map(|s| &s.summary.model_label),
                 "clean_pass_bps": sel.map(|s| s.summary.estimate.clean_pass_bps),
                 "expected_secs": secs,
+                "exec_secs": sel.map(|s| s.summary.estimate.time.exec_secs),
+                "queue_verify_secs": sel.map(|s| s.summary.estimate.time.queue_secs.saturating_add(s.summary.estimate.time.verify_secs)),
                 "sla_secs": (urgency == TaskUrgency::Interactive).then_some(sla),
                 "within_sla": sel.is_some()
                     && (urgency == TaskUrgency::Async || secs.unwrap_or(u64::MAX) <= sla),
@@ -259,10 +256,17 @@ fn build_system_score(rows: &[Value], cells: &[Value]) -> Value {
     })
 }
 
-fn build_loss_attribution(episodes: &[TaskEpisode], friction: &FrictionSummary) -> Value {
+fn build_loss_attribution(
+    episodes: &[TaskEpisode],
+    friction: &FrictionSummary,
+    now_ms: i64,
+) -> Value {
+    let floor = now_ms.saturating_sub(30 * super::drift_matrix::DAY_MS);
     let (mut rm, mut mc, mut hc) = (0u64, 0u64, 0u64);
     for ep in episodes {
-        if ep.outcome == EpisodeOutcome::InFlight {
+        if ep.outcome == EpisodeOutcome::InFlight
+            || ep.closed_at_ms.unwrap_or(ep.updated_at_ms) < floor
+        {
             continue;
         }
         let stepped = ep.first_preset_id != ep.preset_id
@@ -290,6 +294,17 @@ fn build_loss_attribution(episodes: &[TaskEpisode], friction: &FrictionSummary) 
     json!({"router_misclassification": rm, "model_capability_or_speed": mc, "harness_compat": hc, "system_friction": friction.incidents, "primary_bottleneck": primary})
 }
 
+pub(super) fn push_diag_with_action(
+    out: &mut Vec<Value>,
+    m: [&str; 4],
+    gain: u64,
+    f: &str,
+    act: &str,
+    c: &str,
+) {
+    out.push(json!({"id":m[0],"severity":m[1],"category":m[2],"blame_bucket":m[2],"target":m[3],"expected_score_gain":gain,"finding":f,"recommended_action":act,"rsi_command":c}));
+}
+
 pub(super) fn push_diag(out: &mut Vec<Value>, m: [&str; 4], gain: u64, f: &str, c: &str) {
     let act = match m[2] {
         "router_misclassification" => "Enable llm-two-axis or refresh active pool evidence",
@@ -297,7 +312,7 @@ pub(super) fn push_diag(out: &mut Vec<Value>, m: [&str; 4], gain: u64, f: &str, 
         "harness_compat" => "Check harness protocol compatibility or switch harness",
         _ => "Restrict to async-only, switch harness, or disable preset",
     };
-    out.push(json!({"id":m[0],"severity":m[1],"category":m[2],"blame_bucket":m[2],"target":m[3],"expected_score_gain":gain,"finding":f,"recommended_action":act,"rsi_command":c}));
+    push_diag_with_action(out, m, gain, f, act, c);
 }
 
 fn append_model_health_diags(out: &mut Vec<Value>, rows: &[Value], drift: &[Value]) {
@@ -345,6 +360,91 @@ fn append_model_health_diags(out: &mut Vec<Value>, rows: &[Value], drift: &[Valu
     }
 }
 
+fn append_sla_breach_diags(out: &mut Vec<Value>, rows: &[Value], cells: &[Value]) {
+    for c in cells
+        .iter()
+        .filter(|c| c["urgency"] == "interactive" && c["within_sla"] == false)
+    {
+        let d = c["difficulty"].as_str().unwrap_or("l2");
+        let (id, target) = (
+            format!("sla-breach:{d}:interactive"),
+            format!("{d}/interactive"),
+        );
+        let Some(sel) = c["selected_preset_id"].as_str() else {
+            let why = c["why"].as_str().unwrap_or("none");
+            push_diag_with_action(
+                out,
+                [&id, "high", "router_misclassification", &target],
+                8,
+                &format!("{d} interactive has no eligible candidate ({why})"),
+                &format!("Restore an eligible {d} preset, node capacity, or quota pool"),
+                &format!("spawn grade route --difficulty {d} --urgency interactive --json"),
+            );
+            continue;
+        };
+        let (secs, sla) = (
+            c["expected_secs"].as_u64().unwrap_or(0),
+            c["sla_secs"].as_u64().unwrap_or(0),
+        );
+        let (exec, qv) = (
+            c["exec_secs"].as_u64().unwrap_or(0),
+            c["queue_verify_secs"].as_u64().unwrap_or(0),
+        );
+        let cell_diff = TaskDifficulty::parse(d).unwrap_or(TaskDifficulty::L2);
+        let sel_grade = c["selected_grade"].as_str().and_then(SkillGrade::parse);
+        let over = sel_grade.is_some_and(|g| g > cell_diff.required_grade());
+        let has_emp_tier = rows.iter().any(|r| {
+            r["state"] == "active"
+                && r["routing_grade"].as_str() == Some(d)
+                && r["by_difficulty"]
+                    .get(d)
+                    .and_then(|v| v["judged_samples"].as_u64())
+                    .unwrap_or(0)
+                    >= 5
+        });
+        let g = sel_grade.map_or("higher", SkillGrade::as_str);
+        let route_cmd = format!("spawn grade route --difficulty {d} --urgency interactive --json");
+        let (bucket, finding, action, cmd) = match (over, has_emp_tier, qv > exec) {
+            (true, false, _) => (
+                "router_misclassification",
+                format!(
+                    "{d} interactive fell back to {g} preset {sel} ({secs}s > {sla}s): no empirical {d} peer"
+                ),
+                format!("Collect >=5 empirical samples on faster {d} presets via async canary"),
+                "spawn grade status --json".into(),
+            ),
+            (_, _, true) => (
+                "system_friction",
+                format!(
+                    "{d} interactive -> {sel} ({secs}s > {sla}s; exec {exec}s, queue+verify {qv}s)"
+                ),
+                "Reduce queue wait and gate verification latency before changing models".into(),
+                "spawn scorecard --json".into(),
+            ),
+            (true, true, false) => (
+                "model_capability_or_speed",
+                format!("{d} interactive chose {g} preset {sel} ({secs}s > {sla}s) over {d} peers"),
+                format!("Improve {d} peer CleanPass or reduce {sel} latency for interactive SLA"),
+                route_cmd,
+            ),
+            (false, _, false) => (
+                "model_capability_or_speed",
+                format!("{d} interactive -> {sel} ({secs}s > {sla}s)"),
+                "Restrict to async-only, switch harness, or disable preset".into(),
+                route_cmd,
+            ),
+        };
+        push_diag_with_action(
+            out,
+            [&id, "high", bucket, &target],
+            8,
+            &finding,
+            &action,
+            &cmd,
+        );
+    }
+}
+
 fn build_rsi_diagnostics(
     rows: &[Value],
     cells: &[Value],
@@ -370,33 +470,10 @@ fn build_rsi_diagnostics(
             "spawn grade route --llm-classify --brief <text> --json",
         );
     }
-    for c in cells
-        .iter()
-        .filter(|c| c["urgency"] == "interactive" && c["within_sla"] == false)
-    {
-        let d = c["difficulty"].as_str().unwrap_or("l2");
-        let f = format!(
-            "{d} interactive -> {} ({}s > {}s)",
-            c["selected_preset_id"].as_str().unwrap_or("none"),
-            c["expected_secs"].as_u64().unwrap_or(0),
-            c["sla_secs"].as_u64().unwrap_or(0)
-        );
-        push_diag(
-            &mut out,
-            [
-                &format!("sla-breach:{d}:interactive"),
-                "high",
-                "model_capability_or_speed",
-                &format!("{d}/interactive"),
-            ],
-            8,
-            &f,
-            &format!("spawn grade route --difficulty {d} --urgency interactive --json"),
-        );
-    }
+    append_sla_breach_diags(&mut out, rows, cells);
     let cov = score["evidence_coverage_score"].as_u64().unwrap_or(0);
     if cov < 50 {
-        push_diag(
+        push_diag_with_action(
             &mut out,
             [
                 "cold-start:evidence-coverage",
@@ -406,7 +483,8 @@ fn build_rsi_diagnostics(
             ],
             6,
             &format!("Empirical coverage only {cov}% of active presets"),
-            "spawn grade upkeep --apply --json",
+            "Enable SPAWN_GRADING_REPROBE_SECS to collect bounded async canary samples",
+            "spawn grade status --json",
         );
     }
     if let Some(top) = friction.top.first().filter(|t| t.incidents >= 3) {

@@ -4939,6 +4939,7 @@ fn grading() -> Result<Value, String> {
     let samples = store.grading_pv5_samples().map_err(err)?;
     let friction = crate::grading::system_friction(&store, &catalog).map_err(err)?;
     let now = now_ms();
+    let eval_friction = crate::grading::system_friction_30d(&store, &catalog, now).map_err(err)?;
     let mut payload = crate::grading::api_catalog_with_samples(
         &catalog,
         &activity,
@@ -4957,7 +4958,12 @@ fn grading() -> Result<Value, String> {
             &catalog, &nodes, &episodes, &prices, now,
         );
         payload["evaluation"] = crate::grading::evaluator_report::api_evaluation(
-            &catalog, &nodes, &episodes, &prices, &friction, now,
+            &catalog,
+            &nodes,
+            &episodes,
+            &prices,
+            &eval_friction,
+            now,
         );
     }
     payload["ui_eval"] = ui_eval::snapshot_json();
