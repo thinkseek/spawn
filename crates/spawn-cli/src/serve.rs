@@ -4975,6 +4975,17 @@ fn v1_node_state(node: &spawn_postgres::NodeV1, now: i64, lost_after_ms: i64) ->
     state
 }
 
+fn normalized_v1_guardian(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::Object(obj)) => {
+            let mut out = obj.clone();
+            out.entry("fallback").or_insert(Value::Bool(false));
+            Value::Object(out)
+        }
+        _ => Value::Null,
+    }
+}
+
 fn v1_node_json(
     node: &spawn_postgres::NodeV1,
     now: i64,
@@ -5012,7 +5023,7 @@ fn v1_node_json(
         "disk_free": hw.disk_free_bytes, "disks": hw.disks, "gpu": hw.gpu,
         "heartbeat": heartbeat, "cpu_pct": hw.cpu_pct,
         "mem_used_bytes": hw.mem_used_bytes, "mem_used_pct": hw.mem_used_pct,
-        "guardian": node.guardian,
+        "guardian": normalized_v1_guardian(node.guardian.as_ref()),
     })
 }
 
