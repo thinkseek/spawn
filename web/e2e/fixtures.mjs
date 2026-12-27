@@ -453,6 +453,26 @@ function cost(now, window, missionRaw = null) {
     previous: { total: empty ? costEntry(0, 0) : costEntry(37.8, 2_900_000), since_ms: now - 2 * span, until_ms: now - span, landed: empty ? 0 : 2, usd_per_landing: empty ? null : 18.9 },
     trend: Array.from({ length: 24 }, (_, i) => ({ since_ms: now - span + i * step, usd: empty ? 0 : Math.round((1.2 + Math.sin(i / 3)) * 100) / 100 + 0.6, unpriced_tokens: 0 })),
     trend_step_ms: step,
+    node_usage: {
+      total: { usd: 4.85, messages: 26, tokens: { input: 24_000, output: 3_600, cache_write: 0, cache_read: 98_000 }, unpriced_tokens: 12_500 },
+      by_node: [
+        { node: "mac24", status: "reported", last_recorded_at_ms: now - 60_000, messages: 18, tokens: { input: 16_000, output: 2_400, cache_write: 0, cache_read: 64_000 }, usd: 3.65, sources: ["agy", "claude"] },
+        { node: "n252", status: "stale", last_recorded_at_ms: now - 2 * HOUR, messages: 8, tokens: { input: 8_000, output: 1_200, cache_write: 0, cache_read: 34_000 }, usd: 1.2, sources: ["t3"] },
+        { node: "n199", status: "no_collector", last_recorded_at_ms: null, messages: 0, tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, usd: 0, sources: [] },
+        { node: "desktop", status: "unreachable", last_recorded_at_ms: null, messages: 0, tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, usd: 0, sources: [] },
+      ],
+      by_model: [
+        { source: "claude", model: "deepseek-v4p1-flash-1214-ultrafast", messages: 18, tokens: { input: 16_000, output: 2_400, cache_write: 0, cache_read: 64_000 }, usd: 4.85, unpriced_tokens: 0 },
+        { source: "claude", model: "coze-2-2-turbo-261215", messages: 8, tokens: { input: 8_000, output: 1_200, cache_write: 0, cache_read: 3_300 }, usd: null, unpriced_tokens: 12_500 },
+      ],
+    },
+    billing_tiers: {
+      fixed_subscription: { tokens: { input: empty ? 0 : 2_400_000, output: empty ? 0 : 260_000, cache_write: 0, cache_read: 0 }, messages: 0, retail_equiv_usd: empty ? 0 : 33.9 },
+      internal_free: { tokens: { input: mid === null ? 50_000 : 0, output: mid === null ? 4_000 : 0, cache_write: 0, cache_read: 0 }, messages: mid === null ? 8 : 0, usd: 0 },
+      payg_api: { tokens: { input: mid === null ? 16_000 : 0, output: mid === null ? 2_400 : 0, cache_write: 0, cache_read: mid === null ? 64_000 : 0 }, messages: mid === null ? 18 : 0, estimated_usd: mid === null ? 4.85 : 0 },
+      external_key: { tokens: { input: 0, output: 0, cache_write: 0, cache_read: 0 }, messages: 0, retail_equiv_usd: 0 },
+      owner_cash_estimated_usd: mid === null ? 4.85 : 0,
+    },
   };
 }
 
@@ -540,10 +560,37 @@ function extraAnswer(url, now) {
         budget_micro_usd: null, budget_verified: false, spent_micro_usd: 4_200, committed_micro_usd: 0, in_flight_reserved_micro_usd: 0, available_micro_usd: null, updated_at_ms: now }],
       pools: [{ id: "anthropic:keep:claude-main", provider: "anthropic", source: "keep+budget", available: true, availability: "available", unavailable_reason: null, counted_once: true,
         nodes: ["n252", "mac24-studio-prod-worker-01"], accounts: ["claude-sub-primary"], billing_kinds: ["subscription"], leases_in_use: 1 }],
-      local_quotas: [{ node: "mac24-studio-prod-worker-01", provider: "anthropic", engine: "claude", label: "Claude Max", remaining_pct: null, resets_at_ms: now + 3 * HOUR, updated_at_ms: now - 10_000, status: "fresh" }],
+      local_quotas: [{
+        node: "mac24", engine: "agy", profile: "default", family: "gemini",
+        remaining_pct: 72, five_hour_pct: 85, weekly_pct: 72, disabled: false, available: true,
+        reset_at_ms: now + 3 * HOUR, five_hour_reset_at_ms: now + 3 * HOUR, weekly_reset_at_ms: now + 5 * 24 * HOUR,
+        account_fp: "0123456789abcdef", account_label: "q1***", probed_at_ms: now - 10_000,
+      }],
+      channels: [
+        {
+          id: "google:gemini:acct:0123456789abcdef", group: "frontier_core", billing_tier: "fixed_subscription", state: "active",
+          provider: "google", family: "gemini", label: "Google Gemini · q1***", account_fp: "0123456789abcdef",
+          shared_nodes: ["mac24", "n252"], counted_once: true, active_schedulable: true,
+          weekly_pct: 72, five_hour_pct: 85, weekly_reset_at_ms: now + 5 * 24 * HOUR, five_hour_reset_at_ms: now + 3 * HOUR,
+          last_probed_ms: now - 10_000,
+        },
+        {
+          id: "fireworks:api:preset", group: "other", billing_tier: "payg_api", state: "active",
+          provider: "fireworks", family: "api", label: "Fireworks", account_fp: null,
+          shared_nodes: [], counted_once: true, active_schedulable: true,
+          weekly_pct: null, five_hour_pct: null, weekly_reset_at_ms: null, five_hour_reset_at_ms: null,
+          last_probed_ms: now - 10_000, note: "deepseek-v4p1-flash-1214-ultrafast",
+        },
+      ],
+      quota_summary: {
+        active_weekly_pct: 72, all_weekly_pct: 72, frontier_active_weekly_pct: 72, frontier_all_weekly_pct: 72,
+        other_standby_weekly_pct: null, other_active_non_pct_count: 1,
+        bottleneck: { id: "google:gemini:acct:0123456789abcdef", label: "Google Gemini · q1***", remaining_pct: 72, reset_at_ms: now + 5 * 24 * HOUR },
+        stale_sources: [],
+      },
       presets: [{ preset_id: "claude-main", engine_label: "claude", model_label: "claude-opus-5-5", profile: "default", driver: "claude", state: "active", routing_grade: "l2", cost_rank: 1,
         routable: true, cooling_until_ms: null }],
-      counts: { accounts: 1, pools: 1, available_pools: 1, leases_in_use: 1, presets: 1, routable_presets: 1 },
+      counts: { accounts: 1, pools: 1, available_pools: 1, leases_in_use: 1, presets: 1, routable_presets: 1, channels: 2 },
     }),
     "/api/subscriptions/traffic": () => cost(now, "24h"),
     "/api/automations": () => ({

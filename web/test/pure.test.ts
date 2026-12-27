@@ -115,6 +115,14 @@ test("locale time labels zh/en", () => {
   assert.equal(relativeTime(NOW - 2 * M, "en", NOW), "2m ago");
   assert.equal(relativeTime(NOW - 3 * 60 * M, "zh", NOW), "3小时前");
   assert.equal(relativeTime(NOW - 50 * 60 * M, "zh", NOW), "2天前");
+  assert.equal(relativeTime(NOW + 12_000, "zh", NOW), "12秒后");
+  assert.equal(relativeTime(NOW + 12_000, "en", NOW), "in 12s");
+  assert.equal(relativeTime(NOW + 5 * M, "zh", NOW), "5分钟后");
+  assert.equal(relativeTime(NOW + 5 * M, "en", NOW), "in 5m");
+  assert.equal(relativeTime(NOW + 4 * H, "zh", NOW), "4小时后");
+  assert.equal(relativeTime(NOW + 4 * H, "en", NOW), "in 4h");
+  assert.equal(relativeTime(NOW + 50 * H, "zh", NOW), "2天后");
+  assert.equal(relativeTime(NOW + 50 * H, "en", NOW), "in 2d");
   assert.equal(relativeTime(null, "zh"), "—");
   assert.match(sinceText(Date.now() - 5 * M, "zh"), /^5分钟$/);
   assert.match(absoluteTitle(NOW, "zh") ?? "", / 本地 · .* UTC$/);

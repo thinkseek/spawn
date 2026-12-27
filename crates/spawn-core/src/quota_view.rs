@@ -374,7 +374,7 @@ pub fn classify_billing_tier(provider: &str, model: &str, is_external: bool) -> 
             .iter()
             .any(|k| p.contains(k))
         || p == "ark"
-        || ["deepseek", "glm-", "coze-", "qwen"]
+        || ["deepseek", "glm-", "coze-", "qwen", "kimi"]
             .iter()
             .any(|x| m.starts_with(x));
     if payg {

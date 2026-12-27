@@ -175,6 +175,10 @@ fn summarize_isolates_active_remaining_from_standby_and_external() {
         BillingTier::PaygApi {}
     );
     assert_eq!(
+        classify_billing_tier("claude", "kimi-k3-1-pro-261024", false),
+        BillingTier::PaygApi {}
+    );
+    assert_eq!(
         classify_billing_tier("codex", "gpt-6.3-astra", true),
         BillingTier::ExternalKey {}
     );

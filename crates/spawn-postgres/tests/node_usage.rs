@@ -253,5 +253,88 @@ fn cost_node_usage_reports_fleet_statuses_and_model_rollups() {
     assert_eq!(status_of("n199"), "no_collector");
     assert_eq!(status_of("mac24"), "unreachable");
     assert_eq!(out["by_model"][0]["source"], "claude");
+    assert_eq!(out["by_model"][0]["model"], "deepseek-flash");
     assert_eq!(out["by_model"][0]["messages"], 5);
+}
+
+#[test]
+fn cost_node_usage_normalizes_vendor_prefixes_without_duplicate_keys() {
+    let (store, schema) = store("cost_node_usage_norm");
+    let mut client = admin(&schema);
+    let node = enroll_node(&store, "n252", 71);
+    let now: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let hour = now - (now % HOUR_MS);
+    let row = |source: &str, model: &str, messages: i64, input_tokens: i64| {
+        json!({
+            "source": source,
+            "model": model,
+            "bucket_ms": hour,
+            "messages": messages,
+            "input_tokens": input_tokens,
+            "output_tokens": 10,
+            "cache_write_tokens": 0,
+            "cache_read_tokens": 0,
+            "observed_at_ms": hour + 1000
+        })
+    };
+    let batch = json!([
+        row(
+            "claude",
+            "passthrough/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+            3,
+            100
+        ),
+        row(
+            "claude",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+            4,
+            200
+        ),
+        row("claude", "DeepSeek-V4P1-Flash-1214-Ultrafast", 5, 300),
+        row("claude", "deepseek-v4p1-flash-1214", 2, 50),
+        row("claude", "model_api/seed-serving-dev-test-20261128", 1, 20),
+        row("claude", "ark/kuka-t", 1, 30),
+        row("claude", "passthrough/claude-opus-5-5", 1, 40),
+        row("codex", "deepseek/deepseek-flash", 2, 60),
+        row("codex", "deepseek-flash", 3, 90),
+    ]);
+    let res = store
+        .node_gw_usage(&node, BOOT_ID, &batch, &json!({}), |a| a["ok"] == true)
+        .unwrap();
+    assert_eq!(res.answer["accepted"], 9);
+
+    let out = store
+        .cost_node_usage(now - 86_400_000, now + 60_000, now)
+        .unwrap();
+    let models = out["by_model"].as_array().unwrap();
+    let mut keys = std::collections::BTreeSet::new();
+    for m in models {
+        let key = (
+            m["source"].as_str().unwrap().to_string(),
+            m["model"].as_str().unwrap().to_string(),
+        );
+        assert!(keys.insert(key.clone()), "duplicate by_model key: {key:?}");
+    }
+    let find = |src: &str, mdl: &str| {
+        models
+            .iter()
+            .find(|m| m["source"] == src && m["model"] == mdl)
+            .unwrap_or_else(|| panic!("missing ({src}, {mdl}) in {models:?}"))
+    };
+    let ufast = find("claude", "deepseek-v4p1-flash-1214-ultrafast");
+    assert_eq!(ufast["messages"], 12);
+    assert_eq!(ufast["tokens"]["input"], 600);
+    assert_eq!(find("claude", "deepseek-v4p1-flash-1214")["messages"], 2);
+    let ds = find("codex", "deepseek-flash");
+    assert_eq!(ds["messages"], 5);
+    assert_eq!(ds["tokens"]["input"], 150);
+    assert_eq!(
+        find("claude", "model_api/seed-serving-dev-test-20261128")["messages"],
+        1
+    );
+    assert_eq!(find("claude", "ark/kuka-t")["messages"], 1);
+    assert_eq!(find("claude", "passthrough/claude-opus-5-5")["messages"], 1);
 }

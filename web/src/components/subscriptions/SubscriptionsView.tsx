@@ -19,6 +19,7 @@ import {
   type UnifiedChannel,
 } from "../../subscriptions";
 import { useStorePoll } from "../../storePoll";
+import { relativeTime } from "../../format";
 import {
   Ago, CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, Field, LiveStatus, NoticeBanner, PageShell, StatTile, cx, tr, useLocale, type Locale,
 } from "../ui";
@@ -280,17 +281,17 @@ function ChannelGrid(p: {
                   )}
                 </div>
                 <div className="tnum flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro text-faint-foreground">
-                  {ch.five_hour_pct !== null && (
+                  {(ch.five_hour_pct !== null || ch.five_hour_reset_at_ms !== null) && (
                     <span>
-                      5h {ch.five_hour_pct}%
+                      5h {ch.five_hour_pct !== null ? `${ch.five_hour_pct}%` : "—"}
                       {ch.five_hour_reset_at_ms !== null && (
                         <> ({t("重置 ", "resets ")}<Ago ms={ch.five_hour_reset_at_ms} />)</>
                       )}
                     </span>
                   )}
-                  {ch.weekly_pct !== null && (
+                  {(ch.weekly_pct !== null || ch.weekly_reset_at_ms !== null) && (
                     <span>
-                      {t("周 ", "wk ")}{ch.weekly_pct}%
+                      {t("周 ", "wk ")}{ch.weekly_pct !== null ? `${ch.weekly_pct}%` : "—"}
                       {ch.weekly_reset_at_ms !== null && (
                         <> ({t("重置 ", "resets ")}<Ago ms={ch.weekly_reset_at_ms} />)</>
                       )}
@@ -400,7 +401,7 @@ export function SubscriptionsView() {
                           t("最紧订阅瓶颈", "Tightest bottleneck"),
                           qs.bottleneck ? `${qs.bottleneck.remaining_pct}%` : "—",
                           qs.bottleneck
-                            ? qs.bottleneck.label
+                            ? `${qs.bottleneck.label}${qs.bottleneck.reset_at_ms !== null ? ` · ${t("重置 ", "resets ")}${relativeTime(qs.bottleneck.reset_at_ms, locale)}` : ""}`
                             : t("无活跃百分比受限池", "No active percentage bottleneck"),
                         ],
                         [
@@ -483,7 +484,7 @@ export function SubscriptionsView() {
                     <p className="px-4 py-3 text-caption text-faint-foreground">
                       {t("正在汇总最近 24 小时 Token 流量…", "Aggregating 24h token traffic…")}
                     </p>
-                  ) : traffic.total_tokens === 0 && traffic.sessions_tokens === 0 ? (
+                  ) : traffic.total_tokens === 0 && traffic.sessions_tokens === 0 && traffic.node_usage_tokens === 0 ? (
                     <p className="px-4 py-3 text-caption text-faint-foreground">
                       {t("最近 24 小时暂无已记录的模型 Token 流量。", "No model token traffic recorded in the last 24h.")}
                     </p>
@@ -497,8 +498,14 @@ export function SubscriptionsView() {
                         />
                         <Field label={t("缓存读写", "Cache tokens")} value={formatTokenVolume(traffic.cache_tokens)} />
                         <Field
-                          label={t("本地会话流量", "Local sessions")}
-                          value={formatTokenVolume(traffic.sessions_tokens)}
+                          label={
+                            traffic.node_usage_tokens > 0
+                              ? t("节点采集流量", "Fleet node usage")
+                              : t("本地会话流量", "Local sessions")
+                          }
+                          value={formatTokenVolume(
+                            traffic.node_usage_tokens > 0 ? traffic.node_usage_tokens : traffic.sessions_tokens,
+                          )}
                         />
                       </dl>
                       {traffic.models.length > 0 && (
@@ -663,9 +670,25 @@ export function SubscriptionsView() {
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset"><div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${knownPct === null ? 0 : Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} /></div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-faint-foreground">
                           <span className="font-mono">{engineLabel}</span>
-                          {q.five_hour_pct !== null && <span className="tnum">· 5h {q.five_hour_pct}%</span>}
-                          {q.weekly_pct !== null && <span className="tnum">· {t("周 ", "wk ")}{q.weekly_pct}%</span>}
-                          {q.reset_at_ms !== null && <span className="tnum">· {t("重置 ", "resets ")}<Ago ms={q.reset_at_ms} /></span>}
+                          {(q.five_hour_pct !== null || q.five_hour_reset_at_ms !== null) && (
+                            <span className="tnum">
+                              · 5h {q.five_hour_pct !== null ? `${q.five_hour_pct}%` : "—"}
+                              {q.five_hour_reset_at_ms !== null && (
+                                <> ({t("重置 ", "resets ")}<Ago ms={q.five_hour_reset_at_ms} />)</>
+                              )}
+                            </span>
+                          )}
+                          {(q.weekly_pct !== null || q.weekly_reset_at_ms !== null) && (
+                            <span className="tnum">
+                              · {t("周 ", "wk ")}{q.weekly_pct !== null ? `${q.weekly_pct}%` : "—"}
+                              {q.weekly_reset_at_ms !== null && (
+                                <> ({t("重置 ", "resets ")}<Ago ms={q.weekly_reset_at_ms} />)</>
+                              )}
+                            </span>
+                          )}
+                          {q.five_hour_reset_at_ms === null && q.weekly_reset_at_ms === null && q.reset_at_ms !== null && (
+                            <span className="tnum">· {t("重置 ", "resets ")}<Ago ms={q.reset_at_ms} /></span>
+                          )}
                         </div>
                       </div>
                     );

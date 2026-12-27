@@ -140,9 +140,11 @@ test("subscriptions masking, normalization and formatting", () => {
     total: { usd: 1.25, tokens: { input: 1000, output: 500, cache_read: 2000, cache_write: 0 }, unpriced_tokens: 0 },
     models: [{ model: "gemini-pro", usd: 0.5, tokens: { input: 1000, output: 500, cache_read: 2000, cache_write: 0 }, unpriced_tokens: 0 }],
     sessions: { total: { usd: 0, tokens: { input: 300, output: 200, cache_read: 0, cache_write: 0 }, unpriced_tokens: 0 } },
+    node_usage: { total: { usd: 0.4, tokens: { input: 600, output: 100, cache_read: 300, cache_write: 0 }, unpriced_tokens: 0 } },
   });
   assert.equal(traffic.total_tokens, 3500);
   assert.equal(traffic.sessions_tokens, 500);
+  assert.equal(traffic.node_usage_tokens, 1000);
   assert.equal(traffic.models[0]?.model, "gemini-pro");
   assert.equal(SUB.formatTokenVolume(1_500_000), "1.50M");
   assert.ok(SUB.availabilityText("available", null, "en").length > 0);
