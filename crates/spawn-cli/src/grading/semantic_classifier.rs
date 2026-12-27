@@ -26,12 +26,36 @@ const ATTEMPT_TIMEOUT_SECS: u64 = 6;
 const TOTAL_BUDGET: Duration = Duration::from_secs(8);
 const MIN_RETRY_WINDOW: Duration = Duration::from_secs(2);
 const RETRY_BACKOFF_MS: [u64; 2] = [1_100, 2_200];
-const SYSTEM_PROMPT: &str = "Classify this developer chat task into strict JSON ONLY (no markdown, no extra text): \
-{\"difficulty\":\"l1|l2|l3\",\"urgency\":\"interactive|async\"}. \
-L1=mechanical typo/config/doc/lint/boilerplate (even multi-file); \
-L2=standard feature/parser/engine/Cairn spec/tests/bugfix; \
-L3=concurrency/lock-free/Raft Fig.8/security/sandbox escape/compiler soundness/wire-compat/architecture redesign. \
-Urgency defaults to interactive unless prompt explicitly defers (overnight/nightly/background/batch/async/今晚/明早/后台/不急/异步/定期/离线/批跑).";
+const SYSTEM_PROMPT: &str = "Classify the software engineering task along two ORTHOGONAL axes into strict JSON ONLY \
+(no markdown, no extra text): {\"difficulty\":\"l1|l2|l3\",\"urgency\":\"interactive|async\"}.\n\
+Axis 1 — difficulty (technical depth & systemic risk ONLY; NEVER inflate difficulty just because \
+a task is urgent/alerting, long, or multi-file):\n\
+- l1 (Mechanical): Deterministic edit, simple lookup, or format/lint audit with zero design, \
+algorithmic, or analytical decisions (typo, copy, config/whitelist/flag/version edit, read-only \
+list/grep query, unused/dead-code/link cleanup, or repetitive boilerplate following an existing \
+template — still l1 even across many files).\n\
+- l2 (Self-Contained Engineering): Well-specified feature, UI, API, evaluation/benchmark/replay \
+analysis report, test suite, localized bugfix (including routine mutex/file locking or a broken \
+cron/cleanup job), OR building a standalone/greenfield module, algorithm, codec, engine, or domain \
+spec checked by existing tests/verifiers (clear spec, no live systemic blast radius, and not \
+modifying a production compiler/verifier backend itself).\n\
+- l3 (Systems Core / Security / Formal Theory): High-blast-radius systems core or deep open-ended \
+reasoning — subtle production concurrency/distributed-consensus/lock-free/weak-memory/deadlock/\
+race root-cause; storage or VCS object-db data-loss root-cause; security/sandbox/auth red-team \
+audits; adversarial worst-case complexity engines (e.g. anti-ReDoS); modifying a production \
+compiler/SMT-solver backend itself (soundness, incremental solver internals); zero-downtime \
+wire-protocol or crash-safe upgrade state machines; cross-cutting architecture redesign; or \
+system-wide formal proof/fault-injection/theoretical algorithm research (still l3 even if one sentence).\n\
+Axis 2 — urgency (whether a human or live incident is actively waiting RIGHT NOW):\n\
+- interactive (default): Caller is waiting in the foreground, wants to test/merge/demo immediately, \
+or is handling a live alert/outage/blocking error (urgent/live-incident phrasing overrides any \
+mention of historical batch jobs).\n\
+- async: Caller accepts deferred/background delivery with no live waiting — explicit async/\
+background/nightly/batch/offline/periodic patrol/idle compute, OR any relaxed deadline (tonight, \
+tomorrow, before end of day/within today, this week, next cycle, no rush, save report to scratch).";
+
+#[cfg(test)]
+pub(super) const PROMPT_TEXT: &str = SYSTEM_PROMPT;
 
 /// Provenance of a two-axis classification (`llm-two-axis` vs local `rule-two-axis`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,10 +83,13 @@ struct EndpointConfig {
 
 fn load_endpoint(force_llm: bool) -> Option<EndpointConfig> {
     let model = env_value("SPAWN_AXIS_CLASSIFIER_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into());
-    if let (Some(base), Some(tok)) = (
-        env_value("SPAWN_AXIS_CLASSIFIER_BASE_URL"),
-        env_value("SPAWN_AXIS_CLASSIFIER_TOKEN"),
-    ) {
+    let env_token = env_value("SPAWN_AXIS_CLASSIFIER_TOKEN").or_else(|| {
+        let path = env_value("SPAWN_AXIS_CLASSIFIER_TOKEN_FILE")?;
+        let raw = fs::read_to_string(path).ok()?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    });
+    if let (Some(base), Some(tok)) = (env_value("SPAWN_AXIS_CLASSIFIER_BASE_URL"), env_token) {
         return Some(EndpointConfig {
             base_url: base.trim_end_matches('/').into(),
             model,
@@ -122,20 +149,20 @@ fn parse_messages_response(body: &[u8]) -> Option<(TaskDifficulty, TaskUrgency)>
 
 pub(super) fn classify_curl_output(exit_code: Option<i32>, stdout: &[u8]) -> AttemptOutcome {
     if exit_code == Some(0) {
-        let Ok(text) = std::str::from_utf8(stdout) else {
+        let Some(pos) = stdout.iter().rposition(|&b| b == b'\n') else {
             return AttemptOutcome::NonRetryable;
         };
-        let Some((body, code_str)) = text.rsplit_once('\n') else {
+        let (body, code_bytes) = (&stdout[..pos], &stdout[pos + 1..]);
+        let Ok(code_str) = std::str::from_utf8(code_bytes) else {
             return AttemptOutcome::NonRetryable;
         };
         let Ok(status) = code_str.trim().parse::<u16>() else {
             return AttemptOutcome::NonRetryable;
         };
         return match status {
-            200 => parse_messages_response(body.as_bytes())
-                .map_or(AttemptOutcome::NonRetryable, |(d, u)| {
-                    AttemptOutcome::Parsed(d, u)
-                }),
+            200 => parse_messages_response(body).map_or(AttemptOutcome::NonRetryable, |(d, u)| {
+                AttemptOutcome::Parsed(d, u)
+            }),
             408 | 429 | 500..=599 => AttemptOutcome::Retryable,
             _ => AttemptOutcome::NonRetryable,
         };
@@ -288,7 +315,7 @@ pub(super) fn classify_endpoint_for_test(
 }
 
 /// Classify a task brief for live dispatch, honoring `SPAWN_AXIS_CLASSIFIER_MODE`
-/// (`rules` = instant local fallback; `llm` = prefer unlimited `SSD` with 6s fail-open;
+/// (`rules` = instant local fallback; `llm` = prefer unlimited `SSD` with `8s` total fail-open budget / `6s` per attempt;
 /// unset = use `llm-two-axis` when configured, else deterministic `rule-two-axis`).
 pub(crate) fn classify_for_dispatch(brief: &str) -> AxisClassification {
     match env_value("SPAWN_AXIS_CLASSIFIER_MODE")

@@ -164,6 +164,13 @@ fn semantic_classifier_classifies_outputs_and_bounds_retries() {
         classify_curl_output(Some(0), b"{bad json\n200"),
         AttemptOutcome::NonRetryable
     );
+    assert_eq!(
+        classify_curl_output(Some(0), b"\xff\xfe bad proxy body\n502"),
+        AttemptOutcome::Retryable
+    );
+    assert!(super::super::semantic_classifier::PROMPT_TEXT.contains("ORTHOGONAL"));
+    assert!(!super::super::semantic_classifier::PROMPT_TEXT.contains("Raft Fig.8"));
+    assert!(!super::super::semantic_classifier::PROMPT_TEXT.contains("Cairn spec"));
     for status in [408, 429, 503] {
         let payload = format!("{{\"error\":\"tmp\"}}\n{status}");
         assert_eq!(
