@@ -1,6 +1,6 @@
-//! PostgreSQL integration tests for the read-only delivery outcome report covering
-//! accepted/landed/failed/in-flight/unknown outcomes, human intervention signals,
-//! system friction wasted time, P50/P95 percentiles, coverage gaps, and `spawn_reader` RBAC.
+//! PostgreSQL integration tests for the 6-axis delivery outcome report:
+//! wall clock, compute/queue, cost, events, actors, and activity-window views,
+//! plus the two conservation laws and `spawn_reader` RBAC.
 
 use postgres::Client;
 use serde_json::{Value, json};
@@ -13,6 +13,25 @@ mod common;
 use common::{admin, login_store, store};
 
 const BASE_SHA: &str = "0000000000000000000000000000000000000000";
+const WALL_BUCKETS: [&str; 10] = [
+    "dispatch_setup_ms",
+    "agent_active_and_queue_ms",
+    "reported_to_gated_ms",
+    "gate_fault_backoff_ms",
+    "post_accept_regate_ms",
+    "drift_and_recovery_ms",
+    "post_reject_rework_ms",
+    "reported_to_cancel_ms",
+    "accept_to_land_ms",
+    "other_stage_ms",
+];
+const EVENT_DOMAINS: [&str; 5] = [
+    "agent_quality",
+    "landing_and_verify_infra",
+    "controller_and_node_infra",
+    "drift_and_stall",
+    "unclassified",
+];
 
 fn assign_task(
     store: &PostgresStore,
@@ -58,9 +77,17 @@ fn set_task_created(client: &mut Client, task_id: i64, at_ms: i64) {
             &[&at_ms, &task_id],
         )
         .unwrap();
+    client
+        .execute(
+            "update mission_task_stage_facts set recorded_at_ms = $1
+              where task_id = $2 and event_type = 'task.assigned'",
+            &[&at_ms, &task_id],
+        )
+        .unwrap();
 }
 
 fn set_control_event_time(client: &mut Client, task_id: i64, rec_type: &str, at_ms: i64) {
+    let tid = task_id.to_string();
     client
         .execute(
             "update spawn_events set recorded_at_ms = $1
@@ -68,9 +95,54 @@ fn set_control_event_time(client: &mut Client, task_id: i64, rec_type: &str, at_
                 and kind -> 'detail' -> 'record' ->> 'type' = $2
                 and coalesce(kind -> 'detail' -> 'record' ->> 'id',
                              kind -> 'detail' -> 'record' ->> 'task') = $3",
-            &[&at_ms, &rec_type, &task_id.to_string()],
+            &[&at_ms, &rec_type, &tid],
         )
         .unwrap();
+    client
+        .execute(
+            "update mission_task_stage_facts f set recorded_at_ms = $1
+               from spawn_events e
+              where e.session_id = 'session_control' and e.event_name = 'control.recorded'
+                and e.kind -> 'detail' -> 'record' ->> 'type' = $2
+                and coalesce(e.kind -> 'detail' -> 'record' ->> 'id',
+                             e.kind -> 'detail' -> 'record' ->> 'task') = $3
+                and f.session_seq = e.session_seq and f.task_id = $4",
+            &[&at_ms, &rec_type, &tid, &task_id],
+        )
+        .unwrap();
+}
+
+fn record_control_at(client: &mut Client, rec: &Value, at_ms: i64) {
+    let event_id: i64 = client
+        .query_one("select spawn_control_record($1)", &[rec])
+        .unwrap()
+        .get(0);
+    let updated = client
+        .execute(
+            "update spawn_events set recorded_at_ms = $1 where id = $2",
+            &[&at_ms, &event_id],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    client
+        .execute(
+            "update mission_task_stage_facts f set recorded_at_ms = $1
+               from spawn_events e where e.id = $2 and f.session_seq = e.session_seq",
+            &[&at_ms, &event_id],
+        )
+        .unwrap();
+}
+
+fn record_host_at(store: &PostgresStore, client: &mut Client, rec: &Value, at_ms: i64) -> i64 {
+    let event_id = store.host_record(rec).unwrap();
+    let updated = client
+        .execute(
+            "update spawn_events set recorded_at_ms = $1 where id = $2",
+            &[&at_ms, &event_id],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    event_id
 }
 
 fn record_gate(
@@ -100,11 +172,18 @@ fn record_land(store: &PostgresStore, task_id: i64, cand: &str, head: &str) {
         .unwrap();
 }
 
-fn submit_steer(store: &PostgresStore, client: &mut Client, task_id: i64, key: &str, at_ms: i64) {
+fn submit_command(
+    store: &PostgresStore,
+    client: &mut Client,
+    task_id: i64,
+    key: &str,
+    principal: &str,
+    at_ms: i64,
+) {
     let (agent, sess) = task_session(client, task_id);
     let cmd = store
         .submit(
-            &Principal::new("human").unwrap(),
+            &Principal::new(principal).unwrap(),
             &Submission {
                 idempotency_key: IdempotencyKey::new(key).unwrap(),
                 agent_id: AgentId::new(agent).unwrap(),
@@ -122,6 +201,112 @@ fn submit_steer(store: &PostgresStore, client: &mut Client, task_id: i64, key: &
             &[&at_ms, &i64::try_from(cmd.0).unwrap()],
         )
         .unwrap();
+}
+
+fn insert_job(
+    client: &mut Client,
+    job_id: &str,
+    kind_state: &str,
+    task_id: i64,
+    enqueued_at_ms: i64,
+    leased_at_ms: Option<i64>,
+    finished_at_ms: Option<i64>,
+) {
+    client.execute(
+        "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms, leased_at_ms, finished_at_ms) select $1, split_part($2,':',1), split_part($2,':',2), k.mission_id, k.id, '{}'::jsonb, $3, $4, $5 from mission_tasks k where k.id=$6",
+        &[&job_id, &kind_state, &enqueued_at_ms, &leased_at_ms, &finished_at_ms, &task_id],
+    ).unwrap();
+}
+
+fn insert_cost(
+    client: &mut Client,
+    message_id: &str,
+    mission_id: i64,
+    task_id: i64,
+    at_ms: i64,
+    tokens: [i64; 4],
+    usd: f64,
+) {
+    let (agent, sess) = task_session(client, task_id);
+    client
+        .execute(
+            "insert into spawn_cost_messages (message_id, execution_id, agent_id, session_id, task_id, mission_id, model, at_ms, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens, usd, event_id, event_at_ms, recorded_at_ms) \
+             values ($1, 'exec_test', $2, $3, $4, $5, 'test-model', $6, $7, $8, $9, $10, $11::float8::numeric, $12, $6, $6)",
+            &[
+                &message_id,
+                &agent,
+                &sess,
+                &task_id,
+                &mission_id,
+                &at_ms,
+                &tokens[0],
+                &tokens[1],
+                &tokens[2],
+                &tokens[3],
+                &usd,
+                &at_ms,
+            ],
+        )
+        .unwrap();
+}
+
+fn insert_turn_failed(client: &mut Client, task_id: i64, execution_id: &str, at_ms: i64) {
+    let (agent, sess) = task_session(client, task_id);
+    client
+        .execute(
+            "insert into spawn_events (agent_id, session_id, execution_id, source, kind, session_seq, recorded_at_ms) \
+             values ($1, $2, $3, 'claude', $4, coalesce((select max(session_seq) + 1 from spawn_events where session_id = $2), 1), $5)",
+            &[
+                &agent,
+                &sess,
+                &execution_id,
+                &json!({"name": "turn.failed", "detail": {"status": 1, "error_kind": "test", "error": "boom"}}),
+                &at_ms,
+            ],
+        )
+        .unwrap();
+}
+
+fn record_mission_resume(client: &mut Client, mission: i64, by: Option<&str>, at_ms: i64) {
+    let mut rec = json!({"type": "mission.resumed", "id": mission});
+    if let Some(by) = by {
+        rec["by"] = json!(by);
+    }
+    record_control_at(client, &rec, at_ms);
+}
+
+fn sum_map(val: &Value) -> u64 {
+    val.as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, v)| v.as_u64())
+        .sum()
+}
+
+fn assert_wall_conserved(w: &Value) {
+    let total = w["total_ms"].as_u64().unwrap();
+    let sum: u64 = WALL_BUCKETS
+        .iter()
+        .map(|k| w[*k].as_u64().unwrap())
+        .sum::<u64>()
+        + w["unaccounted_ms"].as_u64().unwrap();
+    assert_eq!(total, sum, "wall conservation failed: {w}");
+}
+
+fn assert_events_conserved(ev: &Value) {
+    let total = ev["total"].as_u64().unwrap();
+    let sum: u64 = EVENT_DOMAINS.iter().map(|d| sum_map(&ev[*d])).sum::<u64>();
+    assert_eq!(total, sum, "event conservation failed: {ev}");
+}
+
+fn assert_scope_conserved(ov: &Value) {
+    assert_eq!(ov["wall_gap_ms"], 0);
+    assert_wall_conserved(&ov["wall_clock_ms"]);
+    assert_events_conserved(&ov["events"]);
+    assert_eq!(
+        ov["unclassified_events"],
+        sum_map(&ov["events"]["unclassified"])
+    );
 }
 
 struct MatrixIds {
@@ -171,11 +356,12 @@ fn seed_gated_matrix_tasks(
     store
         .task_restart(t_landed_rescued, Some("owner reset"))
         .unwrap();
-    submit_steer(
+    submit_command(
         store,
         client,
         t_landed_rescued,
         "owner-steer-t2",
+        "human",
         t0 + 25_000,
     );
     assert!(
@@ -216,6 +402,7 @@ fn seed_gated_matrix_tasks(
             &[&(t0 + 750_000), &t_gated_accepted],
         )
         .unwrap();
+    set_task_created(client, t_gated_accepted, t0 + 750_000);
 
     (
         t_landed_auto,
@@ -336,12 +523,6 @@ fn seed_matrix(store: &PostgresStore, client: &mut Client, t0: i64) -> MatrixIds
     }
 }
 
-fn has_inter(f: &Value) -> bool {
-    f["interventions"]
-        .as_object()
-        .is_some_and(|m| !m.is_empty())
-}
-
 fn assert_matrix_tasks(facts: &[Value], ids: &MatrixIds) {
     let by_id = |id: i64| facts.iter().find(|f| f["task_id"] == id).unwrap();
 
@@ -349,16 +530,24 @@ fn assert_matrix_tasks(facts: &[Value], ids: &MatrixIds) {
         by_id(ids.t_landed_auto)["outcome"],
         json!({"outcome": "accepted", "delivery_ms": 10_000})
     );
-    assert!(!has_inter(by_id(ids.t_landed_auto)));
+    assert_eq!(
+        by_id(ids.t_landed_auto)["actors"],
+        json!({"human": 0, "system": 0, "ambiguous": 0})
+    );
 
     let rescued = by_id(ids.t_landed_rescued);
     assert_eq!(
         rescued["outcome"],
         json!({"outcome": "accepted", "delivery_ms": 60_000})
     );
-    assert_eq!(rescued["interventions"]["manual_restart"], 1);
-    assert_eq!(rescued["interventions"]["steer_command"], 1);
-    assert_eq!(rescued["system_wasted_ms"], 12_000);
+    assert_eq!(rescued["actors"]["human"], 2);
+    assert_eq!(rescued["actors"]["system"], 0);
+    assert_eq!(rescued["actors"]["ambiguous"], 0);
+    assert_eq!(
+        rescued["events"]["landing_and_verify_infra"]["gate_conflict"],
+        1
+    );
+    assert_eq!(rescued["events"]["drift_and_stall"]["task_restarted"], 1);
 
     assert_eq!(
         by_id(ids.t_review_ok)["outcome"],
@@ -370,40 +559,36 @@ fn assert_matrix_tasks(facts: &[Value], ids: &MatrixIds) {
         by_id(ids.t_reassigned_old)["outcome"],
         json!({"outcome": "failed", "reason": "reassigned"})
     );
-    assert_eq!(
-        by_id(ids.t_reassigned_old)["interventions"]["manual_reassign"],
-        1
-    );
+    assert_eq!(by_id(ids.t_reassigned_old)["actors"]["human"], 1);
     assert_eq!(
         by_id(ids.t_reassigned_new)["outcome"],
         json!({"outcome": "accepted", "delivery_ms": 100_000})
     );
-    assert_eq!(
-        by_id(ids.t_reassigned_new)["interventions"]["manual_reassign"],
-        1
-    );
+    assert_eq!(by_id(ids.t_reassigned_new)["actors"]["human"], 1);
 
     assert_eq!(
         by_id(ids.t_quality_fail)["outcome"],
         json!({"outcome": "failed", "reason": "quality_rejected"})
     );
     assert_eq!(
+        by_id(ids.t_quality_fail)["events"]["agent_quality"]["gate_rejected_quality"],
+        1
+    );
+    assert_eq!(
         by_id(ids.t_manual_cancel)["outcome"],
         json!({"outcome": "failed", "reason": "manual_cancel"})
     );
-    assert_eq!(
-        by_id(ids.t_manual_cancel)["interventions"]["manual_cancel"],
-        1
-    );
+    assert_eq!(by_id(ids.t_manual_cancel)["actors"]["human"], 1);
     assert_eq!(
         by_id(ids.t_dropped)["outcome"],
         json!({"outcome": "failed", "reason": "mission_dropped"})
     );
-    assert!(!has_inter(by_id(ids.t_dropped)));
+    assert_eq!(by_id(ids.t_dropped)["actors"]["human"], 1);
     assert_eq!(
         by_id(ids.t_reissued_old)["outcome"],
         json!({"outcome": "failed", "reason": "delivery_reissued"})
     );
+    assert_eq!(by_id(ids.t_reissued_old)["actors"]["system"], 1);
     assert_eq!(
         by_id(ids.t_reissued_new)["outcome"],
         json!({"outcome": "in_flight"})
@@ -420,10 +605,14 @@ fn assert_matrix_tasks(facts: &[Value], ids: &MatrixIds) {
         by_id(ids.t_missing_ts)["outcome"],
         json!({"outcome": "unknown", "gap": "missing_accepted_timestamp"})
     );
+    for f in facts {
+        assert_wall_conserved(&f["wall_clock_ms"]);
+        assert_events_conserved(&f["events"]);
+    }
 }
 
 #[test]
-fn delivery_outcome_covers_outcomes_interventions_frictions_percentiles_and_reader_rbac() {
+fn delivery_outcome_matrix_keeps_outcomes_coverage_rbac_and_new_axes() {
     let (store, schema) = store("delivery_outcome_matrix");
     let mut client = admin(&schema);
     let t0 = 1_790_000_000_000_i64;
@@ -440,6 +629,7 @@ fn delivery_outcome_covers_outcomes_interventions_frictions_percentiles_and_read
         .unwrap();
 
     assert_eq!(facts.len(), 13);
+    assert_eq!(report["window_mode"], "cohort_created");
     assert_eq!(report["coverage"]["window_tasks"], 13);
     assert_eq!(report["overall"]["accepted_tasks"], 4);
     assert_eq!(report["overall"]["failed_tasks"], 6);
@@ -452,15 +642,18 @@ fn delivery_outcome_covers_outcomes_interventions_frictions_percentiles_and_read
     assert_eq!(report["overall"]["delivery_p50_ms"], 30_000);
     assert_eq!(report["overall"]["delivery_p95_ms"], 100_000);
     assert_eq!(report["overall"]["autonomous_accepted_tasks"], 2);
-    assert_eq!(report["overall"]["system_wasted_secs"], 12);
-    assert_eq!(
-        report["overall"]["system_wasted_by_bucket_secs"]["lease_or_patch_cap"],
-        12
-    );
     assert_eq!(report["coverage"]["gaps"]["in_flight"], 2);
     assert_eq!(report["coverage"]["gaps"]["unknown_failure_reason"], 1);
     assert_eq!(report["coverage"]["gaps"]["missing_accepted_timestamp"], 1);
     assert_eq!(report["coverage"]["meets_target"], false);
+    assert_scope_conserved(&report["overall"]);
+    assert_eq!(report["overall"]["actors"]["human"], 7);
+    assert!(report["overall"].get("system_wasted_ms").is_none());
+    assert!(
+        report["overall"]
+            .get("system_wasted_by_bucket_secs")
+            .is_none()
+    );
 
     let gate_only = reader
         .delivery_outcome_report(since_ms, until_ms, Some(ids.m_gate))
@@ -472,52 +665,66 @@ fn delivery_outcome_covers_outcomes_interventions_frictions_percentiles_and_read
     assert_eq!(gate_only["by_mission"].as_array().unwrap().len(), 1);
     assert_eq!(gate_only["by_task_type"].as_array().unwrap().len(), 1);
     assert_eq!(gate_only["by_task_type"][0]["task_type"], "gated_objective");
+    assert_scope_conserved(&gate_only["overall"]);
+    assert!(gate_only["activity_window"]["window_mode"] == "activity_events");
 }
 
 #[test]
-fn delivery_outcome_distinguishes_human_vs_auto_resume_and_review_infra_friction() {
-    let (store, schema) = store("delivery_outcome_resume_friction");
+fn delivery_outcome_actors_and_review_events_keep_auto_and_null_out_of_human() {
+    let (store, schema) = store("delivery_outcome_actors_reviews");
     let mut client = admin(&schema);
     let t0 = 1_795_000_000_000_i64;
     let since_ms = t0;
     let until_ms = t0 + 7 * 86_400_000;
 
     let m = store
-        .mission_add("Review mission with friction", &json!([]), "owner")
+        .mission_add("Review mission with actors", &json!([]), "owner")
         .unwrap();
 
     let t_infra = assign_task(&store, &mut client, m, "bad handoff", None);
-    store.task_delivered(t_infra, 201).unwrap();
-    assert!(store.task_reported(t_infra, "draft").unwrap());
-    client
-        .execute(
-            "select spawn_control_record($1)",
-            &[&json!({
-                "type": "task.reviewed", "id": t_infra, "accepted": false,
-                "quality": false, "refusal_kind": "handoff_schema",
-                "note": "handoff schema invalid"
-            })],
-        )
-        .unwrap();
-    store.task_cancel(t_infra).unwrap();
     set_task_created(&mut client, t_infra, t0 + 1_000);
-    set_control_event_time(&mut client, t_infra, "task.reviewed", t0 + 16_000);
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_infra, "accepted": false, "quality": false, "refusal_kind": "handoff_schema", "note": "bad"}),
+        t0 + 16_000,
+    );
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_infra, "accepted": false, "quality": false, "refusal_kind": "classifier_trip", "note": "unsafe"}),
+        t0 + 17_000,
+    );
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.cancelled", "id": t_infra, "by": "human"}),
+        t0 + 18_000,
+    );
 
     let t_auto_res = assign_task(&store, &mut client, m, "auto recovered", None);
-    store.task_delivered(t_auto_res, 202).unwrap();
-    assert!(store.task_reported(t_auto_res, "ok").unwrap());
-    store.task_review(t_auto_res, true, "ok", None).unwrap();
     set_task_created(&mut client, t_auto_res, t0 + 100_000);
-    set_control_event_time(&mut client, t_auto_res, "task.reviewed", t0 + 140_000);
-    record_mission_resume(&mut client, m, "auto-recovery", t0 + 120_000);
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_auto_res, "accepted": true, "note": "ok"}),
+        t0 + 140_000,
+    );
+    record_mission_resume(&mut client, m, Some("auto-recovery"), t0 + 120_000);
 
     let t_human_res = assign_task(&store, &mut client, m, "human resumed", None);
-    store.task_delivered(t_human_res, 203).unwrap();
-    assert!(store.task_reported(t_human_res, "ok").unwrap());
-    store.task_review(t_human_res, true, "ok", None).unwrap();
     set_task_created(&mut client, t_human_res, t0 + 200_000);
-    set_control_event_time(&mut client, t_human_res, "task.reviewed", t0 + 250_000);
-    record_mission_resume(&mut client, m, "human", t0 + 220_000);
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_human_res, "accepted": true, "note": "ok"}),
+        t0 + 250_000,
+    );
+    record_mission_resume(&mut client, m, Some("human"), t0 + 220_000);
+
+    let t_null_res = assign_task(&store, &mut client, m, "null resumed", None);
+    set_task_created(&mut client, t_null_res, t0 + 300_000);
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_null_res, "accepted": true, "note": "ok"}),
+        t0 + 350_000,
+    );
+    record_mission_resume(&mut client, m, None, t0 + 320_000);
 
     let reader = login_store(&schema, "spawn_reader");
     let facts = reader
@@ -526,202 +733,231 @@ fn delivery_outcome_distinguishes_human_vs_auto_resume_and_review_infra_friction
     let report = reader
         .delivery_outcome_report(since_ms, until_ms, Some(m))
         .unwrap();
-
     let by_id = |id: i64| facts.iter().find(|f| f["task_id"] == id).unwrap();
+
     assert_eq!(
         by_id(t_infra)["outcome"],
         json!({"outcome": "failed", "reason": "infra_friction"})
     );
-    assert_eq!(by_id(t_infra)["system_wasted_ms"], 15_000);
-    assert!(!has_inter(by_id(t_auto_res)));
-    assert_eq!(by_id(t_human_res)["interventions"]["mission_resume"], 1);
-    assert_eq!(report["coverage"]["coverage_rate"], 1.0);
-    assert_eq!(report["coverage"]["meets_target"], true);
-    assert_eq!(report["overall"]["system_wasted_secs"], 15);
     assert_eq!(
-        report["overall"]["system_wasted_by_bucket_secs"]["handoff_schema_reject"],
-        15
+        by_id(t_infra)["events"]["drift_and_stall"]["review_schema_reject"],
+        1
     );
+    assert_eq!(
+        by_id(t_infra)["events"]["drift_and_stall"]["review_safety_trip"],
+        1
+    );
+    assert_eq!(by_id(t_auto_res)["actors"]["system"], 1);
+    assert_eq!(by_id(t_auto_res)["actors"]["human"], 0);
+    assert_eq!(by_id(t_human_res)["actors"]["human"], 1);
+    assert_eq!(by_id(t_null_res)["actors"]["ambiguous"], 1);
+    assert_eq!(by_id(t_null_res)["actors"]["human"], 0);
+    assert_eq!(report["coverage"]["coverage_rate"], 1.0);
+    assert_eq!(report["overall"]["intervened_tasks"], 2);
+    assert_eq!(report["overall"]["human_intervention_events"], 2);
+    assert_eq!(report["overall"]["ambiguous_intervened_tasks"], 1);
+    assert_eq!(report["overall"]["human_intervention_rate"], 0.5);
+    assert_eq!(report["overall"]["ambiguous_intervention_rate"], 0.25);
+    assert_eq!(report["overall"]["actors"]["human"], 2);
+    assert_eq!(report["overall"]["actors"]["system"], 1);
+    assert_eq!(report["overall"]["actors"]["ambiguous"], 1);
+    assert_scope_conserved(&report["overall"]);
 }
 
-fn record_mission_resume(client: &mut Client, mission: i64, by: &str, at_ms: i64) {
-    client
-        .execute(
-            "select spawn_control_record($1)",
-            &[&json!({"type": "mission.resumed", "id": mission, "by": by})],
-        )
-        .unwrap();
-    client
-        .execute(
-            "update spawn_events set recorded_at_ms = $1
-              where session_id = 'session_control' and event_name = 'control.recorded'
-                and kind -> 'detail' -> 'record' ->> 'type' = 'mission.resumed'
-                and kind -> 'detail' -> 'record' ->> 'by' = $2",
-            &[&at_ms, &by],
-        )
-        .unwrap();
+#[rustfmt::skip]
+fn seed_life_task(store: &PostgresStore, client: &mut Client, m: i64, t0: i64) -> i64 {
+    let t = assign_task(store, client, m, "lifecycle task", Some(1));
+    let (agent, sess) = task_session(client, t);
+    set_task_created(client, t, t0 + 1_000);
+    record_control_at(client, &json!({"type":"task.delivered","id":t,"command_id":1}), t0 + 2_000);
+    record_control_at(client, &json!({"type":"task.reported","id":t,"report":"attempt 1"}), t0 + 12_000);
+    record_control_at(client, &json!({"type":"task.gated","id":t,"verdict":"conflict","revision":0,"base":BASE_SHA}), t0 + 15_000);
+    record_control_at(client, &json!({"type":"task.delivered","id":t,"command_id":2}), t0 + 20_000);
+    record_control_at(client, &json!({"type":"task.reported","id":t,"report":"attempt 2"}), t0 + 30_000);
+    record_control_at(client, &json!({"type":"task.gated","id":t,"verdict":"accepted","revision":1,"base":BASE_SHA}), t0 + 33_000);
+    record_control_at(client, &json!({"type":"task.landed","id":t,"base":BASE_SHA,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}), t0 + 40_000);
+    record_control_at(client, &json!({"type":"task.restarted","task":t,"by":"auto-recovery","reason":"test"}), t0 + 5_000);
+    record_control_at(client, &json!({"type":"mission.halted","id":m,"reason":"test halt"}), t0 + 35_000);
+    submit_command(store, client, t, "life-human", "human", t0 + 8_000);
+    submit_command(store, client, t, "life-spawn", "spawn", t0 + 9_000);
+    insert_job(client, "agent-life-01", "agent:completed", t, t0 + 1_000, Some(t0 + 2_000), Some(t0 + 12_000));
+    insert_job(client, "agent-life-02", "agent:cancelled", t, t0 + 1_000, Some(t0 + 1_500), Some(t0 + 5_000));
+    insert_job(client, "agent-life-03", "agent:dead_letter", t, t0 + 15_000, Some(t0 + 16_000), Some(t0 + 19_000));
+    insert_job(client, "gate-life-01", "gate:completed", t, t0 + 30_000, Some(t0 + 31_000), Some(t0 + 33_000));
+    insert_job(client, "gate-life-02", "gate:fallback_local", t, t0 + 13_000, Some(t0 + 14_000), Some(t0 + 15_000));
+    insert_cost(client, "cost-life-1", m, t, t0 + 10_000, [100, 50, 5, 10], 0.1234);
+    insert_cost(client, "cost-life-2", m, t, t0 + 25_000, [200, 100, 10, 20], 0.2);
+    insert_turn_failed(client, t, "exec_agent-life-01", t0 + 26_000);
+    record_host_at(store, client, &json!({"type":"execution.interrupted","agent_id":agent,"session_id":sess,"execution_id":"exec_agent-life-01","cause":"crashed","path":"final","attempt":1,"evidence":{}}), t0 + 25_000);
+    record_host_at(store, client, &json!({"type":"self_heal.triggered","fingerprint":"test-fp","kind":"test","action":"test","at_ms":t0 + 27_000}), t0 + 27_000);
+    t
 }
 
-fn seed_long_conflict_task(store: &PostgresStore, client: &mut Client, m: i64, t0: i64) -> i64 {
-    let sha_1 = "1212121212121212121212121212121212121212";
-    let sha_2 = "3434343434343434343434343434343434343434";
-    let sha_3 = "5656565656565656565656565656565656565656";
-    let t_a = assign_task(store, client, m, "long task", None);
-    store.task_delivered(t_a, 301).unwrap();
-    assert!(
-        store
-            .task_reported_with(t_a, "attempt 1", Some(sha_1))
-            .unwrap()
-    );
-    record_gate(store, t_a, "conflict", 0, sha_1, None);
-    store.task_delivered(t_a, 302).unwrap();
-    assert!(
-        store
-            .task_reported_with(t_a, "attempt 2", Some(sha_2))
-            .unwrap()
-    );
-    record_gate(store, t_a, "accepted", 1, sha_2, Some(1000));
-    record_land(store, t_a, sha_2, sha_3);
+#[rustfmt::skip]
+fn seed_infra_task(store: &PostgresStore, client: &mut Client, m: i64, t0: i64) -> i64 {
+    let t = assign_task(store, client, m, "verify infra task", Some(2));
+    set_task_created(client, t, t0 + 50_000);
+    record_control_at(client, &json!({"type":"task.delivered","id":t,"command_id":3}), t0 + 51_000);
+    record_control_at(client, &json!({"type":"task.reported","id":t,"report":"ready"}), t0 + 52_000);
+    record_control_at(client, &json!({"type":"task.gated","id":t,"verdict":"rejected","revision":0,"reason":"verify_chain refused task #1: bad signature"}), t0 + 53_000);
+    record_control_at(client, &json!({"type":"task.gated","id":t,"verdict":"rejected","revision":0,"refusal_kind":"landing_infra","reason":"graft quarantine rejected"}), t0 + 53_500);
+    record_control_at(client, &json!({"type":"task.cancelled","id":t,"by":"human"}), t0 + 54_000);
+    insert_cost(client, "cost-infra-1", m, t, t0 + 52_500, [1000, 500, 0, 0], 0.5);
+    t
+}
 
-    let twenty_hours = 20 * 3_600_000_i64;
-    client
-        .execute(
-            "update mission_tasks set created_at_ms = $1, delivered_at_ms = $2, updated_at_ms = $3 where id = $4",
-            &[&(t0 + 1_000), &(t0 + 5_000), &(t0 + twenty_hours + 60_000), &t_a],
-        )
-        .unwrap();
-    client
-        .execute(
-            "update spawn_events set recorded_at_ms = $1
-              where id = (select min(id) from spawn_events
-                           where session_id='session_control' and event_name='control.recorded'
-                             and kind->'detail'->'record'->>'type'='task.reported'
-                             and kind->'detail'->'record'->>'id'=$2)",
-            &[&(t0 + twenty_hours), &t_a.to_string()],
-        )
-        .unwrap();
-    client
-        .execute(
-            "update spawn_events set recorded_at_ms = $1
-              where session_id='session_control' and event_name='control.recorded'
-                and kind->'detail'->'record'->>'type'='task.gated'
-                and kind->'detail'->'record'->>'verdict'='conflict'
-                and kind->'detail'->'record'->>'id'=$2",
-            &[&(t0 + twenty_hours + 25_000), &t_a.to_string()],
-        )
-        .unwrap();
-    set_control_event_time(client, t_a, "task.landed", t0 + twenty_hours + 60_000);
-    t_a
+#[rustfmt::skip]
+fn seed_drift_tasks(store: &PostgresStore, client: &mut Client, m: i64, t0: i64) -> (i64, i64, i64) {
+    let t = assign_task(store, client, m, "drift task", Some(3));
+    set_task_created(client, t, t0 + 60_000);
+    record_control_at(client, &json!({"type":"task.delivered","id":t,"command_id":4}), t0 + 61_000);
+    record_control_at(client, &json!({"type":"task.reported","id":t,"report":"ready"}), t0 + 62_000);
+    record_control_at(client, &json!({"type":"task.reviewed","id":t,"accepted":false,"quality":true,"note":"bad"}), t0 + 63_000);
+    record_control_at(client, &json!({"type":"task.drifted","id":t,"cause":"test"}), t0 + 64_000);
+    record_control_at(client, &json!({"type":"task.gated","id":t,"verdict":"mystery","revision":0}), t0 + 65_000);
+    record_control_at(client, &json!({"type":"task.cancelled","id":t,"by":"human"}), t0 + 66_000);
+    let aborted = assign_task(store, client, m, "aborted task", Some(4));
+    set_task_created(client, aborted, t0 + 70_000);
+    record_control_at(client, &json!({"type":"task.aborted","id":aborted,"reason":"test abort"}), t0 + 71_000);
+    let budget = assign_task(store, client, m, "budget task", Some(5));
+    set_task_created(client, budget, t0 + 80_000);
+    record_control_at(client, &json!({"type":"task.over_budget","id":budget,"reason":"test budget"}), t0 + 81_000);
+    (t, aborted, budget)
 }
 
 #[test]
-fn delivery_outcome_bounds_friction_fallback_to_attempt_and_attributes_resident_steer_uniquely() {
-    let (store, schema) = store("delivery_outcome_audit_fixes");
+#[rustfmt::skip]
+fn delivery_outcome_six_axes_conservation_and_activity_window() {
+    let (store, schema) = store("delivery_outcome_six_axes");
     let mut client = admin(&schema);
-    let t0 = 1_796_000_000_000_i64;
-    let since_ms = t0;
-    let until_ms = t0 + 7 * 86_400_000;
-
-    let m = store
-        .mission_add("Gated resident mission", &json!(["/tmp/repo.git"]), "owner")
-        .unwrap();
-    store
-        .mission_configure(m, Some("/tmp/rsi/scenarios"), "gate", None, None, &[])
-        .unwrap();
-
-    let t_a = seed_long_conflict_task(&store, &mut client, m, t0);
-    let (agent_a, sess_a) = task_session(&mut client, t_a);
-
-    let t_b = assign_task(&store, &mut client, m, "queued sibling", None);
-    client
-        .execute(
-            "update mission_tasks set session_id = $1, agent_id = $2, created_at_ms = $3, delivered_at_ms = null where id = $4",
-            &[&sess_a, &agent_a, &(t0 + 10_000), &t_b],
-        )
-        .unwrap();
-    submit_steer(
-        &store,
-        &mut client,
-        t_a,
-        "owner-steer-running-a",
-        t0 + 20_000,
-    );
-
+    let t0 = 1_797_000_000_000_i64;
+    let (since_ms, until_ms) = (t0, t0 + 7 * 86_400_000);
+    let m = store.mission_add("Six axis mission", &json!(["/tmp/repo.git"]), "owner").unwrap();
+    store.mission_configure(m, Some("/tmp/rsi/scenarios"), "gate", None, None, &[]).unwrap();
+    let t_life = seed_life_task(&store, &mut client, m, t0);
+    let t_infra = seed_infra_task(&store, &mut client, m, t0);
+    let (t_drift, t_aborted, t_budget) = seed_drift_tasks(&store, &mut client, m, t0);
     let reader = login_store(&schema, "spawn_reader");
-    let facts = reader
-        .delivery_outcome_tasks(since_ms, until_ms, Some(m))
-        .unwrap();
+    let facts = reader.delivery_outcome_tasks(since_ms, until_ms, Some(m)).unwrap();
+    let report = reader.delivery_outcome_report(since_ms, until_ms, Some(m)).unwrap();
     let by_id = |id: i64| facts.iter().find(|f| f["task_id"] == id).unwrap();
 
-    // `task.gated(conflict)` with no gate_ms, no stage log, and no `kind = 'gate'` job
-    // records 0ms instead of charging 20h task age or idle queue wait since `task.reported`.
-    assert_eq!(by_id(t_a)["system_wasted_ms"], 0);
-    assert_eq!(by_id(t_a)["interventions"]["steer_command"], 1);
-    assert!(!has_inter(by_id(t_b)));
+    let life = by_id(t_life);
+    assert_eq!(life["outcome"], json!({"outcome": "accepted", "delivery_ms": 39_000}));
+    assert_eq!(life["wall_clock_ms"], json!({"total_ms": 39_000, "dispatch_setup_ms": 1_000, "agent_active_and_queue_ms": 20_000, "reported_to_gated_ms": 6_000, "gate_fault_backoff_ms": 5_000, "post_accept_regate_ms": 0, "drift_and_recovery_ms": 0, "post_reject_rework_ms": 0, "reported_to_cancel_ms": 0, "accept_to_land_ms": 7_000, "other_stage_ms": 0, "unaccounted_ms": 0}));
+    assert_eq!(life["compute_ms"], json!({"agent_completed_exec_ms": 10_000, "agent_dead_letter_exec_ms": 3_000, "agent_cancelled_lease_dangle_ms": 3_500, "gate_completed_exec_ms": 2_000, "gate_fallback_local_exec_ms": 1_000}));
+    assert_eq!(life["queue_ms"], json!({"agent_queue_ms": 2_500, "gate_queue_ms": 2_000}));
+    assert_eq!(life["job_counts"], json!({"agent_jobs": 3, "agent_dead_letter_jobs": 1, "agent_cancelled_jobs": 1, "gate_jobs": 2, "gate_fallback_local_jobs": 1}));
+    assert_eq!(life["cost"]["covered"], true);
+    assert_eq!((life["cost"]["input_tokens"].as_u64(), life["cost"]["output_tokens"].as_u64(), life["cost"]["cache_read_tokens"].as_u64(), life["cost"]["cache_write_tokens"].as_u64(), life["cost"]["total_tokens"].as_u64()), (Some(300), Some(150), Some(30), Some(15), Some(495)));
+    assert!((life["cost"]["total_usd"].as_f64().unwrap() - 0.3234).abs() < 1e-9);
+    assert_eq!(life["actors"], json!({"human": 1, "system": 1, "ambiguous": 1}));
+    assert_eq!(life["events"]["landing_and_verify_infra"]["gate_conflict"], 1);
+    let ctl = &life["events"]["controller_and_node_infra"];
+    assert_eq!((ctl["gate_fallback_local"].as_u64(), ctl["agent_dead_letter"].as_u64(), ctl["mission_halted"].as_u64(), ctl["execution_interrupted"].as_u64(), ctl["turn_failed"].as_u64(), ctl["self_heal_triggered"].as_u64()), (Some(1), Some(1), Some(1), Some(1), Some(1), Some(0)));
+    assert_eq!(life["events"]["drift_and_stall"]["task_restarted"], 1);
 
-    // Meanwhile, a `task.reviewed(quality = false)` without a remote agent job still bounds
-    // its event-delta fallback to the latest attempt (`task.reported`), not the 20h task age.
-    let twenty_hours = 20 * 3_600_000_i64;
-    let t_rev = assign_task(&store, &mut client, m, "long reviewed task", None);
-    set_task_created(&mut client, t_rev, t0 + 1_000);
-    record_control_at(
-        &mut client,
-        &json!({"type": "task.reported", "id": t_rev, "report": "draft"}),
-        t0 + twenty_hours,
-    );
-    record_control_at(
-        &mut client,
-        &json!({
-            "type": "task.reviewed", "id": t_rev, "accepted": false,
-            "quality": false, "refusal_kind": "handoff_schema", "note": "invalid"
-        }),
-        t0 + twenty_hours + 25_000,
-    );
-    let rev_facts = reader
-        .delivery_outcome_tasks(since_ms, until_ms, Some(m))
-        .unwrap();
-    let rev = rev_facts.iter().find(|f| f["task_id"] == t_rev).unwrap();
-    assert_eq!(rev["system_wasted_ms"], 25_000);
+    let infra = by_id(t_infra);
+    assert_eq!(infra["outcome"], json!({"outcome": "failed", "reason": "infra_friction"}));
+    assert_eq!(infra["actors"]["human"], 1);
+    assert_eq!(infra["events"]["landing_and_verify_infra"]["gate_rejected_landing_infra"], 2);
+    assert_eq!(infra["events"]["agent_quality"]["gate_rejected_quality"], 0);
+    assert_eq!((infra["cost"]["covered"].as_bool(), infra["cost"]["total_usd"].as_f64()), (Some(true), Some(0.5)));
+
+    let drift = by_id(t_drift);
+    assert_eq!(drift["events"]["agent_quality"]["review_rejected_quality"], 1);
+    assert_eq!(drift["events"]["drift_and_stall"]["task_drifted"], 1);
+    assert_eq!(drift["events"]["unclassified"]["task.gated:mystery"], 1);
+    assert_eq!(drift["actors"]["human"], 1);
+    assert_eq!(by_id(t_aborted)["events"]["unclassified"]["task.aborted"], 1);
+    assert_eq!(by_id(t_budget)["events"]["unclassified"]["task.over_budget"], 1);
+
+    for f in &facts { assert_wall_conserved(&f["wall_clock_ms"]); assert_events_conserved(&f["events"]); }
+    assert_scope_conserved(&report["overall"]);
+    let ov = &report["overall"];
+    assert_eq!(ov["cost"]["covered_tasks"], 2);
+    assert_eq!(ov["cost"]["total_tokens"], 495 + 1500);
+    assert!((ov["cost"]["total_usd"].as_f64().unwrap() - 0.8234).abs() < 1e-9);
+    assert!((ov["cost"]["landed_usd"].as_f64().unwrap() - 0.3234).abs() < 1e-9);
+    assert_eq!((ov["cost"]["cancelled_sunk_usd"].as_f64(), ov["cost"]["in_flight_usd"].as_f64(), ov["cost"]["rework_tasks_usd"].as_f64()), (Some(0.5), Some(0.0), Some(0.5)));
+    assert_eq!(ov["actors"], json!({"human": 3, "system": 1, "ambiguous": 1}));
+    assert_eq!(ov["unclassified_events"], 3);
+    assert_eq!((ov["events"]["unclassified"]["task.gated:mystery"].as_u64(), ov["events"]["unclassified"]["task.aborted"].as_u64(), ov["events"]["unclassified"]["task.over_budget"].as_u64()), (Some(1), Some(1), Some(1)));
+
+    let act = &report["activity_window"];
+    assert_eq!(act["window_mode"], "activity_events");
+    assert_eq!((act["events"]["controller_and_node_infra"]["self_heal_triggered"].as_u64(), act["events"]["controller_and_node_infra"]["gate_aborted"].as_u64()), (Some(1), Some(0)));
+    assert_eq!((act["events"]["unclassified"]["task.aborted"].as_u64(), act["events"]["unclassified"]["task.over_budget"].as_u64()), (Some(1), Some(1)));
+    assert_events_conserved(&act["events"]);
+    assert_eq!(act["cost"]["total_tokens"], 495 + 1500);
+    assert!((act["cost"]["total_usd"].as_f64().unwrap() - 0.8234).abs() < 1e-9);
 }
 
-fn insert_remote_job(
-    client: &mut Client,
-    job_id: &str,
-    kind: &str,
-    mission_id: i64,
-    task_id: i64,
-    leased_at_ms: i64,
-    finished_at_ms: i64,
-) {
-    client
-        .execute(
-            "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms, leased_at_ms, finished_at_ms) \
-             values ($1, $2, 'completed', $3, $4, '{}'::jsonb, $5, $6, $7)",
-            &[
-                &job_id,
-                &kind,
-                &mission_id,
-                &task_id,
-                &(leased_at_ms - 1_000),
-                &leased_at_ms,
-                &finished_at_ms,
-            ],
-        )
-        .unwrap();
+#[rustfmt::skip]
+fn seed_old_active_task(store: &PostgresStore, client: &mut Client, m: i64, t0: i64) -> i64 {
+    let t = assign_task(store, client, m, "created before window", None);
+    let (agent, sess) = task_session(client, t);
+    set_task_created(client, t, t0);
+    record_control_at(client, &json!({"type":"task.delivered","id":t,"command_id":1}), t0 + 110_000);
+    record_control_at(client, &json!({"type":"task.reported","id":t,"report":"ready"}), t0 + 120_000);
+    record_control_at(client, &json!({"type":"task.gated","id":t,"verdict":"rejected","revision":0,"reason":"graft quarantine rejected: test"}), t0 + 130_000);
+    record_control_at(client, &json!({"type":"task.drifted","id":t,"cause":"test"}), t0 + 139_000);
+    record_control_at(client, &json!({"type":"task.cancelled","id":t,"by":"human"}), t0 + 140_000);
+    insert_job(client, "agent-old-01", "agent:completed", t, t0 + 111_000, Some(t0 + 112_000), Some(t0 + 122_000));
+    insert_job(client, "gate-old-01", "gate:fallback_local", t, t0 + 123_000, Some(t0 + 124_000), Some(t0 + 134_000));
+    insert_cost(client, "cost-old-in", m, t, t0 + 125_000, [10, 20, 3, 4], 0.25);
+    insert_cost(client, "cost-old-out", m, t, t0 + 50_000, [99, 99, 99, 99], 0.75);
+    record_control_at(client, &json!({"type":"mission.halted","id":m,"reason":"test halt"}), t0 + 135_000);
+    record_host_at(store, client, &json!({"type":"self_heal.triggered","fingerprint":"dual-fp","kind":"test","action":"test","at_ms":t0 + 136_000}), t0 + 136_000);
+    record_host_at(store, client, &json!({"type":"execution.interrupted","agent_id":agent,"session_id":sess,"execution_id":"exec_agent-old-01","cause":"crashed","path":"final","attempt":1,"evidence":{}}), t0 + 137_000);
+    insert_turn_failed(client, t, "exec_agent-old-01", t0 + 138_000);
+    t
 }
 
-fn record_control_at(client: &mut Client, rec: &Value, at_ms: i64) {
-    let event_id: i64 = client
-        .query_one("select spawn_control_record($1)", &[rec])
-        .unwrap()
-        .get(0);
-    let updated = client
-        .execute(
-            "update spawn_events set recorded_at_ms = $1 where id = $2",
-            &[&at_ms, &event_id],
-        )
-        .unwrap();
-    assert_eq!(updated, 1);
+#[rustfmt::skip]
+fn seed_old_aborted_task(store: &PostgresStore, client: &mut Client, m: i64, t0: i64) -> i64 {
+    let t = assign_task(store, client, m, "aborted before window", None);
+    set_task_created(client, t, t0 + 1_000);
+    record_control_at(client, &json!({"type":"task.aborted","id":t,"reason":"test abort"}), t0 + 150_000);
+    insert_job(client, "agent-old-02", "agent:dead_letter", t, t0 + 150_000, Some(t0 + 150_500), Some(t0 + 151_000));
+    t
+}
+
+#[test]
+#[rustfmt::skip]
+fn delivery_outcome_activity_window_is_independent_of_cohort_window() {
+    let (store, schema) = store("delivery_outcome_activity_dual");
+    let mut client = admin(&schema);
+    let t0 = 1_797_100_000_000_i64;
+    let (since_ms, until_ms) = (t0 + 100_000, t0 + 500_000);
+    let m = store.mission_add("Activity dual window", &json!([]), "owner").unwrap();
+    seed_old_active_task(&store, &mut client, m, t0);
+    seed_old_aborted_task(&store, &mut client, m, t0);
+    let t_new = assign_task(&store, &mut client, m, "created inside window", None);
+    set_task_created(&mut client, t_new, t0 + 200_000);
+    let reader = login_store(&schema, "spawn_reader");
+    let report = reader.delivery_outcome_report(since_ms, until_ms, None).unwrap();
+    assert_eq!(report["window_mode"], "cohort_created");
+    assert_eq!(report["coverage"]["window_tasks"], 1);
+    assert_eq!(report["overall"]["window_tasks"], 1);
+    assert_eq!(report["overall"]["events"]["total"], 0);
+    assert_eq!(report["overall"]["cost"]["covered_tasks"], 0);
+    assert_scope_conserved(&report["overall"]);
+
+    let act = &report["activity_window"];
+    assert_eq!(act["window_mode"], "activity_events");
+    assert_eq!((act["since_ms"].as_i64(), act["until_ms"].as_i64()), (Some(since_ms), Some(until_ms)));
+    assert_eq!(act["events"]["landing_and_verify_infra"]["gate_rejected_landing_infra"], 1);
+    assert_eq!(act["events"]["drift_and_stall"]["task_drifted"], 1);
+    let ctl = &act["events"]["controller_and_node_infra"];
+    assert_eq!((ctl["mission_halted"].as_u64(), ctl["execution_interrupted"].as_u64(), ctl["turn_failed"].as_u64(), ctl["self_heal_triggered"].as_u64(), ctl["gate_fallback_local"].as_u64(), ctl["agent_dead_letter"].as_u64()), (Some(1), Some(1), Some(1), Some(1), Some(1), Some(1)));
+    assert_eq!(act["events"]["unclassified"]["task.aborted"], 1);
+    assert_eq!(act["events"]["total"], 9);
+    assert_events_conserved(&act["events"]);
+    assert_eq!(act["compute_ms"], json!({"agent_completed_exec_ms": 10_000, "agent_dead_letter_exec_ms": 500, "agent_cancelled_lease_dangle_ms": 0, "gate_completed_exec_ms": 0, "gate_fallback_local_exec_ms": 10_000}));
+    assert_eq!(act["queue_ms"], json!({"agent_queue_ms": 1_500, "gate_queue_ms": 1_000}));
+    assert_eq!(act["job_counts"], json!({"agent_jobs": 2, "agent_dead_letter_jobs": 1, "agent_cancelled_jobs": 0, "gate_jobs": 1, "gate_fallback_local_jobs": 1}));
+    assert_eq!((act["cost"]["messages"].as_u64(), act["cost"]["covered_tasks"].as_u64(), act["cost"]["total_tokens"].as_u64(), act["cost"]["total_usd"].as_f64()), (Some(1), Some(1), Some(37), Some(0.25)));
 }
 
 fn seed_task_1796_shape(store: &PostgresStore, client: &mut Client, m: i64, t0: i64) -> i64 {
@@ -732,14 +968,14 @@ fn seed_task_1796_shape(store: &PostgresStore, client: &mut Client, m: i64, t0: 
         &json!({"type": "task.delivered", "id": task, "remote_job": "agent-1796-01"}),
         t0 + 2_000,
     );
-    insert_remote_job(
+    insert_job(
         client,
         "agent-1796-01",
-        "agent",
-        m,
+        "agent:completed",
         task,
-        t0 + 5_000,
-        t0 + 5_000 + 2_700_000,
+        t0 + 2_000,
+        Some(t0 + 5_000),
+        Some(t0 + 5_000 + 2_700_000),
     );
     record_control_at(
         client,
@@ -749,45 +985,32 @@ fn seed_task_1796_shape(store: &PostgresStore, client: &mut Client, m: i64, t0: 
     for i in 0..10_i64 {
         record_control_at(
             client,
-            &json!({
-                "type": "task.gated", "id": task, "verdict": "aborted",
-                "reason": "not queued for a node: controller pack carries no gate binary"
-            }),
+            &json!({"type": "task.gated", "id": task, "verdict": "aborted", "reason": "not queued for a node: controller pack carries no gate binary"}),
             t0 + 2_740_000 + i * 30_000,
         );
     }
-    insert_remote_job(
+    insert_job(
         client,
         "gate-1796-01",
-        "gate",
-        m,
+        "gate:completed",
         task,
-        t0 + 3_012_000,
-        t0 + 3_612_000,
+        t0 + 3_011_000,
+        Some(t0 + 3_012_000),
+        Some(t0 + 3_612_000),
     );
     record_control_at(
         client,
-        &json!({
-            "type": "task.gated", "id": task, "verdict": "host_fault",
-            "reason": "remote gate node died"
-        }),
+        &json!({"type": "task.gated", "id": task, "verdict": "host_fault", "reason": "remote gate node died"}),
         t0 + 3_613_000,
     );
     record_control_at(
         client,
-        &json!({
-            "type": "task.gated", "id": task, "verdict": "aborted",
-            "reason": "not queued for a node: trailing abort"
-        }),
+        &json!({"type": "task.gated", "id": task, "verdict": "aborted", "reason": "not queued for a node: trailing abort"}),
         t0 + 3_643_000,
     );
     record_control_at(
         client,
-        &json!({
-            "type": "task.gated", "id": task, "verdict": "aborted",
-            "gate_ms": 0, "log": "  | stage gate full 42000ms total\n",
-            "reason": "explicit zero gate_ms must win over stage log"
-        }),
+        &json!({"type": "task.gated", "id": task, "verdict": "aborted", "gate_ms": 0, "reason": "explicit zero gate_ms"}),
         t0 + 3_650_000,
     );
     task
@@ -801,22 +1024,19 @@ fn seed_double_review_task(store: &PostgresStore, client: &mut Client, m: i64, t
         &json!({"type": "task.delivered", "id": rev_task, "remote_job": "agent-rev-01"}),
         t0 + 4_001_000,
     );
-    insert_remote_job(
+    insert_job(
         client,
         "agent-rev-01",
-        "agent",
-        m,
+        "agent:completed",
         rev_task,
-        t0 + 4_002_000,
-        t0 + 4_122_000,
+        t0 + 4_001_000,
+        Some(t0 + 4_002_000),
+        Some(t0 + 4_122_000),
     );
     for (offset, note) in [(4_125_000, "first refusal"), (4_130_000, "second refusal")] {
         record_control_at(
             client,
-            &json!({
-                "type": "task.reviewed", "id": rev_task, "accepted": false,
-                "quality": false, "refusal_kind": "handoff_schema", "note": note
-            }),
+            &json!({"type": "task.reviewed", "id": rev_task, "accepted": false, "quality": false, "refusal_kind": "handoff_schema", "note": note}),
             t0 + offset,
         );
     }
@@ -824,7 +1044,7 @@ fn seed_double_review_task(store: &PostgresStore, client: &mut Client, m: i64, t
 }
 
 #[test]
-fn delivery_outcome_does_not_multiply_agent_runtime_on_local_gate_aborts_and_matches_grading() {
+fn delivery_outcome_compute_axis_does_not_multiply_agent_runtime_on_gate_aborts() {
     let (store, schema) = store("delivery_outcome_no_agent_mult");
     let mut client = admin(&schema);
     let t0 = 1_797_000_000_000_i64;
@@ -848,27 +1068,33 @@ fn delivery_outcome_does_not_multiply_agent_runtime_on_local_gate_aborts_and_mat
     let report = reader
         .delivery_outcome_report(since_ms, until_ms, Some(m))
         .unwrap();
-    let frictions = reader.grading_frictions(since_ms).unwrap();
-
     let by_id = |id: i64| facts.iter().find(|f| f["task_id"] == id).unwrap();
-    let grading_sum = |id: i64| -> u64 {
-        frictions
-            .iter()
-            .filter(|r| r.task_id == id)
-            .map(|r| r.incident.wasted_secs)
-            .sum()
-    };
-    assert_eq!(by_id(task)["system_wasted_ms"], 600_000);
-    assert_eq!(grading_sum(task), 600);
-    assert_eq!(by_id(rev_task)["system_wasted_ms"], 125_000);
-    assert_eq!(grading_sum(rev_task), 125);
-    assert_eq!(report["overall"]["system_wasted_secs"], 725);
+
     assert_eq!(
-        report["overall"]["system_wasted_by_bucket_secs"]["controller_host_fault"],
-        600
+        by_id(task)["compute_ms"]["agent_completed_exec_ms"],
+        2_700_000
+    );
+    assert_eq!(by_id(task)["compute_ms"]["gate_completed_exec_ms"], 600_000);
+    assert_eq!(
+        by_id(task)["events"]["controller_and_node_infra"]["gate_aborted"],
+        12
     );
     assert_eq!(
-        report["overall"]["system_wasted_by_bucket_secs"]["handoff_schema_reject"],
-        125
+        by_id(task)["events"]["controller_and_node_infra"]["gate_host_fault"],
+        1
     );
+    assert_eq!(
+        by_id(rev_task)["compute_ms"]["agent_completed_exec_ms"],
+        120_000
+    );
+    assert_eq!(
+        by_id(rev_task)["events"]["drift_and_stall"]["review_schema_reject"],
+        2
+    );
+    assert_eq!(report["overall"]["system_wasted_secs"], 600);
+    assert_scope_conserved(&report["overall"]);
+    for f in &facts {
+        assert_wall_conserved(&f["wall_clock_ms"]);
+        assert_events_conserved(&f["events"]);
+    }
 }

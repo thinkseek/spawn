@@ -102,8 +102,16 @@ fn scorecard_cli_strict_root_error_vs_api_200_degraded_window_matrix() {
             "{label}"
         );
     }
+}
 
-    // 3. `spawn scorecard delivery` works read-only WITHOUT `--root` and matches `/api/scorecard/delivery`.
+#[test]
+fn scorecard_delivery_cli_matches_api_and_reports_window_modes() {
+    let schema = TestSchema::new("scorecard_delivery_api");
+    let _migrated = schema.store();
+    let url = schema_url(&schema);
+    let cli_sc = scratch("delivery-cli");
+    let home = cli_sc.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let del_cli = Command::new(BIN)
         .args(["scorecard", "delivery", "--since", "7d", "--json"])
         .current_dir(&cli_sc.0)
@@ -121,6 +129,12 @@ fn scorecard_cli_strict_root_error_vs_api_200_degraded_window_matrix() {
     let del_json: serde_json::Value = serde_json::from_slice(&del_cli.stdout).unwrap();
     assert_eq!(del_json["coverage"]["window_tasks"].as_u64(), Some(0));
     assert_eq!(del_json["overall"]["closed_tasks"].as_u64(), Some(0));
+    assert_eq!(del_json["window_mode"], "cohort_created");
+    assert_eq!(
+        del_json["activity_window"]["window_mode"],
+        "activity_events"
+    );
+    assert_eq!(del_json["overall"]["wall_gap_ms"].as_i64(), Some(0));
 
     let del_sub = scratch("delivery-http");
     let mut del_srv = start_serve(&url, None, &del_sub.0);
@@ -131,6 +145,11 @@ fn scorecard_cli_strict_root_error_vs_api_200_degraded_window_matrix() {
     assert_eq!(status, 200, "{body}");
     let api_json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(api_json["coverage"]["window_tasks"].as_u64(), Some(0));
+    assert_eq!(api_json["window_mode"], "cohort_created");
+    assert_eq!(
+        api_json["activity_window"]["window_mode"],
+        "activity_events"
+    );
     let (bad_status, _) = del_srv.get(
         "/api/scorecard/delivery?mission=abc",
         "Accept: application/json\r\n",
