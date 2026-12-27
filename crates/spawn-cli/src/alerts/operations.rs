@@ -195,6 +195,10 @@ impl Monitor {
             &json!({"key": key, "event_id": event_id}),
             out,
         );
+        let held_bytes = record["held_bytes"].as_u64().unwrap_or_default();
+        let written_bytes = record["written_bytes"].as_u64().unwrap_or_default();
+        let total_bytes = held_bytes.saturating_add(written_bytes);
+        let alert_bytes = record["alert_bytes"].as_u64().unwrap_or_default();
         match record["over_alert"].as_bool() {
             Some(true) if self.open_keys("backup_budget", "r2").is_empty() => {
                 out.push(Event::fire(
@@ -204,21 +208,25 @@ impl Monitor {
                     json!({
                         "held_bytes": record["held_bytes"],
                         "written_bytes": record["written_bytes"],
+                        "total_bytes": total_bytes,
                         "alert_bytes": record["alert_bytes"],
                         "limit_bytes": record["limit_bytes"],
                         "skipped": record["skipped"], "event_id": event_id,
                     }),
                     format!(
-                        "R2 holds {} bytes, over its alert threshold of {} (031)",
-                        record["held_bytes"].as_i64().unwrap_or_default(),
-                        record["alert_bytes"].as_i64().unwrap_or_default()
+                        "R2 holds {total_bytes} bytes, over its alert threshold of {alert_bytes} (031)"
                     ),
                 ));
             }
             Some(false) => self.clear_open(
                 "backup_budget",
                 "r2",
-                &json!({"held_bytes": record["held_bytes"], "event_id": event_id}),
+                &json!({
+                    "held_bytes": record["held_bytes"],
+                    "written_bytes": record["written_bytes"],
+                    "total_bytes": total_bytes,
+                    "event_id": event_id,
+                }),
                 out,
             ),
             _ => {}
