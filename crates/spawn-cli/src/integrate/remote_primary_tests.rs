@@ -1123,18 +1123,28 @@ fn host_fault_under_remote_required_retains_bounded_redacted_log_tail() {
                 Some(6),
                 Some(&verdict),
                 &stdout_log,
-                |_| {},
+                |meta| {
+                    meta.seconds = 604;
+                },
             );
         });
         let outcome = world
             .primary
             .judge(&world.ledger.store, &world.request(), &|| false);
         ran.join().unwrap();
-        let failure = match outcome {
-            PrimaryOutcome::Unjudged(u) => remote::remote_required_with_log(&u.why, u.log),
-            PrimaryOutcome::Refused { why, log } => remote::remote_required_with_log(&why, log),
+        let (failure, gate_ms) = match outcome {
+            PrimaryOutcome::Unjudged(u) => {
+                (remote::remote_required_with_log(&u.why, u.log), u.gate_ms)
+            }
+            PrimaryOutcome::Refused {
+                why, log, gate_ms, ..
+            } => (remote::remote_required_with_log(&why, log), gate_ms),
             other => panic!("expected Unjudged or Refused for on={on:?}, got {other:?}"),
         };
+        assert!(
+            gate_ms > 0,
+            "remote host_fault outcome must propagate real gate_ms for on={on}, got {gate_ms}"
+        );
         let gated = super::verdicts::aborted(&failure);
         let log = gated["log"].as_str().expect("log string");
         assert!(!log.is_empty(), "on={on}");
