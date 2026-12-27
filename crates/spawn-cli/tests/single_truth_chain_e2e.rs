@@ -1107,13 +1107,13 @@ fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
     // key in the gap after the test's own unlock. Boundedly retry only that
     // lock-busy condition, as the operator/integrator does; any other failure
     // is a real regression and panics immediately with the command output.
-    let mut second = None;
-    for attempt in 0..100u32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_mins(1);
+    let mut attempt = 0u32;
+    let second = loop {
         let out = env.run_spawn(&abort, None, &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status.success() {
-            second = Some(out);
-            break;
+            break out;
         }
         let lock_busy = stderr.contains("55P03")
             || stderr.contains("landing push is in flight")
@@ -1123,9 +1123,13 @@ fn scenario_6_abort_landing_respects_advisory_lock_and_releases_leases() {
             "abort after unlock failed for a non-lock reason (attempt {attempt}):\nstdout: {}\nstderr: {stderr}",
             String::from_utf8_lossy(&out.stdout)
         );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "abort-landing stayed lock-busy for 60s (attempt {attempt}): {stderr}"
+        );
+        attempt += 1;
         std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let second = second.expect("abort-landing did not succeed within the retry window");
+    };
     assert_eq!(json_out(&second)["aborted_landing"], true);
     let leases: i64 = c
         .query_one("select count(*) from coord_leases where task = $1", &[&tid])

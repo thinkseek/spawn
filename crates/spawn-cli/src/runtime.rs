@@ -1850,6 +1850,57 @@ mod tests {
         }
     }
 
+    // `read_global` exposes only events below the commit watermark's safe xid.
+    // Under the gate's sharded check-tests concurrency, sibling tests sharing
+    // the run database can hold a blocking transaction (catalog DDL, temp
+    // tables, a transaction with no other-schema relation lock) across the
+    // test's appends, so the events become visible only once that transaction
+    // finishes. Wait for the log's own visibility signal instead of assuming
+    // immediate visibility; the recovery assertions still require replaying
+    // every appended event.
+    fn wait_visible(store: &spawn_postgres::PostgresStore, expected: usize) {
+        use spawn_core::event::GlobalPosition;
+        use spawn_core::port::{EventLog, READ_BATCH};
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_mins(1);
+        loop {
+            let visible = store
+                .read_global(GlobalPosition(0), READ_BATCH)
+                .unwrap()
+                .len();
+            if visible >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "only {visible} of {expected} appended events became watermark-visible within 60s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_backend_gone(client: &mut postgres::Client, pid: i32) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_mins(1);
+        loop {
+            let alive: bool = client
+                .query_one(
+                    "select exists (select 1 from pg_stat_activity where pid = $1)",
+                    &[&pid],
+                )
+                .unwrap()
+                .get(0);
+            if !alive {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "terminated bridge backend {pid} did not exit within 60s"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn runtime_reconnects_without_replay_and_rewrites_engine_check_from_new_backend() {
         use spawn_core::event::{EventKind, NewEvent, Source};
@@ -1874,6 +1925,7 @@ mod tests {
             }
         };
         append(300);
+        wait_visible(&store, 300);
         let log = Arc::new(Counted {
             store: store.clone(),
             records: std::sync::atomic::AtomicUsize::new(0),
@@ -1919,6 +1971,7 @@ mod tests {
             (r.get(0), r.get(1))
         };
         let lost = holders(&mut client);
+        assert_eq!(lost.len(), 1, "recovered bridge must hold exactly one lock");
         assert_eq!(
             checked(&mut client),
             (Some(lost[0]), true),
@@ -1929,24 +1982,13 @@ mod tests {
         client
             .execute("select pg_terminate_backend($1)", &[&lost[0]])
             .unwrap();
-        for _ in 0..500 {
-            let alive: bool = client
-                .query_one(
-                    "select exists (select 1 from pg_stat_activity where pid = $1)",
-                    &[&lost[0]],
-                )
-                .unwrap()
-                .get(0);
-            if !alive {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_backend_gone(&mut client, lost[0]);
         assert!(rt.bridge.work().is_err());
         rt.reconnect().unwrap();
         let held = holders(&mut client);
         assert!(held.len() == 1 && held != lost && checked(&mut client) == (None, false));
         append(2);
+        wait_visible(&store, 302);
         rt.bridge.poll().unwrap();
         rt.observer.tick().unwrap();
         assert!((2..20).contains(&log.records.swap(0, std::sync::atomic::Ordering::SeqCst)));
