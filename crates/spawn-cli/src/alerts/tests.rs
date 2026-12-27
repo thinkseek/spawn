@@ -288,6 +288,137 @@ fn backup_drilled_controllers_routes_fires_and_clears_contract() {
     );
 }
 
+#[test]
+fn backup_budget_reports_post_upload_total_and_clears_contract() {
+    let mut m = monitor();
+    let fired = feed(
+        &mut m,
+        201,
+        1_000,
+        json!({
+            "type": "backup.dumped",
+            "held_bytes": 79_964_821_727u64,
+            "written_bytes": 250_000_000u64,
+            "alert_bytes": 80_000_000_000u64,
+            "limit_bytes": 100_000_000_000u64,
+            "over_alert": true,
+        }),
+    );
+    let fired = decided(&m, fired);
+    assert_eq!(fires(&fired), ["backup_budget:201"]);
+    match &fired[0] {
+        Event::Fire { text, evidence, .. } => {
+            assert_eq!(
+                text,
+                "R2 holds 80214821727 bytes, over its alert threshold of 80000000000 (031)"
+            );
+            assert_eq!(evidence["total_bytes"], json!(80_214_821_727u64));
+        }
+        other => panic!("expected Fire event, got {other:?}"),
+    }
+    commit(&mut m, &fired);
+
+    let dup = feed(
+        &mut m,
+        202,
+        2_000,
+        json!({
+            "type": "backup.bundled",
+            "held_bytes": 80_214_821_727u64,
+            "written_bytes": 500_000_000u64,
+            "alert_bytes": 80_000_000_000u64,
+            "limit_bytes": 100_000_000_000u64,
+            "over_alert": true,
+        }),
+    );
+    assert!(fires(&decided(&m, dup)).is_empty());
+
+    let cleared = feed(
+        &mut m,
+        203,
+        3_000,
+        json!({
+            "type": "backup.dumped",
+            "held_bytes": 70_000_000_000u64,
+            "written_bytes": 100_000_000u64,
+            "alert_bytes": 80_000_000_000u64,
+            "limit_bytes": 100_000_000_000u64,
+            "over_alert": false,
+        }),
+    );
+    let cleared = decided(&m, cleared);
+    assert!(cleared.iter().any(|e| matches!(
+        e,
+        Event::Clear { key, evidence }
+            if key == "backup_budget:201" && evidence["total_bytes"] == json!(70_100_000_000u64)
+    )));
+    commit(&mut m, &cleared);
+}
+
+#[test]
+fn backup_budget_missing_written_and_saturates_contract() {
+    let mut m = monitor();
+    let missing_written = feed(
+        &mut m,
+        204,
+        4_000,
+        json!({
+            "type": "backup.dumped",
+            "held_bytes": 85_000_000_000u64,
+            "alert_bytes": 80_000_000_000u64,
+            "over_alert": true,
+        }),
+    );
+    let missing_written = decided(&m, missing_written);
+    assert_eq!(fires(&missing_written), ["backup_budget:204"]);
+    match &missing_written[0] {
+        Event::Fire { text, .. } => {
+            assert_eq!(
+                text,
+                "R2 holds 85000000000 bytes, over its alert threshold of 80000000000 (031)"
+            );
+        }
+        other => panic!("expected Fire event, got {other:?}"),
+    }
+    commit(&mut m, &missing_written);
+    let cleared2 = feed(
+        &mut m,
+        205,
+        5_000,
+        json!({"type": "backup.dumped", "over_alert": false}),
+    );
+    let cleared2 = decided(&m, cleared2);
+    commit(&mut m, &cleared2);
+
+    let saturated = feed(
+        &mut m,
+        206,
+        6_000,
+        json!({
+            "type": "backup.dumped",
+            "held_bytes": u64::MAX,
+            "written_bytes": 10u64,
+            "alert_bytes": 80_000_000_000u64,
+            "over_alert": true,
+        }),
+    );
+    let saturated = decided(&m, saturated);
+    assert_eq!(fires(&saturated), ["backup_budget:206"]);
+    match &saturated[0] {
+        Event::Fire { text, evidence, .. } => {
+            assert_eq!(
+                text,
+                &format!(
+                    "R2 holds {} bytes, over its alert threshold of 80000000000 (031)",
+                    u64::MAX
+                )
+            );
+            assert_eq!(evidence["total_bytes"], json!(u64::MAX));
+        }
+        other => panic!("expected Fire event, got {other:?}"),
+    }
+}
+
 const HOUR: i64 = 3_600_000;
 
 fn in_schema(name: &str, case: impl FnOnce(&PostgresStore, &mut postgres::Client)) {
