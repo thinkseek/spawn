@@ -1093,7 +1093,8 @@ begin
         );
     end if;
 
-    if v_row.claim_token is distinct from trim(p_claim_token) then
+    if trim(v_row.claim_token) = ''
+       or v_row.claim_token is distinct from nullif(trim(coalesce(p_claim_token, '')), '') then
         return jsonb_build_object(
             'ok', false,
             'code', 'fence_claim_mismatch',
@@ -1133,14 +1134,13 @@ begin
     end if;
     v_key := trim(p_idempotency_key);
 
-    -- Only the owning admitted attempt can release its fence. An 'outbound'
-    -- fence is permanent and this UPDATE deliberately never matches it; a
-    -- non-matching claim token likewise cannot cancel another attempt.
+    -- Only the owning admitted attempt (non-empty token) can release its fence.
     update spawn_dispatch_idempotency
        set state = 'cancelled_before_outbound', updated_at_ms = v_now
      where idempotency_key = v_key
        and state = 'admitted'
-       and claim_token = trim(p_claim_token);
+       and trim(claim_token) <> ''
+       and claim_token = nullif(trim(coalesce(p_claim_token, '')), '');
     get diagnostics v_rows = row_count;
 
     return jsonb_build_object(

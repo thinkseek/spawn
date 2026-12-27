@@ -596,12 +596,12 @@ fn dispatch_fence_concurrent_claims_insert_one_row_and_converge() {
                 (
                     submitted,
                     row["idempotent"].as_bool().unwrap(),
-                    row["claim_token"].as_str().map(str::to_string),
+                    row["claim_token"].clone(),
                 )
             })
         })
         .collect();
-    let outcomes: Vec<(String, bool, Option<String>)> =
+    let outcomes: Vec<(String, bool, Value)> =
         handles.into_iter().map(|h| h.join().unwrap()).collect();
     let (winner_token, _, winner_returned) = outcomes
         .iter()
@@ -613,10 +613,10 @@ fn dispatch_fence_concurrent_claims_insert_one_row_and_converge() {
         .find(|(_, idem, _)| *idem)
         .cloned()
         .expect("one loser");
-    assert_eq!(winner_returned.as_deref(), Some(winner_token.as_str()));
-    assert_eq!(
-        loser_returned, None,
-        "loser must not receive winner's claim_token"
+    assert_eq!(winner_returned, json!(winner_token));
+    assert!(
+        loser_returned.is_null(),
+        "loser must receive JSON null claim_token: {loser_returned}"
     );
 
     let loser_store = schema.store();
@@ -1247,4 +1247,79 @@ fn migration_drops_legacy_dispatch_fence_overloads() {
             "expected only {expected_args}-arg overload for {name}, got {nargs:?}"
         );
     }
+}
+
+#[test]
+fn legacy_empty_claim_token_row_rejects_blank_and_arbitrary_tokens() {
+    let (store, schema) = store("legacy_empty_claim_token");
+    let mut db = admin(&schema);
+    db.batch_execute(
+        "alter table spawn_dispatch_idempotency drop column claim_token;
+         insert into spawn_dispatch_idempotency
+             (idempotency_key, billing_kind, state, created_at_ms, updated_at_ms)
+         values ('legacy-admitted-key', 'subscription', 'admitted', 1, 1);",
+    )
+    .unwrap();
+
+    store.migrate().unwrap();
+
+    let stored_token: String = db
+        .query_one(
+            "select claim_token from spawn_dispatch_idempotency \
+              where idempotency_key = 'legacy-admitted-key'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stored_token, "");
+
+    for candidate in [Some(""), Some("   "), None, Some("any-token")] {
+        let marked: Value = db
+            .query_one(
+                "select spawn_dispatch_fence_mark_outbound('legacy-admitted-key', $1)",
+                &[&candidate],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(marked["ok"], json!(false), "candidate={candidate:?}");
+        assert_eq!(
+            marked["code"],
+            json!("fence_claim_mismatch"),
+            "candidate={candidate:?}"
+        );
+
+        let cancelled: Value = db
+            .query_one(
+                "select spawn_dispatch_fence_cancel('legacy-admitted-key', $1)",
+                &[&candidate],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            cancelled["cancelled"],
+            json!(false),
+            "candidate={candidate:?}"
+        );
+
+        let state: String = db
+            .query_one(
+                "select state from spawn_dispatch_idempotency \
+                  where idempotency_key = 'legacy-admitted-key'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(state, "admitted", "candidate={candidate:?}");
+    }
+
+    let replay = fence_claim(
+        &mut db,
+        "legacy-admitted-key",
+        "new-tok",
+        "subscription",
+        &FenceMeta::default(),
+    );
+    assert_eq!(replay["idempotent"], json!(true));
+    assert_eq!(replay["state"], json!("admitted"));
+    assert!(replay["claim_token"].is_null(), "replay={replay}");
 }
