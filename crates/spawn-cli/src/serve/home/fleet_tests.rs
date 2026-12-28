@@ -280,3 +280,32 @@ fn jev_blocked_judgement_elevates_guardian_and_orb_ops_last_error() {
     assert_eq!(nodes[2]["guardian"]["live"], false);
     assert_eq!(nodes[3]["guardian"]["state"], "idle");
 }
+
+#[test]
+fn roster_fallback_to_last_beat_ms_rejects_undated_blocked() {
+    // Live pane without guardian.updated_at_ms falls back to node.last_beat_ms and rejects undated/stale BLOCKED in roster.
+    let mut roster_nodes = json!([
+        {
+            "name": "n300", "state": "active", "lost": false, "last_beat_ms": 1_000_000,
+            "guardian": { "enabled": true, "state": "idle", "live": true, "engine": "claude" }
+        }
+    ]);
+    let mut roster_agents = json!([
+        {
+            "session_id": "session_guardian_n300",
+            "agent_id": "agent_guardian_n300",
+            "live": true,
+            "watched": true,
+            "status": {"kind": "idle", "since_ms": 900},
+            "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "blocked"}
+        }
+    ]);
+    let roster_panes = vec![live_guardian_pane(
+        "n300",
+        "guardian-n300",
+        WireAgentStatus::Idle,
+    )];
+    project_node_guardians(&mut roster_nodes, &mut roster_agents, &roster_panes);
+    assert_eq!(roster_nodes[0]["guardian"]["state"], "idle");
+    assert_eq!(roster_agents[0]["status"]["kind"], "idle");
+}

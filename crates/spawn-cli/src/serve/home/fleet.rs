@@ -1652,10 +1652,35 @@ fn guardian_roster_status(
 mod guardian_jev;
 use guardian_jev::{GuardianJevBlocked, guardian_jev_blocked_map};
 
+fn roster_blocked_reason<'a>(
+    beat_g: Option<&Value>,
+    jev_blocked: &'a BTreeMap<String, GuardianJevBlocked>,
+    session_id: &str,
+    agent_id: &str,
+    updated_at_ms: Option<i64>,
+) -> Option<&'a str> {
+    let state_ok = !matches!(
+        beat_g.and_then(|g| text(g, "state")),
+        Some(
+            "working" | "degraded" | "restarting" | "offline" | "standby" | "disabled" | "stopped"
+        )
+    );
+    state_ok
+        .then(|| {
+            jev_blocked
+                .get(session_id)
+                .or_else(|| jev_blocked.get(agent_id))
+                .filter(|b| b.is_fresh(updated_at_ms))
+                .map(|b| b.reason.as_str())
+        })
+        .flatten()
+}
+
 fn surface_live_guardians_in_roster(
     agents: &mut Value,
     guardian_panes: &BTreeMap<String, &spawn_core::tui::DiscoveredTerminal>,
     beat_by_node: &BTreeMap<String, Value>,
+    node_beat_ms: &BTreeMap<String, i64>,
     jev_blocked: &BTreeMap<String, GuardianJevBlocked>,
 ) {
     let Some(rows) = agents.as_array_mut() else {
@@ -1675,12 +1700,11 @@ fn surface_live_guardians_in_roster(
             .map(str::to_string)
             .or_else(|| beat_g.and_then(|g| str_opt(g, "session_id")))
             .unwrap_or_else(|| format!("session_guardian_{node_name}"));
-        let updated_at_ms = beat_g.and_then(|g| int(g, "updated_at_ms"));
-        let blocked_reason = jev_blocked
-            .get(&session_id)
-            .or_else(|| jev_blocked.get(&agent_id))
-            .filter(|b| b.is_fresh(updated_at_ms))
-            .map(|b| b.reason.as_str());
+        let updated_at_ms = beat_g
+            .and_then(|g| int(g, "updated_at_ms"))
+            .or_else(|| node_beat_ms.get(node_name).copied());
+        let blocked_reason =
+            roster_blocked_reason(beat_g, jev_blocked, &session_id, &agent_id, updated_at_ms);
         let status = guardian_roster_status(pane, beat_g, updated_at_ms, blocked_reason);
         let activity = pane_activity_line(pane).or_else(|| {
             beat_g
@@ -1878,10 +1902,14 @@ pub(in crate::serve) fn project_node_guardians(
 
     let jev_blocked = guardian_jev_blocked_map(agents);
     let mut beat_by_node: BTreeMap<String, Value> = BTreeMap::new();
+    let mut node_beat_ms: BTreeMap<String, i64> = BTreeMap::new();
     for node in nodes.as_array_mut().into_iter().flatten() {
         let Some(name) = text(node, "name").map(str::to_string) else {
             continue;
         };
+        if let Some(ms) = int(node, "last_beat_ms") {
+            node_beat_ms.insert(name.clone(), ms);
+        }
         let beat_g = node.get("guardian").filter(|v| v.is_object()).cloned();
         if let Some(ref bg) = beat_g {
             beat_by_node.insert(name.clone(), bg.clone());
@@ -1940,7 +1968,13 @@ pub(in crate::serve) fn project_node_guardians(
         }
     }
 
-    surface_live_guardians_in_roster(agents, &guardian_panes, &beat_by_node, &jev_blocked);
+    surface_live_guardians_in_roster(
+        agents,
+        &guardian_panes,
+        &beat_by_node,
+        &node_beat_ms,
+        &jev_blocked,
+    );
     attach_live_previews_to_roster(agents, &terminal_index);
 }
 
