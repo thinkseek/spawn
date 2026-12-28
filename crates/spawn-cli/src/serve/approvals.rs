@@ -576,6 +576,14 @@ fn ask_label(ask: &Value) -> String {
             .map_or_else(|| "it asked a question".to_string(), |text| clip(text, 200)),
         Some("permission") => "a permission dialog is open".to_string(),
         Some("end_stalled") => "its end keeps failing: settle it".to_string(),
+        Some("blocked") => ask["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map_or_else(
+                || "blocked on an error or prompt".to_string(),
+                |text| clip(text, 200),
+            ),
         _ => "it waits on its owner".to_string(),
     }
 }

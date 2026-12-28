@@ -751,6 +751,7 @@ pub(in crate::serve) enum AskCode {
     Permission,
     Question,
     EndStalled,
+    Blocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -865,6 +866,13 @@ fn ask_of(status: &Value, attention: Option<&Value>) -> (AskCode, Option<String>
     match text(ask, "what") {
         Some("permission") => (AskCode::Permission, None),
         Some("end_stalled") => (AskCode::EndStalled, None),
+        Some("blocked") => (
+            AskCode::Blocked,
+            text(ask, "reason")
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+                .map(str::to_string),
+        ),
         _ => {
             let asked = text(ask, "text")
                 .map(str::trim)
@@ -1332,38 +1340,10 @@ fn home_remote(row: &Value) -> Option<HomeRemote> {
     })
 }
 
-fn guardian_pane_node(pane: &spawn_core::tui::DiscoveredTerminal) -> String {
-    pane.machine
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| pane.address.split_once('/').map(|(n, _)| n))
-        .or_else(|| {
-            pane.labels
-                .get("spawn_node")
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            pane.labels
-                .get("spawn_agent_id")
-                .and_then(|a| a.strip_prefix("agent_guardian_"))
-        })
-        .unwrap_or("orb")
-        .to_string()
-}
-
 fn pane_local(pane: &spawn_core::tui::DiscoveredTerminal) -> &str {
     pane.address
         .split_once('/')
         .map_or(pane.address.as_str(), |(_, local)| local)
-}
-
-fn pane_full_address(node: &str, pane: &spawn_core::tui::DiscoveredTerminal) -> String {
-    if pane.address.contains('/') {
-        pane.address.clone()
-    } else {
-        format!("{node}/{}", pane.address)
-    }
 }
 
 fn pane_activity_line(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<String> {
@@ -1412,8 +1392,14 @@ fn orb_resident_ops_guardian(
     })?;
     let session = text(ops, "session_id").unwrap_or("session_resident_ops");
     let raw_term = text(ops, "terminal").filter(|s| !s.is_empty());
+    let is_orb_pane =
+        |t: &spawn_core::tui::DiscoveredTerminal| match guardian_pane_node(t).as_deref() {
+            Some(n) => n == "orb" || n == CONTROL_PLANE,
+            None => !t.address.contains('/'),
+        };
     let matched_pane = live_terminals.iter().find(|t| {
         matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. })
+            && is_orb_pane(t)
             && (pane_session_id(t) == Some(session)
                 || raw_term.is_some_and(|rt| {
                     t.address == rt
@@ -1422,14 +1408,24 @@ fn orb_resident_ops_guardian(
                 }))
     });
     let terminal = matched_pane
-        .map(|p| pane_full_address("orb", p))
+        .and_then(|p| {
+            let local = pane_local(p);
+            (!local.is_empty()).then(|| {
+                let node = guardian_pane_node(p).unwrap_or_else(|| "orb".to_string());
+                format!("{node}/{local}")
+            })
+        })
         .or_else(|| {
-            raw_term.map(|rt| {
-                if rt.contains('/') {
-                    rt.to_string()
-                } else {
-                    format!("orb/{rt}")
+            raw_term.and_then(|rt| match rt.split_once('/') {
+                Some((n, local))
+                    if (n == "orb" || n == CONTROL_PLANE)
+                        && !local.is_empty()
+                        && !local.contains('/') =>
+                {
+                    Some(format!("{n}/{local}"))
                 }
+                Some(_) => None,
+                None => Some(format!("orb/{rt}")),
             })
         });
     let terminal_local = terminal
@@ -1446,6 +1442,15 @@ fn orb_resident_ops_guardian(
         .or_else(|| super::super::agent_status::board_activity_line(ops));
     let updated_at_ms =
         int(&ops["activity"], "last_event_at_ms").or_else(|| int(ops, "started_at_ms"));
+    let last_error = if text(&ops["status"], "kind") == Some("needs_owner") {
+        text(&ops["status"]["ask"], "reason")
+            .or_else(|| text(&ops["status"]["ask"], "text"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |s| json!(s))
+    } else {
+        Value::Null
+    };
     Some(json!({
         "enabled": true,
         "state": state,
@@ -1458,7 +1463,7 @@ fn orb_resident_ops_guardian(
         "model": ops.get("model").cloned().unwrap_or(Value::Null),
         "pid": matched_pane.and_then(spawn_core::tui::DiscoveredTerminal::pid),
         "restarts": 0,
-        "last_error": Value::Null,
+        "last_error": last_error,
         "activity": activity,
         "screen_preview": matched_pane.and_then(pane_screen_preview),
         "updated_at_ms": updated_at_ms,
@@ -1518,16 +1523,17 @@ fn merged_guardian_json(
     } else {
         beat_state.unwrap_or("stopped")
     };
-    let terminal_local = pane.map(|p| pane_local(p).to_string()).or_else(|| {
-        beat_g.and_then(|g| {
-            text(g, "terminal_local")
+    let terminal_local = pane
+        .map(pane_local)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            beat_g
+                .and_then(|g| text(g, "terminal_local"))
+                .map(|s| s.rsplit_once('/').map_or(s, |(_, l)| l))
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
         })
-    });
-    let terminal = pane
-        .map(|p| pane_full_address(node_name, p))
-        .or_else(|| terminal_local.as_ref().map(|l| format!("{node_name}/{l}")));
+        .map(str::to_string);
+    let terminal = terminal_local.as_ref().map(|l| format!("{node_name}/{l}"));
     let agent_id = pane
         .and_then(|p| p.labels.get("spawn_agent_id").map(String::as_str))
         .filter(|s| !s.is_empty())
@@ -1574,7 +1580,15 @@ fn merged_guardian_json(
         "restarts": beat_g.and_then(|g| g["restarts"].as_u64()).unwrap_or(0),
         "last_error": beat_g.and_then(|g| text(g, "last_error")).filter(|s| !s.is_empty()),
         "activity": activity,
-        "screen_preview": pane.and_then(pane_screen_preview),
+        "screen_preview": pane.and_then(pane_screen_preview).or_else(|| {
+            let lines: Vec<String> = beat_g?
+                .get("screen_preview")?
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            (!lines.is_empty()).then_some(lines)
+        }),
         "updated_at_ms": beat_g.and_then(|g| int(g, "updated_at_ms")).or_else(|| int(node, "last_beat_ms")),
     })
 }
@@ -1583,6 +1597,7 @@ fn guardian_roster_status(
     pane: &spawn_core::tui::DiscoveredTerminal,
     beat_g: Option<&Value>,
     updated_at_ms: Option<i64>,
+    jev_blocked: Option<&str>,
 ) -> Value {
     use spawn_core::port::AgentStatus as WireAgentStatus;
     if matches!(
@@ -1593,6 +1608,15 @@ fn guardian_roster_status(
             "kind": "needs_owner",
             "since_ms": updated_at_ms,
             "ask": {"what": "question", "text": beat_g.and_then(|g| text(g, "last_error"))}
+        });
+    }
+    if let Some(reason) = jev_blocked
+        && pane.agent_status != WireAgentStatus::Working
+    {
+        return json!({
+            "kind": "needs_owner",
+            "since_ms": updated_at_ms,
+            "ask": {"what": "blocked", "reason": reason}
         });
     }
     match pane.agent_status {
@@ -1613,30 +1637,50 @@ fn guardian_roster_status(
     }
 }
 
+#[path = "guardian_jev.rs"]
+mod guardian_jev;
+use guardian_jev::{
+    GuardianJevBlocked, guardian_jev_blocked_map, guardian_pane_node, guardian_row_node,
+    is_excluded_guardian_lifecycle, is_guardian_row, lookup_guardian_jev_blocked,
+};
+
 fn surface_live_guardians_in_roster(
     agents: &mut Value,
     guardian_panes: &BTreeMap<String, &spawn_core::tui::DiscoveredTerminal>,
     beat_by_node: &BTreeMap<String, Value>,
+    node_beat_ms: &BTreeMap<String, i64>,
+    jev_blocked: &BTreeMap<String, GuardianJevBlocked>,
 ) {
     let Some(rows) = agents.as_array_mut() else {
         return;
     };
     for (node_name, pane) in guardian_panes {
         let beat_g = beat_by_node.get(node_name);
-        let terminal = pane_full_address(node_name, pane);
-        let agent_id = pane
+        let terminal = format!("{node_name}/{}", pane_local(pane));
+        let agent_id = format!("agent_guardian_{node_name}");
+        let session_id = format!("session_guardian_{node_name}");
+        let rep_agent = pane
             .labels
             .get("spawn_agent_id")
             .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "agent_id")))
-            .unwrap_or_else(|| format!("agent_guardian_{node_name}"));
-        let session_id = pane_session_id(pane)
-            .map(str::to_string)
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "session_id")))
-            .unwrap_or_else(|| format!("session_guardian_{node_name}"));
-        let updated_at_ms = beat_g.and_then(|g| int(g, "updated_at_ms"));
-        let status = guardian_roster_status(pane, beat_g, updated_at_ms);
+            .map(String::as_str)
+            .or_else(|| beat_g.and_then(|g| text(g, "agent_id")));
+        let rep_session =
+            pane_session_id(pane).or_else(|| beat_g.and_then(|g| text(g, "session_id")));
+        let updated_at_ms = beat_g
+            .and_then(|g| int(g, "updated_at_ms"))
+            .or_else(|| node_beat_ms.get(node_name).copied());
+        let blocked_reason = lookup_guardian_jev_blocked(
+            node_name,
+            beat_g,
+            None,
+            rep_session,
+            rep_agent,
+            updated_at_ms,
+            jev_blocked,
+        )
+        .map(|b| b.reason.as_str());
+        let status = guardian_roster_status(pane, beat_g, updated_at_ms, blocked_reason);
         let activity = pane_activity_line(pane).or_else(|| {
             beat_g
                 .and_then(|g| text(g, "activity"))
@@ -1644,67 +1688,61 @@ fn surface_live_guardians_in_roster(
         });
         let (engine, model, fallback, fallback_reason) = guardian_runtime_meta(Some(pane), beat_g);
         let preview = pane_screen_preview(pane);
-
-        if let Some(existing) = rows.iter_mut().find(|r| {
-            text(r, "session_id") == Some(session_id.as_str())
-                || text(r, "agent_id") == Some(agent_id.as_str())
-                || text(r, "terminal") == Some(terminal.as_str())
+        let row = if let Some(existing) = rows.iter_mut().find(|r| {
+            guardian_row_node(r).is_none_or(|n| n == node_name)
+                && text(r, "session_id").is_none_or(|s| s == session_id)
+                && text(r, "agent_id").is_none_or(|a| a == agent_id)
+                && (text(r, "session_id") == Some(session_id.as_str())
+                    || text(r, "agent_id") == Some(agent_id.as_str())
+                    || text(r, "terminal") == Some(terminal.as_str()))
         }) {
-            existing["role"] = json!("node_guardian");
-            existing["node"] = json!(node_name);
-            existing["live"] = json!(true);
-            existing["watched"] = json!(true);
-            existing["terminal"] = json!(terminal);
-            existing["fallback"] = json!(fallback);
-            if let Some(ref m) = model {
-                existing["model"] = json!(m);
-            }
-            if let Some(ref fr) = fallback_reason {
-                existing["fallback_reason"] = json!(fr);
-            }
-            if let Some(ref act) = activity {
-                existing["current_activity"] = json!(act);
-            }
-            if let Some(ref lines) = preview {
-                existing["screen_preview"] = json!(lines);
-            }
-            if existing["engine"].is_null()
-                && let Some(ref eng) = engine
+            let ek = text(&existing["status"], "kind");
+            let stale_jev = is_excluded_guardian_lifecycle(beat_g)
+                && ek == Some("needs_owner")
+                && text(&existing["status"]["ask"], "what") == Some("blocked");
+            if matches!(ek, None | Some("ended" | "unreachable"))
+                || (blocked_reason.is_some() && ek == Some("idle"))
+                || stale_jev
             {
-                existing["engine"] = json!(eng);
-            }
-            if matches!(
-                text(&existing["status"], "kind"),
-                None | Some("ended" | "unreachable")
-            ) {
                 existing["status"] = status;
             }
+            existing
         } else {
             let working = text(&status, "kind") == Some("working");
             rows.push(json!({
-                "session_id": session_id,
-                "agent_id": agent_id,
-                "role": "node_guardian",
-                "node": node_name,
-                "live": true,
-                "watched": true,
-                "engine": engine,
-                "model": model,
-                "fallback": fallback,
-                "fallback_reason": fallback_reason,
-                "terminal": terminal,
-                "current_activity": activity,
-                "screen_preview": preview,
-                "label": format!("guardian · {node_name}"),
-                "status": status,
+                "session_id": session_id, "agent_id": agent_id,
+                "engine": Value::Null, "model": Value::Null, "fallback_reason": Value::Null,
+                "current_activity": Value::Null, "screen_preview": Value::Null,
+                "label": format!("guardian · {node_name}"), "status": status,
                 "activity": {
-                    "current_tool": Value::Null,
-                    "current_tool_summary": activity,
-                    "jobs": [],
-                    "last_event_at_ms": updated_at_ms,
-                    "turn_open": working,
+                    "current_tool": Value::Null, "current_tool_summary": activity,
+                    "jobs": [], "last_event_at_ms": updated_at_ms, "turn_open": working,
                 },
             }));
+            rows.last_mut().expect("just pushed")
+        };
+        row["role"] = json!("node_guardian");
+        row["node"] = json!(node_name);
+        row["live"] = json!(true);
+        row["watched"] = json!(true);
+        row["terminal"] = json!(terminal);
+        row["fallback"] = json!(fallback);
+        for (k, v) in [
+            ("model", &model),
+            ("fallback_reason", &fallback_reason),
+            ("current_activity", &activity),
+        ] {
+            if let Some(s) = v {
+                row[k] = json!(s);
+            }
+        }
+        if let Some(ref lines) = preview {
+            row["screen_preview"] = json!(lines);
+        }
+        if row["engine"].is_null()
+            && let Some(ref eng) = engine
+        {
+            row["engine"] = json!(eng);
         }
     }
 }
@@ -1732,21 +1770,42 @@ impl<'a> LiveTerminalIndex<'a> {
             if !matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. }) {
                 continue;
             }
+            let pane_node = guardian_pane_node(t);
+            if t.labels.get("spawn_role").map(String::as_str) == Some("node_guardian")
+                && pane_node.is_none()
+            {
+                continue;
+            }
             idx.address.entry(t.address.as_str()).or_insert(t);
             let local = pane_local(t);
             idx.local.entry(local).or_insert(t);
             if let spawn_core::tui::TerminalOrigin::SpawnManaged { terminal_name, .. } = &t.origin {
                 idx.terminal_name.entry(terminal_name.as_str()).or_insert(t);
             }
-            if let Some(sid) = pane_session_id(t) {
+            if let Some(sid) = pane_session_id(t)
+                && sid
+                    .strip_prefix("session_guardian_")
+                    .is_none_or(|n| pane_node.as_deref() == Some(n))
+            {
                 idx.session.entry(sid).or_insert(t);
             }
-            if let Some(aid) = t.labels.get("spawn_agent_id").map(String::as_str) {
+            if let Some(aid) = t.labels.get("spawn_agent_id").map(String::as_str)
+                && aid
+                    .strip_prefix("agent_guardian_")
+                    .is_none_or(|n| pane_node.as_deref() == Some(n))
+            {
                 idx.agent.entry(aid).or_insert(t);
             }
-            idx.node_local
-                .entry((guardian_pane_node(t), local))
-                .or_insert(t);
+            if let Some(node) = pane_node {
+                if let spawn_core::tui::TerminalOrigin::SpawnManaged { terminal_name, .. } =
+                    &t.origin
+                {
+                    idx.node_local
+                        .entry((node.clone(), terminal_name.as_str()))
+                        .or_insert(t);
+                }
+                idx.node_local.entry((node, local)).or_insert(t);
+            }
         }
         idx
     }
@@ -1768,16 +1827,29 @@ impl<'a> LiveTerminalIndex<'a> {
         .or_else(|| agent_id.and_then(|a| self.agent.get(a).copied()))
     }
 
+    fn find_for_guardian(
+        &self,
+        node: &str,
+        term: Option<&str>,
+    ) -> Option<&'a spawn_core::tui::DiscoveredTerminal> {
+        let canonical_session = format!("session_guardian_{node}");
+        let canonical_agent = format!("agent_guardian_{node}");
+        term.and_then(|addr| match addr.split_once('/') {
+            Some((n, local)) if n == node => self.find_by_node_local(node, local),
+            Some(_) => None,
+            None => self.find_by_node_local(node, addr),
+        })
+        .or_else(|| self.session.get(canonical_session.as_str()).copied())
+        .or_else(|| self.agent.get(canonical_agent.as_str()).copied())
+        .filter(|t| guardian_pane_node(t).as_deref() == Some(node))
+    }
+
     fn find_by_node_local(
         &self,
         node: &str,
         local: &str,
     ) -> Option<&'a spawn_core::tui::DiscoveredTerminal> {
-        let full = format!("{node}/{local}");
-        self.address
-            .get(full.as_str())
-            .copied()
-            .or_else(|| self.node_local.get(&(node.to_string(), local)).copied())
+        self.node_local.get(&(node.to_string(), local)).copied()
     }
 }
 
@@ -1793,11 +1865,16 @@ fn attach_live_previews_to_roster(agents: &mut Value, index: &LiveTerminalIndex<
         {
             continue;
         }
-        let matched = index.find_for_roster(
-            text(row, "terminal"),
-            text(row, "session_id"),
-            text(row, "agent_id"),
-        );
+        let matched = if is_guardian_row(row) {
+            guardian_row_node(row)
+                .and_then(|node| index.find_for_guardian(node, text(row, "terminal")))
+        } else {
+            index.find_for_roster(
+                text(row, "terminal"),
+                text(row, "session_id"),
+                text(row, "agent_id"),
+            )
+        };
         if let Some(preview) = matched.and_then(pane_screen_preview) {
             row["screen_preview"] = json!(preview);
         }
@@ -1820,7 +1897,9 @@ pub(in crate::serve) fn project_node_guardians(
         {
             continue;
         }
-        let node = guardian_pane_node(t);
+        let Some(node) = guardian_pane_node(t) else {
+            continue;
+        };
         let replace = guardian_panes.get(&node).is_none_or(|prev| {
             prev.labels.get("spawn.control").map(String::as_str) == Some("observe_only")
                 && t.labels.get("spawn.control").map(String::as_str) != Some("observe_only")
@@ -1830,11 +1909,16 @@ pub(in crate::serve) fn project_node_guardians(
         }
     }
 
+    let jev_blocked = guardian_jev_blocked_map(agents);
     let mut beat_by_node: BTreeMap<String, Value> = BTreeMap::new();
+    let mut node_beat_ms: BTreeMap<String, i64> = BTreeMap::new();
     for node in nodes.as_array_mut().into_iter().flatten() {
         let Some(name) = text(node, "name").map(str::to_string) else {
             continue;
         };
+        if let Some(ms) = int(node, "last_beat_ms") {
+            node_beat_ms.insert(name.clone(), ms);
+        }
         let beat_g = node.get("guardian").filter(|v| v.is_object()).cloned();
         if let Some(ref bg) = beat_g {
             beat_by_node.insert(name.clone(), bg.clone());
@@ -1863,11 +1947,44 @@ pub(in crate::serve) fn project_node_guardians(
             continue;
         }
         if pane.is_some() || beat_g.is_some() {
-            node["guardian"] = merged_guardian_json(&name, node, beat_g.as_ref(), pane);
+            let mut merged = merged_guardian_json(&name, node, beat_g.as_ref(), pane);
+            if merged["live"] == true
+                && let Some(blocked) = lookup_guardian_jev_blocked(
+                    &name,
+                    beat_g.as_ref(),
+                    text(&merged, "state"),
+                    text(&merged, "session_id"),
+                    text(&merged, "agent_id"),
+                    int(&merged, "updated_at_ms"),
+                    &jev_blocked,
+                )
+            {
+                merged["state"] = json!("blocked");
+                if merged["last_error"].is_null() {
+                    merged["last_error"] = json!(blocked.reason);
+                }
+            }
+            let (canonical_session, canonical_agent) = (
+                format!("session_guardian_{name}"),
+                format!("agent_guardian_{name}"),
+            );
+            if text(&merged, "session_id").is_some_and(|s| s != canonical_session) {
+                merged["session_id"] = json!(canonical_session);
+            }
+            if text(&merged, "agent_id").is_some_and(|s| s != canonical_agent) {
+                merged["agent_id"] = json!(canonical_agent);
+            }
+            node["guardian"] = merged;
         }
     }
 
-    surface_live_guardians_in_roster(agents, &guardian_panes, &beat_by_node);
+    surface_live_guardians_in_roster(
+        agents,
+        &guardian_panes,
+        &beat_by_node,
+        &node_beat_ms,
+        &jev_blocked,
+    );
     attach_live_previews_to_roster(agents, &terminal_index);
 }
 
