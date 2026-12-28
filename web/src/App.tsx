@@ -49,12 +49,8 @@ import { useAttentionAlerts } from "./attentionAlerts";
 import { actionDestination, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
 import { HOME_URL } from "./homeApi";
 import {
-  createSignOutCoordinator,
-  isDeviceTokenFormat,
-  sessionRoleForVerifiedSession,
-  shouldClearAfterLogout,
-  shouldClearBearerAfterAutoBind,
-  type SignOutResult,
+  authSessionRetryDelayMs, createSignOutCoordinator, isDeviceTokenFormat, isTransientAuthSessionError,
+  sessionRoleForVerifiedSession, shouldClearAfterLogout, shouldClearBearerAfterAutoBind, type SignOutResult,
 } from "./deviceAuth";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -635,6 +631,7 @@ const SSE_LINK_STATE = {
 
 interface ShellAuth {
   authSession: AuthSessionInfo | null;
+  authSessionPending: boolean;
   tokenRole: SessionRole;
   isReadOnly: boolean;
   readOnlyRef: ReturnType<typeof useLatestRef<boolean>>;
@@ -644,6 +641,7 @@ interface ShellAuth {
 
 function useShellAuth(hasStoredToken: boolean): ShellAuth {
   const [authSessionState, setAuthSessionState] = useState<{ epoch: number; info: AuthSessionInfo } | null>(null);
+  const [authSessionPending, setAuthSessionPending] = useState(true);
   const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
   const authSyncGenRef = useRef(0);
@@ -660,6 +658,7 @@ function useShellAuth(hasStoredToken: boolean): ShellAuth {
 
   const refresh = useCallback(() => {
     setAuthSessionState(null);
+    setAuthSessionPending(true);
     setSessionRefreshSeq((n) => n + 1);
   }, []);
 
@@ -676,52 +675,46 @@ function useShellAuth(hasStoredToken: boolean): ShellAuth {
   }, [refresh]);
 
   useEffect(() => {
-    let cancelled = false;
-    const controller = new AbortController();
-    const requestEpoch = getAuthEpoch();
-    const requestSyncGen = authSyncGenRef.current;
-    void (async () => {
+    if (authSession !== null) return;
+    const onOnline = () => refresh();
+    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { window.removeEventListener("online", onOnline); document.removeEventListener("visibilitychange", onVisible); };
+  }, [authSession, refresh]);
+
+  useEffect(() => {
+    let cancelled = false, retryTimer: number | null = null, retries = 0;
+    const controller = new AbortController(), requestEpoch = getAuthEpoch(), requestSyncGen = authSyncGenRef.current;
+    const stale = () => cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch || authSyncGenRef.current !== requestSyncGen;
+    const retryOrSettle = (status: number, code?: string) => {
+      const delay = status !== 401 && isTransientAuthSessionError(status, code) ? authSessionRetryDelayMs(retries) : null;
+      if (delay === null) { setAuthSessionState(null); setAuthSessionPending(false); return; }
+      retries += 1;
+      retryTimer = window.setTimeout(() => { retryTimer = null; if (!stale()) void run(); }, delay);
+    };
+    const run = async () => {
       const res = await fetchAuthSession(controller.signal).catch(() => null);
-      if (cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch || authSyncGenRef.current !== requestSyncGen) {
-        return;
-      }
-      if (!res?.ok) return setAuthSessionState(null);
+      if (stale()) return;
+      if (!res) return retryOrSettle(0);
+      if (!res.ok) return retryOrSettle(res.status, res.code);
+      setAuthSessionPending(false);
       setAuthSessionState({ epoch: requestEpoch, info: res.data });
       const currentBearer = getServeToken();
-      if (
-        res.data.authenticated &&
-        !res.data.cookie_bound &&
-        currentBearer &&
-        isDeviceTokenFormat(currentBearer) &&
-        autoBindAttemptedForTokenRef.current !== currentBearer
-      ) {
+      if (res.data.authenticated && !res.data.cookie_bound && currentBearer && isDeviceTokenFormat(currentBearer) && autoBindAttemptedForTokenRef.current !== currentBearer) {
         autoBindAttemptedForTokenRef.current = currentBearer;
-        const epochBefore = getAuthEpoch();
-        const syncBefore = authSyncGenRef.current;
+        const epochBefore = getAuthEpoch(), syncBefore = authSyncGenRef.current;
         const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(() => null);
-        if (
-          mountedRef.current &&
-          shouldClearBearerAfterAutoBind(
-            bind,
-            currentBearer,
-            getServeToken(),
-            epochBefore,
-            getAuthEpoch(),
-            syncBefore,
-            authSyncGenRef.current,
-          )
-        ) {
+        if (mountedRef.current && shouldClearBearerAfterAutoBind(bind, currentBearer, getServeToken(), epochBefore, getAuthEpoch(), syncBefore, authSyncGenRef.current)) {
           setServeToken(null, { keepLive: true });
         }
       }
-    })();
-    return () => {
-      cancelled = true;
-      controller.abort();
     };
+    void run();
+    return () => { cancelled = true; if (retryTimer !== null) window.clearTimeout(retryTimer); controller.abort(); };
   }, [hasStoredToken, sessionRefreshSeq, mountedRef]);
 
-  return { authSession, tokenRole, isReadOnly, readOnlyRef, sessionRefreshSeq, refresh };
+  return { authSession, authSessionPending, tokenRole, isReadOnly, readOnlyRef, sessionRefreshSeq, refresh };
 }
 
 const subscribeHash = (onChange: () => void): (() => void) => {
@@ -735,6 +728,7 @@ function DashboardShell(p: {
   signingOut: boolean;
   onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
 }) {
+  const { locale, t } = useLocale();
   const auth = useShellAuth(p.hasStoredToken);
   const route = routeFromHash(useSyncExternalStore(subscribeHash, currentHash, () => ""));
   const isPureTerminal = route.view === "terminal" || (route.view === "agents" && route.detail !== null);
@@ -744,16 +738,21 @@ function DashboardShell(p: {
   if (isPureTerminal) {
     return (
       <div className="flex h-dvh w-full overflow-hidden bg-page-canvas text-label text-foreground">
-        <RouteErrorBoundary resetKey={`terminal:${auth.sessionRefreshSeq}:${route.detail ?? ""}`}>
-          <Suspense fallback={<PageFrame title={navLabel("terminal", getLocale())} />}>
-            <StandaloneTerminalView
-              key={`${auth.sessionRefreshSeq}:${route.detail ?? ""}`}
-              address={route.detail}
-              role={auth.tokenRole}
-              onBackToConsole={backToSwarmOverview}
-            />
-          </Suspense>
-        </RouteErrorBoundary>
+        {auth.authSessionPending ? (
+          <main data-terminal-auth-pending="" data-theme="dark" className="flex h-dvh w-full flex-col overflow-hidden bg-terminal text-terminal-foreground">
+            <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-white/10 bg-black/25 px-3 sm:px-4">
+              <button type="button" data-back-to-swarm="" data-mobile-back="" onClick={backToSwarmOverview} className={cx("inline-flex h-7 items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.05] px-2 text-caption leading-none whitespace-nowrap text-foreground hover:bg-white/[0.1] max-sm:h-11 max-sm:min-w-[44px] max-sm:justify-center pointer-coarse:h-11", FOCUS_RING)}>← {t("返回", "Back")}</button>
+              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{t("独立终端", "Terminal")}</span>
+            </header>
+            <div className="flex min-h-0 min-w-0 w-full flex-1 items-center justify-center p-6"><Loading label={t("正在校验会话…", "Verifying session…")} /></div>
+          </main>
+        ) : (
+          <RouteErrorBoundary resetKey={`terminal:${auth.sessionRefreshSeq}:${route.detail ?? ""}`}>
+            <Suspense fallback={<PageFrame title={navLabel("terminal", locale)} />}>
+              <StandaloneTerminalView key={`${auth.sessionRefreshSeq}:${route.detail ?? ""}`} address={route.detail} role={auth.tokenRole} onBackToConsole={backToSwarmOverview} />
+            </Suspense>
+          </RouteErrorBoundary>
+        )}
       </div>
     );
   }

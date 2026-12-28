@@ -10,12 +10,12 @@ import {
   serveCredential, takeUrlToken, unauthorizedReason, validateSubmittedToken, verifyTokenWithFetch,
 } from "../src/token.ts";
 import {
-  bindDeviceCookieWithFetch, cookieBindWarning, bindDeviceWithFetch, buildDevicePairingUrl,
-  createSignOutCoordinator, fetchAuthSessionWithFetch, isDeviceTokenFormat, listDevicesWithFetch,
-  logoutDeviceWithFetch, normalizeAuthSession, renameDeviceWithFetch, revokeDeviceWithFetch,
-  sessionRoleForVerifiedSession, sessionRoleFromAuthSession, shouldClearAfterLogout,
-  shouldClearBearerAfterAutoBind, shouldCompleteGateBind, shouldCompleteGateVerify,
-  suggestDefaultDeviceLabel,
+  AUTH_SESSION_RETRY_MAX, authSessionRetryDelayMs, bindDeviceCookieWithFetch, cookieBindWarning,
+  bindDeviceWithFetch, buildDevicePairingUrl, createSignOutCoordinator, fetchAuthSessionWithFetch,
+  isDeviceTokenFormat, isTransientAuthSessionError, listDevicesWithFetch, logoutDeviceWithFetch,
+  normalizeAuthSession, renameDeviceWithFetch, revokeDeviceWithFetch, sessionRoleForVerifiedSession,
+  sessionRoleFromAuthSession, shouldClearAfterLogout, shouldClearBearerAfterAutoBind,
+  shouldCompleteGateBind, shouldCompleteGateVerify, suggestDefaultDeviceLabel,
 } from "../src/deviceAuth.ts";
 import {
   apiHeaders, bindCurrentDeviceCookie, bindDeviceCookieWithToken, clearServeTokenForSignOut,
@@ -461,4 +461,27 @@ test("resolveSegmentCiphertextUrl stays same-origin under /api/raw-sessions/segm
     "/api/raw-sessions/segments/../secret", "/api/raw-sessions/other",
     "javascript:alert(1)", "data:text/plain,x", "http://[",
   ]) assert.throws(() => resolveSegmentCiphertextUrl(bad), /archive segment URL/);
+});
+
+test("transient auth session failures retry with bounded backoff; 401 stays unauthorized-gated", () => {
+  for (const [status, code] of [[0, "network_error"], [408, undefined], [425, undefined], [429, undefined], [500, undefined], [502, undefined], [503, undefined], [200, "invalid_payload"]] as const)
+    assert.equal(isTransientAuthSessionError(status, code), true, `${status}/${code}`);
+  for (const [status, code] of [[401, undefined], [403, "forbidden"], [400, undefined], [404, undefined]] as const)
+    assert.equal(isTransientAuthSessionError(status, code), false, `${status}/${code}`);
+  assert.deepEqual(
+    Array.from({ length: AUTH_SESSION_RETRY_MAX + 2 }, (_, i) => authSessionRetryDelayMs(i)),
+    [500, 1000, 2000, 4000, 8000, null, null],
+  );
+  for (const bad of [-1, 1.5, NaN, Infinity]) assert.equal(authSessionRetryDelayMs(bad), null);
+  const appSrc = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  for (const re of [
+    /isTransientAuthSessionError/,
+    /authSessionRetryDelayMs/,
+    /window\.setTimeout/,
+    /window\.clearTimeout/,
+    /addEventListener\("online"/,
+    /addEventListener\("visibilitychange"/,
+    /authSessionPending/,
+    /data-terminal-auth-pending/,
+  ]) assert.match(appSrc, re);
 });

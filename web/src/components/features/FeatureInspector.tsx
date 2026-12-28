@@ -39,6 +39,7 @@ import {
   featureTruthLabel,
   gapText,
   isExternal,
+  isSafeHttpUrl,
   landingLabel,
   missionText,
   newestVerification,
@@ -846,12 +847,12 @@ function FeatureDetailBody(p: {
             {feature.sources.map((s) => {
               const label = sourceLabel(s);
               const title = s.title ?? s.ref;
-              return isExternal(s) && s.url ? (
+              return isExternal(s) && isSafeHttpUrl(s.url) ? (
                 <a
                   key={s.ref}
                   href={s.url}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   title={title}
                   className="inline-flex max-w-full items-center gap-1 truncate rounded-chip bg-surface-selected px-2 py-0.5 text-micro text-info hover:underline"
                 >

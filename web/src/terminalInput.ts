@@ -1,6 +1,7 @@
-import { ATTACH_INPUT_MAX_UTF8_BYTES } from "./agentAttach.ts";
+import { ATTACH_INPUT_MAX_UTF8_BYTES, utf8ByteLength } from "./agentAttach.ts";
 
 export const TERMINAL_INPUT_CHUNK_BYTES = 16 * 1024;
+export const TERMINAL_INPUT_BUFFER_MAX_BYTES = ATTACH_INPUT_MAX_UTF8_BYTES;
 const CTRL_C = "\x03";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
@@ -48,7 +49,9 @@ export class TerminalInputWriter {
   private readonly send: TerminalInputSend;
   private readonly schedule: TerminalInputSchedule;
   private queue: string[] = [];
+  private queuedBytes = 0;
   private draining = false;
+  private paused = false;
   private disposed = false;
   private pasteOpen = false;
   private needsPasteClose = false;
@@ -63,16 +66,34 @@ export class TerminalInputWriter {
     if (this.disposed || !data) return;
     if (data === CTRL_C) {
       this.abort();
-      this.emit(CTRL_C);
+      this.enqueue(CTRL_C);
+    } else {
+      this.enqueue(data);
+    }
+    if (!this.paused && !this.draining) this.drain();
+  }
+
+  /** The transport is live again: resume sending input buffered while unavailable. */
+  flush(): void {
+    if (this.disposed) return;
+    this.paused = false;
+    if (!this.recover()) {
+      this.paused = true;
       return;
     }
-    this.queue.push(...chunkUtf8Input(data));
     if (!this.draining) this.drain();
   }
 
   abort(): void {
-    this.fail();
-    this.recover();
+    this.queue = [];
+    this.queuedBytes = 0;
+    this.tail = "";
+    if (this.pasteOpen) {
+      this.needsPasteClose = true;
+      this.pasteOpen = false;
+    }
+    this.paused = false;
+    if (!this.recover()) this.paused = true;
   }
 
   dispose(): void {
@@ -80,10 +101,49 @@ export class TerminalInputWriter {
     this.disposed = true;
   }
 
+  private enqueue(data: string): void {
+    for (const chunk of chunkUtf8Input(data)) {
+      const size = utf8ByteLength(chunk);
+      const remaining = TERMINAL_INPUT_BUFFER_MAX_BYTES - this.queuedBytes;
+      if (remaining <= 0) return;
+      if (size <= remaining) {
+        this.queue.push(chunk);
+        this.queuedBytes += size;
+      } else {
+        let fitted = "";
+        let used = 0;
+        for (const ch of chunk) {
+          const s = utf8ByteLength(ch);
+          if (used + s > remaining) break;
+          fitted += ch;
+          used += s;
+        }
+        if (fitted) {
+          this.queue.push(fitted);
+          this.queuedBytes += used;
+        }
+        return;
+      }
+    }
+  }
+
   private drain(): void {
     this.draining = false;
-    const chunk = this.disposed ? undefined : this.queue.shift();
-    if (chunk === undefined || !this.emit(chunk) || this.queue.length === 0) return;
+    if (this.disposed || this.paused) return;
+    const chunk = this.queue[0];
+    if (chunk === undefined) return;
+    if (!this.recover()) {
+      this.paused = true;
+      return;
+    }
+    if (!this.deliver(chunk)) {
+      this.paused = true;
+      return;
+    }
+    this.queue.shift();
+    this.queuedBytes -= utf8ByteLength(chunk);
+    this.trackPaste(chunk);
+    if (this.queue.length === 0) return;
     this.draining = true;
     this.schedule(() => this.drain());
   }
@@ -97,27 +157,17 @@ export class TerminalInputWriter {
   }
 
   private recover(): boolean {
-    if (this.needsPasteClose && this.deliver(PASTE_END)) this.needsPasteClose = false;
-    return !this.needsPasteClose;
+    if (!this.needsPasteClose) return true;
+    if (!this.deliver(PASTE_END)) return false;
+    this.needsPasteClose = false;
+    return true;
   }
 
-  private fail(): void {
-    this.queue = [];
-    this.tail = "";
-    if (this.pasteOpen) this.needsPasteClose = true;
-    this.pasteOpen = false;
-  }
-
-  private emit(chunk: string): boolean {
-    if (!this.recover() || !this.deliver(chunk)) {
-      this.fail();
-      return false;
-    }
+  private trackPaste(chunk: string): void {
     const scan = this.tail + chunk;
     const start = scan.lastIndexOf(PASTE_START);
     const end = scan.lastIndexOf(PASTE_END);
     if (start !== end) this.pasteOpen = start > end;
     this.tail = scan.slice(1 - PASTE_END.length);
-    return true;
   }
 }

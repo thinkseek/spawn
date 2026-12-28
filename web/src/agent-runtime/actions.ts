@@ -22,6 +22,14 @@ export const isStaleSnapshotFetch = (
 export const snapshotPredatesAction = (held: LatestSnapshot, answeredSeq: number): boolean =>
   held.seq <= answeredSeq;
 
+/** Only a refreshSeq bump on the same address bypasses ETag; switching terminals starts fresh. */
+export function snapshotRefreshBypass(
+  previous: { address: string | null; refreshSeq: number },
+  next: { address: string | null; refreshSeq: number },
+): boolean {
+  return previous.address === next.address && next.refreshSeq > previous.refreshSeq;
+}
+
 export function capabilitiesOfLatestSnapshot(
   role: SessionRole,
   serverReadOnlyRefused: boolean,

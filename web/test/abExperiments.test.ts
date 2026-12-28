@@ -182,3 +182,10 @@ test("SSR renders AbJourneyChart, AbAutomationWorkbench, and FeatureInspector li
     assert.ok(missionsHtml.includes(token), `MissionsView missing ${token}`);
   }
 });
+
+test("isSafeHttpUrl allows only absolute http(s) URLs with a host", async () => {
+  const { isSafeHttpUrl } = await import("../src/features.ts");
+  for (const good of ["http://spawn.example/x", "https://spawn.example/x?y=1#z"]) assert.equal(isSafeHttpUrl(good), true, good);
+  for (const bad of [null, undefined, "", "javascript:alert(1)", "JavaScript:alert(1)", "data:text/html,hi", "//evil.example", "/relative", "https://", "http://", "https://evil.example/a b", "ftp://x", " https://ok.example"])
+    assert.equal(isSafeHttpUrl(bad), false, String(bad));
+});

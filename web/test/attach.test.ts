@@ -15,7 +15,7 @@ import {
   type AttachWebSocketLike,
 } from "../src/agentAttach.ts";
 
-import { isHoverOnlyMouseReport } from "../src/terminalInput.ts";
+import { isHoverOnlyMouseReport, TerminalInputWriter, TERMINAL_INPUT_BUFFER_MAX_BYTES } from "../src/terminalInput.ts";
 
 const flush = (n = 12) => Array.from({ length: n }, () => Promise.resolve()).reduce((p) => p.then(() => undefined), Promise.resolve());
 
@@ -310,4 +310,54 @@ test("isHoverOnlyMouseReport drops bare ?1003h hover motion and preserves clicks
   ]) {
     assert.equal(isHoverOnlyMouseReport(keep), false, `expected input preserved: ${JSON.stringify(keep)}`);
   }
+});
+
+test("TerminalInputWriter buffers while unavailable, flushes on live, caps bytes and keeps Ctrl-C/paste close", () => {
+  const transport = { open: false };
+  const sent: string[] = [];
+  const pending: Array<() => void> = [];
+  const writer = new TerminalInputWriter(
+    (chunk) => {
+      if (!transport.open) return false;
+      sent.push(chunk);
+      return true;
+    },
+    (run) => pending.push(run),
+  );
+  const run = () => {
+    while (pending.length) pending.shift()!();
+  };
+  writer.sendInput("abc");
+  writer.sendInput("def");
+  run();
+  assert.deepEqual(sent, []);
+  transport.open = true;
+  writer.flush();
+  run();
+  assert.equal(sent.join(""), "abcdef");
+
+  transport.open = false;
+  sent.length = 0;
+  writer.sendInput("x".repeat(70 * 1024));
+  run();
+  assert.equal(sent.length, 0);
+  transport.open = true;
+  writer.flush();
+  run();
+  assert.equal(sent.join("").length, TERMINAL_INPUT_BUFFER_MAX_BYTES);
+
+  sent.length = 0;
+  writer.sendInput("\x1b[200~hello");
+  run();
+  assert.deepEqual(sent, ["\x1b[200~hello"]);
+  transport.open = false;
+  sent.length = 0;
+  writer.sendInput("partial");
+  writer.sendInput("\x03");
+  run();
+  assert.deepEqual(sent, []);
+  transport.open = true;
+  writer.flush();
+  run();
+  assert.deepEqual(sent, ["\x1b[201~", "\x03"]);
 });
