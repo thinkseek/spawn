@@ -17,6 +17,25 @@ use super::revision::{Binding, ContractInput};
 const GOLDEN_CONTRACT: &[u8] =
     include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
 
+const WORKSPACE_INTENT_SPECS: [(&str, &str); 4] = [
+    (
+        "spec/intent/delivery-conservation.intent",
+        include_str!("../../../../spec/intent/delivery-conservation.intent"),
+    ),
+    (
+        "spec/intent/task-lifecycle.intent",
+        include_str!("../../../../spec/intent/task-lifecycle.intent"),
+    ),
+    (
+        "spec/intent/quota-routing.intent",
+        include_str!("../../../../spec/intent/quota-routing.intent"),
+    ),
+    (
+        "spec/intent/d6-cas-integrity.intent",
+        include_str!("../../../../spec/intent/d6-cas-integrity.intent"),
+    ),
+];
+
 const SAMPLE_CHAIN_DSL: &str = r"
 node root-secret-parent
   must_hold: PARENT_SECRET_GOAL_TEXT_9911
@@ -375,5 +394,160 @@ fn dogfood_delivery_conservation_intent_verifies_and_detects_drift() {
             && spawn_core::coord::render_worker_intent_brief(&sample_spec(true, false, false), 60)
                 .len()
                 <= 60
+    );
+}
+
+fn collect_rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if !matches!(name, ".git" | "target" | "node_modules") {
+                collect_rust_sources(&path, out);
+            }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn real_rust_test_names(root: &std::path::Path) -> BTreeSet<String> {
+    let mut sources = Vec::new();
+    collect_rust_sources(&root.join("crates"), &mut sources);
+    let mut names = BTreeSet::new();
+    for path in sources {
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let rel = rel.to_string_lossy();
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts.len() == 4
+            && parts[0] == "crates"
+            && parts[2] == "tests"
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            names.insert(stem.to_string());
+        }
+        let Ok(source) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut pending_test = false;
+        for raw in source.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            if line.starts_with("#[") {
+                if !line.contains("cfg(")
+                    && (line.starts_with("#[test]") || line.contains("::test]"))
+                {
+                    pending_test = true;
+                }
+                continue;
+            }
+            if pending_test && let Some(after) = line.split("fn ").nth(1) {
+                let name: String = after
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    .collect();
+                if !name.is_empty() {
+                    names.insert(name);
+                }
+            }
+            pending_test = false;
+        }
+    }
+    names
+}
+
+fn real_check_names(root: &std::path::Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Ok(gate) = std::fs::read_to_string(root.join("gate.toml")) {
+        for raw in gate.lines() {
+            let line = raw.trim();
+            for key in ["id = \"", "name = \""] {
+                if let Some(rest) = line.strip_prefix(key)
+                    && let Some(value) = rest.split('"').next()
+                    && !value.is_empty()
+                {
+                    names.insert(value.to_string());
+                }
+            }
+        }
+    }
+    for sub in ["scripts", "scripts/blackbox"] {
+        let Ok(entries) = std::fs::read_dir(root.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                names.insert(stem.to_string());
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn workspace_intent_specs_verify_and_anchor_real_tests() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let real_tests = real_rust_test_names(&root);
+    let real_checks = real_check_names(&root);
+    assert!(real_tests.contains("delivery_outcome"));
+    assert!(
+        real_tests.contains("task_state_transition_helpers_enforce_gate_and_terminal_invariants")
+    );
+
+    let mut parsed = 0usize;
+    for (label, source) in WORKSPACE_INTENT_SPECS {
+        let chain = parse_intent_dsl(source).unwrap_or_else(|err| panic!("{label}: parse: {err}"));
+        verify_intent_chain(&chain, true)
+            .unwrap_or_else(|violations| panic!("{label}: verify: {violations:?}"));
+        for node in chain.nodes.iter() {
+            assert!(
+                node.witnesses.iter().any(|w| !w.is_positive()),
+                "{label}: node {} has no counterexample witness",
+                node.id.as_str()
+            );
+            for witness in node.witnesses.iter() {
+                match witness.oracle() {
+                    Some(WitnessOracle::Test { name }) => assert!(
+                        real_tests.contains(name.as_str()),
+                        "{label}: test oracle '{}' has no real Rust test or test target",
+                        name.as_str()
+                    ),
+                    Some(WitnessOracle::Check { name }) => assert!(
+                        real_checks.contains(name.as_str()),
+                        "{label}: check oracle '{}' has no real gate stage or script",
+                        name.as_str()
+                    ),
+                    Some(WitnessOracle::Scenario { .. } | WitnessOracle::Conservation { .. })
+                    | None => {}
+                }
+            }
+        }
+        parsed += 1;
+    }
+    assert_eq!(parsed, WORKSPACE_INTENT_SPECS.len());
+
+    let task = parse_intent_dsl(WORKSPACE_INTENT_SPECS[1].1).expect("task lifecycle spec");
+    let ids: Vec<&str> = task.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, vec!["task-lifecycle", "task-landing-safety"]);
+    assert_eq!(task.edges.len(), 1);
+    assert_eq!(task.edges[0].parent_id.as_str(), "task-lifecycle");
+    assert_eq!(
+        task.edges[0]
+            .child_ids
+            .iter()
+            .map(Text::as_str)
+            .collect::<Vec<_>>(),
+        vec!["task-landing-safety"]
     );
 }

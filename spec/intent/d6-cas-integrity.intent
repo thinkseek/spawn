@@ -1,0 +1,45 @@
+# Spawn D6 CAS integrity intent specification
+# Locks content-addressed digest immutability, tracked-set leak exclusion,
+# non-destructive ref journal and CAS ref advancement, and persistent GC fences.
+
+node d6-cas-integrity
+  must_hold: Content-addressed blob and commit digests equal their SHA-256 preimages
+  must_hold: Canonical ledger snapshots are immutable and conflicting identities are refused
+  must_hold: Three-way tree merges report overlapping edits as conflicts and keep disjoint edits clean
+  must_hold: Git border export and import preserve exact Git OIDs and pass git fsck
+  must_hold: Tracked workspace scans exclude ignored, build, and engine runtime files
+  must_hold: Ref journal appends heal torn tails and advance sequence monotonically
+  must_hold: CAS ref updates honor expected_ref compare-and-swap preconditions
+  must_hold: Layer0 materialization never hardlinks read-only CAS objects into workspaces
+  must_hold: Persistent GC honors the durable fence and grace window before deleting orphans
+  must_hold: Persistent GC protects every chunk of a pinned chunked blob
+  must_hold: Workspace mount, set-aside, and unmount respect cancellation and in-use gates
+  must_hold: D6 v2 commits decode both native and Git-compatible golden encodings fail-closed
+  must_hold: Merkle tree mutations upsert and remove paths round-trip deterministically
+  must_hold: D6 v1 blob streaming reconstructs chunked payloads byte-for-byte
+  must_not: Reuse a canonical snapshot identity for a conflicting tree or leak ignored or runtime files into a commit
+  must_not: Advance a CAS ref without matching expected_ref or delete pinned chunks before the GC grace window
+  positive p_cas_digest oracle=test:d6_v1_golden_fastcdc_merkle_mutations_and_git_oid_projection: D6 v1 blobs, chunk indexes, trees, and snapshots match golden SHA-256 fixtures
+  positive p_commit_v2 oracle=test:d6_v2_commit_golden_dual_decode_and_fail_closed_validation: D6 v2 commits match golden digests and reject malformed encodings
+  positive p_ledger_canonical oracle=test:merkle_merge_conflicts_canonical_ledger_and_verifiable_checkpoints: Canonical ledger snapshots are immutable and checkpoints verify
+  positive p_merge_three_way oracle=test:merkle_merge_conflicts_canonical_ledger_and_verifiable_checkpoints: Three-way tree merge keeps disjoint edits clean and reports overlapping conflicts
+  positive p_git_border oracle=test:git_border_bidirectional_export_import_and_fsck_contract: Git border export and import preserve Git OIDs and pass fsck
+  positive p_tracked_exclusions oracle=test:layer0_materialization_no_cas_hardlinks_tracked_policy_and_reflink: Tracked scans exclude ignored, build, and runtime files without CAS hardlinks
+  positive p_runtime_exclusion oracle=test:d6_workspace_lifecycle_runtime_files_merge_and_claim_contract: Workspace commits exclude engine runtime local files
+  positive p_ref_journal oracle=test:d6_ref_journal_healing_gc_fence_and_two_round_persistent_gc: Ref journal heals torn tails and advances sequence entries monotonically
+  positive p_ref_cas oracle=test:d6_workspace_live_pg_ledger_smoke: PG ref ledger enforces expected_ref CAS and monotonic ref sequence advancement
+  positive p_pinned_gc oracle=test:gc_persistent_protects_chunks_of_pinned_chunked_blob: Persistent GC retains every chunk index and chunk of a pinned chunked blob
+  positive p_gc_fence oracle=test:cairn_cas_gc_fence_proof_and_protocol_invariants_hold: Durable GC fence proof matches its emitted Rust artifact and protocol invariants
+  positive p_workspace_gates oracle=test:d6_workspace_lifecycle_runtime_files_merge_and_claim_contract: Workspace lifecycle respects mount cancellation, set-aside waits, and unmount in-use gates
+  positive p_v2_compat oracle=test:d6_v2_commit_golden_dual_decode_and_fail_closed_validation: Native and Git-compatible v2 commit encodings decode with exact digests
+  positive p_tree_mutations oracle=test:d6_v1_golden_fastcdc_merkle_mutations_and_git_oid_projection: Merkle tree upsert and remove mutations round-trip deterministically
+  positive p_blob_stream oracle=test:d6_v1_golden_fastcdc_merkle_mutations_and_git_oid_projection: Chunked blobs stream back to byte-identical payloads with golden chunk indexes
+  counterexample c_canonical_conflict oracle=test:merkle_merge_conflicts_canonical_ledger_and_verifiable_checkpoints: A conflicting tree for the same canonical identity must be refused
+  counterexample c_merge_conflict_drop oracle=test:merkle_merge_conflicts_canonical_ledger_and_verifiable_checkpoints: Overlapping edits on the same line must be reported and never silently merged
+  counterexample c_clean_merge_false_conflict oracle=test:merkle_merge_conflicts_canonical_ledger_and_verifiable_checkpoints: Disjoint edits must merge cleanly without spurious conflicts
+  counterexample c_git_fsck_failure oracle=test:git_border_bidirectional_export_import_and_fsck_contract: Exported Git objects must pass strict fsck and preserve ref OIDs
+  counterexample c_ignored_leak oracle=test:layer0_materialization_no_cas_hardlinks_tracked_policy_and_reflink: Gitignored, build-target, and runtime local files must stay out of tracked sets
+  counterexample c_runtime_leak oracle=test:d6_workspace_lifecycle_runtime_files_merge_and_claim_contract: Engine runtime files such as .claude settings must not enter commits
+  counterexample c_cas_hardlink oracle=test:layer0_materialization_no_cas_hardlinks_tracked_policy_and_reflink: Layer0 materialization must never hardlink 0444 CAS objects into the workspace
+  counterexample c_ref_cas_mismatch oracle=test:d6_workspace_live_pg_ledger_smoke: Updating a missing ref with a stale expected_ref must fail closed
+  counterexample c_unmount_in_use oracle=test:d6_workspace_lifecycle_runtime_files_merge_and_claim_contract: Workspace unmount must refuse while a hold is still in use

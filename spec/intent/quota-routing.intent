@@ -1,0 +1,45 @@
+# Spawn quota routing and admission intent specification
+# Covers the verified local-quota admission kernel, monotonic grading cooldown,
+# mission-wide host-wait backoff, scarce fast-pool shielding, and router guardrails.
+
+node quota-routing
+  must_hold: Disabled or exhausted quota never admits work and cools until reset or rejects
+  must_hold: Busy quota pools defer admission until a free slot exists
+  must_hold: Active quota cooldown never shortens and survives preset state toggles
+  must_hold: Host-wait and room-wait backoff apply mission-wide to every task in the mission
+  must_hold: Effect-first auto routing shields scarce fast pools using unlimited high-quality capacity
+  must_hold: Semantic classifier degradation falls back in configured order for one hour
+  must_hold: Transient classifier 429 and 5xx responses retry before degrading providers
+  must_hold: Router respects engine-model allowlists and async canary guardrails
+  must_hold: Router penalises cold-start priors and rejects unpriced candidates under zero-cash policy
+  must_hold: Router routes across difficulty and urgency tiers without downgrading L3 to save cash
+  must_hold: Grading replay counts timeouts and isolates the empirical switched subset
+  must_hold: Clean pass and p80 timing penalties demote timeout-heavy models
+  must_not: Admit disabled or exhausted quota, truncate an active cooldown, bypass mission backoff, or burn scarce fast pools
+  must_not: Clear an unexpired cooldown on preset state changes or let another task reset mission due time
+  must_not: Route to unauthorized engine-model nodes, skip canary guardrails, or trust cold priors over evidence
+  positive p_quota_kernel oracle=test:quota_routing_boundary_inputs_and_invariants: Local-quota admission verifies every boundary input and verdict invariant
+  positive p_cooldown_monotonic oracle=test:quota_cooldown_is_monotonic_and_survives_state_toggle: Grading cooldown takes the greatest unexpired deadline and survives state toggles
+  positive p_semantic_degrade oracle=test:semantic_classifier_auto_degrades_for_one_hour_and_falls_back_in_order: Semantic classifier degrades for one hour and falls back in order
+  positive p_transient_retry oracle=test:semantic_classifier_retries_429_and_5xx_via_http: Transient 429 and 5xx classifier responses retry over HTTP
+  positive p_host_wait oracle=test:base_disagrees_host_wait_is_mission_wide_and_never_halts: Host-wait backoff is mission-wide and never halts the mission
+  positive p_scarce_shield oracle=test:effect_first_auto_shields_scarce_fast_pool_on_async_using_hq_unlimited: Effect-first auto async routing selects abundant pool over scarce fast pool
+  positive p_engine_allowlist oracle=test:engine_models_allowlist_routes_only_to_authorized_compute_nodes: Engine model allowlists route only to authorized compute nodes
+  positive p_canary_guardrails oracle=test:async_canary_respects_all_guardrails_and_hard_eligibility: Async canary routing respects all guardrails and hard eligibility
+  positive p_cold_prior_guard oracle=test:prior_uncertainty_penalty_prevents_cold_prior_hijack_but_escapes_broken_preset: Prior uncertainty penalises cold priors while broken presets still escape
+  positive p_zero_cash oracle=test:median_timings_resist_outliers_and_is_zero_cash_rejects_unpriced: Median timings resist outliers and zero-cash rejects unpriced presets
+  positive p_router_truth oracle=test:router_truth_zero_opp_cross_tier_by_difficulty_and_axis_record: Router truth tracks zero opportunity cost across tiers, difficulty, and axis records
+  positive p_eval_parity oracle=test:evaluate_live_replays_matches_sanitized_replay_across_policies_and_nodes: Live evaluation replays match sanitized replay across policies and nodes
+  positive p_preset_calibration oracle=test:calibrate_preset_demotes_on_timeouts_and_p80_tail_breach: Preset calibration demotes on timeout and p80 tail breaches
+  positive p_replay_timeouts oracle=test:replay_counts_timeouts_and_isolates_empirical_switched_subset: Replay counts timeouts and isolates the empirical switched subset
+  positive p_timeout_penalty oracle=test:clean_pass_and_p80_penalize_timeout_heavy_models_like_coze_and_kuka: Clean pass and p80 timing penalise timeout-heavy models
+  counterexample c_short_backoff_truncation oracle=test:quota_cooldown_is_monotonic_and_survives_state_toggle: A short failure backoff must not shorten an active thirty-minute quota cooldown
+  counterexample c_toggle_cooling_loss oracle=test:quota_cooldown_is_monotonic_and_survives_state_toggle: Preset state toggles must preserve an unexpired cooldown until explicit clear
+  counterexample c_mission_ping_pong oracle=test:multi_task_mission_host_and_room_wait_prevent_ping_pong: A second task cannot bypass mission host-wait or room-wait backoff
+  counterexample c_host_fault_halt oracle=test:base_disagrees_host_wait_is_mission_wide_and_never_halts: Large host fault and base disagreement counts must never halt the mission
+  counterexample c_scarce_pool_burn oracle=test:effect_first_auto_shields_scarce_fast_pool_on_async_using_hq_unlimited: Async auto routing must not spend the scarce fast pool while free capacity wins
+  counterexample c_exhausted_admission oracle=test:quota_routing_boundary_inputs_and_invariants: Disabled or exhausted quota must never return Admit
+  counterexample c_l3_cash_downgrade oracle=test:l3_tasks_never_downgrade_to_save_cash_and_urgency_classifier_handles_bilingual_cues: L3 tasks must never downgrade to save cash regardless of bilingual urgency cues
+  counterexample c_clean_pass_zero_lost oracle=test:replay_preserves_zero_clean_pass_bps: Replay must preserve a zero clean-pass rate rather than coerce it upward
+  counterexample c_timeout_heavy_promoted oracle=test:clean_pass_and_p80_penalize_timeout_heavy_models_like_coze_and_kuka: Timeout-heavy models must not outrank clean low-tail candidates
+  counterexample c_cooldown_retrip oracle=test:semantic_classifier_cooldown_retrips_and_counts_soft_streak: Refs during cooldown must retrip and count the soft streak instead of hammering providers
