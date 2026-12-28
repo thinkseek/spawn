@@ -1727,3 +1727,68 @@ fn verify_chain_module_path_is_not_treated_as_infra() {
         None
     ));
 }
+
+#[test]
+fn of_gate_event_with_note_and_of_review_by_semantics() {
+    use spawn_core::grading::{AttemptFailureKind, FrictionBucket};
+
+    let lease = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::LeaseOrPatchCap {},
+    });
+    let handoff = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::HandoffSchemaReject {},
+    });
+    let safety = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::PromptSafetyTrip {},
+    });
+    let quality = Some(AttemptFailureKind::AgentQuality {});
+
+    assert_eq!(
+        AttemptFailureKind::of_gate_event_with_note(
+            "rejected",
+            None,
+            Some("gate stopped"),
+            Some("  \tbase does not build"),
+        ),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event_with_note(
+            "rejected",
+            None,
+            Some("gate stopped"),
+            Some("verify_chain: untrusted_verifier_digest"),
+        ),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event_with_note(
+            "rejected",
+            None,
+            Some("verify_chain::tests::foo failed"),
+            None,
+        ),
+        quality
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(false, None, None, Some("remote-report-refused")),
+        handoff
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(
+            false,
+            None,
+            Some("classifier_trip"),
+            Some("remote-report-refused"),
+        ),
+        safety
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(false, None, None, Some("owner")),
+        quality
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(false, Some(true), None, Some("remote-report-refused"),),
+        quality
+    );
+}
