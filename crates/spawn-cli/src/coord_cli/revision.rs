@@ -87,21 +87,11 @@ pub(crate) fn read_protected_bytes(dir: &Path, path: &Path) -> Result<ProtectedB
 
 impl ContractInput {
     pub(crate) fn read(path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(path)
-            .map_err(|error| format!("read {}: {error}", path.display()))?;
-        let bytes = super::read_capped(file, RECORD_CAP, "a contract file")
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        Self::parse(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+        super::read_json_capped(path, RECORD_CAP, "a contract file")
     }
 
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > RECORD_CAP {
-            return Err(format!(
-                "a contract file is at most {RECORD_CAP} bytes, not {}",
-                bytes.len()
-            ));
-        }
-        serde_json::from_slice(bytes).map_err(|error| format!("not a contract file: {error}"))
+        super::parse_json_capped(bytes, RECORD_CAP, "a contract file")
     }
 
     pub(crate) fn protected_bytes(&self, dir: &Path) -> Result<Option<ProtectedBytes>, String> {

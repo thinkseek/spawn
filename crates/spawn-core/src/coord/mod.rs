@@ -11,7 +11,6 @@ mod env_hygiene;
 mod error;
 mod extend;
 mod facts;
-pub mod fission;
 pub mod handoff;
 mod intent;
 mod lease;
@@ -30,7 +29,7 @@ pub use bundle::{ContextBundle, DecisionRecord, Sibling, Subject, Supersedes};
 pub use chain::{
     AttestationKind, AttestationStatement, ChainAttestation, ChainBundle, ChainLink, ChainReceipt,
     ChainViolation, FileMode, MergeCandidateBinding, MerkleFileChange, PrincipalRole,
-    ProductionSource, ProofInputs, ResultMerge, ReviewAttestationStatement, SplitEdge, TrustPolicy,
+    ProductionSource, ProofInputs, ResultMerge, ReviewAttestationStatement, TrustPolicy,
     attestation_statement_bytes, compute_proof_digest, merkle_changes_digest,
     review_attestation_statement_bytes, verify_chain,
 };
@@ -42,7 +41,6 @@ pub use env_hygiene::{find_test_env_in_production, is_documentation_path, is_pur
 pub use error::CoordError;
 pub use extend::{Extension, extension};
 pub use facts::{cited, fact_digests};
-pub use fission::{CONFLICT_TRAILER, MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, lease_subset_of};
 pub use handoff::{
     Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HANDOFF_PATH, HandoffDraft,
     HandoffPacket, Outcome,

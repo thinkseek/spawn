@@ -1,6 +1,6 @@
 //! `spawn context export-chain` and runtime/thin chain verification against Ed25519 trust anchors.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::Path;
 
@@ -8,9 +8,8 @@ use serde::Deserialize;
 
 use spawn_core::coord::{
     BaseRef, Canonical, ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation,
-    Invariant, MergeCandidateBinding, MerkleFileChange, NonEmpty, ProductionSource, ProofInputs,
-    ProtectedList, RepoPath, ResultMerge, Sha256, SplitEdge, TaskContract, Text, TrustPolicy,
-    compute_proof_digest,
+    MergeCandidateBinding, MerkleFileChange, NonEmpty, ProductionSource, ProofInputs, RepoPath,
+    ResultMerge, Sha256, Text, TrustPolicy, compute_proof_digest,
 };
 use spawn_postgres::{PostgresStore, TaskAcceptanceEvidence, TaskChainEvidence};
 
@@ -32,16 +31,12 @@ pub(crate) fn build_bundle(
     merkle_by_task: &[Vec<MerkleFileChange>],
     sources_by_task: &[Vec<ProductionSource>],
     protected_lists: BTreeMap<Sha256, String>,
-    parent_contracts: Vec<TaskContract>,
-    splits: Vec<SplitEdge>,
 ) -> Result<ChainBundle, String> {
     build_bundle_owned(
         evidences,
         merkle_by_task.to_vec(),
         sources_by_task.to_vec(),
         protected_lists,
-        parent_contracts,
-        splits,
     )
 }
 
@@ -50,8 +45,6 @@ fn build_bundle_owned(
     merkle_by_task: Vec<Vec<MerkleFileChange>>,
     sources_by_task: Vec<Vec<ProductionSource>>,
     protected_lists: BTreeMap<Sha256, String>,
-    parent_contracts: Vec<TaskContract>,
-    splits: Vec<SplitEdge>,
 ) -> Result<ChainBundle, String> {
     if evidences.is_empty() {
         return Err("at least one task is required to export a chain bundle".to_string());
@@ -104,8 +97,6 @@ fn build_bundle_owned(
     Ok(ChainBundle {
         anchor: links[0].judged_base().clone(),
         links,
-        parent_contracts,
-        splits,
         protected_paths: Vec::new(),
         protected_lists,
     })
@@ -203,45 +194,10 @@ fn parse_tasks(raw: &str) -> Result<Vec<i64>, String> {
     Ok(ids)
 }
 
-fn load_protected_lists(
-    context_cas: &ContextCas,
-    evidences: &[TaskChainEvidence],
-) -> Result<BTreeMap<Sha256, String>, String> {
-    let mut out = BTreeMap::new();
-    for evidence in evidences {
-        let task = evidence.held.contract.task;
-        for inv in &evidence.held.contract.invariants {
-            let Invariant::ProtectedPathsUntouched { list } = inv else {
-                continue;
-            };
-            if out.contains_key(list) {
-                continue;
-            }
-            let bytes = context_cas
-                .get(list)?
-                .ok_or_else(|| format!("task {task} protected list {list} is missing from CAS"))?;
-            let actual = Sha256::of(&bytes);
-            if actual != *list {
-                return Err(format!(
-                    "protected list {list} hashes to {actual} in context CAS"
-                ));
-            }
-            let _ = ProtectedList::parse(&bytes)
-                .map_err(|e| format!("protected list {list} invalid: {e}"))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|_| format!("protected list {list} is not valid UTF-8"))?;
-            out.insert(*list, text);
-        }
-    }
-    Ok(out)
-}
-
 fn assemble_cas_bundle(
     cas_dir: &Path,
     ordered_task_ids: &[i64],
     evidences: &[TaskChainEvidence],
-    parent_contracts: Vec<TaskContract>,
-    splits: Vec<SplitEdge>,
 ) -> Result<ChainBundle, String> {
     let cas_merkle = open_existing_d6_cas(cas_dir)?;
     let context_cas = ContextCas::open(cas_dir)?;
@@ -260,15 +216,11 @@ fn assemble_cas_bundle(
         merkle_by_task.push(merkle);
         sources_by_task.push(sources);
     }
-    let protected_lists = load_protected_lists(&context_cas, evidences)?;
-    build_bundle_owned(
-        evidences,
-        merkle_by_task,
-        sources_by_task,
-        protected_lists,
-        parent_contracts,
-        splits,
-    )
+    let protected_lists = crate::coord_store::protected::load_texts_for_contracts(
+        &context_cas,
+        evidences.iter().map(|e| &e.held.contract),
+    )?;
+    build_bundle_owned(evidences, merkle_by_task, sources_by_task, protected_lists)
 }
 
 #[cfg(test)]
@@ -444,83 +396,9 @@ fn cross_bind_link(
     Ok(())
 }
 
-fn cross_bind_split_provenance(
-    task_id: i64,
-    bundle: &ChainBundle,
-    expected_parents: &[TaskContract],
-    expected_splits: &[SplitEdge],
-) -> Result<(), TaskChainVerifyError> {
-    let mut actual_splits = BTreeMap::new();
-    for edge in &bundle.splits {
-        if actual_splits.insert(edge.parent_contract, edge).is_some() {
-            return Err(crypto_refuse(
-                task_id,
-                format!(
-                    "persisted ChainBundle contains duplicate SplitEdge for {}",
-                    edge.parent_contract
-                ),
-            ));
-        }
-    }
-    let exp_splits: BTreeMap<_, _> = expected_splits
-        .iter()
-        .map(|e| (e.parent_contract, e))
-        .collect();
-    if actual_splits != exp_splits {
-        return Err(crypto_refuse(
-            task_id,
-            "persisted ChainBundle splits do not match live PG coord_splits",
-        ));
-    }
-    let link_digests: BTreeSet<Sha256> = bundle
-        .links
-        .iter()
-        .map(|l| {
-            l.contract
-                .digest()
-                .map_err(|e| crypto_refuse(task_id, format!("persisted link contract digest: {e}")))
-        })
-        .collect::<Result<_, _>>()?;
-    let mut actual_parents = BTreeMap::new();
-    for c in &bundle.parent_contracts {
-        let d = c.digest().map_err(|e| {
-            crypto_refuse(task_id, format!("persisted parent contract digest: {e}"))
-        })?;
-        if link_digests.contains(&d) {
-            return Err(crypto_refuse(
-                task_id,
-                format!("persisted ChainBundle parent_contracts duplicates link {d}"),
-            ));
-        }
-        if actual_parents.insert(d, c).is_some() {
-            return Err(crypto_refuse(
-                task_id,
-                format!("persisted ChainBundle parent_contracts duplicates {d}"),
-            ));
-        }
-    }
-    let exp_parents: BTreeMap<_, _> = expected_parents
-        .iter()
-        .map(|c| {
-            c.digest()
-                .map(|d| (d, c))
-                .map_err(|e| crypto_refuse(task_id, format!("PG parent contract digest: {e}")))
-        })
-        .collect::<Result<_, _>>()?;
-    if actual_parents != exp_parents {
-        return Err(crypto_refuse(
-            task_id,
-            "persisted ChainBundle parent_contracts do not match live PG coord_contracts",
-        ));
-    }
-    Ok(())
-}
-
 fn cross_bind_persisted_bundle(
     task_id: i64,
     evidence: &TaskChainEvidence,
-    expected_parents: &[TaskContract],
-    expected_splits: &[SplitEdge],
     bundle: &ChainBundle,
 ) -> Result<(), TaskChainVerifyError> {
     let [link] = bundle.links.as_slice() else {
@@ -532,8 +410,7 @@ fn cross_bind_persisted_bundle(
             ),
         ));
     };
-    cross_bind_link(task_id, evidence, link)?;
-    cross_bind_split_provenance(task_id, bundle, expected_parents, expected_splits)
+    cross_bind_link(task_id, evidence, link)
 }
 
 struct BoundedJsonCounter {
@@ -588,27 +465,52 @@ fn decode_persisted_bundle(
             )),
         };
     }
-    ChainBundle::deserialize(raw_bundle)
+    // Legacy non-split rows in `coord_chain_bundles` carry empty `"parent_contracts": []`
+    // and `"splits": []`; strip only those empty arrays so existing rows keep verifying
+    // while non-empty or unknown fields still fail closed under `deny_unknown_fields`.
+    let has_legacy_empty = raw_bundle.as_object().is_some_and(|obj| {
+        obj.get("parent_contracts")
+            .and_then(|v| v.as_array())
+            .is_some_and(Vec::is_empty)
+            || obj
+                .get("splits")
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty)
+    });
+    let normalized;
+    let source = if has_legacy_empty {
+        normalized = {
+            let mut v = raw_bundle.clone();
+            if let Some(obj) = v.as_object_mut() {
+                for key in ["parent_contracts", "splits"] {
+                    if obj
+                        .get(key)
+                        .and_then(|val| val.as_array())
+                        .is_some_and(Vec::is_empty)
+                    {
+                        obj.remove(key);
+                    }
+                }
+            }
+            v
+        };
+        &normalized
+    } else {
+        raw_bundle
+    };
+    ChainBundle::deserialize(source)
         .map_err(|e| crypto_refuse(task_id, format!("malformed persisted ChainBundle: {e}")))
 }
 
 fn verify_persisted_bundle_against_evidence(
     task_id: i64,
     evidence: &TaskChainEvidence,
-    expected_parents: &[TaskContract],
-    expected_splits: &[SplitEdge],
     persisted_digest: &str,
     raw_bundle: &serde_json::Value,
     trust: &TrustPolicy,
 ) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
     let bundle = decode_persisted_bundle(task_id, raw_bundle)?;
-    cross_bind_persisted_bundle(
-        task_id,
-        evidence,
-        expected_parents,
-        expected_splits,
-        &bundle,
-    )?;
+    cross_bind_persisted_bundle(task_id, evidence, &bundle)?;
     let _: Sha256 = persisted_digest.parse().map_err(|e| {
         crypto_refuse(
             task_id,
@@ -649,61 +551,10 @@ pub(crate) fn persist_verified_chain_bundle(
         .map_err(|e| format!("persist chain bundle for task #{task_id}: {e}"))
 }
 
-fn project_task_split_provenance(
-    task_digest: Sha256,
-    all_contracts: &BTreeMap<Sha256, &TaskContract>,
-    splits_by_parent: &BTreeMap<Sha256, &SplitEdge>,
-) -> (Vec<TaskContract>, Vec<SplitEdge>) {
-    let mut queue = VecDeque::from([task_digest]);
-    let mut visited = BTreeSet::new();
-    let mut collected_contracts: BTreeMap<Sha256, TaskContract> = BTreeMap::new();
-    let mut collected_splits: BTreeMap<Sha256, SplitEdge> = BTreeMap::new();
-    while let Some(digest) = queue.pop_front() {
-        if !visited.insert(digest) {
-            continue;
-        }
-        let Some(&contract) = all_contracts.get(&digest) else {
-            continue;
-        };
-        if digest != task_digest {
-            collected_contracts.insert(digest, contract.clone());
-        }
-        let Some(split_ref) = &contract.split_from else {
-            continue;
-        };
-        let parent_digest = split_ref.parent_contract;
-        queue.push_back(parent_digest);
-        if collected_splits.contains_key(&parent_digest) {
-            continue;
-        }
-        let Some(&edge) = splits_by_parent.get(&parent_digest) else {
-            continue;
-        };
-        for &sib_digest in &edge.children {
-            if sib_digest != task_digest
-                && !collected_contracts.contains_key(&sib_digest)
-                && let Some(&sib) = all_contracts.get(&sib_digest)
-            {
-                collected_contracts.insert(sib_digest, sib.clone());
-            }
-        }
-        collected_splits.insert(parent_digest, edge.clone());
-    }
-    let mut splits: Vec<SplitEdge> = collected_splits.into_values().collect();
-    splits.sort_by(|l, r| {
-        l.parent_depth
-            .cmp(&r.parent_depth)
-            .then_with(|| l.parent_contract.cmp(&r.parent_contract))
-    });
-    (collected_contracts.into_values().collect(), splits)
-}
-
 fn verify_mission_chain_thin(
     store: &PostgresStore,
     ordered_task_ids: &[i64],
     evidences: &[TaskChainEvidence],
-    expected_parents: Vec<TaskContract>,
-    expected_splits: Vec<SplitEdge>,
     trust: &TrustPolicy,
 ) -> Result<(ChainBundle, ChainReceipt), TaskChainVerifyError> {
     let mut persisted_bundles = store
@@ -721,27 +572,11 @@ fn verify_mission_chain_thin(
         return verify_persisted_bundle_against_evidence(
             task_id,
             &evidences[0],
-            &expected_parents,
-            &expected_splits,
             &persisted_digest,
             &raw_bundle,
             trust,
         );
     }
-
-    let mut all_contracts: BTreeMap<Sha256, &TaskContract> = BTreeMap::new();
-    for ev in evidences {
-        all_contracts.insert(ev.held.digest, &ev.held.contract);
-    }
-    for parent in &expected_parents {
-        if let Ok(d) = parent.digest() {
-            all_contracts.insert(d, parent);
-        }
-    }
-    let splits_by_parent: BTreeMap<Sha256, &SplitEdge> = expected_splits
-        .iter()
-        .map(|edge| (edge.parent_contract, edge))
-        .collect();
 
     let mut links = Vec::with_capacity(ordered_task_ids.len());
     let (mut protected_paths_set, mut protected_lists): (
@@ -755,13 +590,9 @@ fn verify_mission_chain_thin(
                     "task #{task_id} has no persisted ChainBundle for thin control-plane verification"
                 ))
             })?;
-        let (task_parents, task_splits) =
-            project_task_split_provenance(evidence.held.digest, &all_contracts, &splits_by_parent);
         let (single_bundle, _single_receipt) = verify_persisted_bundle_against_evidence(
             task_id,
             evidence,
-            &task_parents,
-            &task_splits,
             &persisted_digest,
             &raw_bundle,
             trust,
@@ -793,8 +624,6 @@ fn verify_mission_chain_thin(
     let combined = ChainBundle {
         anchor: links[0].judged_base().clone(),
         links,
-        parent_contracts: expected_parents,
-        splits: expected_splits,
         protected_paths: protected_paths_set.into_iter().collect(),
         protected_lists,
     };
@@ -852,30 +681,13 @@ fn verify_mission_chain_inner(
             ),
         ));
     }
-    let link_digests: Vec<Sha256> = evidences.iter().map(|ev| ev.held.digest).collect();
-    let (expected_parents, expected_splits) = store
-        .get_split_provenance_for_contracts(&link_digests)
-        .map_err(|e| TaskChainVerifyError::Transient(format!("split provenance query: {e}")))?;
     if let Some(dir) = cas_dir.filter(|d| d.join(spawn_cas::CAS_MARKER).is_file()) {
-        let bundle = assemble_cas_bundle(
-            dir,
-            ordered_task_ids,
-            &evidences,
-            expected_parents,
-            expected_splits,
-        )
-        .map_err(TaskChainVerifyError::Transient)?;
+        let bundle = assemble_cas_bundle(dir, ordered_task_ids, &evidences)
+            .map_err(TaskChainVerifyError::Transient)?;
         let receipt = verify_bundle_against_trust(ordered_task_ids[0], &bundle, trust)?;
         return Ok((bundle, receipt));
     }
-    verify_mission_chain_thin(
-        store,
-        ordered_task_ids,
-        &evidences,
-        expected_parents,
-        expected_splits,
-        trust,
-    )
+    verify_mission_chain_thin(store, ordered_task_ids, &evidences, trust)
 }
 
 pub(crate) fn verify_mission_chain_classified(
@@ -929,11 +741,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         .zip(maybe_evidences)
         .map(|(&id, ev)| ev.ok_or_else(|| format!("task {id} has no contract or sealed handoff")))
         .collect::<Result<_, _>>()?;
-    let link_digests: Vec<Sha256> = evidences.iter().map(|ev| ev.held.digest).collect();
-    let (parent_contracts, splits) = store
-        .get_split_provenance_for_contracts(&link_digests)
-        .map_err(|e| format!("split provenance query: {e}"))?;
-    let bundle = assemble_cas_bundle(&cas_dir, &task_ids, &evidences, parent_contracts, splits)?;
+    let bundle = assemble_cas_bundle(&cas_dir, &task_ids, &evidences)?;
     let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
     if json.len() + 1 > MAX_CHAIN_BUNDLE_BYTES {
         return Err(format!(
@@ -951,7 +759,7 @@ mod tests {
 
     use spawn_core::coord::{
         Acceptance, AttestationKind, AttestationStatement, ChainViolation, ContextRef,
-        ContractSplitRef, FileLockLease, HandoffPacket, LeaseMode, LeasePath, Outcome, RepoPath,
+        FileLockLease, HandoffPacket, Invariant, LeaseMode, LeasePath, Outcome, RepoPath,
         ReviewAttestationStatement, TaskContract, TrustPolicy, attestation_statement_bytes,
         merkle_changes_digest, review_attestation_statement_bytes, verify_chain,
     };
@@ -1133,7 +941,7 @@ mod tests {
         merkle: &[Vec<MerkleFileChange>],
         snaps: &[Vec<ProductionSource>],
     ) -> ChainBundle {
-        build_bundle(ev, merkle, snaps, BTreeMap::new(), vec![], vec![]).expect("bundle")
+        build_bundle(ev, merkle, snaps, BTreeMap::new()).expect("bundle")
     }
 
     #[test]
@@ -1322,11 +1130,11 @@ mod tests {
     }
 
     #[test]
-    fn persisted_bundle_cross_bind_and_split_provenance_fail_closed_matrix() {
+    fn persisted_bundle_cross_bind_fail_closed_matrix() {
         let (gk, _, vd, trust) = standard_trust(11, "gate-runner-p", b"gate-bin-p", None);
         let (m, s) = added(b"pub fn thin() {}\n");
 
-        // 1. Plain persisted bundle cross-binding + 7 tamper cases.
+        // 1. Plain persisted bundle cross-binding + legacy empty fields + 7 tamper cases.
         let mut ev = evidence(
             42,
             &"1".repeat(40),
@@ -1348,8 +1156,16 @@ mod tests {
             serde_json::to_value(&bundle).expect("j"),
         );
         assert_eq!(
-            verify_persisted_bundle_against_evidence(42, &ev, &[], &[], &dig, &raw, &trust)
-                .expect("ok"),
+            verify_persisted_bundle_against_evidence(42, &ev, &dig, &raw, &trust).expect("ok"),
+            (bundle.clone(), rcpt.clone())
+        );
+
+        let mut legacy = raw.clone();
+        legacy["parent_contracts"] = serde_json::json!([]);
+        legacy["splits"] = serde_json::json!([]);
+        assert_eq!(
+            verify_persisted_bundle_against_evidence(42, &ev, &dig, &legacy, &trust)
+                .expect("legacy empty fields"),
             (bundle, rcpt)
         );
 
@@ -1359,6 +1175,8 @@ mod tests {
         tp["links"][0]["proof"] = serde_json::json!(Sha256::of(b"bad").to_string());
         let first = ml["links"][0].clone();
         ml["links"].as_array_mut().expect("a").push(first);
+        let mut non_empty_legacy = raw.clone();
+        non_empty_legacy["splits"] = serde_json::json!([{"bad": true}]);
         let bad_dig = Sha256::of(b"wrong").to_string();
         let mal = serde_json::json!({"not": "a bundle"});
         for (t, e, d, r) in [
@@ -1369,102 +1187,13 @@ mod tests {
             (99, &ev, &dig, &raw),
             (42, &ev, &dig, &tp),
             (42, &ev, &dig, &ml),
+            (42, &ev, &dig, &non_empty_legacy),
         ] {
             assert!(matches!(
-                verify_persisted_bundle_against_evidence(t, e, &[], &[], d, r, &trust),
+                verify_persisted_bundle_against_evidence(t, e, d, r, &trust),
                 Err(TaskChainVerifyError::Cryptographic(_))
             ));
         }
-    }
-
-    #[test]
-    fn persisted_bundle_split_provenance_fail_closed_contract() {
-        let (gk, _, vd, trust) = standard_trust(11, "gate-runner-p", b"gate-bin-p", None);
-        let (m, s) = added(b"pub fn thin() {}\n");
-        let (c1, c2) = ("1".repeat(40), "2".repeat(40));
-        let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
-        let mut parent = evidence(42, &c1, &c2, s0, s1, "worker-42", gate_acc())
-            .held
-            .contract;
-        (parent.task, parent.goal) = (100, Text::new("parent").expect("g"));
-        parent.leases = BTreeSet::from([FileLockLease {
-            path: LeasePath::Dir(RepoPath::new("crates/demo").expect("d")),
-            mode: LeaseMode::Exclusive,
-        }]);
-        let pdig = parent.digest().expect("pd");
-        let mut e1 = evidence(101, &c1, &c2, s0, s1, "w1", gate_acc());
-        e1.held.contract.split_from = Some(ContractSplitRef {
-            parent_contract: pdig,
-            parent_depth: 0,
-            parent_budget: 100,
-            allocated_budget: 60,
-        });
-        e1.held.digest = e1.held.contract.digest().expect("d");
-        e1.handoff.contract = e1.held.digest;
-        e1.handoff_digest = e1.handoff.digest().expect("hd");
-        attach_gate(&mut e1, &gk, "gate-runner-p", vd, b"evsp", &m);
-        let mut sib = parent.clone();
-        (sib.task, sib.leases) = (
-            102,
-            BTreeSet::from([FileLockLease {
-                path: LeasePath::File(RepoPath::new("crates/demo/other.rs").expect("p")),
-                mode: LeaseMode::Exclusive,
-            }]),
-        );
-        sib.split_from = Some(ContractSplitRef {
-            parent_contract: pdig,
-            parent_depth: 0,
-            parent_budget: 100,
-            allocated_budget: 40,
-        });
-        let edge = SplitEdge {
-            parent_contract: pdig,
-            parent_depth: 0,
-            parent_budget: 100,
-            children: vec![e1.held.digest, sib.digest().expect("sd")],
-            child_budgets: vec![60, 40],
-        };
-        let (ep, es) = (vec![parent.clone(), sib], vec![edge.clone()]);
-        let sb = build_bundle(
-            std::slice::from_ref(&e1),
-            &[m],
-            &[s],
-            BTreeMap::new(),
-            ep.clone(),
-            es.clone(),
-        )
-        .expect("sb");
-        let sr = verify_chain(&sb, &trust, verify_ed25519_raw).expect("sr");
-        let (sdig, sraw) = (
-            sr.chain_digest.to_string(),
-            serde_json::to_value(&sb).expect("j"),
-        );
-        assert_eq!(
-            verify_persisted_bundle_against_evidence(101, &e1, &ep, &es, &sdig, &sraw, &trust)
-                .expect("sp"),
-            (sb, sr)
-        );
-
-        let (mut bad_edge, mut bad_p) = (edge, parent);
-        bad_edge.child_budgets = vec![59, 41];
-        bad_p.goal = Text::new("tampered").expect("g");
-        let drop_k = |k: &str| {
-            let mut v = sraw.clone();
-            v[k] = serde_json::json!([]);
-            v
-        };
-        let cases = [
-            (&ep[..], &[][..], &sraw),
-            (&ep[..1], &es[..], &sraw),
-            (&ep[..], &[bad_edge][..], &sraw),
-            (&[bad_p, ep[1].clone()][..], &es[..], &sraw),
-            (&ep[..], &es[..], &drop_k("splits")),
-            (&ep[..], &es[..], &drop_k("parent_contracts")),
-        ];
-        assert!(cases.into_iter().all(|(p, sp, raw_v)| matches!(
-            verify_persisted_bundle_against_evidence(101, &e1, p, sp, &sdig, raw_v, &trust),
-            Err(TaskChainVerifyError::Cryptographic(_))
-        )));
     }
 
     struct MissionChainSeed {
@@ -1559,8 +1288,9 @@ mod tests {
         }
     }
 
-    struct GateChildReq<'a> {
-        ch: &'a spawn_postgres::SplitChildRecorded,
+    struct GateTaskReq<'a> {
+        task: i64,
+        contract_digest: Sha256,
         commits: [&'a str; 3],
         rs: Sha256,
         path: &'a str,
@@ -1568,18 +1298,18 @@ mod tests {
         rm: ResultMerge,
     }
 
-    fn record_gated_split_child(
+    fn record_gated_task(
         store: &PostgresStore,
         gk: &SigningKey,
         vd: Sha256,
         acc: &NonEmpty<Vec<Acceptance>>,
-        req: GateChildReq<'_>,
+        req: GateTaskReq<'_>,
     ) {
         let [hc, jb, rc] = req.commits;
-        store.task_delivered(req.ch.task, 1).expect("del");
+        store.task_delivered(req.task, 1).expect("del");
         let ho = HandoffPacket {
-            task: req.ch.task,
-            contract: req.ch.digest,
+            task: req.task,
+            contract: req.contract_digest,
             commit: CommitId::new(hc).expect("hc"),
             outcome: Outcome::Done {},
             summary: Text::new("done").expect("s"),
@@ -1590,18 +1320,15 @@ mod tests {
         };
         let hd = ho.digest().expect("hd");
         assert!(store.task_reported_handoff(&ho).expect("rep"));
-        let ctx = store
-            .task_signing_context(req.ch.task)
-            .expect("c")
-            .expect("c");
-        let mut g = serde_json::json!({"type":"task.gated","id":req.ch.task,"verdict":"accepted","revision":ctx.revisions,"handoff_digest":hd.to_string(),"handoff_commit":hc,"base":jb,"candidate":rc,"verifier":"gate-runner-mc","verifier_digest":vd.to_string(),"log":"ok"});
+        let ctx = store.task_signing_context(req.task).expect("c").expect("c");
+        let mut g = serde_json::json!({"type":"task.gated","id":req.task,"verdict":"accepted","revision":ctx.revisions,"handoff_digest":hd.to_string(),"handoff_commit":hc,"base":jb,"candidate":rc,"verifier":"gate-runner-mc","verifier_digest":vd.to_string(),"log":"ok"});
         let ed = spawn_postgres::evidence_record_digest("task.gated", &g).expect("ed");
         let merkle = vec![MerkleFileChange::Added {
             path: RepoPath::new(req.path).expect("p"),
             result_blob: Sha256::of(req.bytes),
         }];
         let stmt = AttestationStatement {
-            contract: req.ch.digest,
+            contract: req.contract_digest,
             handoff: hd,
             producer: Text::new(&ctx.producer).expect("p"),
             result: BaseRef {
@@ -1625,7 +1352,7 @@ mod tests {
     #[test]
     fn verify_mission_chain_classified_full_cas_thin_and_tamper_e2e() {
         use spawn_host::CasMerkleStore;
-        use spawn_postgres::{SplitChildSpec, testing::TestSchema};
+        use spawn_postgres::testing::TestSchema;
 
         let schema = TestSchema::new("coord_cli_mission_chain");
         let store = schema.store();
@@ -1648,86 +1375,61 @@ mod tests {
         let mc = seed_mission_chain_snapshots(&cas, &store, source, [ab, bb, kb]);
 
         let acc = gate_acc();
-        let pt = store
-            .task_assign(mission, "ephemeral", "parent", "parent", "default")
-            .expect("p");
-        let pc = TaskContract {
-            task: pt,
-            revision: 1,
-            mission,
-            source: Text::new(source).expect("s"),
-            base: BaseRef {
-                commit: CommitId::new(&mc.m0).expect("m0"),
-                snapshot: mc.s0,
-            },
-            goal: Text::new("split parent").expect("g"),
-            non_goals: vec![],
-            leases: BTreeSet::from([FileLockLease {
-                path: LeasePath::Dir(RepoPath::new("src").expect("d")),
-                mode: LeaseMode::Exclusive,
-            }]),
-            invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
-            acceptance: acc.clone(),
-            context: ContextRef {
-                bundle: Sha256::of(b"bundle"),
-                through_event: 1,
-            },
-            split_from: None,
-            intent: None,
+        let mk_task = |w: &str, f: &str| -> (i64, Sha256) {
+            let tid = store
+                .task_assign(mission, "ephemeral", w, &format!("deliver {f}"), "default")
+                .expect("assign");
+            let contract = TaskContract {
+                task: tid,
+                revision: 1,
+                mission,
+                source: Text::new(source).expect("s"),
+                base: BaseRef {
+                    commit: CommitId::new(&mc.m0).expect("m0"),
+                    snapshot: mc.s0,
+                },
+                goal: Text::new(format!("deliver {f}")).expect("g"),
+                non_goals: vec![],
+                leases: BTreeSet::from([FileLockLease {
+                    path: LeasePath::File(RepoPath::new(f).expect("f")),
+                    mode: LeaseMode::Exclusive,
+                }]),
+                invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
+                acceptance: acc.clone(),
+                context: ContextRef {
+                    bundle: Sha256::of(b"bundle"),
+                    through_event: 1,
+                },
+                split_from: None,
+                intent: None,
+            };
+            store.task_contract(&contract).expect("contract");
+            (tid, contract.digest().expect("digest"))
         };
-        store.task_contract(&pc).expect("pc");
-        let pdig = pc.digest().expect("pd");
-        let mk_c = |w: &str, f: &str| SplitChildSpec {
-            worker: w.into(),
-            brief: format!("deliver {f}"),
-            model: "default".into(),
-            goal: Text::new(format!("deliver {f}")).expect("g"),
-            non_goals: vec![],
-            leases: BTreeSet::from([FileLockLease {
-                path: LeasePath::File(RepoPath::new(f).expect("f")),
-                mode: LeaseMode::Exclusive,
-            }]),
-            invariants: pc.invariants.clone(),
-            acceptance: acc.clone(),
-            context: pc.context.clone(),
-            budget: 50,
-        };
-        let split = store
-            .task_split_contracted(pt, 100, &[mk_c("w1", "src/a.rs"), mk_c("w2", "src/b.rs")])
-            .expect("split");
-        let (c1, c2) = (&split.children[0], &split.children[1]);
-        record_both_split_children(&store, &gk, vd, &acc, &mc, (c1, c2), (ab, bb));
+        let (t1, d1) = mk_task("w1", "src/a.rs");
+        let (t2, d2) = mk_task("w2", "src/b.rs");
+        record_both_tasks(&store, &gk, vd, &acc, &mc, ((t1, d1), (t2, d2)), (ab, bb));
 
-        verify_mission_chain_outputs(
-            &schema,
-            &store,
-            &cas_dir,
-            &trust,
-            &split,
-            pdig,
-            (&mc.m1, &mc.m2),
-        );
+        verify_mission_chain_outputs(&store, &cas_dir, &trust, (t1, t2), (&mc.m1, &mc.m2));
     }
 
-    fn record_both_split_children(
+    fn record_both_tasks(
         store: &PostgresStore,
         gk: &SigningKey,
         vd: Sha256,
         acc: &NonEmpty<Vec<Acceptance>>,
         mc: &MissionChainSeed,
-        (c1, c2): (
-            &spawn_postgres::SplitChildRecorded,
-            &spawn_postgres::SplitChildRecorded,
-        ),
+        ((t1, d1), (t2, d2)): ((i64, Sha256), (i64, Sha256)),
         (ab, bb): (&[u8], &[u8]),
     ) {
-        record_gated_split_child(
+        record_gated_task(
             store,
             gk,
             vd,
             acc,
-            GateChildReq {
-                ch: c1,
+            GateTaskReq {
+                task: t1,
+                contract_digest: d1,
                 commits: [&mc.m1, &mc.m0, &mc.m1],
                 rs: mc.s1,
                 path: "src/a.rs",
@@ -1735,13 +1437,14 @@ mod tests {
                 rm: ResultMerge::Direct {},
             },
         );
-        record_gated_split_child(
+        record_gated_task(
             store,
             gk,
             vd,
             acc,
-            GateChildReq {
-                ch: c2,
+            GateTaskReq {
+                task: t2,
+                contract_digest: d2,
                 commits: [&mc.h2, &mc.m1, &mc.m2],
                 rs: mc.s2,
                 path: "src/b.rs",
@@ -1761,64 +1464,41 @@ mod tests {
     }
 
     fn verify_mission_chain_outputs(
-        schema: &spawn_postgres::testing::TestSchema,
         store: &PostgresStore,
         cas_dir: &std::path::Path,
         trust: &TrustPolicy,
-        split: &spawn_postgres::TaskSplitRecorded,
-        pdig: Sha256,
+        (t1, t2): (i64, i64),
         (m1, m2): (&str, &str),
     ) {
-        let (c1, c2) = (&split.children[0], &split.children[1]);
-        let (b1, r1) = verify_task_chain_classified(store, Some(cas_dir), c1.task, Some(m1), trust)
-            .expect("c1");
-        let (b2, r2) = verify_task_chain_classified(store, Some(cas_dir), c2.task, Some(m2), trust)
-            .expect("c2");
-        let (fb, fr) =
-            verify_mission_chain_classified(store, Some(cas_dir), &[c1.task, c2.task], trust)
-                .expect("full");
-        assert_eq!(
-            (fr.link_count, fb.splits.len(), fb.parent_contracts.len()),
-            (2, 1, 1)
-        );
+        let (b1, r1) =
+            verify_task_chain_classified(store, Some(cas_dir), t1, Some(m1), trust).expect("t1");
+        let (b2, r2) =
+            verify_task_chain_classified(store, Some(cas_dir), t2, Some(m2), trust).expect("t2");
+        let (_fb, fr) =
+            verify_mission_chain_classified(store, Some(cas_dir), &[t1, t2], trust).expect("full");
+        assert_eq!(fr.link_count, 2);
         assert!(matches!(
-            verify_mission_chain_classified(store, Some(cas_dir), &[c2.task, c1.task], trust),
+            verify_mission_chain_classified(store, Some(cas_dir), &[t2, t1], trust),
             Err(TaskChainVerifyError::Cryptographic(_))
         ));
 
-        persist_verified_chain_bundle(store, c1.task, &b1, &r1).expect("p1");
-        persist_verified_chain_bundle(store, c2.task, &b2, &r2).expect("p2");
-        let (tb, tr) =
-            verify_mission_chain_classified(store, None, &[c1.task, c2.task], trust).expect("thin");
-        assert_eq!(
-            (tr.link_count, tb.splits),
-            (2, vec![split.split_edge.clone()])
-        );
+        persist_verified_chain_bundle(store, t1, &b1, &r1).expect("p1");
+        persist_verified_chain_bundle(store, t2, &b2, &r2).expect("p2");
+        let (_tb, tr) =
+            verify_mission_chain_classified(store, None, &[t1, t2], trust).expect("thin");
+        assert_eq!(tr.link_count, 2);
         assert!(matches!(
-            verify_mission_chain_classified(store, None, &[c2.task, c1.task], trust),
+            verify_mission_chain_classified(store, None, &[t2, t1], trust),
             Err(TaskChainVerifyError::Cryptographic(_))
         ));
 
         let mut tampered = serde_json::to_value(&b1).expect("j");
-        tampered["splits"] = serde_json::json!([]);
+        tampered["links"][0]["attestation"]["signature"] = serde_json::json!("A".repeat(86));
         store
-            .save_chain_bundle(c1.task, &r1.chain_digest.to_string(), &tampered)
+            .save_chain_bundle(t1, &r1.chain_digest.to_string(), &tampered)
             .expect("t");
         assert!(matches!(
-            verify_mission_chain_classified(store, None, &[c1.task, c2.task], trust),
-            Err(TaskChainVerifyError::Cryptographic(_))
-        ));
-
-        let mut adm = postgres::Client::connect(schema.url(), postgres::NoTls).expect("adm");
-        adm.batch_execute(&format!("set search_path to {}", schema.name()))
-            .expect("sp");
-        adm.execute(
-            "delete from coord_splits where parent_contract = $1",
-            &[&pdig.to_string()],
-        )
-        .expect("del");
-        assert!(matches!(
-            verify_mission_chain_classified(store, Some(cas_dir), &[c1.task, c2.task], trust),
+            verify_mission_chain_classified(store, None, &[t1, t2], trust),
             Err(TaskChainVerifyError::Cryptographic(_))
         ));
     }

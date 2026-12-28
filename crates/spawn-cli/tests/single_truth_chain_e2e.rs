@@ -361,9 +361,9 @@ impl TruthE2eEnv {
         sha
     }
 
-    fn assign_parent(&self, worker: &str, leases: &Value) -> i64 {
-        let p = self.base_dir.join(format!("parent-{worker}.json"));
-        fs::write(&p, serde_json::to_vec(&json!({"goal": "Parent", "leases": leases, "invariants": [{"type": "leases_respected"}, {"type": "no_build_time_code"}], "acceptance": [{"type": "check", "name": "clippy"}]})).unwrap()).unwrap();
+    fn assign_contracted(&self, worker: &str, leases: &Value) -> i64 {
+        let p = self.base_dir.join(format!("contract-{worker}.json"));
+        fs::write(&p, serde_json::to_vec(&json!({"goal": format!("work {worker}"), "leases": leases, "invariants": [{"type": "leases_respected"}, {"type": "no_build_time_code"}], "acceptance": [{"type": "check", "name": "clippy"}]})).unwrap()).unwrap();
         let (ms, ps, cas) = (self.mission_id.to_string(), pstr(&p), pstr(&self.cas_dir));
         let out = self.run_spawn(
             &[
@@ -392,38 +392,16 @@ impl TruthE2eEnv {
         json_out(&out)["task"].as_i64().unwrap()
     }
 
-    fn split(&self, parent: i64, spec: &Value, tag: &str) -> Output {
-        let p = self.base_dir.join(format!("split-{tag}.json"));
-        fs::write(&p, serde_json::to_vec(spec).unwrap()).unwrap();
-        let (id, ps, cas) = (parent.to_string(), pstr(&p), pstr(&self.cas_dir));
-        self.run_spawn(
-            &["task", "split", &id, "--split-file", &ps, "--cas-dir", &cas],
-            None,
-            &[],
-        )
-    }
-
-    fn setup_forked_pair(&self, tag: &str) -> (i64, i64, i64, String) {
-        let leases = json!([{"path": {"file": "clippy.toml"}, "mode": "exclusive"}, {"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}]);
-        let pid = self.assign_parent(&format!("w-p-{tag}"), &leases);
-        let inv = json!([{"type": "leases_respected"}, {"type": "no_build_time_code"}]);
-        let acc = json!([{"type": "check", "name": "clippy"}]);
-        let out = self.split(pid, &json!({"parent_budget": 100, "children": [
-            {"worker": format!("w-c1-{tag}"), "goal": "c1", "leases": [{"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 40},
-            {"worker": format!("w-c2-{tag}"), "goal": "c2", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 60}
-        ]}), tag);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+    fn setup_parallel_pair(&self, tag: &str) -> (i64, i64) {
+        let c1 = self.assign_contracted(
+            &format!("w-c1-{tag}"),
+            &json!([{"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}]),
         );
-        let b = json_out(&out);
-        (
-            pid,
-            b["children"][0]["task"].as_i64().unwrap(),
-            b["children"][1]["task"].as_i64().unwrap(),
-            b["parent_contract"].as_str().unwrap().into(),
-        )
+        let c2 = self.assign_contracted(
+            &format!("w-c2-{tag}"),
+            &json!([{"path": {"file": "clippy.toml"}, "mode": "exclusive"}]),
+        );
+        (c1, c2)
     }
 
     fn assign_feature_ok(&self, worker: &str, feature: &str, default_reg: bool) -> (i64, Value) {
@@ -733,16 +711,9 @@ impl TruthE2eEnv {
             to,
             from,
         ]);
-        let held = self.store.task_contract_held(tid).unwrap().unwrap();
-        let (parents, splits) = self
-            .store
-            .get_split_provenance_for_contracts(&[held.digest])
-            .unwrap();
         let single = ChainBundle {
             anchor: multi.links[idx].judged_base().clone(),
             links: NonEmpty::new(vec![multi.links[idx].clone()]).unwrap(),
-            parent_contracts: parents,
-            splits,
             protected_paths: vec![],
             protected_lists: multi.protected_lists.clone(),
         };
@@ -1222,23 +1193,10 @@ fn external_main_auto_hydration_and_unmarked_cas_fail_closed() {
 }
 
 #[test]
-fn scenarios_8_9b_fork_reconvergence_and_warm_thin_cache_invalidation() {
+fn scenarios_8_9b_parallel_reconvergence_and_warm_thin_cache_invalidation() {
     let env = TruthE2eEnv::new("s8_9b");
     let s0 = source_main_oid(&env.source_git);
-    let (pid, c1, c2, pdig) = env.setup_forked_pair("s8");
-    let mut adm = env.admin();
-    assert_eq!(
-        adm.query_one("select state from mission_tasks where id = $1", &[&pid])
-            .unwrap()
-            .get::<_, String>(0),
-        "cancelled"
-    );
-    assert_eq!(
-        adm.query_one("select count(*) from coord_leases where task = $1", &[&pid])
-            .unwrap()
-            .get::<_, i64>(0),
-        0
-    );
+    let (c1, c2) = env.setup_parallel_pair("s8");
 
     let (s1, s2) = env.land_fork_out_of_order(c1, c2, &s0);
     for thin in [false, true] {
@@ -1264,22 +1222,6 @@ fn scenarios_8_9b_fork_reconvergence_and_warm_thin_cache_invalidation() {
         );
     }
 
-    let sr = adm.query_one("select parent_task, mission, parent_depth, parent_budget, children, child_budgets, split_edge, at_ms from coord_splits where parent_contract = $1", &[&pdig]).unwrap();
-    adm.execute(
-        "delete from coord_splits where parent_contract = $1",
-        &[&pdig],
-    )
-    .unwrap();
-    assert_eq!(
-        feature_row(&env.fetch(&mut thin_srv), "cap-dual-arch-release-pipeline")["single_truth"]["kind"],
-        "unverified_live_drift"
-    );
-    adm.execute("insert into coord_splits (parent_contract, parent_task, mission, parent_depth, parent_budget, children, child_budgets, split_edge, at_ms) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)", &[&pdig, &sr.get::<_, i64>(0), &sr.get::<_, i64>(1), &sr.get::<_, i32>(2), &sr.get::<_, i64>(3), &sr.get::<_, Vec<String>>(4), &sr.get::<_, Vec<i64>>(5), &sr.get::<_, Value>(6), &sr.get::<_, i64>(7)]).unwrap();
-    assert_eq!(
-        feature_row(&env.fetch(&mut thin_srv), "cap-dual-arch-release-pipeline")["single_truth"]["kind"],
-        "live"
-    );
-
     let (cdig, mut cb) = env.store.get_chain_bundle(c1).unwrap().unwrap();
     cb["links"][0]["attestation"]["signature"] = json!("B".repeat(86));
     env.store.save_chain_bundle(c1, &cdig, &cb).unwrap();
@@ -1302,7 +1244,7 @@ fn scenario_9a_unverified_gap_commits_fail_closed_on_full_and_thin() {
     ] {
         let env = TruthE2eEnv::new(tag);
         let s0 = source_main_oid(&env.source_git);
-        let (_, c1, c2, _) = env.setup_forked_pair(tag);
+        let (c1, c2) = env.setup_parallel_pair(tag);
         let h1 = env.produce_commit_at(
             c1,
             Some(&s0),
@@ -1354,40 +1296,6 @@ fn scenario_9a_unverified_gap_commits_fail_closed_on_full_and_thin() {
             (&json!("unverified_live_drift"), &json!(dep))
         );
     }
-}
-
-#[test]
-fn scenario_9c_axiom2_negative_enforcement() {
-    let env = TruthE2eEnv::new("s9c");
-    let pid = env.assign_parent("w-ax2", &json!([{"path": {"dir": "scripts"}, "mode": "exclusive"}, {"path": {"file": "clippy.toml"}, "mode": "exclusive"}]));
-    let inv = json!([{"type": "leases_respected"}, {"type": "no_build_time_code"}]);
-    let acc = json!([{"type": "check", "name": "clippy"}]);
-    for (tag, spec) in [
-        (
-            "overlap",
-            json!({"parent_budget": 100, "children": [{"goal": "a", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 50}, {"goal": "b", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 50}]}),
-        ),
-        (
-            "budget",
-            json!({"parent_budget": 100, "children": [{"goal": "a", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 60}, {"goal": "b", "leases": [{"path": {"dir": "scripts"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 50}]}),
-        ),
-        (
-            "weak",
-            json!({"parent_budget": 100, "children": [{"goal": "a", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": [{"type": "leases_respected"}], "acceptance": acc, "budget": 100}]}),
-        ),
-    ] {
-        assert!(
-            !env.split(pid, &spec, tag).status.success(),
-            "{tag} must fail"
-        );
-    }
-    let d1 = json_out(&env.split(pid, &json!({"parent_budget": 100, "children": [{"goal": "s", "leases": [{"path": {"dir": "scripts"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 60}, {"goal": "c", "leases": [{"path": {"file": "clippy.toml"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 40}]}), "d1"))["children"][0]["task"].as_i64().unwrap();
-    let d2 = json_out(&env.split(d1, &json!({"children": [{"goal": "r", "leases": [{"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 30}, {"goal": "m", "leases": [{"path": {"file": "scripts/fleet-build-manifest.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 30}]}), "d2"))["children"][0]["task"].as_i64().unwrap();
-    let d3 = env.split(d2, &json!({"children": [{"goal": "too-deep", "leases": [{"path": {"file": "scripts/release-spawn.sh"}, "mode": "exclusive"}], "invariants": inv, "acceptance": acc, "budget": 10}]}), "d3");
-    assert!(
-        !d3.status.success()
-            && String::from_utf8_lossy(&d3.stderr).contains("fission depth limit exceeded")
-    );
 }
 
 #[test]

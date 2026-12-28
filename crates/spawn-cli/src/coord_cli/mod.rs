@@ -1,11 +1,10 @@
-//! Shared context plane CLI (`spawn task contract|split`, `spawn decide`, `spawn context ...`).
+//! Shared context plane CLI (`spawn task contract`, `spawn decide`, `spawn context ...`).
 
 mod decide;
 mod export_chain;
 mod intent_cmd;
 mod preflight;
 pub(crate) mod revision;
-mod split;
 
 #[cfg(test)]
 use self as show;
@@ -25,6 +24,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use spawn_core::coord::{ChainBundle, Invariant, Sha256, TrustPolicy, verify_chain};
 use spawn_postgres::ContextRecord;
@@ -38,7 +38,6 @@ pub(crate) use self::export_chain::{
     test_ed25519_public_key, test_ed25519_sign_b64u, with_test_trust_policy,
 };
 pub(crate) use self::revision::{ContractFile, assign_contracted};
-pub(crate) use self::split::task_split_command;
 use crate::coord_store::cas::ContextCas;
 use crate::coord_store::keys::{load_trust_policy, verify_ed25519_raw};
 
@@ -75,9 +74,8 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
 pub(crate) const VERIFY_CHAIN_USAGE: &str =
     "usage: spawn context verify-chain --trust-anchors <file> <file|->
       (checks a chain bundle JSON for continuity, Merkle diff & scope, signed Ed25519
-       attestation against --trust-anchors, proof integrity, split conservation, and
-       ADR-013 env hygiene; prints {ok, receipt|violations} and exits 0 when valid or 1
-       when refused)";
+       attestation against --trust-anchors, proof integrity, and ADR-013 env hygiene;
+       prints {ok, receipt|violations} and exits 0 when valid or 1 when refused)";
 
 // --- Shared IO & JSON Helpers ---
 
@@ -91,6 +89,32 @@ pub(crate) fn read_capped(reader: impl Read, cap: usize, what: &str) -> Result<V
         return Err(format!("{what} is at most {cap} bytes"));
     }
     Ok(bytes)
+}
+
+pub(crate) fn parse_json_capped<T: DeserializeOwned>(
+    bytes: &[u8],
+    cap: usize,
+    what: &str,
+) -> Result<T, String> {
+    if bytes.len() > cap {
+        return Err(format!(
+            "{what} is at most {cap} bytes, not {}",
+            bytes.len()
+        ));
+    }
+    serde_json::from_slice(bytes).map_err(|error| format!("{what} JSON refused: {error}"))
+}
+
+pub(crate) fn read_json_capped<T: DeserializeOwned>(
+    path: &Path,
+    cap: usize,
+    what: &str,
+) -> Result<T, String> {
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    let bytes =
+        read_capped(file, cap, what).map_err(|error| format!("{}: {error}", path.display()))?;
+    parse_json_capped(&bytes, cap, what).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub(super) fn read_source_capped(source: &str, cap: usize, what: &str) -> Result<Vec<u8>, String> {
@@ -262,14 +286,7 @@ fn show_command(rest: &[String]) -> Result<i32, String> {
 // --- `spawn context verify-chain` ---
 
 pub(crate) fn verify_bytes(bytes: &[u8], trust: &TrustPolicy) -> Result<(i32, Value), String> {
-    if bytes.len() > MAX_CHAIN_BUNDLE_BYTES {
-        return Err(format!(
-            "a chain bundle is at most {MAX_CHAIN_BUNDLE_BYTES} bytes, not {}",
-            bytes.len()
-        ));
-    }
-    let bundle: ChainBundle = serde_json::from_slice(bytes)
-        .map_err(|error| format!("chain bundle JSON refused: {error}"))?;
+    let bundle: ChainBundle = parse_json_capped(bytes, MAX_CHAIN_BUNDLE_BYTES, "a chain bundle")?;
     match verify_chain(&bundle, trust, verify_ed25519_raw) {
         Ok(receipt) => Ok((0, json!({ "ok": true, "receipt": receipt }))),
         Err(violations) => Ok((1, json!({ "ok": false, "violations": violations }))),

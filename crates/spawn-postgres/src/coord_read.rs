@@ -1,12 +1,12 @@
 //! Coordination records, context bundles, and verified task chain evidence reads.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 use spawn_core::coord::{
     BaseRef, Canonical, CoordError, DecisionRecord, FileLockLease, HandoffPacket, LeaseMode,
-    LeasePath, RepoPath, Sha256, Sibling, SplitEdge, TaskContract,
+    LeasePath, RepoPath, Sha256, Sibling, TaskContract,
 };
 use spawn_core::id::CommitId;
 use spawn_core::port::StoreError;
@@ -252,8 +252,6 @@ const TASK_CHAIN_REVIEWED: &str = concat!(
 const SNAPSHOT_BY_ID: &str = "select id, git_oid, tree, parents from spawn_snapshots where id = $1";
 const SNAPSHOT_BY_OID: &str =
     "select id, git_oid, tree, parents from spawn_snapshots where git_oid = $1";
-const SPLIT_BY_PARENT: &str = "select parent_contract, parent_depth, parent_budget, children, child_budgets, split_edge \
-     from coord_splits where parent_contract = $1";
 const CONTRACT_BY_DIGEST: &str =
     "select contract from coord_contracts where digest = $1 order by task, revision limit 1";
 
@@ -413,7 +411,7 @@ fn verify_handoff(
     Ok((rebuilt, packet))
 }
 
-pub(crate) fn read_held_contract_tx(
+fn read_held_contract_tx(
     tx: &mut postgres::Transaction<'_>,
     task: i64,
 ) -> Result<Option<HeldContract>, StoreError> {
@@ -421,53 +419,6 @@ pub(crate) fn read_held_contract_tx(
         .map_err(|error| crate::backend(&error))?
         .map(|row| parse_held_contract(task, row.get(0)))
         .transpose()
-}
-
-fn decode_split_edge_row(
-    row: &postgres::Row,
-    expected_parent: &Sha256,
-) -> Result<SplitEdge, StoreError> {
-    let (parent_col, depth_col, budget_col, children_col, child_budgets_col): (
-        String,
-        i32,
-        i64,
-        Vec<String>,
-        Vec<i64>,
-    ) = (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4));
-    let edge: SplitEdge = parse("split_edge", row.get(5))?;
-    let exp = expected_parent.to_string();
-    let bad = |msg: String| StoreError::Backend(format!("coord_splits row for {exp} {msg}"));
-    if edge.parent_contract != *expected_parent || parent_col != exp {
-        return Err(bad(format!(
-            "disagrees with split_edge parent {}",
-            edge.parent_contract
-        )));
-    }
-    if i32::from(edge.parent_depth) != depth_col {
-        return Err(bad(format!(
-            "depth {depth_col} disagrees with {}",
-            edge.parent_depth
-        )));
-    }
-    if edge.parent_budget == 0 || i64::try_from(edge.parent_budget).ok() != Some(budget_col) {
-        return Err(bad(format!(
-            "budget {budget_col} disagrees with {}",
-            edge.parent_budget
-        )));
-    }
-    let edge_children: Vec<String> = edge.children.iter().map(ToString::to_string).collect();
-    if edge_children.is_empty() || edge_children != children_col {
-        return Err(bad("children disagree with split_edge".into()));
-    }
-    let edge_budgets = edge
-        .child_budgets
-        .iter()
-        .map(|&b| i64::try_from(b).map_err(|_| bad(format!("child budget {b} exceeds i64"))))
-        .collect::<Result<Vec<i64>, _>>()?;
-    if edge_budgets != child_budgets_col {
-        return Err(bad("child_budgets disagree with split_edge".into()));
-    }
-    Ok(edge)
 }
 
 fn parse_and_verify_contract(digest: &Sha256, body: Value) -> Result<TaskContract, StoreError> {
@@ -483,44 +434,11 @@ fn parse_and_verify_contract(digest: &Sha256, body: Value) -> Result<TaskContrac
     Ok(contract)
 }
 
-fn get_split_edge_by_parent_tx(
-    tx: &mut postgres::Transaction<'_>,
-    parent_contract: &Sha256,
-) -> Result<Option<SplitEdge>, StoreError> {
-    let key = parent_contract.to_string();
-    tx.query_opt(SPLIT_BY_PARENT, &[&key])
-        .map_err(|error| crate::backend(&error))?
-        .map(|row| decode_split_edge_row(&row, parent_contract))
-        .transpose()
-}
-
-fn get_contract_by_digest_tx(
-    tx: &mut postgres::Transaction<'_>,
-    digest: &Sha256,
-) -> Result<Option<TaskContract>, StoreError> {
-    let key = digest.to_string();
-    tx.query_opt(CONTRACT_BY_DIGEST, &[&key])
-        .map_err(|error| crate::backend(&error))?
-        .map(|row| parse_and_verify_contract(digest, row.get(0)))
-        .transpose()
-}
-
 impl PostgresStore {
     /// Latest verified contract revision for `task`, or `None`.
     pub fn task_contract_held(&self, task: i64) -> Result<Option<HeldContract>, StoreError> {
         self.query_opt_json(HELD_CONTRACT, &[&task])?
             .map(|v| parse_held_contract(task, v))
-            .transpose()
-    }
-
-    /// [`SplitEdge`] for `parent_contract` in `coord_splits`, or `None`.
-    pub fn get_split_edge_by_parent(
-        &self,
-        parent_contract: &Sha256,
-    ) -> Result<Option<SplitEdge>, StoreError> {
-        let key = parent_contract.to_string();
-        self.query_opt(SPLIT_BY_PARENT, &[&key])?
-            .map(|row| decode_split_edge_row(&row, parent_contract))
             .transpose()
     }
 
@@ -533,69 +451,6 @@ impl PostgresStore {
         self.query_opt(CONTRACT_BY_DIGEST, &[&key])?
             .map(|row| parse_and_verify_contract(digest, row.get(0)))
             .transpose()
-    }
-
-    /// Collect ancestor contracts, sibling contracts, and [`SplitEdge`]s for `link_contract_digests`.
-    pub fn get_split_provenance_for_contracts(
-        &self,
-        link_contract_digests: &[Sha256],
-    ) -> Result<(Vec<TaskContract>, Vec<SplitEdge>), StoreError> {
-        if link_contract_digests.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let link_set: BTreeSet<Sha256> = link_contract_digests.iter().copied().collect();
-        // All traversal state lives inside the transaction closure so a
-        // deadlock retry starts from a clean queue instead of resuming a
-        // partially visited graph.
-        let (collected_contracts, collected_splits) = self.in_ro_tx(|tx| {
-            let mut queue: VecDeque<Sha256> = link_set.iter().copied().collect();
-            let mut visited = BTreeSet::new();
-            let mut collected_contracts: BTreeMap<Sha256, TaskContract> = BTreeMap::new();
-            let mut collected_splits = BTreeMap::new();
-            while let Some(digest) = queue.pop_front() {
-                if !visited.insert(digest) {
-                    continue;
-                }
-                let maybe_contract = match collected_contracts.get(&digest) {
-                    Some(existing) => Some(existing.clone()),
-                    None => get_contract_by_digest_tx(tx, &digest)?,
-                };
-                let Some(contract) = maybe_contract else {
-                    continue;
-                };
-                if !link_set.contains(&digest) {
-                    collected_contracts.insert(digest, contract.clone());
-                }
-                let Some(split_ref) = &contract.split_from else {
-                    continue;
-                };
-                let parent_digest = split_ref.parent_contract;
-                queue.push_back(parent_digest);
-                if collected_splits.contains_key(&parent_digest) {
-                    continue;
-                }
-                let Some(edge) = get_split_edge_by_parent_tx(tx, &parent_digest)? else {
-                    continue;
-                };
-                for &sib_digest in &edge.children {
-                    if !link_set.contains(&sib_digest)
-                        && !collected_contracts.contains_key(&sib_digest)
-                        && let Some(sib) = get_contract_by_digest_tx(tx, &sib_digest)?
-                    {
-                        collected_contracts.insert(sib_digest, sib);
-                    }
-                }
-                collected_splits.insert(parent_digest, edge);
-            }
-            Ok((collected_contracts, collected_splits))
-        })?;
-        let mut splits: Vec<SplitEdge> = collected_splits.into_values().collect();
-        splits.sort_by(|l, r| {
-            l.parent_depth
-                .cmp(&r.parent_depth)
-                .then_with(|| l.parent_contract.cmp(&r.parent_contract))
-        });
-        Ok((collected_contracts.into_values().collect(), splits))
     }
 
     /// Fetch and digest-verify a contract, decision, or handoff by `digest`.

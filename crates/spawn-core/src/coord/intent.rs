@@ -46,7 +46,6 @@ impl Witness {
     }
 }
 type Nodes<'a> = Map<&'a str, &'a IntentSpec>;
-type Links<'a> = [(Sha256, &'a TaskContract)];
 type ChainRes = Result<IntentReceipt, Vec<IntentViolation>>;
 type CVs = Vec<ChainViolation>;
 pub(super) fn norm_text(raw: &str) -> String {
@@ -457,34 +456,5 @@ pub(super) fn verify_link_intent(
     }
     for violation in ivs {
         out.push(ChainViolation::IntentViolation { index, violation });
-    }
-}
-pub(super) fn verify_split_intent(parent: Sha256, sp: &IntentSpec, res: &Links<'_>, out: &mut CVs) {
-    let (mut ivs, mut cs) = (verify_intent_node(sp, true), Vec::new());
-    for &(_, ch) in res {
-        if let Some(s) = &ch.intent {
-            ivs.extend(verify_intent_node(s, true));
-            cs.push(s);
-        } else {
-            emit!(ivs => MissingChildIntent { parent_id: sp.id.clone(), child_task: ch.task });
-        }
-    }
-    if let Ok(cids) = NonEmpty::new(cs.iter().map(|ch| ch.id.clone()).collect()) {
-        let mut nodes = Nodes::from([(sp.id.as_str(), sp)]);
-        for &ch in &cs {
-            nodes.entry(ch.id.as_str()).or_insert(ch);
-        }
-        let mut wm = Map::new();
-        for pw in sp.witnesses.iter() {
-            let pick = |ch: &&IntentSpec| find_w(ch, pw).map(|_| ch.id.clone());
-            if let Ok(m) = NonEmpty::new(cs.iter().filter_map(pick).collect()) {
-                wm.insert(pw.id().clone(), m);
-            }
-        }
-        let edge = RefinementEdge::new(sp.id.clone(), cids, wm);
-        ivs.extend(verify_refinement_edge(&edge, &nodes));
-    }
-    for violation in ivs {
-        out.push(ChainViolation::SplitIntentViolation { parent, violation });
     }
 }

@@ -4,20 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::contract::{Acceptance, BaseRef, ContractSplitRef, Invariant, TaskContract};
+use super::contract::{Acceptance, BaseRef, Invariant, TaskContract};
 use super::digest::Sha256;
 use super::env_hygiene::{
     find_test_env_in_production, is_documentation_path, is_pure_binary_asset,
 };
 use super::error::CoordError;
-use super::fission::{MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, lease_subset_of};
 use super::handoff::{HandoffPacket, Outcome};
-use super::intent::{IntentViolation, verify_link_intent, verify_split_intent};
-use super::lease::FileLockLease;
+use super::intent::{IntentViolation, verify_link_intent};
 use super::path::RepoPath;
 use super::protected::ProtectedList;
 use super::text::{NonEmpty, Text};
-use super::wire::{Canonical, digest_canonical, encode_canonical};
+use super::wire::{Canonical, digest_canonical};
 use crate::id::CommitId;
 
 const MERKLE_CHANGES_DOMAIN: &[u8] = b"spawn-merkle-changes-v1\n";
@@ -369,22 +367,6 @@ impl ChainLink {
     }
 }
 
-/// One recursive split edge connecting a parent contract to its child tasks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SplitEdge {
-    /// Digest of the parent [`TaskContract`].
-    pub parent_contract: Sha256,
-    /// Recursion depth of `parent_contract` (`0` for root).
-    pub parent_depth: u8,
-    /// Parent contract's allocated integer budget units.
-    pub parent_budget: u64,
-    /// Digests of the child [`TaskContract`]s produced by this split.
-    pub children: Vec<Sha256>,
-    /// Integer budget units assigned 1-to-1 to each child in `children`.
-    pub child_budgets: Vec<u64>,
-}
-
 /// Complete, self-contained chain input checked by [`verify_chain`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -393,12 +375,6 @@ pub struct ChainBundle {
     pub anchor: BaseRef,
     /// Ordered sequence of executed links (`links[0].judged_base() == anchor`).
     pub links: NonEmpty<Vec<ChainLink>>,
-    /// Non-leaf parent contracts referenced by [`SplitEdge`]s.
-    #[serde(default)]
-    pub parent_contracts: Vec<TaskContract>,
-    /// Split edges to verify for fan-out, depth, budget, lease, graph, and invariant laws.
-    #[serde(default)]
-    pub splits: Vec<SplitEdge>,
     /// Protected repository paths that no link may touch.
     #[serde(default)]
     pub protected_paths: Vec<RepoPath>,
@@ -407,7 +383,7 @@ pub struct ChainBundle {
     pub protected_lists: BTreeMap<Sha256, String>,
 }
 
-/// Deterministic receipt emitted when every link and split in a chain passes.
+/// Deterministic receipt emitted when every link in a chain passes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChainReceipt {
@@ -417,7 +393,7 @@ pub struct ChainReceipt {
     pub head: BaseRef,
     /// Total number of links verified.
     pub link_count: usize,
-    /// Deterministic canonical digest binding anchor, link proofs, parents, splits, and protected rules.
+    /// Deterministic canonical digest binding anchor, link proofs, and protected rules.
     pub chain_digest: Sha256,
 }
 
@@ -451,13 +427,6 @@ pub enum ChainViolation {
     /// Handoff at `index` cannot encode canonically.
     HandoffEncoding {
         /// Zero-based link index.
-        index: usize,
-        /// Canonical encoding error description.
-        reason: String,
-    },
-    /// Parent contract at `index` in `parent_contracts` cannot encode canonically.
-    ParentContractEncoding {
-        /// Zero-based index inside `ChainBundle::parent_contracts`.
         index: usize,
         /// Canonical encoding error description.
         reason: String,
@@ -558,20 +527,6 @@ pub enum ChainViolation {
         /// Second conflicting D6 snapshot digest observed for `commit`.
         second_snapshot: Sha256,
     },
-    /// Contract binds a parent `split_from`, but no matching `SplitEdge` proving the split is in the bundle.
-    MissingSplitProof {
-        /// Digest of the child contract naming `split_from`.
-        contract: Sha256,
-        /// Parent contract digest claimed by `split_from.parent_contract`.
-        parent_contract: Sha256,
-    },
-    /// `SplitEdge` and child `TaskContract::split_from` disagree on parent, depth, or allocated budget.
-    SplitParentRefMismatch {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Child contract digest.
-        child: Sha256,
-    },
     /// Proof or bundle digest preimage failed canonical encoding.
     ProofEncoding {
         /// Zero-based link index.
@@ -587,107 +542,6 @@ pub enum ChainViolation {
         expected: Sha256,
         /// Stored digest in `links[index].proof`.
         actual: Sha256,
-    },
-    /// Same parent contract digest appears in multiple [`SplitEdge`] entries.
-    DuplicateSplitParent {
-        /// Duplicated parent contract digest.
-        parent: Sha256,
-    },
-    /// Same child contract digest appears under two distinct parent splits.
-    SplitChildMultipleParents {
-        /// Shared child contract digest.
-        child: Sha256,
-        /// First parent contract digest claiming `child`.
-        first_parent: Sha256,
-        /// Second parent contract digest claiming `child`.
-        second_parent: Sha256,
-    },
-    /// Split edges contain a cycle involving `contract`.
-    SplitCycle {
-        /// Contract digest reached on an active cycle edge.
-        contract: Sha256,
-    },
-    /// Split edge declares a `parent_depth` inconsistent with its graph ancestry.
-    SplitDepthMismatch {
-        /// Parent contract digest with dishonest depth.
-        parent: Sha256,
-        /// Depth declared on the [`SplitEdge`].
-        declared_depth: u8,
-        /// Depth derived by walking [`SplitEdge`] ancestors.
-        derived_depth: u8,
-    },
-    /// Parent contract named by a [`SplitEdge`] is absent from the bundle.
-    SplitParentMissing {
-        /// Missing parent contract digest.
-        parent: Sha256,
-    },
-    /// Child contract named by a [`SplitEdge`] is absent from the bundle.
-    SplitChildMissing {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Missing child contract digest.
-        child: Sha256,
-    },
-    /// Same child contract digest appears twice in one [`SplitEdge`].
-    DuplicateSplitChild {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Repeated child contract digest.
-        child: Sha256,
-    },
-    /// Child fan-out is outside `1..=MAX_CHILDREN_PER_SPLIT`.
-    FanOutOutOfRange {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Observed child count.
-        count: usize,
-        /// Inclusive minimum (`1`).
-        min: usize,
-        /// Inclusive maximum ([`MAX_CHILDREN_PER_SPLIT`]).
-        max: usize,
-    },
-    /// Child split depth exceeds [`MAX_FISSION_DEPTH`].
-    DepthLimitExceeded {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Effective depth of the parent.
-        parent_depth: u8,
-        /// Maximum allowed child depth.
-        max_depth: u8,
-    },
-    /// Child contract in a split has no leases.
-    EmptyChildScope {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Child contract digest with empty leases.
-        child: Sha256,
-    },
-    /// Child lease is not contained inside any parent lease.
-    LeaseNotContainedByParent {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Child contract digest.
-        child: Sha256,
-        /// Offending child lease.
-        lease: FileLockLease,
-    },
-    /// Two sibling contracts in one split hold conflicting leases.
-    SiblingLeaseConflict {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// First conflicting child digest.
-        left_child: Sha256,
-        /// Second conflicting child digest.
-        right_child: Sha256,
-    },
-    /// Child contract dropped a required parent [`Invariant`].
-    InvariantWeakened {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Child contract digest.
-        child: Sha256,
-        /// Parent invariant missing from child.
-        missing: Invariant,
     },
     /// Non-test production source references a `SPAWN_*_TEST*` env variable (`ADR-013`).
     TestEnvInProduction {
@@ -803,50 +657,11 @@ pub enum ChainViolation {
         /// Parser refusal reason.
         reason: String,
     },
-    /// Split edge `child_budgets` length differs from `children` length.
-    SplitBudgetCountMismatch {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Number of declared children.
-        children: usize,
-        /// Number of declared child budget entries.
-        budgets: usize,
-    },
-    /// Child in a split edge was allocated a zero budget.
-    SplitBudgetZero {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Child contract digest assigned zero budget.
-        child: Sha256,
-    },
-    /// Sum of `child_budgets` overflows or exceeds `parent_budget`.
-    SplitBudgetExceeded {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Parent's declared integer budget cap.
-        parent_budget: u64,
-    },
-    /// Multi-level child split claims more `parent_budget` than its ancestor allocated to it.
-    SplitBudgetParentMismatch {
-        /// Intermediate parent contract digest.
-        parent: Sha256,
-        /// `parent_budget` declared on the child split edge.
-        declared_budget: u64,
-        /// Maximum budget allocated to this contract by its ancestor split edge.
-        allocated_budget: u64,
-    },
     /// Contract `intent` specification or witness-to-acceptance anchoring failed.
     IntentViolation {
         /// Zero-based link index.
         index: usize,
         /// Underlying intent violation.
-        violation: IntentViolation,
-    },
-    /// Parent-to-child split violated intent refinement laws.
-    SplitIntentViolation {
-        /// Parent contract digest.
-        parent: Sha256,
-        /// Underlying intent refinement violation.
         violation: IntentViolation,
     },
 }
@@ -894,34 +709,12 @@ struct ProofPreimage<'a> {
 struct ChainDigestPreimage<'a> {
     anchor: &'a BaseRef,
     link_proofs: Vec<Sha256>,
-    parent_contracts: Vec<Sha256>,
-    splits: &'a [SplitEdge],
+    // Kept as empty arrays to preserve byte-identical `chain_digest` compatibility
+    // with already-persisted non-split bundles in `coord_chain_bundles`.
+    parent_contracts: &'a [Sha256],
+    splits: &'a [()],
     protected_paths: &'a [RepoPath],
     protected_lists: Vec<Sha256>,
-}
-
-#[derive(Serialize)]
-struct AttestationStatementRef<'a> {
-    contract: Sha256,
-    handoff: Sha256,
-    producer: &'a Text<200>,
-    result: &'a BaseRef,
-    result_merge: &'a ResultMerge,
-    acceptance: &'a NonEmpty<Vec<Acceptance>>,
-    merkle_changes_digest: Sha256,
-    signer: &'a Text<200>,
-    kind: AttestationKind,
-}
-
-#[derive(Serialize)]
-struct ReviewAttestationStatementRef<'a> {
-    contract: Sha256,
-    handoff: Sha256,
-    producer: &'a Text<200>,
-    handoff_ref: &'a BaseRef,
-    acceptance: &'a NonEmpty<Vec<Acceptance>>,
-    reviewer: &'a Text<200>,
-    evidence_digest: Sha256,
 }
 
 fn compute_proof_digest_precomputed(
@@ -988,29 +781,6 @@ where
     F: Fn(&[u8; 32], &[u8], &[u8]) -> bool,
 {
     let mut violations = Vec::new();
-    let mut contracts = BTreeMap::new();
-    let mut parent_digests = Vec::with_capacity(bundle.parent_contracts.len());
-    for (index, parent) in bundle.parent_contracts.iter().enumerate() {
-        match parent.digest() {
-            Ok(digest) => {
-                parent_digests.push(digest);
-                contracts.insert(digest, parent);
-            }
-            Err(error) => violations.push(ChainViolation::ParentContractEncoding {
-                index,
-                reason: error.to_string(),
-            }),
-        }
-    }
-    let mut link_contract_digests = Vec::with_capacity(bundle.links.len());
-    for link in bundle.links.iter() {
-        let digest = link.contract.digest();
-        if let Ok(d) = digest {
-            contracts.insert(d, &link.contract);
-        }
-        link_contract_digests.push(digest);
-    }
-
     let mut ctx = ChainVerifyCtx {
         bundle,
         trust,
@@ -1022,9 +792,7 @@ where
         bundle.anchor.commit.as_str().to_owned(),
         bundle.anchor.snapshot,
     );
-    for (index, (link, contract_digest)) in
-        bundle.links.iter().zip(link_contract_digests).enumerate()
-    {
+    for (index, link) in bundle.links.iter().enumerate() {
         let continuity = LinkContinuity {
             prev_result: index.checked_sub(1).map(|prev| &bundle.links[prev].result),
             seen_heads: &seen_heads,
@@ -1033,14 +801,12 @@ where
             &mut ctx,
             index,
             link,
-            contract_digest,
+            link.contract.digest(),
             &continuity,
             &mut violations,
         );
         record_link_heads(index, link, &mut seen_heads, &mut violations);
     }
-
-    verify_all_splits(&bundle.splits, &contracts, &mut violations);
 
     if !violations.is_empty() {
         return Err(violations);
@@ -1049,8 +815,8 @@ where
     let chain_digest = digest_canonical(&ChainDigestPreimage {
         anchor: &bundle.anchor,
         link_proofs: bundle.links.iter().map(|link| link.proof).collect(),
-        parent_contracts: parent_digests,
-        splits: &bundle.splits,
+        parent_contracts: &[],
+        splits: &[],
         protected_paths: &bundle.protected_paths,
         protected_lists: bundle.protected_lists.keys().copied().collect(),
     })
@@ -1713,15 +1479,15 @@ impl<F: Fn(&[u8; 32], &[u8], &[u8]) -> bool> AttestationCtx<'_, F> {
             violations,
             "attestation statement exceeds canonical cap",
             |contract, handoff| {
-                encode_canonical(&AttestationStatementRef {
+                attestation_statement_bytes(&AttestationStatement {
                     contract,
                     handoff,
-                    producer: &self.link.producer,
-                    result: &self.link.result,
-                    result_merge: &self.link.result_merge,
-                    acceptance: &self.link.contract.acceptance,
+                    producer: self.link.producer.clone(),
+                    result: self.link.result.clone(),
+                    result_merge: self.link.result_merge.clone(),
+                    acceptance: self.link.contract.acceptance.clone(),
                     merkle_changes_digest: self.merkle_digest,
-                    signer,
+                    signer: signer.clone(),
                     kind,
                 })
             },
@@ -1753,13 +1519,13 @@ impl<F: Fn(&[u8; 32], &[u8], &[u8]) -> bool> AttestationCtx<'_, F> {
             violations,
             "review attestation statement exceeds canonical cap",
             |contract, handoff| {
-                encode_canonical(&ReviewAttestationStatementRef {
+                review_attestation_statement_bytes(&ReviewAttestationStatement {
                     contract,
                     handoff,
-                    producer: &self.link.producer,
-                    handoff_ref,
-                    acceptance: &self.link.contract.acceptance,
-                    reviewer,
+                    producer: self.link.producer.clone(),
+                    handoff_ref: handoff_ref.clone(),
+                    acceptance: self.link.contract.acceptance.clone(),
+                    reviewer: reviewer.clone(),
                     evidence_digest,
                 })
             },
@@ -1954,196 +1720,6 @@ pub(super) fn decode_b64u_64(raw: &str) -> Option<[u8; 64]> {
     Some(out)
 }
 
-fn contract_matches_split_edge(
-    child_digest: Sha256,
-    split_ref: &ContractSplitRef,
-    edge: &SplitEdge,
-) -> bool {
-    let Some(pos) = edge
-        .children
-        .iter()
-        .position(|child| *child == child_digest)
-    else {
-        return false;
-    };
-    split_ref.allocated_budget > 0
-        && split_ref.parent_depth == edge.parent_depth
-        && split_ref.parent_budget == edge.parent_budget
-        && edge.child_budgets.get(pos).copied() == Some(split_ref.allocated_budget)
-}
-
-fn verify_contract_split_refs(
-    contracts: &BTreeMap<Sha256, &TaskContract>,
-    split_by_parent: &BTreeMap<Sha256, &SplitEdge>,
-    mismatch_reported: &mut BTreeSet<(Sha256, Sha256)>,
-    violations: &mut Vec<ChainViolation>,
-) {
-    for (&contract_digest, &contract) in contracts {
-        let Some(split_ref) = &contract.split_from else {
-            continue;
-        };
-        let Some(edge) = split_by_parent
-            .get(&split_ref.parent_contract)
-            .filter(|edge| edge.children.contains(&contract_digest))
-        else {
-            violations.push(ChainViolation::MissingSplitProof {
-                contract: contract_digest,
-                parent_contract: split_ref.parent_contract,
-            });
-            continue;
-        };
-        if !contract_matches_split_edge(contract_digest, split_ref, edge)
-            && mismatch_reported.insert((split_ref.parent_contract, contract_digest))
-        {
-            violations.push(ChainViolation::SplitParentRefMismatch {
-                parent: split_ref.parent_contract,
-                child: contract_digest,
-            });
-        }
-    }
-}
-
-fn verify_all_splits(
-    splits: &[SplitEdge],
-    contracts: &BTreeMap<Sha256, &TaskContract>,
-    violations: &mut Vec<ChainViolation>,
-) {
-    let effective_depths = verify_split_graph(splits, violations);
-    verify_split_budgets(splits, violations);
-    let mut split_by_parent: BTreeMap<Sha256, &SplitEdge> = BTreeMap::new();
-    for edge in splits {
-        split_by_parent.entry(edge.parent_contract).or_insert(edge);
-    }
-    let mut mismatch_reported = BTreeSet::new();
-    verify_contract_split_refs(
-        contracts,
-        &split_by_parent,
-        &mut mismatch_reported,
-        violations,
-    );
-    for edge in splits {
-        let effective_depth = effective_depths
-            .get(&edge.parent_contract)
-            .copied()
-            .unwrap_or(edge.parent_depth);
-        verify_split(
-            edge,
-            effective_depth,
-            contracts,
-            &mut mismatch_reported,
-            violations,
-        );
-    }
-}
-
-fn verify_split_budgets(splits: &[SplitEdge], violations: &mut Vec<ChainViolation>) {
-    let mut child_allocs: BTreeMap<Sha256, u64> = BTreeMap::new();
-    for edge in splits {
-        if edge.child_budgets.len() != edge.children.len() {
-            violations.push(ChainViolation::SplitBudgetCountMismatch {
-                parent: edge.parent_contract,
-                children: edge.children.len(),
-                budgets: edge.child_budgets.len(),
-            });
-            continue;
-        }
-        let mut total: u64 = 0;
-        let mut overflow = false;
-        for (&child, &budget) in edge.children.iter().zip(&edge.child_budgets) {
-            if budget == 0 {
-                violations.push(ChainViolation::SplitBudgetZero {
-                    parent: edge.parent_contract,
-                    child,
-                });
-            }
-            match total.checked_add(budget) {
-                Some(sum) => total = sum,
-                None => overflow = true,
-            }
-            child_allocs.entry(child).or_insert(budget);
-        }
-        if overflow || total > edge.parent_budget {
-            violations.push(ChainViolation::SplitBudgetExceeded {
-                parent: edge.parent_contract,
-                parent_budget: edge.parent_budget,
-            });
-        }
-    }
-    for edge in splits {
-        if let Some(&allocated_budget) = child_allocs.get(&edge.parent_contract)
-            && edge.parent_budget > allocated_budget
-        {
-            violations.push(ChainViolation::SplitBudgetParentMismatch {
-                parent: edge.parent_contract,
-                declared_budget: edge.parent_budget,
-                allocated_budget,
-            });
-        }
-    }
-}
-
-fn verify_split_graph(
-    splits: &[SplitEdge],
-    violations: &mut Vec<ChainViolation>,
-) -> BTreeMap<Sha256, u8> {
-    let mut declared_depth = BTreeMap::new();
-    let mut adjacency: BTreeMap<Sha256, Vec<Sha256>> = BTreeMap::new();
-    let mut parent_of: BTreeMap<Sha256, Sha256> = BTreeMap::new();
-
-    for edge in splits {
-        if declared_depth.contains_key(&edge.parent_contract) {
-            violations.push(ChainViolation::DuplicateSplitParent {
-                parent: edge.parent_contract,
-            });
-            continue;
-        }
-        declared_depth.insert(edge.parent_contract, edge.parent_depth);
-        let mut unique_children = Vec::with_capacity(edge.children.len());
-        let mut edge_seen = BTreeSet::new();
-        for &child in &edge.children {
-            if !edge_seen.insert(child) {
-                continue;
-            }
-            unique_children.push(child);
-            match parent_of.get(&child) {
-                Some(&first_parent) if first_parent != edge.parent_contract => {
-                    violations.push(ChainViolation::SplitChildMultipleParents {
-                        child,
-                        first_parent,
-                        second_parent: edge.parent_contract,
-                    });
-                }
-                Some(_) => {}
-                None => {
-                    parent_of.insert(child, edge.parent_contract);
-                }
-            }
-        }
-        adjacency.insert(edge.parent_contract, unique_children);
-    }
-
-    for contract in find_cycles(&adjacency) {
-        violations.push(ChainViolation::SplitCycle { contract });
-    }
-
-    let mut effective_depths = BTreeMap::new();
-    for (&parent, &declared) in &declared_depth {
-        if let Some((derived, hops)) = compute_ancestor_depth(parent, &parent_of, &declared_depth) {
-            if hops > 0 && declared != derived {
-                violations.push(ChainViolation::SplitDepthMismatch {
-                    parent,
-                    declared_depth: declared,
-                    derived_depth: derived,
-                });
-            }
-            effective_depths.insert(parent, derived.max(declared));
-        } else {
-            effective_depths.insert(parent, declared);
-        }
-    }
-    effective_depths
-}
-
 pub(super) fn find_cycles<K: Ord + Copy>(adj: &BTreeMap<K, Vec<K>>) -> Vec<K> {
     let (mut st, mut rep, mut stack, mut out) =
         (BTreeMap::new(), BTreeSet::new(), Vec::new(), Vec::new());
@@ -2172,156 +1748,4 @@ pub(super) fn find_cycles<K: Ord + Copy>(adj: &BTreeMap<K, Vec<K>>) -> Vec<K> {
         }
     }
     out
-}
-
-fn compute_ancestor_depth(
-    start: Sha256,
-    parent_of: &BTreeMap<Sha256, Sha256>,
-    declared_depth: &BTreeMap<Sha256, u8>,
-) -> Option<(u8, usize)> {
-    let mut current = start;
-    let mut hops: usize = 0;
-    let mut visited = BTreeSet::from([start]);
-    while let Some(&parent) = parent_of.get(&current) {
-        if !visited.insert(parent) {
-            return None;
-        }
-        hops += 1;
-        current = parent;
-    }
-    let root_depth = declared_depth.get(&current).copied().unwrap_or(0);
-    let derived = root_depth.saturating_add(u8::try_from(hops).unwrap_or(u8::MAX));
-    Some((derived, hops))
-}
-
-fn verify_split(
-    edge: &SplitEdge,
-    effective_depth: u8,
-    contracts: &BTreeMap<Sha256, &TaskContract>,
-    mismatch_reported: &mut BTreeSet<(Sha256, Sha256)>,
-    violations: &mut Vec<ChainViolation>,
-) {
-    let Some(&parent) = contracts.get(&edge.parent_contract) else {
-        violations.push(ChainViolation::SplitParentMissing {
-            parent: edge.parent_contract,
-        });
-        return;
-    };
-
-    if edge.children.is_empty() || edge.children.len() > MAX_CHILDREN_PER_SPLIT {
-        violations.push(ChainViolation::FanOutOutOfRange {
-            parent: edge.parent_contract,
-            count: edge.children.len(),
-            min: 1,
-            max: MAX_CHILDREN_PER_SPLIT,
-        });
-    }
-    if effective_depth
-        .checked_add(1)
-        .is_none_or(|next| next > MAX_FISSION_DEPTH)
-    {
-        violations.push(ChainViolation::DepthLimitExceeded {
-            parent: edge.parent_contract,
-            parent_depth: effective_depth,
-            max_depth: MAX_FISSION_DEPTH,
-        });
-    }
-
-    let mut seen = BTreeSet::new();
-    let mut resolved: Vec<(Sha256, &TaskContract)> = Vec::with_capacity(edge.children.len());
-    for &child_digest in &edge.children {
-        if !seen.insert(child_digest) {
-            violations.push(ChainViolation::DuplicateSplitChild {
-                parent: edge.parent_contract,
-                child: child_digest,
-            });
-            continue;
-        }
-        if let Some(&child) = contracts.get(&child_digest) {
-            resolved.push((child_digest, child));
-        } else {
-            violations.push(ChainViolation::SplitChildMissing {
-                parent: edge.parent_contract,
-                child: child_digest,
-            });
-        }
-    }
-
-    verify_split_children(edge, parent, &resolved, mismatch_reported, violations);
-}
-
-fn verify_split_children(
-    edge: &SplitEdge,
-    parent: &TaskContract,
-    resolved: &[(Sha256, &TaskContract)],
-    mismatch_reported: &mut BTreeSet<(Sha256, Sha256)>,
-    violations: &mut Vec<ChainViolation>,
-) {
-    let parent_digest = edge.parent_contract;
-    for &(child_digest, child) in resolved {
-        let matches_edge = child.split_from.as_ref().is_some_and(|split_ref| {
-            split_ref.parent_contract == parent_digest
-                && contract_matches_split_edge(child_digest, split_ref, edge)
-        });
-        if !matches_edge && mismatch_reported.insert((parent_digest, child_digest)) {
-            violations.push(ChainViolation::SplitParentRefMismatch {
-                parent: parent_digest,
-                child: child_digest,
-            });
-        }
-        if child.leases.is_empty() {
-            violations.push(ChainViolation::EmptyChildScope {
-                parent: parent_digest,
-                child: child_digest,
-            });
-        }
-        for lease in &child.leases {
-            if !parent
-                .leases
-                .iter()
-                .any(|parent_lease| lease_subset_of(lease, parent_lease))
-            {
-                violations.push(ChainViolation::LeaseNotContainedByParent {
-                    parent: parent_digest,
-                    child: child_digest,
-                    lease: lease.clone(),
-                });
-            }
-        }
-        for invariant in &parent.invariants {
-            if !child.invariants.contains(invariant) {
-                violations.push(ChainViolation::InvariantWeakened {
-                    parent: parent_digest,
-                    child: child_digest,
-                    missing: *invariant,
-                });
-            }
-        }
-    }
-
-    for left_idx in 0..resolved.len() {
-        for right_idx in (left_idx + 1)..resolved.len() {
-            let (left_digest, left_contract) = resolved[left_idx];
-            let (right_digest, right_contract) = resolved[right_idx];
-            if leases_overlap_conflict(left_contract, right_contract) {
-                violations.push(ChainViolation::SiblingLeaseConflict {
-                    parent: parent_digest,
-                    left_child: left_digest,
-                    right_child: right_digest,
-                });
-            }
-        }
-    }
-    if let Some(parent_spec) = &parent.intent {
-        verify_split_intent(parent_digest, parent_spec, resolved, violations);
-    }
-}
-
-fn leases_overlap_conflict(left: &TaskContract, right: &TaskContract) -> bool {
-    left.leases.iter().any(|left_lease| {
-        right
-            .leases
-            .iter()
-            .any(|right_lease| left_lease.path.overlaps(&right_lease.path))
-    })
 }

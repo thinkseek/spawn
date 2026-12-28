@@ -53,7 +53,6 @@ pub(crate) const USAGE: &str = "usage:
   spawn task diff <id> [--stat]
   spawn task land <id> [--ff-only | --squash] [--dry-run] [--json]
   spawn task contract <id> [--contract-file <path>] [--cas-dir <dir>]
-  spawn task split <parent-task-id> --split-file <path> [--parent-budget <u64>] [--cas-dir <dir>]
   spawn resident propose --name <name> --charter <text> [--pool <pool>]
   spawn resident approve --name <name>
   spawn resident retire --name <name>";
@@ -1222,7 +1221,6 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             "diff" => return task_diff_cmd(tail),
             "land" => return task_land_cmd(tail),
             "contract" => return crate::coord_cli::task_contract_command(tail),
-            "split" => return crate::coord_cli::task_split_command(tail),
             "remote" => return task_remote_cmd(tail),
             _ => {}
         }

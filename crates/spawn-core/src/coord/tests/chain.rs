@@ -5,16 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::samples::{lease, path, sha, text};
-use crate::coord::fission::MAX_CHILDREN_PER_SPLIT;
 use crate::coord::{
     Acceptance, Artifact, AttestationKind, AttestationStatement, BaseRef, Blocker, Canonical,
     ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, ContextRef,
-    ContractSplitRef, FileLockLease, FileMode, HandoffPacket, Invariant, LeaseMode, LeasePath,
-    MergeCandidateBinding, MerkleFileChange, NonEmpty, Outcome, PrincipalRole, ProductionSource,
-    ProofInputs, RepoPath, ResultMerge, ReviewAttestationStatement, Sha256, SplitEdge,
-    TaskContract, Text, TrustPolicy, attestation_statement_bytes, compute_proof_digest,
-    find_test_env_in_production, is_documentation_path, merkle_changes_digest,
-    review_attestation_statement_bytes, verify_chain,
+    FileLockLease, FileMode, HandoffPacket, Invariant, LeaseMode, LeasePath, MergeCandidateBinding,
+    MerkleFileChange, NonEmpty, Outcome, PrincipalRole, ProductionSource, ProofInputs, RepoPath,
+    ResultMerge, ReviewAttestationStatement, Sha256, TaskContract, Text, TrustPolicy,
+    attestation_statement_bytes, compute_proof_digest, find_test_env_in_production,
+    is_documentation_path, merkle_changes_digest, review_attestation_statement_bytes, verify_chain,
 };
 use crate::id::CommitId;
 
@@ -82,8 +80,6 @@ fn bundle_of(anchor: BaseRef, links: Vec<ChainLink>) -> ChainBundle {
     ChainBundle {
         anchor,
         links: NonEmpty::new(links).expect("non-empty links"),
-        parent_contracts: Vec::new(),
-        splits: Vec::new(),
         protected_paths: Vec::new(),
         protected_lists: BTreeMap::from([(protected_list_sha(), PROTECTED_LIST_TEXT.to_string())]),
     }
@@ -94,38 +90,6 @@ fn with_link(base: &ChainBundle, link: ChainLink) -> ChainBundle {
         links: NonEmpty::new(vec![link]).expect("non-empty"),
         ..base.clone()
     }
-}
-
-fn with_splits(
-    base: &ChainBundle,
-    parents: Vec<TaskContract>,
-    splits: Vec<SplitEdge>,
-) -> ChainBundle {
-    ChainBundle {
-        parent_contracts: parents,
-        splits,
-        ..base.clone()
-    }
-}
-
-fn split_edge(
-    parent_contract: Sha256,
-    parent_depth: u8,
-    parent_budget: u64,
-    children: Vec<Sha256>,
-    child_budgets: Vec<u64>,
-) -> SplitEdge {
-    SplitEdge {
-        parent_contract,
-        parent_depth,
-        parent_budget,
-        children,
-        child_budgets,
-    }
-}
-
-fn single_child_split(parent_contract: Sha256, parent_depth: u8, child: Sha256) -> SplitEdge {
-    split_edge(parent_contract, parent_depth, 100, vec![child], vec![100])
 }
 
 fn merged_binding(
@@ -306,22 +270,6 @@ fn scoped_dir(task: i64, base: BaseRef, rel: &str) -> TaskContract {
         full_invariants(),
         check_acc("tests"),
     )
-}
-
-fn with_split_ref(
-    mut contract: TaskContract,
-    parent_contract: Sha256,
-    parent_depth: u8,
-    parent_budget: u64,
-    allocated_budget: u64,
-) -> TaskContract {
-    contract.split_from = Some(ContractSplitRef {
-        parent_contract,
-        parent_depth,
-        parent_budget,
-        allocated_budget,
-    });
-    contract
 }
 
 struct SealParams<'a> {
@@ -672,7 +620,7 @@ fn single_leaf_bundle() -> ChainBundle {
 }
 
 #[test]
-fn valid_single_leaf_and_split_chain_verify_and_are_idempotent() {
+fn valid_single_leaf_and_multi_link_chain_verify_and_are_idempotent() {
     let leaf = single_leaf_bundle();
     let r1 = check(&leaf).expect("single leaf verifies");
     assert_eq!(r1, check(&leaf).expect("repeated check is idempotent"));
@@ -699,41 +647,6 @@ fn valid_single_leaf_and_split_chain_verify_and_are_idempotent() {
     );
     assert!(check(&bundle_of(anchor_rev, vec![rev_link])).is_ok());
 
-    let (split_bundle, expected_head) = build_three_child_split_bundle();
-    let receipt_a = check(&split_bundle).expect("3-child split verifies");
-    assert_eq!(
-        receipt_a,
-        check(&split_bundle).expect("repeated split matches")
-    );
-    assert_eq!((receipt_a.link_count, receipt_a.head), (3, expected_head));
-}
-
-fn split_child_contract(
-    task: i64,
-    base: BaseRef,
-    goal: &str,
-    lease_path: LeasePath,
-    accept: Acceptance,
-    parent_digest: Sha256,
-    allocated_budget: u64,
-) -> TaskContract {
-    with_split_ref(
-        make_contract(
-            task,
-            base,
-            goal,
-            BTreeSet::from([lease(lease_path, LeaseMode::Exclusive)]),
-            full_invariants(),
-            vec![accept],
-        ),
-        parent_digest,
-        0,
-        100,
-        allocated_budget,
-    )
-}
-
-fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
     let [s0, s1, s2, s3] = ["aa", "bb", "cc", "dd"]
         .into_iter()
         .enumerate()
@@ -741,70 +654,37 @@ fn build_three_child_split_bundle() -> (ChainBundle, BaseRef) {
         .collect::<Vec<_>>()
         .try_into()
         .expect("4 refs");
-    let parent = make_contract(
-        200,
-        s0.clone(),
-        "Implement verify-chain end to end",
-        dir_lease("crates/spawn-core/src/coord"),
-        full_invariants(),
-        vec![Acceptance::Scenario {
-            name: text("check-tests"),
-        }],
-    );
-    let parent_digest = digest(&parent);
     let c3_path = "crates/spawn-core/src/coord/tests/chain.rs";
-    let child1 = split_child_contract(
-        201,
+    let mut multi = bundle_of(
         s0.clone(),
-        "Core verifier",
-        LeasePath::File(path(CHAIN_RS)),
-        Acceptance::Check {
-            name: text("clippy"),
-        },
-        parent_digest,
-        40,
-    );
-    let child2 = split_child_contract(
-        202,
-        s1.clone(),
-        "Wire exports",
-        LeasePath::File(path(MOD_RS)),
-        Acceptance::Check {
-            name: text("clippy"),
-        },
-        parent_digest,
-        30,
-    );
-    let child3 = split_child_contract(
-        203,
-        s2.clone(),
-        "Unit tests",
-        LeasePath::Dir(path("crates/spawn-core/src/coord/tests")),
-        Acceptance::Test {
-            name: text("coord::tests::chain"),
-        },
-        parent_digest,
-        30,
-    );
-    let child_digests = vec![digest(&child1), digest(&child2), digest(&child3)];
-    let mut bundle = bundle_of(
-        s0,
         vec![
-            gated_code_link(child1, s1, CHAIN_RS, "resident-a", "c1"),
-            gated_code_link(child2, s2, MOD_RS, "ephemeral-b", "c2"),
-            gated_code_link(child3, s3.clone(), c3_path, "resident-c", "c3"),
+            gated_code_link(
+                scoped_file(201, s0, CHAIN_RS),
+                s1.clone(),
+                CHAIN_RS,
+                "resident-a",
+                "c1",
+            ),
+            gated_code_link(
+                scoped_file(202, s1, MOD_RS),
+                s2.clone(),
+                MOD_RS,
+                "ephemeral-b",
+                "c2",
+            ),
+            gated_code_link(
+                scoped_file(203, s2, c3_path),
+                s3.clone(),
+                c3_path,
+                "resident-c",
+                "c3",
+            ),
         ],
     );
-    bundle.parent_contracts = vec![parent];
-    bundle.splits = vec![split_edge(
-        parent_digest,
-        0,
-        100,
-        child_digests,
-        vec![40, 30, 30],
-    )];
-    bundle.protected_paths = vec![path(GATE_SH)];
-    (bundle, s3)
+    multi.protected_paths = vec![path(GATE_SH)];
+    let receipt_a = check(&multi).expect("3-link chain verifies");
+    assert_eq!(receipt_a, check(&multi).expect("repeated chain matches"));
+    assert_eq!((receipt_a.link_count, receipt_a.head), (3, s3));
 }
 
 #[test]
@@ -844,47 +724,8 @@ fn adversarial_1_broken_chain_and_skipped_base_refused() {
     );
 }
 
-fn assert_fanout_and_depth_refused() {
-    let mut s = single_leaf_bundle();
-    let parent = scoped_dir(300, s.anchor.clone(), "crates/spawn-core/src");
-    let parent_digest = digest(&parent);
-    let children: Vec<_> = (0..=MAX_CHILDREN_PER_SPLIT)
-        .map(|i| {
-            let id = 301 + i64::try_from(i).expect("small index");
-            scoped_file(
-                id,
-                s.anchor.clone(),
-                &format!("crates/spawn-core/src/f_{i}.rs"),
-            )
-        })
-        .collect();
-    let child_digests = children.iter().map(digest).collect();
-    s.parent_contracts.push(parent);
-    s.parent_contracts.extend(children);
-    s.splits
-        .push(split_edge(parent_digest, 2, 50, child_digests, vec![10; 5]));
-    expect_errs(
-        &s,
-        &[
-            ChainViolation::FanOutOutOfRange {
-                parent: parent_digest,
-                count: 5,
-                min: 1,
-                max: 4,
-            },
-            ChainViolation::DepthLimitExceeded {
-                parent: parent_digest,
-                parent_depth: 2,
-                max_depth: 2,
-            },
-        ],
-    );
-}
-
 #[test]
-fn adversarial_2_fanout_scope_and_sibling_conflicts_refused() {
-    assert_fanout_and_depth_refused();
-
+fn adversarial_2_out_of_scope_and_protected_path_refused() {
     let (anchor, res) = (num_ref(0x10, "a"), num_ref(0x11, "b"));
     let changes = vec![
         modified_change(CHAIN_RS, SAMPLE_PROD_CODE),
@@ -923,68 +764,6 @@ fn adversarial_2_fanout_scope_and_sibling_conflicts_refused() {
                 path: path(GATE_SH),
             },
         ],
-    );
-
-    let base = single_leaf_bundle();
-    let root = scoped_dir(320, base.anchor.clone(), "crates/spawn-core/src");
-    let shared_sib = |id, name| {
-        make_contract(
-            id,
-            base.anchor.clone(),
-            name,
-            BTreeSet::from([lease(LeasePath::File(path(CHAIN_RS)), LeaseMode::Shared)]),
-            full_invariants(),
-            check_acc("tests"),
-        )
-    };
-    let (sib_a, sib_b) = (shared_sib(321, "Sib A"), shared_sib(322, "Sib B"));
-    let (root_d, d_a, d_b) = (digest(&root), digest(&sib_a), digest(&sib_b));
-    let conflict = with_splits(
-        &base,
-        vec![root, sib_a, sib_b],
-        vec![split_edge(root_d, 0, 20, vec![d_a, d_b], vec![10, 10])],
-    );
-    expect_errs(
-        &conflict,
-        &[ChainViolation::SiblingLeaseConflict {
-            parent: root_d,
-            left_child: d_a,
-            right_child: d_b,
-        }],
-    );
-}
-
-#[test]
-fn adversarial_3_child_drops_parent_invariant_refused() {
-    let (anchor, res) = (num_ref(0x20, "a"), num_ref(0x21, "b"));
-    let parent = scoped_dir(400, anchor.clone(), "crates/spawn-core/src/coord");
-    let parent_d = digest(&parent);
-    let mut weakened = full_invariants();
-    weakened.remove(&(Invariant::NoBuildTimeCode {}));
-    let child = make_contract(
-        401,
-        anchor.clone(),
-        "Child drops NoBuildTimeCode",
-        file_lease(CHAIN_RS),
-        weakened,
-        check_acc("tests"),
-    );
-    let child_d = digest(&child);
-    let bundle = with_splits(
-        &bundle_of(
-            anchor,
-            vec![gated_code_link(child, res, CHAIN_RS, "worker", "401")],
-        ),
-        vec![parent],
-        vec![split_edge(parent_d, 0, 10, vec![child_d], vec![10])],
-    );
-    expect_errs(
-        &bundle,
-        &[ChainViolation::InvariantWeakened {
-            parent: parent_d,
-            child: child_d,
-            missing: Invariant::NoBuildTimeCode {},
-        }],
     );
 }
 
@@ -1135,186 +914,6 @@ mod tests {\n\
         )],
     );
     assert!(check(&clean_bundle).is_ok());
-}
-
-#[test]
-fn split_graph_integrity_refuses_cycles_multi_parent_dup_edges_budgets_and_depth_lies() {
-    assert_split_cycle_and_self_loop_refused();
-    assert_shared_child_and_duplicate_parent_refused();
-    assert_depth_lie_refused_while_two_level_tree_passes();
-    assert_split_budgets_enforced();
-}
-
-fn assert_split_cycle_and_self_loop_refused() {
-    let base = single_leaf_bundle();
-    let p = scoped_dir(701, base.anchor.clone(), "crates/spawn-core/src");
-    let c = scoped_dir(702, base.anchor.clone(), "crates/spawn-core/src");
-    let (p_d, c_d) = (digest(&p), digest(&c));
-    let mut bundle = with_splits(
-        &base,
-        vec![p, c],
-        vec![
-            split_edge(p_d, 0, 10, vec![c_d], vec![10]),
-            split_edge(c_d, 1, 10, vec![p_d], vec![10]),
-        ],
-    );
-    let cycle_errs = check(&bundle).expect_err("2-node split cycle fails");
-    assert!(
-        cycle_errs
-            .iter()
-            .any(|e| matches!(e, ChainViolation::SplitCycle { .. }))
-    );
-
-    bundle.splits = vec![split_edge(p_d, 0, 10, vec![p_d], vec![10])];
-    expect_errs(&bundle, &[ChainViolation::SplitCycle { contract: p_d }]);
-}
-
-fn assert_shared_child_and_duplicate_parent_refused() {
-    let base = single_leaf_bundle();
-    let p1 = scoped_dir(710, base.anchor.clone(), "crates/spawn-core/src");
-    let p2 = scoped_dir(711, base.anchor.clone(), "crates/spawn-core/src/coord");
-    let (p1_d, p2_d, c_d) = (digest(&p1), digest(&p2), digest(&base.links[0].contract));
-
-    let shared_child = with_splits(
-        &base,
-        vec![p1.clone(), p2],
-        vec![
-            split_edge(p1_d, 0, 10, vec![c_d], vec![10]),
-            split_edge(p2_d, 0, 10, vec![c_d], vec![10]),
-        ],
-    );
-    expect_errs(
-        &shared_child,
-        &[ChainViolation::SplitChildMultipleParents {
-            child: c_d,
-            first_parent: p1_d,
-            second_parent: p2_d,
-        }],
-    );
-
-    let children: Vec<_> = (0_i64..6)
-        .map(|i| {
-            scoped_file(
-                720 + i,
-                base.anchor.clone(),
-                &format!("crates/spawn-core/src/part_{i}.rs"),
-            )
-        })
-        .collect();
-    let digests: Vec<_> = children.iter().map(digest).collect();
-    let mut parents = vec![p1];
-    parents.extend(children);
-    let dup_parent = with_splits(
-        &base,
-        parents,
-        vec![
-            split_edge(p1_d, 0, 30, digests[..3].to_vec(), vec![10, 10, 10]),
-            split_edge(p1_d, 0, 30, digests[3..].to_vec(), vec![10, 10, 10]),
-        ],
-    );
-    expect_errs(
-        &dup_parent,
-        &[ChainViolation::DuplicateSplitParent { parent: p1_d }],
-    );
-}
-
-fn assert_depth_lie_refused_while_two_level_tree_passes() {
-    let base = single_leaf_bundle();
-    let p0 = scoped_dir(730, base.anchor.clone(), "crates/spawn-core");
-    let c1 = scoped_dir(731, base.anchor.clone(), "crates/spawn-core/src");
-    let c2 = scoped_dir(732, base.anchor.clone(), "crates/spawn-core/src/coord");
-    let c3 = base.links[0].contract.clone();
-    let (p0_d, c1_d, c2_d, c3_d) = (digest(&p0), digest(&c1), digest(&c2), digest(&c3));
-
-    let dishonest = with_splits(
-        &base,
-        vec![p0.clone(), c1.clone(), c2],
-        vec![
-            single_child_split(p0_d, 0, c1_d),
-            single_child_split(c1_d, 0, c2_d),
-            single_child_split(c2_d, 0, c3_d),
-        ],
-    );
-    expect_errs(
-        &dishonest,
-        &[
-            ChainViolation::SplitDepthMismatch {
-                parent: c1_d,
-                declared_depth: 0,
-                derived_depth: 1,
-            },
-            ChainViolation::DepthLimitExceeded {
-                parent: c2_d,
-                parent_depth: 2,
-                max_depth: 2,
-            },
-        ],
-    );
-
-    let honest_c1 = with_split_ref(c1, p0_d, 0, 100, 100);
-    let honest_c1_d = digest(&honest_c1);
-    let honest_c3 = with_split_ref(c3, honest_c1_d, 1, 100, 100);
-    let honest_c3_d = digest(&honest_c3);
-    let mut params = SealParams::from_link(&base.links[0], ResultMerge::Direct {});
-    params.contract = honest_c3;
-    let honest = with_splits(
-        &with_link(&base, seal_with_gate(params, GATE, "honest-c3")),
-        vec![p0, honest_c1],
-        vec![
-            single_child_split(p0_d, 0, honest_c1_d),
-            single_child_split(honest_c1_d, 1, honest_c3_d),
-        ],
-    );
-    assert!(check(&honest).is_ok());
-}
-
-fn assert_split_budgets_enforced() {
-    let base = single_leaf_bundle();
-    let p0 = scoped_dir(740, base.anchor.clone(), "crates/spawn-core");
-    let c1 = scoped_dir(741, base.anchor.clone(), "crates/spawn-core/src");
-    let (leaf_d, p0_d, c1_d) = (digest(&base.links[0].contract), digest(&p0), digest(&c1));
-
-    let exceeded = with_splits(
-        &base,
-        vec![p0.clone(), c1.clone()],
-        vec![
-            split_edge(p0_d, 0, 50, vec![c1_d], vec![20]),
-            split_edge(c1_d, 1, 25, vec![leaf_d], vec![30]),
-        ],
-    );
-    expect_errs(
-        &exceeded,
-        &[
-            ChainViolation::SplitBudgetExceeded {
-                parent: c1_d,
-                parent_budget: 25,
-            },
-            ChainViolation::SplitBudgetParentMismatch {
-                parent: c1_d,
-                declared_budget: 25,
-                allocated_budget: 20,
-            },
-        ],
-    );
-
-    let overflow_zero = with_splits(
-        &base,
-        vec![p0, c1],
-        vec![split_edge(
-            p0_d,
-            0,
-            u64::MAX,
-            vec![c1_d, leaf_d],
-            vec![u64::MAX, 1],
-        )],
-    );
-    expect_errs(
-        &overflow_zero,
-        &[ChainViolation::SplitBudgetExceeded {
-            parent: p0_d,
-            parent_budget: u64::MAX,
-        }],
-    );
 }
 
 #[test]
@@ -1887,45 +1486,6 @@ fn snapshot_equivocation_across_links_and_handoff_is_refused() {
             commit: commit(&base_commit),
             first_snapshot: sha("snap-a"),
             second_snapshot: sha("snap-b"),
-        }],
-    );
-}
-
-#[test]
-fn split_from_missing_proof_and_ref_mismatch_are_refused() {
-    let mut bundle = single_leaf_bundle();
-    let parent_digest = sha("fake-parent-contract");
-    let forged_child = with_split_ref(bundle.links[0].contract.clone(), parent_digest, 0, 50, 25);
-    let forged_digest = digest(&forged_child);
-    let mut params = SealParams::from_link(&bundle.links[0], ResultMerge::Direct {});
-    params.contract = forged_child;
-    bundle.links = NonEmpty::new(vec![seal_with_gate(params, GATE, "leaf-101")]).expect("1");
-    expect_errs(
-        &bundle,
-        &[ChainViolation::MissingSplitProof {
-            contract: forged_digest,
-            parent_contract: parent_digest,
-        }],
-    );
-
-    let parent = scoped_dir(903, bundle.anchor.clone(), "crates/spawn-core/src/coord");
-    let real_parent_d = digest(&parent);
-    let mismatch = with_splits(
-        &bundle,
-        vec![parent],
-        vec![split_edge(
-            real_parent_d,
-            0,
-            50,
-            vec![forged_digest],
-            vec![25],
-        )],
-    );
-    expect_errs(
-        &mismatch,
-        &[ChainViolation::SplitParentRefMismatch {
-            parent: real_parent_d,
-            child: forged_digest,
         }],
     );
 }

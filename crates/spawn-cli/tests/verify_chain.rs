@@ -160,8 +160,6 @@ fn build_signed_bundle(
     let bundle = ChainBundle {
         anchor: base,
         links: NonEmpty::new(vec![link.clone()]).unwrap(),
-        parent_contracts: vec![],
-        splits: vec![],
         protected_paths: vec![],
         protected_lists: BTreeMap::new(),
     };
