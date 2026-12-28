@@ -21,7 +21,7 @@ export interface AgentPresence {
 
 export interface AgentPresenceInput {
   bucket?: "attention" | "working" | "queued" | "idle" | "unknown" | "error";
-  guardianStatus?: "running" | "idle" | "recovering" | "offline";
+  guardianStatus?: "running" | "idle" | "attention" | "recovering" | "offline";
   summoning?: boolean;
   nodeOnline?: boolean;
   liveAddress?: string | null;
@@ -64,6 +64,26 @@ const BOILERPLATE_PATTERNS: readonly RegExp[] = [
   /\bclaude\s+update\b/i,
   /\bwhat's\s+new\b/i,
   /\brelease\s+notes\b/i,
+  /\bsyntax\s+theme:/i,
+];
+
+const API_ERROR_PATTERNS: readonly RegExp[] = [
+  /\bapi\s+error\b/i,
+  /\brequest\s+rejected\s*\((?:429|502|503|504|529)\)/i,
+  /(?:\bapi\s+error\b|\brequest\s+rejected\b|\bhttp\s+429\b|\bstatus\s+429\b|\(429\)|\b429\s+too\s+many\b|\bquota_exhausted\b|\brate_limit\b).*(?:upstream\s+account\s+quota|quota\s+usage\s+limit)/i,
+  /(?:upstream\s+account\s+quota|quota\s+usage\s+limit).*(?:\bapi\s+error\b|\brequest\s+rejected\b|\bhttp\s+429\b|\bstatus\s+429\b|\(429\)|\b429\s+too\s+many\b|\bquota_exhausted\b|\brate_limit\b)/i,
+  /\bquota[_\s]+exhausted\b/i,
+  /\brate\s+limit\s+exceeded\b/i,
+  /\bno\s+eligible\s+upstream\s+account\b/i,
+];
+
+const CLI_MODAL_PATTERNS: readonly RegExp[] = [
+  /\benter\s+continue\b.*\besc\s+skip\b/i,
+  /\bsyntax\s+theme:/i,
+  /\bchoose\s+the\s+text\s+style\b/i,
+  /\bupdate\s+available\b.*(?:update\s+now|\bskip\b)/i,
+  /\byes,\s*i\s+trust\s+this\s+folder\b/i,
+  /\bmake\s+auto\s+mode\s+your\s+default\b/i,
 ];
 
 const ROUTINE_OPS_PATTERNS: readonly RegExp[] = [
@@ -398,6 +418,20 @@ function findAttentionLine(candidates: readonly string[]): string | null {
   return null;
 }
 
+function findPatternLine(
+  candidates: readonly string[],
+  patterns: readonly RegExp[],
+): string | null {
+  for (const raw of candidates) {
+    const cleaned = stripClaudePrefix(raw);
+    if (!cleaned || DURATION_ONLY_RE.test(cleaned)) continue;
+    if (patterns.some((re) => re.test(cleaned))) {
+      return truncateText(cleaned, 72);
+    }
+  }
+  return null;
+}
+
 export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): AgentPresence {
   const isGuardian = input.role === "guardian" || input.guardianStatus !== undefined;
   const rawActivity = input.activity?.trim() ?? "";
@@ -474,12 +508,32 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
         tr(locale, "任务已入队，等待执行槽位", "Queued and waiting for an execution slot"),
     };
   }
+  const rawNewestFirst = [
+    ...(rawActivity ? [stripDecor(rawActivity)] : []),
+    ...[...(input.screenPreview ?? [])].reverse().map((line) => stripDecor(line)),
+  ].filter(Boolean);
+  const apiErrorLine = findPatternLine(rawNewestFirst, API_ERROR_PATTERNS);
+  if (apiErrorLine !== null) {
+    return {
+      kind: "attention",
+      verb: tr(locale, "API 故障", "API Error"),
+      detail: apiErrorLine,
+    };
+  }
+  const cliModalLine = findPatternLine(rawNewestFirst, CLI_MODAL_PATTERNS);
+  if (cliModalLine !== null) {
+    return {
+      kind: "attention",
+      verb: tr(locale, "等待终端确认", "Terminal Prompt"),
+      detail: cliModalLine,
+    };
+  }
   const newestFirstCandidates = [
     ...(cleanActivity ? [cleanActivity] : []),
     ...[...meaningfulPreview].reverse(),
   ];
   const permissionLine = findAttentionLine(newestFirstCandidates);
-  if (input.bucket === "attention" || permissionLine !== null) {
+  if (input.bucket === "attention" || input.guardianStatus === "attention" || permissionLine !== null) {
     const detail =
       permissionLine ||
       cleanActivitySummary ||

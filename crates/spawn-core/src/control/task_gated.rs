@@ -29,6 +29,7 @@ record_struct! {
         opt log: String,
         opt metric: String,
         opt note: String,
+        opt reason: String,
         opt refusal_kind: String,
         opt judging: String,
         opt evidence: String,

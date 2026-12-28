@@ -48,7 +48,7 @@ const DOWN_CAUSES = ["unreachable", "no_session", "ended"] as const;
 const NODE_KINDS = ["control_plane", "worker"] as const;
 const NODE_STATES = ["live", "degraded", "lost"] as const;
 const MISSING_REASONS = ["no_session", "ended", "unreachable"] as const;
-const ASKS = ["permission", "question", "end_stalled"] as const;
+const ASKS = ["permission", "question", "end_stalled", "blocked"] as const;
 const NOTE_STANDINGS = ["current", "earlier", "settled"] as const;
 const ALWAYS_ON_ROLES = ["supervisor", "resident"] as const;
 const BUCKETS = ["running", "queued", "waiting_human", "idle", "unreachable"] as const;
@@ -814,6 +814,8 @@ export function supervisorLine(state: SupervisorState, locale: Locale, now: numb
         return t("等你批准一个权限确认", "Waiting for you to approve a permission prompt");
       if (state.reason_code === "end_stalled")
         return t("退出一直失败，需要你处理", "Its end keeps failing: settle it");
+      if (state.reason_code === "blocked")
+        return state.question ?? t("遇到接口故障或交互确认，已暂停等待处理", "Blocked on an API error or interactive prompt");
       return state.question === null
         ? t("它向你提了一个问题", "It asked you a question")
         : t(`向你提问：${state.question}`, `Asks you: ${state.question}`);
@@ -969,7 +971,9 @@ export function subjectWords(
           ? t("等你批准一个权限确认", "Waiting for you to approve a permission prompt")
           : s.ask === "end_stalled"
             ? t("退出一直失败，需要你处理", "Its end keeps failing: settle it")
-            : (s.text ??
+            : s.ask === "blocked"
+              ? (s.text ?? t("遇到接口故障或交互确认，已暂停等待处理", "Blocked on an API error or interactive prompt"))
+              : (s.text ??
               (s.ask === null && s.label.trim()
                 ? labelWords(s.label, locale)
                 : t("它在等你回复", "It waits for your reply")));

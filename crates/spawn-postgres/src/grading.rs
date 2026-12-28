@@ -66,19 +66,29 @@ with ev as (
         and e.recorded_at_ms >= $1 and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
         and (e.kind -> 'detail' -> 'record' ->> 'verdict') = v.verdict
         and (v.verdict <> 'rejected' or e.kind -> 'detail' -> 'record' ->> 'refusal_kind' = 'landing_infra'
-             or ltrim(coalesce(nullif(e.kind -> 'detail' -> 'record' ->> 'reason', ''), e.kind -> 'detail' -> 'record' ->> 'note', '')) like 'verify_chain refused%'
-             or ltrim(coalesce(nullif(e.kind -> 'detail' -> 'record' ->> 'reason', ''), e.kind -> 'detail' -> 'record' ->> 'note', '')) like 'graft quarantine rejected%')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'verify_chain refused')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'verify_chain: ')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'graft quarantine rejected')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'base does not build')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'verify_chain refused')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'verify_chain: ')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'graft quarantine rejected')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'base does not build'))
       offset 0) e
   union all
   select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
     from spawn_events e
    where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms >= $1
      and (((e.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed'
-           and (e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb)
+           and coalesce(e.kind -> 'detail' -> 'record' ->> 'accepted', '') <> 'true'
+           and ((e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb
+                or ((e.kind -> 'detail' -> 'record' ->> 'quality') is null
+                    and e.kind -> 'detail' -> 'record' ->> 'by' = 'remote-report-refused')))
           or (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'))
 select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
        e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
        (e.r ->> 'quality')::boolean as quality, e.r ->> 'refusal_kind' as refusal_kind,
+       e.r ->> 'reason' as reason, e.r ->> 'note' as note, e.r ->> 'by' as review_by,
        case e.r ->> 'type'
          when 'task.gated' then coalesce(
            case when jsonb_typeof(e.r -> 'gate_ms') = 'number' and (e.r ->> 'gate_ms')::numeric >= 0 then (e.r ->> 'gate_ms')::numeric::bigint end,
@@ -286,18 +296,25 @@ impl PostgresStore {
                 let verdict: Option<String> = row.get("verdict");
                 let quality: Option<bool> = row.get("quality");
                 let refusal_kind: Option<String> = row.get("refusal_kind");
+                let reason: Option<String> = row.get("reason");
+                let note: Option<String> = row.get("note");
+                let review_by: Option<String> = row.get("review_by");
                 let sample: Option<String> = row.get("sample");
                 let failure = match source.as_str() {
                     "task.gated" => verdict.as_deref().and_then(|v| {
-                        AttemptFailureKind::of_gate_event(
+                        AttemptFailureKind::of_gate_event_with_note(
                             v,
                             refusal_kind.as_deref(),
-                            sample.as_deref(),
+                            reason.as_deref(),
+                            note.as_deref(),
                         )
                     }),
-                    "task.reviewed" => quality.and_then(|q| {
-                        AttemptFailureKind::of_review(false, Some(q), refusal_kind.as_deref())
-                    }),
+                    "task.reviewed" => AttemptFailureKind::of_review_by(
+                        false,
+                        quality,
+                        refusal_kind.as_deref(),
+                        review_by.as_deref(),
+                    ),
                     "task.drifted" => Some(AttemptFailureKind::SystemFriction {
                         bucket: FrictionBucket::DriftAndStall {},
                     }),

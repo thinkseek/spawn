@@ -1611,3 +1611,184 @@ fn friction_buckets_and_of_gate_event_semantics() {
     assert_eq!(ep.rework, 1);
     assert_eq!(ep.quality_rejections, 0);
 }
+
+#[test]
+fn replay_preserves_first_delivery_and_excludes_non_quality_refusals() {
+    use serde_json::{Value, json};
+    use spawn_core::control::{ControlRecord, TaskEpisode, replay_task_episodes};
+
+    let rec = |seq: i64, at_ms: i64, v: Value| {
+        (
+            seq,
+            at_ms,
+            serde_json::from_value::<ControlRecord>(v).expect("record"),
+        )
+    };
+    let assign = |seq: i64, id: i64| {
+        rec(
+            seq,
+            1_000,
+            json!({"type": "task.assigned", "id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a", "session_id": "s", "brief": "b"}),
+        )
+    };
+    let stream = vec![
+        rec(
+            1,
+            1_000,
+            json!({"type": "mission.added", "id": 1, "text": "m", "origin": "human"}),
+        ),
+        assign(2, 10),
+        rec(
+            3,
+            2_000,
+            json!({"type": "task.delivered", "id": 10, "command_id": 1}),
+        ),
+        rec(
+            4,
+            3_000,
+            json!({"type": "task.reviewed", "id": 10, "accepted": false, "revision": 0, "by": "remote-report-refused", "note": "handoff too large"}),
+        ),
+        rec(
+            5,
+            4_000,
+            json!({"type": "task.delivered", "id": 10, "command_id": 2}),
+        ),
+        rec(
+            6,
+            5_000,
+            json!({"type": "task.reviewed", "id": 10, "accepted": false, "revision": 1, "by": "owner", "note": "fix logic"}),
+        ),
+        rec(
+            7,
+            6_000,
+            json!({"type": "task.reviewed", "id": 10, "accepted": false, "revision": 2, "by": "remote-report-refused", "quality": true, "note": "explicit quality"}),
+        ),
+        assign(8, 11),
+        rec(
+            9,
+            7_000,
+            json!({"type": "task.gated", "id": 11, "verdict": "rejected", "revision": 0, "reason": "base does not build"}),
+        ),
+        rec(
+            10,
+            8_000,
+            json!({"type": "task.gated", "id": 11, "verdict": "rejected", "revision": 1, "note": "verify_chain refused task #11: untrusted_verifier_digest"}),
+        ),
+        rec(
+            11,
+            9_000,
+            json!({"type": "task.gated", "id": 11, "verdict": "rejected", "revision": 2, "reason": "verify_chain: untrusted_verifier_digest"}),
+        ),
+        rec(
+            12,
+            10_000,
+            json!({"type": "task.gated", "id": 11, "verdict": "rejected", "revision": 3, "note": "graft quarantine rejected: policy"}),
+        ),
+        rec(
+            13,
+            11_000,
+            json!({"type": "task.gated", "id": 11, "verdict": "rejected", "revision": 4, "reason": "cargo test failed"}),
+        ),
+    ];
+    let eps = replay_task_episodes(&stream);
+    let ep10 = eps.iter().find(|e| e.task_id == 10).unwrap();
+    assert_eq!(ep10.first_delivered_at_ms, Some(2_000));
+    assert_eq!(ep10.delivered_at_ms, Some(4_000));
+    assert_eq!(ep10.first_delivered_at_ms(), Some(2_000));
+    assert_eq!(ep10.rework, 3);
+    assert_eq!(ep10.quality_rejections, 2);
+
+    // Checkpoint JSON serialized before first_delivered_at_ms falls back to earliest TaskDelivered stage.
+    let mut legacy_json = serde_json::to_value(ep10).unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("first_delivered_at_ms");
+    let legacy_ep: TaskEpisode = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(legacy_ep.first_delivered_at_ms, None);
+    assert_eq!(legacy_ep.first_delivered_at_ms(), Some(2_000));
+
+    let ep11 = eps.iter().find(|e| e.task_id == 11).unwrap();
+    assert_eq!(ep11.rework, 5);
+    assert_eq!(ep11.quality_rejections, 1);
+}
+
+#[test]
+fn verify_chain_module_path_is_not_treated_as_infra() {
+    use spawn_core::control::is_gate_infra_refusal;
+    assert!(!is_gate_infra_refusal(
+        None,
+        Some("verify_chain::tests::foo failed"),
+        None
+    ));
+    assert!(is_gate_infra_refusal(
+        None,
+        Some("\tverify_chain: untrusted_verifier_digest"),
+        None
+    ));
+}
+
+#[test]
+fn of_gate_event_with_note_and_of_review_by_semantics() {
+    use spawn_core::grading::{AttemptFailureKind, FrictionBucket};
+
+    let lease = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::LeaseOrPatchCap {},
+    });
+    let handoff = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::HandoffSchemaReject {},
+    });
+    let safety = Some(AttemptFailureKind::SystemFriction {
+        bucket: FrictionBucket::PromptSafetyTrip {},
+    });
+    let quality = Some(AttemptFailureKind::AgentQuality {});
+
+    assert_eq!(
+        AttemptFailureKind::of_gate_event_with_note(
+            "rejected",
+            None,
+            Some("gate stopped"),
+            Some("  \tbase does not build"),
+        ),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event_with_note(
+            "rejected",
+            None,
+            Some("gate stopped"),
+            Some("verify_chain: untrusted_verifier_digest"),
+        ),
+        lease
+    );
+    assert_eq!(
+        AttemptFailureKind::of_gate_event_with_note(
+            "rejected",
+            None,
+            Some("verify_chain::tests::foo failed"),
+            None,
+        ),
+        quality
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(false, None, None, Some("remote-report-refused")),
+        handoff
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(
+            false,
+            None,
+            Some("classifier_trip"),
+            Some("remote-report-refused"),
+        ),
+        safety
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(false, None, None, Some("owner")),
+        quality
+    );
+    assert_eq!(
+        AttemptFailureKind::of_review_by(false, Some(true), None, Some("remote-report-refused"),),
+        quality
+    );
+}

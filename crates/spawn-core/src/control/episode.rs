@@ -125,6 +125,9 @@ pub struct TaskEpisode {
     /// Assignment timestamp in Unix epoch milliseconds.
     pub assigned_at_ms: i64,
     /// First delivery timestamp in Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_delivered_at_ms: Option<i64>,
+    /// Most recent delivery timestamp in Unix epoch milliseconds.
     pub delivered_at_ms: Option<i64>,
     /// Sequence number of the closing terminal event, if closed.
     pub closed_seq: Option<i64>,

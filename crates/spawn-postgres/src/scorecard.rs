@@ -38,6 +38,7 @@ macro_rules! facts_sql {
                          'verdict', x.r -> 'verdict', 'accepted', x.r -> 'accepted', \
                          'quality', x.r -> 'quality', 'refusal_kind', x.r -> 'refusal_kind', \
                          'reason', to_jsonb(left(coalesce(nullif(x.r ->> 'reason', ''), x.r ->> 'note'), 160)), \
+                         'note', to_jsonb(left(x.r ->> 'note', 160)), \
                          'ok', x.r -> 'ok', 'by', x.r -> 'by', \
                          'gate', coalesce(x.r -> 'gate', x.r -> 'row' -> 'gate'), \
                          'accept', coalesce(x.r -> 'accept', x.r -> 'row' -> 'accept'), \

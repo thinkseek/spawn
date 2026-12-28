@@ -467,3 +467,34 @@ fn judge_within_enforces_end_to_end_deadline_across_slow_chunks() {
     );
     let _ = srv.join();
 }
+
+#[cfg(unix)]
+#[test]
+fn judge_within_unix_nonblocking_connect_roundtrip_and_zero_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let dir = TempDir::new("jev-uds-dl");
+    let sock = dir.0.join("out.sock");
+    let listener = UnixListener::bind(&sock).expect("bind uds");
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let judge = JevJudge::from_out_sock(&sock);
+    let zero_err = judge
+        .judge_within(&sample_input(), Duration::ZERO)
+        .expect_err("zero deadline must fail fast");
+    assert!(matches!(zero_err, JudgeError::Unavailable(_)));
+
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let _ = read_http(&mut s);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ANSWER}",
+            ANSWER.len()
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let j = judge
+        .judge_within(&sample_input(), Duration::from_secs(2))
+        .expect("uds nonblocking connect succeeds");
+    assert_eq!(j.state, SemanticState::Working);
+    let _ = srv.join();
+}

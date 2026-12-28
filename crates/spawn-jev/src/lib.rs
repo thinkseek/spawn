@@ -306,14 +306,27 @@ fn rem(deadline: Instant) -> Result<Duration, String> {
         .ok_or_else(|| "judge deadline exhausted".into())
 }
 
+fn resolve_addr(address: &str, deadline: Instant) -> Result<std::net::SocketAddr, String> {
+    if let Ok(sa) = address.parse() {
+        return Ok(sa);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let owned = address.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(owned.to_socket_addrs().map(|mut it| it.next()));
+    });
+    match rx.recv_timeout(rem(deadline)?) {
+        Ok(Ok(Some(sa))) => Ok(sa),
+        Ok(Ok(None)) => Err(format!("resolve {address}: no address")),
+        Ok(Err(e)) => Err(format!("resolve {address}: {e}")),
+        Err(_) => Err("judge deadline exhausted".into()),
+    }
+}
+
 fn post_json(url: &str, body: &str, deadline: Instant) -> Result<String, String> {
     let (host, port, path) = split_url(url)?;
     let address = format!("{host}:{port}");
-    let socket = address
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {address}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("resolve {address}: no address"))?;
+    let socket = resolve_addr(&address, deadline)?;
     let stream = TcpStream::connect_timeout(&socket, rem(deadline)?)
         .map_err(|e| format!("connect {address}: {e}"))?;
     post_json_over_stream(stream, &host, &path, body, deadline, |s, t| {
@@ -323,12 +336,53 @@ fn post_json(url: &str, body: &str, deadline: Instant) -> Result<String, String>
 }
 
 #[cfg(unix)]
+fn connect_unix_deadline(path: &Path, deadline: Instant) -> Result<UnixStream, String> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket, sockopt};
+    let label = path.display();
+    let addr = SocketAddrUnix::new(path).map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None)
+        .map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC)
+        .and_then(|()| ioctl_fionbio(&fd, true))
+        .map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    loop {
+        let wait = rem(deadline)?;
+        match connect(&fd, &addr) {
+            Ok(()) => break,
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => std::thread::sleep(wait.min(Duration::from_millis(10))),
+            Err(Errno::INPROGRESS) => {
+                loop {
+                    let ts = Timespec::try_from(rem(deadline)?).map_err(|_| "timeout overflow")?;
+                    let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                    match poll(&mut fds, Some(&ts)) {
+                        Ok(0) => return Err("judge deadline exhausted".into()),
+                        Ok(_) => break,
+                        Err(Errno::INTR) => {}
+                        Err(e) => return Err(format!("connect out.sock {label}: {e}")),
+                    }
+                }
+                match sockopt::socket_error(&fd) {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) | Err(e) => return Err(format!("connect out.sock {label}: {e}")),
+                }
+            }
+            Err(e) => return Err(format!("connect out.sock {label}: {e}")),
+        }
+    }
+    let stream = UnixStream::from(fd);
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
 fn post_json_unix(path: &Path, body: &str, deadline: Instant) -> Result<String, String> {
     validate_out_sock(path)?;
-    // std UnixStream has no connect_timeout under forbid(unsafe_code); rem guards pre-connect and I/O.
-    rem(deadline)?;
-    let stream = UnixStream::connect(path)
-        .map_err(|e| format!("connect out.sock {}: {e}", path.display()))?;
+    let stream = connect_unix_deadline(path, deadline)?;
     post_json_over_stream(
         stream,
         "spawn-out",

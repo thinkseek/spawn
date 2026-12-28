@@ -179,6 +179,7 @@ pub(crate) struct Record {
     pub(crate) quality: Value,
     pub(crate) refusal_kind: Value,
     pub(crate) reason: Value,
+    pub(crate) note: Value,
     pub(crate) ok: Value,
     pub(crate) by: Value,
     pub(crate) gate: Value,
@@ -491,10 +492,11 @@ impl Fold {
             Some(false) => {
                 let mission = self.task_mission(Some(task));
                 self.mark(record.at, mission, Kind::Reviewed);
-                let failure = AttemptFailureKind::of_review(
+                let failure = AttemptFailureKind::of_review_by(
                     false,
                     boolean(&record.quality),
                     record.refusal_kind.as_str(),
+                    record.by.as_str(),
                 );
                 if let Some(t) = self.history.tasks.get_mut(&task) {
                     t.sent_back = true;
@@ -515,10 +517,11 @@ impl Fold {
     fn gated(&mut self, record: &Record, id: Option<i64>) {
         let mission = self.task_mission(id);
         let verdict = record.verdict.as_str().unwrap_or_default();
-        let failure = AttemptFailureKind::of_gate_event(
+        let failure = AttemptFailureKind::of_gate_event_with_note(
             verdict,
             record.refusal_kind.as_str(),
             record.reason.as_str(),
+            record.note.as_str(),
         );
         let task = id.and_then(|tid| self.history.tasks.get(&tid));
         push_gated(
