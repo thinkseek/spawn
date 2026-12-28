@@ -4939,7 +4939,13 @@ fn grading() -> Result<Value, String> {
     let samples = store.grading_pv5_samples().map_err(err)?;
     let friction = crate::grading::system_friction(&store, &catalog).map_err(err)?;
     let now = now_ms();
-    let eval_friction = crate::grading::system_friction_30d(&store, &catalog, now).map_err(err)?;
+    let since_all = crate::grading::friction_since_ms(&catalog);
+    let since_30d = since_all.map(|s| s.max(now.saturating_sub(30 * 86_400_000)));
+    let eval_friction = if since_30d == since_all {
+        friction.clone()
+    } else {
+        crate::grading::system_friction_30d(&store, &catalog, now).map_err(err)?
+    };
     let mut payload = crate::grading::api_catalog_with_samples(
         &catalog,
         &activity,

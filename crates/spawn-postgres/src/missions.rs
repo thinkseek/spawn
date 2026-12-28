@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use spawn_core::control::{
-    CompatControlRecord, ControlRecord, EpisodeOutcome, TaskEpisode, replay_task_episodes,
+    CompatControlRecord, ControlRecord, EpisodeOutcome, ReplayState, TaskEpisode,
 };
 use spawn_core::port::StoreError;
 
@@ -2398,67 +2398,61 @@ impl PostgresStore {
     ) -> Result<ControlRecordStream, StoreError> {
         let rows = self.query(CONTROL_RECORD_STREAM, &[&after_seq])?;
         let mut records = Vec::with_capacity(rows.len());
-        let mut total_rows: u64 = 0;
-        let mut warnings: u64 = 0;
-        let mut unknown_variants: u64 = 0;
-        let mut parse_errors: u64 = 0;
-        let mut by_kind: BTreeMap<String, u64> = BTreeMap::new();
-
+        let mut stats = StreamStats::default();
         for row in &rows {
-            total_rows += 1;
             let seq: i64 = row.get(0);
             let at_ms: i64 = row.get(1);
             let raw: Option<Value> = row.get(2);
-            match (strict, raw) {
-                (true, None) => {
-                    return Err(StoreError::Backend(format!(
-                        "control.recorded at seq {seq} is missing record payload"
-                    )));
-                }
-                (true, Some(val)) => {
-                    let rec = ControlRecord::from_value_strict(&val).map_err(|err| {
-                        StoreError::Backend(format!(
-                            "strict control record parse failed at seq {seq}: {err}"
-                        ))
-                    })?;
-                    records.push((seq, at_ms, rec));
-                }
-                (false, None) => {
-                    warnings += 1;
-                    parse_errors += 1;
-                    *by_kind.entry("<null>".to_string()).or_default() += 1;
-                }
-                (false, Some(val)) => match ControlRecord::from_value_compat(&val) {
-                    Ok(CompatControlRecord::Known(rec)) => records.push((seq, at_ms, *rec)),
-                    Ok(CompatControlRecord::Unknown { kind, .. }) => {
-                        warnings += 1;
-                        unknown_variants += 1;
-                        *by_kind.entry(kind).or_default() += 1;
-                    }
-                    Err(_) => {
-                        warnings += 1;
-                        parse_errors += 1;
-                        let tag = val
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("<malformed>")
-                            .to_string();
-                        *by_kind.entry(tag).or_default() += 1;
-                    }
-                },
+            if let Some(rec) = parse_control_record_row(strict, seq, raw, &mut stats)? {
+                records.push((seq, at_ms, rec));
             }
         }
-
-        let meta = json!({
-            "through_seq": rows.last().map(|row| row.get::<_, i64>(0)),
-            "total_rows": total_rows,
-            "parsed_rows": records.len(),
-            "warnings": warnings,
-            "unknown_variants": unknown_variants,
-            "parse_errors": parse_errors,
-            "by_kind": by_kind,
-        });
+        let meta = stats.into_meta(records.len());
         Ok((records, meta))
+    }
+
+    pub(crate) fn fold_control_record_stream_after(
+        &self,
+        strict: bool,
+        after_seq: Option<i64>,
+        state: &mut ReplayState,
+    ) -> Result<(usize, Value), StoreError> {
+        self.fold_control_record_stream_batched(strict, after_seq, REPLAY_BATCH_LIMIT, state)
+    }
+
+    pub(crate) fn fold_control_record_stream_batched(
+        &self,
+        strict: bool,
+        after_seq: Option<i64>,
+        batch_limit: i64,
+        state: &mut ReplayState,
+    ) -> Result<(usize, Value), StoreError> {
+        let limit = batch_limit.max(1);
+        let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut cursor = after_seq;
+        let mut parsed_rows: usize = 0;
+        let mut stream_counts = StreamStats::default();
+        loop {
+            let rows = self.query(CONTROL_RECORD_STREAM_REPLAY, &[&cursor, &limit])?;
+            let count = rows.len();
+            if count == 0 {
+                break;
+            }
+            for row in rows {
+                let seq: i64 = row.get(0);
+                let at_ms: i64 = row.get(1);
+                let raw: Option<Value> = row.get(2);
+                cursor = Some(seq);
+                if let Some(rec) = parse_control_record_row(strict, seq, raw, &mut stream_counts)? {
+                    state.apply(seq, at_ms, &rec);
+                    parsed_rows += 1;
+                }
+            }
+            if count < limit_usize {
+                break;
+            }
+        }
+        Ok((parsed_rows, stream_counts.into_meta(parsed_rows)))
     }
 
     /// Replay `session_control` into deterministic [`TaskEpisode`] projections
@@ -2467,9 +2461,10 @@ impl PostgresStore {
         mission_id: Option<i64>,
         strict: bool,
     ) -> Result<(Vec<TaskEpisode>, Value), StoreError> {
-        let (records, stream_meta) = self.control_record_stream(strict)?;
+        let mut state = ReplayState::default();
+        let (_, stream_meta) = self.fold_control_record_stream_after(strict, None, &mut state)?;
         Ok(episodes_summary(
-            replay_task_episodes(&records),
+            state.into_episodes(),
             mission_id,
             &stream_meta,
         ))
@@ -2537,6 +2532,80 @@ impl PostgresStore {
     }
 }
 
+const REPLAY_BATCH_LIMIT: i64 = 500;
+
+#[derive(Default)]
+struct StreamStats {
+    through_seq: Option<i64>,
+    total_rows: u64,
+    warnings: u64,
+    unknown_variants: u64,
+    parse_errors: u64,
+    by_kind: BTreeMap<String, u64>,
+}
+
+impl StreamStats {
+    fn into_meta(self, parsed_rows: usize) -> Value {
+        json!({
+            "through_seq": self.through_seq,
+            "total_rows": self.total_rows,
+            "parsed_rows": parsed_rows,
+            "warnings": self.warnings,
+            "unknown_variants": self.unknown_variants,
+            "parse_errors": self.parse_errors,
+            "by_kind": self.by_kind,
+        })
+    }
+}
+
+fn parse_control_record_row(
+    strict: bool,
+    seq: i64,
+    raw: Option<Value>,
+    stats: &mut StreamStats,
+) -> Result<Option<ControlRecord>, StoreError> {
+    stats.total_rows += 1;
+    stats.through_seq = Some(seq);
+    match (strict, raw) {
+        (true, None) => Err(StoreError::Backend(format!(
+            "control.recorded at seq {seq} is missing record payload"
+        ))),
+        (true, Some(val)) => ControlRecord::from_value_strict(&val)
+            .map(Some)
+            .map_err(|err| {
+                StoreError::Backend(format!(
+                    "strict control record parse failed at seq {seq}: {err}"
+                ))
+            }),
+        (false, None) => {
+            stats.warnings += 1;
+            stats.parse_errors += 1;
+            *stats.by_kind.entry("<null>".to_string()).or_default() += 1;
+            Ok(None)
+        }
+        (false, Some(val)) => match ControlRecord::from_value_compat(&val) {
+            Ok(CompatControlRecord::Known(rec)) => Ok(Some(*rec)),
+            Ok(CompatControlRecord::Unknown { kind, .. }) => {
+                stats.warnings += 1;
+                stats.unknown_variants += 1;
+                *stats.by_kind.entry(kind).or_default() += 1;
+                Ok(None)
+            }
+            Err(_) => {
+                stats.warnings += 1;
+                stats.parse_errors += 1;
+                let tag = val
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<malformed>")
+                    .to_string();
+                *stats.by_kind.entry(tag).or_default() += 1;
+                Ok(None)
+            }
+        },
+    }
+}
+
 const CONTROL_RECORD_STREAM: &str = r"
 select session_seq, recorded_at_ms, kind -> 'detail' -> 'record'
   from spawn_events
@@ -2544,6 +2613,20 @@ select session_seq, recorded_at_ms, kind -> 'detail' -> 'record'
    and event_name = 'control.recorded'
    and ($1::bigint is null or session_seq > $1)
  order by session_seq, id";
+
+const CONTROL_RECORD_STREAM_REPLAY: &str = r"
+select session_seq, recorded_at_ms,
+       case
+         when jsonb_typeof(kind -> 'detail' -> 'record') = 'object'
+         then (kind -> 'detail' -> 'record') - 'log'
+         else kind -> 'detail' -> 'record'
+       end
+  from spawn_events
+ where session_id = 'session_control'
+   and event_name = 'control.recorded'
+   and ($1::bigint is null or session_seq > $1)
+ order by session_seq, id
+ limit $2";
 
 const EPISODE_PARITY_TASKS: &str = r"
 select id, mission_id, state, revisions, quality_rejections, difficulty,

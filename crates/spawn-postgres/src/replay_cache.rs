@@ -180,9 +180,9 @@ impl PostgresStore {
         let (state, counts, path) = match self.resumed(&stream, strict, cache)? {
             Ok(resumed) => resumed,
             Err(why) => {
-                let (records, counts) = self.control_record_stream(strict)?;
                 let mut state = ReplayState::default();
-                state.apply_all(&records);
+                let (_, counts) =
+                    self.fold_control_record_stream_after(strict, None, &mut state)?;
                 (state, counts, ReplayPath::Full(why))
             }
         };
@@ -220,18 +220,29 @@ impl PostgresStore {
             ))));
         }
         let after = cursor.seq;
-        let (tail, tail_counts) = self.control_record_stream_after(strict, Some(after))?;
-        match ReplayState::resume(stream, checkpoint, &tail) {
-            Ok(state) => Ok(Ok((
-                state,
-                merge_counts(&before, &tail_counts),
-                ReplayPath::Resumed {
-                    after,
-                    tail: tail.len(),
-                },
-            ))),
-            Err(error) => Ok(Err(Some(error.to_string()))),
+        let mut state = match ReplayState::load_checkpoint(stream, checkpoint) {
+            Ok(state) => state,
+            Err(error) => return Ok(Err(Some(error.to_string()))),
+        };
+        if after < state.through_seq() {
+            return Ok(Err(Some(
+                spawn_core::control::ReplayCheckpointError::TailOverlaps {
+                    through_seq: state.through_seq(),
+                    seq: after,
+                }
+                .to_string(),
+            )));
         }
+        let (parsed_tail, tail_counts) =
+            self.fold_control_record_stream_after(strict, Some(after), &mut state)?;
+        Ok(Ok((
+            state,
+            merge_counts(&before, &tail_counts),
+            ReplayPath::Resumed {
+                after,
+                tail: parsed_tail,
+            },
+        )))
     }
 
     /// Replay task episodes and summary through [`Self::replay_state_cached`].
@@ -265,17 +276,19 @@ impl PostgresStore {
             }
             _ => (None, ReplayState::default(), Value::Null),
         };
-        let (tail, tail_counts) =
-            self.control_record_stream_after(strict, after.as_ref().map(|c| c.seq))?;
+        let (_, tail_counts) = self.fold_control_record_stream_after(
+            strict,
+            after.as_ref().map(|c| c.seq),
+            &mut state,
+        )?;
         let (cursor, counts) = match after {
             Some(cursor) if tail_counts["through_seq"].is_null() => (Some(cursor), before),
             _ => {
-                state.apply_all(&tail);
                 let counts = merge_counts(&before, &tail_counts);
                 (self.cursor_after(&counts)?, counts)
             }
         };
-        let replayed = episodes_summary(state.clone().into_episodes(), mission_id, &counts);
+        let replayed = episodes_summary(state.episodes_for(mission_id), None, &counts);
         if let Some(cursor) = cursor {
             held.insert(stream, (cursor, state, counts));
         }

@@ -31,9 +31,27 @@ impl ReplayState {
         }
     }
 
+    /// The highest event sequence folded into this state (`0` before any record).
+    pub const fn through_seq(&self) -> i64 {
+        self.through_seq
+    }
+
     /// The episodes folded so far, ordered by assignment (`assigned_seq`,
     pub fn into_episodes(self) -> Vec<TaskEpisode> {
         let mut out: Vec<TaskEpisode> = self.episodes.into_values().collect();
+        out.sort_by_key(|ep| (ep.assigned_seq, ep.task_id));
+        out
+    }
+
+    /// Clones only the episodes matching `mission_id` (or all when `None`),
+    /// ordered by assignment (`assigned_seq`, `task_id`).
+    pub fn episodes_for(&self, mission_id: Option<i64>) -> Vec<TaskEpisode> {
+        let mut out: Vec<TaskEpisode> = self
+            .episodes
+            .values()
+            .filter(|ep| mission_id.is_none_or(|mid| ep.mission_id == mid))
+            .cloned()
+            .collect();
         out.sort_by_key(|ep| (ep.assigned_seq, ep.task_id));
         out
     }

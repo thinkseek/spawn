@@ -27,6 +27,8 @@ Environment=SPAWN_RELOAD_FILE=%h/.local/share/spawn-rsi/spawn.env
 # Cap glibc per-thread malloc arenas so multi-threaded serve stays well below
 # MemoryHigh instead of retaining ~64 MiB per-thread THP arenas.
 Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn serve
 ExecReload=/bin/kill -HUP $MAINPID
 # SIGTERM drains: each stream is told `event: restart`, the answers under way
