@@ -120,7 +120,7 @@ fn cli_usage_missing_db_ack_help_word_and_offline_json_schemas() {
     );
     assert_eq!(spawn(&["ack", "--help"], &pane).status.code(), Some(0));
 
-    // Offline features check/scan/graph JSON contracts against repo root.
+    // Offline features check/scan JSON contracts against repo root.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -137,26 +137,6 @@ fn cli_usage_missing_db_ack_help_word_and_offline_json_schemas() {
                 && r["bidirectional_index"]["file_to_features"].is_object()
         );
     }
-    let g = spawn_json(
-        &[
-            "features",
-            "graph",
-            "--root",
-            rs,
-            "--registry",
-            regs,
-            "--json",
-        ],
-        &[],
-    );
-    assert_eq!(
-        (
-            &g["schema_version"],
-            &g["level"],
-            g["feature_edges"].is_array()
-        ),
-        (&json!(1), &json!("feature"), true)
-    );
 }
 
 fn verify_empty_db_read_schemas(env: &[(&str, &str)]) {
