@@ -22,7 +22,7 @@ use std::thread;
 use common::Scratch as TempDir;
 use config_file::{
     ConfigOrigin, SecretRef, SecretString, SpawnConfig, WorkspaceBackend, effective_json_with,
-    resolve_env_entries_with,
+    redact_env_entries, resolve_env_entries_with,
 };
 use serde_json::{Value, json};
 
@@ -140,6 +140,85 @@ line2'''
             .unwrap_err()
             .message
             .contains("depth")
+    );
+}
+
+#[test]
+fn toml_parser_rejects_unbounded_dotted_key_and_header_depth() {
+    let deep = vec!["a"; 100_000].join(".");
+    for input in [
+        format!("{deep} = 1"),
+        format!("[{deep}]"),
+        format!("[[{deep}]]"),
+        format!("x = {{ {deep} = 1 }}"),
+    ] {
+        let err = toml_parser::parse(&input).unwrap_err();
+        assert!(err.message.contains("maximum nesting depth"), "{err}");
+    }
+}
+
+#[test]
+fn database_host_validation_and_query_redaction_cover_unsafe_forms() {
+    let cfg = |host: &str| {
+        format!(
+            "schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn\"\n[database]\nhost = {}\nname = \"n\"\nuser = \"u\"\n",
+            serde_json::to_string(host).unwrap()
+        )
+    };
+    for ok in [
+        "127.0.0.1",
+        "db.internal",
+        "::1",
+        "[::1]",
+        "/var/run/postgresql",
+    ] {
+        assert!(parse_cfg(&cfg(ok)).is_ok(), "valid host {ok:?}");
+    }
+    for bad in [
+        "db@host",
+        "db/host",
+        "db?x",
+        "db#x",
+        "db\\x",
+        "db host",
+        "db\thost",
+        "db:bad",
+        "http://db",
+    ] {
+        let err = parse_cfg(&cfg(bad)).unwrap_err();
+        assert!(err.contains("[database].host"), "{bad:?}: {err}");
+    }
+
+    let base = parse_cfg("schema_version = 1\n[instance]\ndata_dir = \"/srv/spawn\"\n").unwrap();
+    let url = "postgres://user:SecPass@db.local:5432/spawn?sslpassword=SslPw1&passfile=PassFile2&sslkey=Key3&options=Opt4&user=keep&api_key=Api5&token=Tok6&secret=Sec7";
+    let out = redact_env_entries(&base, vec![("SPAWN_DATABASE_URL".into(), url.into())]);
+    let red = &out["SPAWN_DATABASE_URL"];
+    assert_eq!(
+        red,
+        "postgres://user:***@db.local:5432/spawn?sslpassword=***&passfile=***&sslkey=***&options=***&user=keep&api_key=***&token=***&secret=***"
+    );
+    for secret in [
+        "SecPass",
+        "SslPw1",
+        "PassFile2",
+        "Key3",
+        "Opt4",
+        "Api5",
+        "Tok6",
+        "Sec7",
+    ] {
+        assert!(!red.contains(secret), "{secret}: {red}");
+    }
+    let no_ui = redact_env_entries(
+        &base,
+        vec![(
+            "SPAWN_DATABASE_URL".into(),
+            "postgres://db.local/spawn?sslpassword=SslPw9&options=Opt9".into(),
+        )],
+    );
+    assert_eq!(
+        no_ui["SPAWN_DATABASE_URL"],
+        "postgres://db.local/spawn?sslpassword=***&options=***"
     );
 }
 

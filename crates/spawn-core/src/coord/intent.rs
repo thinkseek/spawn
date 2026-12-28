@@ -15,7 +15,7 @@ doc_enums! {
     #[doc = "Machine-checkable oracle anchoring a [`Witness`]."] #[derive(Hash)] "kind" WitnessOracle { Check { name: Text<200> }, Test { name: Text<200> }, Scenario { name: Text<200> }, Conservation { metric: Text<120>, max_violation: u64 } };
     #[doc = "Falsifiable witness pinning the positive or negative boundary of an [`IntentSpec`]."] "polarity" Witness { Positive { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> }, Counterexample { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> } };
     #[doc = "Independent cross-model tightness audit kind."] #[derive(Copy)] "kind" TightnessCheckKind { AdversarialSpecGaming {}, BlindRoundTrip {} };
-    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, InvalidConservationMetric { node_id: Text<120>, witness_id: Text<64>, metric: Text<120> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentMustHoldUncovered { parent_id: Text<120>, must_hold: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, UnknownCoverWitness { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessClaimDrifted { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, DisconnectedNode { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, MissingChildIntent { parent_id: Text<120>, child_task: i64 }, ReceiptEncoding { reason: String } };
+    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, InvalidConservationMetric { node_id: Text<120>, witness_id: Text<64>, metric: Text<120> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentMustHoldUncovered { parent_id: Text<120>, must_hold: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, UnknownCoverWitness { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessClaimDrifted { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, DisconnectedNode { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, MissingChildIntent { parent_id: Text<120>, child_task: i64 }, ReceiptEncoding { reason: String }, StructuralLimit { scope: String, count: usize, limit: usize } };
 }
 doc_structs! {
     #[doc = "Cross-model tightness audit record on an [`IntentSpec`]."] TightnessCheck { kind: TightnessCheckKind, author_id: Text<120>, reviewer_id: Text<120>, #[serde(default, skip_serializing_if = "Vec::is_empty")] surviving_exploits: Vec<Text<64>> };
@@ -50,6 +50,8 @@ impl Witness {
 type Nodes<'a> = Map<&'a str, &'a IntentSpec>;
 type ChainRes = Result<IntentReceipt, Vec<IntentViolation>>;
 type CVs = Vec<ChainViolation>;
+const MAX_CHAIN_NODES: usize = 1024;
+const MAX_EDGE_CHILDREN: usize = 1024;
 pub(super) fn norm_text(raw: &str) -> String {
     raw.chars()
         .filter(|ch| !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'))
@@ -71,27 +73,6 @@ fn is_model_family(tok: &str) -> bool {
         "claude" | "gpt" | "gemini" | "deepseek" | "seed" | "qwen" | "llama" | "o1" | "o3" | "o4"
     )
 }
-fn is_model_provider(tok: &str) -> bool {
-    matches!(
-        tok,
-        "anthropic"
-            | "openai"
-            | "google"
-            | "meta"
-            | "xai"
-            | "mistral"
-            | "mistralai"
-            | "cohere"
-            | "alibaba"
-            | "moonshot"
-            | "bytedance"
-            | "zhipu"
-            | "azure"
-            | "bedrock"
-            | "vertex"
-            | "openrouter"
-    )
-}
 pub(super) fn model_family(raw: &str) -> String {
     let canonical = canonical_principal(raw);
     // Provider prefixes (`anthropic/claude-sonnet-4-5`, `google/gemini-4-high`) name
@@ -100,22 +81,15 @@ pub(super) fn model_family(raw: &str) -> String {
         .rsplit('/')
         .find(|part| !part.is_empty())
         .unwrap_or(&canonical);
-    let mut toks: Vec<&str> = model_part
+    let toks: Vec<&str> = model_part
         .split(|ch: char| matches!(ch, '-' | '_' | '.' | ':' | '/') || ch.is_whitespace())
         .filter(|tok| !tok.is_empty())
         .collect();
-    while toks.len() > 1
-        && !is_model_family(toks[0])
-        && is_model_provider(toks[0])
-        && toks[1..].iter().any(|tok| is_model_family(tok))
-    {
-        toks.remove(0);
+    if let Some(family) = toks.iter().find(|tok| is_model_family(tok)) {
+        return (*family).to_string();
     }
-    let Some(&first) = toks.first() else {
+    if toks.is_empty() {
         return String::new();
-    };
-    if is_model_family(first) {
-        return first.to_string();
     }
     let is_version = |tok: &str| {
         let stripped = tok.strip_prefix('v').unwrap_or(tok);
@@ -240,12 +214,17 @@ fn parse_tightness(rest: &str, ln: usize) -> Result<TightnessCheck, String> {
         _ => return Err(bad()),
     };
     let (mut au, mut rv, mut ex) = (None, None, Vec::new());
+    let mut seen_ex = false;
     for tok in parts {
         match tok.split_once('=') {
             Some(("author", val)) if au.is_none() => au = Some(txt(val, ln)?),
             Some(("reviewer", val)) if rv.is_none() => rv = Some(txt(val, ln)?),
-            Some(("exploits", val)) if !val.is_empty() => ex = csv(val, ln)?.into_inner(),
-            Some(("exploits", "")) => {}
+            Some(("exploits", val)) if !seen_ex => {
+                seen_ex = true;
+                if !val.is_empty() {
+                    ex = csv(val, ln)?.into_inner();
+                }
+            }
             _ => return Err(bad()),
         }
     }
@@ -369,6 +348,13 @@ fn verify_node(
 }
 /// Verify monotone `must_not` inheritance, witness sufficiency/oracle preservation, and child necessity.
 pub fn verify_refinement_edge(edge: &RefinementEdge, nodes: &Nodes<'_>) -> Vec<IntentViolation> {
+    if edge.child_ids.len() > MAX_EDGE_CHILDREN {
+        return vec![IntentViolation::StructuralLimit {
+            scope: "children".into(),
+            count: edge.child_ids.len(),
+            limit: MAX_EDGE_CHILDREN,
+        }];
+    }
     let (pid, mut out, mut cset, mut res) = (&edge.parent_id, Vec::new(), Set::new(), Vec::new());
     let parent = nodes.get(pid.as_str()).copied();
     emit!(parent.is_none() => out, MissingNode { node_id: pid.clone() });
@@ -427,31 +413,34 @@ pub fn verify_refinement_edge(edge: &RefinementEdge, nodes: &Nodes<'_>) -> Vec<I
             emit!(norm_text(cw.claim().as_str()) != norm_text(pw.claim().as_str()) => out, WitnessClaimDrifted { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
         }
     }
-    let mut holds = Vec::with_capacity(res.len());
-    for &ch in &res {
+    let mut seen_holds: Map<Set<String>, usize> = Map::new();
+    let mut union: Set<String> = Set::new();
+    for (idx, &ch) in res.iter().enumerate() {
         emit!(!covered.contains(ch.id.as_str()) => out, OrphanChildNode { parent_id: pid.clone(), child_id: ch.id.clone() });
         let cmn: Set<_> = ch.must_not.iter().map(|x| norm_text(x.as_str())).collect();
         parent.must_not.iter().for_each(|mn| emit!(!cmn.contains(&norm_text(mn.as_str())) => out, ParentMustNotDropped { parent_id: pid.clone(), child_id: ch.id.clone(), must_not: mn.clone() }));
-        holds.push(
-            ch.must_hold
-                .iter()
-                .map(|x| norm_text(x.as_str()))
-                .collect::<Set<_>>(),
-        );
+        let hs: Set<String> = ch.must_hold.iter().map(|x| norm_text(x.as_str())).collect();
+        if let Some(&prev) = seen_holds.get(&hs) {
+            emit!(out => SiblingSemanticDuplicate { parent_id: pid.clone(), left_child: res[prev].id.clone(), right_child: ch.id.clone() });
+        } else {
+            seen_holds.insert(hs.clone(), idx);
+        }
+        union.extend(hs);
     }
-    let union: Set<_> = holds.iter().flatten().cloned().collect();
     for mh in parent.must_hold.iter() {
         emit!(!union.contains(&norm_text(mh.as_str())) => out, ParentMustHoldUncovered { parent_id: pid.clone(), must_hold: mh.clone() });
-    }
-    for i in 0..res.len() {
-        for j in (i + 1)..res.len() {
-            emit!(holds[i] == holds[j] => out, SiblingSemanticDuplicate { parent_id: pid.clone(), left_child: res[i].id.clone(), right_child: res[j].id.clone() });
-        }
     }
     out
 }
 /// Verify an entire [`IntentChain`] (unique IDs, DAG acyclicity, node clarity, and edge refinement).
 pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes {
+    if chain.nodes.len() > MAX_CHAIN_NODES {
+        return Err(vec![IntentViolation::StructuralLimit {
+            scope: "nodes".into(),
+            count: chain.nodes.len(),
+            limit: MAX_CHAIN_NODES,
+        }]);
+    }
     let (mut out, mut nodes, mut adj) = (Vec::new(), Nodes::new(), Map::new());
     chain.nodes.iter().for_each(|nd| emit!(nodes.insert(nd.id.as_str(), nd).is_some() => out, DuplicateNodeId { node_id: nd.id.clone() }));
     for ed in &chain.edges {
@@ -462,7 +451,7 @@ pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes 
     for cyc in find_cycles(&adj) {
         emit!(out => RefinementCycle { node_id: cyc.clone() });
     }
-    if chain.nodes.len() > 1 && !chain.edges.is_empty() {
+    if chain.nodes.len() > 1 {
         let linked: Set<_> = chain
             .edges
             .iter()
@@ -493,6 +482,18 @@ pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes 
         }
     }
 }
+fn flatten_ws(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
 /// Format a single [`Witness`] in canonical `.intent` DSL syntax.
 #[rustfmt::skip]
 pub fn format_witness_dsl(witness: &Witness) -> String {
@@ -500,12 +501,13 @@ pub fn format_witness_dsl(witness: &Witness) -> String {
         Witness::Positive { id, claim, oracle } => ("positive", id.as_str(), claim.as_str(), oracle),
         Witness::Counterexample { id, claim, oracle } => ("counterexample", id.as_str(), claim.as_str(), oracle),
     };
+    let (id, cl) = (flatten_ws(id), flatten_ws(cl));
     let Some(or) = or else { return format!("{kw} {id}: {cl}"); };
     let spec = match or {
-        WitnessOracle::Check { name } => format!("check:{}", name.as_str()),
-        WitnessOracle::Test { name } => format!("test:{}", name.as_str()),
-        WitnessOracle::Scenario { name } => format!("scenario:{}", name.as_str()),
-        WitnessOracle::Conservation { metric, max_violation: m } => format!("conservation:{}:{m}", metric.as_str()),
+        WitnessOracle::Check { name } => format!("check:{}", flatten_ws(name.as_str())),
+        WitnessOracle::Test { name } => format!("test:{}", flatten_ws(name.as_str())),
+        WitnessOracle::Scenario { name } => format!("scenario:{}", flatten_ws(name.as_str())),
+        WitnessOracle::Conservation { metric, max_violation: m } => format!("conservation:{}:{m}", flatten_ws(metric.as_str())),
     };
     format!("{kw} {id} oracle={spec}: {cl}")
 }
@@ -540,9 +542,9 @@ pub fn render_worker_intent_brief(spec: &IntentSpec, max_bytes: usize) -> String
 /// Render stripped `(blind_round_trip_prompt, adversarial_spec_gaming_prompt)` without `tightness_checks`.
 #[rustfmt::skip]
 pub fn render_adversarial_brief(spec: &IntentSpec) -> (String, String) {
-    let mut blk = format!("node {}\n", spec.id.as_str());
-    for s in spec.must_hold.iter() { let _ = writeln!(blk, "  must_hold: {}", s.as_str()); }
-    for s in spec.must_not.iter() { let _ = writeln!(blk, "  must_not: {}", s.as_str()); }
+    let mut blk = format!("node {}\n", flatten_ws(spec.id.as_str()));
+    for s in spec.must_hold.iter() { let _ = writeln!(blk, "  must_hold: {}", flatten_ws(s.as_str())); }
+    for s in spec.must_not.iter() { let _ = writeln!(blk, "  must_not: {}", flatten_ws(s.as_str())); }
     for w in spec.witnesses.iter() { let _ = writeln!(blk, "  {}", format_witness_dsl(w)); }
     let blind = format!(
         "Blind round-trip audit (parent intent, siblings, and edges stripped).\nRead ONLY:\n\n{blk}\n\
@@ -581,7 +583,7 @@ const BENIGN_FAILURES: &str = "manual_cancel mission_dropped already_solved_on_b
 /// Extract conservation metrics from a delivery outcome JSON report.
 #[rustfmt::skip]
 pub fn delivery_conservation_metrics(report: &serde_json::Value) -> Map<String, u64> {
-    let sum = |v: &serde_json::Value| -> u64 { v.as_object().into_iter().flatten().map(|(_, n)| n.as_u64().unwrap_or(0)).sum() };
+    let sum = |v: &serde_json::Value| -> u64 { v.as_object().map_or(u64::MAX, |o| o.values().fold(0u64, |acc, n| acc.saturating_add(n.as_u64().unwrap_or(u64::MAX)))) };
     let ov = &report["overall"];
     let unclassified = if report["mission_id"].is_null() {
         sum(&ov["events"]["unclassified"]).max(sum(&report["activity_window"]["events"]["unclassified"]))
@@ -589,12 +591,12 @@ pub fn delivery_conservation_metrics(report: &serde_json::Value) -> Map<String, 
         sum(&ov["events"]["unclassified"])
     };
     let mut m = Map::from([
-        ("wall_gap_ms".into(), ov["wall_gap_ms"].as_i64().and_then(|g| u64::try_from(g).ok()).unwrap_or(0)),
+        ("wall_gap_ms".into(), ov["wall_gap_ms"].as_u64().unwrap_or(u64::MAX)),
         ("unclassified_events".into(), unclassified),
-        ("ambiguous_actors".into(), ov["actors"]["ambiguous"].as_u64().unwrap_or(0)),
+        ("ambiguous_actors".into(), ov["actors"]["ambiguous"].as_u64().unwrap_or(u64::MAX)),
     ]);
     for (k, v) in ov["failure_reasons"].as_object().into_iter().flatten() {
-        let n = v.as_u64().unwrap_or(0);
+        let n = v.as_u64().unwrap_or(u64::MAX);
         if n > 0 && !BENIGN_FAILURES.split_whitespace().any(|b| b == k) {
             let slug: String = k.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c.to_ascii_lowercase() } else { '_' }).collect();
             m.insert(format!("failure_{}", if slug.is_empty() { "unknown" } else { &slug }), n);
@@ -616,7 +618,7 @@ pub fn default_delivery_conservation_chain() -> IntentChain {
         c("c_failure_infra_friction", "failure_infra_friction", "Infrastructure friction failures must remain 0"),
         c("c_failure_gate_aborted", "failure_gate_aborted", "Gate aborted failures must remain 0"),
     ];
-    let spec = IntentSpec::new(t("delivery-conservation"), NonEmpty::new(vec![t("Wall-clock phases, events, and actors conserve with zero gaps")]).expect("ne"), NonEmpty::new(vec![t("Silently drop wall-clock gaps, unclassified events, or ambiguous actors")]).expect("ne"), NonEmpty::new(ws).expect("ne"), Vec::new());
+    let spec = IntentSpec::new(t("delivery-conservation"), NonEmpty::new(vec![t("Wall-clock phases plus unaccounted_ms conserve to total_ms with zero wall_gap_ms"), t("Every delivery event classifies into a responsibility domain with zero unclassified events"), t("Every delivery intervention attributes to a known actor with zero ambiguous actors")]).expect("ne"), NonEmpty::new(vec![t("Silently drop wall-clock gaps, unclassified events, or ambiguous actor attributions"), t("Normalize infrastructure friction or gate aborts as expected delivery outcomes")]).expect("ne"), NonEmpty::new(ws).expect("ne"), Vec::new());
     IntentChain::new(NonEmpty::new(vec![spec]).expect("ne"), Vec::new())
 }
 

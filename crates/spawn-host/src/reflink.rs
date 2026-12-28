@@ -259,15 +259,32 @@ pub(crate) fn unique_suffix() -> String {
 
 /// Whether files in `directory` can be cloned copy-on-write (16 KiB probe).
 pub fn reflink_supported(directory: &Path) -> bool {
-    let suffix = unique_suffix();
-    let source = directory.join(format!(".reflink-probe-{suffix}"));
-    let target = directory.join(format!(".reflink-probe-{suffix}.clone"));
-    let probed = fs::write(&source, vec![0x5a_u8; 16 * 1024])
-        .and_then(|()| reflink_file(&source, &target))
-        .is_ok();
-    let _ = fs::remove_file(&target);
-    let _ = fs::remove_file(&source);
-    probed
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    for _ in 0..8 {
+        let suffix = unique_suffix();
+        let source = directory.join(format!(".reflink-probe-{suffix}"));
+        let target = directory.join(format!(".reflink-probe-{suffix}.clone"));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&source)
+        {
+            Ok(file) => file,
+            Err(_) if fs::symlink_metadata(&source).is_ok() => continue,
+            Err(_) => return false,
+        };
+        let written = file.write_all(&[0x5a_u8; 16 * 1024]).is_ok();
+        drop(file);
+        let probed = written && reflink_file(&source, &target).is_ok();
+        if probed {
+            let _ = fs::remove_file(&target);
+        }
+        let _ = fs::remove_file(&source);
+        return probed;
+    }
+    false
 }
 
 /// Zero-config warm `target/` cache (`cow-full` / `ext4-3p-ro`).

@@ -24,6 +24,15 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+pub(crate) fn valid_tag(tag: &str) -> bool {
+    let body = tag.strip_prefix('v').unwrap_or(tag);
+    let mut cs = body.chars();
+    let ok = |ch: char| ch.is_ascii_alphanumeric() || "._-".contains(ch);
+    (1..=64).contains(&body.len())
+        && cs.next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && cs.all(ok)
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn gib(bytes: Option<u64>) -> String {
     bytes.map_or_else(

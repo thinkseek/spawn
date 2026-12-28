@@ -1,7 +1,6 @@
 //! `spawn node release <tag> [--dir <path>] [--build-sha <sha>]` and `spawn node release off`.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -11,6 +10,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use spawn_core::node_proto::codec::hex as hex_encode;
 use spawn_postgres::{NodeRelease, PostgresStore};
 
 use super::USAGE;
@@ -51,11 +51,7 @@ pub(super) enum ReleaseArgs {
 }
 
 pub(super) fn valid_tag(tag: &str) -> bool {
-    let body = tag.strip_prefix('v').unwrap_or(tag);
-    (1..=64).contains(&body.len())
-        && body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    super::valid_tag(tag)
 }
 
 pub(super) fn validate_build_sha(sha: &str) -> Result<(), String> {
@@ -315,14 +311,6 @@ fn validate_release_json_keys(value: &Value) -> Result<(), String> {
         _ => {}
     }
     Ok(())
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 fn hash_open_file(file: &mut fs::File) -> Result<String, String> {
@@ -787,7 +775,6 @@ mod tests {
             "v0.1.7",
             "0.1.7",
             "v1",
-            "v-",
             "release-2026.12.02_rc1",
             &format!("v{}", "a".repeat(64)),
         ] {
@@ -796,6 +783,12 @@ mod tests {
         for bad in [
             "",
             "v",
+            "v-",
+            ".",
+            "..",
+            "v..",
+            "-1",
+            ".hidden",
             "bad tag",
             "v0.7.0!",
             "v/v1",

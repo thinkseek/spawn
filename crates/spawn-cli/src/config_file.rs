@@ -534,6 +534,74 @@ fn check_no_ws(val: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn valid_database_host(host: &str) -> bool {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '\\'))
+    {
+        return false;
+    }
+    if host.starts_with('/') {
+        return true;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return valid_ipv6(inner);
+    }
+    if host.contains(':') {
+        return valid_ipv6(host);
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn valid_ipv6(addr: &str) -> bool {
+    if addr.is_empty()
+        || !addr
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+    {
+        return false;
+    }
+    let (left, right) = match addr.split_once("::") {
+        Some((l, r)) if !r.contains("::") => (l, Some(r)),
+        None => (addr, None),
+        _ => return false,
+    };
+    let groups = |part: &str| -> Option<usize> {
+        if part.is_empty() {
+            return Some(0);
+        }
+        let xs: Vec<&str> = part.split(':').collect();
+        let mut n = 0;
+        for (i, g) in xs.iter().enumerate() {
+            if g.contains('.') {
+                let o: Vec<&str> = g.split('.').collect();
+                if i + 1 != xs.len()
+                    || o.len() != 4
+                    || o.iter()
+                        .any(|x| x.is_empty() || x.len() > 3 || x.parse::<u8>().is_err())
+                {
+                    return None;
+                }
+                n += 2;
+            } else if g.is_empty() || g.len() > 4 {
+                return None;
+            } else {
+                n += 1;
+            }
+        }
+        Some(n)
+    };
+    let (Some(lg), Some(rg)) = (groups(left), groups(right.unwrap_or(""))) else {
+        return false;
+    };
+    match right {
+        Some(_) => lg + rg < 8,
+        None => lg == 8,
+    }
+}
+
 impl SpawnConfig {
     pub fn from_toml_str_with(
         input: &str,
@@ -630,6 +698,10 @@ impl SpawnConfig {
                 ensure!(
                     !db.host.as_deref().is_some_and(|h| h.trim().is_empty()),
                     "[database].host must not be empty"
+                );
+                ensure!(
+                    db.host.as_deref().is_none_or(valid_database_host),
+                    "[database].host must be a hostname, IPv6 address, or Unix socket path without unsafe characters"
                 );
                 ensure!(db.port != Some(0), "[database].port must be > 0");
             }
@@ -1346,12 +1418,17 @@ fn redact_url_credentials(url: &str) -> Option<String> {
         }
         _ => auth.to_string(),
     };
+    let sensitive = |k: &str| {
+        let lo = k.to_ascii_lowercase();
+        matches!(lo.as_str(), "options")
+            || ["pass", "secret", "token", "key"]
+                .iter()
+                .any(|n| lo.contains(n))
+    };
     let new_q = query.map(|q| {
         q.split('&')
             .map(|pair| match pair.split_once('=') {
-                Some((k, _))
-                    if k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("token") =>
-                {
+                Some((k, _)) if sensitive(k) => {
                     changed = true;
                     format!("{k}={REDACTED}")
                 }

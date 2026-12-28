@@ -487,12 +487,24 @@ pub(crate) fn check_intent(contract: &TaskContract, packet: &HandoffPacket) -> V
         .collect();
     if !matches!(packet.outcome, Outcome::Done {}) { return out; }
     for wt in spec.witnesses.iter() {
-        let failed = match wt.oracle() {
-            Some(WitnessOracle::Check { name }) => packet.facts.iter().any(|f| matches!(&f.evidence, Evidence::Check { name: n, passed: false, .. } if n == name)),
-            Some(WitnessOracle::Test { name }) => packet.facts.iter().any(|f| matches!(&f.evidence, Evidence::Test { name: n, passed: false, .. } if n == name)),
-            _ => false,
+        let outcome = match wt.oracle() {
+            Some(WitnessOracle::Check { name }) => {
+                let mut seen = None;
+                for f in &packet.facts { if let Evidence::Check { name: n, passed, .. } = &f.evidence && n == name { seen = Some(seen.unwrap_or(true) && *passed); } }
+                seen
+            }
+            Some(WitnessOracle::Test { name }) => {
+                let mut seen = None;
+                for f in &packet.facts { if let Evidence::Test { name: n, passed, .. } = &f.evidence && n == name { seen = Some(seen.unwrap_or(true) && *passed); } }
+                seen
+            }
+            _ => None,
         };
-        if failed { out.push(Violation::Intent { detail: format!("witness '{}' failed in handoff facts", wt.id().as_str()) }); }
+        match outcome {
+            Some(true) => {}
+            Some(false) => out.push(Violation::Intent { detail: format!("witness '{}' failed in handoff facts", wt.id().as_str()) }),
+            None => out.push(Violation::Intent { detail: format!("witness '{}' has no verifiable passing evidence in handoff facts", wt.id().as_str()) }),
+        }
     }
     out
 }

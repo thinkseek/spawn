@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::coord::{
     Acceptance, BaseRef, Canonical, ContextRef, FileLockLease, IntentSpec, Sibling, TaskContract,
-    Text, leases_conflict,
+    Text, WitnessOracle, leases_conflict,
 };
 use spawn_core::event::ModelProfile;
 use spawn_core::feature_coverage::FeatureRegistry;
@@ -387,6 +387,27 @@ pub(crate) fn mirror_directory(backlog: &str) -> Result<String, String> {
     }
 }
 
+fn intent_self_acceptance(spec: &IntentSpec) -> Vec<Acceptance> {
+    let mut acc: Vec<Acceptance> = spec
+        .witnesses
+        .iter()
+        .filter_map(|w| match w.oracle() {
+            Some(WitnessOracle::Check { name }) => Some(Acceptance::Check { name: name.clone() }),
+            Some(WitnessOracle::Test { name }) => Some(Acceptance::Test { name: name.clone() }),
+            Some(WitnessOracle::Scenario { name }) => {
+                Some(Acceptance::Scenario { name: name.clone() })
+            }
+            _ => None,
+        })
+        .collect();
+    if acc.is_empty() {
+        acc.push(Acceptance::Check {
+            name: Text::new("intent").expect("static name"),
+        });
+    }
+    acc
+}
+
 fn task_of(text: &str, at: &str) -> Result<Task, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("parse {at}: {e}"))?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
@@ -396,7 +417,7 @@ fn task_of(text: &str, at: &str) -> Result<Task, String> {
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| format!("{at} has no id"))?;
     let prompt = s("prompt").ok_or_else(|| format!("{at} has no prompt"))?;
-    Ok(Task {
+    let task = Task {
         id,
         title: s("title").unwrap_or_else(|| format!("Task {id}")),
         prompt,
@@ -462,12 +483,24 @@ fn task_of(text: &str, at: &str) -> Result<Task, String> {
         },
         intent: match v.get("intent") {
             None | Some(Value::Null) => None,
-            Some(raw) => Some(
-                serde_json::from_value(raw.clone())
-                    .map_err(|e| format!("{at}: malformed `intent`: {e}"))?,
-            ),
+            Some(raw) => {
+                let spec: IntentSpec = serde_json::from_value(raw.clone())
+                    .map_err(|e| format!("{at}: malformed `intent`: {e}"))?;
+                crate::coord_cli::intent_cmd::validate_intent_spec(
+                    &spec,
+                    &intent_self_acceptance(&spec),
+                )
+                .map_err(|e| format!("{at}: {e}"))?;
+                Some(spec)
+            }
         },
-    })
+    };
+    if task.intent.is_some() && task.feature.is_none() {
+        return Err(format!(
+            "{at}: `intent` requires `feature` so a contract can enforce it"
+        ));
+    }
+    Ok(task)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1844,6 +1877,11 @@ fn assign(
     };
     let outcome = if let Some(fid) = params.feature_id {
         assign_contracted_objective(&params, fid)?
+    } else if params.intent.is_some() {
+        return Err(format!(
+            "objective {} has an intent but no feature contract",
+            task.id
+        ));
     } else {
         let task_id = store
             .objective_assign_as(&params.assignment)

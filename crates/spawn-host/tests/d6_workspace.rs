@@ -476,3 +476,27 @@ fn merge_and_set_aside_sweep_write_temps() {
     assert!(!view.join(".spawn-d6-tmp-stale-2").exists());
     assert!(!view.join("src/.spawn-d6-tmp-stale-3").exists());
 }
+
+#[test]
+fn reflink_probe_does_not_follow_preexisting_symlinks() {
+    use spawn_host::reflink_supported;
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-reflink-probe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, b"keep-me").unwrap();
+    let pid = std::process::id();
+    for seq in 0..1024 {
+        let _ =
+            std::os::unix::fs::symlink(&victim, dir.join(format!(".reflink-probe-{pid}-{seq}")));
+    }
+    let _ = reflink_supported(&dir);
+    assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+    let _ = fs::remove_dir_all(&dir);
+}

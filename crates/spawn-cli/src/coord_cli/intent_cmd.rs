@@ -152,28 +152,35 @@ fn adversarial_brief_command(rest: &[String]) -> Result<i32, String> {
 }
 
 #[rustfmt::skip]
-fn push_ce(out: &mut Vec<Witness>, id: &str, metric: &str, claim: String) {
-    if let (Ok(id), Ok(claim), Ok(metric)) = (Text::new(id), Text::new(claim), Text::new(metric)) {
-        out.push(Witness::Counterexample { id, claim, oracle: Some(WitnessOracle::Conservation { metric, max_violation: 0 }) });
-    }
+fn clip_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max { return s.to_string(); }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    s[..end].to_string()
+}
+
+#[rustfmt::skip]
+fn push_ce(out: &mut Vec<Witness>, id: &str, metric: &str, claim: &str) {
+    let (Ok(id), Ok(claim), Ok(metric)) = (Text::new(clip_bytes(id, 64)), Text::new(clip_bytes(claim, 400)), Text::new(clip_bytes(metric, 120))) else { return; };
+    out.push(Witness::Counterexample { id, claim, oracle: Some(WitnessOracle::Conservation { metric, max_violation: 0 }) });
 }
 
 #[rustfmt::skip]
 pub(crate) fn witnesses_from_report(report: &Value) -> Vec<Witness> {
     let (mut out, m) = (Vec::new(), delivery_conservation_metrics(report));
     if let Some(&g) = m.get("wall_gap_ms").filter(|&&n| n > 0) {
-        push_ce(&mut out, "wall_gap_zero", "wall_gap_ms", format!("wall_gap_ms={g} must conserve to 0"));
+        push_ce(&mut out, "wall_gap_zero", "wall_gap_ms", &format!("wall_gap_ms={g} must conserve to 0"));
     }
     if let Some(&u) = m.get("unclassified_events").filter(|&&n| n > 0) {
-        push_ce(&mut out, "zero_unclassified_events", "unclassified_events", format!("{u} unclassified event(s) must conserve to 0"));
+        push_ce(&mut out, "zero_unclassified_events", "unclassified_events", &format!("{u} unclassified event(s) must conserve to 0"));
     }
     if let Some(&a) = m.get("ambiguous_actors").filter(|&&n| n > 0) {
-        push_ce(&mut out, "zero_ambiguous_actors", "ambiguous_actors", format!("{a} ambiguous actor attribution(s)"));
+        push_ce(&mut out, "zero_ambiguous_actors", "ambiguous_actors", &format!("{a} ambiguous actor attribution(s)"));
     }
     let mut fails: Vec<_> = m.iter().filter_map(|(k, &n)| k.strip_prefix("failure_").map(|s| (s, n))).collect();
     fails.sort_by_key(|&(s, n)| (Reverse(n), s));
     for (slug, n) in fails.into_iter().take(2) {
-        push_ce(&mut out, &format!("fail_{slug}"), &format!("failure_{slug}"), format!("{n} {slug} failure(s); keep at 0"));
+        push_ce(&mut out, &format!("fail_{slug}"), &format!("failure_{slug}"), &format!("{n} {slug} failure(s); keep at 0"));
     }
     out
 }
