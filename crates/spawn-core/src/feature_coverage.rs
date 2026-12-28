@@ -1164,12 +1164,6 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
     wildcard_match(&p, &t, &'*', &'?')
 }
 
-/// Validate a [`FeatureRegistry`] for structural consistency: duplicate IDs,
-pub fn validate_registry(registry: &FeatureRegistry) -> ConsistencyReport {
-    let compiled = CompiledBoundary::new(&registry.boundary);
-    validate_registry_with(registry, &compiled)
-}
-
 fn validate_registry_with(
     registry: &FeatureRegistry,
     boundary: &CompiledBoundary<'_>,
@@ -1230,6 +1224,12 @@ fn validate_registry_with(
     ] {
         detect_cycles(label, &known_ids, edges, &mut report.cycle_errors);
     }
+    detect_mixed_hierarchy_cycles(
+        &known_ids,
+        &parent_edges,
+        &contains_edges,
+        &mut report.cycle_errors,
+    );
     for v in [
         &mut report.orphan_features,
         &mut report.dangling_relations,
@@ -1443,6 +1443,92 @@ fn dfs_cycle<'a>(
     color.insert(node, 2);
 }
 
+fn detect_mixed_hierarchy_cycles(
+    nodes: &BTreeSet<String>,
+    parent_edges: &BTreeMap<String, Vec<String>>,
+    contains_edges: &BTreeMap<String, Vec<String>>,
+    out: &mut Vec<String>,
+) {
+    // Normalize both links to child -> parent so a valid pair declared both ways
+    // (parent field plus contains relation) is one edge, not a two-node cycle.
+    let mut edges: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+    for (child, parents) in parent_edges {
+        for parent in parents {
+            edges
+                .entry(child.clone())
+                .or_default()
+                .push((parent.clone(), false));
+        }
+    }
+    for (parent, children) in contains_edges {
+        for child in children {
+            edges
+                .entry(child.clone())
+                .or_default()
+                .push((parent.clone(), true));
+        }
+    }
+    let mut color: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut kinds: Vec<bool> = Vec::new();
+    for start in nodes {
+        if color.get(start.as_str()).copied().unwrap_or(0) == 0 {
+            dfs_mixed_hierarchy_cycles(
+                start.as_str(),
+                &edges,
+                &mut color,
+                &mut stack,
+                &mut kinds,
+                out,
+            );
+        }
+    }
+}
+
+fn dfs_mixed_hierarchy_cycles<'a>(
+    node: &'a str,
+    edges: &'a BTreeMap<String, Vec<(String, bool)>>,
+    color: &mut BTreeMap<&'a str, u8>,
+    stack: &mut Vec<&'a str>,
+    kinds: &mut Vec<bool>,
+    out: &mut Vec<String>,
+) {
+    color.insert(node, 1);
+    stack.push(node);
+    if let Some(neighbors) = edges.get(node) {
+        for (next, contains) in neighbors {
+            match color.get(next.as_str()).copied().unwrap_or(0) {
+                0 => {
+                    kinds.push(*contains);
+                    dfs_mixed_hierarchy_cycles(next.as_str(), edges, color, stack, kinds, out);
+                    kinds.pop();
+                }
+                1 => {
+                    if let Some(pos) = stack.iter().position(|entry| *entry == next.as_str()) {
+                        let mut has_contains = *contains;
+                        let mut has_parent = !*contains;
+                        for kind in &kinds[pos..] {
+                            if *kind {
+                                has_contains = true;
+                            } else {
+                                has_parent = true;
+                            }
+                        }
+                        if has_contains && has_parent {
+                            let mut cycle: Vec<&str> = stack[pos..].to_vec();
+                            cycle.push(next.as_str());
+                            out.push(format!("hierarchy cycle: {}", cycle.join(" -> ")));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.pop();
+    color.insert(node, 2);
+}
+
 /// Run a complete, deterministic coverage and consistency scan comparing a
 pub fn scan_coverage(
     registry: &FeatureRegistry,
@@ -1503,7 +1589,9 @@ pub fn scan_coverage(
         .count();
     let invalid_relations = consistency.dangling_relations.len()
         + consistency.self_links.len()
-        + consistency.cycle_errors.len();
+        + consistency.cycle_errors.len()
+        + consistency.duplicate_feature_ids.len()
+        + consistency.invalid_paths.len();
 
     let counts = ScanCounts {
         total_seen: in_scope_map.len() + excluded_files.len(),
@@ -2179,3 +2267,7 @@ impl<'a> RenameInvertedIndex<'a> {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "feature_coverage_tests.rs"]
+mod tests;
