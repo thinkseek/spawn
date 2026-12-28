@@ -1,0 +1,71 @@
+# Spawn task lifecycle and landing safety intent specification
+# Canonical transitions live in spawn-core::verified::task_lifecycle and
+# spawn-core::mission::TaskState; cross-family review and sealed handoff gates
+# guard entry into landing and final landing commits.
+
+node task-lifecycle
+  must_hold: Task states advance monotonically and terminal states absorb every event
+  must_hold: Landing begins and commits only after an accepted gate verdict
+  must_hold: Intent tightness reviews require an independent model family
+  must_hold: Handoff sealing rejects stale, missing, forged, or over-cap artifacts
+  must_hold: Sealed handoff Done outcomes require every witnessed test and check to pass
+  must_hold: Malformed handoff drafts fail preflight before sealing or landing
+  must_hold: Landing commits are single two-parent commits carrying the task landing message
+  must_not: Revive a terminal task state or commit a landing without gate acceptance
+  must_not: Accept same-family tightness review or a sealed handoff with invalid artifacts
+  positive p_task_state oracle=test:task_lifecycle_exhaustive_98_inputs_and_invariants: Task lifecycle exhaustively preserves gate and terminal invariants across all inputs
+  positive p_state_helpers oracle=test:task_state_transition_helpers_enforce_gate_and_terminal_invariants: Task state transition helpers enforce gate and terminal invariants
+  positive p_cross_family oracle=test:tightness_blocks_same_model_family_and_producer_family_self_review: Tightness review blocks same-family and producer-family self review
+  positive p_handoff_seal oracle=test:handoff_seal_and_preflight_validation_contract: Handoff seal binds digests and rejects stale, missing, forged, or over-cap artifacts
+  positive p_intent_seal oracle=test:check_intent_sealing_contract: Hash intent sealing refuses done handoffs with failed or missing oracle evidence
+  positive p_handoff_preflight oracle=test:handoff_draft_parser_and_preflight_contract: Handoff draft parser and preflight accept valid drafts and reject malformed edits
+  positive p_landing_commit oracle=test:a_landing_is_one_two_parent_commit_on_main_with_its_message: A landing creates one two-parent commit on main carrying its message
+  counterexample c_terminal_revival oracle=test:task_state_transition_helpers_enforce_gate_and_terminal_invariants: Terminal landed and cancelled tasks never revive on any event
+  counterexample c_ungated_landing oracle=test:task_state_transition_helpers_enforce_gate_and_terminal_invariants: Landing entry and commit are refused without gate acceptance
+  counterexample c_self_review oracle=test:tightness_blocks_same_model_family_and_producer_family_self_review: Same model family or producer self review is rejected
+  counterexample c_handoff_early_reject oracle=test:handoff_seal_and_preflight_validation_contract: Stale contract, missing or non-blob path, forged blob, and over-cap packets are rejected early
+  counterexample c_intent_refusal oracle=test:check_intent_sealing_contract: Failed intent oracle evidence refuses sealing of a done handoff
+  counterexample c_preflight_malformed oracle=test:handoff_draft_parser_and_preflight_contract: Malformed handoff draft fields are rejected before sealing
+  counterexample c_landing_message_drop oracle=test:an_objective_landing_names_its_title_objective_and_task_and_summarises_the_report: Objective landings must name their objective and task and summarise the report
+
+node task-landing-safety
+  inherit task-lifecycle
+  must_hold: Task states advance monotonically and terminal states absorb every event
+  must_hold: Landing begins and commits only after an accepted gate verdict
+  must_hold: Intent tightness reviews require an independent model family
+  must_hold: Handoff sealing rejects stale, missing, forged, or over-cap artifacts
+  must_hold: Sealed handoff Done outcomes require every witnessed test and check to pass
+  must_hold: Malformed handoff drafts fail preflight before sealing or landing
+  must_hold: Landing commits are single two-parent commits carrying the task landing message
+  must_hold: Landing entry and commit both require gate_accepted and done handoffs must satisfy intent witness evidence
+  must_not: Commit a landing from an ungated task revision
+  positive p_task_state oracle=test:task_lifecycle_exhaustive_98_inputs_and_invariants: Task lifecycle exhaustively preserves gate and terminal invariants across all inputs
+  positive p_state_helpers oracle=test:task_state_transition_helpers_enforce_gate_and_terminal_invariants: Task state transition helpers enforce gate and terminal invariants
+  positive p_cross_family oracle=test:tightness_blocks_same_model_family_and_producer_family_self_review: Tightness review blocks same-family and producer-family self review
+  positive p_handoff_seal oracle=test:handoff_seal_and_preflight_validation_contract: Handoff seal binds digests and rejects stale, missing, forged, or over-cap artifacts
+  positive p_intent_seal oracle=test:check_intent_sealing_contract: Hash intent sealing refuses done handoffs with failed or missing oracle evidence
+  positive p_handoff_preflight oracle=test:handoff_draft_parser_and_preflight_contract: Handoff draft parser and preflight accept valid drafts and reject malformed edits
+  positive p_landing_commit oracle=test:a_landing_is_one_two_parent_commit_on_main_with_its_message: A landing creates one two-parent commit on main carrying its message
+  counterexample c_terminal_revival oracle=test:task_state_transition_helpers_enforce_gate_and_terminal_invariants: Terminal landed and cancelled tasks never revive on any event
+  counterexample c_ungated_landing oracle=test:task_state_transition_helpers_enforce_gate_and_terminal_invariants: Landing entry and commit are refused without gate acceptance
+  counterexample c_self_review oracle=test:tightness_blocks_same_model_family_and_producer_family_self_review: Same model family or producer self review is rejected
+  counterexample c_handoff_early_reject oracle=test:handoff_seal_and_preflight_validation_contract: Stale contract, missing or non-blob path, forged blob, and over-cap packets are rejected early
+  counterexample c_intent_refusal oracle=test:check_intent_sealing_contract: Failed intent oracle evidence refuses sealing of a done handoff
+  counterexample c_preflight_malformed oracle=test:handoff_draft_parser_and_preflight_contract: Malformed handoff draft fields are rejected before sealing
+  counterexample c_landing_message_drop oracle=test:an_objective_landing_names_its_title_objective_and_task_and_summarises_the_report: Objective landings must name their objective and task and summarise the report
+
+refine task-lifecycle -> task-landing-safety
+  cover p_task_state -> task-landing-safety
+  cover p_state_helpers -> task-landing-safety
+  cover p_cross_family -> task-landing-safety
+  cover p_handoff_seal -> task-landing-safety
+  cover p_intent_seal -> task-landing-safety
+  cover p_handoff_preflight -> task-landing-safety
+  cover p_landing_commit -> task-landing-safety
+  cover c_terminal_revival -> task-landing-safety
+  cover c_ungated_landing -> task-landing-safety
+  cover c_self_review -> task-landing-safety
+  cover c_handoff_early_reject -> task-landing-safety
+  cover c_intent_refusal -> task-landing-safety
+  cover c_preflight_malformed -> task-landing-safety
+  cover c_landing_message_drop -> task-landing-safety

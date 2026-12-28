@@ -5610,10 +5610,13 @@
         "spec/intent/cairn.h",
         "spec/intent/cairn.proof.json",
         "spec/intent/cairn.release.ll",
+        "spec/intent/d6-cas-integrity.intent",
         "spec/intent/delivery-conservation.intent",
         "spec/intent/gate_policy.ca",
         "spec/intent/node_upgrade.ca",
+        "spec/intent/quota-routing.intent",
         "spec/intent/quota_routing.ca",
+        "spec/intent/task-lifecycle.intent",
         "spec/intent/task_lifecycle.ca"
       ],
       "relations": [
