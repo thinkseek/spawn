@@ -303,9 +303,18 @@ function normalizeEvaluation(value: unknown) {
         model_capability_or_speed: readNum(value.loss_attribution.model_capability_or_speed),
         harness_compat: readNum(value.loss_attribution.harness_compat),
         system_friction: readNum(value.loss_attribution.system_friction),
+        system_friction_tasks: optNum(value.loss_attribution.system_friction_tasks),
+        system_friction_24h: optNum(value.loss_attribution.system_friction_24h),
+        system_friction_tasks_24h: optNum(value.loss_attribution.system_friction_tasks_24h),
+        window_since_ms: optNum(value.loss_attribution.window_since_ms),
         primary_bottleneck: optionalText(value.loss_attribution.primary_bottleneck) ?? "none",
       }
     : null;
+  const parseByDifficulty = (raw: unknown): Record<string, { judged_samples: number; clean_pass_bps: number; p80_exec_secs: number }> => {
+    const out: Record<string, { judged_samples: number; clean_pass_bps: number; p80_exec_secs: number }> = {};
+    if (isObject(raw)) for (const [k, v] of Object.entries(raw)) if (isObject(v)) out[k] = { judged_samples: readNum(v.judged_samples), clean_pass_bps: readNum(v.clean_pass_bps), p80_exec_secs: readNum(v.p80_exec_secs) };
+    return out;
+  };
   const parseBoardRow = (r: unknown) => {
     if (!isObject(r)) return null;
     const preset_id = optionalText(r.preset_id);
@@ -322,6 +331,11 @@ function normalizeEvaluation(value: unknown) {
       timeout_samples: readNum(r.timeout_samples),
       rework_samples: readNum(r.rework_samples),
       p80_exec_secs: optNum(r.p80_exec_secs),
+      median_exec_secs: optNum(r.median_exec_secs),
+      median_queue_secs: optNum(r.median_queue_secs),
+      median_verify_secs: optNum(r.median_verify_secs),
+      infra_fault_samples: readNum(r.infra_fault_samples),
+      by_difficulty: parseByDifficulty(r.by_difficulty),
       evidence_sufficient: r.evidence_sufficient === true,
       recommended_fit: (VALID_FITS.includes(fit as RecommendedFit) ? fit : "needs_evidence") as RecommendedFit,
     };
@@ -375,10 +389,13 @@ function normalizeEvaluation(value: unknown) {
       difficulty,
       urgency: (optionalText(c.urgency) === "async" ? "async" : "interactive") as "interactive" | "async",
       selected_preset_id: optionalText(c.selected_preset_id),
+      selected_grade: normalizeSkillGrade(c.selected_grade),
       harness: optionalText(c.harness),
       model: optionalText(c.model),
       clean_pass_bps: optNum(c.clean_pass_bps),
       expected_secs: optNum(c.expected_secs),
+      exec_secs: optNum(c.exec_secs),
+      queue_verify_secs: optNum(c.queue_verify_secs),
       sla_secs: optNum(c.sla_secs),
       within_sla: c.within_sla === true,
       effect_loss: optNum(c.effect_loss),
@@ -403,6 +420,8 @@ function normalizeEvaluation(value: unknown) {
       rsi_command: optionalText(d.rsi_command) ?? "",
     };
   });
+  const rawCls = isObject(value.classifier_status) ? value.classifier_status : null;
+  const classifier_status = rawCls ? { mode: optionalText(rawCls.mode) ?? "auto", effective_method: optionalText(rawCls.effective_method) ?? "rule-two-axis", configured_endpoints: readNum(rawCls.configured_endpoints), cooling_endpoints: readNum(rawCls.cooling_endpoints), primary_model: optionalText(rawCls.primary_model) } : null;
   return {
     router_name: optionalText(value.router_name) ?? "EffectFirstRouter",
     system_score,
@@ -412,6 +431,8 @@ function normalizeEvaluation(value: unknown) {
     drift_alerts,
     scenario_matrix,
     rsi_diagnostics,
+    classifier_status,
+    reprobe_interval_secs: optNum(value.reprobe_interval_secs),
   };
 }
 export type EvaluationReport = NonNullable<ReturnType<typeof normalizeEvaluation>>;
@@ -454,6 +475,7 @@ export function normalizeUiEval(value: unknown): UiEvalSnapshot | null {
 export interface GradingCatalog {
   presets: GradingPreset[];
   profiles: string[];
+  reprobe_interval_secs: number | null;
   systemFriction: SystemFriction;
   resourceRouting?: ResourceRoutingCatalog;
   evaluation?: EvaluationReport;
@@ -478,6 +500,7 @@ export function normalizeGrading(raw: unknown): GradingCatalog {
   return {
     presets,
     profiles,
+    reprobe_interval_secs: optNum(obj.reprobe_interval_secs),
     systemFriction,
     ...(resourceRouting ? { resourceRouting } : {}),
     ...(evaluation ? { evaluation } : {}),
