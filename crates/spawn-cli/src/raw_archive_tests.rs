@@ -75,6 +75,7 @@ fn load_secret_key_derives_deterministically_from_existing_backup_key_file() {
     let path = std::env::temp_dir().join(format!("spawn-raw-seed-{}.key", std::process::id()));
     let _ = fs::remove_file(&path);
     fs::write(&path, "existing-backup-passphrase-never-rotated\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(load_secret_key(path.to_str().unwrap()).is_err());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let sk1 = load_secret_key(path.to_str().unwrap()).unwrap();
