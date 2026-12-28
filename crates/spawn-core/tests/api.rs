@@ -1712,3 +1712,18 @@ fn replay_preserves_first_delivery_and_excludes_non_quality_refusals() {
     assert_eq!(ep11.rework, 5);
     assert_eq!(ep11.quality_rejections, 1);
 }
+
+#[test]
+fn verify_chain_module_path_is_not_treated_as_infra() {
+    use spawn_core::control::is_gate_infra_refusal;
+    assert!(!is_gate_infra_refusal(
+        None,
+        Some("verify_chain::tests::foo failed"),
+        None
+    ));
+    assert!(is_gate_infra_refusal(
+        None,
+        Some("\tverify_chain: untrusted_verifier_digest"),
+        None
+    ));
+}

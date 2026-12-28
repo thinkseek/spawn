@@ -2751,14 +2751,14 @@ begin
                -- Agent grading: only a quality rejection, never a conflict, incompatible head, or landing/verifier/base-build infra refusal.
                quality_rejections = quality_rejections + case when v_verdict = 'rejected'
                    and coalesce(p_record ->> 'refusal_kind', '') <> 'landing_infra'
-                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'verify_chain refused%'
-                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'verify_chain:%'
-                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'graft quarantine rejected%'
-                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'base does not build%'
-                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'verify_chain refused%'
-                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'verify_chain:%'
-                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'graft quarantine rejected%'
-                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'base does not build%'
+                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'verify_chain refused')
+                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'verify_chain: ')
+                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'graft quarantine rejected')
+                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'base does not build')
+                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'verify_chain refused')
+                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'verify_chain: ')
+                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'graft quarantine rejected')
+                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'base does not build')
                    then 1 else 0 end,
                -- The load-sensitive bound.
                gate_load_sensitive_pushed = case

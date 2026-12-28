@@ -219,6 +219,7 @@ pub use record_wire::control_kind_set;
 pub use replay::replay_task_episodes;
 pub use replay_checkpoint::ReplayCheckpointError;
 pub use replay_state::ReplayState;
+pub use replay_tasks::{is_gate_infra_refusal, is_non_quality_review};
 pub use source_records::{
     SourceHeldRecord, SourceHoldExpiredRecord, SourceMainGreenRecord, SourceMainProbeRecord,
     SourceMainRedRecord, SourceMovedRecord, SourcePushNoVerdictRecord, SourcePushRefusedRecord,

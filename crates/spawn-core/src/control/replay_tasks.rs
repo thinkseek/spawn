@@ -15,6 +15,33 @@ use super::task_records::{
 use super::task_reported::TaskReportedRecord;
 use super::vocab::AcceptMode;
 
+/// Whether a `task.gated` `rejected` verdict is a landing, verifier, or
+/// broken-base infrastructure refusal rather than an agent code-quality defect.
+#[must_use]
+pub fn is_gate_infra_refusal(
+    refusal_kind: Option<&str>,
+    reason: Option<&str>,
+    note: Option<&str>,
+) -> bool {
+    if refusal_kind == Some("landing_infra") {
+        return true;
+    }
+    [reason, note].into_iter().flatten().any(|text| {
+        let r = text.trim_start();
+        r.starts_with("verify_chain refused")
+            || r.starts_with("verify_chain: ")
+            || r.starts_with("graft quarantine rejected")
+            || r.starts_with("base does not build")
+    })
+}
+
+/// Whether a rejected `task.reviewed` record is a non-quality protocol/handoff
+/// refusal (`quality: false`, or `remote-report-refused` with `quality` omitted/null).
+#[must_use]
+pub fn is_non_quality_review(quality: Option<bool>, by: Option<&str>) -> bool {
+    quality == Some(false) || (quality.is_none() && by == Some("remote-report-refused"))
+}
+
 fn stage(ep: &mut TaskEpisode, seq: i64, at_ms: i64, kind: ControlRecordKind) {
     ep.stages.push(EpisodeStage {
         event_seq: seq,
@@ -64,7 +91,8 @@ impl ReplayState {
             ep.deliveries += 1;
             ep.last_command_id = r.command_id;
             ep.last_remote_job.clone_from(&r.remote_job);
-            ep.first_delivered_at_ms.get_or_insert(at_ms);
+            let first = ep.first_delivered_at_ms().unwrap_or(at_ms);
+            ep.first_delivered_at_ms = Some(first);
             ep.delivered_at_ms = Some(at_ms);
         });
     }
@@ -104,10 +132,7 @@ impl ReplayState {
             ep.state = TaskState::Revise;
             ep.review_note.clone_from(&r.note);
             ep.rework += 1;
-            if !crate::grading::AttemptFailureKind::is_non_quality_review(
-                r.quality,
-                r.by.as_deref(),
-            ) {
+            if !is_non_quality_review(r.quality, r.by.as_deref()) {
                 ep.quality_rejections += 1;
             }
         }
@@ -236,7 +261,7 @@ fn apply_gate_verdict(
             ep.review_note = note.map(str::to_string);
             ep.rework += 1;
             if matches!(outcome, GateOutcome::Rejected { .. })
-                && !crate::grading::AttemptFailureKind::is_gate_infra_refusal(
+                && !is_gate_infra_refusal(
                     record.refusal_kind.as_deref(),
                     record.reason.as_deref(),
                     record.note.as_deref(),
