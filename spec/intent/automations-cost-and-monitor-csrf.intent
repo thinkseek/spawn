@@ -1,0 +1,31 @@
+node automations-cost-and-monitor-csrf
+  must_hold: Automation runs reconcile authoritative task cost from the cost ledger with estimate fallbacks, enforce paid spend caps after tick reconciliation, and deduplicate events per automation so shared events fan out
+  must_hold: Scheduled and long-running automation ticks advance watermark or defer due while a run is in flight and recover after cancelled tasks or paused missions instead of spinning
+  must_hold: Scorecard history clipping retains rolling seven-day verification tails for previous and current day windows
+  must_hold: POST /api/graft/monitor and POST /api/features/scan require full mutation authorization including origin and expected-principal checks before ingesting or scanning
+  must_hold: Checkpoint journal durability fails unavailable when refs.journal cannot record the checkpoint and a dedup retry heals it idempotently, while attach tickets redeem atomically once
+  must_not: Ignore authoritative ledger cost, agree on a global event dedup index or in-flight tick spin, or drop the rolling seven-day verification tail
+  must_not: Accept cross-origin monitor ingest or mismatched-principal feature scan, silently lose a checkpoint journal entry, or redeem one attach ticket twice
+  positive p_paid_cap_authoritative_cost oracle=test:automation_paid_cap_trips_after_tick_reconciles_authoritative_task_cost: Paid cap trips after tick reconciles authoritative task cost into spent_usd_micros and blocks the next event
+  positive p_cost_ledger_fallback oracle=test:automation_complete_run_uses_task_cost_ledger_and_keeps_fallbacks: Complete run uses the task cost ledger first and keeps explicit and stored estimate fallbacks
+  positive p_event_dedup_fanout oracle=test:automation_event_dedup_fans_out_to_every_matching_automation: Shared event dedup keys are scoped per automation so every matching automation fires once
+  positive p_event_index_upgrade oracle=test:automation_legacy_global_event_index_is_replaced_by_per_automation_index: Legacy global event dedup index is replaced by the per-automation index on migration
+  positive p_scheduled_catch_up_pacing oracle=test:automation_scheduled_catch_up_in_flight_defers_due_without_spinning: Scheduled catch-up with an in-flight run defers due without spinning
+  positive p_scheduled_skip_pacing oracle=test:automation_scheduled_skip_in_flight_advances_watermark_and_due: Scheduled skip with an in-flight run advances watermark and due once
+  positive p_long_run_cancel_recovery oracle=test:automation_long_running_cancelled_task_advances_attempt_and_next_due: Long-running cancelled task advances attempt and next due
+  positive p_long_run_paused_recovery oracle=test:automation_long_running_paused_mission_blocks_sleeps_then_recovers: Long-running paused mission blocks and sleeps then recovers
+  positive p_scorecard_verification_tail oracle=test:scorecard_clip_retains_rolling_seven_day_verifications_for_previous_and_day_windows: Scorecard clip retains rolling seven-day verification tails for previous and current day windows
+  positive p_monitor_csrf_guard oracle=test:graft_monitor_cookie_ingest_requires_mutation_authorization: Graft monitor cookie ingest POST requires mutation authorization and refuses cross-origin and principal mismatch
+  positive p_feature_scan_csrf_guard oracle=test:feature_scan_post_uses_full_mutation_authorization: Feature scan POST uses full mutation authorization including expected-principal
+  positive p_checkpoint_journal_heal oracle=test:cas_sync_checkpoint_journal_failure_is_retry_healed_by_dedup: Checkpoint journal failure refuses unavailable and a dedup retry heals one journal entry idempotently
+  positive p_attach_ticket_atomic oracle=test:concurrent_attach_stream_single_ticket_reaches_open_attach_once: Concurrent attach streams with one ticket reach open attach exactly once
+  positive p_behavioral_oracle oracle=test:phase5_automations_cost_and_monitor_csrf_oracle: Spawn-core dedup keys and paid-cap authorization enforce per-automation and fail-closed accounting
+  counterexample c_shared_event_suppressed oracle=test:automation_event_dedup_fans_out_to_every_matching_automation: A shared event admitted by automation A must never be suppressed for automation B
+  counterexample c_legacy_global_index_kept oracle=test:automation_legacy_global_event_index_is_replaced_by_per_automation_index: The legacy global event index must not survive migration
+  counterexample c_paid_cap_bypass_after_tick oracle=test:automation_paid_cap_trips_after_tick_reconciles_authoritative_task_cost: Reconciled spend over the paid cap must block the next event
+  counterexample c_inflight_tick_spin oracle=test:automation_scheduled_catch_up_in_flight_defers_due_without_spinning: An in-flight catch-up run must defer due rather than re-fire or spin
+  counterexample c_scorecard_tail_dropped oracle=test:scorecard_clip_retains_rolling_seven_day_verifications_for_previous_and_day_windows: Verification records inside the rolling seven-day tail must not be clipped away
+  counterexample c_monitor_cross_origin_ingest oracle=test:graft_monitor_cookie_ingest_requires_mutation_authorization: Cross-origin or principal-mismatched monitor ingest must return 403 and create no host file
+  counterexample c_scan_principal_mismatch oracle=test:feature_scan_post_uses_full_mutation_authorization: Feature scan POST with mismatched expected principal must return 403
+  counterexample c_checkpoint_journal_silent_loss oracle=test:cas_sync_checkpoint_journal_failure_is_retry_healed_by_dedup: A failed refs.journal append must fail the checkpoint and heal on retry without duplicate lines
+  counterexample c_attach_ticket_double_redeem oracle=test:concurrent_attach_stream_single_ticket_reaches_open_attach_once: A single attach ticket must not redeem twice under concurrent streams

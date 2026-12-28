@@ -1,0 +1,23 @@
+node d6-workspace-and-observe-only-isolation
+  must_hold: D6 workspace path resolution confines operations to a normalized strict descendant of the workspace root while rejecting parent or curdir traversal and the root itself
+  must_hold: Per-branch staging names isolate branches, sweeps remove only dead-owner entries for the exact branch while keeping replaced backups and prefix siblings, and atomic private writes plus merges sweep stale temps
+  must_hold: Process identity requires a live, non-zombie, UID-matching and start-time-matching leader with a non-zero start before session signaling or wait guards
+  must_hold: Herdr observe_only terminals refuse mutating send-text, send-keys, and interrupt actions before any upstream call, and web #/agents keeps the Two-Screen Constitution with fail-closed viewer role gating
+  must_not: Escape the D6 workspace root, cross-delete prefix-related or replaced branch staging, collide temp file names, or leave stale write temps across merge and set-aside
+  must_not: Signal a reused or zombie PID without live UID and start-time verification, or execute mutating Herdr actions on observe_only terminals
+  must_not: Render a web composer or interactive attach for viewer or observe-only carriers, mix terminal and swarm console screens, or treat unknown roles as operators
+  positive p_d6_containment oracle=test:checked_path_rejects_parent_traversal_and_root_itself: D6 checked_path rejects parent traversal, curdir segments, and root itself while accepting clean descendants
+  positive p_d6_staging_isolation oracle=test:staging_is_isolated_per_branch_and_keeps_replaced_backups: Branch staging tags are hex-isolated per branch and stale sweeps preserve replaced backups and sibling prefixes
+  positive p_d6_atomic_temp_names oracle=test:atomic_write_bytes_appends_temp_suffix_to_full_file_name: Atomic temp paths append a suffix to the full file name so sibling names never collide
+  positive p_d6_merge_temp_sweep oracle=test:merge_and_set_aside_sweep_write_temps: Merge and set-aside sweep stale write temps in touched and root directories
+  positive p_git_marks_private oracle=test:fast_import_marks_live_in_private_temp_dir: Fast-import marks live in a private 0700 temp directory with atomic private writes
+  positive p_process_live_start oracle=test:leads_its_session_requires_live_matching_nonzero_start: Session leadership requires a live non-zombie process with matching non-zero start time
+  positive p_process_uid_start_signal oracle=test:session_members_verify_uid_and_leader_start: Session member signaling verifies UID ownership and leader start time before signaling
+  positive p_herdr_observe_only oracle=test:execute_rejects_mutating_actions_on_observe_only_terminal: Herdr observe_only terminals refuse send-text, send-keys, and interrupt with StateConflict before mutation
+  positive p_web_two_screen_oracle oracle=test:phase5_d6_workspace_and_observe_only_isolation_oracle: Web Two-Screen routing, viewer role fail-closed defaults, and Herdr plus D6 guards hold in source contracts
+  counterexample c_d6_parent_escape oracle=test:checked_path_rejects_parent_traversal_and_root_itself: Parent traversal, curdir, or root-equal workspace paths must be refused without touching victims
+  counterexample c_d6_staging_cross_delete oracle=test:staging_is_isolated_per_branch_and_keeps_replaced_backups: Sweeping branch a must never delete sibling branch a.b entries or replaced backups
+  counterexample c_process_pid_reuse oracle=test:leads_its_session_requires_live_matching_nonzero_start: Reused PIDs, zero start times, zombies, and mismatched starts must not lead a session
+  counterexample c_process_uid_mismatch oracle=test:session_members_verify_uid_and_leader_start: Session members with wrong UID or stale start time must never be signaled
+  counterexample c_herdr_observe_only_mutation oracle=test:execute_rejects_mutating_actions_on_observe_only_terminal: Mutating Herdr actions on observe_only terminals must fail before any upstream execute call
+  counterexample c_web_viewer_mutation oracle=test:phase5_d6_workspace_and_observe_only_isolation_oracle: Viewer and observe-only carriers must not render composers or interactive attach, and agent detail must stay a pure terminal screen
