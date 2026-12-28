@@ -186,11 +186,10 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 fn name_key_of(file: &Path) -> Result<[u8; 32], String> {
-    let mut opened = super::private_file(file, "the backup key")?;
-    let mut secret = Vec::new();
-    opened
-        .read_to_end(&mut secret)
-        .map_err(|e| format!("the backup key {}: {e}", file.display()))?;
+    let secret = crate::config::read_capped(
+        super::private_file(file, "the backup key")?,
+        &format!("the backup key {}", file.display()),
+    )?;
     // FROZEN segment-name derivation domain label.
     Ok(Sha256::new()
         .chain_update(b"spawn store: segment names\0")
@@ -289,11 +288,12 @@ pub(super) fn resolve_store_credential_path(
 }
 
 pub(crate) fn store_r2(file: &Path, bucket: Option<&str>) -> Result<super::R2, String> {
-    let mut opened = super::private_file(file, "the store credential")?;
-    let mut text = String::new();
-    opened
-        .read_to_string(&mut text)
-        .map_err(|e| format!("the store credential {}: {e}", file.display()))?;
+    let what = format!("the store credential {}", file.display());
+    let text = String::from_utf8(crate::config::read_capped(
+        super::private_file(file, "the store credential")?,
+        &what,
+    )?)
+    .map_err(|_| format!("{what} is not valid UTF-8"))?;
     let vars = super::parse_env_file(&text);
     let needed = |name: &str| {
         vars.get(name)

@@ -74,7 +74,8 @@ impl Drop for Bridge {
             pending.cancel.store(true, Ordering::SeqCst);
         }
         let drain = self.config.mount_drain;
-        let deadline = std::time::Instant::now() + drain;
+        let now = std::time::Instant::now();
+        let deadline = now.checked_add(drain).unwrap_or(now);
         let mut left = 0;
         for (command_id, pending) in mounting {
             while !pending.handle.is_finished() && std::time::Instant::now() < deadline {
@@ -82,6 +83,7 @@ impl Drop for Bridge {
             }
             if !pending.handle.is_finished() {
                 left += 1;
+                self.reap_detached_mount(command_id, pending);
                 continue;
             }
             if let Ok(Ok(workspace)) = pending.handle.join() {
@@ -134,7 +136,8 @@ impl Drop for Bridge {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let deadline = std::time::Instant::now() + KILL_DRAIN;
+        let now = std::time::Instant::now();
+        let deadline = now.checked_add(KILL_DRAIN).unwrap_or(now);
         let mut left = 0;
         for thread in threads {
             while !thread.is_finished() && std::time::Instant::now() < deadline {
@@ -151,6 +154,33 @@ impl Drop for Bridge {
                 "bridge: {left} kill(s) still waiting for their processes after {} s; left running",
                 KILL_DRAIN.as_secs()
             );
+        }
+    }
+}
+
+impl Bridge {
+    /// Join a mount worker that outlived the drop drain and clean up the
+    /// workspace it materializes, so a detached mount never leaks silently.
+    fn reap_detached_mount(&self, command_id: CommandId, pending: PendingMount) {
+        let workspaces = Arc::clone(&self.workspaces);
+        let log = Arc::clone(&self.log);
+        let after = self.cursor;
+        let spawned = std::thread::Builder::new()
+            .name("bridge-mount-reaper".to_owned())
+            .spawn(move || {
+                if let Ok(Ok(workspace)) = pending.handle.join() {
+                    let ready = || {
+                        super::mounts::unmount_still_safe(&log, &workspaces, &workspace, after)
+                    };
+                    if let Err(error) = workspaces.unmount_when(&workspace, &ready) {
+                        eprintln!(
+                            "bridge: detached mount for {command_id} could not be unmounted: {error}"
+                        );
+                    }
+                }
+            });
+        if spawned.is_err() {
+            eprintln!("bridge: detached mount for {command_id} could not be reaped");
         }
     }
 }

@@ -999,15 +999,18 @@ impl GatewayBridgeClient {
         ))
     }
 
-    pub(crate) fn is_observe_only_remote(&self, node: &str, local: &str) -> bool {
+    pub(crate) fn is_observe_only_remote(
+        &self,
+        node: &str,
+        local: &str,
+    ) -> Result<bool, (u16, String)> {
         let canonical = format!("{node}/{local}");
-        self.list_terminals(true, DiscoveryScope::All)
-            .is_ok_and(|list| {
-                list.into_iter().any(|t| {
-                    t.address == canonical
-                        && t.labels.get("spawn.control").map(String::as_str) == Some("observe_only")
-                })
+        self.list_terminals(true, DiscoveryScope::All).map(|list| {
+            list.into_iter().any(|t| {
+                t.address == canonical
+                    && t.labels.get("spawn.control").map(String::as_str) == Some("observe_only")
             })
+        })
     }
 
     pub(crate) fn events_with_origin(
@@ -2176,7 +2179,7 @@ fn ensure_interactive_target(
     if let Some(bridge) = shared.gateway_bridge.as_ref()
         && let Some((node, local)) = GatewayBridgeClient::split_remote_address(address)
     {
-        if bridge.is_observe_only_remote(node, local) {
+        if bridge.is_observe_only_remote(node, local)? {
             return Err((
                 409,
                 format!("observe_only: terminal {address} has no controllable input channel"),
@@ -2500,6 +2503,10 @@ fn authorize_stream(
         let ticket = lock(&TICKETS)
             .redeem(token, Instant::now())
             .ok_or_else(|| err_j(401, "attach ticket is invalid or already used"))?;
+        if ticket.mode.is_interactive() {
+            ensure_interactive_target(shared, &ticket.address, ticket.visibility)
+                .map_err(|(status, msg)| StreamReject::Json(status, msg))?;
+        }
         return Ok(StreamAuth {
             key,
             selects_main,

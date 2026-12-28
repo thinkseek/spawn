@@ -206,6 +206,16 @@ fn private_file(path: &Path, what: &str) -> Result<File, String> {
     ensure_ok(meta.len() > 0, || {
         format!("{what} {} is empty", path.display())
     })?;
+    ensure_ok(
+        meta.len() <= crate::config::MAX_CREDENTIAL_BYTES as u64,
+        || {
+            format!(
+                "{what} {} exceeds {} bytes",
+                path.display(),
+                crate::config::MAX_CREDENTIAL_BYTES
+            )
+        },
+    )?;
     #[cfg(unix)]
     {
         let mode = mode_of(&meta);
@@ -446,18 +456,15 @@ fn resolve_backup_r2(
 ) -> Result<R2, String> {
     let (vars, is_cred, label) =
         if let Some((_, mut opened)) = crate::config::open_credential_file(cred_dir, CRED_R2)? {
-            let mut txt = String::new();
-            opened
-                .read_to_string(&mut txt)
-                .map_err(|e| format!("credential {CRED_R2}: {e}"))?;
+            let bytes = crate::config::read_capped(&mut opened, &format!("credential {CRED_R2}"))?;
+            let txt = String::from_utf8(bytes)
+                .map_err(|_| format!("credential {CRED_R2} is not valid UTF-8"))?;
             (parse_env_file(&txt), true, format!("credential {CRED_R2}"))
         } else {
             let f = explicit_env_file.unwrap_or_else(|| home.join(".config/spawn/r2.env"));
-            let mut opened = private_file(&f, "the R2 environment")?;
-            let mut txt = String::new();
-            opened
-                .read_to_string(&mut txt)
-                .map_err(|e| format!("the R2 environment {}: {e}", f.display()))?;
+            let what = format!("the R2 environment {}", f.display());
+            let bytes = crate::config::read_capped(private_file(&f, "the R2 environment")?, &what)?;
+            let txt = String::from_utf8(bytes).map_err(|_| format!("{what} is not valid UTF-8"))?;
             (parse_env_file(&txt), false, f.display().to_string())
         };
     let get = |name: &str, allow_env: bool| -> Result<String, String> {
@@ -1447,6 +1454,7 @@ fn gpg_with(
     input: &Path,
     out: &Path,
 ) -> Result<(), String> {
+    let key = private_file(key_file, "the backup key")?;
     let mut cmd = Command::new("gpg");
     cmd.args([
         "--batch",
@@ -1456,9 +1464,10 @@ fn gpg_with(
         "--pinentry-mode",
         "loopback",
         "--no-symkey-cache",
+        "--passphrase-fd",
+        "0",
     ])
-    .arg("--passphrase-file")
-    .arg(key_file);
+    .stdin(Stdio::from(key));
     if decrypting {
         cmd.arg("--output").arg(out).arg("--decrypt").arg(input);
     } else {
@@ -1473,7 +1482,13 @@ fn gpg_with(
         .arg(out)
         .arg(input);
     }
-    run_ok(cmd, "gpg", "gpg")?;
+    let out_res = cmd.output().map_err(|e| format!("gpg: {e}"))?;
+    if !out_res.status.success() {
+        return Err(format!(
+            "gpg: {}",
+            String::from_utf8_lossy(&out_res.stderr).trim()
+        ));
+    }
     Ok(())
 }
 

@@ -1089,16 +1089,34 @@ impl<'a> Segments<'a> {
 }
 
 pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern = pattern.trim_end_matches('/');
-    let path = path.trim_end_matches('/');
-    if let Some(prefix) = pattern.strip_suffix("/**")
-        && glob_matches(prefix, path)
-    {
-        return true;
+    let trimmed = pattern.trim_end_matches('/');
+    // Collapse a run of trailing "/**" segments into one before matching:
+    // consecutive `**` segments match identically, so testing every stripped
+    // prefix recursively reduces to testing the collapsed pattern and its
+    // single `/**` prefix, iteratively and in linear time.
+    let bytes = trimmed.as_bytes();
+    let mut end = trimmed.len();
+    let mut collapsed = false;
+    while end >= 3 && bytes[end - 3..end] == *b"/**" {
+        end -= 3;
+        collapsed = true;
     }
-    let rule_parts = Segments::from_split(pattern);
-    let candidate_parts = Segments::from_split(path);
-    match_segments(rule_parts.as_slice(), candidate_parts.as_slice())
+    let mut pattern = if collapsed {
+        &trimmed[..end + 3]
+    } else {
+        trimmed
+    };
+    let candidate_parts = Segments::from_split(path.trim_end_matches('/'));
+    loop {
+        let rule_parts = Segments::from_split(pattern);
+        if match_segments(rule_parts.as_slice(), candidate_parts.as_slice()) {
+            return true;
+        }
+        match pattern.strip_suffix("/**") {
+            Some(prefix) => pattern = prefix,
+            None => return false,
+        }
+    }
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
@@ -1164,11 +1182,29 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
     wildcard_match(&p, &t, &'*', &'?')
 }
 
+const MAX_EXCLUSION_PATTERN_BYTES: usize = 4096;
+const MAX_EXCLUSION_PATTERN_SEGMENTS: usize = 64;
+
+fn validate_boundary_patterns(boundary: &BoundaryPolicy, report: &mut ConsistencyReport) {
+    for rule in &boundary.exclusions {
+        let pattern = rule.pattern.as_str();
+        if pattern.len() > MAX_EXCLUSION_PATTERN_BYTES
+            || pattern.split('/').count() > MAX_EXCLUSION_PATTERN_SEGMENTS
+        {
+            report.invalid_paths.push(format!(
+                "boundary exclusion rule {:?} pattern exceeds {MAX_EXCLUSION_PATTERN_BYTES} bytes or {MAX_EXCLUSION_PATTERN_SEGMENTS} segments",
+                rule.id
+            ));
+        }
+    }
+}
+
 fn validate_registry_with(
     registry: &FeatureRegistry,
     boundary: &CompiledBoundary<'_>,
 ) -> ConsistencyReport {
     let mut report = ConsistencyReport::default();
+    validate_boundary_patterns(&registry.boundary, &mut report);
     let known_ids = collect_feature_ids(registry, &mut report);
 
     let mut parent_edges: BTreeMap<String, Vec<String>> = BTreeMap::new();

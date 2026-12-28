@@ -1278,6 +1278,7 @@ impl Drop for Running {
 }
 
 fn start_gpg(seal: &Key, encrypted: &Path) -> Result<Child, String> {
+    let key = super::private_file(&seal.file, "the backup key")?;
     Command::new("gpg")
         .args([
             "--batch",
@@ -1286,12 +1287,12 @@ fn start_gpg(seal: &Key, encrypted: &Path) -> Result<Child, String> {
             "--pinentry-mode",
             "loopback",
             "--no-symkey-cache",
+            "--passphrase-fd",
+            "0",
         ])
-        .arg("--passphrase-file")
-        .arg(&seal.file)
         .arg("--decrypt")
         .arg(encrypted)
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(key))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
