@@ -1,0 +1,23 @@
+node reissue-and-model-family-independence
+  must_hold: Task reissue and reassign preserve the sealed task contract, continuation link, and direct engine/model/pin metadata at revision one, and producer model labels bind signing context, chain evidence, and exported bundles
+  must_hold: Mission-scoped delivery conservation counts only the mission's own unclassified events while fleet reports fold activity_window without double-counting
+  must_hold: Tightness review requires an independent model family from both the author and the producer model label after normalizing provider prefixes and effort suffixes
+  must_not: Drop or mutate the sealed contract, continuation link, or engine/model/pin metadata across reissue or reassign, or leak another mission's activity into mission drift
+  must_not: Accept same-model-family or producer-family self-reviewed tightness or ignore provider prefixes and effort suffixes when comparing model families
+  positive p_reissue_contract_preservation oracle=test:reissue_preserves_sealed_contract_as_revision_one: Reissued tasks copy the sealed contract as revision one with identical leases, invariants, intent, acceptance, and goal
+  positive p_reissue_engine_metadata oracle=test:reissue_and_reassign_preserve_direct_engine_metadata: Reissue and reassign preserve direct engine, model label, pinned flag, and continuation link
+  positive p_reissue_continues oracle=test:reissue_preserves_continues: Reissue carries the predecessor continues link to the successor task
+  positive p_producer_model_evidence oracle=test:task_signing_context_and_chain_evidence_carry_producer_model: Task signing context and chain evidences carry the producer model label
+  positive p_bundle_producer_proof oracle=test:build_bundle_carries_producer_model_and_binds_it_in_proof: Exported chain bundles carry the producer model and bind it in the proof
+  positive p_mission_scope_metrics oracle=test:delivery_conservation_metrics_scopes_unclassified_events_by_mission: Mission-scoped conservation metrics exclude other missions' activity window events while fleet metrics use max
+  positive p_mission_outcome_isolation oracle=test:delivery_outcome_mission_scoped_conservation_ignores_other_mission_activity: Mission delivery outcome reports isolate unclassified events to that mission and produce no cross-mission drift
+  positive p_model_family_normalization oracle=test:model_family_normalizes_provider_prefixes_and_effort_suffixes: Provider prefixes and effort or version suffixes normalize to a canonical model family
+  positive p_cross_family_tightness oracle=test:producer_model_guards_chain_tightness_review_with_production_agent_ids: Chain tightness accepts cross-family reviewers and rejects same-family or producer-family reviewers
+  positive p_behavioral_oracle oracle=test:phase5_reissue_and_model_family_independence_oracle: Spawn-core model family, tightness, and mission-scoped conservation APIs enforce these invariants
+  counterexample c_reissue_contract_loss oracle=test:reissue_preserves_sealed_contract_as_revision_one: A reissued task must never lose its sealed contract fields or keep split_from lineage
+  counterexample c_reissue_metadata_loss oracle=test:reissue_and_reassign_preserve_direct_engine_metadata: Reissue or reassign must not drop the direct engine, model label, pinned flag, or continues link
+  counterexample c_mission_drift_cross_leak oracle=test:delivery_conservation_metrics_scopes_unclassified_events_by_mission: Mission-scoped conservation must not count another mission's activity window unclassified events
+  counterexample c_mission_outcome_cross_leak oracle=test:delivery_outcome_mission_scoped_conservation_ignores_other_mission_activity: Mission A delivery report must not drift on mission B's unclassified event
+  counterexample c_same_family_tightness oracle=test:producer_model_guards_chain_tightness_review_with_production_agent_ids: Same-family and producer-family tightness reviewers must be rejected as self review
+  counterexample c_model_family_prefix_spoof oracle=test:model_family_normalizes_provider_prefixes_and_effort_suffixes: Provider-prefixed or effort-suffixed same-family models must never compare as distinct families
+  counterexample c_behavioral_guard_bypass oracle=test:phase5_reissue_and_model_family_independence_oracle: Same-family self-review or cross-mission unclassified leakage must fail closed in spawn-core
