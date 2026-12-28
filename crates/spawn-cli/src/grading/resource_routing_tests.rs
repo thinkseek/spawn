@@ -668,7 +668,7 @@ fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
             "session_id": format!("s{id}"), "brief": "task", "model": "default",
             "difficulty": "l2", "preset_id": final_p, "first_preset_id": first,
             "pinned": false, "state": "landed", "outcome": outcome,
-            "rework": rework, "quality_rejections": 0, "reroutes": u32::from(first != final_p),
+            "rework": rework, "quality_rejections": rework, "reroutes": u32::from(first != final_p),
             "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
             "review_sync_points": [], "gate_verdicts": [],
             "assigned_seq": id, "assigned_at_ms": 1_000, "delivered_at_ms": 1_000,
@@ -689,8 +689,8 @@ fn evaluator_report_ranks_model_harness_and_maps_six_scenarios() {
         mk_ep(9, "slow-pi", "slow-pi", "landed", 0, 400),
         mk_ep(10, "slow-pi", "slow-pi", "landed", 0, 410),
         // Two step-up reroutes caused by router misclassification (not model blame)
-        mk_ep(11, "fast-cc", "l3-agy", "landed", 1, 140),
-        mk_ep(12, "fast-cc", "l3-agy", "landed", 1, 150),
+        mk_ep(11, "l1-tiny", "l3-agy", "landed", 1, 140),
+        mk_ep(12, "l1-tiny", "l3-agy", "landed", 1, 150),
     ];
     let report = api_evaluation(
         &catalog,
@@ -1448,6 +1448,7 @@ fn evaluator_uses_30d_attribution_and_honest_sla_blame() {
     old_step.first_preset_id = Some("p-l1".into());
     old_step.preset_id = Some("p-l2".into());
     old_step.rework = 1;
+    old_step.quality_rejections = 1;
     old_step.reroutes = 1;
     old_step.outcome = EpisodeOutcome::Landed;
     let mut old_step2 = old_step.clone();
@@ -1703,4 +1704,89 @@ fn multi_delivery_phase_timings_use_first_delivery() {
         .remove("first_delivered_at_ms");
     let legacy_ep: TaskEpisode = serde_json::from_value(legacy).unwrap();
     assert_eq!(phase_timings_secs(&legacy_ep).1, 600);
+}
+
+#[test]
+fn evaluator_and_candidates_respect_preset_window_and_quality_step_up() {
+    use super::super::evaluator_report::api_evaluation;
+
+    let day = 86_400_000i64;
+    let now = 40 * day;
+    let win_start = now - 10 * day;
+    let mut preset = test_preset("p-win", "claude", "m-win", SkillGrade::L2);
+    preset.window_start_ms = win_start;
+    let mut other = test_preset("p-high", "agy", "m-high", SkillGrade::L3);
+    other.window_start_ms = win_start;
+    let catalog = vec![preset, other];
+    let mut n1 = test_node("n-c", "claude", &json!(["m-win"]));
+    let mut n2 = test_node("n-a", "agy", &json!(["m-high"]));
+    n1.last_beat_ms = Some(now);
+    n2.last_beat_ms = Some(now);
+
+    // Pre-window bad samples must not contaminate leaderboard, live candidates, or loss attribution.
+    let mut old_bad = Vec::new();
+    for id in 1..=6 {
+        let mut ep = test_ep(id, "p-win", TaskDifficulty::L2, win_start - 5 * day);
+        ep.quality_rejections = 2;
+        ep.rework = 2;
+        old_bad.push(ep);
+    }
+    // Failover reroute inside window with 0 quality rejections must not count as router_misclassification.
+    let mut failover_ep = test_ep(20, "p-win", TaskDifficulty::L2, win_start + day);
+    failover_ep.preset_id = Some("p-high".into());
+    failover_ep.reroutes = 1;
+    // Genuine post-window clean samples on p-win.
+    let mut recent = vec![failover_ep];
+    for id in 21..=25 {
+        recent.push(test_ep(id, "p-win", TaskDifficulty::L2, win_start + day));
+    }
+    // One genuine step-up with quality_rejections > 0 inside window.
+    let mut step_ep = test_ep(30, "p-win", TaskDifficulty::L2, win_start + 2 * day);
+    step_ep.preset_id = Some("p-high".into());
+    step_ep.reroutes = 1;
+    step_ep.quality_rejections = 1;
+    step_ep.rework = 1;
+    recent.push(step_ep);
+
+    let mut episodes = old_bad;
+    episodes.extend(recent);
+
+    let (cands, _) = build_live_candidates(
+        &catalog,
+        &[n1.clone(), n2.clone()],
+        &episodes,
+        &Prices::built_in(),
+        TaskDifficulty::L2,
+        now,
+    );
+    let cand = cands
+        .iter()
+        .find(|c| c.preset.preset_id == "p-win")
+        .unwrap();
+    assert_eq!(cand.peer_evidence.judged_samples, 7);
+    assert_eq!(cand.peer_evidence.first_pass_samples, 6);
+
+    let rep = api_evaluation(
+        &catalog,
+        &[n1, n2],
+        &episodes,
+        &Prices::built_in(),
+        &spawn_core::grading::FrictionSummary::default(),
+        now,
+    );
+    let row = rep["model_harness_leaderboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["preset_id"] == "p-win")
+        .unwrap();
+    assert_eq!(row["judged_samples"], json!(7));
+    assert_eq!(
+        rep["loss_attribution"]["router_misclassification"],
+        json!(1)
+    );
+    assert_eq!(
+        rep["loss_attribution"]["model_capability_or_speed"],
+        json!(0)
+    );
 }

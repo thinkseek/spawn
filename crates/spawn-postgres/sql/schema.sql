@@ -4077,7 +4077,7 @@ begin
     perform spawn_control_record(jsonb_build_object('type', 'task.reviewed', 'id', p_task, 'accepted', false, 'note', v_note,
         'revision', v_task.revisions, 'by', 'remote-report-refused', 'remote_job', p_job) || case when p_quality is false
               then jsonb_build_object('quality', false, 'refusal_kind', p_refusal_kind)
-              else '{}'::jsonb end);
+              else jsonb_build_object('quality', true) end);
     return jsonb_build_object('outcome', 'bounced', 'revisions', v_task.revisions + 1);
 end $$;
 

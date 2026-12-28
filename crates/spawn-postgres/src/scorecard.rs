@@ -37,6 +37,7 @@ macro_rules! facts_sql {
                          'contract_goal', x.r -> 'contract' -> 'goal', \
                          'verdict', x.r -> 'verdict', 'accepted', x.r -> 'accepted', \
                          'quality', x.r -> 'quality', 'refusal_kind', x.r -> 'refusal_kind', \
+                         'drift_action', x.r -> 'action' ->> 'type', \
                          'reason', to_jsonb(left(coalesce(nullif(x.r ->> 'reason', ''), x.r ->> 'note'), 160)), \
                          'note', to_jsonb(left(x.r ->> 'note', 160)), \
                          'ok', x.r -> 'ok', 'by', x.r -> 'by', \

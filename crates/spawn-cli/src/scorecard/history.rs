@@ -178,6 +178,7 @@ pub(crate) struct Record {
     pub(crate) accepted: Value,
     pub(crate) quality: Value,
     pub(crate) refusal_kind: Value,
+    pub(crate) drift_action: Value,
     pub(crate) reason: Value,
     pub(crate) note: Value,
     pub(crate) ok: Value,
@@ -373,14 +374,12 @@ impl Fold {
                     t.delivered_at.get_or_insert(record.at);
                 }
             }
-            "task.drifted" => {
+            "task.drifted" if record.drift_action.as_str() != Some("refresh_facts") => {
                 if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
-                    t.record_failure(
-                        Some(AttemptFailureKind::SystemFriction {
-                            bucket: FrictionBucket::DriftAndStall {},
-                        }),
-                        0,
-                    );
+                    let kind = AttemptFailureKind::SystemFriction {
+                        bucket: FrictionBucket::DriftAndStall {},
+                    };
+                    t.record_failure(Some(kind), 0);
                 }
             }
             "task.gated" => self.gated(record, id),

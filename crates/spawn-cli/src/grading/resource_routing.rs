@@ -232,6 +232,20 @@ pub(crate) struct AsyncCanaryInputs<'a> {
     pub(crate) in_flight: &'a BTreeMap<String, usize>,
 }
 
+pub(super) fn preset_window_starts(catalog: &[GradedPreset]) -> BTreeMap<&str, i64> {
+    catalog
+        .iter()
+        .map(|p| (p.preset_id.as_str(), p.window_start_ms))
+        .collect()
+}
+
+pub(super) fn episode_in_preset_window(ep: &TaskEpisode, windows: &BTreeMap<&str, i64>) -> bool {
+    ep.first_preset_id
+        .as_deref()
+        .and_then(|id| windows.get(id))
+        .is_none_or(|&start| ep.assigned_at_ms >= start)
+}
+
 pub(crate) fn select_async_canary_preset(
     target: TaskDifficulty,
     urgency: TaskUrgency,
@@ -242,9 +256,11 @@ pub(crate) fn select_async_canary_preset(
     if !canary_allowed(target, urgency, reprobe_interval_ms) {
         return None;
     }
+    let windows = preset_window_starts(inputs.catalog);
     let obs: Vec<_> = inputs
         .episodes
         .iter()
+        .filter(|ep| episode_in_preset_window(ep, &windows))
         .filter_map(observation_from_episode)
         .collect();
     let peer_map = aggregate_peer_evidence(&obs);
@@ -405,8 +421,10 @@ pub(crate) fn build_live_candidates(
     let (_, drifted) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
     let recent_floor =
         now_ms.saturating_sub(super::drift_matrix::RECENT_DAYS * super::drift_matrix::DAY_MS);
+    let windows = preset_window_starts(catalog);
     let observations: Vec<_> = episodes
         .iter()
+        .filter(|ep| episode_in_preset_window(ep, &windows))
         .filter(|ep| {
             ep.first_preset_id
                 .as_deref()
