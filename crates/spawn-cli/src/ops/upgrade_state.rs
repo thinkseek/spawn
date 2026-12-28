@@ -62,9 +62,7 @@ pub(crate) fn is_exec(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(ok)
 }
 pub(crate) fn valid_tag(tag: &str) -> bool {
-    let mut cs = tag.chars();
-    let ok = |ch: char| ch.is_ascii_alphanumeric() || "._-".contains(ch);
-    cs.next().is_some_and(|ch| ch.is_ascii_alphanumeric()) && cs.all(ok)
+    crate::nodes::valid_tag(tag)
 }
 pub(crate) fn is_hex40(s: &str) -> bool {
     s.len() == 40

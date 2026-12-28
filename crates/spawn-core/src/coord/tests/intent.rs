@@ -13,8 +13,9 @@ use crate::coord::{
     IntentChain, IntentSpec, IntentViolation, Invariant, LeaseMode, LeasePath, MerkleFileChange,
     NonEmpty, Outcome, ProductionSource, ProofInputs, RefinementEdge, ResultMerge, Sha256,
     TaskContract, Text, TightnessCheck, TightnessCheckKind, TrustPolicy, Witness, WitnessOracle,
-    compute_proof_digest, merkle_changes_digest, parse_intent_document, parse_intent_dsl,
-    verify_chain, verify_intent_chain, verify_intent_node, verify_refinement_edge,
+    compute_proof_digest, format_witness_dsl, merkle_changes_digest, parse_intent_document,
+    parse_intent_dsl, render_adversarial_brief, verify_chain, verify_intent_chain,
+    verify_intent_node, verify_refinement_edge,
 };
 use crate::id::CommitId;
 
@@ -344,6 +345,7 @@ node colon-node
         "node n1\n  must_hold: x\n  must_not: y\n  positive p1 oracle=conservation:m:nan: claim",
         "node n1\n  must_hold: x\n  must_not: y\n  positive p1: ok\n  tightness unknown author=a reviewer=b",
         "node n1\n  must_hold: x\n  must_not: y\n  positive p1: ok\n  tightness blind_round_trip author=a author=c reviewer=b",
+        "node n1\n  must_hold: x\n  must_not: y\n  positive p1: ok\n  counterexample c1: bad\n  tightness blind_round_trip author=a reviewer=b exploits=c1 exploits=c1",
         "node a\n  must_hold: x\n  must_not: y\n  positive p1: ok\nrefine a -> b\n  cover p1 -> b\n  cover p1 -> b",
     ] {
         assert!(parse_intent_dsl(bad).is_err(), "expected error for: {bad}");
@@ -1253,9 +1255,30 @@ fn model_family_normalizes_provider_prefixes_and_effort_suffixes() {
         "anthropic/claude-opus-4-5",
         "claude-sonnet-4-5"
     ));
+    for (a, b) in [
+        ("anthropic/claude-opus-4", "claude-sonnet-4"),
+        ("openai/gpt-5", "gpt-5"),
+        ("google/gemini-4-pro", "gemini-3"),
+        ("openai/o3", "o3"),
+        ("deepseek/deepseek-r1", "deepseek-v3"),
+        ("aws-claude-opus-4", "claude-sonnet-4"),
+    ] {
+        assert!(
+            crate::coord::same_model_family(a, b),
+            "vendor-prefixed {a} vs {b} must share a family"
+        );
+    }
     assert!(!crate::coord::same_model_family(
         "google/gemini-4-neon",
         "anthropic/claude-opus-4-5"
+    ));
+    assert!(!crate::coord::same_model_family(
+        "openai/o3",
+        "openai/gpt-5"
+    ));
+    assert!(!crate::coord::same_model_family(
+        "deepseek/deepseek-r1",
+        "anthropic/claude-opus-4"
     ));
 }
 
@@ -1449,4 +1472,139 @@ refine root -> child
     ] {
         assert!(parse_intent_dsl(bad).is_err(), "expected error for: {bad}");
     }
+}
+
+#[test]
+fn multi_node_zero_edge_chain_and_structural_limits_fail_closed() {
+    let a = spec(
+        "a",
+        &["goal a"],
+        &["no a"],
+        vec![pos("w1", "ok", None), ce("w2", "bad", None)],
+        vec![],
+    );
+    let b = spec(
+        "b",
+        &["goal b"],
+        &["no b"],
+        vec![pos("w1", "ok", None), ce("w2", "bad", None)],
+        vec![],
+    );
+    let disconnected = IntentChain {
+        nodes: NonEmpty::new(vec![a.clone(), b]).expect("nodes"),
+        edges: vec![],
+    };
+    let errs = verify_intent_chain(&disconnected, false).expect_err("disconnected");
+    for id in ["a", "b"] {
+        assert!(
+            errs.contains(&IntentViolation::DisconnectedNode { node_id: t120(id) }),
+            "missing DisconnectedNode({id}) in {errs:?}"
+        );
+    }
+
+    let oversized = IntentChain {
+        nodes: NonEmpty::new(vec![a.clone(); 1025]).expect("nodes"),
+        edges: vec![],
+    };
+    assert_eq!(
+        verify_intent_chain(&oversized, false),
+        Err(vec![IntentViolation::StructuralLimit {
+            scope: "nodes".into(),
+            count: 1025,
+            limit: 1024,
+        }])
+    );
+    let nodes = BTreeMap::from([("a", &a)]);
+    let edge = RefinementEdge {
+        parent_id: t120("a"),
+        child_ids: NonEmpty::new(vec![t120("child"); 1025]).expect("children"),
+        witness_map: BTreeMap::new(),
+    };
+    assert_eq!(
+        verify_refinement_edge(&edge, &nodes),
+        vec![IntentViolation::StructuralLimit {
+            scope: "children".into(),
+            count: 1025,
+            limit: 1024,
+        }]
+    );
+}
+
+#[test]
+fn witness_dsl_and_adversarial_brief_flatten_control_whitespace() {
+    let witness = Witness::Counterexample {
+        id: Text::new("c1").unwrap(),
+        claim: Text::new("line1\nline2\tend").unwrap(),
+        oracle: Some(check_oracle("chk\nname")),
+    };
+    assert_eq!(
+        format_witness_dsl(&witness),
+        "counterexample c1 oracle=check:chk name: line1 line2 end"
+    );
+    let node = spec(
+        "id\tnode",
+        &["hold\nline"],
+        &["not\tnow"],
+        vec![
+            pos("p1", "ok", None),
+            ce("w1", "bad", Some(check_oracle("chk"))),
+        ],
+        vec![],
+    );
+    let (blind, gaming) = render_adversarial_brief(&node);
+    assert!(
+        blind.contains("node id node")
+            && blind.contains("must_hold: hold line")
+            && blind.contains("must_not: not now"),
+        "{blind}"
+    );
+    assert!(!blind.contains("hold\nline") && !gaming.contains("not\tnow"));
+    let node = spec(
+        "n",
+        &["hold"],
+        &["not"],
+        vec![
+            pos("p1", "ok", None),
+            Witness::Counterexample {
+                id: Text::new("c1").unwrap(),
+                claim: Text::new("bad\nclaim").unwrap(),
+                oracle: Some(check_oracle("chk")),
+            },
+        ],
+        vec![],
+    );
+    let (blind, _) = render_adversarial_brief(&node);
+    assert!(
+        blind.contains("counterexample c1 oracle=check:chk: bad claim"),
+        "{blind}"
+    );
+}
+
+#[test]
+fn delivery_conservation_metrics_rejects_missing_negative_and_saturates() {
+    let missing = crate::coord::delivery_conservation_metrics(&serde_json::json!({
+        "mission_id": 1,
+        "overall": { "events": { "unclassified": {} }, "actors": { "ambiguous": 0 } }
+    }));
+    assert_eq!(missing.get("wall_gap_ms").copied(), Some(u64::MAX));
+    let negative = crate::coord::delivery_conservation_metrics(&serde_json::json!({
+        "mission_id": 1,
+        "overall": { "wall_gap_ms": -7, "events": { "unclassified": {} }, "actors": { "ambiguous": -1 } }
+    }));
+    assert_eq!(negative.get("wall_gap_ms").copied(), Some(u64::MAX));
+    assert_eq!(negative.get("ambiguous_actors").copied(), Some(u64::MAX));
+    let huge = crate::coord::delivery_conservation_metrics(&serde_json::json!({
+        "mission_id": 1,
+        "overall": {
+            "wall_gap_ms": 0,
+            "events": { "unclassified": { "a": u64::MAX, "b": 5 } },
+            "actors": { "ambiguous": 0 }
+        },
+        "activity_window": { "events": { "unclassified": {} } }
+    }));
+    assert_eq!(huge.get("unclassified_events").copied(), Some(u64::MAX));
+    let absent = crate::coord::delivery_conservation_metrics(&serde_json::json!({}));
+    assert_eq!(absent.get("wall_gap_ms").copied(), Some(u64::MAX));
+    assert_eq!(absent.get("unclassified_events").copied(), Some(u64::MAX));
+    assert_eq!(absent.get("ambiguous_actors").copied(), Some(u64::MAX));
 }

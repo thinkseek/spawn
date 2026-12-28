@@ -113,10 +113,10 @@ pub(super) fn parse_manifest(
     if !is_token(owner) || !is_token(repo) {
         return Err(format!("manifest repo {:?} has invalid characters", m.repo));
     }
-    if !is_token(&m.tag) {
+    if !super::valid_tag(&m.tag) {
         return Err(format!("manifest tag {:?} is invalid", m.tag));
     }
-    if !is_token(&m.version) {
+    if !super::valid_tag(&m.version) {
         return Err(format!("manifest version {:?} is invalid", m.version));
     }
     if m.assets.is_empty() || m.assets.len() > 16 {
@@ -371,6 +371,18 @@ mod tests {
             r#"{"repo":"a/b","tag":"t","version":"v1","assets":{"freebsd-x86_64":{"filename":"a.tgz","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1}}}"#,
         ] {
             assert!(parse_manifest(bad).is_err(), "{bad}");
+        }
+        for bad_tag in [".", "..", "v..", "-v1"] {
+            let doc = format!(
+                r#"{{"repo":"a/b","tag":"{bad_tag}","version":"v1","assets":{{"linux-x86_64":{{"filename":"a.tgz","sha256":"{}","size":1}}}}}}"#,
+                "a".repeat(64)
+            );
+            assert!(parse_manifest(&doc).is_err(), "tag {bad_tag:?}");
+            let doc = format!(
+                r#"{{"repo":"a/b","tag":"t","version":"{bad_tag}","assets":{{"linux-x86_64":{{"filename":"a.tgz","sha256":"{}","size":1}}}}}}"#,
+                "a".repeat(64)
+            );
+            assert!(parse_manifest(&doc).is_err(), "version {bad_tag:?}");
         }
 
         let target = NodeGateToolchain {

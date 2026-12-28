@@ -319,6 +319,29 @@ fn witnesses_from_report_maps_anomalies_and_roundtrips_through_dsl() {
 }
 
 #[test]
+fn witnesses_from_report_bounds_long_failure_slug_fields() {
+    let long_slug = "x".repeat(300);
+    let long_report = json!({
+        "mission_id": 1,
+        "overall": {
+            "wall_gap_ms": 0,
+            "events": { "unclassified": {} },
+            "actors": { "ambiguous": 0 },
+            "failure_reasons": { (long_slug): 2 }
+        },
+        "activity_window": { "events": { "unclassified": {} } }
+    });
+    let long_ws = witnesses_from_report(&long_report);
+    assert_eq!(long_ws.len(), 1);
+    assert!(long_ws[0].id().as_str().len() <= 64);
+    assert!(long_ws[0].claim().as_str().len() <= 400);
+    assert!(matches!(
+        long_ws[0].oracle(),
+        Some(WitnessOracle::Conservation { metric, .. }) if metric.as_str().len() <= 120
+    ));
+}
+
+#[test]
 fn contract_input_intent_passthrough_and_source_gate() {
     let golden = TaskContract::decode(GOLDEN_CONTRACT).expect("golden");
     let binding = || Binding {
@@ -387,6 +410,9 @@ fn dogfood_delivery_conservation_intent_verifies_and_detects_drift() {
     let builtin = spawn_core::coord::default_delivery_conservation_chain();
     assert!(verify_intent_chain(&builtin, true).is_ok());
     assert_eq!(chain.nodes[0].witnesses, builtin.nodes[0].witnesses);
+    assert_eq!(chain.nodes[0].must_hold, builtin.nodes[0].must_hold);
+    assert_eq!(chain.nodes[0].must_not, builtin.nodes[0].must_not);
+    assert_eq!(chain.nodes[0].id, builtin.nodes[0].id);
 
     let clean = json!({
         "since_ms": 0, "until_ms": 1000, "coverage": {},

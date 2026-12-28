@@ -1481,7 +1481,7 @@ fn backlog_task_parses_files_list() {
     assert!(empty.intent.is_none());
 
     let with_intent = super::task_of(
-        r#"{"id":9,"title":"t","prompt":"p","intent":{
+        r#"{"id":9,"title":"t","prompt":"p","feature":"f","intent":{
             "id":"obj-9","must_hold":["keep zero gap"],"must_not":["skip checks"],
             "witnesses":[
                 {"polarity":"positive","id":"p1","claim":"ok","oracle":{"kind":"check","name":"clippy"}},
@@ -1493,6 +1493,29 @@ fn backlog_task_parses_files_list() {
     .expect("parse intent");
     assert!(with_intent.intent.is_some());
     assert!(brief(&with_intent, None, &[], &[], None).contains("Intent obj-9 | must_hold:"));
+
+    let err = super::task_of(
+        r#"{"id":10,"title":"t","prompt":"p","intent":{
+            "id":"obj-10","must_hold":["keep zero gap"],"must_not":["skip checks"],
+            "witnesses":[
+                {"polarity":"positive","id":"p1","claim":"ok","oracle":{"kind":"check","name":"clippy"}},
+                {"polarity":"counterexample","id":"c1","claim":"zero","oracle":{"kind":"check","name":"clippy"}}
+            ]
+        }}"#,
+        "010.json",
+    )
+    .expect_err("intent without feature must be refused");
+    assert!(err.contains("requires `feature`"), "{err}");
+
+    let err = super::task_of(
+        r#"{"id":11,"title":"t","prompt":"p","feature":"f","intent":{
+            "id":"obj-11","must_hold":["keep zero gap"],"must_not":["skip checks"],
+            "witnesses":[{"polarity":"positive","id":"p1","claim":"ok"}]
+        }}"#,
+        "011.json",
+    )
+    .expect_err("invalid intent must be refused at load");
+    assert!(err.contains("contract intent refused"), "{err}");
 }
 
 #[test]

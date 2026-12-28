@@ -243,6 +243,9 @@ impl<'a> Parser<'a> {
     fn parse_dotted_key(&mut self) -> Result<Vec<String>, ParseError> {
         let mut segments = Vec::new();
         loop {
+            if self.depth + segments.len() >= MAX_DEPTH {
+                return Err(self.err(format!("maximum nesting depth ({MAX_DEPTH}) exceeded")));
+            }
             self.skip_hws();
             segments.push(self.parse_simple_key()?);
             self.skip_hws();
@@ -828,6 +831,13 @@ fn open_header(
     line: usize,
     col: usize,
 ) -> Result<Vec<TableStep>, ParseError> {
+    if path.len() > MAX_DEPTH {
+        return Err(err_at(
+            line,
+            col,
+            format!("maximum nesting depth ({MAX_DEPTH}) exceeded"),
+        ));
+    }
     let (seg, parents) = path.split_last().expect("non-empty path");
     let full = path.join(".");
     let bracketed = if is_array {

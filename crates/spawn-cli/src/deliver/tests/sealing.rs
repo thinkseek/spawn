@@ -1026,7 +1026,7 @@ fn sample_intent_contract() -> spawn_core::coord::TaskContract {
 #[test]
 fn check_intent_sealing_contract() {
     use super::super::seal::check_intent;
-    use spawn_core::coord::{Blocker, Evidence, Fact, Failure, NonEmpty, Outcome};
+    use spawn_core::coord::{Blocker, Evidence, Fact, Failure, NonEmpty, Outcome, WitnessOracle};
 
     let contract = sample_intent_contract();
     let commit = CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap();
@@ -1041,31 +1041,72 @@ fn check_intent_sealing_contract() {
         touched: BTreeSet::new(),
         open: Vec::new(),
     };
+    let check_fact = Fact {
+        claim: Text::new("clippy ok").unwrap(),
+        evidence: Evidence::Check {
+            name: Text::new("clippy").unwrap(),
+            commit: commit.clone(),
+            passed: true,
+        },
+    };
+    let test_fact = Fact {
+        claim: Text::new("unit ok").unwrap(),
+        evidence: Evidence::Test {
+            name: Text::new("intent_unit").unwrap(),
+            commit: commit.clone(),
+            passed: true,
+        },
+    };
+    let mut no_cons = contract.clone();
+    let spec = no_cons.intent.as_mut().unwrap();
+    spec.witnesses = NonEmpty::new(
+        spec.witnesses
+            .iter()
+            .filter(|w| !matches!(w.oracle(), Some(WitnessOracle::Conservation { .. })))
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+
     let ok_done = mk_packet(
         Outcome::Done {},
-        vec![Fact {
-            claim: Text::new("clippy ok").unwrap(),
-            evidence: Evidence::Check {
-                name: Text::new("clippy").unwrap(),
-                commit: commit.clone(),
-                passed: true,
-            },
-        }],
+        vec![check_fact.clone(), test_fact.clone()],
     );
-    assert!(check_intent(&contract, &ok_done).is_empty());
+    assert!(check_intent(&no_cons, &ok_done).is_empty());
+
+    let missing = mk_packet(Outcome::Done {}, vec![check_fact.clone()]);
+    let vs = check_intent(&no_cons, &missing);
+    assert_eq!(vs.len(), 1);
+    assert!(vs[0].describe().contains("c_test"));
+
+    let full_done = mk_packet(
+        Outcome::Done {},
+        vec![check_fact.clone(), test_fact.clone()],
+    );
+    let vs = check_intent(&contract, &full_done);
+    assert_eq!(vs.len(), 1);
+    assert!(
+        vs[0].describe().contains("c_cons")
+            && vs[0].describe().contains("no verifiable passing evidence"),
+        "{}",
+        vs[0].describe()
+    );
 
     let fail_done = mk_packet(
         Outcome::Done {},
-        vec![Fact {
-            claim: Text::new("unit failed").unwrap(),
-            evidence: Evidence::Test {
-                name: Text::new("intent_unit").unwrap(),
-                commit: commit.clone(),
-                passed: false,
+        vec![
+            check_fact,
+            Fact {
+                claim: Text::new("unit failed").unwrap(),
+                evidence: Evidence::Test {
+                    name: Text::new("intent_unit").unwrap(),
+                    commit: commit.clone(),
+                    passed: false,
+                },
             },
-        }],
+        ],
     );
-    let vs = check_intent(&contract, &fail_done);
+    let vs = check_intent(&no_cons, &fail_done);
     assert_eq!(vs.len(), 1);
     assert!(vs[0].describe().contains("c_test"));
 
@@ -1083,6 +1124,62 @@ fn check_intent_sealing_contract() {
     );
     assert!(check_intent(&contract, &blocked).is_empty());
     assert!(check_intent(&contract, &failed).is_empty());
+}
+
+#[test]
+fn check_intent_sealing_rejects_scenario_oracle_on_done() {
+    use super::super::seal::check_intent;
+    use spawn_core::coord::{Evidence, Fact, NonEmpty, Outcome, Witness, WitnessOracle};
+
+    let mut contract = sample_intent_contract();
+    let commit = CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap();
+    let spec = contract.intent.as_mut().unwrap();
+    let mut ws: Vec<Witness> = spec
+        .witnesses
+        .iter()
+        .filter(|w| !matches!(w.oracle(), Some(WitnessOracle::Conservation { .. })))
+        .cloned()
+        .collect();
+    ws.push(Witness::Positive {
+        id: Text::new("p_scenario").unwrap(),
+        claim: Text::new("scenario passes").unwrap(),
+        oracle: Some(WitnessOracle::Scenario {
+            name: Text::new("adv").unwrap(),
+        }),
+    });
+    spec.witnesses = NonEmpty::new(ws).unwrap();
+    let facts = vec![
+        Fact {
+            claim: Text::new("clippy ok").unwrap(),
+            evidence: Evidence::Check {
+                name: Text::new("clippy").unwrap(),
+                commit: commit.clone(),
+                passed: true,
+            },
+        },
+        Fact {
+            claim: Text::new("unit ok").unwrap(),
+            evidence: Evidence::Test {
+                name: Text::new("intent_unit").unwrap(),
+                commit: commit.clone(),
+                passed: true,
+            },
+        },
+    ];
+    let packet = HandoffPacket {
+        task: contract.task,
+        contract: contract.digest().unwrap(),
+        commit,
+        outcome: Outcome::Done {},
+        summary: Text::new("summary").unwrap(),
+        facts,
+        artifacts: Vec::new(),
+        touched: BTreeSet::new(),
+        open: Vec::new(),
+    };
+    let vs = check_intent(&contract, &packet);
+    assert_eq!(vs.len(), 1);
+    assert!(vs[0].describe().contains("p_scenario"));
 }
 
 #[test]
