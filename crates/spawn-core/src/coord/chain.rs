@@ -1171,7 +1171,7 @@ fn verify_link<F>(
         },
         violations,
     );
-    verify_link_intent(index, &link.contract, violations);
+    verify_link_intent(index, &link.contract, &link.producer, violations);
 }
 
 fn verify_link_continuity(

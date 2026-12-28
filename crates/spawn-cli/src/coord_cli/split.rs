@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spawn_core::coord::{
-    Acceptance, Canonical, ContextRef, ContractSplitRef, FileLockLease, Invariant,
+    Acceptance, Canonical, ContextRef, ContractSplitRef, FileLockLease, IntentSpec, Invariant,
     MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, NonEmpty, RECORD_CAP, Sha256, TaskContract, Text,
     lease_subset_of, leases_conflict,
 };
@@ -47,6 +47,8 @@ pub(crate) struct SplitChildFile {
     #[serde(default)]
     pub(crate) protected: Option<PathBuf>,
     pub(crate) acceptance: Vec<Acceptance>,
+    #[serde(default)]
+    pub(crate) intent: Option<IntentSpec>,
     pub(crate) budget: u64,
 }
 
@@ -61,6 +63,7 @@ pub(crate) struct ValidatedChild {
     pub(crate) invariants: BTreeSet<Invariant>,
     pub(crate) protected: Option<ProtectedBytes>,
     pub(crate) acceptance: NonEmpty<Vec<Acceptance>>,
+    pub(crate) intent: Option<IntentSpec>,
     pub(crate) budget: u64,
 }
 
@@ -210,6 +213,7 @@ fn validate_split_child(
         invariants,
         protected: protected.cloned(),
         acceptance,
+        intent: child.intent.clone(),
         budget: child.budget,
     })
 }
@@ -321,7 +325,7 @@ fn stage_split_children(
                 parent_budget: validated.parent_budget,
                 allocated_budget: child.budget,
             }),
-            intent: None,
+            intent: child.intent.clone(),
         };
         let mut kept = keep_checked(cas, &provisional, &folded, child.protected.as_ref())
             .map_err(Refusal::message)?;
@@ -519,6 +523,7 @@ mod tests {
             invariants: inv,
             protected: None,
             acceptance: acc,
+            intent: None,
             budget,
         }
     }
@@ -713,6 +718,23 @@ mod tests {
         assert_eq!(
             (ok.parent_depth, ok.parent_budget, ok.children.len()),
             (0, 100, 2)
+        );
+    }
+
+    #[test]
+    fn split_spec_accepts_child_intent_and_preserves_it_in_validated_children() {
+        let raw = br#"{"parent_budget":10,"children":[{"goal":"g","leases":[{"path":{"file":"src/a.rs"},"mode":"exclusive"}],"acceptance":[{"type":"check","name":"tests"}],"invariants":[{"type":"leases_respected"},{"type":"no_build_time_code"}],"intent":{"id":"child-intent","must_hold":["deliver slice"],"must_not":["no cross lease"],"witnesses":[{"polarity":"positive","id":"p1","claim":"slice holds","oracle":{"kind":"check","name":"tests"}},{"polarity":"counterexample","id":"c1","claim":"gaming fails","oracle":{"kind":"check","name":"tests"}}]},"budget":5}]}"#;
+        let spec = SplitSpecFile::parse(raw).expect("split spec with intent parses");
+        assert_eq!(
+            spec.children[0].intent.as_ref().map(|i| i.id.as_str()),
+            Some("child-intent")
+        );
+        let (_, parent) = std_parent();
+        let validated =
+            validate_split_spec(&parent, &spec, &[None], None).expect("intent split validates");
+        assert_eq!(
+            validated.children[0].intent.as_ref().map(|i| i.id.as_str()),
+            Some("child-intent")
         );
     }
 

@@ -34,6 +34,7 @@ node root-delivery
   tightness blind_round_trip author=model-family-a reviewer=model-family-c
 
 node leaf-accounting
+  must_hold: delivery scorecard accounts for all wall-clock phases
   must_hold: phase accounting sums to total_ms
   must_not: silently drop unclassified events
   must_not: fabricate synthetic phase durations
@@ -540,12 +541,12 @@ fn verify_refinement_edge_rejects_swapped_oracle() {
     );
     let c_swapped = spec(
         "c-swap",
-        &["swapped"],
+        &["root goal"],
         &["no secret leak", "no silent drop"],
         vec![
             pos("w-pos", "holds", Some(test_oracle("different-test"))),
-            ce("w-ce", "rejects", Some(check_oracle("c1"))),
-            pos("w-unmapped", "mapped", None),
+            ce("w-ce", "rejects gaming", Some(check_oracle("c1"))),
+            pos("w-unmapped", "must be mapped", None),
         ],
         vec![],
     );
@@ -629,7 +630,7 @@ fn verify_intent_chain_detects_cycles_duplicates_and_leaf_oracle_requirement() {
     );
     let leaf_anchored = spec(
         "leaf",
-        &["leaf goal"],
+        &["root", "leaf goal"],
         &["no-drop"],
         vec![
             pos("w1", "ok", Some(check_oracle("chk"))),
@@ -893,7 +894,7 @@ fn split_fixture(c1_i: Option<IntentSpec>, c2_i: Option<IntentSpec>) -> (Sha256,
 fn verify_chain_enforces_split_intent_refinement_and_rejects_degradation() {
     let c1_intent = spec(
         "child-1",
-        &["implement slice 1"],
+        &["complete end-to-end refinement", "implement slice 1"],
         &["never drop boundary", "never skip witness"],
         vec![
             pos("w-p1", "slice 1 holds", Some(check_oracle("chk-1"))),
@@ -963,4 +964,560 @@ fn verify_chain_enforces_split_intent_refinement_and_rejects_degradation() {
             witness_id: t64("w-p2"),
         },
     }));
+}
+
+#[test]
+fn refinement_blocks_claim_drift_must_hold_uncovered_and_punctuation_bypass() {
+    let parent = spec(
+        "root",
+        &["Keep Ledger Clean.", "Deliver every phase"],
+        &["No Silent Drop!"],
+        vec![
+            pos("w1", "Every phase accounted.", Some(check_oracle("c1"))),
+            ce("w2", "gaming rejected!", Some(check_oracle("c1"))),
+        ],
+        vec![],
+    );
+    let child = spec(
+        "child",
+        &["keep ledger clean"],
+        &["no silent drop"],
+        vec![
+            pos(
+                "w1",
+                "Only some phases accounted.",
+                Some(check_oracle("c1")),
+            ),
+            ce("w2", "gaming rejected", Some(check_oracle("c1"))),
+        ],
+        vec![],
+    );
+    let nodes = BTreeMap::from([("root", &parent), ("child", &child)]);
+    let edge = RefinementEdge {
+        parent_id: t120("root"),
+        child_ids: NonEmpty::new(vec![t120("child")]).expect("children"),
+        witness_map: BTreeMap::from([
+            (t64("w1"), NonEmpty::new(vec![t120("child")]).expect("m")),
+            (t64("w2"), NonEmpty::new(vec![t120("child")]).expect("m")),
+        ]),
+    };
+    let vs = verify_refinement_edge(&edge, &nodes);
+    assert!(vs.contains(&IntentViolation::WitnessClaimDrifted {
+        parent_id: t120("root"),
+        child_id: t120("child"),
+        witness_id: t64("w1"),
+    }));
+    assert!(vs.contains(&IntentViolation::ParentMustHoldUncovered {
+        parent_id: t120("root"),
+        must_hold: t400("Deliver every phase"),
+    }));
+    assert!(!vs.contains(&IntentViolation::WitnessClaimDrifted {
+        parent_id: t120("root"),
+        child_id: t120("child"),
+        witness_id: t64("w2"),
+    }));
+    assert!(!vs.contains(&IntentViolation::ParentMustNotDropped {
+        parent_id: t120("root"),
+        child_id: t120("child"),
+        must_not: t400("No Silent Drop!"),
+    }));
+}
+
+#[test]
+fn norm_text_punctuation_blocks_boundary_overlap_and_sibling_duplicate() {
+    let overlap = spec(
+        "punct",
+        &["Keep Ledger Clean."],
+        &["keep, ledger: clean!"],
+        vec![
+            pos("p", "ok", Some(check_oracle("c"))),
+            ce("c", "bad", Some(check_oracle("c"))),
+        ],
+        vec![],
+    );
+    assert!(
+        verify_intent_node(&overlap, true).contains(&IntentViolation::BoundaryOverlap {
+            node_id: t120("punct"),
+            claim: t400("keep, ledger: clean!"),
+        })
+    );
+    let dup_parent = spec(
+        "dp",
+        &["g"],
+        &["n"],
+        vec![
+            pos("w1", "ok", Some(check_oracle("c"))),
+            ce("w2", "bad", Some(check_oracle("c"))),
+        ],
+        vec![],
+    );
+    let mk_child = |id: &str, hold: &str| {
+        spec(
+            id,
+            &[hold],
+            &["n"],
+            vec![
+                pos("w1", "ok", Some(check_oracle("c"))),
+                ce("w2", "bad", Some(check_oracle("c"))),
+            ],
+            vec![],
+        )
+    };
+    let c1 = mk_child("d1", "g");
+    let c2 = mk_child("d2", " G. ");
+    let dnodes = BTreeMap::from([("dp", &dup_parent), ("d1", &c1), ("d2", &c2)]);
+    let dedge = RefinementEdge {
+        parent_id: t120("dp"),
+        child_ids: NonEmpty::new(vec![t120("d1"), t120("d2")]).expect("c"),
+        witness_map: BTreeMap::from([
+            (
+                t64("w1"),
+                NonEmpty::new(vec![t120("d1"), t120("d2")]).expect("m"),
+            ),
+            (
+                t64("w2"),
+                NonEmpty::new(vec![t120("d1"), t120("d2")]).expect("m"),
+            ),
+        ]),
+    };
+    assert!(verify_refinement_edge(&dedge, &dnodes).contains(
+        &IntentViolation::SiblingSemanticDuplicate {
+            parent_id: t120("dp"),
+            left_child: t120("d1"),
+            right_child: t120("d2"),
+        }
+    ));
+}
+
+#[test]
+fn conservation_allows_tightening_and_enforces_metric_oracles_and_machine_acceptance() {
+    let cons = |v: u64| {
+        vec![
+            pos(
+                "w1",
+                "ok",
+                Some(WitnessOracle::Conservation {
+                    metric: t120("unaccounted_ms"),
+                    max_violation: v,
+                }),
+            ),
+            ce(
+                "w2",
+                "bad",
+                Some(WitnessOracle::Conservation {
+                    metric: t120("unaccounted_ms"),
+                    max_violation: v,
+                }),
+            ),
+        ]
+    };
+    let parent = spec("con", &["g"], &["n"], cons(5), vec![]);
+    let tight = spec("tight", &["g"], &["n"], cons(0), vec![]);
+    let nodes = BTreeMap::from([("con", &parent), ("tight", &tight)]);
+    let edge = |cid: &str| RefinementEdge {
+        parent_id: t120("con"),
+        child_ids: NonEmpty::new(vec![t120(cid)]).expect("c"),
+        witness_map: BTreeMap::from([
+            (t64("w1"), NonEmpty::new(vec![t120(cid)]).expect("m")),
+            (t64("w2"), NonEmpty::new(vec![t120(cid)]).expect("m")),
+        ]),
+    };
+    assert!(verify_refinement_edge(&edge("tight"), &nodes).is_empty());
+    let loose = spec("loose", &["g"], &["n"], cons(6), vec![]);
+    let lnodes = BTreeMap::from([("con", &parent), ("loose", &loose)]);
+    let vs = verify_refinement_edge(&edge("loose"), &lnodes);
+    assert!(vs.contains(&IntentViolation::WitnessOracleDowngraded {
+        parent_id: t120("con"),
+        child_id: t120("loose"),
+        witness_id: t64("w1"),
+    }));
+    let other = spec(
+        "other",
+        &["g"],
+        &["n"],
+        vec![
+            pos("w1", "ok", Some(conservation_oracle("wall_clock_ms", 0))),
+            ce("w2", "bad", Some(conservation_oracle("wall_clock_ms", 0))),
+        ],
+        vec![],
+    );
+    let onodes = BTreeMap::from([("con", &parent), ("other", &other)]);
+    assert!(verify_refinement_edge(&edge("other"), &onodes).contains(
+        &IntentViolation::WitnessOracleDowngraded {
+            parent_id: t120("con"),
+            child_id: t120("other"),
+            witness_id: t64("w1"),
+        }
+    ));
+    let bad_metric = spec(
+        "bad-metric",
+        &["g"],
+        &["n"],
+        vec![
+            pos("w1", "ok", Some(conservation_oracle("Bad Metric!", 0))),
+            ce("w2", "bad", Some(conservation_oracle("unaccounted_ms", 0))),
+        ],
+        vec![],
+    );
+    assert!(verify_intent_node(&bad_metric, true).contains(
+        &IntentViolation::InvalidConservationMetric {
+            node_id: t120("bad-metric"),
+            witness_id: t64("w1"),
+            metric: t120("Bad Metric!"),
+        }
+    ));
+}
+
+#[test]
+fn verify_link_enforces_oracles_and_conservation_machine_acceptance() {
+    let anchor = base_ref(1, "s0");
+    let r1 = base_ref(2, "s1");
+    let rel = "crates/spawn-core/src/coord/intent.rs";
+    let unanchored = spec(
+        "link-unanchored",
+        &["goal"],
+        &["no"],
+        vec![
+            pos("p", "ok", None),
+            ce("c", "bad", Some(check_oracle("fmt"))),
+        ],
+        vec![],
+    );
+    let contract = contract_with_intent(
+        20,
+        anchor.clone(),
+        rel,
+        vec![Acceptance::Check { name: text("fmt") }],
+        Some(unanchored),
+        None,
+    );
+    let bundle = bundle_of(
+        anchor.clone(),
+        vec![seal_link(contract, r1.clone(), rel, "t1")],
+        vec![],
+        vec![],
+    );
+    let errs = verify_chain(&bundle, &trust_policy(), test_verify_sig)
+        .expect_err("unanchored link witness must fail");
+    assert!(errs.contains(&ChainViolation::IntentViolation {
+        index: 0,
+        violation: IntentViolation::UnanchoredWitness {
+            node_id: t120("link-unanchored"),
+            witness_id: t64("p"),
+        },
+    }));
+
+    let review_only = spec(
+        "link-cons-review",
+        &["goal"],
+        &["no"],
+        vec![
+            pos("p", "ok", Some(conservation_oracle("unaccounted_ms", 0))),
+            ce("c", "bad", Some(conservation_oracle("unaccounted_ms", 0))),
+        ],
+        vec![],
+    );
+    let contract = contract_with_intent(
+        21,
+        anchor.clone(),
+        rel,
+        vec![Acceptance::Review {}],
+        Some(review_only),
+        None,
+    );
+    let bundle = bundle_of(
+        anchor,
+        vec![seal_link(contract, r1, rel, "t1")],
+        vec![],
+        vec![],
+    );
+    let errs = verify_chain(&bundle, &trust_policy(), test_verify_sig)
+        .expect_err("conservation oracle needs machine acceptance");
+    assert!(errs.contains(&ChainViolation::IntentViolation {
+        index: 0,
+        violation: IntentViolation::WitnessAcceptanceUnmatched {
+            node_id: t120("link-cons-review"),
+            witness_id: t64("p"),
+            oracle: conservation_oracle("unaccounted_ms", 0),
+        },
+    }));
+}
+
+#[test]
+fn split_verifies_child_nodes_directly_without_relying_on_bundle_links() {
+    let parent = spec(
+        "split-parent",
+        &["g"],
+        &["n"],
+        vec![
+            pos("w1", "ok", Some(check_oracle("chk"))),
+            ce("w2", "bad", Some(check_oracle("chk"))),
+        ],
+        vec![],
+    );
+    let bad_child = spec(
+        "split-child-bad",
+        &["g"],
+        &["n"],
+        vec![pos("w1", "ok", Some(check_oracle("chk")))],
+        vec![],
+    );
+    let unanchored_child = spec(
+        "split-child-unanchored",
+        &["g"],
+        &["n"],
+        vec![pos("w1", "ok", None), ce("w2", "bad", None)],
+        vec![],
+    );
+    let anchor = base_ref(1, "s0");
+    let rel = "crates/spawn-core/src/coord/intent.rs";
+    let p_digest = sha("parent-contract");
+    let c1 = contract_with_intent(
+        30,
+        anchor.clone(),
+        rel,
+        vec![Acceptance::Check { name: text("chk") }],
+        Some(bad_child),
+        None,
+    );
+    let c2 = contract_with_intent(
+        31,
+        anchor,
+        rel,
+        vec![Acceptance::Check { name: text("chk") }],
+        Some(unanchored_child),
+        None,
+    );
+    let mut out = Vec::new();
+    crate::coord::intent::verify_split_intent(
+        p_digest,
+        &parent,
+        &[(sha("c1"), &c1), (sha("c2"), &c2)],
+        &mut out,
+    );
+    assert!(out.contains(&ChainViolation::SplitIntentViolation {
+        parent: p_digest,
+        violation: IntentViolation::MissingCounterexampleWitness {
+            node_id: t120("split-child-bad"),
+        },
+    }));
+    assert!(out.contains(&ChainViolation::SplitIntentViolation {
+        parent: p_digest,
+        violation: IntentViolation::UnanchoredWitness {
+            node_id: t120("split-child-unanchored"),
+            witness_id: t64("w1"),
+        },
+    }));
+}
+
+#[test]
+fn refinement_blocks_ghost_cover_witness_and_disconnected_shadow_nodes() {
+    let parent = spec(
+        "p",
+        &["g"],
+        &["n"],
+        vec![
+            pos("w1", "ok", Some(check_oracle("c"))),
+            ce("w2", "bad", Some(check_oracle("c"))),
+        ],
+        vec![],
+    );
+    let child = spec(
+        "c",
+        &["g"],
+        &["n"],
+        vec![
+            pos("w1", "ok", Some(check_oracle("c"))),
+            ce("w2", "bad", Some(check_oracle("c"))),
+        ],
+        vec![],
+    );
+    let nodes = BTreeMap::from([("p", &parent), ("c", &child)]);
+    let edge = RefinementEdge {
+        parent_id: t120("p"),
+        child_ids: NonEmpty::new(vec![t120("c")]).expect("c"),
+        witness_map: BTreeMap::from([
+            (t64("w1"), NonEmpty::new(vec![t120("c")]).expect("m")),
+            (t64("w2"), NonEmpty::new(vec![t120("c")]).expect("m")),
+            (t64("ghost"), NonEmpty::new(vec![t120("c")]).expect("m")),
+        ]),
+    };
+    assert_eq!(
+        verify_refinement_edge(&edge, &nodes),
+        vec![IntentViolation::UnknownCoverWitness {
+            parent_id: t120("p"),
+            witness_id: t64("ghost"),
+        }]
+    );
+    let shadow = spec(
+        "shadow",
+        &["g"],
+        &["n"],
+        vec![
+            pos("w1", "ok", Some(check_oracle("c"))),
+            ce("w2", "bad", Some(check_oracle("c"))),
+        ],
+        vec![],
+    );
+    let chain = IntentChain {
+        nodes: NonEmpty::new(vec![
+            spec(
+                "a",
+                &["g"],
+                &["n"],
+                vec![
+                    pos("w1", "ok", Some(check_oracle("c"))),
+                    ce("w2", "bad", Some(check_oracle("c"))),
+                ],
+                vec![],
+            ),
+            child.clone(),
+            shadow,
+        ])
+        .expect("nodes"),
+        edges: vec![RefinementEdge {
+            parent_id: t120("a"),
+            child_ids: NonEmpty::new(vec![t120("c")]).expect("c"),
+            witness_map: BTreeMap::from([
+                (t64("w1"), NonEmpty::new(vec![t120("c")]).expect("m")),
+                (t64("w2"), NonEmpty::new(vec![t120("c")]).expect("m")),
+            ]),
+        }],
+    };
+    let errs = verify_intent_chain(&chain, false).expect_err("shadow node must fail");
+    assert!(errs.contains(&IntentViolation::DisconnectedNode {
+        node_id: t120("shadow"),
+    }));
+}
+
+#[test]
+fn tightness_blocks_same_model_family_and_producer_family_self_review() {
+    let node = spec(
+        "family-node",
+        &["goal"],
+        &["no leak"],
+        vec![
+            pos("p1", "ok", Some(check_oracle("fmt"))),
+            ce("c1", "bad", Some(check_oracle("fmt"))),
+        ],
+        vec![
+            TightnessCheck {
+                kind: TightnessCheckKind::AdversarialSpecGaming {},
+                author_id: t120("claude-opus-4"),
+                reviewer_id: t120("claude-sonnet-4"),
+                surviving_exploits: vec![],
+            },
+            TightnessCheck {
+                kind: TightnessCheckKind::BlindRoundTrip {},
+                author_id: t120("model-a"),
+                reviewer_id: t120("model-a-v2"),
+                surviving_exploits: vec![],
+            },
+        ],
+    );
+    let vs = verify_intent_node(&node, true);
+    assert!(vs.contains(&IntentViolation::SelfReviewedTightness {
+        node_id: t120("family-node"),
+        actor_id: t120("claude-opus-4"),
+    }));
+    assert!(vs.contains(&IntentViolation::SelfReviewedTightness {
+        node_id: t120("family-node"),
+        actor_id: t120("model-a"),
+    }));
+    assert_eq!(
+        crate::coord::intent::model_family("Claude Opus 5.5"),
+        "claude"
+    );
+    assert_eq!(crate::coord::intent::model_family("model-a-v2"), "model-a");
+
+    let anchor = base_ref(1, "s0");
+    let r1 = base_ref(2, "s1");
+    let rel = "crates/spawn-core/src/coord/intent.rs";
+    let producer_self = spec(
+        "producer-self",
+        &["goal"],
+        &["no leak"],
+        vec![
+            pos("p1", "ok", Some(check_oracle("fmt"))),
+            ce("c1", "bad", Some(check_oracle("fmt"))),
+        ],
+        vec![TightnessCheck {
+            kind: TightnessCheckKind::BlindRoundTrip {},
+            author_id: t120("claude-opus-5-5"),
+            reviewer_id: t120("worker-intent-v2"),
+            surviving_exploits: vec![],
+        }],
+    );
+    let contract = contract_with_intent(
+        40,
+        anchor.clone(),
+        rel,
+        vec![Acceptance::Check { name: text("fmt") }],
+        Some(producer_self),
+        None,
+    );
+    let bundle = bundle_of(
+        anchor,
+        vec![seal_link(contract, r1, rel, "t1")],
+        vec![],
+        vec![],
+    );
+    let errs = verify_chain(&bundle, &trust_policy(), test_verify_sig)
+        .expect_err("producer family reviewer must fail");
+    assert!(errs.contains(&ChainViolation::IntentViolation {
+        index: 0,
+        violation: IntentViolation::SelfReviewedTightness {
+            node_id: t120("producer-self"),
+            actor_id: t120("worker-intent-v2"),
+        },
+    }));
+}
+
+#[test]
+fn dsl_inherit_must_not_and_quoted_tightness_principals_verify() {
+    let dsl = r#"
+node root
+  must_hold: delivery is exact
+  must_not: never drop boundary
+  must_not: never skip witness
+  positive w1 oracle=check:chk: holds
+  counterexample w2 oracle=check:chk: gaming fails
+  tightness blind_round_trip author="Claude Opus 5.5" reviewer="DeepSeek V4.1"
+
+node child
+  must_hold: delivery is exact
+  must_not: Never Drop Boundary.
+  inherit root
+  positive w1 oracle=check:chk: holds
+  counterexample w2 oracle=check:chk: gaming fails
+
+refine root -> child
+  cover w1 -> child
+  cover w2 -> child
+"#;
+    let chain = parse_intent_dsl(dsl).expect("inherit DSL parses");
+    let root = &chain.nodes.as_slice()[0];
+    let child = &chain.nodes.as_slice()[1];
+    assert_eq!(
+        root.tightness_checks[0].author_id.as_str(),
+        "Claude Opus 5.5"
+    );
+    assert_eq!(
+        root.tightness_checks[0].reviewer_id.as_str(),
+        "DeepSeek V4.1"
+    );
+    assert_eq!(child.must_not.as_slice().len(), 2);
+    assert_eq!(
+        child.must_not.as_slice()[0].as_str(),
+        "Never Drop Boundary."
+    );
+    assert_eq!(child.must_not.as_slice()[1].as_str(), "never skip witness");
+    verify_intent_chain(&chain, true).expect("inherited chain verifies");
+
+    for bad in [
+        "node n1\n  must_hold: x\n  must_not: y\n  inherit missing\n  positive p1: ok",
+        "node n1\n  must_hold: x\n  must_not: y\n  positive p1: ok\n  tightness blind_round_trip author=\"Claude reviewer=b",
+    ] {
+        assert!(parse_intent_dsl(bad).is_err(), "expected error for: {bad}");
+    }
 }
