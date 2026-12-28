@@ -128,6 +128,55 @@ const TABLE: &[(&str, &str)] = &[
         "the build finished with 0 errors",
         "the build finished with 0 errors",
     ),
+    (
+        "https://user:123456@host/db",
+        "https://user:[redacted]@host/db",
+    ),
+    (
+        "https://host:8080/path/user@example.com",
+        "https://host:8080/path/user@example.com",
+    ),
+    (
+        "Authorization: OAuth2 tok_secret123",
+        "Authorization: OAuth2 [redacted]",
+    ),
+    (
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCD/20261228",
+        "Authorization: AWS4-HMAC-SHA256 [redacted]",
+    ),
+    (
+        "Authorization: abc123 request_id=42",
+        "Authorization: [redacted] request_id=42",
+    ),
+    (
+        r#"--password "my secret pass" cmd"#,
+        r#"--password "[redacted]" cmd"#,
+    ),
+    (
+        r#"--password "a\"b c" cmd"#,
+        r#"--password "[redacted]" cmd"#,
+    ),
+    (
+        r#"--password "first"second cmd"#,
+        "--password [redacted] cmd",
+    ),
+    (
+        r#"-u "alice:p@ss word" cmd"#,
+        r#"-u "alice:[redacted]" cmd"#,
+    ),
+    (r#"-u "alice:one"two cmd"#, "-u [redacted] cmd"),
+    ("--password == next", "--password [redacted] next"),
+    ("mysql -uroot -pabc=def db", "mysql -uroot -p[redacted] db"),
+    ("mysql -uroot -p=secret db", "mysql -uroot -p[redacted] db"),
+    (
+        r#"mysql -uroot -pfirst"second" db"#,
+        "mysql -uroot -p[redacted] db",
+    ),
+    (
+        r#"mysql -uroot -p"my secret" db"#,
+        r#"mysql -uroot -p"[redacted]" db"#,
+    ),
+    (r#"PASSWORD="a\"b" next"#, r#"PASSWORD="[redacted]" next"#),
     ("", ""),
 ];
 
