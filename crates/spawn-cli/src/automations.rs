@@ -7,15 +7,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::automation::{
     AutomationState, BoundaryVerdict, CronExpr, DEFAULT_ON_TIME_GRACE_MS, DeliveryTarget,
-    OutboundDecision, OutboundState, OutboundVerifyOutcome, RunStatus, TimeZoneSpec, TriggerSpec,
-    UsageBillingMode, decide_outbound_step, evaluate_boundary_and_paid_auth, evaluate_cron,
-    evaluate_interval, evaluate_long_run_guardrails, event_dedup_key, long_run_dedup_key,
-    schedule_dedup_key, summarize_overnight_timeline, validate_timezone_name,
+    MisfirePolicy, OutboundDecision, OutboundState, OutboundVerifyOutcome, RunStatus,
+    SlotEvaluation, TimeZoneSpec, TriggerSpec, UsageBillingMode, decide_outbound_step,
+    evaluate_boundary_and_paid_auth, evaluate_cron, evaluate_interval,
+    evaluate_long_run_guardrails, event_dedup_key, long_run_dedup_key, schedule_dedup_key,
+    summarize_overnight_timeline, validate_timezone_name,
 };
 use spawn_postgres::{
     AdmitRunOutcome, AdmitRunRequest, AutomationRecord, AutomationRunRecord, CompleteRunRequest,
     PostgresStore, RunDispatchMode,
 };
+
+const IN_FLIGHT_RETRY_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundSendAttempt {
@@ -294,7 +297,7 @@ fn tick_scheduled(
         ),
         now_ms,
     )?;
-    if let AdmitRunOutcome::Admitted { run_id, task_id } = admit_run(
+    let outcome = admit_run(
         store,
         auto,
         schedule_dedup_key(auto.id, &slot.slot_key),
@@ -302,13 +305,72 @@ fn tick_scheduled(
         None,
         (Some(eval.new_watermark_ms), eval.next_due_ms, now_ms),
         mode,
-    )? {
-        lines.push(format!(
-            "automation {} fired slot {} -> run {} (task {:?})",
-            auto.id, slot.slot_key, run_id, task_id
-        ));
+    )?;
+    apply_scheduled_outcome(store, auto, &eval, &outcome, now_ms, lines)
+}
+
+fn apply_scheduled_outcome(
+    store: &PostgresStore,
+    auto: &AutomationRecord,
+    eval: &SlotEvaluation,
+    outcome: &AdmitRunOutcome,
+    now_ms: i64,
+    lines: &mut Vec<String>,
+) -> Result<bool, String> {
+    let slot_key = &eval.to_fire[0].slot_key;
+    match outcome {
+        AdmitRunOutcome::Admitted { run_id, task_id } => {
+            lines.push(format!(
+                "automation {} fired slot {} -> run {} (task {:?})",
+                auto.id, slot_key, run_id, task_id
+            ));
+            Ok(true)
+        }
+        AdmitRunOutcome::AlreadyInFlight { run_id } => {
+            let misfire = match &auto.trigger_spec {
+                TriggerSpec::Schedule { misfire, .. } | TriggerSpec::Interval { misfire, .. } => {
+                    *misfire
+                }
+                _ => return Ok(false),
+            };
+            let (watermark, next_due) = match misfire {
+                MisfirePolicy::Skip {} => (eval.new_watermark_ms, eval.next_due_ms),
+                MisfirePolicy::CatchUpOnce {} => {
+                    let retry = now_ms.saturating_add(IN_FLIGHT_RETRY_MS);
+                    let due = eval
+                        .next_due_ms
+                        .map_or(retry, |next| next.min(retry))
+                        .max(now_ms.saturating_add(1));
+                    (auto.last_slot_ms.unwrap_or(auto.started_at_ms), Some(due))
+                }
+            };
+            let changed = store
+                .advance_automation_watermark(auto.id, auto.generation, watermark, next_due, now_ms)
+                .map_err(|e| e.to_string())?;
+            lines.push(format!(
+                "automation {} deferred in-flight slot {} (run {}) until {:?}",
+                auto.id, slot_key, run_id, next_due
+            ));
+            Ok(changed)
+        }
+        AdmitRunOutcome::Duplicate { existing_run_id } => {
+            let changed = store
+                .advance_automation_watermark(
+                    auto.id,
+                    auto.generation,
+                    eval.new_watermark_ms,
+                    eval.next_due_ms,
+                    now_ms,
+                )
+                .map_err(|e| e.to_string())?;
+            lines.push(format!(
+                "automation {} slot {} already recorded by run {}",
+                auto.id, slot_key, existing_run_id
+            ));
+            Ok(changed)
+        }
+        AdmitRunOutcome::StaleOrInactive { .. } => Ok(false),
     }
-    Ok(true)
 }
 
 fn tick_long_running(
@@ -343,6 +405,10 @@ fn tick_long_running(
         return Ok(false);
     }
     let next_round = auto.rounds_completed.saturating_add(1);
+    let existing_runs = store
+        .automation_run_count(auto.id)
+        .map_err(|e| e.to_string())?;
+    let attempt = u32::try_from(existing_runs.max(0).saturating_add(1)).unwrap_or(u32::MAX);
     let mode = build_dispatch_mode(
         store,
         auto,
@@ -353,25 +419,47 @@ fn tick_long_running(
         ),
         now_ms,
     )?;
-    if let AdmitRunOutcome::Admitted { run_id, task_id } = admit_run(
+    let retry_due = now_ms
+        .saturating_add(limits.progress_check_every_ms)
+        .max(now_ms.saturating_add(1));
+    let outcome = admit_run(
         store,
         auto,
-        long_run_dedup_key(auto.id, next_round),
+        long_run_dedup_key(auto.id, attempt),
         format!("round:{next_round}/{}", limits.max_rounds),
         None,
-        (
-            Some(now_ms),
-            Some(now_ms.saturating_add(limits.progress_check_every_ms)),
-            now_ms,
-        ),
+        (Some(now_ms), Some(retry_due), now_ms),
         mode,
-    )? {
-        lines.push(format!(
-            "automation {} started long-run round {} -> run {} (task {:?})",
-            auto.id, next_round, run_id, task_id
-        ));
+    )?;
+    match outcome {
+        AdmitRunOutcome::Admitted { run_id, task_id } => {
+            lines.push(format!(
+                "automation {} started long-run round {} -> run {} (task {:?})",
+                auto.id, next_round, run_id, task_id
+            ));
+            Ok(true)
+        }
+        AdmitRunOutcome::AlreadyInFlight { run_id }
+        | AdmitRunOutcome::Duplicate {
+            existing_run_id: run_id,
+        } => {
+            let changed = store
+                .advance_automation_watermark(
+                    auto.id,
+                    auto.generation,
+                    auto.last_slot_ms.unwrap_or(auto.started_at_ms),
+                    Some(retry_due),
+                    now_ms,
+                )
+                .map_err(|e| e.to_string())?;
+            lines.push(format!(
+                "automation {} deferred long-run round {} (run {}) until {}",
+                auto.id, next_round, run_id, retry_due
+            ));
+            Ok(changed)
+        }
+        AdmitRunOutcome::StaleOrInactive { .. } => Ok(false),
     }
-    Ok(true)
 }
 
 pub(crate) fn ingest_event(
@@ -668,6 +756,9 @@ pub(crate) fn timeline_json(
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod redteam_tests;
+
 fn build_dispatch_mode(
     store: &PostgresStore,
     auto: &AutomationRecord,
@@ -687,6 +778,12 @@ fn build_dispatch_mode(
             )),
         });
     };
+    let estimated_cost_usd_micros = match billing {
+        UsageBillingMode::Subscription => 0,
+        UsageBillingMode::Paid {
+            estimated_usd_micros,
+        } => estimated_usd_micros.max(0),
+    };
     match evaluate_boundary_and_paid_auth(
         &auto.state,
         &snapshot,
@@ -703,6 +800,7 @@ fn build_dispatch_mode(
                 UsageBillingMode::Paid { .. } => "paid",
             }
             .to_string(),
+            estimated_cost_usd_micros,
         }),
         BoundaryVerdict::Denied { code, reason } => Ok(RunDispatchMode::Blocked {
             reason: format!("{code}: {reason}"),
