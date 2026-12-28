@@ -245,7 +245,7 @@ A workspace root records `<root>/.spawn-workspace-backend` (`d6`) on first start
 | Talk to agents | `submit`, `say`, `ack`, `agent` (Herdr terminals: `ls`, `snapshot`, `events`, `send`, `keys`, `interrupt`, `wait`, `queue`) |
 | Inspect | `status`, `fleet`, `tail`, `alerts`, `alert`, `scorecard` |
 | Missions & context | `mission`, `task` (incl. `commits`, `diff`, `land`, `contract`, `remote`), `resident`, `project` (`project up`), `objective`, `verify`, `follow-up`, `decide`, `context` (`show`, `export-chain`, `verify-chain`, `plan-waves`, `verify-dag`, `preflight`) |
-| Grading & code map | `grade`, `features` (incl. `graph`, `plan-waves`, `verify`), `prov` |
+| Grading & code map | `grade`, `features` (incl. `check`, `priority`, `verify`), `prov` |
 | Nodes & storage | `node` (incl. `enroll-token`, `release`, `drain`, `revoke`), `remote-agent` (`enqueue`, `status`, `recover`), `storage` (incl. `disks`, `reconcile`, `gc`, `verify-bundle`), `gc` (`--host`, `--all`), `backup`, `store`, `source`, `scratch`, `commit-map`, `mask`, `mask-hook` |
 
 Node releases: `spawn node release <tag>` / `spawn node release off` stages and controls one-at-a-time fleet auto-upgrade offers over the heartbeat protocol (`#464`); `scripts/fleet-build-manifest.sh` stages a `spawn-node` (or full Spawn) build and writes its checksummed `release.manifest`; `scripts/fleet-sync-node.sh --manifest <file|url>` pulls it onto a node, verifies checksums, swaps binaries, restarts units and rolls back on a failed health check. `spawn node list` shows each node's reported version and build SHA (`--json`: `node_version`, `build_sha`).

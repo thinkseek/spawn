@@ -136,8 +136,6 @@ const MORE_USAGE: &str = concat!(
      spawn commit-map load <file> --source <git dir>\n       \
      spawn features scan|check [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features associate --path <file> --feature <id> [--feature <id>]... [--root <dir>] [--registry <file>] [--json]\n       \
-     spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]\n       \
-     spawn features plan-waves [--root <dir>] [--registry <file>] [--json]\n       \
      spawn features truth [--root <dir>] [--registry <file>] [--out <path>] [--json]\n       \
      spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path> | usage-ingest --node <slug> --stdin)\n       \
      spawn policy show|set|grant|revoke|account|dispatch|reconcile|audit ...   (dispatch policy, relaxation grants and atomic budget caps: spawn policy --help for each verb's flags)\n       \
@@ -619,7 +617,6 @@ mod tests {
             "spawn alert judge <key> [<key>...] right|false|stale|duplicate",
             "spawn ack <command id> done|declined [<why>]",
             "spawn features scan|check ",
-            "spawn features graph [--root <dir>]",
             "spawn storage reconcile [--root <dir>] [--cas-dir <dir>] [--reason <prefix>] [--json]",
             "spawn storage gc [--root <dir>] [--cas-dir <dir>] [--grace-secs <secs>] [--json]",
             "spawn storage verify-bundle --bundle <output-path> [--project <name>] [--repo <bare repo>] [--root <dir>] [--cas-dir <dir>] [--json]",

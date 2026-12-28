@@ -14,7 +14,7 @@
     "crates/spawn-cli/src/config_file.rs": 2904,
     "crates/spawn-cli/src/dispatch.rs": 1860,
     "crates/spawn-cli/src/dispatch/digest.rs": 1923,
-    "crates/spawn-cli/src/feature_inventory.rs": 2996,
+    "crates/spawn-cli/src/feature_inventory.rs": 1686,
     "crates/spawn-cli/src/follow_up_files.rs": 945,
     "crates/spawn-cli/src/grading.rs": 1657,
     "crates/spawn-cli/src/integrate.rs": 7775,

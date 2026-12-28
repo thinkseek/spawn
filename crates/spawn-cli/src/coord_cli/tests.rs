@@ -241,7 +241,7 @@ fn feature_contract_derivation_and_edge_cases_matrix() {
         ("cap-resource-envelopes", Acceptance::Scenario { name: Text::new("nightly/029").expect("t") }),
         ("cap-deploy-and-systemd", Acceptance::Scenario { name: Text::new("check-sync-units").expect("t") }),
         ("cap-web-shell-design-system", Acceptance::Scenario { name: Text::new("check-web").expect("t") }),
-        ("cap-feature-dependency-truth", Acceptance::Test { name: Text::new("cargo test -p spawn-cli --test features_sync --test features_graph").expect("t") }),
+        ("cap-feature-dependency-truth", Acceptance::Test { name: Text::new("cargo test -p spawn-cli --test features_sync").expect("t") }),
         ("cap-dual-arch-release-pipeline", Acceptance::Test { name: Text::new("bash scripts/test-release-spawn.sh && bash scripts/test-fleet-build-manifest.sh").expect("t") }),
         ("cap-cli-entrypoint", Acceptance::Test { name: Text::new("cargo test -p spawn-cli --test help --test agent_cli --test config_toml").expect("t") }),
     ] {

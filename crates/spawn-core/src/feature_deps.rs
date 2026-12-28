@@ -1471,7 +1471,7 @@ fn edge_findings(
             } else {
                 (
                     FindingCode::UnderDeclared,
-                    format!("add depends_on {pair}, or run: spawn features sync --write"),
+                    format!("add depends_on {pair} in docs/feature-map/registry.json"),
                 )
             };
             findings.push(finding(code, &edge.from_any_of, &edge.to_any_of, prod, fix));

@@ -1,6 +1,5 @@
 //! Black-box integration tests for `spawn features check --deps/--purity`,
-//! `spawn features generate`, `spawn features sync`, `spawn features scan --snapshot`,
-//! `spawn features landings`, `spawn features plan-waves`, and the permanent
+//! `spawn features scan --snapshot`, `spawn features landings`, and the permanent
 //! `registry.json` verification ratchet.
 
 #![allow(clippy::disallowed_methods)]
@@ -98,99 +97,27 @@ fn assert_mode_644(path: &Path) {
     let _ = path;
 }
 
-const POLYGLOT_REPO: &[(&str, &str)] = &[
-    ("README.md", "# Polyglot App\n"),
-    ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n"),
-    (
-        "core/Cargo.toml",
-        "[package]\nname = \"fx-core\"\nversion = \"0.1.0\"\n",
-    ),
-    (
-        "core/src/lib.rs",
-        "pub fn ping() -> &'static str { \"pong\" }\n",
-    ),
-    (
-        "app/Cargo.toml",
-        "[package]\nname = \"fx-app\"\nversion = \"0.1.0\"\n[dependencies]\nfx-core = { path = \"../core\" }\n",
-    ),
-    (
-        "app/src/main.rs",
-        "use fx_core::ping;\nfn main() { let _ = ping(); }\n",
-    ),
-    (
-        "web/package.json",
-        "{ \"name\": \"@fx/web\", \"type\": \"module\", \"main\": \"./src/index.ts\" }\n",
-    ),
-    (
-        "web/tsconfig.json",
-        "{ \"compilerOptions\": { \"target\": \"ES2022\" } }\n",
-    ),
-    (
-        "web/src/index.ts",
-        "import { format } from './util';\nexport const out = format('ok');\n",
-    ),
-    (
-        "web/src/util.ts",
-        "export const format = (s: string) => s;\n",
-    ),
-    ("py/pyproject.toml", "[project]\nname = \"py-billing\"\n"),
-    ("py/billing/__init__.py", "from .calc import total\n"),
-    ("py/billing/calc.py", "def total(x):\n    return x\n"),
-    (
-        "py/billing/api.py",
-        "from .calc import total\ndef run():\n    return total(1)\n",
-    ),
-];
-
 #[test]
-fn generate_and_scan_snapshot_polyglot_registry_contract() {
-    let project = Project::new("generate-polyglot", POLYGLOT_REPO);
+fn scan_snapshot_writes_read_only_coverage_payload() {
+    let project = Project::new(
+        "scan-snapshot",
+        &[
+            ("src/lib.rs", "pub fn ok() {}\n"),
+            (
+                "docs/feature-map/registry.json",
+                r#"{
+  "schema_version": 1, "initiative_id": "custom",
+  "boundary": {"project_name": "custom", "description": "fixture", "included_categories": ["tracked-source", "docs"], "exclusions": []},
+  "features": [
+    {"id": "domain-core", "title": "Core", "kind": "domain", "parent": null, "summary": "", "files": [], "relations": [], "provenance": {}},
+    {"id": "cap-lib", "title": "Lib", "kind": "capability", "parent": "domain-core", "summary": "", "files": ["docs/feature-map/registry.json", "src/lib.rs"], "relations": [], "provenance": {}}
+  ]
+}
+"#,
+            ),
+        ],
+    );
     let root_s = project.s();
-    let reg_path = project.0.join("docs/feature-map/registry.json");
-
-    let dry = spawn_features(&["generate", "--root", &root_s]);
-    assert!(dry.status.code() == Some(0) && !reg_path.exists());
-    let dry_json = json_out(&dry);
-    assert_eq!(
-        (&dry_json["dry_run"], &dry_json["purity"]["counts"]["error"]),
-        (&json!(true), &json!(0))
-    );
-
-    assert_eq!(
-        spawn_features(&["generate", "--root", &root_s, "--apply", "--json"])
-            .status
-            .code(),
-        Some(0)
-    );
-    assert!(reg_path.exists());
-    let again = spawn_features(&["generate", "--root", &root_s, "--apply"]);
-    assert!(
-        again.status.code() == Some(1)
-            && String::from_utf8_lossy(&again.stderr).contains("--force")
-    );
-    assert_eq!(
-        spawn_features(&["generate", "--root", &root_s, "--apply", "--force"])
-            .status
-            .code(),
-        Some(0)
-    );
-
-    let chk = spawn_features(&[
-        "check", "--root", &root_s, "--deps", "enforce", "--purity", "enforce", "--json",
-    ]);
-    let cj = json_out(&chk);
-    assert_eq!(chk.status.code(), Some(0), "{cj:#}");
-    assert_eq!(
-        (
-            &cj["counts"]["unassociated_wild"],
-            &cj["counts"]["stale_references"],
-            &cj["counts"]["orphan_features"],
-            &cj["deps_enforced_violations"],
-            &cj["purity"]["counts"]["error"]
-        ),
-        (&json!(0), &json!(0), &json!(0), &json!([]), &json!(0))
-    );
-
     let out_dir = Project::new("scan-snapshot-out", &[]);
     let out_file = out_dir.0.join("nested/feature-coverage.json");
     let (out_s, reg_s) = (
@@ -237,105 +164,7 @@ fn generate_and_scan_snapshot_polyglot_registry_contract() {
 }
 
 #[test]
-fn sync_preserves_manual_semantics_and_assigns_wild_by_affinity_then_cohesion() {
-    let project = Project::new(
-        "sync-preserve",
-        &[
-            ("py/pyproject.toml", "[project]\nname = \"worker-svc\"\n"),
-            ("py/worker/__init__.py", ""),
-            ("py/worker/run.py", "def execute():\n    return 42\n"),
-            ("docs/guide.md", "# Guide\n"),
-        ],
-    );
-    let root_s = project.s();
-    let reg_path = project.0.join("docs/feature-map/registry.json");
-    let reg = json!({
-        "schema_version": 1, "initiative_id": "custom",
-        "boundary": {"project_name": "custom", "description": "fixture", "included_categories": ["tracked-source", "docs"], "exclusions": []},
-        "features": [
-            {"id": "domain-platform", "title": "Platform Domain", "kind": "domain", "parent": null, "summary": "Custom", "files": [], "relations": [], "provenance": {}},
-            {"id": "cap-custom-worker", "title": "Hand-Curated Async Worker", "kind": "capability", "parent": "domain-platform", "summary": "Preserved manual worker description.",
-             "files": ["py/pyproject.toml", "py/worker/__init__.py", "py/worker/deleted_old.py", "py/worker/run.py"],
-             "relations": [], "provenance": {"tests": ["py/worker/deleted_test.py", "pytest -q"], "commits": ["abc1234"]}},
-            {"id": "cap-custom-docs", "title": "Hand-Curated Docs", "kind": "capability", "parent": "domain-platform", "summary": "Preserved docs.",
-             "files": ["docs/feature-map/registry.json", "docs/guide.md"], "relations": [], "provenance": {}}
-        ]
-    });
-    write_file(
-        &project.0,
-        "docs/feature-map/registry.json",
-        &serde_json::to_string_pretty(&reg).unwrap(),
-    );
-    write_file(
-        &project.0,
-        "hooks/trigger.py",
-        "from worker.run import execute\nexecute()\n",
-    );
-    write_file(&project.0, "py/worker/README.txt", "worker notes\n");
-
-    let before = std::fs::read_to_string(&reg_path).unwrap();
-    let dry = spawn_features(&["sync", "--root", &root_s, "--json"]);
-    assert!(dry.status.code() == Some(0) && std::fs::read_to_string(&reg_path).unwrap() == before);
-    let dj = json_out(&dry);
-    assert_eq!(
-        (&dj["changed"], &dj["applied"]),
-        (&json!(true), &json!(false))
-    );
-
-    let apply = spawn_features(&["sync", "--root", &root_s, "--apply", "--json"]);
-    assert_eq!(apply.status.code(), Some(0));
-    let sj = json_out(&apply);
-    assert_eq!(
-        (
-            &sj["applied"],
-            &sj["counts_after"]["unassociated_wild"],
-            &sj["counts_after"]["stale_references"],
-            &sj["purity"]["counts"]["error"]
-        ),
-        (&json!(true), &json!(0), &json!(0), &json!(0))
-    );
-    let assigned = sj["wild_assigned"].as_array().unwrap();
-    let find = |p: &str| assigned.iter().find(|a| a["path"] == p).unwrap();
-    assert_eq!(
-        (
-            &find("hooks/trigger.py")["feature_id"],
-            &find("hooks/trigger.py")["strategy"]
-        ),
-        (&json!("cap-custom-worker"), &json!("code_graph_affinity"))
-    );
-    assert_eq!(
-        (
-            &find("py/worker/README.txt")["feature_id"],
-            &find("py/worker/README.txt")["strategy"]
-        ),
-        (&json!("cap-custom-worker"), &json!("directory_cohesion"))
-    );
-
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
-    let worker = saved["features"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["id"] == "cap-custom-worker")
-        .unwrap();
-    assert_eq!(
-        (
-            &worker["title"],
-            &worker["summary"],
-            &worker["provenance"]["tests"],
-            &worker["provenance"]["commits"]
-        ),
-        (
-            &json!("Hand-Curated Async Worker"),
-            &json!("Preserved manual worker description."),
-            &json!(["pytest -q"]),
-            &json!(["abc1234"])
-        )
-    );
-}
-
-#[test]
-fn check_deps_waivers_purity_and_plan_waves_contract() {
+fn check_deps_waivers_and_purity_contract() {
     let p_deps = Project::new(
         "deps-policy",
         &[
@@ -474,86 +303,6 @@ fn verify_purity_gates() {
     assert_eq!(
         json_out(&g)["purity"]["counts"]["by_code"]["glob_catch_all"],
         1
-    );
-}
-
-#[test]
-fn cli_plan_waves_excludes_test_only_cycle_and_orders_production_waves() {
-    let ws = Project::new(
-        "prod-waves",
-        &[
-            (
-                "crates/core/Cargo.toml",
-                "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\n[dev-dependencies]\ndemo-app = { path = \"../app\" }\n",
-            ),
-            (
-                "crates/core/src/lib.rs",
-                "mod unit_tests;\npub fn core_fn() -> u32 { 1 }\n",
-            ),
-            (
-                "crates/core/src/unit_tests.rs",
-                "use demo_app::app_fn;\npub fn helper() -> u32 { app_fn() }\n",
-            ),
-            (
-                "crates/core/tests/it.rs",
-                "use demo_app::app_fn;\n#[test]\nfn it_checks() { assert_eq!(app_fn(), 2); }\n",
-            ),
-            (
-                "crates/app/Cargo.toml",
-                "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\n[dependencies]\ndemo-core = { path = \"../core\" }\n",
-            ),
-            (
-                "crates/app/src/lib.rs",
-                "pub fn app_fn() -> u32 { demo_core::core_fn() + 1 }\n",
-            ),
-        ],
-    );
-    write_file(&ws.0, "docs/feature-map/registry.json", &json!({
-        "schema_version": 1, "initiative_id": "e2e-waves",
-        "boundary": {"project_name": "DemoWorkspace", "description": "waves", "included_categories": ["src"], "exclusions": [{"id": "target-build-output", "pattern": "target/**", "category": "build-artifact", "reason": "Cargo"}]},
-        "features": [
-            {"id": "feat-core", "title": "Core", "kind": "capability", "summary": "Core", "files": ["crates/core/src/lib.rs", "crates/core/src/unit_tests.rs"], "relations": [], "provenance": {}},
-            {"id": "feat-app", "title": "App", "kind": "capability", "summary": "App", "files": ["crates/app/src/lib.rs"], "relations": [], "provenance": {}}
-        ]
-    }).to_string());
-    let out = spawn_features(&[
-        "plan-waves",
-        "--root",
-        &ws.s(),
-        "--registry",
-        &ws.p("docs/feature-map/registry.json"),
-        "--json",
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let body = json_out(&out);
-    assert_eq!(
-        (
-            &body["project"],
-            &body["feature_count"],
-            &body["cycle_nodes"],
-            &body["production_edges"],
-            &body["waves"],
-            &body["dag_wave_count"],
-            &body["dag_critical_path_len"]
-        ),
-        (
-            &json!("DemoWorkspace"),
-            &json!(2),
-            &json!([]),
-            &json!([{"from": "feat-app", "to": "feat-core", "file_edges": 1}]),
-            &json!([["feat-core"], ["feat-app"]]),
-            &json!(3),
-            &json!(3)
-        )
-    );
-    assert!(
-        body["excluded_test_edges"].as_u64().unwrap_or(0) >= 2,
-        "{body}"
     );
 }
 
