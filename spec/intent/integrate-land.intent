@@ -1,0 +1,36 @@
+# Spawn integrate landing transaction and D6 candidate acceptance intent specification
+# Canonical transitions live in spawn-cli::integrate::upstream and
+# spawn-cli::missions::task_land; upstream refs move atomically with rollback
+# and D6 main advances only for accepted, base- and tree-matching candidates.
+
+node integrate-land
+  must_hold: Upstream sync advances refs/heads and refs/spawn-upstream in one atomic transaction and recovers partial legacy state
+  must_hold: A post-sync step failure rolls the advanced main ref back so the next sync re-advances
+  must_hold: Clean and pruned PR landing commits pin a deterministic commit timestamp so retries keep the same OID
+  must_hold: Accepted two-parent D6 integrate candidates land onto D6 main in ff-only and squash modes
+  must_hold: D6 squash landing requires the accepted candidate to descend from the expected base snapshot and match the squashed tree
+  must_hold: Landing verifies the contracted chain and refuses tampered, out-of-scope, wrong-base, or unaccepted candidates without advancing main
+  must_hold: Landing candidates that do not descend from their base or base an unknown commit are named and refused
+  must_not: Advance one upstream ref without the other or leave main advanced after a failed sync step
+  must_not: Mint retry-varying PR commit timestamps that change OIDs and break push retry
+  must_not: Land an unaccepted, tampered, out-of-scope, wrong-base, or wrong-tree candidate into main
+  positive p_atomic_sync oracle=test:pruned_sync_atomic_ref_update_and_recovery_after_head_lock: Pruned upstream sync updates both refs atomically and recovers after a locked head
+  positive p_rollback_retry oracle=test:sync_step_failure_rolls_back_main_and_next_sync_re_advances: A failed post-sync step rolls main back and the next sync re-advances
+  positive p_deterministic_pr oracle=test:clean_pr_commit_is_deterministic_and_push_retry_succeeds: Retried clean and pruned PR commits keep identical OIDs and push idempotently
+  positive p_bare_roundtrip oracle=test:bare_repo_roundtrip_fast_forward_idempotent_and_diverged_archive: Bare upstream sync fast-forwards idempotently and archives diverged local heads
+  positive p_d6_candidate_ff oracle=test:d6_integrate_two_parent_candidate_lands_ff_only: An accepted two-parent D6 integrate candidate lands in ff-only mode
+  positive p_d6_candidate_squash oracle=test:d6_integrate_two_parent_candidate_lands_squash: An accepted two-parent D6 integrate candidate lands in squash mode
+  positive p_d6_task_land oracle=test:d6_task_commits_diff_and_land_work_against_pg_and_cas: D6 task commits, diff, and accepted landing advance D6 main exactly once
+  positive p_d6_fail_closed oracle=test:d6_unaccepted_or_mismatched_candidate_lands_fail_closed: D6 landing refuses unaccepted, wrong-base, and wrong-tree candidates without moving main
+  positive p_verify_chain_land oracle=test:contracted_land_enforces_verify_chain_before_advancing_main: Contracted landing verifies the chain before advancing main
+  positive p_base_named oracle=test:a_landing_candidate_that_does_not_descend_from_its_base_is_named_why: Non-descending candidates and unknown bases are named explicitly during foreign analysis
+  positive p_pruned_roundtrip oracle=test:per_repo_clean_pr_and_merkle_prune_roundtrip_preserves_reference_tree: Clean pruned PR export round-trips the reference tree
+  positive p_squash_graft oracle=test:squash_graft_candidate_drops_raw_branch_parent_and_preserves_verified_tree: Squash landing drops the raw branch parent while preserving the verified tree
+  counterexample c_atomic_half_advance oracle=test:pruned_sync_atomic_ref_update_and_recovery_after_head_lock: A locked main ref fails the transaction without advancing the upstream ref
+  counterexample c_partial_recovery oracle=test:pruned_sync_atomic_ref_update_and_recovery_after_head_lock: A legacy upstream-only partial ref must re-advance rather than report unchanged
+  counterexample c_rollback_stranded oracle=test:sync_step_failure_rolls_back_main_and_next_sync_re_advances: A failed step must not leave the next sync stranded on unchanged
+  counterexample c_retry_oid_drift oracle=test:clean_pr_commit_is_deterministic_and_push_retry_succeeds: Wall-clock time between retries must not change clean or pruned PR OIDs
+  counterexample c_tampered_or_oob oracle=test:contracted_land_enforces_verify_chain_before_advancing_main: Tampered attestations and out-of-lease trees must be refused with main unchanged
+  counterexample c_wrong_base_candidate oracle=test:a_landing_candidate_that_does_not_descend_from_its_base_is_named_why: A candidate not descending from its base or an unknown base must be named and refused
+  counterexample c_unaccepted_candidate oracle=test:d6_unaccepted_or_mismatched_candidate_lands_fail_closed: Unaccepted, non-descending, and wrong-tree D6 candidates must fail closed with main unchanged
+  counterexample c_crypto_refusal oracle=test:cryptographic_landing_refusal_rejects_out_of_landing_and_unblocks_queue: Cryptographic landing refusal must remain permanent and never advance main
