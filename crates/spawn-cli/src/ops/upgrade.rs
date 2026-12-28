@@ -17,10 +17,10 @@ use super::systemd::{
 use super::upgrade_state::{
     FileLock, OpsEnv, UpgradeRole, UpgradeState, activate_release_links, apply_common_flag,
     atomic_symlink, chmod, emit_redacted, env_1, env_s, env_u, err, exists, is_dir, is_reg, is_sym,
-    link_release_tag, mkdir, new_update_id, next_val, now_epoch, parse_sums, parse_u64,
-    prepare_web, prune_old_releases, read_upgrade_state, record_event, remove_tree, run_sh,
-    sanitize, snapshot_legacy_layout, split_cmd, tar_extract, tmp_id, valid_tag, validate_tarball,
-    verify_release, verify_release_dir, verify_sums,
+    link_release_tag, list_release_bins, mkdir, new_update_id, next_val, now_epoch, parse_sums,
+    parse_u64, prepare_web, prune_old_releases, read_upgrade_state, record_event, remove_tree,
+    run_sh, sanitize, snapshot_legacy_layout, split_cmd, tar_extract, tmp_id, valid_tag,
+    validate_tarball, verify_release, verify_release_dir, verify_sums,
 };
 
 const P: &str = "self-upgrade";
@@ -567,15 +567,7 @@ fn run_inner(cfg: &Cfg, args: &[String]) -> Result<i32, String> {
                     return Ok(0);
                 }
             }
-            let (cur_link, prev_link) = (rsi.join("current"), rsi.join("previous"));
-            ensure!(
-                !exists(&cur_link) || is_sym(&cur_link),
-                "current is not a symlink"
-            );
-            ensure!(
-                !exists(&prev_link) || is_sym(&prev_link),
-                "previous is not a symlink"
-            );
+            let (cur_link, prev_link) = precheck_upgrade_links(rsi, version)?;
             prepare_web(rsi, version)?;
             let legacy_snap = if exists(&cur_link) {
                 None
@@ -606,6 +598,17 @@ fn run_inner(cfg: &Cfg, args: &[String]) -> Result<i32, String> {
     }
 }
 
+fn precheck_upgrade_links(rsi: &Path, ver: &str) -> Result<(PathBuf, PathBuf), String> {
+    let (cur, prev, bdir) = (rsi.join("current"), rsi.join("previous"), rsi.join("bin"));
+    ensure!(!exists(&cur) || is_sym(&cur), "current is not a symlink");
+    ensure!(!exists(&prev) || is_sym(&prev), "previous is not a symlink");
+    ensure!(!exists(&bdir) || is_dir(&bdir), "bin is not a directory");
+    for b in list_release_bins(&rsi.join("releases").join(ver))? {
+        ensure!(!is_dir(&bdir.join(&b)), "bin/{b} is a directory");
+    }
+    Ok((cur, prev))
+}
+
 fn activate_and_verify(
     cfg: &Cfg,
     uid: &str,
@@ -619,7 +622,10 @@ fn activate_and_verify(
     let (sep, from) = (now_epoch(), cur.unwrap_or("none"));
     let prev_s = match cur {
         Some(t) if t != ver && is_dir(&rsi.join("releases").join(t)) => t,
-        _ => prev.unwrap_or(""),
+        _ => prev
+            .filter(|t| is_dir(&rsi.join("releases").join(t)))
+            .or_else(|| cur.filter(|t| is_dir(&rsi.join("releases").join(t))))
+            .unwrap_or(""),
     };
     let write_ph = |status: &str, wu: u64, sr: &str, ar: &str| {
         let mut st = UpgradeState::make(uid, status, cfg.role, (ver, prev_s), sep, units);
