@@ -742,7 +742,9 @@ pub(crate) fn verify_release_dir(rel: &Path, role: UpgradeRole) -> Result<(), St
         ensure!(ok_e, "empty executable '{base}'");
     }
     let has_tar = seen.contains("web.tar.gz");
-    let has_dist = seen.iter().any(|k| k.starts_with("web/dist/"));
+    let has_dist = seen
+        .iter()
+        .any(|k| k.starts_with("web/dist/") || k == "web/index.html");
     ensure!(!role.has_cp() || has_tar || has_dist, "CP missing web");
     let (wdir, wtar) = (rel.join("web"), rel.join("web.tar.gz"));
     if has_tar {
@@ -900,6 +902,19 @@ pub(crate) fn list_release_bins(rel: &Path) -> Result<Vec<String>, String> {
     }
     Ok(out)
 }
+pub(crate) fn release_web_target(rsi: &Path, tag: &str) -> Option<(String, PathBuf)> {
+    let rel = rsi.join("releases").join(tag);
+    let ex = rsi.join("web-extracted").join(tag);
+    if is_reg(&rel.join("web.tar.gz")) && is_dir(&ex) {
+        Some((format!("web-extracted/{tag}"), ex))
+    } else if is_dir(&rel.join("web/dist")) && !is_reg(&rel.join("web/index.html")) {
+        Some(("current/web/dist".into(), rel.join("web/dist")))
+    } else if is_dir(&rel.join("web")) {
+        Some(("current/web".into(), rel.join("web")))
+    } else {
+        None
+    }
+}
 pub(crate) fn activate_release_links(
     rsi: &Path,
     tag: &str,
@@ -933,12 +948,8 @@ pub(crate) fn activate_release_links(
     if exists(&wl) && !is_sym(&wl) {
         let _ = remove_tree(&wl);
     }
-    if is_reg(&rel.join("web.tar.gz")) && is_dir(&rsi.join("web-extracted").join(tag)) {
-        atomic_symlink(&format!("web-extracted/{tag}"), &wl)?;
-    } else if is_dir(&rel.join("web/dist")) && !is_reg(&rel.join("web/index.html")) {
-        atomic_symlink("current/web/dist", &wl)?;
-    } else if is_dir(&rel.join("web")) {
-        atomic_symlink("current/web", &wl)?;
+    if let Some((link, _)) = release_web_target(rsi, tag) {
+        atomic_symlink(&link, &wl)?;
     }
     Ok(())
 }

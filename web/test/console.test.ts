@@ -1610,3 +1610,41 @@ test("guardianOf and deriveNodeGuardians preserve standby, degraded live pane, a
   );
   assert.equal(lostAfterDegraded.find((c) => c.nodeName === "n199")?.status, "offline");
 });
+
+test("switching T3 terminal while send is pending drops late failure from previous terminal", async (t) => {
+  const { installMiniDom, MiniElement, miniFire, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {} });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  if (typeof globalThis.ResizeObserver === "undefined") Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+  const [{ createElement }, { createRoot }, { StandaloneTerminalView }, { setLocale }] = await Promise.all([
+    import("react"), import("react-dom/client"), import("../src/components/agents/StandaloneTerminalView.tsx"), import("../src/i18n.ts"),
+  ]);
+  setLocale("en");
+  const [addrA, addrB] = ["n252/t3-a", "n252/t3-b"];
+  const agents = [addrA, addrB].map((address) => ({ address, machine: "n252", name: address.split("/")[1], origin: { kind: "external" }, state: { state: "live" }, cwd: "/home/tiger", title: address, argv: ["t3"], labels: { "spawn.carrier": "t3_code" }, cols: 80, rows: 24, agent: "codex", agent_status: "idle", turn: 1, keep: true }));
+  const snap = (address: string) => ({ address, cols: 80, rows: 24, live_state: { state: "live" }, title: address, fidelity: { fidelity: "styled_vt", alt_screen: false, styled_lines: [] }, plain_lines: [], agent: "codex", agent_status: "idle", blocker_visible: false, choices: [], guard: "0".repeat(64), t3_json: JSON.stringify({ title: address, status: "idle", messages: [], pending_requests: [] }) });
+  const sent: string[] = [];
+  let rejectA: ((err: Error) => void) | null = null;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (init?.method === "POST" && url.includes("/action")) {
+      sent.push(url);
+      return url.includes(encodeURIComponent(addrA)) ? new Promise<Response>((_, rej) => { rejectA = rej; }) : Response.json({ ok: true, status: "accepted" }, { status: 202 });
+    }
+    if (url.includes("/api/agents") && !url.includes("/snapshot") && !url.includes("/screen")) return Response.json({ agents, count: agents.length });
+    return Response.json(url.includes(encodeURIComponent(addrA)) ? snap(addrA) : url.includes(encodeURIComponent(addrB)) ? snap(addrB) : {});
+  });
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never); t.after(() => root.unmount());
+  const ta = () => container.find("composer textarea", (el) => el.tagName === "TEXTAREA") as unknown as { value: string };
+  const render = (address: string) => root.render(createElement(StandaloneTerminalView, { address, role: { kind: "owner" }, onBackToConsole: () => {} }));
+  render(addrA); await miniSettle();
+  const taA = ta(); taA.value = "msg for A"; miniFire(taA as never, "input", { target: taA }); miniFire(taA as never, "change", { target: taA }); await miniSettle();
+  miniFire(container.find("composer form", (el) => el.tagName === "FORM"), "submit"); await miniSettle();
+  assert.equal(sent.length, 1); assert.ok(rejectA);
+  render(addrB); await miniSettle(); rejectA!(new Error("boom-from-A")); await miniSettle();
+  assert.equal(ta().value, ""); assert.ok(!container.textContent.includes("boom-from-A"));
+  miniFire(container.find("composer form", (el) => el.tagName === "FORM"), "submit"); await miniSettle();
+  assert.equal(sent.length, 1);
+});

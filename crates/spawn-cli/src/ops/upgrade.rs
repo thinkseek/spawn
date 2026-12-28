@@ -567,10 +567,14 @@ fn run_inner(cfg: &Cfg, args: &[String]) -> Result<i32, String> {
                     return Ok(0);
                 }
             }
-            let cur_link = rsi.join("current");
+            let (cur_link, prev_link) = (rsi.join("current"), rsi.join("previous"));
             ensure!(
                 !exists(&cur_link) || is_sym(&cur_link),
                 "current is not a symlink"
+            );
+            ensure!(
+                !exists(&prev_link) || is_sym(&prev_link),
+                "previous is not a symlink"
             );
             prepare_web(rsi, version)?;
             let legacy_snap = if exists(&cur_link) {
@@ -578,17 +582,17 @@ fn run_inner(cfg: &Cfg, args: &[String]) -> Result<i32, String> {
             } else {
                 snapshot_legacy_layout(rsi, now_epoch())?
             };
+            if let Some(ref snap_tag) = legacy_snap {
+                atomic_symlink(&format!("releases/{snap_tag}"), &prev_link)?;
+            }
             run_pre_backup(cfg)?;
             let upgrade_stopped = if cfg.role.has_wk() {
                 drain_worker(cfg, &units)?
             } else {
                 Vec::new()
             };
-            if let Some(ref snap_tag) = legacy_snap {
-                atomic_symlink(&format!("releases/{snap_tag}"), &rsi.join("previous"))?;
-            }
             let cur = link_release_tag(&cur_link);
-            let prev = link_release_tag(&rsi.join("previous"));
+            let prev = link_release_tag(&prev_link);
             activate_and_verify(
                 cfg,
                 &uid,
@@ -630,12 +634,20 @@ fn activate_and_verify(
         units.len()
     );
     let msg = format!("activating {ver}");
-    write_ph("upgrading", 0, &msg, &msg)?;
-    activate_release_links(rsi, ver, true)?;
+    if let Err(e) =
+        write_ph("upgrading", 0, &msg, &msg).and_then(|()| activate_release_links(rsi, ver, true))
+    {
+        for u in upgrade_stopped {
+            if let Err(re) = restart_unit(&cfg.env, u) {
+                warn!(P, "restore {u}: {re}");
+            }
+        }
+        return Err(e);
+    }
     let tmsg = format!("trial of {ver} prepared");
-    write_ph("trial_prepared", 0, &tmsg, &tmsg)?;
     let pr = &cfg.env.probe;
-    let post = sync_cp_dropins(&cfg.env, ver, cfg.role, units.len())
+    let post = write_ph("trial_prepared", 0, &tmsg, &tmsg)
+        .and_then(|()| sync_cp_dropins(&cfg.env, ver, cfg.role, units.len()))
         .and_then(|()| run_init_db(cfg))
         .and_then(|()| units.iter().try_for_each(|u| restart_unit(&cfg.env, u)))
         .and_then(|()| probe_health(&cfg.env, cfg.role, units, pr.retries, pr.interval_secs, ver))

@@ -827,7 +827,10 @@ fn first_upgrade_snapshots_legacy_layout_and_restores_on_init_db_failure() {
 
     // Legacy layout: regular bin/spawn and real web/ tree, no current/previous symlinks.
     let legacy_spawn = b"#!/usr/bin/env bash\necho legacy-v0\n";
-    write_exec(&rsi.join("bin/spawn"), std::str::from_utf8(legacy_spawn).unwrap());
+    write_exec(
+        &rsi.join("bin/spawn"),
+        std::str::from_utf8(legacy_spawn).unwrap(),
+    );
     fs::create_dir_all(rsi.join("web/assets")).unwrap();
     fs::write(rsi.join("web/index.html"), "<html>legacy</html>").unwrap();
     fs::write(rsi.join("web/assets/app.js"), "console.log('legacy');").unwrap();
@@ -839,7 +842,10 @@ fn first_upgrade_snapshots_legacy_layout_and_restores_on_init_db_failure() {
         &v2.join("spawn"),
         "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"init-db\" ]; then exit 1; fi\necho v2\n",
     );
-    write_exec(&v2.join("spawn-node-gateway"), "#!/usr/bin/env bash\necho gw-v2\n");
+    write_exec(
+        &v2.join("spawn-node-gateway"),
+        "#!/usr/bin/env bash\necho gw-v2\n",
+    );
     fs::write(v2.join("web/dist/index.html"), "<html>v2</html>").unwrap();
     write_sums_for_dir(&v2);
 
@@ -974,12 +980,19 @@ fn rollback_restarts_upgrade_stopped_integrate_but_keeps_operator_stopped_unit_d
         &v2.join("spawn"),
         "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"init-db\" ]; then exit 1; fi\necho v2\n",
     );
-    write_exec(&v2.join("spawn-node-gateway"), "#!/usr/bin/env bash\necho gw-v2\n");
+    write_exec(
+        &v2.join("spawn-node-gateway"),
+        "#!/usr/bin/env bash\necho gw-v2\n",
+    );
     fs::write(v2.join("web/dist/index.html"), "<html>v2</html>").unwrap();
     write_sums_for_dir(&v2);
     activate_release_links(&rsi, "v1", true).unwrap();
 
-    for u in ["spawn-serve.service", "spawn-integrate.service", "spawn-loop.service"] {
+    for u in [
+        "spawn-serve.service",
+        "spawn-integrate.service",
+        "spawn-loop.service",
+    ] {
         fs::write(ctl_state.join(format!("{u}.state")), "active\n").unwrap();
     }
     let log_file = ctl_state.join("actions.log");
@@ -990,22 +1003,158 @@ fn rollback_restarts_upgrade_stopped_integrate_but_keeps_operator_stopped_unit_d
 
     let s = |v: &str| v.to_string();
     let code = run_upgrade(&[
-        s("--rsi-dir"), rsi.to_string_lossy().into_owned(),
-        s("--unit-dir"), units.to_string_lossy().into_owned(),
-        s("--systemctl"), mock_ctl.to_string_lossy().into_owned(),
-        s("--curl"), mock_curl.to_string_lossy().into_owned(),
-        s("--probe-retries"), s("1"),
-        s("--probe-interval"), s("0"),
+        s("--rsi-dir"),
+        rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"),
+        units.to_string_lossy().into_owned(),
+        s("--systemctl"),
+        mock_ctl.to_string_lossy().into_owned(),
+        s("--curl"),
+        mock_curl.to_string_lossy().into_owned(),
+        s("--probe-retries"),
+        s("1"),
+        s("--probe-interval"),
+        s("0"),
         s("--skip-backup"),
-        s("--role"), s("unified"),
-        s("--units"), s("spawn-serve.service,spawn-integrate.service,spawn-loop.service"),
-        s("--version"), s("v2"),
+        s("--role"),
+        s("unified"),
+        s("--units"),
+        s("spawn-serve.service,spawn-integrate.service,spawn-loop.service"),
+        s("--version"),
+        s("v2"),
     ]);
     assert_eq!(code, 3);
-    assert_eq!(fs::read_to_string(ctl_state.join("spawn-integrate.service.state")).unwrap().trim(), "active");
-    assert_eq!(fs::read_to_string(ctl_state.join("spawn-serve.service.state")).unwrap().trim(), "active");
-    assert_eq!(fs::read_to_string(ctl_state.join("spawn-loop.service.state")).unwrap().trim(), "inactive");
+    assert_eq!(
+        fs::read_to_string(ctl_state.join("spawn-integrate.service.state"))
+            .unwrap()
+            .trim(),
+        "active"
+    );
+    assert_eq!(
+        fs::read_to_string(ctl_state.join("spawn-serve.service.state"))
+            .unwrap()
+            .trim(),
+        "active"
+    );
+    assert_eq!(
+        fs::read_to_string(ctl_state.join("spawn-loop.service.state"))
+            .unwrap()
+            .trim(),
+        "inactive"
+    );
     let actions = fs::read_to_string(&log_file).unwrap();
-    assert!(actions.contains("restart spawn-integrate.service"), "{actions}");
+    assert!(
+        actions.contains("restart spawn-integrate.service"),
+        "{actions}"
+    );
     assert!(!actions.contains("restart spawn-loop.service"), "{actions}");
+}
+
+#[test]
+fn legacy_snapshot_rollback_dry_run_and_mixed_web_dir_watchdog_agree() {
+    let tmp = TestScratch::new("ops", "legacy_mixed_web");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    fs::create_dir_all(&units).unwrap();
+
+    // Legacy snapshot with web/index.html only (no web/dist/ or web.tar.gz).
+    let legacy = rsi.join("releases/legacy");
+    fs::create_dir_all(legacy.join("web")).unwrap();
+    write_exec(&legacy.join("spawn"), "#!/usr/bin/env bash\necho leg\n");
+    write_exec(
+        &legacy.join("spawn-node-gateway"),
+        "#!/usr/bin/env bash\necho gw\n",
+    );
+    fs::write(legacy.join("web/index.html"), "<html>legacy</html>").unwrap();
+    write_sums_for_dir(&legacy);
+    make_release(&rsi, "v2", true);
+    activate_release_links(&rsi, "legacy", true).unwrap();
+    activate_release_links(&rsi, "v2", true).unwrap();
+
+    let s = |v: &str| v.to_string();
+    let code = run_upgrade(&[
+        s("--rsi-dir"),
+        rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"),
+        units.to_string_lossy().into_owned(),
+        s("--role"),
+        s("control-plane"),
+        s("--rollback"),
+        s("--dry-run"),
+    ]);
+    assert_eq!(code, 0);
+
+    // Mixed web/index.html + web/dist must agree between activation and watchdog.
+    let mixed = rsi.join("releases/mixed");
+    fs::create_dir_all(mixed.join("web/dist")).unwrap();
+    write_exec(&mixed.join("spawn"), "#!/usr/bin/env bash\necho mix\n");
+    write_exec(
+        &mixed.join("spawn-node-gateway"),
+        "#!/usr/bin/env bash\necho gw-mix\n",
+    );
+    fs::write(mixed.join("web/index.html"), "<html>root</html>").unwrap();
+    fs::write(mixed.join("web/dist/index.html"), "<html>dist</html>").unwrap();
+    write_sums_for_dir(&mixed);
+    activate_release_links(&rsi, "mixed", true).unwrap();
+    assert!(!deployment_is_superseded(
+        &rsi,
+        "mixed",
+        UpgradeRole::ControlPlane
+    ));
+}
+
+#[test]
+fn upgrade_refuses_directory_previous_before_stopping_worker() {
+    let tmp = TestScratch::new("ops", "prev_dir_guard");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    let ctl_state = tmp.0.join("ctl-state");
+    fs::create_dir_all(&units).unwrap();
+    fs::create_dir_all(&ctl_state).unwrap();
+    make_release(&rsi, "v1", true);
+    make_release(&rsi, "v2", true);
+    activate_release_links(&rsi, "v1", true).unwrap();
+    fs::create_dir_all(rsi.join("previous")).unwrap();
+    fs::write(ctl_state.join("spawn-serve.service.state"), "active\n").unwrap();
+    fs::write(ctl_state.join("spawn-integrate.service.state"), "active\n").unwrap();
+    let log_file = ctl_state.join("actions.log");
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    write_stateful_mock_systemctl(&mock_ctl, &ctl_state, &log_file);
+    let mock_curl = tmp.0.join("mock-curl");
+    write_exec(&mock_curl, "#!/usr/bin/env bash\nprintf 200\n");
+
+    let s = |v: &str| v.to_string();
+    let code = run_upgrade(&[
+        s("--rsi-dir"),
+        rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"),
+        units.to_string_lossy().into_owned(),
+        s("--systemctl"),
+        mock_ctl.to_string_lossy().into_owned(),
+        s("--curl"),
+        mock_curl.to_string_lossy().into_owned(),
+        s("--probe-retries"),
+        s("1"),
+        s("--probe-interval"),
+        s("0"),
+        s("--skip-backup"),
+        s("--role"),
+        s("unified"),
+        s("--units"),
+        s("spawn-serve.service,spawn-integrate.service"),
+        s("--version"),
+        s("v2"),
+    ]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        fs::read_to_string(ctl_state.join("spawn-integrate.service.state"))
+            .unwrap()
+            .trim(),
+        "active"
+    );
+    let actions = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !actions.contains("stop spawn-integrate.service"),
+        "{actions}"
+    );
 }

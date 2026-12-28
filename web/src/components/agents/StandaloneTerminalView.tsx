@@ -285,8 +285,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
         ok: false as const,
         error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
       }));
-      if (!res.ok) return res.error.message;
       if (!mountedRef.current || selectionEpochRef.current !== epoch) return null;
+      if (!res.ok) return res.error.message;
       setRefreshSeq((s) => s + 1);
       return null;
     },

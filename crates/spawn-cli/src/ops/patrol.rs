@@ -945,18 +945,12 @@ where
     FSub: FnMut((&str, &str), &str, String) -> Result<u64, String>,
 {
     let key = format!("ops-patrol-escalate-{for_wake}-{attempt}");
+    let mut rec =
+        json!({"for_wake": for_wake, "fp": fp, "attempts": attempt, "escalated_at": ctx.now});
     match submit_input(ctx.sup, &key, text) {
         Ok(sup_id) => {
-            state.insert(
-                "supervisor_escalation".into(),
-                json!({
-                    "for_wake": for_wake,
-                    "fp": fp,
-                    "command": sup_id,
-                    "attempts": attempt,
-                    "escalated_at": ctx.now,
-                }),
-            );
+            rec["command"] = json!(sup_id);
+            state.insert("supervisor_escalation".into(), rec);
             state.insert("last_wake".into(), json!(ctx.now));
             state.insert("last_fp".into(), json!(fp));
             (
@@ -966,16 +960,8 @@ where
         }
         Err(err) => {
             eprintln!("ops-patrol supervisor escalation: {err}");
-            state.insert(
-                "supervisor_escalation".into(),
-                json!({
-                    "for_wake": for_wake,
-                    "fp": fp,
-                    "attempts": attempt,
-                    "escalated_at": ctx.now,
-                    "pending_retry": true,
-                }),
-            );
+            rec["pending_retry"] = json!(true);
+            state.insert("supervisor_escalation".into(), rec);
             ("supervisor escalate failed".into(), true)
         }
     }
@@ -1000,7 +986,7 @@ where
         let for_wake = esc["for_wake"].as_u64().unwrap_or(0);
         let attempts = esc["attempts"].as_u64().unwrap_or(0);
         if attempts >= SUPERVISOR_MAX_ESCALATION_ATTEMPTS {
-            return Some(("supervisor escalation retries exhausted".into(), false));
+            return Some(("supervisor escalation retries exhausted".into(), true));
         }
         let next_attempt = attempts + 1;
         let text = format!(

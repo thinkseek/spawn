@@ -5457,7 +5457,6 @@
         "web/src/components/agents/T3ThreadPanel.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
         "web/test/attach.test.ts",
-        "web/test/standaloneTerminalComposer.test.ts",
         "web/src/components/agents/terminalPrimitives.tsx"
       ],
       "relations": [

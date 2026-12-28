@@ -10,8 +10,8 @@ use super::systemd::{
 };
 use super::upgrade_state::{
     FileLock, OpsEnv, UpgradeRole, UpgradeState, append_audit, apply_common_flag, env_1, env_u,
-    exists, is_dir, is_reg, is_sym, link_release_tag, list_release_bins, next_val, now_epoch,
-    parse_u64, read_upgrade_state, record_event, write_upgrade_state,
+    exists, is_dir, is_sym, link_release_tag, list_release_bins, next_val, now_epoch, parse_u64,
+    read_upgrade_state, record_event, release_web_target, write_upgrade_state,
 };
 
 const W: &str = "upgrade-watchdog";
@@ -89,16 +89,7 @@ pub(crate) fn deployment_is_superseded(rsi: &Path, tag: &str, role: UpgradeRole)
     }
     let wl = rsi.join("web");
     if role.has_cp() && exists(&wl) {
-        let ex = rsi.join("web-extracted").join(tag);
-        let tgt = if is_reg(&rel.join("web.tar.gz")) && is_dir(&ex) {
-            Some(ex)
-        } else if is_dir(&rel.join("web/dist")) {
-            Some(rel.join("web/dist"))
-        } else if is_dir(&rel.join("web")) {
-            Some(rel.join("web"))
-        } else {
-            None
-        };
+        let tgt = release_web_target(rsi, tag).map(|(_, p)| p);
         if !tgt
             .and_then(|p| fs::canonicalize(p).ok())
             .is_some_and(|w| ok_l(&wl, &w))

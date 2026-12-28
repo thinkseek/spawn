@@ -15,13 +15,13 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision,
+    GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeCtx, WakeDecision,
     build_graft_peer_alert, classify_gate_degradation, decide_wake,
     enrich_graft_peer_alert_with_log, evaluate_graft_alert_transition, evaluate_graft_responses,
     evaluate_pending_wake, format_friction_rsi_wake, format_grading_rsi_wake, is_patrol_wake_alert,
     parse_peer_reconcile_errors, plan_grading_rsi_wakes, read_graft_log_tail, read_host_load,
-    resolve_graft_log_path, WakeCtx, step_wake_with, sync_graft_alerts,
-    sync_graft_alerts_with_log, unhealthy_peer_names,
+    resolve_graft_log_path, step_wake_with, sync_graft_alerts, sync_graft_alerts_with_log,
+    unhealthy_peer_names,
 };
 use super::relay::RelayKind;
 
@@ -318,7 +318,11 @@ fn ops_patrol_escalates_expired_wake_to_supervisor_once_across_two_ttls() {
     assert_eq!(
         sent,
         vec![
-            ("session_resident_ops".into(), "ops-patrol-1000".into(), 1000),
+            (
+                "session_resident_ops".into(),
+                "ops-patrol-1000".into(),
+                1000
+            ),
             (
                 "session_supervisor".into(),
                 "ops-patrol-escalate-101-1".into(),
@@ -347,9 +351,10 @@ fn ops_patrol_escalates_expired_wake_to_supervisor_once_across_two_ttls() {
         serde_json::json!({"command": 7, "fp": "[\"disk:full\"]", "submitted_at": 1000}),
     );
     let mut attempts = Vec::new();
+    let mut failed_ticks = Vec::new();
     for now in [1900, 2200, 2500, 2800] {
         let ctx = wake_ctx(now);
-        let _ = step_wake_with(
+        let (_, failed) = step_wake_with(
             &mut retry_state,
             &alerts,
             ResidentState::Idle,
@@ -360,13 +365,24 @@ fn ops_patrol_escalates_expired_wake_to_supervisor_once_across_two_ttls() {
                 Err("transient db error".into())
             },
         );
+        failed_ticks.push(failed);
     }
+    assert_eq!(failed_ticks, vec![true, true, true, true]);
     assert_eq!(
         attempts,
         vec![
-            ("session_supervisor".into(), "ops-patrol-escalate-7-1".into()),
-            ("session_supervisor".into(), "ops-patrol-escalate-7-2".into()),
-            ("session_supervisor".into(), "ops-patrol-escalate-7-3".into()),
+            (
+                "session_supervisor".into(),
+                "ops-patrol-escalate-7-1".into()
+            ),
+            (
+                "session_supervisor".into(),
+                "ops-patrol-escalate-7-2".into()
+            ),
+            (
+                "session_supervisor".into(),
+                "ops-patrol-escalate-7-3".into()
+            ),
         ]
     );
 }
