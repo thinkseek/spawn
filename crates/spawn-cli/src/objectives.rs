@@ -690,18 +690,30 @@ pub(crate) fn backlog_problems(
                 .ok_or_else(|| "it names no feature".to_string())
                 .and_then(|id| derive_feature_contract_spec(id, registry, "registry", &task.files));
             let problem = match spec {
-                Ok(s)
-                    if !s
-                        .leases
+                Ok(s) => {
+                    if let (Some(feature), Some(intent)) =
+                        (task.feature.as_deref(), task.intent.as_ref())
+                        && let Err(e) = validate_objective_intent(
+                            task.id.cast_signed(),
+                            feature,
+                            intent,
+                            &s.acceptance,
+                        )
+                    {
+                        problems.push(format!("{at}: {e}"));
+                    }
+                    if s.leases
                         .iter()
-                        .any(|l| tree.join(l.path.root().as_str()).is_file()) =>
-                {
-                    "its feature has no production file in the tree".to_string()
+                        .any(|l| tree.join(l.path.root().as_str()).is_file())
+                    {
+                        match gaps::problem(task, registry, gate) {
+                            Some(p) => p,
+                            None => continue,
+                        }
+                    } else {
+                        "its feature has no production file in the tree".to_string()
+                    }
                 }
-                Ok(_) => match gaps::problem(task, registry, gate) {
-                    Some(p) => p,
-                    None => continue,
-                },
                 Err(e) => e,
             };
             problems.push(format!("{at}: objective {}: {problem}", task.id));

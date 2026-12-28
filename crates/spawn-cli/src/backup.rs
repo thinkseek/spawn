@@ -75,7 +75,7 @@ pub(crate) fn parse_pg_url(url: &str) -> Result<PgUrl, String> {
     let (scheme, rest) = url
         .split_once("://")
         .filter(|(s, _)| *s == "postgres" || *s == "postgresql")
-        .ok_or_else(|| format!("{url:?} is not a postgres:// URL"))?;
+        .ok_or_else(|| "not a postgres:// URL".to_string())?;
     let _ = scheme;
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (authority, database) = rest.split_once('/').unwrap_or((rest, ""));
@@ -445,8 +445,11 @@ fn resolve_backup_r2(
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<R2, String> {
     let (vars, is_cred, label) =
-        if let Some(f) = crate::config::load_credential_file(cred_dir, CRED_R2)? {
-            let txt = fs::read_to_string(&f).map_err(|e| format!("credential {CRED_R2}: {e}"))?;
+        if let Some((_, mut opened)) = crate::config::open_credential_file(cred_dir, CRED_R2)? {
+            let mut txt = String::new();
+            opened
+                .read_to_string(&mut txt)
+                .map_err(|e| format!("credential {CRED_R2}: {e}"))?;
             (parse_env_file(&txt), true, format!("credential {CRED_R2}"))
         } else {
             let f = explicit_env_file.unwrap_or_else(|| home.join(".config/spawn/r2.env"));
@@ -4488,3 +4491,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod audit_tests;

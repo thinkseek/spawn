@@ -186,7 +186,11 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 fn name_key_of(file: &Path) -> Result<[u8; 32], String> {
-    let secret = fs::read(file).map_err(|e| format!("the backup key {}: {e}", file.display()))?;
+    let mut opened = super::private_file(file, "the backup key")?;
+    let mut secret = Vec::new();
+    opened
+        .read_to_end(&mut secret)
+        .map_err(|e| format!("the backup key {}: {e}", file.display()))?;
     // FROZEN segment-name derivation domain label.
     Ok(Sha256::new()
         .chain_update(b"spawn store: segment names\0")
