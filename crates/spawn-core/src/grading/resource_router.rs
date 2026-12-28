@@ -1416,9 +1416,20 @@ fn evaluate_candidate<'a>(
         &candidate.preset.model_label,
         &mut errors,
     );
-    let (billing, quota, per_pass_cash, base_opp) =
-        resolve_billing_and_quota(request, &candidate.billing, pool_map, &mut errors);
     let effective_grade = grade.unwrap_or(required_grade);
+    let expected_passes_bps = estimate_quality(
+        &candidate.peer_evidence,
+        effective_grade,
+        candidate.preset.state,
+    )
+    .2;
+    let (billing, quota, per_pass_cash, base_opp) = resolve_billing_and_quota(
+        request,
+        &candidate.billing,
+        pool_map,
+        expected_passes_bps,
+        &mut errors,
+    );
     let estimate = estimate_delivery(candidate, effective_grade, per_pass_cash, base_opp, quota);
     check_budget(
         request,
@@ -1638,10 +1649,19 @@ fn check_node_admission(
     }
 }
 
+fn required_pool_units(unit_cost_units: u64, expected_passes_bps: u64) -> u64 {
+    unit_cost_units
+        .max(1)
+        .saturating_mul(expected_passes_bps)
+        .div_ceil(BPS_SCALE)
+        .max(1)
+}
+
 fn resolve_billing_and_quota(
     request: &ResourceRoutingRequest,
     billing: &BillingSpec,
     pool_map: &BTreeMap<&str, QuotaFreshness>,
+    expected_passes_bps: u64,
     errors: &mut Vec<FilterReason>,
 ) -> (EffectiveBilling, QuotaFreshness, Option<u64>, u64) {
     let require_fresh = matches!(request.quota_guard, QuotaGuard::RequireFreshQuota {});
@@ -1668,7 +1688,7 @@ fn resolve_billing_and_quota(
             base_opportunity_micro_usd,
         } => resolve_subscription_pool(
             pool_id,
-            (*unit_cost_units).max(1),
+            required_pool_units(*unit_cost_units, expected_passes_bps),
             *base_opportunity_micro_usd,
             lookup(pool_id),
             require_fresh,
@@ -1681,10 +1701,11 @@ fn resolve_billing_and_quota(
             overflow_per_pass_cash_micro_usd,
         } => {
             let quota = lookup(pool_id);
+            let required_units = required_pool_units(*unit_cost_units, expected_passes_bps);
             match quota {
                 QuotaFreshness::Fresh {
                     remaining_units, ..
-                } if remaining_units >= (*unit_cost_units).max(1) => (
+                } if remaining_units >= required_units => (
                     EffectiveBilling::Subscription {
                         pool_id: pool_id.clone(),
                     },
@@ -1700,12 +1721,12 @@ fn resolve_billing_and_quota(
                         });
                     }
                     (
-                        EffectiveBilling::Subscription {
+                        EffectiveBilling::PaidOverflow {
                             pool_id: pool_id.clone(),
                         },
                         quota,
-                        Some(0),
-                        *base_opportunity_micro_usd,
+                        *overflow_per_pass_cash_micro_usd,
+                        0,
                     )
                 }
                 QuotaFreshness::Exhausted { .. }

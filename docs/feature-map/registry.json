@@ -2660,7 +2660,8 @@
         "evals/practical/l2-cairn-fence/reference/fence.ca",
         "evals/practical/l2-cairn-fence/spec.md",
         "evals/routing/adversarial_60.json",
-        "crates/spawn-core/src/stage_progress.rs"
+        "crates/spawn-core/src/stage_progress.rs",
+        "crates/spawn-core/tests/redteam_6a_grading.rs"
       ],
       "relations": [
         {
@@ -5391,7 +5392,9 @@
         "crates/spawn-core/tests/feature_priority.rs",
         "rsi/scenarios/check-features.sh",
         "web/src/components/features/DependencyTruthPanel.tsx",
-        "web/src/featureCoverage.ts"
+        "web/src/featureCoverage.ts",
+        "crates/spawn-core/src/feature_coverage_tests.rs",
+        "crates/spawn-core/src/feature_deps_tests.rs"
       ],
       "relations": [
         {

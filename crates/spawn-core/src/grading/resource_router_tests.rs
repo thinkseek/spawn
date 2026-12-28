@@ -894,3 +894,163 @@ fn select_resource_winner_matches_select_resource_across_policies() {
         None
     );
 }
+
+#[test]
+fn hybrid_overflow_unknown_quota_is_paid_and_obeys_subscription_only_and_cap() {
+    let candidate = with_evidence(
+        sample_candidate(
+            sample_preset("hybrid", "claude", "hybrid", SkillGrade::L2),
+            "n252",
+            vec!["hybrid"],
+        ),
+        BillingSpec::HybridOverflow {
+            pool_id: "pool-hybrid".into(),
+            unit_cost_units: 1,
+            base_opportunity_micro_usd: 0,
+            overflow_per_pass_cash_micro_usd: Some(500_000),
+        },
+        stats_from_obs(
+            "hybrid",
+            TaskDifficulty::L2,
+            &[(PeerOutcome::FirstPass {}, 60); 6],
+        ),
+    );
+    let pools = vec![SharedQuotaPool {
+        pool_id: "pool-hybrid".into(),
+        snapshot: QuotaSnapshotInput::Unavailable {},
+        cooling_until_ms: None,
+    }];
+    let sub_only = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        budget: BudgetConstraint {
+            paid_mode: PaidMode::SubscriptionOnly {},
+            max_incremental_cash_micro_usd: None,
+        },
+        ..ResourceRoutingRequest::default()
+    };
+    let decision = select_resource(&sub_only, std::slice::from_ref(&candidate), &pools, 1_000);
+    assert!(decision.selected.is_none());
+    assert!(
+        decision.rejected[0]
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, FilterReason::PaidDisallowed {}))
+    );
+
+    let capped = ResourceRoutingRequest {
+        budget: BudgetConstraint {
+            paid_mode: PaidMode::AllowPaidUpToCap {},
+            max_incremental_cash_micro_usd: Some(100_000),
+        },
+        ..sub_only
+    };
+    let decision = select_resource(&capped, &[candidate], &pools, 1_000);
+    assert!(decision.selected.is_none());
+    assert!(
+        decision.rejected[0]
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, FilterReason::OverBudget { .. }))
+    );
+}
+
+#[test]
+fn subscription_pool_checks_expected_passes_not_single_pass() {
+    let stats = stats_from_obs(
+        "rework-heavy",
+        TaskDifficulty::L2,
+        &[
+            (PeerOutcome::FirstPass {}, 60),
+            (PeerOutcome::FirstPass {}, 60),
+            (PeerOutcome::FirstPass {}, 60),
+            (
+                PeerOutcome::QualityRework {
+                    rework_rounds: 1,
+                    rework_secs: 30,
+                },
+                60,
+            ),
+            (
+                PeerOutcome::QualityRework {
+                    rework_rounds: 1,
+                    rework_secs: 30,
+                },
+                60,
+            ),
+        ],
+    );
+    assert_eq!(
+        estimate_quality(&stats, SkillGrade::L2, PresetState::Active).2,
+        14_000
+    );
+    let subscription = with_evidence(
+        sample_candidate(
+            sample_preset("rework-heavy", "claude", "rework", SkillGrade::L2),
+            "n252",
+            vec!["rework"],
+        ),
+        BillingSpec::Subscription {
+            pool_id: "pool-rework".into(),
+            unit_cost_units: 1,
+            base_opportunity_micro_usd: 0,
+        },
+        stats,
+    );
+    let pool = |remaining_units| {
+        vec![SharedQuotaPool {
+            pool_id: "pool-rework".into(),
+            snapshot: QuotaSnapshotInput::Observed {
+                remaining_units,
+                total_units: 10,
+                reserved_units: 0,
+                observed_at_ms: 1_000,
+                resets_at_ms: None,
+            },
+            cooling_until_ms: None,
+        }]
+    };
+    let req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        ..ResourceRoutingRequest::default()
+    };
+    let only_one_pass_left =
+        select_resource(&req, std::slice::from_ref(&subscription), &pool(1), 1_000);
+    assert!(only_one_pass_left.selected.is_none());
+    assert!(
+        only_one_pass_left.rejected[0]
+            .reasons
+            .iter()
+            .any(|reason| matches!(reason, FilterReason::QuotaPoolExhausted { .. }))
+    );
+    let enough_for_expected_passes = select_resource(&req, &[subscription], &pool(2), 1_000);
+    assert!(enough_for_expected_passes.selected.is_some());
+
+    let hybrid = with_evidence(
+        sample_candidate(
+            sample_preset("rework-heavy", "claude", "rework", SkillGrade::L2),
+            "n252",
+            vec!["rework"],
+        ),
+        BillingSpec::HybridOverflow {
+            pool_id: "pool-rework".into(),
+            unit_cost_units: 1,
+            base_opportunity_micro_usd: 0,
+            overflow_per_pass_cash_micro_usd: Some(100_000),
+        },
+        stats,
+    );
+    let overflow = select_resource(&req, &[hybrid], &pool(1), 1_000);
+    let selected = overflow.selected.expect("paid overflow selected");
+    assert_eq!(
+        selected.summary.billing,
+        EffectiveBilling::PaidOverflow {
+            pool_id: "pool-rework".into()
+        }
+    );
+    assert_eq!(
+        selected.summary.estimate.cost.incremental_cash_micro_usd,
+        140_000
+    );
+}

@@ -64,7 +64,10 @@ pub(super) fn apply_global_effect_loss(
         } else {
             t.exec_secs
         };
-        let tail_total = t.total_expected_secs - t.exec_secs + tail_exec;
+        let tail_total = t
+            .total_expected_secs
+            .saturating_sub(t.exec_secs)
+            .saturating_add(tail_exec);
         let fail_loss = BPS_SCALE
             .saturating_sub(u64::from(cand.estimate.clean_pass_bps))
             .saturating_mul(1_200);

@@ -715,22 +715,6 @@ impl FeatureIndex {
         reached
     }
 
-    fn declared_path(&self, from: &str, to: &str) -> bool {
-        let mut seen = BTreeSet::new();
-        let mut queue: VecDeque<&str> = VecDeque::from([from]);
-        while let Some(id) = queue.pop_front() {
-            for next in self.depends.get(id).into_iter().flatten() {
-                if next == to {
-                    return true;
-                }
-                if seen.insert(next.as_str()) {
-                    queue.push_back(next);
-                }
-            }
-        }
-        false
-    }
-
     fn declares(&self, from: &BTreeSet<String>, to: &BTreeSet<String>) -> bool {
         from.iter().any(|a| {
             self.depends
@@ -974,11 +958,11 @@ fn project_with(graph: &CodeGraph, index: &FeatureIndex) -> FeatureGraph {
         }
         let from = index.owners(&edge.from);
         let to = index.owners(&edge.to);
-        if from.is_empty() || to.is_empty() || edge.from == edge.to {
+        if from.is_empty() || to.is_empty() {
             summary.unowned += 1;
             continue;
         }
-        if from.intersection(&to).next().is_some() {
+        if edge.from == edge.to || from.intersection(&to).next().is_some() {
             summary.internal += 1;
             continue;
         }
@@ -1332,7 +1316,10 @@ fn undeclarable(
             if cycles.reverse_exists(a, b) {
                 continue;
             }
-            if !index.declared_path(b, a) {
+            if !index
+                .declared_reach(&index.with_ancestors(std::iter::once(b)))
+                .contains(a)
+            {
                 return None;
             }
             all_mutual = false;
@@ -2069,3 +2056,7 @@ pub fn check_purity(registry: &FeatureRegistry, graph: Option<&CodeGraph>) -> Pu
         findings,
     }
 }
+
+#[cfg(test)]
+#[path = "feature_deps_tests.rs"]
+mod tests;

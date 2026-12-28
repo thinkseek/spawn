@@ -1031,7 +1031,11 @@ impl FrictionSummary {
             return None;
         }
         let affected = i64::try_from(self.judged_affected_tasks).ok()?;
-        Some((affected * 2000 + judged) / (2 * judged))
+        let numerator = i128::from(affected)
+            .saturating_mul(2000)
+            .saturating_add(i128::from(judged));
+        let denominator = i128::from(judged).saturating_mul(2);
+        i64::try_from(numerator / denominator).ok()
     }
 }
 
@@ -1144,7 +1148,13 @@ pub fn calibrate_preset(
     let timeout_count = window.iter().filter(|sample| sample.timed_out).count();
     let mut execs: Vec<u64> = window.iter().filter_map(|s| s.exec_secs).collect();
     execs.sort_unstable();
-    let p80_exec = (!execs.is_empty()).then(|| execs[(execs.len() * 4) / 5]);
+    let p80_exec = (!execs.is_empty()).then(|| {
+        execs[execs
+            .len()
+            .saturating_mul(80)
+            .div_ceil(100)
+            .saturating_sub(1)]
+    });
     let tier_sla = match calibrated {
         SkillGrade::L1 => 360,
         SkillGrade::L2 => 540,
