@@ -9787,6 +9787,8 @@ begin
        or v_j.lease_epoch is distinct from p_lease_epoch or v_j.state not in ('leased', 'result_pending') then
         return spawn_node_gw_err('lease_fenced', v_now, v_pub);
     end if;
+    v_project := coalesce(nullif(btrim(v_j.spec #>> '{inputs,workspace,repo}'), ''),
+        nullif(btrim(v_j.spec -> 'workspace' ->> 'repo'), ''), '_remote_checkpoints');
     select c.* into v_existing
       from spawn_remote_checkpoints c
      where c.job_id = p_job_id and c.idempotency_key = v_idem;
@@ -9800,8 +9802,23 @@ begin
            and v_existing.native_session_id is not distinct from v_native
            and v_existing.source_event_id is not distinct from v_src_ev and v_existing.reason is not distinct from v_reason
            and v_existing.summary is not distinct from v_summary and v_existing.delta_bytes is not distinct from v_delta then
+            select s.id into v_ref_snapshot from spawn_snapshots s where s.id = v_existing.snapshot_digest;
+            if not found then
+                select s.id into v_ref_snapshot from spawn_snapshots s where s.git_oid = v_git_oid;
+            end if;
+            select l.seq, l.old_snapshot, l.new_snapshot into v_ref_seq, v_old_snapshot, v_ref_snapshot
+              from spawn_ref_log l
+             where l.project = v_project and l.name = 'remote-ckpt/' || p_job_id
+               and l.new_snapshot = v_ref_snapshot and l.at_ms = v_existing.recorded_at_ms
+               and l.reason = 'remote_checkpoint'
+             order by l.seq desc limit 1;
+            if not found then
+                return spawn_node_gw_err('unavailable', v_now, v_pub);
+            end if;
             return jsonb_build_object('ok', true, 'dedup', true, 'recorded_at_ms', v_existing.recorded_at_ms,
-                'pubkey', v_pub, 'server_time_ms', v_now);
+                'pubkey', v_pub, 'server_time_ms', v_now,
+                'ref_seq', v_ref_seq, 'ref_project', v_project, 'ref_name', 'remote-ckpt/' || p_job_id, 'old_snapshot', v_old_snapshot,
+                'ref_snapshot', v_ref_snapshot, 'git_oid', v_git_oid);
         end if;
         return spawn_node_gw_err('idempotency_conflict', v_now, v_pub);
     end if;
@@ -9816,9 +9833,6 @@ begin
         native_session_id, source_event_id, idempotency_key, reason, summary, delta_bytes, recorded_at_ms) values (
         p_job_id, p_lease_epoch, v_turn_seq, p_node_id, v_snapshot, v_tree, v_parent, v_bundle, v_tail,
         v_native, v_src_ev, v_idem, v_reason, v_summary, v_delta, v_now);
-    -- PR#399 R2 P1 #2: pin this checkpoint's recovery graph in the D6 ref ledger so persistent GC cannot collect the snapshot/tree/file.
-    v_project := coalesce(nullif(btrim(v_j.spec #>> '{inputs,workspace,repo}'), ''),
-        nullif(btrim(v_j.spec -> 'workspace' ->> 'repo'), ''), '_remote_checkpoints');
     -- PR#399 R6 P1-3: canonicalize the checkpoint snapshot row with the same three-step rule as `spawn_snapshot_record`.
     perform pg_advisory_xact_lock(1399957360);
     insert into spawn_snapshots (id, git_oid, tree, parents, project, state, created_at_ms) values (v_snapshot, v_git_oid,

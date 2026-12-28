@@ -263,16 +263,35 @@ pub(super) fn apply(store: &PostgresStore, request: &Request) -> Result<Outcome,
                 Err(error) => return refuse(error),
             }
         };
-        if let Err(error) =
-            super::upstream::push_owner_to_graft(source, source, &branch, &main, &new)
-        {
-            failed = format!("push owner landing to graft: {error}");
-            continue;
-        }
+        let pushed =
+            match super::upstream::push_owner_to_graft(source, source, &branch, &main, &new) {
+                Ok(pushed) => pushed,
+                Err(error) => {
+                    failed = format!("push owner landing to graft: {error}");
+                    continue;
+                }
+            };
         let why = format!("spawn: the owner's landing (request {})", request.id);
         match git_in(source, &["update-ref", "-m", &why, &branch, &new, &main]) {
             Ok(_) => return moved_with(store, request, &main, &new, &json!({})),
-            Err(error) => failed = error,
+            Err(error) if !pushed => failed = error,
+            Err(error) => {
+                match super::upstream::rollback_owner_to_graft(source, &branch, &new, &main) {
+                    Ok(true) => {
+                        failed = format!("{error} (rolled back the remote Graft branch to {main})");
+                    }
+                    Ok(false) => {
+                        return refuse(format!(
+                            "{error}; the owner landing reached Graft but remote rollback did not run"
+                        ));
+                    }
+                    Err(rb) => {
+                        return refuse(format!(
+                            "{error}; the owner landing reached Graft at {new} and remote rollback to {main} failed: {rb}"
+                        ));
+                    }
+                }
+            }
         }
     }
     refuse(format!(
@@ -1791,3 +1810,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "owner_tests.rs"]
+mod owner_tests;

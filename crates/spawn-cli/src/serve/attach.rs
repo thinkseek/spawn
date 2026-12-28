@@ -2415,7 +2415,6 @@ struct StreamAuth {
     address: String,
     visibility: DiscoveryScope,
     deadline: StreamDeadline,
-    ticket_token: Option<String>,
     mode: AttachMode,
 }
 
@@ -2494,13 +2493,15 @@ fn authorize_stream(
                 Err(()) => return Err(err_j(503, "device store unavailable; try again")),
             }
         }
+        let ticket = lock(&TICKETS)
+            .redeem(token, Instant::now())
+            .ok_or_else(|| err_j(401, "attach ticket is invalid or already used"))?;
         return Ok(StreamAuth {
             key,
             selects_main,
             address: ticket.address,
             visibility: ticket.visibility,
             deadline: ticket.deadline,
-            ticket_token: Some(token.to_owned()),
             mode: ticket.mode,
         });
     }
@@ -2514,7 +2515,6 @@ fn authorize_stream(
         address: address.as_str().to_owned(),
         visibility: super::agent_visibility(&principal),
         deadline: principal.stream_deadline(Instant::now()),
-        ticket_token: None,
         mode: AttachMode::Observe,
     })
 }
@@ -2574,18 +2574,6 @@ fn handle_stream(
             return guarded.handle(|req| route_early_json(req, Some(&transport_client), 503, msg));
         }
     };
-    if let Some(token) = &auth.ticket_token
-        && lock(&TICKETS).redeem(token, Instant::now()).is_none()
-    {
-        return guarded.handle(|req| {
-            route_early_json(
-                req,
-                Some(&transport_client),
-                401,
-                "attach ticket is invalid or already used",
-            )
-        });
-    }
     spawn_attach_session(guarded, &transport_client, herdr, slot, auth, cols, rows);
     Ok(())
 }
@@ -5241,3 +5229,7 @@ mod tests {
         assert!(!snap.blocker_visible());
     }
 }
+
+#[cfg(test)]
+#[path = "attach_ticket_tests.rs"]
+mod attach_ticket_tests;

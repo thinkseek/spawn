@@ -256,6 +256,7 @@ include!("routes_and_storage.rs");
 include!("stress_sse_and_rbac.rs");
 include!("agent_http_and_queue.rs");
 include!("snapshot_device_bridge.rs");
+include!("monitor_scan_guards.rs");
 mod push_enqueue_tests {
     include!("push_enqueue.rs");
 }
