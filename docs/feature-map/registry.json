@@ -5240,6 +5240,7 @@
       "summary": "The console's Feature Map UI verification contract and zero-dependency browser journey suite (J-UI-01 to J-UI-11 in `scripts/web-e2e.sh`, `web/e2e/`, plus `scripts/verify-live-ui.mjs`): drives headless Chrome over CDP across desktop 1440x900, narrow 1024x768, tablet 720x1024, and mobile 390x844 against realistic fixtures, enforcing inner-scroll and card-boundary containment, zero zh raw-enum leaks, memory soak bounds, and 100% primary SPA route coverage.",
       "files": [
         "scripts/ui-eval.mjs",
+        "scripts/verify-mobile-chain.py",
         "scripts/web-e2e.sh",
         "web/e2e/cdp.mjs",
         "web/e2e/fixture-server.mjs",

@@ -1,14 +1,14 @@
 // Browser journeys J-UI-01..J-UI-10 (desktop 1440×900 + mobile 390×844) over headless CDP.
 
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import { VIEWPORTS, findChrome, launchBrowser } from "./cdp.mjs";
 import {
   DEEP_CHILD_TITLE, OBSERVE_ADDRESS, OBSERVE_EXT_ADDRESS, OBSERVE_EXT_UNDERLAY_MARKER,
-  OBSERVE_SWITCH_SCENARIO, OBSERVE_UNDERLAY_MARKER, RAW_ARCHIVE_PROMPT, RAW_ARCHIVE_REPLY, SUPERVISOR, WORKER,
+  OBSERVE_SWITCH_SCENARIO, OBSERVE_UNDERLAY_MARKER, PROMPTED, RAW_ARCHIVE_PROMPT, RAW_ARCHIVE_REPLY, SUPERVISOR, WORKER,
 } from "./fixtures.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
 import {
@@ -1129,6 +1129,91 @@ for (const vp of [VIEWPORTS.tablet, VIEWPORTS.narrow]) {
           await assertNoOverflow(page, `${vp.name} ${hash}`);
           if (SHOTS) await page.screenshot(join(SHOTS, `route-${id}-${vp.name}.png`)).catch(() => undefined);
         }
+      });
+    });
+  });
+}
+
+for (const vp of [VIEWPORTS.mobile, VIEWPORTS.tablet]) {
+  describe(`iOS Safari PWA ${vp.name} ${vp.width}×${vp.height}`, { skip: chrome ? false : "no Chrome or Chromium on this host" }, () => {
+    test("J-UI-14 iOS Safari PWA manifest, SW safety, anti-zoom CSS, and #/push terminal cards", async () => {
+      await journey("J-UI-14", vp, "local-operator", "#/fleet", async (page) => {
+        // 1. iOS standalone meta tags + manifest + SW safety
+        const pwa = await page.evaluate(async () => {
+          const meta = (n) => document.querySelector(`meta[name="${n}"]`)?.content ?? null;
+          const manifestRes = await fetch("/manifest.webmanifest");
+          const manifest = manifestRes.ok ? await manifestRes.json() : null;
+          const swRes = await fetch("/sw.js");
+          const swText = swRes.ok ? await swRes.text() : "";
+          return {
+            capable: meta("apple-mobile-web-app-capable"),
+            title: meta("apple-mobile-web-app-title"),
+            statusBar: meta("apple-mobile-web-app-status-bar-style"),
+            viewport: meta("viewport"),
+            appleIcon: document.querySelector('link[rel="apple-touch-icon"]')?.getAttribute("href") ?? null,
+            manifestLink: document.querySelector('link[rel="manifest"]')?.getAttribute("href") ?? null,
+            manifestStatus: manifestRes.status,
+            display: manifest?.display ?? null,
+            iconsCount: manifest?.icons?.length ?? 0,
+            swStatus: swRes.status,
+            swSkipsApi: swText.includes('!url.pathname.startsWith("/api/")'),
+            swSkipsAuth: swText.includes('!request.headers.has("Authorization")') && swText.includes('!url.searchParams.has("token")'),
+          };
+        });
+        assert.equal(pwa.capable, "yes", "apple-mobile-web-app-capable must be yes");
+        assert.equal(pwa.title, "Spawn", "apple-mobile-web-app-title must be Spawn");
+        assert.ok(pwa.statusBar, "apple-mobile-web-app-status-bar-style must exist");
+        assert.ok((pwa.viewport ?? "").includes("viewport-fit=cover"), "viewport-fit=cover required for iPhone safe-area");
+        assert.ok(pwa.appleIcon && pwa.manifestLink, "apple-touch-icon and manifest links required");
+        assert.equal(pwa.manifestStatus, 200);
+        assert.equal(pwa.display, "standalone");
+        assert.ok(pwa.iconsCount >= 1);
+        assert.equal(pwa.swStatus, 200);
+        assert.equal(pwa.swSkipsApi, true, "sw.js must never cache /api/");
+        assert.equal(pwa.swSkipsAuth, true, "sw.js must never cache Authorization or token requests");
+
+        // 2. iOS Safari anti-zoom 16px rule present in built stylesheet
+        const assetsDir = join(process.cwd(), "dist", "assets");
+        const cssFiles = readdirSync(assetsDir).filter((f) => f.endsWith(".css"));
+        const cssBundle = cssFiles.map((f) => readFileSync(join(assetsDir, f), "utf8")).join("\n");
+        assert.ok(cssBundle.includes("-webkit-touch-callout:none") || cssBundle.includes("-webkit-touch-callout: none"), "missing iOS @supports anti-zoom rule");
+        assert.ok(cssBundle.includes("16px"), "missing 16px editable input floor");
+
+        // 3. Push cards: delivered, failed, invalid fail-closed, and needs_decision approval action
+        const mkHash = (card) => `#/push?p=${encodeURIComponent(JSON.stringify(card))}`;
+        await setHash(page, mkHash({ title: "iOS 交付卡片", status: "delivered", cost_micro_usd: 15000, link: "/#/missions" }));
+        await page.waitForText("iOS 交付卡片");
+        assert.ok((await bodyText(page)).includes("已交付"));
+        await assertNoOverflow(page, `J-UI-14 delivered ${vp.name}`);
+
+        await setHash(page, mkHash({ title: "iOS 失败卡片", status: "failed", cost_micro_usd: 2500, link: "/#/missions" }));
+        await page.waitForText("iOS 失败卡片");
+        assert.ok((await bodyText(page)).includes("失败"));
+
+        await setHash(page, "#/push?p=not-valid-json");
+        await page.waitForText("没有可展示的推送卡片");
+
+        server.clear();
+        await setHash(page, mkHash({
+          title: "iOS 审批卡片", status: "needs_decision", cost_micro_usd: 8000,
+          link: "/#/inbox", session_id: PROMPTED,
+        }));
+        await page.waitForText("iOS 审批卡片");
+        await page.waitForText("批准");
+        assert.equal(server.find(/^\/api\/approvals\/.+\/act$/, "POST").length, 0, "push card must never auto-POST on load");
+        await assertNoOverflow(page, `J-UI-14 needs_decision ${vp.name}`);
+        const approveH = await page.evaluate(() => {
+          const btn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "批准");
+          return btn ? Math.round(btn.getBoundingClientRect().height) : 0;
+        });
+        assert.ok(approveH >= 36, `approve button height too small: ${approveH}px`);
+        if (SHOTS) await page.screenshot(join(SHOTS, `ios-pwa-push-${vp.name}.png`)).catch(() => undefined);
+        await clickBtn(page, "批准");
+        await waitForAttach(() => server.find(/^\/api\/approvals\/.+\/act$/, "POST").length === 1, "push card approve POST", 8_000);
+        const actReq = server.find(/^\/api\/approvals\/.+\/act$/, "POST")[0];
+        assert.ok(actReq.headers["idempotency-key"], "push approve must carry Idempotency-Key");
+        await page.waitForText("已处理");
+        assert.deepEqual(page.errors, [], `J-UI-14 console errors on ${vp.name}`);
       });
     });
   });

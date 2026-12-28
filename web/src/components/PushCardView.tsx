@@ -1,7 +1,7 @@
 // Compact mobile terminal card opened from a Web Push notification.
 // Approve/reject reuse the desktop POST /api/approvals/<session>/act path and
 // the same same-origin session/Bearer auth; there are no unauthenticated URLs.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { actVerdict } from "../approvals.ts";
 import { apiHeaders, postApprovalAct, sameOriginFetch } from "../api.ts";
@@ -27,11 +27,37 @@ const STATUS: Record<PushCard["status"], { zh: string; en: string; className: st
 };
 
 export function PushCardView() {
+  const [hash, setHash] = useState(() => window.location.hash);
+
+  useEffect(() => {
+    const sync = () => setHash(window.location.hash);
+    sync();
+    window.addEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      window.removeEventListener("popstate", sync);
+    };
+  }, []);
+
+  const card = useMemo(() => cardFromHash(hash), [hash]);
+  return <PushCardBody key={hash} card={card} />;
+}
+
+function PushCardBody({ card }: { card: PushCard | null }) {
   const { locale, t } = useLocale();
-  const card = useMemo(() => cardFromHash(window.location.hash), []);
   const [item, setItem] = useState<ApprovalItem | null>(null);
   const [busy, setBusy] = useState<"allow" | "deny" | null>(null);
+  const [answered, setAnswered] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!card || card.status !== "needs_decision" || !card.session_id) return;
@@ -42,6 +68,7 @@ export function PushCardView() {
     })
       .then((response) => (response.ok ? response.json() : null))
       .then((raw: { items?: ApprovalItem[] } | null) => {
+        if (controller.signal.aborted) return;
         const found = raw?.items?.find((row) => row.session_id === card.session_id) ?? null;
         setItem(found);
       })
@@ -61,7 +88,7 @@ export function PushCardView() {
   const status = STATUS[card.status];
 
   async function answer(choice: Choice, action: "allow" | "deny") {
-    if (!item || busy) return;
+    if (!item || busy || answered) return;
     setBusy(action);
     setMessage(null);
     const key = newKey();
@@ -72,7 +99,9 @@ export function PushCardView() {
       key,
     });
     const verdict = actVerdict(status, body);
+    if (!mountedRef.current) return;
     setBusy(null);
+    if (verdict.ok) setAnswered(true);
     setMessage(verdict.ok ? t("已处理", "Answered") : verdict.stale ? t("决定已过期，请重新打开收件箱", "Decision changed; reopen Inbox") : verdict.error);
   }
 
@@ -97,7 +126,7 @@ export function PushCardView() {
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
-                disabled={busy !== null}
+                disabled={busy !== null || answered}
                 onClick={() => answer(allow, "allow")}
                 className={cx(
                   "pointer-coarse:h-11 h-9 flex-1 rounded-control bg-primary px-3 text-caption font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50",
@@ -108,7 +137,7 @@ export function PushCardView() {
               </button>
               <button
                 type="button"
-                disabled={busy !== null}
+                disabled={busy !== null || answered}
                 onClick={() => answer(deny, "deny")}
                 className={cx(
                   "pointer-coarse:h-11 h-9 flex-1 rounded-control border border-destructive/40 px-3 text-caption font-semibold text-destructive transition-colors hover:bg-fail-tint disabled:opacity-50",
