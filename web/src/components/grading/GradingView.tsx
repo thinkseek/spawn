@@ -265,37 +265,15 @@ export function GradingView({
                             ].filter(Boolean);
                             const statItems = lb
                               ? [
-                                  {
-                                    label: t("实证样本", "Samples"),
-                                    value: p.state === "active" && lb.judged_samples < 5
-                                      ? t(`${lb.judged_samples}/5`, `${lb.judged_samples}/5`)
-                                      : String(lb.judged_samples),
-                                    warn: p.state === "active" && lb.judged_samples < 5,
-                                  },
-                                  {
-                                    label: t("净通过率", "CleanPass"),
-                                    value: formatBpsPercent(lb.clean_pass_bps),
-                                    warn: lb.clean_pass_bps !== null && lb.clean_pass_bps < 7_500,
-                                  },
-                                  {
-                                    label: t("p50 / p80", "p50 / p80"),
-                                    value: lb.p80_exec_secs !== null ? `${lb.median_exec_secs ?? "—"}s/${lb.p80_exec_secs}s` : "—",
-                                    warn: false,
-                                  },
-                                  {
-                                    label: t("执行中", "In flight"),
-                                    value: String(ps?.inFlight ?? 0),
-                                    warn: false,
-                                  },
+                                  { label: t("实证样本", "Samples"), value: p.state === "active" && lb.judged_samples < 5 ? `${lb.judged_samples}/5` : String(lb.judged_samples), warn: p.state === "active" && lb.judged_samples < 5 },
+                                  { label: t("净通过率", "CleanPass"), value: formatBpsPercent(lb.clean_pass_bps), warn: lb.clean_pass_bps !== null && lb.clean_pass_bps < 7_500 },
+                                  { label: "p50 / p80", value: lb.p80_exec_secs !== null ? `${lb.median_exec_secs ?? "—"}s/${lb.p80_exec_secs}s` : "—", warn: false },
+                                  { label: t("执行中", "In flight"), value: String(ps?.inFlight ?? 0), warn: false },
                                 ]
                               : ps
                                 ? [
                                     { label: t("回放", "Episodes"), value: String(ps.total), warn: false },
-                                    {
-                                      label: t("落地率", "Landed"),
-                                      value: ps.closed > 0 ? `${Math.round((ps.landed / ps.closed) * 100)}%` : "—",
-                                      warn: false,
-                                    },
+                                    { label: t("落地率", "Landed"), value: ps.closed > 0 ? `${Math.round((ps.landed / ps.closed) * 100)}%` : "—", warn: false },
                                     { label: t("执行中", "In flight"), value: String(ps.inFlight), warn: false },
                                     { label: t("返工", "Rework"), value: String(ps.rework), warn: ps.rework > 0 },
                                   ]
@@ -472,10 +450,7 @@ function EpisodesTimelineSection(p: {
           data ? (
             <span className="tnum">
               {data.episodes.length < data.summary.total
-                ? t(
-                    `已加载最新 ${data.episodes.length}/${data.summary.total} 条（当前筛选 ${filtered.length}）`,
-                    `loaded latest ${data.episodes.length}/${data.summary.total} (${filtered.length} shown)`,
-                  )
+                ? t(`已加载最新 ${data.episodes.length}/${data.summary.total} 条（当前筛选 ${filtered.length}）`, `loaded latest ${data.episodes.length}/${data.summary.total} (${filtered.length} shown)`)
                 : `${filtered.length}/${data.summary.total} ${t("条回放", data.summary.total === 1 ? "episode" : "episodes")}`}
             </span>
           ) : (

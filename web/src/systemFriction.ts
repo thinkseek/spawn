@@ -55,12 +55,9 @@ export const emptySystemFriction = (): SystemFriction => ({
   top: [],
 });
 
-const optNonNegInt = (v: unknown): number | null =>
-  typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : null;
-const optTs = (v: unknown): number | null =>
-  typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : null;
-const optStr = (v: unknown): string | null =>
-  typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
+const optNonNegInt = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : null);
+const optTs = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : null);
+const optStr = (v: unknown): string | null => (typeof v === "string" && v.trim().length > 0 ? v.trim() : null);
 
 const frictionBucketId = (v: unknown): FrictionBucketId =>
   readEnum(v, FRICTION_BUCKETS, "unknown");

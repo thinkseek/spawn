@@ -311,17 +311,8 @@ function normalizeEvaluation(value: unknown) {
       }
     : null;
   const parseByDifficulty = (raw: unknown): Record<string, { judged_samples: number; clean_pass_bps: number; p80_exec_secs: number }> => {
-    if (!isObject(raw)) return {};
     const out: Record<string, { judged_samples: number; clean_pass_bps: number; p80_exec_secs: number }> = {};
-    for (const [k, v] of Object.entries(raw)) {
-      if (isObject(v)) {
-        out[k] = {
-          judged_samples: readNum(v.judged_samples),
-          clean_pass_bps: readNum(v.clean_pass_bps),
-          p80_exec_secs: readNum(v.p80_exec_secs),
-        };
-      }
-    }
+    if (isObject(raw)) for (const [k, v] of Object.entries(raw)) if (isObject(v)) out[k] = { judged_samples: readNum(v.judged_samples), clean_pass_bps: readNum(v.clean_pass_bps), p80_exec_secs: readNum(v.p80_exec_secs) };
     return out;
   };
   const parseBoardRow = (r: unknown) => {
@@ -430,15 +421,7 @@ function normalizeEvaluation(value: unknown) {
     };
   });
   const rawCls = isObject(value.classifier_status) ? value.classifier_status : null;
-  const classifier_status = rawCls
-    ? {
-        mode: optionalText(rawCls.mode) ?? "auto",
-        effective_method: optionalText(rawCls.effective_method) ?? "rule-two-axis",
-        configured_endpoints: readNum(rawCls.configured_endpoints),
-        cooling_endpoints: readNum(rawCls.cooling_endpoints),
-        primary_model: optionalText(rawCls.primary_model),
-      }
-    : null;
+  const classifier_status = rawCls ? { mode: optionalText(rawCls.mode) ?? "auto", effective_method: optionalText(rawCls.effective_method) ?? "rule-two-axis", configured_endpoints: readNum(rawCls.configured_endpoints), cooling_endpoints: readNum(rawCls.cooling_endpoints), primary_model: optionalText(rawCls.primary_model) } : null;
   return {
     router_name: optionalText(value.router_name) ?? "EffectFirstRouter",
     system_score,

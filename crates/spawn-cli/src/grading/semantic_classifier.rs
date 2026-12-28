@@ -571,41 +571,27 @@ pub(crate) fn classify_for_dispatch(brief: &str) -> AxisClassification {
 
 /// Zero-secret status snapshot of `SemanticAxisClassifier` for `/api/grading` & `diagnose`.
 pub(crate) fn status_snapshot() -> Value {
-    let raw_mode = env_value("SPAWN_AXIS_CLASSIFIER_MODE")
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let mode = raw_mode.as_deref().unwrap_or("auto");
+    let raw = env_value("SPAWN_AXIS_CLASSIFIER_MODE").map(|s| s.trim().to_ascii_lowercase());
+    let mode = raw.as_deref().filter(|s| !s.is_empty()).unwrap_or("auto");
     if mode == "rules" {
-        return json!({
-            "mode": "rules",
-            "effective_method": "rule-two-axis",
-            "configured_endpoints": 0,
-            "cooling_endpoints": 0,
-            "primary_model": Value::Null,
-        });
+        return json!({"mode": "rules", "effective_method": "rule-two-axis", "configured_endpoints": 0, "cooling_endpoints": 0, "primary_model": Value::Null});
     }
     let eps = load_endpoints(mode == "llm");
     let keys: Vec<String> = eps
         .iter()
-        .map(|ep| endpoint_key(&ep.base_url, &ep.model))
+        .map(|e| endpoint_key(&e.base_url, &e.model))
         .collect();
     let cooling = global_cooldowns()
         .lock()
         .map_or(0, |mut t| t.cooling_count(&keys, now_dur().as_secs()));
-    let effective = if eps.is_empty() {
+    let eff = if eps.is_empty() {
         "rule-two-axis"
     } else if cooling >= eps.len() {
         "degraded_to_rules"
     } else {
         "llm-two-axis"
     };
-    json!({
-        "mode": mode,
-        "effective_method": effective,
-        "configured_endpoints": eps.len(),
-        "cooling_endpoints": cooling,
-        "primary_model": eps.first().map(|e| e.model.as_str()),
-    })
+    json!({"mode": mode, "effective_method": eff, "configured_endpoints": eps.len(), "cooling_endpoints": cooling, "primary_model": eps.first().map(|e| e.model.as_str())})
 }
 
 /// Classify a task brief into `(difficulty, urgency)` across ordered endpoints with

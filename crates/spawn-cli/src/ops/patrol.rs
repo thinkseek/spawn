@@ -1252,15 +1252,20 @@ fn step_grading_rsi(
     let Ok(fr) = crate::grading::system_friction_view_30d(st, &lv.catalog, now_ms) else {
         return "query failed".into();
     };
+    let ctx = crate::grading::evaluator_report::LiveEvalContext {
+        friction: &fr,
+        now_ms,
+        classifier_status: Some(crate::grading::semantic_classifier::status_snapshot()),
+        reprobe_interval_secs: crate::grading::reprobe_interval_secs_opt(
+            crate::grading::reprobe_interval_ms(),
+        ),
+    };
     let eval = crate::grading::evaluator_report::api_evaluation_live(
         &lv.catalog,
         &lv.nodes,
         &lv.episodes,
         &lv.prices,
-        &fr,
-        now_ms,
-        Some(crate::grading::semantic_classifier::status_snapshot()),
-        crate::grading::reprobe_interval_secs_opt(crate::grading::reprobe_interval_ms()),
+        &ctx,
     );
     let overall = eval["system_score"]["overall_score"].as_u64().unwrap_or(0);
     let mut woken: BTreeMap<String, i64> = state

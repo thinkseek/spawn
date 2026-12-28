@@ -1,0 +1,199 @@
+use serde_json::json;
+use spawn_core::control::TaskEpisode;
+use spawn_core::event::ModelProfile;
+use spawn_core::grading::resource_router::RoutingPolicy;
+use spawn_core::grading::{
+    FrictionBucket, FrictionIncident, GradedPreset, PresetState, SkillGrade,
+};
+use spawn_postgres::TaskFriction;
+
+use super::SystemFrictionView;
+use super::drift_matrix::{DAY_MS, append_drift_and_harness_diagnostics};
+use super::evaluator_report::{LiveEvalContext, api_evaluation_live};
+use super::resource_routing::evaluate_live_replays;
+use crate::model_prices::Prices;
+
+fn preset(id: &str, engine: &str, model: &str, grade: SkillGrade, since: i64) -> GradedPreset {
+    GradedPreset {
+        preset_id: id.into(),
+        engine_label: engine.into(),
+        model_label: model.into(),
+        model_profile: ModelProfile::Default,
+        execution_profile: None,
+        cost_rank: 10,
+        state: PresetState::Active,
+        onboarded_grade: Some(grade),
+        calibrated_grade: Some(grade),
+        locked_grade: Some(grade),
+        window_start_ms: since,
+        cooling_until_ms: None,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        last_event: 1,
+    }
+}
+
+fn ep(id: i64, p: &str, diff: &str, secs: i64, closed: i64, rej: u32) -> TaskEpisode {
+    serde_json::from_value(json!({
+        "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": format!("s{id}"), "brief": "task", "model": "default",
+        "difficulty": diff, "preset_id": p, "first_preset_id": p,
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": 0, "quality_rejections": rej, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": id, "assigned_at_ms": closed - secs * 1_000,
+        "delivered_at_ms": closed - secs * 1_000,
+        "closed_at_ms": closed, "updated_at_ms": closed, "stages": []
+    }))
+    .expect("valid test episode")
+}
+
+#[test]
+fn timed_friction_view_exposes_24h_recency_samples_and_task_primary_bottleneck() {
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let catalog = vec![
+        preset("fast-l1", "agy", "gemini-helium-low", SkillGrade::L1, since),
+        preset("steady-l2", "claude", "model-l2", SkillGrade::L2, since),
+    ];
+    let eps: Vec<_> = (0..10)
+        .map(|i| {
+            ep(
+                i + 1,
+                "steady-l2",
+                "l2",
+                200,
+                now - 2 * DAY_MS + i * 1_000,
+                1,
+            )
+        })
+        .collect();
+    let mk = |d: i64, w: u64, s: &str| TaskFriction {
+        task_id: 501,
+        mission_id: Some(1),
+        recorded_at_ms: now - d * DAY_MS,
+        incident: FrictionIncident {
+            bucket: FrictionBucket::ControllerHostFault {},
+            wasted_secs: w,
+        },
+        sample: Some(s.into()),
+        judged: true,
+    };
+    let rows = vec![
+        mk(4, 60, "oldest"),
+        mk(3, 120, "older"),
+        mk(2, 180, "latest host fault"),
+    ];
+    let view = SystemFrictionView::from_rows(&rows, 10, since, now);
+    let rec = view.recency.as_ref().unwrap();
+    assert_eq!(
+        (rec.incidents_24h, rec.incidents_7d, rec.affected_tasks_24h),
+        (0, 3, 0)
+    );
+    assert_eq!(
+        rec.by_bucket[&FrictionBucket::ControllerHostFault {}]
+            .latest_sample
+            .as_deref(),
+        Some("latest host fault")
+    );
+    let cls = json!({"mode": "auto", "effective_method": "llm-two-axis", "configured_endpoints": 2, "cooling_endpoints": 1, "primary_model": "model_api/test"});
+    let ctx = LiveEvalContext {
+        friction: &view,
+        now_ms: now,
+        classifier_status: Some(cls.clone()),
+        reprobe_interval_secs: Some(3600),
+    };
+    let rep = api_evaluation_live(&catalog, &[], &eps, &Prices::built_in(), &ctx);
+    assert_eq!(
+        (&rep["reprobe_interval_secs"], &rep["classifier_status"]),
+        (&json!(3600), &cls)
+    );
+    let attr = &rep["loss_attribution"];
+    assert_eq!(
+        (
+            &attr["system_friction"],
+            &attr["system_friction_tasks"],
+            &attr["system_friction_24h"],
+            &attr["system_friction_tasks_24h"],
+            &attr["window_since_ms"],
+            &attr["primary_bottleneck"]
+        ),
+        (
+            &json!(3),
+            &json!(1),
+            &json!(0),
+            &json!(0),
+            &json!(since),
+            &json!("model_capability_or_speed")
+        )
+    );
+    let row = rep["model_harness_leaderboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["preset_id"] == "steady-l2")
+        .unwrap();
+    assert_eq!(
+        (
+            &row["median_exec_secs"],
+            &row["median_queue_secs"],
+            &row["median_verify_secs"],
+            &row["infra_fault_samples"]
+        ),
+        (&json!(200), &json!(0), &json!(30), &json!(0))
+    );
+    let fr = rep["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "friction:controller_host_fault")
+        .unwrap();
+    assert_eq!(fr["severity"], "info");
+    assert!(fr["finding"].as_str().unwrap().contains("0 in 24h"));
+}
+
+#[test]
+fn latency_only_drift_reports_before_after_and_medium_severity() {
+    let mut drift_diags = Vec::new();
+    append_drift_and_harness_diagnostics(
+        &mut drift_diags,
+        &[json!({
+            "preset_id": "steady-l2", "drift_status": "degraded", "quality_drift": false, "latency_drift": true,
+            "baseline_clean_pass_bps": 4000, "recent_clean_pass_bps": 8077, "baseline_samples": 5, "recent_samples": 52,
+            "baseline_p80_secs": 1646, "recent_p80_secs": 2500, "p80_ratio_bps": 15188,
+        })],
+        &[],
+    );
+    assert_eq!(drift_diags[0]["severity"], "medium");
+    assert_eq!(drift_diags[0]["rsi_command"], "spawn grade diagnose --json");
+    assert!(
+        drift_diags[0]["finding"]
+            .as_str()
+            .unwrap()
+            .contains("40.0%->80.7% (n=5->52)")
+    );
+}
+
+#[test]
+fn live_replay_respects_preset_window_start_ms() {
+    let now = 40 * DAY_MS;
+    let catalog = vec![preset(
+        "reset-l2",
+        "claude",
+        "model-l2",
+        SkillGrade::L2,
+        now - 5 * DAY_MS,
+    )];
+    let eps = vec![
+        ep(1, "reset-l2", "l2", 100, now - 10 * DAY_MS, 0),
+        ep(2, "reset-l2", "l2", 120, now - DAY_MS, 0),
+    ];
+    let reports = evaluate_live_replays(
+        &catalog,
+        &[],
+        &eps,
+        &Prices::built_in(),
+        &[RoutingPolicy::Auto],
+    );
+    assert_eq!(reports[0].sample_coverage.total_records, 1);
+}

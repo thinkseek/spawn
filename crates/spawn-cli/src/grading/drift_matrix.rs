@@ -146,24 +146,22 @@ pub(crate) fn append_drift_and_harness_diagnostics(
 ) {
     for d in drift.iter().filter(|d| d["drift_status"] == "degraded") {
         let id = s(d, "preset_id");
-        let did = format!("model-drift:{id}");
-        let (bc, rc, bn, rn) = (
+        let (did, bc, rc) = (
+            format!("model-drift:{id}"),
             u(d, "baseline_clean_pass_bps"),
             u(d, "recent_clean_pass_bps"),
-            u(d, "baseline_samples"),
-            u(d, "recent_samples"),
-        );
-        let (bp, rp, rt) = (
-            u(d, "baseline_p80_secs"),
-            u(d, "recent_p80_secs"),
-            u(d, "p80_ratio_bps") / 100,
         );
         let f = format!(
-            "{id} 7d vs 30d drift: CleanPass {}.{}%->{}.{}% (n={bn}->{rn}), p80 {bp}s->{rp}s ({rt}%)",
+            "{id} 7d vs 30d drift: CleanPass {}.{}%->{}.{}% (n={}->{}), p80 {}s->{}s ({}%)",
             bc / 100,
             (bc % 100) / 10,
             rc / 100,
-            (rc % 100) / 10
+            (rc % 100) / 10,
+            u(d, "baseline_samples"),
+            u(d, "recent_samples"),
+            u(d, "baseline_p80_secs"),
+            u(d, "recent_p80_secs"),
+            u(d, "p80_ratio_bps") / 100
         );
         if d["quality_drift"] == true {
             push_diag(
