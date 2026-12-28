@@ -24,3 +24,26 @@ fn tzif_rejects_malformed_size_headers_without_panicking() {
     assert!(parse_tzif_v2(&bytes).is_err());
     assert!(parse_tzif_v2(&bytes[..43]).is_err());
 }
+
+#[test]
+fn resolve_local_detects_fall_overlap_beyond_utc_plus_12() {
+    let tz = TimeZoneSpec::resolve("Pacific/Auckland", None).expect("Auckland");
+    let local = CivilDateTime {
+        year: 2026,
+        month: 4,
+        day: 5,
+        hour: 2,
+        minute: 30,
+        second: 0,
+    };
+    let resolution = tz.resolve_local(local);
+    let LocalResolution::FallOverlap {
+        first_epoch_ms,
+        second_epoch_ms,
+    } = resolution
+    else {
+        panic!("expected FallOverlap, got {resolution:?}");
+    };
+    assert_eq!(second_epoch_ms - first_epoch_ms, 3_600_000);
+    assert!(first_epoch_ms < second_epoch_ms);
+}

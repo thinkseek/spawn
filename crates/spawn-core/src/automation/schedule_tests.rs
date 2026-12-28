@@ -25,3 +25,180 @@ fn evaluate_interval_guards_extreme_timestamp_differences() {
     assert!(late.to_fire.is_empty());
     assert!(late.next_due_ms.is_some());
 }
+
+#[test]
+fn evaluate_cron_multi_year_gap_is_bounded_and_fast() {
+    let tz = TimeZoneSpec::resolve("UTC", None).expect("UTC");
+    let cron = CronExpr::parse("0 * * * *").expect("cron");
+    let after = utc_ms(2000, 1, 1, 0, 0);
+    let until = utc_ms(2026, 12, 28, 12, 5);
+    let started = std::time::Instant::now();
+    let skip = evaluate_cron(
+        &cron,
+        &tz,
+        after,
+        until,
+        MisfirePolicy::Skip {},
+        DEFAULT_ON_TIME_GRACE_MS,
+    );
+    let catch_up = evaluate_cron(
+        &cron,
+        &tz,
+        after,
+        until,
+        MisfirePolicy::CatchUpOnce {},
+        DEFAULT_ON_TIME_GRACE_MS,
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "multi-year gap took {:?}",
+        started.elapsed()
+    );
+    assert!(skip.to_fire.is_empty());
+    assert!(skip.skipped_slots.len() <= 1024);
+    assert_eq!(catch_up.to_fire.len(), 1);
+    assert!(catch_up.to_fire[0].is_catch_up);
+    assert_eq!(catch_up.to_fire[0].fire_ms, utc_ms(2026, 12, 28, 12, 0));
+    assert!(catch_up.skipped_slots.len() <= 1024);
+}
+
+#[test]
+fn next_after_handles_min_timestamp_without_overflow() {
+    let tz = TimeZoneSpec::resolve("UTC", None).expect("UTC");
+    let cron = CronExpr::parse("0 0 1 1 *").expect("cron");
+    assert!(cron.next_after(&tz, i64::MIN).is_some());
+}
+
+use crate::automation::*;
+
+fn snapshot() -> ProjectBoundarySnapshot {
+    ProjectBoundarySnapshot {
+        expected_boundary: "b".into(),
+        live_boundary: "b".into(),
+        mission_state: "active".into(),
+        mission_availability: MissionAvailability::Runnable,
+    }
+}
+
+#[test]
+fn paid_auth_expiry_and_cap_apply_even_to_subscription_triggers() {
+    let expired = PaidUsageAuth::Authorized {
+        max_usd_micros: 100_000,
+        grant_id: "g".into(),
+        expires_at_ms: Some(1_000),
+    };
+    assert!(matches!(
+        evaluate_boundary_and_paid_auth(
+            &AutomationState::Active {},
+            &snapshot(),
+            &expired,
+            0,
+            UsageBillingMode::Subscription,
+            1_000,
+        ),
+        BoundaryVerdict::Denied { ref code, .. } if code == "paid_auth_expired"
+    ));
+    let capped = PaidUsageAuth::Authorized {
+        max_usd_micros: 100_000,
+        grant_id: "g".into(),
+        expires_at_ms: None,
+    };
+    assert!(matches!(
+        evaluate_boundary_and_paid_auth(
+            &AutomationState::Active {},
+            &snapshot(),
+            &capped,
+            100_000,
+            UsageBillingMode::Subscription,
+            0,
+        ),
+        BoundaryVerdict::Denied { ref code, .. } if code == "paid_cap_exceeded"
+    ));
+    assert!(matches!(
+        evaluate_boundary_and_paid_auth(
+            &AutomationState::Active {},
+            &snapshot(),
+            &capped,
+            80_000,
+            UsageBillingMode::Paid {
+                estimated_usd_micros: 20_001,
+            },
+            0,
+        ),
+        BoundaryVerdict::Denied { ref code, .. } if code == "paid_cap_exceeded"
+    ));
+    assert_eq!(
+        evaluate_boundary_and_paid_auth(
+            &AutomationState::Active {},
+            &snapshot(),
+            &PaidUsageAuth::SubscriptionOnly {},
+            0,
+            UsageBillingMode::Subscription,
+            0,
+        ),
+        BoundaryVerdict::Allowed {}
+    );
+    assert!(matches!(
+        evaluate_boundary_and_paid_auth(
+            &AutomationState::Active {},
+            &snapshot(),
+            &PaidUsageAuth::SubscriptionOnly {},
+            0,
+            UsageBillingMode::Paid {
+                estimated_usd_micros: 1,
+            },
+            0,
+        ),
+        BoundaryVerdict::Denied { ref code, .. } if code == "paid_usage_not_authorized"
+    ));
+}
+
+#[test]
+fn outbound_retry_limit_requires_decision_after_preserved_attempts() {
+    let auth = OutboundAuth::PublishAuthorized {
+        channel: "sandbox_sink".into(),
+        allowed_recipients: vec!["a@example.invalid".into()],
+        grant_id: "g".into(),
+        expires_at_ms: None,
+    };
+    let target = DeliveryTarget::OutboundChannel {
+        channel: "sandbox_sink".into(),
+        recipient: "a@example.invalid".into(),
+    };
+    let state = OutboundState::OutcomeUnknown {
+        idempotency_key: "k".into(),
+        channel: "sandbox_sink".into(),
+        recipient: "a@example.invalid".into(),
+        draft_ref: "d".into(),
+        attempted_at_ms: 0,
+        verify_attempts: MAX_OUTBOUND_ATTEMPTS,
+    };
+    assert!(matches!(
+        decide_outbound_step(
+            &auth,
+            &target,
+            &state,
+            Some(&OutboundVerifyOutcome::ConfirmedNotDelivered {}),
+            0,
+        ),
+        OutboundDecision::NeedsDecision { .. }
+    ));
+    let sending = OutboundState::Sending {
+        idempotency_key: "k".into(),
+        channel: "sandbox_sink".into(),
+        recipient: "a@example.invalid".into(),
+        draft_ref: "d".into(),
+        attempted_at_ms: 0,
+        verify_attempts: 0,
+    };
+    assert!(matches!(
+        decide_outbound_step(
+            &auth,
+            &target,
+            &sending,
+            Some(&OutboundVerifyOutcome::ConfirmedNotDelivered {}),
+            0,
+        ),
+        OutboundDecision::SendAuthorized { .. }
+    ));
+}

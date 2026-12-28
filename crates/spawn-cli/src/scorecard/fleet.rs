@@ -63,11 +63,11 @@ pub(crate) fn answer(counts: &Value, name: &str, window: Window) -> Value {
     let ladder_extra: Vec<Value> = extra.into_iter().map(|(t, n)| json!([t, n])).collect();
     let agent_ms = count(&counts["agent_ms"]);
     let by_kind = count_map(&counts["interventions"], &KINDS);
-    let interventions: i64 = counts["interventions"]
-        .as_object()
-        .map_or(0, |m| m.values().map(count).sum());
+    let interventions: i64 = counts["interventions"].as_object().map_or(0, |m| {
+        m.values().fold(0_i64, |a, v| a.saturating_add(count(v)))
+    });
     let outcomes = count_map(&counts["outcomes"], &OUTCOMES);
-    let landings = count(&outcomes["landed"]) + count(&outcomes["accepted"]);
+    let landings = count(&outcomes["landed"]).saturating_add(count(&outcomes["accepted"]));
     let j = &counts["judgements"];
     let missions: Vec<Value> = counts["missions"]
         .as_array()
@@ -86,7 +86,7 @@ pub(crate) fn answer(counts: &Value, name: &str, window: Window) -> Value {
         "escalations": count(&counts["escalations"]),
         "interventions": { "total": interventions, "by_kind": by_kind },
         "outcomes": outcomes,
-        "landed_per_day": milli(landings.saturating_mul(DAY_MS), window.until - window.since),
+        "landed_per_day": milli(landings.saturating_mul(DAY_MS), window.until.saturating_sub(window.since)),
         "judgements": {
             "total": count(&j["total"]),
             "by_judge": j["by_judge"].as_object().cloned().unwrap_or_default(),
@@ -114,7 +114,7 @@ fn idle(mission: &Value, window: Window) -> Value {
             .as_i64()
             .map_or(window.until, |c| c.min(window.until)),
     };
-    let span_ms = (span.until - span.since).max(0);
+    let span_ms = span.until.saturating_sub(span.since).max(0);
     let (tasks, pauses) = (intervals(&mission["tasks"]), intervals(&mission["pauses"]));
     let (busy_ms, paused_ms) = if span_ms > 0 {
         let both: Vec<_> = tasks.iter().chain(&pauses).copied().collect();
@@ -122,7 +122,7 @@ fn idle(mission: &Value, window: Window) -> Value {
     } else {
         (0, 0)
     };
-    let idle_ms = span_ms - busy_ms;
+    let idle_ms = span_ms.saturating_sub(busy_ms);
     let owner_work = mission["owner_work"].as_bool().unwrap_or(false);
     let paused_now = pauses.iter().any(|(_, end)| end.is_none());
     json!({
@@ -131,7 +131,8 @@ fn idle(mission: &Value, window: Window) -> Value {
         "hours": milli(span_ms, HOUR_MS),
         "idle_hours": milli(idle_ms, HOUR_MS),
         "paused_hours": milli(paused_ms, HOUR_MS),
-        "idle": !owner_work && !paused_now && idle_ms * 2 > span_ms - paused_ms,
+        "idle": !owner_work && !paused_now
+            && idle_ms.saturating_mul(2) > span_ms.saturating_sub(paused_ms),
         "owner_work": owner_work,
     })
 }

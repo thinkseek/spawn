@@ -26,7 +26,9 @@ use std::path::Path;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use spawn_core::coord::{ChainBundle, Invariant, Sha256, TrustPolicy, verify_chain};
+use spawn_core::coord::{
+    Canonical, ChainBundle, ContextBundle, Invariant, Sha256, TrustPolicy, verify_chain,
+};
 use spawn_postgres::ContextRecord;
 
 pub(crate) use self::export_chain::{
@@ -193,12 +195,7 @@ pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
             json!({ "task": task, "contract": written.view() })
         }
         (None, Some(held)) => {
-            let mut pinned = vec![cas.put(&held.contract)?, held.contract.context.bundle];
-            pinned.extend(held.contract.invariants.iter().filter_map(|inv| match inv {
-                Invariant::ProtectedPathsUntouched { list } => Some(*list),
-                _ => None,
-            }));
-            cas.pin_task(task, &pinned)?;
+            repin_held_contract(&cas, task, &held.contract)?;
             json!({
                 "task": task,
                 "revision": held.revision,
@@ -210,6 +207,26 @@ pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
     };
     print_json(&answer);
     Ok(0)
+}
+
+fn repin_held_contract(
+    cas: &ContextCas,
+    task: i64,
+    contract: &spawn_core::coord::TaskContract,
+) -> Result<(), String> {
+    let bundle_digest = contract.context.bundle;
+    let mut pinned = vec![cas.put(contract)?, bundle_digest];
+    pinned.extend(contract.invariants.iter().filter_map(|inv| match inv {
+        Invariant::ProtectedPathsUntouched { list } => Some(*list),
+        _ => None,
+    }));
+    let bytes = cas
+        .get(&bundle_digest)?
+        .ok_or_else(|| format!("bundle {bundle_digest} missing"))?;
+    let bundle =
+        ContextBundle::decode(&bytes).map_err(|e| format!("bundle {bundle_digest}: {e}"))?;
+    pinned.extend(bundle.facts.iter().chain(&bundle.decisions).copied());
+    cas.pin_task(task, &pinned)
 }
 
 // --- `spawn context show` ---
@@ -244,10 +261,7 @@ pub(crate) fn find(
         format!("no object {digest} in the context store, and no record of it in the log")
     })?;
     let bytes = checked(record.encode().map_err(|error| error.to_string())?)?;
-    let written_back = match cas {
-        Some(cas) => cas.put_bytes(&bytes)? == *digest,
-        None => false,
-    };
+    let written_back = cas.is_some_and(|cas| cas.put_bytes(&bytes).is_ok_and(|put| put == *digest));
     Ok((bytes, Found::Log { written_back }))
 }
 

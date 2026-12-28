@@ -579,7 +579,7 @@ impl Fold {
             at,
             mission: t.mission,
             task: id,
-            lead_ms: at - self.lead_start(t),
+            lead_ms: at.saturating_sub(self.lead_start(t)).max(0),
             quality,
             report_to_live_ms: None,
             reported_at: t.reported_at,
@@ -769,12 +769,14 @@ impl History {
                 continue;
             };
             if undeployed.is_some_and(|ms| ms.contains(&l.mission)) {
-                l.report_to_live_ms = Some(l.at - reported);
+                l.report_to_live_ms = Some(l.at.saturating_sub(reported).max(0));
                 l.live_when_landed = true;
                 continue;
             }
             let first = deploys.partition_point(|&at| at < l.at);
-            l.report_to_live_ms = deploys.get(first).map(|d| d - reported);
+            l.report_to_live_ms = deploys
+                .get(first)
+                .map(|d| d.saturating_sub(reported).max(0));
         }
     }
 

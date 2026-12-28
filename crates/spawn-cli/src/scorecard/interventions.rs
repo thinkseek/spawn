@@ -74,9 +74,15 @@ pub(crate) fn answer(read: &Value, name: &str, window: Window) -> Value {
     for item in &items {
         let kind = item["kind"].as_str().unwrap_or_default();
         let entry = by_kind.entry(kind.to_string()).or_insert(json!(0));
-        *entry = json!(entry.as_i64().unwrap_or(0) + 1);
+        *entry = json!(entry.as_i64().unwrap_or(0).saturating_add(1));
         if kind == "command" {
-            retries += item["attempts"].as_i64().unwrap_or(1).saturating_sub(1);
+            retries = retries.saturating_add(
+                item["attempts"]
+                    .as_i64()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .max(0),
+            );
         }
     }
     let total = i64::try_from(items.len()).unwrap_or(i64::MAX);

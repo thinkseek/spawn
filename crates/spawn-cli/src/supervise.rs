@@ -339,7 +339,9 @@ const CAPACITY_MAX_ITEMS: usize = 6;
 const MIN_SHA: usize = 7;
 
 pub(crate) fn cluster_capacity(store: &PostgresStore) -> String {
-    let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
+    let now = store
+        .now_ms()
+        .unwrap_or_else(|_| spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0);
     let lost_after_ms = store
         .node_failover_policy()
         .map_or(DEFAULT_NODE_LOST_MS, |p| p.lost_ms);
@@ -688,7 +690,7 @@ fn revive(
     if facts.recovered {
         return Ok((None, None));
     }
-    let now = spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0;
+    let now = store.now_ms().map_err(|e| err(&e))?;
     let decision = decide(&facts, now);
     let execution = facts.execution_id.as_deref().unwrap_or("none");
     let (action, key) = match decision {
@@ -785,7 +787,7 @@ impl Placement {
 }
 
 pub(crate) fn keep_residents(store: &PostgresStore) -> Result<(Vec<String>, Option<i64>), String> {
-    let (mut lines, mut due) = (Vec::new(), None::<i64>);
+    let (mut lines, mut due, mut errors) = (Vec::new(), None::<i64>, Vec::new());
     for (agent, session, charter) in
         local_residents(store.residents_to_keep().map_err(|e| e.to_string())?)
     {
@@ -824,13 +826,19 @@ task; when it is finished, {finish}.",
                 facts.cause.as_deref().unwrap_or("unknown")
             ))
         };
-        let (line, next) = revive(store, &agent, &session, resume, start)?;
-        lines.extend(line);
-        if let Some(n) = next {
-            due = Some(due.map_or(n, |k| k.min(n)));
+        match revive(store, &agent, &session, resume, start) {
+            Ok((line, next)) => {
+                lines.extend(line);
+                due = next.map_or(due, |n| Some(due.map_or(n, |k| k.min(n))));
+            }
+            Err(error) => errors.push(format!("resident {session}: {error}")),
         }
     }
-    Ok((lines, due))
+    if errors.is_empty() {
+        Ok((lines, due))
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 fn local_residents(kept: Vec<ResidentToKeep>) -> Vec<(String, String, String)> {

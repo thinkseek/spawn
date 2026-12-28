@@ -746,3 +746,96 @@ fn verify_objective_assign_hydration(
         h1.contract.base
     );
 }
+
+#[test]
+fn context_show_writeback_is_best_effort_on_unwritable_cas() {
+    let sc = Scratch::new("find_best_effort");
+    let cas = sc.store();
+    let dec = DecisionRecord::decode(DECISION).expect("dec");
+    let ddig = dec.digest().expect("dd");
+    let tmp = sc.0.join("cas/tmp");
+    std::fs::remove_dir(&tmp).expect("rm tmp dir");
+    std::fs::write(&tmp, b"full").expect("sabotage tmp");
+    let (bytes, found) = find(&ddig, Some(&cas), || {
+        Ok(Some(ContextRecord::Decision(dec.clone())))
+    })
+    .expect("verified bytes still returned");
+    assert_eq!(bytes, DECISION);
+    assert_eq!(
+        found,
+        Found::Log {
+            written_back: false
+        }
+    );
+}
+
+#[test]
+fn task_contract_repin_pins_bundle_fact_and_decision_digests() {
+    let sc = Scratch::new("repin-bundle-refs");
+    let cas = sc.store();
+    let fact = cas.put_bytes(b"pinned fact bytes").expect("fact");
+    let decision = cas.put_bytes(b"pinned decision bytes").expect("decision");
+    let bundle = spawn_core::coord::ContextBundle {
+        mission: 7,
+        through_event: 1,
+        goal: Sha256::of(b"goal"),
+        invariants: BTreeSet::new(),
+        facts: BTreeSet::from([fact]),
+        decisions: BTreeSet::from([decision]),
+        siblings: BTreeSet::new(),
+    };
+    let bundle_digest = cas.put(&bundle).expect("bundle");
+    let mut contract = TaskContract::decode(CONTRACT).expect("contract");
+    contract.task = 77;
+    contract.revision = 1;
+    contract.context.bundle = bundle_digest;
+    super::repin_held_contract(&cas, 77, &contract).expect("repin");
+    let pinned = cas.pinned(77).expect("pins");
+    for digest in [
+        contract.digest().expect("contract digest"),
+        bundle_digest,
+        fact,
+        decision,
+    ] {
+        assert!(pinned.contains(&digest_of(&digest)), "{digest} not pinned");
+    }
+}
+
+#[test]
+fn preflight_rejects_git_base_injection_and_fails_closed_on_bad_paths() {
+    use super::preflight::{discover_changed_paths, parse_args, parse_porcelain_z};
+    use std::os::unix::ffi::OsStringExt;
+
+    let injection = vec![
+        "--git-base".to_string(),
+        "-evil".to_string(),
+        "--repo-root".to_string(),
+        ".".to_string(),
+    ];
+    assert!(parse_args(&injection).is_err());
+    assert!(discover_changed_paths(Path::new("."), Some("-evil")).is_err());
+    assert!(parse_porcelain_z(b"short\0").is_err());
+    let non_utf8 = parse_porcelain_z(b"?? bad\xff\0").expect_err("non utf8");
+    assert!(non_utf8.contains("UTF-8"), "{non_utf8}");
+    assert_eq!(parse_porcelain_z(b"?? ok.rs\0").expect("ok"), vec!["ok.rs"]);
+
+    let non_utf8_repo = Scratch::new("preflight-non-utf8");
+    let repo = non_utf8_repo.0.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    crate::sources::test_git(&["init", "-q", repo.to_str().expect("path")]).expect("init");
+    std::fs::write(
+        repo.join(std::ffi::OsString::from_vec(b"bad\xff".to_vec())),
+        b"x",
+    )
+    .expect("write");
+    let err = discover_changed_paths(&repo, None).expect_err("non-utf8 status fails closed");
+    assert!(err.contains("UTF-8"), "{err}");
+
+    let invalid_repo = Scratch::new("preflight-invalid-path");
+    let repo = invalid_repo.0.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    crate::sources::test_git(&["init", "-q", repo.to_str().expect("path")]).expect("init");
+    std::fs::write(repo.join("bad\nname"), b"x").expect("write");
+    let err = discover_changed_paths(&repo, None).expect_err("invalid RepoPath fails closed");
+    assert!(err.contains("changed path"), "{err}");
+}

@@ -338,3 +338,257 @@ fn simulated_overnight_run_verifies_timeline_cost_deliverables_decisions_and_zer
             && !summary["decisions_needed"].as_array().unwrap().is_empty()
     );
 }
+
+struct CountingUnknownAdapter {
+    sends: usize,
+    verify: OutboundVerifyOutcome,
+}
+
+impl OutboundChannelAdapter for CountingUnknownAdapter {
+    fn send(
+        &mut self,
+        _channel: &str,
+        _recipient: &str,
+        _idempotency_key: &str,
+        _draft_ref: &str,
+    ) -> OutboundSendAttempt {
+        self.sends += 1;
+        OutboundSendAttempt::UnknownOutcome {
+            detail: "simulated timeout".into(),
+        }
+    }
+    fn verify(&mut self, _: &str, _: &str, _: &str) -> OutboundVerifyOutcome {
+        self.verify.clone()
+    }
+}
+
+fn pending_outbound_run(
+    store: &PostgresStore,
+    mission_id: i64,
+    name: &str,
+    event_id: &str,
+    now_ms: i64,
+) -> (i64, i64) {
+    let auto_id = create_auto(
+        store,
+        &json!({
+            "mission_id": mission_id, "name": name, "brief": "Publish report",
+            "trigger_kind": "event",
+            "trigger_spec": TriggerSpec::Event { source: "monitor".into(), event_type: "report.ready".into() },
+            "delivery_target": DeliveryTarget::OutboundChannel { channel: "sandbox_sink".into(), recipient: "ops@example.invalid".into() },
+            "paid_auth": PaidUsageAuth::SubscriptionOnly {},
+            "outbound_auth": OutboundAuth::PublishAuthorized {
+                channel: "sandbox_sink".into(),
+                allowed_recipients: vec!["ops@example.invalid".into()],
+                grant_id: "out-1".into(),
+                expires_at_ms: None,
+            },
+            "started_at_ms": now_ms,
+        }),
+    );
+    let ingested = ingest_event(
+        store,
+        &EventIngestRequest {
+            source: "monitor".into(),
+            event_id: event_id.into(),
+            event_type: "report.ready".into(),
+            summary: "ready".into(),
+            estimated_paid_usd_micros: None,
+            now_ms,
+        },
+    )
+    .unwrap();
+    let run_id = ingested
+        .iter()
+        .find(|result| result.automation_id == auto_id)
+        .and_then(|result| result.run_id)
+        .expect("run admitted");
+    let draft = "draft/out.md";
+    complete_run(
+        store,
+        run_id,
+        0,
+        draft,
+        OutboundState::DraftReady {
+            draft_ref: draft.into(),
+            created_at_ms: now_ms + 1,
+        },
+        None,
+        now_ms + 1,
+    );
+    store
+        .human_automation("approve_publish", &json!({ "run_id": run_id }))
+        .unwrap();
+    (auto_id, run_id)
+}
+
+#[test]
+fn outbound_delivery_claim_prevents_duplicate_send_and_pause_race() {
+    let Some((store, _schema)) = open_test_store("outbound_cas_fence") else {
+        return;
+    };
+    let mission_id = store
+        .mission_add(
+            "Outbound CAS fence",
+            &json!(["/repo/outbound-fence"]),
+            "owner",
+        )
+        .unwrap();
+    let t0 = utc_ms(2026, 5, 10, 0, 0);
+    let (auto_id, run_id) =
+        pending_outbound_run(&store, mission_id, "publish-race", "evt-race", t0);
+    let auto = store
+        .list_automations(Some(mission_id))
+        .unwrap()
+        .into_iter()
+        .find(|auto| auto.id == auto_id)
+        .unwrap();
+    let run = store
+        .list_automation_runs(Some(auto_id), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    let mut first = CountingUnknownAdapter {
+        sends: 0,
+        verify: OutboundVerifyOutcome::ConfirmedNotDelivered {},
+    };
+    let unknown = step_outbound_delivery(&store, &auto, &run, &mut first, t0 + 2).unwrap();
+    assert_eq!(first.sends, 1);
+    let OutboundState::OutcomeUnknown {
+        verify_attempts: 1, ..
+    } = unknown
+    else {
+        panic!("expected OutcomeUnknown, got {unknown:?}");
+    };
+    // A second caller still holding the PendingPublish snapshot cannot re-send.
+    let mut duplicate = CountingUnknownAdapter {
+        sends: 0,
+        verify: OutboundVerifyOutcome::ConfirmedNotDelivered {},
+    };
+    assert!(step_outbound_delivery(&store, &auto, &run, &mut duplicate, t0 + 3).is_err());
+    assert_eq!(duplicate.sends, 0);
+    // Retrying after confirmation preserves the attempt count.
+    let fresh = store
+        .list_automation_runs(Some(auto_id), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    let mut retry = CountingUnknownAdapter {
+        sends: 0,
+        verify: OutboundVerifyOutcome::ConfirmedNotDelivered {},
+    };
+    let second = step_outbound_delivery(&store, &auto, &fresh, &mut retry, t0 + 4).unwrap();
+    assert_eq!(retry.sends, 1);
+    assert!(matches!(
+        second,
+        OutboundState::OutcomeUnknown {
+            verify_attempts: 2,
+            ..
+        }
+    ));
+
+    let (pause_auto, pause_run) =
+        pending_outbound_run(&store, mission_id, "pause-before-send", "evt-pause", t0);
+    let stale_auto = store
+        .list_automations(Some(mission_id))
+        .unwrap()
+        .into_iter()
+        .find(|auto| auto.id == pause_auto)
+        .unwrap();
+    let stale_run = store
+        .list_automation_runs(Some(pause_auto), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == pause_run)
+        .unwrap();
+    let paused = store
+        .human_automation("pause", &json!({ "id": pause_auto, "reason": "hold" }))
+        .unwrap();
+    assert_eq!(paused["auth_epoch"].as_i64(), Some(2));
+    let mut paused_adapter = CountingUnknownAdapter {
+        sends: 0,
+        verify: OutboundVerifyOutcome::ConfirmedNotDelivered {},
+    };
+    assert!(
+        step_outbound_delivery(&store, &stale_auto, &stale_run, &mut paused_adapter, t0 + 5)
+            .is_err()
+    );
+    assert_eq!(paused_adapter.sends, 0);
+    let unchanged = store
+        .list_automation_runs(Some(pause_auto), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == pause_run)
+        .unwrap();
+    assert!(matches!(
+        unchanged.outbound_state,
+        OutboundState::PendingPublish { .. }
+    ));
+}
+
+#[test]
+fn keep_residents_records_errors_and_continues_with_remaining_residents() {
+    let schema = spawn_postgres::testing::TestSchema::new("supervise_keep_partial");
+    let store = schema.store();
+    let mut admin = postgres::Client::connect(schema.url(), postgres::NoTls).expect("admin");
+    admin
+        .batch_execute(&format!("set search_path to {}", schema.name()))
+        .expect("search path");
+    for (name, agent, session, seq) in [
+        ("a_bad", "agent_resident_a_bad", "not-a-session", 1_i64),
+        (
+            "good",
+            "agent_resident_good",
+            "session_resident_good",
+            2_i64,
+        ),
+    ] {
+        admin
+            .execute(
+                "insert into mission_residents \
+                    (name, agent_id, session_id, charter, state, proposed_by, created_at_ms, updated_at_ms) \
+                 values ($1, $2, $3, 'charter', 'approved', 'owner', spawn_now_ms(), spawn_now_ms())",
+                &[&name, &agent, &session],
+            )
+            .expect("resident");
+        admin
+            .execute(
+                "insert into spawn_events \
+                    (agent_id, session_id, execution_id, source, source_event_id, kind, session_seq, recorded_at_ms) \
+                 values ($1, $2, $3, 'bridge', $4, '{\"name\":\"execution.started\"}', $5, spawn_now_ms())",
+                &[
+                    &agent,
+                    &session,
+                    &format!("exec_{name}"),
+                    &format!("evt_{name}"),
+                    &seq,
+                ],
+            )
+            .expect("event");
+    }
+    admin
+        .execute(
+            "insert into spawn_events \
+                (agent_id, session_id, execution_id, source, source_event_id, kind, session_seq, recorded_at_ms) \
+             values ('agent_resident_good', 'session_resident_good', 'exec_good', 'bridge', 'evt_good_end', \
+                '{\"name\":\"execution.ended\"}', 3, spawn_now_ms())",
+            &[],
+        )
+        .expect("ended event");
+    let error = crate::supervise::keep_residents(&store).expect_err("bad resident is recorded");
+    assert!(error.contains("not-a-session"), "{error}");
+    let submitted: i64 = admin
+        .query_one(
+            "select count(*) from spawn_commands \
+              where session_id = 'session_resident_good' and principal = 'spawn-liveness'",
+            &[],
+        )
+        .expect("count")
+        .get(0);
+    assert!(
+        submitted >= 1,
+        "remaining resident must still be revived after an earlier resident error: {error}"
+    );
+}
