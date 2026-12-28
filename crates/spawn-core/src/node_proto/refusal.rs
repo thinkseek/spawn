@@ -54,9 +54,6 @@ pub enum Reaction {
     TruncateAndResend,
 }
 
-/// The exit status of a revoked daemon (`EX_CONFIG`).
-pub const REVOKED_EXIT_CODE: i32 = 78;
-
 impl Refusal {
     /// Every refusal variant.
     pub const ALL: [Self; 13] = [

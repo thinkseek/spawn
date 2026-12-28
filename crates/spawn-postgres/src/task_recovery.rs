@@ -7,9 +7,9 @@ use spawn_core::event::{EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, SessionId};
 use spawn_core::port::{EventLog, StoreError};
 use spawn_core::task_recovery::{
-    ActiveWorkerInfo, PoolTracker, QUOTA_POOL_EVENT_KIND, QuotaPoolEvent, RecoveryPhase,
-    RecoveryStopReason, TASK_RECOVERY_EVENT_KIND, TaskChargeRecord, TaskRecoveryEvent,
-    TaskRecoveryState, TaskRecoveryView, build_recovery_view, detect_duplicate_charges,
+    ActiveWorkerInfo, QUOTA_POOL_EVENT_KIND, QuotaPoolEvent, RecoveryPhase,
+    TASK_RECOVERY_EVENT_KIND, TaskChargeRecord, TaskRecoveryEvent, TaskRecoveryState,
+    TaskRecoveryView, build_recovery_view, detect_duplicate_charges,
 };
 
 use crate::PostgresStore;
@@ -298,63 +298,6 @@ impl PostgresStore {
         )
     }
 
-    /// Record explicit human takeover for `task_id`, stopping automatic redispatch.
-    pub fn record_task_human_takeover(
-        &self,
-        task_id: i64,
-        by: &str,
-        reason: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
-        self.append_task_recovery_event(
-            &format!("task-recovery:takeover:{task_id}:{at_ms}:{by}"),
-            &TaskRecoveryEvent::ControlStopped {
-                task_id,
-                stop_reason: RecoveryStopReason::HumanTakeover {},
-                by: by.to_string(),
-                at_ms,
-                reason: reason.to_string(),
-            },
-        )
-    }
-
-    /// Record explicit verification resolution for an unknown side-effect state.
-    pub fn record_task_verification_resolved(
-        &self,
-        task_id: i64,
-        job_id: &str,
-        by: &str,
-        note: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
-        self.append_task_recovery_event(
-            &format!("task-recovery:verified:{task_id}:{job_id}:{at_ms}"),
-            &TaskRecoveryEvent::VerificationResolved {
-                task_id,
-                job_id: job_id.to_string(),
-                by: by.to_string(),
-                note: note.to_string(),
-                at_ms,
-            },
-        )
-    }
-
-    /// Record completed re-authentication for `pool_id`.
-    pub fn record_pool_reauth_completed(
-        &self,
-        pool_id: &str,
-        by: &str,
-        at_ms: i64,
-    ) -> Result<bool, StoreError> {
-        self.append_quota_pool_event(
-            &format!("quota-pool:reauth-done:{pool_id}:{at_ms}"),
-            &QuotaPoolEvent::ReauthCompleted {
-                pool_id: pool_id.to_string(),
-                by: by.to_string(),
-            },
-        )
-    }
-
     /// Read durable [`TaskRecoveryEvent`] records in chronological order.
     pub fn task_recovery_events(
         &self,
@@ -376,11 +319,6 @@ impl PostgresStore {
     /// Read durable [`QuotaPoolEvent`] records in chronological order.
     pub fn quota_pool_events(&self) -> Result<Vec<QuotaPoolEvent>, StoreError> {
         self.query_control_observed(QUOTA_POOL_EVENT_KIND, None)
-    }
-
-    /// Fold the durable [`PoolTracker`] across all quota pools.
-    pub fn quota_pool_tracker(&self) -> Result<PoolTracker, StoreError> {
-        Ok(PoolTracker::fold(&self.quota_pool_events()?))
     }
 
     /// Read upstream billing/cost rows for `task_ids`.

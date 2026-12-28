@@ -42,22 +42,34 @@ fn mk_reg(features: Vec<FeatureNode>) -> FeatureRegistry {
     }
 }
 
+fn with_verification(node: FeatureNode, spec: FeatureVerificationSpec) -> FeatureNode {
+    let mut wire = serde_json::to_value(node).expect("feature node");
+    wire["verification"] = serde_json::to_value(spec).expect("feature verification");
+    serde_json::from_value(wire).expect("feature node with verification")
+}
+
+fn set_verification(node: &mut FeatureNode, spec: FeatureVerificationSpec) {
+    *node = with_verification(node.clone(), spec);
+}
+
 fn mk_node(id: &str, files: &[&str], check: FeatureCheck) -> FeatureNode {
-    FeatureNode {
-        id: id.into(),
-        title: id.into(),
-        kind: FeatureKind::Capability,
-        parent: None,
-        summary: String::new(),
-        status_note: None,
-        files: files.iter().map(|s| (*s).to_string()).collect(),
-        relations: Vec::new(),
-        provenance: FeatureProvenance::default(),
-    }
-    .with_verification(FeatureVerificationSpec {
-        check,
-        invariants: Vec::new(),
-    })
+    with_verification(
+        FeatureNode {
+            id: id.into(),
+            title: id.into(),
+            kind: FeatureKind::Capability,
+            parent: None,
+            summary: String::new(),
+            status_note: None,
+            files: files.iter().map(|s| (*s).to_string()).collect(),
+            relations: Vec::new(),
+            provenance: FeatureProvenance::default(),
+        },
+        FeatureVerificationSpec {
+            check,
+            invariants: Vec::new(),
+        },
+    )
 }
 
 #[test]
@@ -130,12 +142,15 @@ fn input_digest_tracks_closure_txt_fixtures_and_ignores_prose_and_unrelated() {
         d0
     );
     wf(root, "crates/dep/src/s.rs", "fn s(){}");
-    reg.features[0].set_verification(Some(FeatureVerificationSpec {
-        check: FeatureCheck::Test {
-            command: "cargo test -p a --all-features".into(),
+    set_verification(
+        &mut reg.features[0],
+        FeatureVerificationSpec {
+            check: FeatureCheck::Test {
+                command: "cargo test -p a --all-features".into(),
+            },
+            invariants: Vec::new(),
         },
-        invariants: Vec::new(),
-    }));
+    );
     assert_ne!(
         compute_feature_input_digests(root, &reg, &graph).expect("chk"),
         d0

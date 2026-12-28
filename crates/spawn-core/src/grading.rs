@@ -193,13 +193,7 @@ impl_str_enum!(PresetState, parse {
 
 /// Whether `text` is a `preset_id`: `[a-z0-9][a-z0-9_-]{0,63}`.
 pub fn is_preset_id(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= PRESET_ID_MAX
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    crate::node_proto::codec::is_bounded_id(text, PRESET_ID_MAX)
 }
 
 /// One entry of the grading catalog: a `grading_presets` row.
@@ -454,16 +448,6 @@ pub fn resolve_routing_difficulty(
     } else {
         None
     }
-}
-
-/// Whether `classified` may be offloaded to an active `l1` preset: strictly
-pub fn can_offload_to_l1(classified: &DifficultyClassification, catalog: &[GradedPreset]) -> bool {
-    classified.difficulty == TaskDifficulty::L1
-        && classified.score <= 0
-        && !classified.signals.iter().any(|signal| signal.points > 0)
-        && catalog.iter().any(|preset| {
-            preset.state == PresetState::Active && preset.routing_grade() == Some(SkillGrade::L1)
-        })
 }
 
 /// Where a task goes ([`route_preset`]).
@@ -835,11 +819,6 @@ impl AttemptFailureKind {
         Self::of_gate_verdict(parsed)
     }
 
-    /// [`Self::of_gate_verdict`] for a verdict's wire name; `None` for a
-    pub fn of_gate_verdict_name(name: &str) -> Option<Self> {
-        Self::of_gate_event(name, None, None)
-    }
-
     /// What a `task.reviewed` send-back attributes. `quality: false` says
     pub fn of_review(
         accepted: bool,
@@ -1208,9 +1187,6 @@ pub fn calibrate_preset(
     }
     hold("within band")
 }
-
-/// The longest [`ExecutionProfile`] name.
-pub const EXECUTION_PROFILE_MAX: usize = 64;
 
 /// A named execution profile a graded preset stands for (phase 2): any
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

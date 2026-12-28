@@ -81,7 +81,6 @@ struct State {
     transcripts: HashMap<(AgentId, String), Vec<Vec<u8>>>,
     archive_progress: BTreeMap<(AgentId, String), crate::transcripts::ArchiveProgress>,
     archive_sources: BTreeMap<(AgentId, String, usize), crate::transcripts::CopySource>,
-    archive_held: HashSet<AgentId>,
     dies_writing: HashSet<TerminalName>,
     outlives: HashMap<TerminalName, u32>,
     unmounted_dirty: Vec<WorkspaceId>,
@@ -148,14 +147,6 @@ impl State {
             Ok(())
         } else {
             Err(TerminalError(format!("terminal {terminal} is gone")))
-        }
-    }
-
-    fn check_archive(&self, agent: &AgentId) -> Result<(), ArchiveError> {
-        if self.archive_held.contains(agent) {
-            Err(ArchiveError(format!("the archive of {agent} is held")))
-        } else {
-            Ok(())
         }
     }
 
@@ -305,16 +296,6 @@ impl MemoryStore {
     /// Forget every copy's record, as a lost `-sources` directory would
     pub fn forget_copy_sources(&self) {
         self.lock().archive_sources.clear();
-    }
-
-    /// Make the transcript archive of `agent` refuse (`true`) or take
-    pub fn hold_archive(&self, agent: &AgentId, held: bool) {
-        let mut state = self.lock();
-        if held {
-            state.archive_held.insert(agent.clone());
-        } else {
-            state.archive_held.remove(agent);
-        }
     }
 
     /// Delete a file the terminal host can read, as Claude Code's cleanup
@@ -1197,7 +1178,6 @@ fn stale_refusal() -> WorkspaceError {
 impl TranscriptArchive for MemoryStore {
     fn copies(&self, agent: &AgentId, native: &str) -> Result<Vec<u64>, ArchiveError> {
         let state = self.lock();
-        state.check_archive(agent)?;
         Ok(state
             .transcripts
             .get(&(agent.clone(), native.to_string()))
@@ -1239,7 +1219,6 @@ impl TranscriptArchive for MemoryStore {
         bytes: &[u8],
     ) -> Result<(), ArchiveError> {
         let mut state = self.lock();
-        state.check_archive(agent)?;
         let copies = state
             .transcripts
             .entry((agent.clone(), native.to_string()))
@@ -1283,7 +1262,6 @@ impl TranscriptArchive for MemoryStore {
         copy: usize,
     ) -> Result<Option<crate::transcripts::CopySource>, ArchiveError> {
         let state = self.lock();
-        state.check_archive(agent)?;
         Ok(state
             .archive_sources
             .get(&(agent.clone(), native.to_string(), copy))
@@ -1298,7 +1276,6 @@ impl TranscriptArchive for MemoryStore {
         source: &crate::transcripts::CopySource,
     ) -> Result<(), ArchiveError> {
         let mut state = self.lock();
-        state.check_archive(agent)?;
         let made = state
             .transcripts
             .get(&(agent.clone(), native.to_string()))

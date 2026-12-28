@@ -1,14 +1,9 @@
 //! `JobKind::Agent` on spawn-node v1 (AR-5B stage 1; the contract is
 
-use serde::Deserialize;
-
-use crate::event::EventKind;
-
-use super::agent_events::NodeAgentEventsPush;
-use super::grant::{AgentInputs, Grant, GrantInputs, JobKind};
-use super::json::{self, OrderedMap};
+use super::grant::Grant;
+use super::json;
 use super::spec::NodeSpec;
-use super::{Error, Limit, VERSION};
+use super::{Error, Limit};
 
 /// The gates' capacity pool, which the Go node zeroes when it has no
 pub const SANDBOX_POOL: &str = "gate_sandbox";
@@ -33,9 +28,6 @@ pub const CONTEXT_PACK_VERSION: &str = "1";
 
 /// The `versions` key a Linux node writes once its jail probe passed (a
 pub const AGENT_JAIL: &str = "agent-jail";
-
-/// The `agent.observed` event kind that carries one model call's usage.
-pub const MODEL_USAGE: &str = "model_usage";
 
 /// The capacity pool of `engine` (`agent_claude`), which every agent grant
 pub fn engine_pool(engine: &str) -> String {
@@ -153,103 +145,6 @@ pub fn eligible_for_context(
         Attendance::Attended { node } if node == spec.name => Ok(()),
         Attendance::Attended { node } => Err(Ineligible::AttendedElsewhere(node.to_string())),
     }
-}
-
-/// The lease an agent grant is for, as the ledger gave it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AgentLease<'a> {
-    /// Job identifier.
-    pub job_id: &'a str,
-    /// Lease epoch.
-    pub lease_epoch: u64,
-    /// Attempt counter.
-    pub attempt: u64,
-    /// The node it is for (64 lowercase hex).
-    pub node_id: &'a str,
-    /// When the grant lapses (Unix ms).
-    pub expires_ms: u64,
-}
-
-/// An agent grant for `lease`: `inputs`, `env` (only names of
-pub fn agent_grant(
-    lease: AgentLease<'_>,
-    inputs: AgentInputs,
-    env: OrderedMap<String>,
-    timeout_s: u64,
-) -> Result<Grant, Error> {
-    let cost: OrderedMap<u64> = [(engine_pool(&inputs.engine), 1)].into_iter().collect();
-    let grant = Grant {
-        v: VERSION,
-        job_id: lease.job_id.to_string(),
-        lease_epoch: lease.lease_epoch,
-        node_id: lease.node_id.to_string(),
-        kind: JobKind::Agent,
-        expires_ms: lease.expires_ms,
-        attempt: Some(lease.attempt),
-        cost: Some(cost),
-        timeout_s: Some(timeout_s),
-        inputs: Some(GrantInputs::Agent(inputs)),
-        env: (!env.is_empty()).then_some(env),
-        requires: None,
-        artifact_urls: None,
-    };
-    if read_grant(&grant.to_bytes())? != grant {
-        return Err(Error::Grant("agent grant read back"));
-    }
-    Ok(grant)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Usage {
-    message_id: String,
-    model: String,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_write_tokens: u64,
-    cache_read_tokens: u64,
-}
-
-/// The [`EventKind::ModelUsage`] an `agent.observed` entry of event kind
-pub fn model_usage(kind: &EventKind) -> Result<Option<EventKind>, Error> {
-    let EventKind::AgentObserved {
-        event_kind,
-        observed_at_ms,
-        metadata,
-        ..
-    } = kind
-    else {
-        return Ok(None);
-    };
-    if event_kind != MODEL_USAGE {
-        return Ok(None);
-    }
-    let usage: Usage =
-        serde_json::from_value(metadata.clone()).map_err(|_| Error::Body("model_usage"))?;
-    let at_ms = observed_at_ms.ok_or(Error::Body("model_usage observed_at_ms"))?;
-    if !super::agent_events::valid_bounded_key(&usage.message_id)
-        || !super::agent_events::valid_bounded_key(&usage.model)
-    {
-        return Err(Error::Body("model_usage"));
-    }
-    Ok(Some(EventKind::ModelUsage {
-        message_id: usage.message_id,
-        model: usage.model,
-        at_ms,
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        cache_read_tokens: usage.cache_read_tokens,
-    }))
-}
-
-/// Every model call a pushed batch records ([`model_usage`]), in order.
-pub fn usage_of(push: &NodeAgentEventsPush) -> Result<Vec<EventKind>, Error> {
-    let mut usage = Vec::new();
-    for entry in &push.events {
-        usage.extend(model_usage(&entry.kind)?);
-    }
-    Ok(usage)
 }
 
 /// A grant's bytes read back, as a node that knows every [`JobKind`] does.

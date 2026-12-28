@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
-use spawn_node_proto::codec::EMPTY_SHA256;
+use spawn_node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_node_proto::raw_archive::{ArchiveSecretKey, SRW1_MAGIC, SRW1_SECKEY_PREFIX, open};
 use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use spawn_postgres::{
@@ -517,14 +516,6 @@ pub(super) fn parse_s3_credentials(
         (Some(a), Some(s)) => Ok((a, s)),
         _ => Err("S3 credentials file missing ACCESS_KEY_ID or SECRET_ACCESS_KEY".into()),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in Sha256::digest(bytes) {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

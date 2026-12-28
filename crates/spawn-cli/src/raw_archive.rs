@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rustix::fs::OFlags;
-use sha2::{Digest as _, Sha256};
-use spawn_node_proto::codec::EMPTY_SHA256;
+use spawn_node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_node_proto::raw_archive::{ArchiveSecretKey, SRW1_SECKEY_PREFIX, open};
 use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use spawn_postgres::{RawSessionFilter, RawSessionSegmentRow};
@@ -422,14 +421,6 @@ impl S3Reader {
         }
         Ok(out.stdout)
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

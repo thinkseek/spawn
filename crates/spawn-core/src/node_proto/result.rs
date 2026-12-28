@@ -540,24 +540,11 @@ pub fn build_body(meta_line: &[u8], log: &[u8]) -> Vec<u8> {
 
 /// Splits a result body into its metadata line (without the newline) and
 pub fn split_body(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
-    let meta_cap = Limit::ResultMeta.bytes();
-    let window = &body[..body.len().min(meta_cap + 1)];
-    let Some(newline) = window.iter().position(|&b| b == b'\n') else {
-        return Err(if body.len() > meta_cap {
-            Error::TooLarge {
-                limit: Limit::ResultMeta,
-                size: body.len(),
-            }
-        } else {
-            Error::Body("result has no metadata line")
-        });
-    };
-    let (meta, log) = (&body[..newline], &body[newline + 1..]);
-    if log.len() > Limit::ResultLog.bytes() + Limit::ResultBundle.bytes() {
-        return Err(Error::TooLarge {
-            limit: Limit::ResultLog,
-            size: log.len(),
-        });
-    }
-    Ok((meta, log))
+    super::split_body_with(
+        body,
+        Limit::ResultMeta,
+        Limit::ResultLog.bytes() + Limit::ResultBundle.bytes(),
+        Limit::ResultLog,
+        "result has no metadata line",
+    )
 }

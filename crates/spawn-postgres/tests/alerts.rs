@@ -356,7 +356,7 @@ fn alert_readings_batched_sql_and_stale_source_reds_cleanup_contract() {
             store.alert_failed_commands(0).unwrap()
         )
     );
-    let [p_sources, _, p_reds, p_streaks, _] = store.alert_periodic(0, true).unwrap();
+    let [p_sources, p_reds, p_streaks, _] = store.alert_periodic(true).unwrap();
     assert_eq!(
         (p_sources, p_reds, p_streaks),
         (

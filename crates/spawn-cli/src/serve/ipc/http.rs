@@ -141,7 +141,7 @@ pub(super) fn write_json_error(
     )
 }
 
-pub(super) fn reason_phrase(status: u16) -> &'static str {
+pub(in crate::serve) fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",

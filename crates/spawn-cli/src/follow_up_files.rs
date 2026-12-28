@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use spawn_core::follow_up::{OpenFollowUp, Request};
 use spawn_core::id::SessionId;
 use spawn_core::port::StoreError;
-use spawn_core::redact::{REDACTED, redact};
+use spawn_core::redact::{REDACTED, elided_sk_key_len, redact};
 use spawn_host::agent_files;
 use spawn_host::tree_path::TreePath;
 use spawn_postgres::PostgresStore;
@@ -233,32 +233,11 @@ fn separator_prefixed_match_len(bytes: &[u8]) -> Option<usize> {
                 && bytes.get(20).is_none_or(|n| !n.is_ascii_alphanumeric())
         })
         .then_some(20);
-    elided_sk_len(bytes).or(prefix_len).or(aws_len)
+    elided_sk_key_len(bytes).or(prefix_len).or(aws_len)
 }
 
 fn body_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
-
-fn elided_sk_len(bytes: &[u8]) -> Option<usize> {
-    let rest = bytes.strip_prefix(b"sk-")?;
-    let head = rest.iter().take_while(|b| body_byte(**b)).count();
-    if head != 0 && rest[head - 1] != b'-' {
-        return None;
-    }
-    let after = &rest[head..];
-    let dots = if after.starts_with(b"...") {
-        3
-    } else if after.starts_with("\u{2026}".as_bytes()) {
-        "\u{2026}".len()
-    } else {
-        return None;
-    };
-    let tail = after[dots..]
-        .iter()
-        .take_while(|b| b.is_ascii_graphic() && !b"'\"`,;)]}>".contains(b))
-        .count();
-    (tail >= 4).then_some(3 + head + dots + tail)
 }
 
 fn json_error_detail(error: &serde_json::Error) -> String {

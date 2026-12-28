@@ -646,19 +646,6 @@ impl PostgresStore {
             },
         )
     }
-
-    /// Running automation runs paired with linked mission task states.
-    pub fn running_runs_with_task_state(
-        &self,
-    ) -> Result<Vec<(AutomationRunRecord, Option<String>)>, StoreError> {
-        self.query_vec(
-            "select r.id, r.automation_id, r.mission_id, r.task_id, r.trigger_kind, r.dedup_key, r.slot_label, r.event_source, r.event_id, r.generation, r.auth_epoch, r.status, r.block_reason, r.cost_usd_micros, r.billing, r.deliverable_ref, r.outbound_state, r.decision_needed, r.started_at_ms, r.finished_at_ms, k.state \
-               from spawn_automation_runs r left join mission_tasks k on k.id = r.task_id \
-              where r.status in ('queued', 'running') order by r.id asc",
-            &[],
-            |row| Ok((decode_run_row(row)?, row::get(row, 20)?)),
-        )
-    }
 }
 
 fn insert_admitted_run(
