@@ -1252,8 +1252,10 @@ fn step_grading_rsi(
     let Ok(fr) = crate::grading::system_friction_view_30d(st, &lv.catalog, now_ms) else {
         return "query failed".into();
     };
+    let act = st.grading_activity().unwrap_or_default();
     let ctx = crate::grading::evaluator_report::LiveEvalContext::live(
         &fr,
+        &act,
         now_ms,
         crate::grading::reprobe_interval_ms(),
     );

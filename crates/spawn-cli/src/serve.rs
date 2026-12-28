@@ -4952,8 +4952,9 @@ fn grading() -> Result<Value, String> {
         payload["resource_routing"] = crate::grading::resource_routing::api_resource_routing(
             &catalog, &nodes, &episodes, &prices, now,
         );
-        let ctx =
-            crate::grading::evaluator_report::LiveEvalContext::live(&friction, now, reprobe_ms);
+        let ctx = crate::grading::evaluator_report::LiveEvalContext::live(
+            &friction, &activity, now, reprobe_ms,
+        );
         payload["evaluation"] = crate::grading::evaluator_report::api_evaluation_live(
             &catalog, &nodes, &episodes, &prices, &ctx,
         );

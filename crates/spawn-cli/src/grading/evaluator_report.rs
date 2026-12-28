@@ -33,7 +33,8 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
     let lv = load_live_routing_inputs(&store, false)?;
     let now = super::now_ms();
     let fr = super::system_friction_view_30d(&store, &lv.catalog, now)?;
-    let ctx = LiveEvalContext::live(&fr, now, super::reprobe_interval_ms());
+    let act = store.grading_activity().unwrap_or_default();
+    let ctx = LiveEvalContext::live(&fr, &act, now, super::reprobe_interval_ms());
     let r = api_evaluation_live(&lv.catalog, &lv.nodes, &lv.episodes, &lv.prices, &ctx);
     if flags.switch("json") {
         super::print(&r);
@@ -59,15 +60,22 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
 
 pub(crate) struct LiveEvalContext<'a> {
     pub(crate) friction: &'a SystemFrictionView,
+    pub(crate) activity: &'a [spawn_core::grading::PresetActivity],
     pub(crate) now_ms: i64,
     pub(crate) classifier_status: Option<Value>,
     pub(crate) reprobe_interval_secs: Option<u64>,
 }
 
 impl<'a> LiveEvalContext<'a> {
-    pub(crate) fn live(friction: &'a SystemFrictionView, now_ms: i64, reprobe_ms: i64) -> Self {
+    pub(crate) fn live(
+        friction: &'a SystemFrictionView,
+        activity: &'a [spawn_core::grading::PresetActivity],
+        now_ms: i64,
+        reprobe_ms: i64,
+    ) -> Self {
         Self {
             friction,
+            activity,
             now_ms,
             classifier_status: Some(super::semantic_classifier::status_snapshot()),
             reprobe_interval_secs: super::reprobe_interval_secs_opt(reprobe_ms),
@@ -108,21 +116,13 @@ pub(crate) fn api_evaluation_live(
             .or_default()
             .push(flat);
     }
-    let board = build_leaderboard(catalog, &by_preset, &by_preset_diff);
+    let board = build_leaderboard(catalog, &by_preset, &by_preset_diff, ctx);
     let matrix = build_scenario_matrix(catalog, nodes, episodes, prices, now_ms);
     let score = build_system_score(&board, &matrix);
     let attribution = build_loss_attribution(catalog, episodes, friction, now_ms);
     let (drift, _) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
     let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
-    let mut diags = build_rsi_diagnostics(
-        &board,
-        &matrix,
-        &score,
-        &attribution,
-        friction,
-        &drift,
-        reprobe_secs,
-    );
+    let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, ctx, &drift);
     super::drift_matrix::append_drift_and_harness_diagnostics(&mut diags, &drift, &mh_matrix);
     let mut out = json!({
         "router_name": "EffectFirstRouter", "system_score": score, "loss_attribution": attribution,
@@ -147,10 +147,39 @@ fn fit_tag(p: &GradedPreset, s: &PeerTaskStats, clean: u32, p80: u64) -> &'stati
     }
 }
 
+fn is_canary_due(p: &GradedPreset, tier_suff: bool, ctx: &LiveEvalContext<'_>) -> bool {
+    let Some(secs) = ctx.reprobe_interval_secs else {
+        return false;
+    };
+    let Some(g) = p.routing_grade() else {
+        return false;
+    };
+    if !p.state.is_routable()
+        || p.is_cooling_at(ctx.now_ms)
+        || !matches!(g, SkillGrade::L1 | SkillGrade::L2)
+        || tier_suff
+    {
+        return false;
+    }
+    let last = ctx
+        .activity
+        .iter()
+        .filter(|a| a.preset_id == p.preset_id && a.difficulty == g.difficulty())
+        .map(|a| a.last_assigned_ms)
+        .max()
+        .unwrap_or(i64::MIN)
+        .max(p.window_start_ms);
+    let interval_ms = i64::try_from(secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    ctx.now_ms.saturating_sub(last) >= interval_ms
+}
+
 fn build_leaderboard(
     catalog: &[GradedPreset],
     by_preset: &BTreeMap<String, Vec<PeerTaskObservation>>,
     by_preset_diff: &BTreeMap<String, BTreeMap<TaskDifficulty, Vec<PeerTaskObservation>>>,
+    ctx: &LiveEvalContext<'_>,
 ) -> Vec<Value> {
     let mut rows: Vec<_> = catalog
         .iter()
@@ -160,11 +189,15 @@ fn build_leaderboard(
                 .and_then(|v| aggregate_peer_evidence(v).into_values().next())
                 .unwrap_or_default();
             let mut by_diff = serde_json::Map::new();
+            let mut tier_suff = false;
             if let Some(tiers) = by_preset_diff.get(&p.preset_id) {
                 for (d, obs) in tiers {
                     if let Some(ds) = aggregate_peer_evidence(obs).into_values().next()
                         && ds.judged_samples > 0
                     {
+                        if Some(d.required_grade()) == p.routing_grade() && ds.is_sufficient() {
+                            tier_suff = true;
+                        }
                         by_diff.insert(
                             d.as_str().to_string(),
                             json!({
@@ -203,6 +236,7 @@ fn build_leaderboard(
                 "median_verify_secs": (s.judged_samples > 0).then_some(s.avg_verify_secs),
                 "infra_fault_samples": s.infra_fault_samples,
                 "evidence_sufficient": s.is_sufficient(),
+                "canary_due": is_canary_due(p, tier_suff, ctx),
                 "recommended_fit": fit_tag(p, &s, clean, p80),
                 "by_difficulty": by_diff,
             });
@@ -303,23 +337,28 @@ fn build_loss_attribution(
     let floor = super::friction_since_ms(catalog)
         .unwrap_or(0)
         .max(now_ms.saturating_sub(30 * super::drift_matrix::DAY_MS));
+    let cut_24h = now_ms.saturating_sub(super::drift_matrix::DAY_MS);
     let (mut rm, mut mc, mut hc) = (0u64, 0u64, 0u64);
+    let (mut rm24, mut mc24, mut hc24) = (0u64, 0u64, 0u64);
     for ep in episodes {
-        if ep.outcome == EpisodeOutcome::InFlight
-            || ep.closed_at_ms.unwrap_or(ep.updated_at_ms) < floor
-        {
+        let closed = ep.closed_at_ms.unwrap_or(ep.updated_at_ms);
+        if ep.outcome == EpisodeOutcome::InFlight || closed < floor {
             continue;
         }
+        let recent = u64::from(closed >= cut_24h);
         let stepped = ep.first_preset_id != ep.preset_id
             && ep.first_preset_id.is_some()
             && ep.preset_id.is_some()
             && ep.quality_rejections > 0;
         if stepped {
             rm += 1;
+            rm24 += recent;
         } else if ep.outcome == EpisodeOutcome::Aborted && ep.reports == 0 {
             hc += 1;
+            hc24 += recent;
         } else if ep.outcome == EpisodeOutcome::OverBudget || ep.quality_rejections > 0 {
             mc += 1;
+            mc24 += recent;
         }
     }
     let f = &friction.summary;
@@ -337,7 +376,7 @@ fn build_loss_attribution(
     .max_by_key(|(_, n)| *n)
     .filter(|(_, n)| *n > 0)
     .map_or("none", |(k, _)| k);
-    let mut obj = json!({"router_misclassification": rm, "model_capability_or_speed": mc, "harness_compat": hc, "system_friction": f.incidents, "system_friction_tasks": f.affected_tasks, "window_since_ms": floor, "primary_bottleneck": primary});
+    let mut obj = json!({"router_misclassification": rm, "router_misclassification_24h": rm24, "model_capability_or_speed": mc, "model_capability_or_speed_24h": mc24, "harness_compat": hc, "harness_compat_24h": hc24, "system_friction": f.incidents, "system_friction_tasks": f.affected_tasks, "window_since_ms": floor, "primary_bottleneck": primary});
     if let Some(rec) = &friction.recency {
         obj["system_friction_24h"] = json!(rec.incidents_24h);
         obj["system_friction_tasks_24h"] = json!(rec.affected_tasks_24h);
@@ -455,11 +494,12 @@ fn append_sla_breach_diags(out: &mut Vec<Value>, rows: &[Value], cells: &[Value]
         });
         let g = sel_grade.map_or("higher", SkillGrade::as_str);
         let route_cmd = format!("spawn grade route --difficulty {d} --urgency interactive --json");
-        let (bucket, finding, action, cmd) = match (over, has_emp_tier, qv > exec) {
+        let gate_over = exec <= sla && exec.saturating_add(qv) > sla;
+        let (bucket, finding, action, cmd) = match (over, has_emp_tier, qv > exec || gate_over) {
             (true, false, _) => (
                 "router_misclassification",
                 format!(
-                    "{d} interactive fell back to {g} preset {sel} ({secs}s > {sla}s): no empirical {d} peer"
+                    "{d} interactive fell back to {g} preset {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s): no empirical {d} peer"
                 ),
                 format!("Collect >=5 empirical samples on faster {d} presets via async canary"),
                 "spawn grade status --json".into(),
@@ -467,20 +507,24 @@ fn append_sla_breach_diags(out: &mut Vec<Value>, rows: &[Value], cells: &[Value]
             (_, _, true) => (
                 "system_friction",
                 format!(
-                    "{d} interactive -> {sel} ({secs}s > {sla}s; exec {exec}s, queue+verify {qv}s)"
+                    "{d} interactive -> {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s)"
                 ),
-                "Reduce queue wait and gate verification latency before changing models".into(),
+                "Exec is within SLA; reduce queue wait and gate verification latency before changing models".into(),
                 "spawn scorecard --json".into(),
             ),
             (true, true, false) => (
                 "model_capability_or_speed",
-                format!("{d} interactive chose {g} preset {sel} ({secs}s > {sla}s) over {d} peers"),
+                format!(
+                    "{d} interactive chose {g} preset {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s) over {d} peers"
+                ),
                 format!("Improve {d} peer CleanPass or reduce {sel} latency for interactive SLA"),
                 route_cmd,
             ),
             (false, _, false) => (
                 "model_capability_or_speed",
-                format!("{d} interactive -> {sel} ({secs}s > {sla}s)"),
+                format!(
+                    "{d} interactive -> {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s)"
+                ),
                 "Restrict to async-only, switch harness, or disable preset".into(),
                 route_cmd,
             ),
@@ -501,24 +545,40 @@ fn build_rsi_diagnostics(
     cells: &[Value],
     score: &Value,
     attr: &Value,
-    friction: &SystemFrictionView,
+    ctx: &LiveEvalContext<'_>,
     drift: &[Value],
-    reprobe_interval_secs: Option<u64>,
 ) -> Vec<Value> {
+    let (friction, reprobe_interval_secs) = (ctx.friction, ctx.reprobe_interval_secs);
     let mut out = Vec::new();
     append_model_health_diags(&mut out, rows, drift);
     let rm = attr["router_misclassification"].as_u64().unwrap_or(0);
     if rm >= 2 {
-        push_diag(
+        let rm24 = attr["router_misclassification_24h"].as_u64().unwrap_or(rm);
+        let sev = if rm24 == 0 { "info" } else { "high" };
+        let act = ctx
+            .classifier_status
+            .as_ref()
+            .filter(|cs| cs["effective_method"] == "llm-two-axis")
+            .map_or_else(
+                || "Enable llm-two-axis or refresh active pool evidence".into(),
+                |cs| {
+                    format!(
+                        "llm-two-axis is active ({}); review historical step-up tasks or calibrate tier thresholds",
+                        cs["primary_model"].as_str().unwrap_or("configured")
+                    )
+                },
+            );
+        push_diag_with_action(
             &mut out,
             [
                 "router:misclassification",
-                "high",
+                sev,
                 "router_misclassification",
                 "SemanticAxisClassifier",
             ],
             10,
-            &format!("{rm} step-up rework(s) from under-tiered routing"),
+            &format!("{rm} step-up rework(s) from under-tiered routing ({rm24} in 24h)"),
+            &act,
             "spawn grade route --llm-classify --brief <text> --json",
         );
     }
