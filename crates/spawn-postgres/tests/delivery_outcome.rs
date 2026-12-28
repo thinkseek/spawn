@@ -1185,3 +1185,45 @@ fn delivery_outcome_routes_note_infra_and_omitted_quality_remote_refusal_out_of_
         assert_events_conserved(&f["events"]);
     }
 }
+
+#[test]
+fn delivery_outcome_keeps_omitted_quality_and_by_review_in_quality() {
+    let (store, schema) = store("obs_omitted_fields");
+    let mut client = admin(&schema);
+    let t0 = 1_797_300_000_000_i64;
+    let m = store
+        .mission_add("Omitted review fields mission", &json!([]), "owner")
+        .unwrap();
+    let t_human_omitted = assign_task(&store, &mut client, m, "omitted quality and by", Some(1));
+    set_task_created(&mut client, t_human_omitted, t0 + 1_000);
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.delivered", "id": t_human_omitted, "command_id": 1}),
+        t0 + 2_000,
+    );
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_human_omitted, "accepted": false, "revision": 0, "note": "fix logic"}),
+        t0 + 3_000,
+    );
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.cancelled", "id": t_human_omitted, "by": "human"}),
+        t0 + 4_000,
+    );
+
+    let reader = login_store(&schema, "spawn_reader");
+    let facts = reader
+        .delivery_outcome_tasks(t0, t0 + 86_400_000, Some(m))
+        .unwrap();
+    assert_eq!(facts.len(), 1);
+    let f = &facts[0];
+    assert_eq!(
+        f["outcome"],
+        json!({"outcome": "failed", "reason": "quality_rejected"})
+    );
+    assert_eq!(f["events"]["agent_quality"]["review_rejected_quality"], 1);
+    assert_eq!(f["events"]["drift_and_stall"]["review_schema_reject"], 0);
+    assert_wall_conserved(&f["wall_clock_ms"]);
+    assert_events_conserved(&f["events"]);
+}
