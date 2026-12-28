@@ -332,7 +332,7 @@ impl GitBorderAdapter {
         } else {
             self.existing_commits(mirror_dir, &plan.expected_commits)?
         };
-        let marks_path = temp_marks_path();
+        let (marks_path, _marks_guard) = temp_marks()?;
         let run_id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_prefix = format!("refs/d6-stage/run-{}-{run_id}", std::process::id());
         let mut run = ExportRun {
@@ -349,7 +349,6 @@ impl GitBorderAdapter {
         };
 
         let run_res = run.execute(&existing);
-        let _ = fs::remove_file(&marks_path);
         if let Err(err) = run_res {
             self.cleanup_stage_prefix(mirror_dir, &stage_prefix);
             return Err(err);
@@ -1908,9 +1907,39 @@ fn format_fast_import_path(bytes: &[u8]) -> String {
     out
 }
 
-fn temp_marks_path() -> PathBuf {
-    let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("spawn-d6-marks-{}-{n}.marks", std::process::id()))
+struct TempMarksGuard {
+    dir: PathBuf,
+}
+
+impl Drop for TempMarksGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn temp_marks() -> Result<(PathBuf, TempMarksGuard), D6StoreError> {
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("spawn-d6-marks-{}-{n}", std::process::id()));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let file = dir.join("marks");
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&file)?;
+                return Ok((file, TempMarksGuard { dir }));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(D6StoreError::InvalidInput(
+        "could not create a private fast-import marks directory".to_string(),
+    ))
 }
 
 fn parse_marks_file(path: &Path) -> Result<HashMap<usize, GitOid>, D6StoreError> {
@@ -2303,5 +2332,17 @@ mod tests {
             })
             .expect("spawn 2 MiB test thread");
         handle.join().expect("2 MiB stack thread panicked");
+    }
+
+    #[test]
+    fn fast_import_marks_live_in_private_temp_dir() {
+        use std::os::unix::fs::MetadataExt as _;
+        let (file, guard) = temp_marks().unwrap();
+        let dir = file.parent().unwrap().to_path_buf();
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert!(file.is_file());
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        drop(guard);
+        assert!(!dir.exists());
     }
 }

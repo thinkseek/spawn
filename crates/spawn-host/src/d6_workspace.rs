@@ -14,7 +14,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -190,30 +190,7 @@ impl L1TmpfsPolicy {
     }
 }
 
-/// Reason an L1 workspace requires flush into CAS Merkle + [`RefLedger`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum L1FlushReason {
-    /// Workspace `used_bytes / quota_bytes` reached `flush_threshold_pct` (default `80%`).
-    UsageThreshold {
-        /// Measured L1 directory bytes.
-        used_bytes: u64,
-        /// Assigned L1 workspace quota in bytes.
-        quota_bytes: u64,
-        /// Integer percentage used.
-        usage_pct: u8,
-        /// Configured trigger percentage.
-        threshold_pct: u8,
-    },
-    /// Elapsed wall-clock time since `last_flush_ms` reached `flush_interval_ms` (default `60s`).
-    IntervalElapsed {
-        /// Elapsed milliseconds since last flush.
-        elapsed_ms: i64,
-        /// Configured interval in milliseconds.
-        interval_ms: i64,
-    },
-}
-
-/// Per-branch L1 `tmpfs` byte & flush accounting state.
+/// Per-branch L1 `tmpfs` byte accounting state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L1WorkspaceAccounting {
     /// Mounted branch name.
@@ -222,61 +199,16 @@ pub struct L1WorkspaceAccounting {
     pub workspace_dir: PathBuf,
     /// Per-workspace quota in bytes.
     pub quota_bytes: u64,
-    /// Bytes reserved/present right after mount or most recent clean flush.
+    /// Bytes reserved/present right after mount.
     pub baseline_bytes: u64,
     /// Latest measured/tracked L1 byte usage.
     pub used_bytes: u64,
     /// Excess dirty bytes accumulated above `baseline_bytes`.
     pub dirty_bytes: u64,
-    /// Timestamp (ms) of mount or last flush.
+    /// Timestamp (ms) of mount.
     pub last_flush_ms: i64,
-    /// Cumulative L1 flushes completed on this mount.
+    /// Cumulative L1 flushes recorded on this mount.
     pub flush_count: u64,
-}
-
-impl L1WorkspaceAccounting {
-    /// Integer usage percentage relative to `quota_bytes` (`0..=100`).
-    pub fn usage_pct(&self) -> u8 {
-        if self.quota_bytes == 0 {
-            return 100;
-        }
-        let pct = (u128::from(self.used_bytes).saturating_mul(100)) / u128::from(self.quota_bytes);
-        u8::try_from(pct.min(100)).unwrap_or(100)
-    }
-
-    /// Evaluate whether pressure threshold or interval requires flushing dirty state to CAS + `RefLedger`.
-    pub fn needs_flush(&self, now_ms: i64, policy: &L1TmpfsPolicy) -> Option<L1FlushReason> {
-        let threshold_pct = policy.flush_threshold_pct.clamp(1, 100);
-        if exceeds_threshold_pct(self.used_bytes, self.quota_bytes, threshold_pct) {
-            return Some(L1FlushReason::UsageThreshold {
-                used_bytes: self.used_bytes,
-                quota_bytes: self.quota_bytes,
-                usage_pct: self.usage_pct(),
-                threshold_pct,
-            });
-        }
-        let elapsed_ms = now_ms.saturating_sub(self.last_flush_ms);
-        if policy.flush_interval_ms > 0 && elapsed_ms >= policy.flush_interval_ms {
-            return Some(L1FlushReason::IntervalElapsed {
-                elapsed_ms,
-                interval_ms: policy.flush_interval_ms,
-            });
-        }
-        None
-    }
-}
-
-/// Result returned by [`D6Workspace::flush_l1_workspace`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct L1FlushOutcome {
-    /// CAS Merkle + [`RefLedger`] commit created (or `Commit::Unchanged` if already clean).
-    pub commit: Commit,
-    /// Trigger reason that initiated the flush.
-    pub reason: L1FlushReason,
-    /// Bytes freed from L1 `tmpfs` (`> 0` when workspace was demoted to disk on pressure).
-    pub reclaimed_bytes: u64,
-    /// New on-disk [`WorkspaceId`] when `UsageThreshold` demoted the workspace off `tmpfs`.
-    pub demoted_to_disk: Option<WorkspaceId>,
 }
 
 #[derive(Default)]
@@ -1495,84 +1427,6 @@ impl<L: RefLedger> D6Workspace<L> {
         Ok(())
     }
 
-    /// Refresh L1 usage accounting and report whether flush is required.
-    pub fn l1_needs_flush(
-        &self,
-        workspace: &WorkspaceId,
-    ) -> Result<Option<L1FlushReason>, WorkspaceError> {
-        let Some(policy) = &self.l1_policy else {
-            return Ok(None);
-        };
-        let directory = self.checked_path(workspace)?;
-        if !self.is_l1_dir(&directory) {
-            return Ok(None);
-        }
-        let measured = measure_dir_bytes(&directory)?;
-        let now_ms = now_ms();
-        let mut guard = lock_unpoison(&self.l1_state);
-        let Some(entry) = guard.active.get_mut(workspace.sandbox()) else {
-            return Ok(None);
-        };
-        entry.used_bytes = measured;
-        entry.dirty_bytes = measured.saturating_sub(entry.baseline_bytes);
-        Ok(entry.needs_flush(now_ms, policy))
-    }
-
-    /// Flush dirty state of an L1-mounted `workspace` into CAS + [`RefLedger`] and reclaim L1 space.
-    pub fn flush_l1_workspace(
-        &self,
-        workspace: &WorkspaceId,
-        message: &str,
-        reason: L1FlushReason,
-    ) -> Result<L1FlushOutcome, WorkspaceError>
-    where
-        L: Send + Sync,
-    {
-        let policy = self
-            .l1_policy
-            .as_ref()
-            .ok_or_else(|| unavail("L1 tmpfs policy is not configured"))?;
-        let branch = workspace.sandbox();
-        let directory = self.checked_path(workspace)?;
-        if !self.is_l1_dir(&directory) {
-            return Err(unavail(format!(
-                "workspace {} is not mounted on L1 tmpfs",
-                directory.display()
-            )));
-        }
-        let commit = self.checkpoint(workspace, message)?;
-        let used_after = measure_dir_bytes(&directory)?;
-        let demote = matches!(reason, L1FlushReason::UsageThreshold { .. })
-            || exceeds_threshold_pct(
-                used_after,
-                policy.workspace_quota_bytes(),
-                policy.flush_threshold_pct.clamp(1, 100),
-            );
-        if demote {
-            let disk_ws = self.demote_l1_dir_to_disk(branch, &directory)?;
-            return Ok(L1FlushOutcome {
-                commit,
-                reason,
-                reclaimed_bytes: used_after,
-                demoted_to_disk: Some(disk_ws),
-            });
-        }
-        let now_ms = now_ms();
-        if let Some(entry) = lock_unpoison(&self.l1_state).active.get_mut(branch) {
-            entry.baseline_bytes = used_after;
-            entry.used_bytes = used_after;
-            entry.dirty_bytes = 0;
-            entry.last_flush_ms = now_ms;
-            entry.flush_count = entry.flush_count.saturating_add(1);
-        }
-        Ok(L1FlushOutcome {
-            commit,
-            reason,
-            reclaimed_bytes: 0,
-            demoted_to_disk: None,
-        })
-    }
-
     /// Discard a branch's local mounted workspace directory and sidecar state under its lock.
     pub fn discard(&self, workspace: &WorkspaceId) -> Result<(), WorkspaceError> {
         let branch = workspace.sandbox();
@@ -1760,7 +1614,7 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
 
     fn canonical(&self, workspace: &WorkspaceId) -> WorkspaceId {
         let directory = Path::new(workspace.path());
-        if directory.starts_with(&self.root)
+        if normalized_strict_descendant(&self.root, directory)
             || self
                 .l1_branch_dir_if_matches(workspace.sandbox(), directory)
                 .is_some()
@@ -1768,6 +1622,7 @@ impl<L: RefLedger + Send + Sync> WorkspaceStore for D6Workspace<L> {
             return workspace.clone();
         }
         legacy_workspace(&self.root, workspace.sandbox(), directory)
+            .filter(|dir| normalized_strict_descendant(&self.root, dir))
             .and_then(|dir| {
                 WorkspaceId::new(format!("{}:{}", workspace.sandbox(), dir.display())).ok()
             })
@@ -2022,18 +1877,22 @@ impl<L: RefLedger> D6Workspace<L> {
 
     fn checked_path(&self, workspace: &WorkspaceId) -> Result<PathBuf, WorkspaceError> {
         let dir = PathBuf::from(workspace.path());
-        if dir.starts_with(&self.root) {
+        if let Some(found) = self.l1_branch_dir_if_matches(workspace.sandbox(), &dir) {
+            return Ok(found);
+        }
+        if normalized_strict_descendant(&self.root, &dir) {
             return Ok(dir);
         }
-        self.l1_branch_dir_if_matches(workspace.sandbox(), &dir)
-            .or_else(|| legacy_workspace(&self.root, workspace.sandbox(), &dir))
-            .ok_or_else(|| {
-                unavail(format!(
-                    "workspace {} is outside {}",
-                    dir.display(),
-                    self.root.display()
-                ))
-            })
+        if let Some(found) = legacy_workspace(&self.root, workspace.sandbox(), &dir)
+            && normalized_strict_descendant(&self.root, &found)
+        {
+            return Ok(found);
+        }
+        Err(unavail(format!(
+            "workspace {} is outside {} or not a normalized descendant",
+            dir.display(),
+            self.root.display()
+        )))
     }
 
     fn require_branch_snapshot(&self, branch: &str) -> Result<LedgerSnapshot, WorkspaceError> {
@@ -2175,6 +2034,14 @@ impl<L: RefLedger> D6Workspace<L> {
         Ok(())
     }
 
+    fn staging_tag(branch: &str) -> String {
+        let mut tag = String::with_capacity(branch.len() * 2);
+        for byte in branch.as_bytes() {
+            let _ = write!(tag, "{byte:02x}");
+        }
+        tag
+    }
+
     fn staging_path_in(
         base_root: &Path,
         branch: &str,
@@ -2182,25 +2049,54 @@ impl<L: RefLedger> D6Workspace<L> {
     ) -> Result<PathBuf, WorkspaceError> {
         let staging = base_root.join(D6_META_DIR).join(MOUNT_SUBDIR);
         fs::create_dir_all(&staging).io("create", &staging)?;
-        let prefix = format!("{branch}.");
-        let ours = format!("{branch}.{}.", std::process::id());
-        if let Ok(entries) = fs::read_dir(&staging) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(&prefix) && !name.starts_with(&ours) {
-                    let _ = if entry.file_type().is_ok_and(|k| k.is_dir()) {
-                        fs::remove_dir_all(entry.path())
-                    } else {
-                        fs::remove_file(entry.path())
-                    };
-                }
-            }
-        }
         Ok(staging.join(format!(
-            "{ours}{what}.{}",
+            "{}.{}.{}.{}",
+            Self::staging_tag(branch),
+            std::process::id(),
+            what,
             D6_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
         )))
+    }
+
+    /// Remove only staging entries proven stale (dead owner pid) for `branch`, keeping `.replaced`
+    /// crash backups and other branches' (including prefix-related names) entries untouched.
+    fn sweep_stale_staging(base_root: &Path, branch: &str) {
+        let staging = base_root.join(D6_META_DIR).join(MOUNT_SUBDIR);
+        let tag = Self::staging_tag(branch);
+        let Ok(entries) = fs::read_dir(&staging) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let mut parts = name.split('.');
+            let (Some(entry_tag), Some(pid), Some(what), Some(_seq), None) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            if entry_tag != tag || what == "replaced" {
+                continue;
+            }
+            let Ok(pid) = pid.parse::<u32>() else {
+                continue;
+            };
+            if pid == std::process::id() || pid_is_alive(pid) {
+                continue;
+            }
+            let path = entry.path();
+            let _ = if entry.file_type().is_ok_and(|k| k.is_dir()) {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            };
+        }
     }
 
     fn install_staged_mount_in(
@@ -2212,6 +2108,7 @@ impl<L: RefLedger> D6Workspace<L> {
         ready: &dyn Fn() -> Result<(), String>,
     ) -> Result<WorkspaceId, WorkspaceError> {
         let _lock = self.lock_branch(branch)?;
+        Self::sweep_stale_staging(base_root, branch);
         ready().map_err(|why| refused(MOUNT_CANCELLED, why))?;
         let current = self.require_branch_snapshot(branch)?;
         if &current.id != expected_head {
@@ -2559,37 +2456,51 @@ impl<L: RefLedger> D6Workspace<L> {
             conflict_paths.dedup();
             let marked = is_pure_content_conflicts(&report.conflicts);
             if marked {
-                self.invalidate_stat_cache(&branch, Some(&directory));
-                apply_two_tree_update(&self.store, &directory, &head.tree, &report.tree)?;
-                if let Err(err) = write_nul_paths(
-                    &self.meta_path(".merge", &branch),
-                    format!("{PENDING_TAG}\0{}\0{}\0", main_snap.id, head.id),
-                    conflict_paths.iter(),
-                ) {
-                    let _ =
-                        apply_two_tree_update(&self.store, &directory, &report.tree, &head.tree);
-                    return Err(err);
-                }
+                let merge_meta = self.meta_path(".merge", &branch);
+                let header = format!("{PENDING_TAG}\0{}\0{}\0", main_snap.id, head.id);
+                let run_id = write_run_id();
+                apply_two_tree_update_as(
+                    &self.store,
+                    &directory,
+                    &head.tree,
+                    &report.tree,
+                    &run_id,
+                    || {
+                        write_nul_paths(&merge_meta, header.clone(), conflict_paths.iter())?;
+                        self.invalidate_stat_cache(&branch, Some(&directory));
+                        Ok(())
+                    },
+                )?;
                 self.clear_meta(".main-copies", &branch);
             } else {
-                let copied = self.materialize_main_copies(
+                let copied = self.main_copy_paths(&main_snap.tree, &conflict_paths)?;
+                self.record_main_copies(&branch, &main_snap.id, &copied)?;
+                self.materialize_main_copies(
                     &directory,
                     &main_snap.tree,
                     &conflict_paths,
                     "copy main",
                 )?;
-                self.record_main_copies(&branch, &main_snap.id, &copied)?;
             }
             return Ok(BaseMerge::Conflicted {
                 files: shown_paths(&conflict_paths),
                 marked,
             });
         }
-        self.invalidate_stat_cache(&branch, Some(&directory));
-        let changed_files =
-            apply_two_tree_update(&self.store, &directory, &head.tree, &report.tree)?;
         let now_ms = commit_now_ms();
         let built = self.build_clean_merge_v2(&branch, &head, &main_snap, &report.tree, now_ms)?;
+        let run_id = write_run_id();
+        let changed_files = apply_two_tree_update_as(
+            &self.store,
+            &directory,
+            &head.tree,
+            &report.tree,
+            &run_id,
+            || {
+                self.invalidate_stat_cache(&branch, Some(&directory));
+                Ok(())
+            },
+        )?;
         if let Err(err) = self.commit_snapshot_cas(
             &branch,
             &head.id,
@@ -2642,12 +2553,6 @@ impl<L: RefLedger> D6Workspace<L> {
             }
             return Ok(SetAside::Unchanged);
         }
-        let files = if mounted {
-            self.invalidate_stat_cache(branch, Some(&directory));
-            apply_two_tree_update(&self.store, &directory, &head.tree, &start_snap.tree)?
-        } else {
-            self.diff_tree_paths(&head.tree, &start_snap.tree)?
-        };
         let now_ms = commit_now_ms();
         let commit = CommitV2 {
             tree: start_snap.tree.clone(),
@@ -2670,6 +2575,22 @@ impl<L: RefLedger> D6Workspace<L> {
             .store
             .project_commit_object_oid(&CommitObject::V2(commit.clone()), &[head.git_oid])
             .ws()?;
+        let files = if mounted {
+            let run_id = write_run_id();
+            apply_two_tree_update_as(
+                &self.store,
+                &directory,
+                &head.tree,
+                &start_snap.tree,
+                &run_id,
+                || {
+                    self.invalidate_stat_cache(branch, Some(&directory));
+                    Ok(())
+                },
+            )?
+        } else {
+            self.diff_tree_paths(&head.tree, &start_snap.tree)?
+        };
         if let Err(err) = self.commit_snapshot_cas(
             branch,
             &head.id,
@@ -3319,6 +3240,22 @@ impl<L: RefLedger> D6Workspace<L> {
         Some((main, fields.map(TreePath::from_bytes).collect()))
     }
 
+    fn main_copy_paths<'a>(
+        &self,
+        main_tree: &Digest,
+        files: &'a [TreePath],
+    ) -> Result<Vec<&'a TreePath>, WorkspaceError> {
+        let flat = self.store.flatten_tree(main_tree).ws()?;
+        Ok(files
+            .iter()
+            .filter(|file| {
+                flat.get(file.as_bytes()).is_some_and(|entry| {
+                    matches!(entry.kind, TreeEntryKind::File | TreeEntryKind::Executable)
+                })
+            })
+            .collect())
+    }
+
     fn materialize_main_copies<'a>(
         &self,
         directory: &Path,
@@ -3642,27 +3579,6 @@ impl<L: RefLedger> D6Workspace<L> {
         lock_unpoison(&self.l1_state).active.remove(branch);
     }
 
-    fn demote_l1_dir_to_disk(
-        &self,
-        branch: &str,
-        l1_dir: &Path,
-    ) -> Result<WorkspaceId, WorkspaceError> {
-        let _lock = self.lock_branch(branch)?;
-        let disk_dir = self.root.join(branch);
-        let disk_staged = Self::staging_path_in(&self.root, branch, "demote")?;
-        if let Err(err) = clone_layer_to_writable(l1_dir, &disk_staged)
-            .and_then(|()| Self::replace_workspace_in(&self.root, branch, &disk_staged, &disk_dir))
-        {
-            let _ = fs::remove_dir_all(&disk_staged);
-            return Err(err);
-        }
-        Self::remove_workspace_tree(l1_dir, "reclaim l1")?;
-        self.invalidate_stat_cache(branch, Some(l1_dir));
-        self.release_l1_branch(branch);
-        WorkspaceId::new(format!("{branch}:{}", disk_dir.display()))
-            .map_err(|e| unavail(e.to_string()))
-    }
-
     fn estimate_tree_bytes(&self, tree: &Digest) -> Result<u64, WorkspaceError> {
         let map = self.flatten_tree_cached(tree)?;
         Ok(map.values().fold(0_u64, |acc, e| {
@@ -3983,34 +3899,84 @@ fn mkdir_755(path: &Path) -> Result<(), WorkspaceError> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).io("chmod", path)
 }
 
-fn exceeds_threshold_pct(used: u64, quota: u64, threshold_pct: u8) -> bool {
-    quota > 0
-        && u128::from(used).saturating_mul(100)
-            >= u128::from(quota).saturating_mul(u128::from(threshold_pct))
+fn normalized_strict_descendant(root: &Path, directory: &Path) -> bool {
+    let raw = directory.as_os_str().as_bytes();
+    let clean = raw
+        .strip_prefix(b"/")
+        .unwrap_or(raw)
+        .split(|&b| b == b'/')
+        .all(|seg| !seg.is_empty() && seg != b"." && seg != b"..");
+    clean
+        && directory != root
+        && directory.starts_with(root)
+        && !directory
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    let procfs = Path::new("/proc");
+    if procfs.is_dir() {
+        procfs.join(pid.to_string()).exists()
+    } else {
+        true
+    }
+}
+
+fn atomic_temp_path(path: &Path, seq: u64) -> Result<PathBuf, WorkspaceError> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(unavail(format!(
+            "write {}: no parent/file name",
+            path.display()
+        )));
+    };
+    let mut tmp_name = name.to_os_string();
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    Ok(parent.join(tmp_name))
 }
 
 fn atomic_write_bytes(path: &Path, payload: &[u8], sync: bool) -> Result<(), WorkspaceError> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).io("create", parent)?;
     }
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        D6_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = if sync {
-        fs::File::create(&tmp).and_then(|mut f| {
-            io::Write::write_all(&mut f, payload)?;
-            f.sync_all()
-        })
-    } else {
-        fs::write(&tmp, payload)
-    };
-    if let Err(err) = written.and_then(|()| fs::rename(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(io_err("write", path, &err));
+    let mut last_exists = None;
+    for _ in 0..16 {
+        let tmp = atomic_temp_path(path, D6_STAGE_SEQ.fetch_add(1, Ordering::Relaxed))?;
+        let file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_exists = Some(err);
+                continue;
+            }
+            Err(err) => return Err(io_err("write", path, &err)),
+        };
+        let written = (|| -> io::Result<()> {
+            let mut file = file;
+            io::Write::write_all(&mut file, payload)?;
+            if sync {
+                file.sync_all()?;
+            }
+            Ok(())
+        })()
+        .and_then(|()| fs::rename(&tmp, path));
+        if let Err(err) = written {
+            let _ = fs::remove_file(&tmp);
+            return Err(io_err("write", path, &err));
+        }
+        return Ok(());
     }
-    Ok(())
+    Err(io_err(
+        "write",
+        path,
+        &last_exists.unwrap_or_else(|| io::Error::other("temporary name exhausted")),
+    ))
 }
 
 fn probe_host_memory(tmpfs_root: &Path) -> Option<(u64, u64, Option<u64>)> {
@@ -4312,6 +4278,7 @@ fn apply_two_tree_update_as(
         }
     }
     before_mutate()?;
+    sweep_write_temps(directory, &diff_paths);
     for (path, f_opt, t_opt) in &diff_paths {
         if let Some(removed) = f_opt
             && t_opt.is_none()
@@ -4338,6 +4305,39 @@ fn apply_two_tree_update_as(
         }
     }
     Ok(diff_paths.into_iter().map(|(p, _, _)| p.shown()).collect())
+}
+
+fn sweep_write_temps(
+    directory: &Path,
+    diff_paths: &[(TreePath, Option<TreeEntry>, Option<TreeEntry>)],
+) {
+    let mut seen = BTreeSet::new();
+    for (path, _, _) in diff_paths {
+        let Some(parent) = path.as_path().parent() else {
+            continue;
+        };
+        if !seen.insert(parent.to_path_buf()) {
+            continue;
+        }
+        let Some(parent) = real_directory_within(directory, parent) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(&parent) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .as_bytes()
+                .starts_with(WRITE_TEMP_PREFIX.as_bytes())
+                && entry
+                    .file_type()
+                    .is_ok_and(|kind| kind.is_file() || kind.is_symlink())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn dir_contains_only_removed(
@@ -4732,4 +4732,109 @@ fn is_valid_git_ref_component(seg: &str) -> bool {
     seg.bytes().all(|b| {
         (0x21..=0x7e).contains(&b) && !matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cas_merkle::InMemoryRefLedger;
+    use crate::scratch::Scratch;
+    use spawn_core::port::WorkspaceStore;
+
+    fn test_workspace(scratch: &Scratch) -> D6Workspace<InMemoryRefLedger> {
+        let root = scratch.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(CasMerkleStore::open(scratch.join("cas")).unwrap());
+        D6Workspace::new(
+            "proj",
+            &root,
+            store,
+            Arc::new(InMemoryRefLedger::new()),
+            1 << 20,
+        )
+    }
+
+    #[test]
+    fn checked_path_rejects_parent_traversal_and_root_itself() {
+        let scratch = Scratch::new("d6-checked");
+        let ws = test_workspace(&scratch);
+        let root = ws.root();
+        fs::create_dir_all(root.join("branch")).unwrap();
+        fs::write(root.join("branch/keep"), b"ok").unwrap();
+        let victim = scratch.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("precious"), b"safe").unwrap();
+        let bad = WorkspaceId::new(format!("sb:{}/../victim", root.display())).unwrap();
+        assert!(ws.unmount(&bad).is_err());
+        assert_eq!(fs::read(victim.join("precious")).unwrap(), b"safe");
+        let root_id = WorkspaceId::new(format!("sb:{}", root.display())).unwrap();
+        assert!(ws.checked_path(&root_id).is_err());
+        assert!(ws.unmount(&root_id).is_err());
+        let cur = WorkspaceId::new(format!("sb:{}/./branch", root.display())).unwrap();
+        assert!(ws.checked_path(&cur).is_err());
+        let good = WorkspaceId::new(format!("sb:{}", root.join("branch").display())).unwrap();
+        assert_eq!(ws.checked_path(&good).unwrap(), root.join("branch"));
+    }
+
+    type TestWorkspace = D6Workspace<InMemoryRefLedger>;
+
+    #[test]
+    fn staging_is_isolated_per_branch_and_keeps_replaced_backups() {
+        let scratch = Scratch::new("d6-stage");
+        let root = scratch.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let ab = TestWorkspace::staging_path_in(&root, "a.b", "staged").unwrap();
+        fs::create_dir_all(ab.join("inner")).unwrap();
+        fs::write(ab.join("inner/keep"), b"live").unwrap();
+        let a = TestWorkspace::staging_path_in(&root, "a", "staged").unwrap();
+        let nested_name = ab.file_name().unwrap().to_str().unwrap();
+        let parent_name = a.file_name().unwrap().to_str().unwrap();
+        assert!(nested_name.starts_with("612e62."));
+        assert!(parent_name.starts_with("61."));
+        let staging = root.join(D6_META_DIR).join(MOUNT_SUBDIR);
+        let dead = u32::MAX;
+        let stale_a = staging.join(format!("61.{dead}.staged.0"));
+        let stale_ab = staging.join(format!("612e62.{dead}.staged.0"));
+        let replaced_a = staging.join(format!("61.{dead}.replaced.0"));
+        for dir in [&stale_a, &stale_ab, &replaced_a] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(stale_a.join("old"), b"x").unwrap();
+        TestWorkspace::sweep_stale_staging(&root, "a");
+        assert!(!stale_a.exists());
+        assert!(stale_ab.exists());
+        assert!(replaced_a.exists());
+        assert!(ab.join("inner/keep").is_file());
+        TestWorkspace::sweep_stale_staging(&root, "a.b");
+        assert!(!stale_ab.exists());
+        assert!(replaced_a.exists());
+    }
+
+    #[test]
+    fn atomic_write_bytes_appends_temp_suffix_to_full_file_name() {
+        let scratch = Scratch::new("d6-atomic");
+        let p1 = scratch.join("agent");
+        let p2 = scratch.join("agent.v1");
+        let t1 = atomic_temp_path(&p1, 7).unwrap();
+        let t2 = atomic_temp_path(&p2, 7).unwrap();
+        assert!(
+            t1.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("agent.tmp.")
+        );
+        assert!(
+            t2.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("agent.v1.tmp.")
+        );
+        assert_ne!(t1, t2);
+        atomic_write_bytes(&p1, b"one", false).unwrap();
+        atomic_write_bytes(&p2, b"two", false).unwrap();
+        assert_eq!(fs::read(&p1).unwrap(), b"one");
+        assert_eq!(fs::read(&p2).unwrap(), b"two");
+    }
 }
