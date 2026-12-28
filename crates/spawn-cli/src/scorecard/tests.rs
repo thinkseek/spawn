@@ -1393,3 +1393,71 @@ fn scorecard_clip_retains_rolling_seven_day_verifications_for_previous_and_day_w
     assert_eq!((now.verifications.ok, now.verifications.total), (1, 1));
     assert!(now.verifications.rolling_7d);
 }
+
+#[test]
+fn scorecard_clamps_negative_durations_and_saturates_arithmetic() {
+    let mut s = Story::default();
+    s.mission(1, false);
+    s.assign(at(5), 1, 1, None, "spawn_supervisor");
+    s.task(1, "task.landed", at(2));
+    s.assign(at(0), 2, 1, None, "spawn_supervisor");
+    s.rec(at(10), json!({"type": "task.reported", "id": 2}));
+    s.task(2, "task.landed", at(2));
+    let history = s.history_with(None, Some(&[1]));
+    let lead = history.landings.iter().find(|l| l.task == 1).unwrap();
+    assert_eq!(lead.lead_ms, 0);
+    let live = history.landings.iter().find(|l| l.task == 2).unwrap();
+    assert_eq!(live.report_to_live_ms, Some(0));
+    assert_eq!(
+        union_ms(
+            &[(i64::MIN, Some(i64::MAX))],
+            Window {
+                since: i64::MIN,
+                until: i64::MAX,
+            },
+        ),
+        i64::MAX
+    );
+
+    let mut g = Story::default();
+    g.mission(1, true);
+    g.assign(at(0), 10, 1, None, "spawn_supervisor");
+    g.gated(at(1), 10, "rejected", Some(i64::MAX));
+    g.gated(at(2), 10, "rejected", Some(i64::MAX));
+    let counts = counts(&g.history(), Scope::Fleet, win(0, 24));
+    let dims = dimensions(&counts, None);
+    assert_eq!(dims["gate_time"]["total_ms"], json!(i64::MAX));
+
+    let fleet = super::fleet::answer(
+        &json!({"interventions": {"command": i64::MAX, "resume": i64::MAX}}),
+        "24h",
+        win(-1, 24),
+    );
+    assert_eq!(fleet["interventions"]["total"], json!(i64::MAX));
+    let iv = super::interventions::answer(
+        &json!({"agent_ms": 1, "items": [
+            {"kind": "command", "attempts": i64::MAX},
+            {"kind": "command", "attempts": i64::MAX}
+        ]}),
+        "24h",
+        win(-1, 24),
+    );
+    assert_eq!(iv["retries"], json!(i64::MAX));
+
+    let entry = super::ab::AbExperimentEntry {
+        gate_verdict: "accepted".into(),
+        amdahl_e2e_speedup: Some(1e308),
+        ..Default::default()
+    };
+    let folded = super::ab::fold_ab_trail(&[entry.clone(), entry]);
+    assert!(
+        folded
+            .iter()
+            .all(|item| item.chained_e2e_speedup.is_some_and(f64::is_finite))
+    );
+    assert!(
+        folded
+            .iter()
+            .all(|item| item.amdahl_e2e_speedup.is_some_and(f64::is_finite))
+    );
+}

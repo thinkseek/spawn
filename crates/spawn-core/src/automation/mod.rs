@@ -311,6 +311,8 @@ impl_str_enum!(StopReason, braced_as_str {
     ProjectBoundaryChanged => "project_boundary_changed",
 });
 
+const MAX_OUTBOUND_ATTEMPTS: u32 = 5;
+
 /// Lifecycle state of an individual automation run's outbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -334,6 +336,21 @@ pub enum OutboundState {
         recipient: String,
         /// Draft deliverable reference being published.
         draft_ref: String,
+    },
+    /// Outbound send claimed under an atomic DB fence; outcome not recorded yet.
+    Sending {
+        /// Stable idempotency key for this send attempt.
+        idempotency_key: String,
+        /// Target channel.
+        channel: String,
+        /// Target recipient.
+        recipient: String,
+        /// Draft deliverable reference being published.
+        draft_ref: String,
+        /// When the send was claimed.
+        attempted_at_ms: i64,
+        /// Attempts recorded before this claim.
+        verify_attempts: u32,
     },
     /// Send was attempted but the outcome is unknown (timeout/crash).
     OutcomeUnknown {
@@ -434,7 +451,7 @@ pub enum OutboundDecision {
 }
 
 /// Live mission/project boundary snapshot checked on every trigger admission.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectBoundarySnapshot {
     /// Expected project boundary recorded on the automation.
     pub expected_boundary: String,
@@ -447,7 +464,8 @@ pub struct ProjectBoundarySnapshot {
 }
 
 /// Closed availability state of the parent mission (avoids bool Cartesian product).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MissionAvailability {
     /// Mission is neither paused nor halted.
     Runnable,
@@ -674,38 +692,38 @@ pub fn evaluate_boundary_and_paid_auth(
             ),
         );
     }
-    match billing {
-        UsageBillingMode::Subscription => BoundaryVerdict::Allowed {},
-        UsageBillingMode::Paid {
-            estimated_usd_micros,
-        } => match paid_auth {
-            PaidUsageAuth::SubscriptionOnly {} => deny(
-                "paid_usage_not_authorized",
-                "automation is restricted to subscription_only; paid usage is not authorized"
-                    .into(),
-            ),
-            PaidUsageAuth::Authorized {
-                max_usd_micros,
-                expires_at_ms,
-                ..
-            } => {
-                if expires_at_ms.is_some_and(|exp| now_ms >= exp) {
-                    return deny(
-                        "paid_auth_expired",
-                        "paid usage authorization has expired".into(),
-                    );
-                }
-                let projected = spent_usd_micros.saturating_add(estimated_usd_micros.max(0));
-                if projected > *max_usd_micros {
-                    return deny(
-                        "paid_cap_exceeded",
-                        format!("projected paid spend {projected} exceeds cap {max_usd_micros}"),
-                    );
-                }
-                BoundaryVerdict::Allowed {}
-            }
-        },
+    if let PaidUsageAuth::Authorized {
+        max_usd_micros,
+        expires_at_ms,
+        ..
+    } = paid_auth
+    {
+        if expires_at_ms.is_some_and(|exp| now_ms >= exp) {
+            return deny(
+                "paid_auth_expired",
+                "paid usage authorization has expired".into(),
+            );
+        }
+        let estimated = match billing {
+            UsageBillingMode::Subscription => 0,
+            UsageBillingMode::Paid {
+                estimated_usd_micros,
+            } => estimated_usd_micros.max(0),
+        };
+        let projected = spent_usd_micros.saturating_add(estimated);
+        if spent_usd_micros >= *max_usd_micros || projected > *max_usd_micros {
+            return deny(
+                "paid_cap_exceeded",
+                format!("projected spend {projected} exceeds cap {max_usd_micros}"),
+            );
+        }
+    } else if matches!(billing, UsageBillingMode::Paid { .. }) {
+        return deny(
+            "paid_usage_not_authorized",
+            "automation is restricted to subscription_only; paid usage is not authorized".into(),
+        );
     }
+    BoundaryVerdict::Allowed {}
 }
 
 /// Evaluate long-running goal guardrails before admitting the next round.
@@ -753,6 +771,15 @@ pub fn decide_outbound_step(
             channel,
             recipient,
             draft_ref,
+            verify_attempts,
+            ..
+        }
+        | OutboundState::Sending {
+            idempotency_key,
+            channel,
+            recipient,
+            draft_ref,
+            verify_attempts,
             ..
         } => match verify_outcome {
             None => OutboundDecision::VerifyBeforeRetry {
@@ -769,6 +796,15 @@ pub fn decide_outbound_step(
                 OutboundDecision::NeedsDecision {
                     reason: format!(
                         "outbound outcome for {channel}:{recipient} ({idempotency_key}) remains unknown: {detail}"
+                    ),
+                }
+            }
+            Some(OutboundVerifyOutcome::ConfirmedNotDelivered {})
+                if *verify_attempts >= MAX_OUTBOUND_ATTEMPTS =>
+            {
+                OutboundDecision::NeedsDecision {
+                    reason: format!(
+                        "outbound retry limit reached for {channel}:{recipient} ({idempotency_key})"
                     ),
                 }
             }

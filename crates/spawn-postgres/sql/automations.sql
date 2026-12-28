@@ -128,7 +128,7 @@ declare
     v_boundary        text;
     v_auto            spawn_automations%rowtype;
     v_run             spawn_automation_runs%rowtype;
-    v_task_id         bigint;
+    v_task_id bigint; v_task_state text; v_landing_free boolean := false;
     v_cancelled_runs  integer := 0;
     v_cancelled_tasks integer := 0;
     v_reason          text;
@@ -243,6 +243,7 @@ begin
                set state = 'paused',
                    state_reason = v_reason,
                    generation = generation + 1,
+                   auth_epoch = auth_epoch + 1,
                    updated_at_ms = v_now
              where id = v_id
          returning * into v_auto;
@@ -254,6 +255,7 @@ begin
                set state = 'cancelled',
                    state_reason = v_reason,
                    generation = generation + 1,
+                   auth_epoch = auth_epoch + 1,
                    next_due_ms = null,
                    updated_at_ms = v_now
              where id = v_id
@@ -273,6 +275,7 @@ begin
         end if;
 
         -- Atomically cancel every in-flight run and its linked open mission task -> zero ghost tasks.
+        v_landing_free := pg_try_advisory_xact_lock(1399957337);
         for v_run in
             select * from spawn_automation_runs
              where automation_id = v_id
@@ -288,17 +291,17 @@ begin
             v_cancelled_runs := v_cancelled_runs + 1;
 
             if v_run.task_id is not null then
-                select k.id into v_task_id
-                  from mission_tasks k
-                 where k.id = v_run.task_id
-                   and k.state in ('assigned', 'delivered', 'reported', 'revise')
-                   and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id);
+                select k.id, k.state into v_task_id, v_task_state
+                  from mission_tasks k join mission_missions m on m.id = k.mission_id
+                 where k.id = v_run.task_id and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id)
+                   and (k.state in ('assigned', 'delivered', 'reported', 'revise')
+                        or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and v_landing_free));
                 if found then
-                    perform spawn_control_record(jsonb_build_object(
-                        'type', 'task.cancelled',
-                        'id', v_task_id,
-                        'by', case when v_actor = 'human' then 'human' else 'owner' end
-                    ));
+                    perform spawn_control_record(jsonb_strip_nulls(jsonb_build_object(
+                        'type', 'task.cancelled', 'id', v_task_id,
+                        'by', case when v_actor = 'human' then 'human' else 'owner' end,
+                        'from_landing', case when v_task_state = 'landing' then true end,
+                        'reason', case when v_task_state = 'landing' then v_reason end)));
                     v_cancelled_tasks := v_cancelled_tasks + 1;
                 end if;
             end if;

@@ -6,12 +6,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::automation::{
-    AutomationState, BoundaryVerdict, CronExpr, DEFAULT_ON_TIME_GRACE_MS, DeliveryTarget,
-    MisfirePolicy, OutboundDecision, OutboundState, OutboundVerifyOutcome, RunStatus,
-    SlotEvaluation, TimeZoneSpec, TriggerSpec, UsageBillingMode, decide_outbound_step,
-    evaluate_boundary_and_paid_auth, evaluate_cron, evaluate_interval,
-    evaluate_long_run_guardrails, event_dedup_key, long_run_dedup_key, schedule_dedup_key,
-    summarize_overnight_timeline, validate_timezone_name,
+    AutomationState, CronExpr, DEFAULT_ON_TIME_GRACE_MS, DeliveryTarget, MisfirePolicy,
+    OutboundDecision, OutboundState, OutboundVerifyOutcome, RunStatus, SlotEvaluation,
+    TimeZoneSpec, TriggerSpec, UsageBillingMode, decide_outbound_step, evaluate_cron,
+    evaluate_interval, evaluate_long_run_guardrails, event_dedup_key, long_run_dedup_key,
+    schedule_dedup_key, summarize_overnight_timeline, validate_timezone_name,
 };
 use spawn_postgres::{
     AdmitRunOutcome, AdmitRunRequest, AutomationRecord, AutomationRunRecord, CompleteRunRequest,
@@ -288,15 +287,13 @@ fn tick_scheduled(
     }
     let slot = &eval.to_fire[0];
     let mode = build_dispatch_mode(
-        store,
         auto,
         UsageBillingMode::Subscription,
         &format!(
             "[automation:{} slot:{}] {}",
             auto.name, slot.slot_key, auto.brief
         ),
-        now_ms,
-    )?;
+    );
     let outcome = admit_run(
         store,
         auto,
@@ -323,6 +320,13 @@ fn apply_scheduled_outcome(
             lines.push(format!(
                 "automation {} fired slot {} -> run {} (task {:?})",
                 auto.id, slot_key, run_id, task_id
+            ));
+            Ok(true)
+        }
+        AdmitRunOutcome::Blocked { block_reason, .. } => {
+            lines.push(format!(
+                "automation {} slot {} blocked: {}",
+                auto.id, slot_key, block_reason
             ));
             Ok(true)
         }
@@ -410,15 +414,13 @@ fn tick_long_running(
         .map_err(|e| e.to_string())?;
     let attempt = u32::try_from(existing_runs.max(0).saturating_add(1)).unwrap_or(u32::MAX);
     let mode = build_dispatch_mode(
-        store,
         auto,
         UsageBillingMode::Subscription,
         &format!(
             "[automation:{} round:{}/{}] {}",
             auto.name, next_round, limits.max_rounds, auto.brief
         ),
-        now_ms,
-    )?;
+    );
     let retry_due = now_ms
         .saturating_add(limits.progress_check_every_ms)
         .max(now_ms.saturating_add(1));
@@ -436,6 +438,13 @@ fn tick_long_running(
             lines.push(format!(
                 "automation {} started long-run round {} -> run {} (task {:?})",
                 auto.id, next_round, run_id, task_id
+            ));
+            Ok(true)
+        }
+        AdmitRunOutcome::Blocked { block_reason, .. } => {
+            lines.push(format!(
+                "automation {} round {} blocked: {}",
+                auto.id, next_round, block_reason
             ));
             Ok(true)
         }
@@ -488,8 +497,7 @@ pub(crate) fn ingest_event(
             "[automation:{} event:{}/{}:{}] {} — {}",
             auto.name, req.source, req.event_type, req.event_id, auto.brief, req.summary
         );
-        let mode = build_dispatch_mode(store, auto, billing, &brief, req.now_ms)?;
-        let is_blocked = matches!(mode, RunDispatchMode::Blocked { .. });
+        let mode = build_dispatch_mode(auto, billing, &brief);
         let outcome = admit_run(
             store,
             auto,
@@ -500,12 +508,13 @@ pub(crate) fn ingest_event(
             mode,
         )?;
         let (label, run_id, task_id, reason) = match outcome {
-            AdmitRunOutcome::Admitted { run_id, task_id } => (
-                if is_blocked { "blocked" } else { "admitted" },
-                Some(run_id),
-                task_id,
-                None,
-            ),
+            AdmitRunOutcome::Admitted { run_id, task_id } => {
+                ("admitted", Some(run_id), task_id, None)
+            }
+            AdmitRunOutcome::Blocked {
+                run_id,
+                block_reason,
+            } => ("blocked", Some(run_id), None, Some(block_reason)),
             AdmitRunOutcome::Duplicate { existing_run_id } => (
                 "duplicate",
                 Some(existing_run_id),
@@ -603,6 +612,12 @@ pub(crate) fn step_outbound_delivery<A: OutboundChannelAdapter>(
             channel,
             recipient,
             ..
+        }
+        | OutboundState::Sending {
+            idempotency_key,
+            channel,
+            recipient,
+            ..
         } => Some(adapter.verify(channel, recipient, idempotency_key)),
         _ => None,
     };
@@ -613,26 +628,110 @@ pub(crate) fn step_outbound_delivery<A: OutboundChannelAdapter>(
         verify_probe.as_ref(),
         now_ms,
     );
-    let (next_state, decision_note) =
-        apply_outbound_decision(decision, &run.outbound_state, adapter, now_ms);
-    if !store
-        .update_run_outbound_state(
-            run.id,
-            auto.auth_epoch,
-            &next_state,
-            decision_note.as_deref(),
-        )
-        .map_err(|e| e.to_string())?
-    {
+    let transition = |prev: &OutboundState, next: &OutboundState, note: Option<&str>| {
+        store
+            .update_run_outbound_state(run.id, auto.auth_epoch, auto.generation, prev, next, note)
+            .map_err(|e| e.to_string())
+    };
+    let (next_state, decision_note) = match decision {
+        OutboundDecision::SendAuthorized {
+            idempotency_key,
+            channel,
+            recipient,
+            draft_ref,
+        } => {
+            let attempts = prior_attempts(&run.outbound_state);
+            let claim = OutboundState::Sending {
+                idempotency_key: idempotency_key.clone(),
+                channel: channel.clone(),
+                recipient: recipient.clone(),
+                draft_ref: draft_ref.clone(),
+                attempted_at_ms: now_ms,
+                verify_attempts: attempts,
+            };
+            if !transition(&run.outbound_state, &claim, None)? {
+                return Err("automation outbound send claim refused".to_string());
+            }
+            let (state, note) = send_outcome(
+                adapter.send(&channel, &recipient, &idempotency_key, &draft_ref),
+                &idempotency_key,
+                &channel,
+                &recipient,
+                &draft_ref,
+                attempts,
+                now_ms,
+            );
+            if !transition(&claim, &state, note.as_deref())? {
+                return Err("automation outbound send outcome refused".to_string());
+            }
+            return Ok(state);
+        }
+        other => apply_outbound_decision(other, &run.outbound_state, now_ms),
+    };
+    if !transition(&run.outbound_state, &next_state, decision_note.as_deref())? {
         return Err("automation auth_epoch changed during outbound step".to_string());
     }
     Ok(next_state)
 }
 
-fn apply_outbound_decision<A: OutboundChannelAdapter>(
+fn prior_attempts(state: &OutboundState) -> u32 {
+    match state {
+        OutboundState::OutcomeUnknown {
+            verify_attempts, ..
+        }
+        | OutboundState::Sending {
+            verify_attempts, ..
+        } => *verify_attempts,
+        _ => 0,
+    }
+}
+
+fn send_outcome(
+    attempt: OutboundSendAttempt,
+    idempotency_key: &str,
+    channel: &str,
+    recipient: &str,
+    draft_ref: &str,
+    attempts: u32,
+    now_ms: i64,
+) -> (OutboundState, Option<String>) {
+    match attempt {
+        OutboundSendAttempt::Delivered { receipt_id } => (
+            OutboundState::VerifiedPublished {
+                idempotency_key: idempotency_key.into(),
+                channel: channel.into(),
+                recipient: recipient.into(),
+                receipt_id,
+                verified_at_ms: now_ms,
+            },
+            None,
+        ),
+        OutboundSendAttempt::UnknownOutcome { detail } => (
+            OutboundState::OutcomeUnknown {
+                idempotency_key: idempotency_key.into(),
+                channel: channel.into(),
+                recipient: recipient.into(),
+                draft_ref: draft_ref.into(),
+                attempted_at_ms: now_ms,
+                verify_attempts: attempts.saturating_add(1),
+            },
+            Some(format!(
+                "outbound result unknown ({detail}); verify before retrying"
+            )),
+        ),
+        OutboundSendAttempt::DefinitiveFailure { detail } => (
+            OutboundState::PublishBlocked {
+                reason: detail.clone(),
+                draft_ref: draft_ref.into(),
+            },
+            Some(format!("outbound delivery failed: {detail}")),
+        ),
+    }
+}
+
+fn apply_outbound_decision(
     decision: OutboundDecision,
     current: &OutboundState,
-    adapter: &mut A,
     now_ms: i64,
 ) -> (OutboundState, Option<String>) {
     match decision {
@@ -649,6 +748,12 @@ fn apply_outbound_decision<A: OutboundChannelAdapter>(
         ),
         OutboundDecision::AlreadyDelivered { receipt_id } => match current {
             OutboundState::OutcomeUnknown {
+                idempotency_key,
+                channel,
+                recipient,
+                ..
+            }
+            | OutboundState::Sending {
                 idempotency_key,
                 channel,
                 recipient,
@@ -672,49 +777,21 @@ fn apply_outbound_decision<A: OutboundChannelAdapter>(
             ),
         ),
         OutboundDecision::NeedsDecision { reason } => (bump_verify_attempts(current), Some(reason)),
-        OutboundDecision::SendAuthorized {
-            idempotency_key,
-            channel,
-            recipient,
-            draft_ref,
-        } => match adapter.send(&channel, &recipient, &idempotency_key, &draft_ref) {
-            OutboundSendAttempt::Delivered { receipt_id } => (
-                OutboundState::VerifiedPublished {
-                    idempotency_key,
-                    channel,
-                    recipient,
-                    receipt_id,
-                    verified_at_ms: now_ms,
-                },
-                None,
-            ),
-            OutboundSendAttempt::UnknownOutcome { detail } => (
-                OutboundState::OutcomeUnknown {
-                    idempotency_key,
-                    channel,
-                    recipient,
-                    draft_ref,
-                    attempted_at_ms: now_ms,
-                    verify_attempts: 0,
-                },
-                Some(format!(
-                    "outbound result unknown ({detail}); verify before retrying"
-                )),
-            ),
-            OutboundSendAttempt::DefinitiveFailure { detail } => (
-                OutboundState::PublishBlocked {
-                    reason: detail.clone(),
-                    draft_ref,
-                },
-                Some(format!("outbound delivery failed: {detail}")),
-            ),
-        },
+        OutboundDecision::SendAuthorized { .. } => (current.clone(), None),
     }
 }
 
 fn bump_verify_attempts(state: &OutboundState) -> OutboundState {
     match state {
         OutboundState::OutcomeUnknown {
+            idempotency_key,
+            channel,
+            recipient,
+            draft_ref,
+            attempted_at_ms,
+            verify_attempts,
+        }
+        | OutboundState::Sending {
             idempotency_key,
             channel,
             recipient,
@@ -760,51 +837,20 @@ mod tests;
 mod redteam_tests;
 
 fn build_dispatch_mode(
-    store: &PostgresStore,
     auto: &AutomationRecord,
     billing: UsageBillingMode,
     task_brief: &str,
-    now_ms: i64,
-) -> Result<RunDispatchMode, String> {
-    let Some(snapshot) = store
-        .mission_boundary_snapshot(auto.mission_id, &auto.project_boundary)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(RunDispatchMode::Blocked {
-            reason: format!("mission {} missing", auto.mission_id),
-            decision_needed: Some(format!(
-                "parent mission {} no longer exists",
-                auto.mission_id
-            )),
-        });
-    };
-    let estimated_cost_usd_micros = match billing {
-        UsageBillingMode::Subscription => 0,
+) -> RunDispatchMode {
+    let (billing_kind, estimated_cost_usd_micros) = match billing {
+        UsageBillingMode::Subscription => ("subscription", 0),
         UsageBillingMode::Paid {
             estimated_usd_micros,
-        } => estimated_usd_micros.max(0),
+        } => ("paid", estimated_usd_micros.max(0)),
     };
-    match evaluate_boundary_and_paid_auth(
-        &auto.state,
-        &snapshot,
-        &auto.paid_auth,
-        auto.spent_usd_micros,
-        billing,
-        now_ms,
-    ) {
-        BoundaryVerdict::Allowed {} => Ok(RunDispatchMode::DispatchTask {
-            worker_label: format!("auto-{}", auto.id),
-            task_brief: task_brief.to_string(),
-            billing: match billing {
-                UsageBillingMode::Subscription => "subscription",
-                UsageBillingMode::Paid { .. } => "paid",
-            }
-            .to_string(),
-            estimated_cost_usd_micros,
-        }),
-        BoundaryVerdict::Denied { code, reason } => Ok(RunDispatchMode::Blocked {
-            reason: format!("{code}: {reason}"),
-            decision_needed: Some(format!("[{code}] {reason}")),
-        }),
+    RunDispatchMode::DispatchTask {
+        worker_label: format!("auto-{}", auto.id),
+        task_brief: task_brief.to_string(),
+        billing: billing_kind.to_string(),
+        estimated_cost_usd_micros,
     }
 }

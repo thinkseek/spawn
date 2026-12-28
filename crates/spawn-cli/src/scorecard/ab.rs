@@ -33,7 +33,12 @@ pub(crate) struct AbExperimentEntry {
 }
 
 fn r4(v: f64) -> f64 {
-    (v * 10_000.0).round() / 10_000.0
+    let scaled = v * 10_000.0;
+    if scaled.is_finite() {
+        scaled.round() / 10_000.0
+    } else {
+        v
+    }
 }
 
 pub(crate) fn extract_feature_from_goal(goal: &str) -> Option<String> {
@@ -146,7 +151,7 @@ pub(crate) fn fold_ab_trail(raw: &[AbExperimentEntry]) -> Vec<AbExperimentEntry>
             let mut e = item.clone();
             if let Some(s) = e.amdahl_e2e_speedup {
                 if e.gate_verdict == "accepted" && s.is_finite() && s > 0.0 {
-                    chain *= s;
+                    chain = (chain * s).min(f64::MAX / 10_000.0);
                     seen = true;
                 }
                 e.amdahl_e2e_speedup = Some(r4(s));

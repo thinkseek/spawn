@@ -4,9 +4,9 @@ use postgres::Row;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::automation::{
-    AutomationState, DeliveryTarget, LongRunLimits, MisfirePolicy, MissionAvailability,
-    OutboundAuth, OutboundState, PaidUsageAuth, ProjectBoundarySnapshot, RunStatus, StopReason,
-    TimelineRunEntry, TriggerSpec,
+    AutomationState, BoundaryVerdict, DeliveryTarget, LongRunLimits, MisfirePolicy, OutboundAuth,
+    OutboundState, PaidUsageAuth, ProjectBoundarySnapshot, RunStatus, StopReason, TimelineRunEntry,
+    TriggerSpec, UsageBillingMode, evaluate_boundary_and_paid_auth,
 };
 use spawn_core::port::StoreError;
 use spawn_core::redact::redact;
@@ -193,6 +193,13 @@ pub enum AdmitRunOutcome {
         run_id: i64,
         /// Created linked `mission_tasks.id`, if dispatched.
         task_id: Option<i64>,
+    },
+    /// Run recorded as blocked by the live boundary or paid-auth check.
+    Blocked {
+        /// Created blocked run identifier.
+        run_id: i64,
+        /// Machine/human explanation why the trigger was blocked.
+        block_reason: String,
     },
     /// Deduplicated: slot or `(source, event_id)` was already recorded.
     Duplicate {
@@ -386,36 +393,6 @@ impl PostgresStore {
         )
     }
 
-    /// Live project boundary and availability of `mission_id`.
-    pub fn mission_boundary_snapshot(
-        &self,
-        mission_id: i64,
-        expected_boundary: &str,
-    ) -> Result<Option<ProjectBoundarySnapshot>, StoreError> {
-        let Some(row) = self.query_opt(
-            "select state, pause_event is not null, halted is not null, spawn_mission_project_boundary(id) \
-               from mission_missions where id = $1",
-            &[&mission_id],
-        )?
-        else {
-            return Ok(None);
-        };
-        let paused: bool = row::get(&row, 1)?;
-        let halted: bool = row::get(&row, 2)?;
-        Ok(Some(ProjectBoundarySnapshot {
-            expected_boundary: expected_boundary.to_string(),
-            live_boundary: row::get(&row, 3)?,
-            mission_state: row::get(&row, 0)?,
-            mission_availability: if paused {
-                MissionAvailability::Paused
-            } else if halted {
-                MissionAvailability::Halted
-            } else {
-                MissionAvailability::Runnable
-            },
-        }))
-    }
-
     /// Atomically admit one automation run under `L0 -> L2 -> FOR UPDATE`.
     pub fn admit_automation_run(
         &self,
@@ -425,53 +402,101 @@ impl PostgresStore {
         let mut tx = client.transaction().map_err(|e| backend(&e))?;
         tx.batch_execute("select spawn_lock_migrate_shared()")
             .map_err(|e| backend(&e))?;
-        let Some(mission_id) = Self::lock_auto_mission(&mut tx, req.automation_id)? else {
+        let Some(mid) = Self::lock_auto_mission(&mut tx, req.automation_id)? else {
             return Ok(AdmitRunOutcome::StaleOrInactive {
-                state: "missing".to_string(),
+                state: "missing".into(),
                 generation: 0,
             });
         };
+        let sql = "select state, generation, auth_epoch, trigger_kind, project_boundary, paid_auth from spawn_automations where id = $1 for update";
         let row = tx
-            .query_one(
-                "select state, generation, auth_epoch, trigger_kind from spawn_automations where id = $1 for update",
-                &[&req.automation_id],
-            )
+            .query_one(sql, &[&req.automation_id])
             .map_err(|e| backend(&e))?;
-        let (state, generation, auth_epoch, trigger_kind): (String, i64, i64, String) = (
-            row::get(&row, 0)?,
-            row::get(&row, 1)?,
-            row::get(&row, 2)?,
-            row::get(&row, 3)?,
-        );
-        if state != "active"
-            || generation != req.expected_generation
-            || auth_epoch != req.expected_auth_epoch
+        let state: String = row::get(&row, 0)?;
+        let genv: i64 = row::get(&row, 1)?;
+        let epoch: i64 = row::get(&row, 2)?;
+        let kind: String = row::get(&row, 3)?;
+        if state != "active" || genv != req.expected_generation || epoch != req.expected_auth_epoch
         {
-            return Ok(AdmitRunOutcome::StaleOrInactive { state, generation });
+            return Ok(AdmitRunOutcome::StaleOrInactive {
+                state,
+                generation: genv,
+            });
         }
         if let Some(existing_run_id) = find_duplicate_run(&mut tx, req)? {
             return Ok(AdmitRunOutcome::Duplicate { existing_run_id });
         }
-        if let Some(inflight) = tx
-            .query_opt(
-                "select id from spawn_automation_runs where automation_id = $1 and status in ('queued', 'running') limit 1",
-                &[&req.automation_id],
-            )
-            .map_err(|e| backend(&e))?
-        {
+        let sql = "select id from spawn_automation_runs where automation_id = $1 and status in ('queued', 'running') limit 1";
+        let inflight = tx
+            .query_opt(sql, &[&req.automation_id])
+            .map_err(|e| backend(&e))?;
+        if let Some(inflight) = inflight {
             return Ok(AdmitRunOutcome::AlreadyInFlight {
                 run_id: row::get(&inflight, 0)?,
             });
         }
-        let (run_id, task_id) = insert_admitted_run(
-            &mut tx,
-            req,
-            mission_id,
-            generation,
-            auth_epoch,
-            &trigger_kind,
-        )?;
+        let project_boundary: String = row::get(&row, 4)?;
+        let paid_auth: PaidUsageAuth = row::json(&row, 5)?;
+        let spent = refresh_automation_spend(&mut tx, req.automation_id)?;
+        let billing = match &req.mode {
+            RunDispatchMode::DispatchTask {
+                billing,
+                estimated_cost_usd_micros,
+                ..
+            } if billing == "paid" => UsageBillingMode::Paid {
+                estimated_usd_micros: (*estimated_cost_usd_micros).max(0),
+            },
+            _ => UsageBillingMode::Subscription,
+        };
+        let boundary_sql = "select jsonb_build_object('expected_boundary', $2::text, 'live_boundary', spawn_mission_project_boundary(id), 'mission_state', state, 'mission_availability', case when pause_event is not null then 'paused' when halted is not null then 'halted' else 'runnable' end) from mission_missions where id = $1";
+        let boundary = tx
+            .query_opt(boundary_sql, &[&mid, &project_boundary])
+            .map_err(|e| backend(&e))?
+            .map(|row| row::json::<ProjectBoundarySnapshot>(&row, 0))
+            .transpose()?;
+        let verdict = boundary.map_or_else(
+            || BoundaryVerdict::Denied {
+                code: "mission_missing".into(),
+                reason: format!("mission {mid} missing"),
+            },
+            |snapshot| {
+                evaluate_boundary_and_paid_auth(
+                    &AutomationState::Active {},
+                    &snapshot,
+                    &paid_auth,
+                    spent,
+                    billing,
+                    req.now_ms,
+                )
+            },
+        );
+        let (mode, blocked) = match verdict {
+            BoundaryVerdict::Allowed {} => {
+                let reason = match &req.mode {
+                    RunDispatchMode::Blocked { reason, .. } => Some(reason.clone()),
+                    RunDispatchMode::DispatchTask { .. } => None,
+                };
+                (req.mode.clone(), reason)
+            }
+            BoundaryVerdict::Denied { code, reason } => {
+                let block_reason = format!("{code}: {reason}");
+                (
+                    RunDispatchMode::Blocked {
+                        reason: block_reason.clone(),
+                        decision_needed: Some(format!("[{code}] {reason}")),
+                    },
+                    Some(block_reason),
+                )
+            }
+        };
+        let (run_id, task_id) = insert_admitted_run(&mut tx, req, &mode, mid, genv, epoch, &kind)?;
         tx.commit().map_err(|e| backend(&e))?;
+        if let Some(block_reason) = blocked {
+            return Ok(AdmitRunOutcome::Blocked {
+                run_id,
+                block_reason,
+            });
+        }
         Ok(AdmitRunOutcome::Admitted { run_id, task_id })
     }
 
@@ -517,7 +542,7 @@ impl PostgresStore {
                 }
                 let changed = tx
                     .execute(
-                        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4",
+                        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4",
                         &[&automation_id, &safe_reason, &now_ms, &expected_generation],
                     )
                     .map_err(|e| backend(&e))?;
@@ -537,22 +562,22 @@ impl PostgresStore {
             |tx| {
                 let row = tx
                     .query_one(
-                        "select automation_id, mission_id, task_id, cost_usd_micros from spawn_automation_runs where id = $1",
+                        "select automation_id, mission_id from spawn_automation_runs where id = $1",
                         &[&req.run_id],
                     )
                     .map_err(|e| backend(&e))?;
                 let (automation_id, mission_id): (i64, i64) = (row::get(&row, 0)?, row::get(&row, 1)?);
-                let task_id: Option<i64> = row::get(&row, 2)?;
-                let stored_cost: i64 = row::get(&row, 3)?;
                 lock_mission_tx(tx, mission_id)?;
-                let status: String = row::get(
-                    &tx.query_one(
-                        "select status from spawn_automation_runs where id = $1 for update",
+                refresh_automation_spend(tx, automation_id)?;
+                let row = tx
+                    .query_one(
+                        "select task_id, cost_usd_micros, status from spawn_automation_runs where id = $1 for update",
                         &[&req.run_id],
                     )
-                    .map_err(|e| backend(&e))?,
-                    0,
-                )?;
+                    .map_err(|e| backend(&e))?;
+                let task_id: Option<i64> = row::get(&row, 0)?;
+                let stored_cost: i64 = row::get(&row, 1)?;
+                let status: String = row::get(&row, 2)?;
                 if !matches!(status.as_str(), "queued" | "running") {
                     return Ok(None);
                 }
@@ -599,11 +624,13 @@ impl PostgresStore {
         )
     }
 
-    /// Update a run's `outbound_state` and optional `decision_needed` fenced on `auth_epoch`.
+    /// Transition a run's `outbound_state` fenced on active, generation, auth_epoch, run status, and exact previous state.
     pub fn update_run_outbound_state(
         &self,
         run_id: i64,
         expected_auth_epoch: i64,
+        expected_generation: i64,
+        expected_prev: &OutboundState,
         outbound_state: &OutboundState,
         decision_needed: Option<&str>,
     ) -> Result<bool, StoreError> {
@@ -620,25 +647,28 @@ impl PostgresStore {
                 };
                 let (automation_id, mission_id): (i64, i64) = (row::get(&row, 0)?, row::get(&row, 1)?);
                 lock_mission_tx(tx, mission_id)?;
-                let epoch: i64 = row::get(
+                let current: bool = row::get(
                     &tx.query_one(
-                        "select auth_epoch from spawn_automations where id = $1 for update",
-                        &[&automation_id],
+                        "select state = 'active' and generation = $2 and auth_epoch = $3 from spawn_automations where id = $1 for update",
+                        &[&automation_id, &expected_generation, &expected_auth_epoch],
                     )
                     .map_err(|e| backend(&e))?,
                     0,
                 )?;
-                if epoch != expected_auth_epoch {
+                if !current {
                     return Ok(None);
                 }
+                let prev_json = serde_json::to_value(expected_prev).map_err(corrupt)?;
                 let outbound_json = serde_json::to_value(outbound_state).map_err(corrupt)?;
                 let safe_decision = decision_needed.map(redact);
-                tx.execute(
-                    "update spawn_automation_runs set outbound_state = $2, decision_needed = $3 where id = $1",
-                    &[&run_id, &outbound_json, &safe_decision],
-                )
-                .map_err(|e| backend(&e))?;
-                Ok(Some(true))
+                let changed = tx
+                    .execute(
+                        "update spawn_automation_runs set outbound_state = $2, decision_needed = $3 \
+                          where id = $1 and status = 'completed' and outbound_state = $4",
+                        &[&run_id, &outbound_json, &safe_decision, &prev_json],
+                    )
+                    .map_err(|e| backend(&e))?;
+                Ok(Some(changed == 1))
             },
             || false,
         )
@@ -683,16 +713,29 @@ impl PostgresStore {
     }
 }
 
+const REFRESH_SPEND: &str = "with ledger as (select r.id, r.cost_usd_micros as old_cost, coalesce(round(sum(c.usd) * 1000000), 0)::bigint as ledger_cost from spawn_automation_runs r left join spawn_cost_messages c on c.task_id = r.task_id where r.automation_id = $1 and r.task_id is not null and r.status in ('completed', 'failed', 'cancelled') group by r.id), upd as (update spawn_automation_runs r set cost_usd_micros = l.ledger_cost from ledger l where r.id = l.id and l.ledger_cost > 0 and l.ledger_cost <> l.old_cost returning l.old_cost, l.ledger_cost as new_cost), delta as (select coalesce(sum(new_cost - old_cost), 0)::bigint as d from upd) update spawn_automations a set spent_usd_micros = greatest(a.spent_usd_micros + delta.d, 0) from delta where a.id = $1 returning a.spent_usd_micros";
+
+fn refresh_automation_spend(
+    tx: &mut postgres::Transaction<'_>,
+    automation_id: i64,
+) -> Result<i64, StoreError> {
+    let row = tx
+        .query_one(REFRESH_SPEND, &[&automation_id])
+        .map_err(|e| backend(&e))?;
+    row::get(&row, 0)
+}
+
 fn insert_admitted_run(
     tx: &mut postgres::Transaction<'_>,
     req: &AdmitRunRequest,
+    mode: &RunDispatchMode,
     mission_id: i64,
     generation: i64,
     auth_epoch: i64,
     trigger_kind: &str,
 ) -> Result<(i64, Option<i64>), StoreError> {
     let (task_id, status, block_reason, billing, decision_needed, finished_at_ms, initial_cost) =
-        match &req.mode {
+        match mode {
             RunDispatchMode::Blocked {
                 reason,
                 decision_needed,
@@ -817,6 +860,11 @@ fn cancel_inflight_runs(
     reason: &str,
     now_ms: i64,
 ) -> Result<(), StoreError> {
+    let landing_free: bool = row::get(
+        &tx.query_one("select pg_try_advisory_xact_lock(1399957337)", &[])
+            .map_err(|error| backend(&error))?,
+        0,
+    )?;
     let rows = tx
         .query(
             "select id, task_id from spawn_automation_runs \
@@ -835,25 +883,26 @@ fn cancel_inflight_runs(
             &[&run_id, &reason, &now_ms],
         )
         .map_err(|error| backend(&error))?;
-        if let Some(tid) = task_id {
-            let open: bool = tx
-                .query_one(
-                    "select exists( \
-                        select 1 from mission_tasks k \
-                         where k.id = $1 \
-                           and k.state in ('assigned', 'delivered', 'reported', 'revise') \
-                           and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) \
-                     )",
-                    &[&tid],
+        if let Some(tid) = task_id
+            && let Some(state) = tx
+                .query_opt(
+                    "select k.state from mission_tasks k join mission_missions m on m.id = k.mission_id \
+                      where k.id = $1 and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) \
+                        and (k.state in ('assigned', 'delivered', 'reported', 'revise') \
+                             or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))",
+                    &[&tid, &landing_free],
                 )
                 .map_err(|error| backend(&error))?
-                .try_get(0)
-                .map_err(corrupt)?;
-            if open {
-                let rec = json!({"type": "task.cancelled", "id": tid, "by": "owner"});
-                tx.execute("select spawn_control_record($1)", &[&rec])
-                    .map_err(|error| backend(&error))?;
+                .map(|row| row::get::<String>(&row, 0))
+                .transpose()?
+        {
+            let mut rec = json!({"type": "task.cancelled", "id": tid, "by": "owner"});
+            if state == "landing" {
+                rec["from_landing"] = json!(true);
+                rec["reason"] = json!(reason);
             }
+            tx.execute("select spawn_control_record($1)", &[&rec])
+                .map_err(|error| backend(&error))?;
         }
     }
     Ok(())

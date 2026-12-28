@@ -267,12 +267,11 @@ fn automation_concurrency_revocation_and_role_isolation_contract() {
     let mut adm = admin(&schema);
     assert_eq!(inflight_and_open(&mut adm, auto_id, mission_id), (0, 0));
 
-    let generation = store
+    let resumed = store
         .human_automation("resume", &json!({ "id": auto_id }))
-        .unwrap()["generation"]
-        .as_i64()
         .unwrap();
-    let req99 = admit_req(
+    let generation = resumed["generation"].as_i64().unwrap();
+    let mut req99 = admit_req(
         auto_id,
         generation,
         long_run_dedup_key(auto_id, 99),
@@ -281,6 +280,7 @@ fn automation_concurrency_revocation_and_role_isolation_contract() {
         (None, None),
         (1_770_000_010_000, "paid"),
     );
+    req99.expected_auth_epoch = resumed["auth_epoch"].as_i64().unwrap();
     assert!(matches!(
         store.admit_automation_run(&req99).unwrap(),
         AdmitRunOutcome::Admitted {

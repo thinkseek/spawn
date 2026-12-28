@@ -129,6 +129,7 @@ const BUILTIN_ZONES: &[(&str, &str)] = &[
     ("Europe/Paris", "CET-1CEST,M3.5.0,M10.5.0/3"),
     ("Europe/Zurich", "CET-1CEST,M3.5.0,M10.5.0/3"),
     ("Australia/Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"),
+    ("Pacific/Auckland", "NZST-12NZDT,M9.5.0,M4.1.0/3"),
 ];
 
 impl TimeZoneSpec {
@@ -221,9 +222,9 @@ impl TimeZoneSpec {
     pub fn resolve_local(&self, local: CivilDateTime) -> LocalResolution {
         let local_secs = epoch_secs_from_civil(local);
         let probes = [
-            self.offset_at_utc(local_secs - 43_200),
+            self.offset_at_utc(local_secs - 15 * 3600),
             self.offset_at_utc(local_secs),
-            self.offset_at_utc(local_secs + 43_200),
+            self.offset_at_utc(local_secs + 15 * 3600),
         ];
         let mut valid: Vec<i64> = Vec::new();
         for off in probes {

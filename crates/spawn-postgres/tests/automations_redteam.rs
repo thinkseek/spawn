@@ -88,6 +88,52 @@ fn insert_cost(
         .unwrap();
 }
 
+fn spent_usd(store: &PostgresStore, mission_id: i64) -> i64 {
+    store
+        .list_automations(Some(mission_id))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .spent_usd_micros
+}
+
+fn admit_automation_task(
+    store: &PostgresStore,
+    mission_id: i64,
+    name: &str,
+    seq: i64,
+) -> (i64, i64) {
+    let auto_id = make_event_auto(store, mission_id, name, 500_000);
+    let req = admit_event(
+        auto_id,
+        event_dedup_key("github", &format!("gate-{name}")),
+        ("github", &format!("gate-{name}")),
+        10_000 + seq,
+        0,
+    );
+    let AdmitRunOutcome::Admitted {
+        task_id: Some(task_id),
+        ..
+    } = store.admit_automation_run(&req).unwrap()
+    else {
+        panic!("run {name}");
+    };
+    (auto_id, task_id)
+}
+
+fn lock_remote_return(db: &mut postgres::Client, task: i64) {
+    db.execute(
+        "insert into spawn_remote_return_locks (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id, fence_token, deadline_ms) values ($1, 'job-locked', 1, 'head', spawn_now_ms(), 'writer', 'fence', spawn_now_ms() + 60000)",
+        &[&task],
+    ).unwrap();
+}
+
+fn task_state(db: &mut postgres::Client, task: i64) -> String {
+    db.query_one("select state from mission_tasks where id = $1", &[&task])
+        .unwrap()
+        .get(0)
+}
+
 #[test]
 fn automation_event_dedup_fans_out_to_every_matching_automation() {
     let (store, _schema) = store("auto_event_fanout");
@@ -288,4 +334,282 @@ fn automation_complete_run_uses_task_cost_ledger_and_keeps_fallbacks() {
         .find(|run| run.id == run3)
         .unwrap();
     assert_eq!(final_run.cost_usd_micros, 10_000);
+}
+
+#[test]
+fn automation_live_paid_auth_enforces_expiry_and_cap_on_subscription_triggers() {
+    let (store, schema) = store("auto_live_paid_auth");
+    let mut db = admin(&schema);
+    let mission_id = store
+        .mission_add("Live paid auth", &json!(["/repo/paid-live"]), "owner")
+        .unwrap();
+    let auto_id = create_auto(
+        &store,
+        &json!({
+            "mission_id": mission_id, "name": "sched-expired", "brief": "Schedule",
+            "trigger_kind": "schedule",
+            "trigger_spec": TriggerSpec::Schedule {
+                cron: "0 * * * *".into(), timezone: "UTC".into(),
+                misfire: spawn_core::automation::MisfirePolicy::Skip {},
+            },
+            "timezone": "UTC", "misfire_policy": "skip",
+            "delivery_target": DeliveryTarget::MissionReport { location: "reports".into() },
+            "paid_auth": PaidUsageAuth::Authorized {
+                max_usd_micros: 100_000, grant_id: "g".into(), expires_at_ms: Some(1_000),
+            },
+            "outbound_auth": OutboundAuth::DraftOnly {},
+            "started_at_ms": 0,
+        }),
+    );
+    let req = AdmitRunRequest {
+        automation_id: auto_id,
+        expected_generation: 1,
+        expected_auth_epoch: 1,
+        dedup_key: "schedule:test:1".into(),
+        slot_label: Some("slot".into()),
+        event_source: None,
+        event_id: None,
+        new_last_slot_ms: None,
+        new_next_due_ms: None,
+        now_ms: 2_000,
+        mode: RunDispatchMode::DispatchTask {
+            worker_label: format!("auto-{auto_id}"),
+            task_brief: "run".into(),
+            billing: "subscription".into(),
+            estimated_cost_usd_micros: 0,
+        },
+    };
+    let AdmitRunOutcome::Blocked {
+        run_id,
+        block_reason,
+    } = store.admit_automation_run(&req).unwrap()
+    else {
+        panic!("expired paid_auth must block a subscription trigger");
+    };
+    assert!(block_reason.contains("paid_auth_expired"), "{block_reason}");
+    let run = store
+        .list_automation_runs(Some(auto_id), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Blocked);
+
+    let event_auto = make_event_auto(&store, mission_id, "cap-live", 100_000);
+    db.execute(
+        "update spawn_automations set spent_usd_micros = 100000 where id = $1",
+        &[&event_auto],
+    )
+    .unwrap();
+    let req = admit_event(
+        event_auto,
+        event_dedup_key("github", "evt-cap-live"),
+        ("github", "evt-cap-live"),
+        2_000,
+        0,
+    );
+    let AdmitRunOutcome::Blocked { block_reason, .. } = store.admit_automation_run(&req).unwrap()
+    else {
+        panic!("cap reached must block an unestimated subscription event");
+    };
+    assert!(block_reason.contains("paid_cap_exceeded"), "{block_reason}");
+}
+
+#[test]
+fn automation_refreshes_late_cost_rows_at_admission_and_completion() {
+    let (store, schema) = store("auto_late_cost_refresh");
+    let mut db = admin(&schema);
+    let mission_id = store
+        .mission_add("Late cost", &json!(["/repo/late-cost"]), "owner")
+        .unwrap();
+    let auto_id = make_event_auto(&store, mission_id, "late-cost", 500_000);
+    let finish = |run_id: i64, cost: i64, at: i64| CompleteRunRequest {
+        run_id,
+        status: RunStatus::Completed,
+        cost_usd_micros: cost,
+        deliverable_ref: Some("m".into()),
+        outbound_state: OutboundState::NotRequired {},
+        decision_needed: None,
+        finished_at_ms: at,
+    };
+    let req1 = admit_event(
+        auto_id,
+        event_dedup_key("github", "late-1"),
+        ("github", "late-1"),
+        1_000,
+        10_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id: run1,
+        task_id: Some(task1),
+    } = store.admit_automation_run(&req1).unwrap()
+    else {
+        panic!("run1");
+    };
+    store
+        .complete_automation_run(&finish(run1, 10_000, 2_000))
+        .unwrap();
+    insert_cost(&mut db, "late-cost-1", task1, mission_id, "0.08");
+    let req2 = admit_event(
+        auto_id,
+        event_dedup_key("github", "late-2"),
+        ("github", "late-2"),
+        3_000,
+        10_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id: run2,
+        task_id: Some(task2),
+    } = store.admit_automation_run(&req2).unwrap()
+    else {
+        panic!("run2");
+    };
+    assert_eq!(spent_usd(&store, mission_id), 80_000);
+    assert_eq!(
+        store
+            .list_automation_runs(Some(auto_id), None, 20)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == run1)
+            .unwrap()
+            .cost_usd_micros,
+        80_000
+    );
+    store
+        .complete_automation_run(&finish(run2, 20_000, 4_000))
+        .unwrap();
+    assert_eq!(spent_usd(&store, mission_id), 100_000);
+    insert_cost(&mut db, "late-cost-2", task2, mission_id, "0.05");
+    let req3 = admit_event(
+        auto_id,
+        event_dedup_key("github", "late-3"),
+        ("github", "late-3"),
+        5_000,
+        10_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id: run3,
+        task_id: Some(_),
+    } = store.admit_automation_run(&req3).unwrap()
+    else {
+        panic!("run3");
+    };
+    assert_eq!(spent_usd(&store, mission_id), 130_000);
+    insert_cost(&mut db, "late-cost-3", task1, mission_id, "0.10");
+    store
+        .complete_automation_run(&finish(run3, 1_000, 6_000))
+        .unwrap();
+    assert_eq!(spent_usd(&store, mission_id), 231_000);
+    assert_eq!(
+        store
+            .list_automation_runs(Some(auto_id), None, 20)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == run1)
+            .unwrap()
+            .cost_usd_micros,
+        180_000
+    );
+}
+
+#[test]
+fn automation_cancel_ops_clear_gated_accepted_and_landing_tasks() {
+    let (store, schema) = store("auto_cancel_gated_landing");
+    let mut db = admin(&schema);
+    let mission_id = store
+        .mission_add("Cancel gated", &json!(["/repo/cancel-gated"]), "owner")
+        .unwrap();
+    db.execute(
+        "update mission_missions set gate = '/gate', accept = 'gate' where id = $1",
+        &[&mission_id],
+    )
+    .unwrap();
+    let (pause_auto, pause_task) = admit_automation_task(&store, mission_id, "gated-accepted", 1);
+    db.execute(
+        "update mission_tasks set state = 'accepted' where id = $1",
+        &[&pause_task],
+    )
+    .unwrap();
+    let paused = store
+        .human_automation("pause", &json!({ "id": pause_auto, "reason": "halt" }))
+        .unwrap();
+    assert_eq!(
+        (
+            paused["auth_epoch"].as_i64(),
+            paused["cancelled_tasks"].as_i64()
+        ),
+        (Some(2), Some(1))
+    );
+    assert_eq!(task_state(&mut db, pause_task), "cancelled");
+
+    let (cancel_auto, landing_task) = admit_automation_task(&store, mission_id, "landing-task", 2);
+    db.execute(
+        "update mission_tasks set state = 'landing' where id = $1",
+        &[&landing_task],
+    )
+    .unwrap();
+    let cancelled = store
+        .human_automation("cancel", &json!({ "id": cancel_auto, "reason": "stop" }))
+        .unwrap();
+    assert_eq!(
+        (
+            cancelled["auth_epoch"].as_i64(),
+            cancelled["cancelled_tasks"].as_i64()
+        ),
+        (Some(2), Some(1))
+    );
+    assert_eq!(task_state(&mut db, landing_task), "cancelled");
+    let from_landing: bool = db
+        .query_one(
+            "select exists(select 1 from spawn_events e where e.session_id = 'session_control' \
+               and e.event_name = 'control.recorded' and e.kind #>> '{detail,record,type}' = 'task.cancelled' \
+               and e.kind #>> '{detail,record,id}' = $1 and (e.kind #>> '{detail,record,from_landing}')::boolean)",
+            &[&landing_task.to_string()],
+        )
+        .unwrap()
+        .get(0);
+    assert!(from_landing);
+
+    let (revoke_auto, locked_task) = admit_automation_task(&store, mission_id, "remote-locked", 3);
+    db.execute(
+        "update mission_tasks set state = 'accepted' where id = $1",
+        &[&locked_task],
+    )
+    .unwrap();
+    lock_remote_return(&mut db, locked_task);
+    let revoked = store
+        .human_automation(
+            "revoke_auth",
+            &json!({ "id": revoke_auto, "reason": "revoke" }),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            revoked["auth_epoch"].as_i64(),
+            revoked["cancelled_tasks"].as_i64()
+        ),
+        (Some(2), Some(0))
+    );
+    assert_eq!(task_state(&mut db, locked_task), "accepted");
+
+    let (stop_auto, stop_task) = admit_automation_task(&store, mission_id, "guardrail-landing", 4);
+    db.execute(
+        "update mission_tasks set state = 'landing' where id = $1",
+        &[&stop_task],
+    )
+    .unwrap();
+    assert!(
+        store
+            .stop_automation_guardrail(stop_auto, 1, "spend_cap_reached", 20_000)
+            .unwrap()
+    );
+    assert_eq!(task_state(&mut db, stop_task), "cancelled");
+    let stop_epoch: i64 = db
+        .query_one(
+            "select auth_epoch from spawn_automations where id = $1",
+            &[&stop_auto],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(stop_epoch, 2);
 }

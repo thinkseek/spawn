@@ -93,7 +93,9 @@ impl Counts {
     }
 
     fn gate_ms(&self) -> i64 {
-        self.gate_runs.iter().sum()
+        self.gate_runs
+            .iter()
+            .fold(0_i64, |a, &ms| a.saturating_add(ms))
     }
 }
 
@@ -109,13 +111,13 @@ pub(crate) fn union_ms(intervals: &[(i64, Option<i64>)], window: Window) -> i64 
         cur = match cur {
             Some((o, c)) if s <= c => Some((o, c.max(e))),
             Some((o, c)) => {
-                total += c - o;
+                total = total.saturating_add(c.saturating_sub(o));
                 Some((s, e))
             }
             None => Some((s, e)),
         };
     }
-    total + cur.map_or(0, |(o, c)| c - o)
+    total.saturating_add(cur.map_or(0, |(o, c)| c.saturating_sub(o)))
 }
 
 fn tally_verifications(history: &History, window: Window) -> VerificationTally {
@@ -422,7 +424,9 @@ fn marks_per_landing(
     total: &str,
     breakdown: &str,
 ) -> Dimension {
-    let sum: usize = table.iter().map(|(k, _)| c.count(*k)).sum();
+    let sum: usize = table
+        .iter()
+        .fold(0, |a, (k, _)| a.saturating_add(c.count(*k)));
     let map: Map<String, Value> = table
         .iter()
         .map(|(k, n)| ((*n).to_string(), json!(c.count(*k))))
@@ -563,7 +567,9 @@ fn interventions_total(c: &Counts) -> usize {
     } else {
         &WITH_QUEUE[..4]
     };
-    table.iter().map(|(k, _)| c.count(*k)).sum()
+    table
+        .iter()
+        .fold(0, |a, (k, _)| a.saturating_add(c.count(*k)))
 }
 
 fn rate_milli(num: usize, den: usize) -> Option<i64> {

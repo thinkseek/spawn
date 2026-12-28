@@ -176,7 +176,7 @@ impl CronExpr {
 
     /// Find the earliest UTC fire instant strictly greater than `after_ms`.
     pub fn next_after(&self, tz: &TimeZoneSpec, after_ms: i64) -> Option<i64> {
-        let start_local = tz.utc_ms_to_local(after_ms - 86_400 * MS_PER_SEC);
+        let start_local = tz.utc_ms_to_local(after_ms.saturating_sub(86_400 * MS_PER_SEC));
         let start_day = days_from_civil(start_local.year, start_local.month, start_local.day);
         for offset in 0..=(366 * 8) {
             let (year, month, day) = super::tz::civil_from_days(start_day + offset);
@@ -208,6 +208,8 @@ impl CronExpr {
     }
 }
 
+const SMALL_CRON_WINDOW_MS: i64 = 17 * 3_600_000;
+
 /// Evaluate a cron schedule from `watermark_ms` to `now_ms` under `misfire`.
 pub fn evaluate_cron(
     expr: &CronExpr,
@@ -225,15 +227,49 @@ pub fn evaluate_cron(
             next_due_ms: expr.next_after(tz, watermark_ms),
         };
     }
-    let due = expr.slots_in_window(tz, watermark_ms, now_ms);
-    apply_misfire(
-        due,
-        watermark_ms,
-        now_ms,
-        misfire,
-        on_time_grace_ms,
-        expr.next_after(tz, now_ms),
-    )
+    let next_due_ms = expr.next_after(tz, now_ms);
+    if now_ms.saturating_sub(watermark_ms) <= SMALL_CRON_WINDOW_MS {
+        let due = expr.slots_in_window(tz, watermark_ms, now_ms);
+        return apply_misfire(
+            due,
+            watermark_ms,
+            now_ms,
+            misfire,
+            on_time_grace_ms,
+            next_due_ms,
+        );
+    }
+    let mut latest = None;
+    for bits in 0..=17 {
+        let span = 3_600_000_i64.saturating_mul(1_i64 << bits);
+        let mut window = expr.slots_in_window(tz, now_ms.saturating_sub(span), now_ms);
+        if let Some(slot) = window.pop() {
+            latest = Some(slot);
+            break;
+        }
+    }
+    let latest = latest.filter(|slot| slot.fire_ms > watermark_ms);
+    let (mut chosen, mut skipped) = (None, Vec::new());
+    if let Some(mut slot) = latest {
+        let on_time = now_ms.saturating_sub(slot.fire_ms) <= on_time_grace_ms;
+        if on_time || matches!(misfire, MisfirePolicy::CatchUpOnce {}) {
+            slot.is_catch_up = !on_time;
+            chosen = Some(slot);
+        } else {
+            skipped.push(slot.slot_key);
+        }
+    }
+    let to_fire: Vec<_> = chosen.into_iter().collect();
+    let new_watermark_ms = to_fire
+        .first()
+        .map_or(now_ms, |s| s.fire_ms)
+        .max(watermark_ms);
+    SlotEvaluation {
+        to_fire,
+        skipped_slots: skipped,
+        new_watermark_ms,
+        next_due_ms,
+    }
 }
 
 /// Evaluate a fixed-interval schedule (`every_secs` anchored at `anchor_ms`)

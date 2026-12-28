@@ -31,7 +31,7 @@ const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default)]
-struct PreflightArgs {
+pub(super) struct PreflightArgs {
     contract: Option<PathBuf>,
     protected: Option<PathBuf>,
     touched: Vec<RepoPath>,
@@ -105,7 +105,7 @@ fn parse_touched_list(raw: &str) -> Result<Vec<RepoPath>, String> {
     Ok(paths)
 }
 
-fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
+pub(super) fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
     let (mut contract, mut protected, mut touched_raw, mut repo_root, mut git_base, mut intent) =
         (None, None, None, None, None, None);
     let mut index = 0;
@@ -129,6 +129,11 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
             .ok_or_else(|| format!("missing value for {arg}\n{PREFLIGHT_USAGE}"))?;
         *slot = Some(val.clone());
         index += 2;
+    }
+    if matches!(git_base.as_deref(), Some(base) if base.starts_with('-')) {
+        return Err(format!(
+            "--git-base must not start with '-'\n{PREFLIGHT_USAGE}"
+        ));
     }
     let args = PreflightArgs {
         contract: contract.map(PathBuf::from),
@@ -379,55 +384,75 @@ fn git_capture(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 /// Parse `git status --porcelain -z` into present, non-deleted repo paths.
 /// Rename/copy records carry a second NUL-terminated original path, which is
 /// consumed and discarded because coverage targets the new path.
-fn parse_porcelain_z(bytes: &[u8]) -> Vec<String> {
+pub(super) fn parse_porcelain_z(bytes: &[u8]) -> Result<Vec<String>, String> {
     let tokens: Vec<&[u8]> = bytes.split(|b| *b == 0).filter(|t| !t.is_empty()).collect();
     let mut paths = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let token = tokens[i];
-        if token.len() >= 4 {
-            let (x, y) = (token[0], token[1]);
-            let renamed = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
-            let deleted = x == b'D' || y == b'D';
-            if !deleted && let Ok(path) = std::str::from_utf8(&token[3..]) {
-                paths.push(path.to_owned());
-            }
-            if renamed {
-                i += 1; // skip the original (source) path token
-            }
+        if token.len() < 4 || token[2] != b' ' {
+            return Err("git status returned a malformed porcelain entry".to_string());
+        }
+        let (x, y) = (token[0], token[1]);
+        let renamed = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
+        let deleted = x == b'D' || y == b'D';
+        let path = std::str::from_utf8(&token[3..])
+            .map_err(|_| "git status returned a path that is not UTF-8".to_string())?;
+        if !deleted {
+            paths.push(path.to_owned());
+        }
+        if renamed {
+            i += 1; // skip the original (source) path token
+            let origin = tokens
+                .get(i)
+                .ok_or("git status rename entry is missing its source")?;
+            std::str::from_utf8(origin)
+                .map_err(|_| "git status returned a non-UTF-8 rename path".to_string())?;
         }
         i += 1;
     }
-    paths
+    Ok(paths)
 }
 
 /// Auto-discover changed/untracked paths: working-tree status plus, when
 /// `git_base` is supplied, the committed `base...HEAD` diff. Deleted paths
 /// are filtered out by the diff-filter and the status parser.
-fn discover_changed_paths(root: &Path, git_base: Option<&str>) -> Result<Vec<RepoPath>, String> {
+pub(super) fn discover_changed_paths(
+    root: &Path,
+    git_base: Option<&str>,
+) -> Result<Vec<RepoPath>, String> {
     let status = git_capture(
         root,
         &["status", "--porcelain", "-z", "--untracked-files=all"],
     )?;
-    let mut raw = parse_porcelain_z(&status);
+    let mut raw = parse_porcelain_z(&status)?;
     if let Some(base) = git_base {
+        if base.starts_with('-') {
+            return Err(format!("git base {base:?} must not start with '-'"));
+        }
         let spec = format!("{base}...HEAD");
-        let diff = git_capture(
-            root,
-            &["diff", "--name-only", "-z", "--diff-filter=ACMR", &spec],
-        )?;
-        raw.extend(
-            diff.split(|b| *b == 0)
-                .filter(|p| !p.is_empty())
-                .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned)),
-        );
+        let args = [
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+            "--end-of-options",
+            &spec,
+        ];
+        let diff = git_capture(root, &args)?;
+        for path in diff.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+            raw.push(
+                std::str::from_utf8(path)
+                    .map_err(|_| "git diff returned a path that is not UTF-8".to_string())?
+                    .to_owned(),
+            );
+        }
     }
     let mut seen = BTreeSet::new();
     let mut paths = Vec::new();
     for candidate in raw {
-        let Ok(path) = RepoPath::new(&candidate) else {
-            continue;
-        };
+        let path = RepoPath::new(&candidate)
+            .map_err(|error| format!("changed path {candidate:?}: {error}"))?;
         if seen.insert(path.clone()) {
             paths.push(path);
         }
@@ -633,7 +658,7 @@ mod tests {
     fn porcelain_z_parser_keeps_present_paths_and_skips_deletes_and_rename_origins() {
         let raw = b" M src/a.rs\0?? src/new.rs\0D  old/gone.rs\0R  src/renamed.rs\0src/orig.rs\0";
         assert_eq!(
-            parse_porcelain_z(raw),
+            parse_porcelain_z(raw).expect("parse"),
             vec!["src/a.rs", "src/new.rs", "src/renamed.rs"]
         );
     }
