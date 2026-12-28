@@ -300,8 +300,11 @@ function normalizeEvaluation(value: unknown) {
   const loss_attribution = isObject(value.loss_attribution)
     ? {
         router_misclassification: readNum(value.loss_attribution.router_misclassification),
+        router_misclassification_24h: optNum(value.loss_attribution.router_misclassification_24h),
         model_capability_or_speed: readNum(value.loss_attribution.model_capability_or_speed),
+        model_capability_or_speed_24h: optNum(value.loss_attribution.model_capability_or_speed_24h),
         harness_compat: readNum(value.loss_attribution.harness_compat),
+        harness_compat_24h: optNum(value.loss_attribution.harness_compat_24h),
         system_friction: readNum(value.loss_attribution.system_friction),
         system_friction_tasks: optNum(value.loss_attribution.system_friction_tasks),
         system_friction_24h: optNum(value.loss_attribution.system_friction_24h),
@@ -337,6 +340,7 @@ function normalizeEvaluation(value: unknown) {
       infra_fault_samples: readNum(r.infra_fault_samples),
       by_difficulty: parseByDifficulty(r.by_difficulty),
       evidence_sufficient: r.evidence_sufficient === true,
+      canary_due: r.canary_due === true,
       recommended_fit: (VALID_FITS.includes(fit as RecommendedFit) ? fit : "needs_evidence") as RecommendedFit,
     };
   };
