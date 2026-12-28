@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 struct StubJudge {
     calls: Arc<Mutex<Vec<JudgeInput>>>,
+    timeouts: Arc<Mutex<Vec<std::time::Duration>>>,
     result: Mutex<Option<Result<Judgement, String>>>,
 }
 
@@ -23,6 +24,15 @@ impl StateJudge for StubJudge {
             Some(Err(e)) => Err(JudgeError::Unavailable(e.clone())),
             None => Err(JudgeError::Unavailable("unset".into())),
         }
+    }
+
+    fn judge_within(
+        &self,
+        input: &JudgeInput,
+        timeout: std::time::Duration,
+    ) -> Result<Judgement, JudgeError> {
+        self.timeouts.lock().unwrap().push(timeout);
+        self.judge(input)
     }
 }
 
@@ -65,6 +75,7 @@ fn blocked_judge() -> (Arc<Mutex<Vec<JudgeInput>>>, StubJudge) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let judge = StubJudge {
         calls: Arc::clone(&calls),
+        timeouts: Arc::new(Mutex::new(Vec::new())),
         result: Mutex::new(Some(Ok(Judgement {
             state: SemanticState::Blocked,
             confidence: Confidence::new(0.95).unwrap(),
@@ -292,4 +303,127 @@ fn hydrates_persisted_blocked_rejects_spoofed_id_isolates_errors_and_caps_ticks(
             .iter()
             .any(|e| e.session_id.as_str() == "session_guardian_n3")
     );
+}
+
+#[test]
+fn cursor_does_not_starve_when_first_two_nodes_fail() {
+    let now = 1_800_000_000_000;
+    let log = MemLog::default();
+    let (calls, judge) = blocked_judge();
+    *judge.result.lock().unwrap() = Some(Err("timeout".into()));
+    let mut gj = GuardianJudge::default();
+    let nodes = [
+        node_preview("n0", now, "idle", Some(&["API Error: 429"])),
+        node_preview("n1", now, "idle", Some(&["API Error: 429"])),
+        node_preview("n2", now, "idle", Some(&["API Error: 429"])),
+        node_preview("n3", now, "idle", Some(&["API Error: 429"])),
+    ];
+    assert_eq!(gj.tick_nodes(&nodes, &log, &judge, now).unwrap(), 0);
+    assert_eq!(
+        gj.tick_nodes(&nodes, &log, &judge, now + GUARDIAN_JUDGE_INTERVAL_MS)
+            .unwrap(),
+        0
+    );
+    let tried: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.session_id.clone())
+        .collect();
+    assert_eq!(
+        tried,
+        vec![
+            "session_guardian_n0",
+            "session_guardian_n1",
+            "session_guardian_n2",
+            "session_guardian_n3"
+        ]
+    );
+    assert!(
+        judge
+            .timeouts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|d| *d <= std::time::Duration::from_millis(MAX_TICK_BUDGET_MS))
+    );
+}
+
+#[test]
+fn rejudges_frozen_blocked_and_refuses_previewless_activity_downgrade() {
+    let now = 1_800_000_000_000;
+    let log = MemLog::default();
+    let (calls, judge) = blocked_judge();
+    let mut gj = GuardianJudge::default();
+    let blocked = [node_preview("n252", now, "idle", Some(&["API Error: 429"]))];
+    assert_eq!(gj.tick_nodes(&blocked, &log, &judge, now).unwrap(), 1);
+    assert_eq!(
+        gj.tick_nodes(&blocked, &log, &judge, now + 60_000).unwrap(),
+        0
+    );
+    assert_eq!(
+        gj.tick_nodes(&blocked, &log, &judge, now + 120_000)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        gj.tick_nodes(&blocked, &log, &judge, now + BLOCKED_REJUDGE_MS)
+            .unwrap(),
+        1
+    );
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    // Preview-less non-generic activity returning Waiting must NOT clear Blocked.
+    *judge.result.lock().unwrap() = Some(Ok(Judgement {
+        state: SemanticState::Waiting,
+        confidence: Confidence::new(0.9).unwrap(),
+        probabilities: None,
+        needs_human: None,
+    }));
+    let trimmed = NodeV1 {
+        name: "n252".into(),
+        last_beat_ms: Some(now + BLOCKED_REJUDGE_MS + 60_000),
+        guardian: Some(json!({
+            "enabled": true, "state": "idle", "engine": "claude",
+            "activity": "Monitoring n252"
+        })),
+        ..Default::default()
+    };
+    assert_eq!(
+        gj.tick_nodes(&[trimmed], &log, &judge, now + BLOCKED_REJUDGE_MS + 60_000)
+            .unwrap(),
+        0
+    );
+    assert_eq!(log.events.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn hydrated_stale_blocked_rejudges_immediately() {
+    let now = 1_800_000_000_000;
+    let log = MemLog::default();
+    let (calls, judge) = blocked_judge();
+    let mut gj = GuardianJudge::default();
+    let nodes = [node_preview("n0", now, "idle", Some(&["API Error: 429"]))];
+    let fp = match classify_node(&nodes[0], now) {
+        NodeSample::Judge(s) => format!("{:016x}", s.fingerprint),
+        _ => panic!("expected Judge sample"),
+    };
+    let mut obs = Observation::basic(
+        SemanticState::Blocked,
+        None,
+        SessionSeq(1),
+        Confidence::new(0.9).unwrap(),
+        "jev",
+    );
+    obs.fingerprint = Some(fp);
+    gj.hydrate_states(&[SessionState {
+        session_id: SessionId::new("session_guardian_n0").unwrap(),
+        agent_id: AgentId::new("agent_guardian_n0").unwrap(),
+        observation: obs,
+        session_seq: SessionSeq(1),
+        event_id: GlobalPosition(1),
+        recorded_at: Timestamp(now - 4 * 60_000),
+    }]);
+    assert_eq!(gj.tick_nodes(&nodes, &log, &judge, now).unwrap(), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }

@@ -207,10 +207,18 @@ impl StateJudge for JevJudge {
     }
 
     fn judge(&self, input: &JudgeInput) -> Result<Judgement, JudgeError> {
+        self.judge_within(input, self.config.timeout)
+    }
+
+    fn judge_within(&self, input: &JudgeInput, timeout: Duration) -> Result<Judgement, JudgeError> {
+        let effective = self.config.timeout.min(timeout);
+        if effective.is_zero() {
+            return Err(JudgeError::Unavailable("judge deadline exhausted".into()));
+        }
         let body = build_request_for(input, &self.config.model);
         let text = match &self.config.out_sock {
-            Some(path) => post_json_unix(path, &body, self.config.timeout),
-            None => post_json(&endpoint(&self.config.base_url), &body, self.config.timeout),
+            Some(path) => post_json_unix(path, &body, effective),
+            None => post_json(&endpoint(&self.config.base_url), &body, effective),
         }
         .map_err(JudgeError::Unavailable)?;
         parse_reply(&text)

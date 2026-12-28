@@ -202,6 +202,15 @@ pub trait StateJudge: Send + Sync {
 
     /// Classify one snapshot.
     fn judge(&self, input: &JudgeInput) -> Result<Judgement, JudgeError>;
+
+    /// Classify one snapshot within `timeout` (defaults to [`Self::judge`]).
+    fn judge_within(
+        &self,
+        input: &JudgeInput,
+        _timeout: std::time::Duration,
+    ) -> Result<Judgement, JudgeError> {
+        self.judge(input)
+    }
 }
 
 #[cfg(test)]
