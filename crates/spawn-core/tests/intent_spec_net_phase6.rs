@@ -2,7 +2,7 @@
 //! bridge-cursor-and-scoped-memory, host-cas-merkle-depth-and-gc-isolation,
 //! and cli-mission-push-and-scratch-fencing.
 //!
-//! Verifies all 19 workspace `.intent` specifications through the real
+//! Verifies all 22 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 19] = [
+const ALL_SPECS: [(&str, &str); 22] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -100,6 +100,18 @@ const ALL_SPECS: [(&str, &str); 19] = [
     (
         "spec/intent/cli-mission-push-and-scratch-fencing.intent",
         include_str!("../../../spec/intent/cli-mission-push-and-scratch-fencing.intent"),
+    ),
+    (
+        "spec/intent/web-security-and-pty-bounds.intent",
+        include_str!("../../../spec/intent/web-security-and-pty-bounds.intent"),
+    ),
+    (
+        "spec/intent/cli-credential-and-verify-isolation.intent",
+        include_str!("../../../spec/intent/cli-credential-and-verify-isolation.intent"),
+    ),
+    (
+        "spec/intent/core-toml-producer-model-glob-and-lock-order.intent",
+        include_str!("../../../spec/intent/core-toml-producer-model-glob-and-lock-order.intent"),
     ),
 ];
 
@@ -459,7 +471,7 @@ fn phase6_all_19_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 19);
+    assert_eq!(ALL_SPECS.len(), 22);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

@@ -5638,6 +5638,7 @@
       "parent": "domain-missions-fleet",
       "summary": "The unified verifiable chain and DAG orchestration kernel: signed chain export, the DAG store with content-addressed keys and bundles, the CLI dag/verify-chain commands, fast preflight, and runtime wiring through integrate and missions, gated by the A01-A13 chain matrix (PR #535).",
       "files": [
+        "crates/spawn-cli/tests/intent_spec_net_phase7.rs",
         "crates/spawn-cli/tests/single_truth_chain_e2e.rs",
         "crates/spawn-core/src/verified/cairn_verified.rs",
         "crates/spawn-core/src/verified/gate_policy.rs",
@@ -5662,7 +5663,9 @@
         "spec/intent/cairn.proof.json",
         "spec/intent/cairn.release.ll",
         "spec/intent/cas-merkle-and-gc-safety.intent",
+        "spec/intent/cli-credential-and-verify-isolation.intent",
         "spec/intent/cli-mission-push-and-scratch-fencing.intent",
+        "spec/intent/core-toml-producer-model-glob-and-lock-order.intent",
         "spec/intent/d6-cas-integrity.intent",
         "spec/intent/d6-workspace-and-observe-only-isolation.intent",
         "spec/intent/delivery-conservation.intent",
@@ -5680,7 +5683,8 @@
         "spec/intent/serve-auth-and-attach-bounds.intent",
         "spec/intent/serve-auth-and-attach-isolation.intent",
         "spec/intent/task-lifecycle.intent",
-        "spec/intent/task_lifecycle.ca"
+        "spec/intent/task_lifecycle.ca",
+        "spec/intent/web-security-and-pty-bounds.intent"
       ],
       "relations": [
         {

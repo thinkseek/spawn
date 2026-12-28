@@ -1,0 +1,31 @@
+# Spec 22: Core TOML depth, signed producer_model, iterative DP glob, and PG lock ordering
+# Anchors PR #1190 (Audit 42): bounded TOML dotted keys and inline tables, signed
+# producer_model canonical binding, polynomial-time iterative DP double-star globs,
+# and deterministic Postgres lock ordering.
+
+node core-toml-producer-model-glob-and-lock-order
+  must_hold: Codegraph TOML parsing bounds dotted keys, table headers, arrays, and inline table nesting at MAX_TOML_DEPTH 128 with ManifestUnsupported diagnostics, and the spawn-cli TOML parser rejects unbounded dotted key, header, and inline depth via MAX_DEPTH 64
+  must_hold: Signed producer_model labels are bound inside AttestationStatement, ReviewAttestationStatement, and the canonical proof digest preimage, validated as trimmed non-empty printable text, required whenever intent tightness_checks are present, and rechecked against the producer family during tightness review
+  must_hold: feature_coverage glob matching evaluates double-star segments with a polynomial-time iterative two-pointer DP without exponential recursive backtracking, preserving double-star pattern semantics including trailing stars
+  must_hold: Postgres writers acquire session_control L3 after any mission L2 lock and before node rows, D6 refs, or mission source lists, human master messages take the shared topology shard lock before per-session L3, and task checkpoint actions take session_control L3 before D6 refs
+  must_not: Recurse unboundedly on deeply dotted TOML keys, header paths, arrays, or inline tables, or fail to emit a deterministic manifest or parse error
+  must_not: Omit producer_model from signed attestations or proof digests, accept blank or untrimmed producer_model, or permit tightness_checks without a signed producer_model
+  must_not: Backtrack exponentially on repeated double-star glob segments or change double-star matching semantics
+  must_not: Acquire session_control L3 before mission L2 or after node rows, D6 refs, or source lists, or take per-session L3 before the topology shard lock
+  positive p_toml_depth_bound oracle=test:oversized_toml_dotted_keys_and_inline_tables_are_bounded: Codegraph TOML rejects oversized dotted keys and inline table nesting with ManifestUnsupported
+  positive p_cli_toml_depth oracle=test:toml_parser_rejects_unbounded_dotted_key_and_header_depth: spawn-cli TOML parser rejects unbounded dotted keys, headers, and inline tables
+  positive p_producer_model_signature oracle=test:producer_model_mutation_breaks_signature_even_with_recomputed_proof: Mutating producer_model invalidates the attestation signature even with a recomputed proof
+  positive p_producer_model_required oracle=test:producer_model_rejects_blank_and_requires_signed_model_for_tightness: Blank producer_model and tightness without signed producer_model are rejected
+  positive p_producer_model_family oracle=test:producer_model_guards_chain_tightness_review_with_production_agent_ids: Chain tightness enforces producer model family independence with production agent ids
+  positive p_glob_dp oracle=test:glob_double_star_backtracking_is_bounded: Repeated double-star glob segments match in bounded polynomial time
+  positive p_lock_order_writers oracle=test:session_control_l3_precedes_node_rows_d6_refs_and_source_move_lists: Postgres writers take session_control L3 before node rows, D6 refs, and source lists
+  positive p_lock_order_topology oracle=test:human_master_message_takes_topology_shard_shared_before_session_l3: Human master message takes the topology shard before per-session L3
+  positive p_behavioral_oracle oracle=test:phase7_intent_spec_net_contract_oracle: Source contracts keep bounded TOML depth, signed producer_model binding, iterative DP glob matching, and deterministic PG lock ordering
+  counterexample c_toml_unbounded_nesting oracle=test:oversized_toml_dotted_keys_and_inline_tables_are_bounded: Deeply dotted keys and inline tables must never parse without a depth diagnostic
+  counterexample c_cli_toml_unbounded_nesting oracle=test:toml_parser_rejects_unbounded_dotted_key_and_header_depth: Unbounded dotted key, header, and inline table depth must never parse in spawn-cli TOML
+  counterexample c_producer_model_mutation oracle=test:producer_model_mutation_breaks_signature_even_with_recomputed_proof: A tampered producer_model must never verify against the original attestation signature
+  counterexample c_producer_model_missing_blank oracle=test:producer_model_rejects_blank_and_requires_signed_model_for_tightness: Blank or missing producer_model must never pass chain verification
+  counterexample c_producer_model_family_selfreview oracle=test:producer_model_guards_chain_tightness_review_with_production_agent_ids: Same-family or producer-family reviewers must never approve tightness checks
+  counterexample c_glob_exponential_backtrack oracle=test:glob_double_star_backtracking_is_bounded: Repeated double-star glob matching must never backtrack exponentially
+  counterexample c_lock_order_inversion oracle=test:session_control_l3_precedes_node_rows_d6_refs_and_source_move_lists: Writers must never lock node rows, D6 refs, or source lists before session_control L3
+  counterexample c_topology_lock_order oracle=test:human_master_message_takes_topology_shard_shared_before_session_l3: Human master messages must never take per-session L3 before the shared topology shard
