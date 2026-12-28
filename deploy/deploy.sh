@@ -798,8 +798,10 @@ git merge-base --is-ancestor "$old" "$head" || die "HEAD does not contain missio
 tracked_modules=$(git ls-tree -r --name-only "$head" | grep -E '(^|/)node_modules/' | head -n 3) || true
 [ -z "$tracked_modules" ] || die "HEAD tracks node_modules/: $(printf '%s' "$tracked_modules" | tr '\n' ' ')"
 
+mkdir -p -m 700 "$live/backups"
 dump=$live/backups/spawn-$(date +%Y%m%d-%H%M%S).dump
-with_db "$SPAWN_DATABASE_URL" pg_dump -Fc -f "$dump"
+(umask 077; with_db "$SPAWN_DATABASE_URL" pg_dump -Fc -f "$dump")
+chmod 0600 "$dump"
 say "backup $dump ($(stat -c %s "$dump") bytes)"
 
 rm_tree "$export_dir"; mkdir -m 700 "$export_dir"

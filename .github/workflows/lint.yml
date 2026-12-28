@@ -124,6 +124,9 @@ jobs:
       - name: Credential health checks
         run: sh rsi/scenarios/check-credential-health.sh
 
+      - name: Cairn wiring parity check
+        run: python3 -I scripts/check-cairn-wiring.py
+
       - name: ShellCheck strict on the new docs test harness
         run: shellcheck scripts/test-check-docs.sh
 

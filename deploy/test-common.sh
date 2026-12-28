@@ -31,8 +31,6 @@ assert_not_grep() {
   else pass "$what"; fi
 }
 
-jq_ok() { jq -e "$1" "$2" >/dev/null; }
-
 mk_exec() {
   mkdir -p "$(dirname "$1")"
   if [ "$#" -ge 2 ]; then printf '%s\n' "$2" >"$1"; else cat >"$1"; fi

@@ -32,12 +32,12 @@ declare -A val_flags=(
 )
 while [ "$#" -gt 0 ]; do
   if [ -n "${val_flags[$1]+x}" ]; then
-    [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a non-empty value"
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then die_usage "$1 requires a non-empty value"; fi
     printf -v "${val_flags[$1]}" '%s' "$2"; shift 2
   else
     case "$1" in
       --dry-run) dry_run=1; shift ;; --skip-backup) skip_backup=1; shift ;;
-      --ssh-opt) [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a value"; ssh_opts+=("$2"); shift 2 ;;
+      --ssh-opt) if [ "$#" -lt 2 ] || [ -z "$2" ]; then die_usage "$1 requires a value"; fi; ssh_opts+=("$2"); shift 2 ;;
       -h | --help) usage ;; --) shift; break ;; -*) die_usage "unknown argument: $1" ;;
       *) if [ -z "$tag" ]; then tag=$1; else die_usage "unexpected argument: $1"; fi; shift ;;
     esac
@@ -60,20 +60,47 @@ else agents_url="http://127.0.0.1:8787/api/agents"; fi
 for n in "$nodes_expected" "$worker_settle_secs" "$probe_retries" "$probe_interval" "$home_timeout_secs"; do
   [[ "$n" =~ ^[0-9]+$ ]] || die_usage "numeric option must be a whole number, got '$n'"
 done
-[ "$nodes_expected" -ge 1 ] && [ "$probe_retries" -ge 1 ] || die_usage "--nodes-expected and --probe-retries must be >= 1"
+if [ "$nodes_expected" -lt 1 ] || [ "$probe_retries" -lt 1 ]; then
+  die_usage "--nodes-expected and --probe-retries must be >= 1"
+fi
+for v in "$gcp_host" "$orb_host" "$repo_dir" "$rsi_dir" "$gcp_token_file" "$truth_url" "$home_url" "$artifact_dir" "$release_base_url" "$missions_git" "$missions_source" "$controller_dir" "$controller_git_dir" "$controller_name"; do
+  case "$v" in *[[:cntrl:]]*) die_usage "operator-supplied flag values must not contain newlines or control characters" ;; esac
+done
+case "$gcp_host" in -*) die_usage "--gcp-host must not start with '-'" ;; esac
+case "$orb_host" in -*) die_usage "--orb-host must not start with '-'" ;; esac
+
+# Escape a value for safe insertion inside a double-quoted remote shell string.
+# Literal $HOME in the built-in defaults is preserved so the remote host expands it.
+dq_esc() {
+  local v=$1
+  v=${v//\$HOME/__SPAWN_REMOTE_HOME__}
+  v=${v//\\/\\\\}
+  v=${v//\"/\\\"}
+  v=${v//\$/\\\$}
+  v=${v//\`/\\\`}
+  v=${v//__SPAWN_REMOTE_HOME__/\$HOME}
+  printf '%s' "$v"
+}
 
 [ -z "${SPAWN_DATABASE_URL:-}" ] || ssh_opts+=(-o SendEnv=SPAWN_DATABASE_URL)
 trap 'unset SPAWN_DATABASE_URL 2>/dev/null || true' EXIT
 
 ssh_run() { [ "$dry_run" -eq 1 ] && { printf '[dry-run] ssh %s ::\n%s\n' "$1" "$2"; return 0; }; "$ssh_bin" "${ssh_opts[@]+"${ssh_opts[@]}"}" "$1" "$2"; }
 ssh_capture() { [ "$dry_run" -eq 1 ] && { printf '[dry-run] ssh %s :: %s\n' "$1" "$2" >&2; printf '%s' "${3:-}"; return 0; }; "$ssh_bin" "${ssh_opts[@]+"${ssh_opts[@]}"}" "$1" "$2"; }
-render_tpl() { local tpl=$1 pair; shift; for pair in "$@"; do tpl=${tpl//"__${pair%%=*}__"/${pair#*=}}; done; printf '%s' "$tpl"; }
-gcp_target_head() { ssh_capture "$gcp_host" "jq -r '.head // empty' \"$rsi_dir/releases/$tag/feature-landings.json\"" "0000000000000000000000000000000000000000" | tr -d '[:space:]'; }
+render_tpl() {
+  local tpl=$1 pair key val; shift
+  for pair in "$@"; do
+    key=${pair%%=*}; val=$(dq_esc "${pair#*=}")
+    tpl=${tpl//"__${key}__"/$val}
+  done
+  printf '%s' "$tpl"
+}
+gcp_target_head() { ssh_capture "$gcp_host" "jq -r '.head // empty' \"$(dq_esc "$rsi_dir")/releases/$tag/feature-landings.json\"" "0000000000000000000000000000000000000000" | tr -d '[:space:]'; }
 
 phase_gcp_control_plane() {
   say "phase 1/4: gcp-edge ($gcp_host) control-plane upgrade to $tag with Feature Map contract gate"
   local backup_flag=""; [ "$skip_backup" -eq 0 ] || backup_flag="--skip-backup"
-  ssh_run "$gcp_host" "\"$rsi_dir/releases/$tag/spawn\" ops upgrade --rsi-dir \"$rsi_dir\" --role control-plane --version \"$tag\" --verify-feature-contract --serve-token-file \"$gcp_token_file\" --probe-retries \"$probe_retries\" --probe-interval \"$probe_interval\" $backup_flag" ||
+  ssh_run "$gcp_host" "\"$(dq_esc "$rsi_dir")/releases/$tag/spawn\" ops upgrade --rsi-dir \"$(dq_esc "$rsi_dir")\" --role control-plane --version \"$tag\" --verify-feature-contract --serve-token-file \"$(dq_esc "$gcp_token_file")\" --probe-retries \"$probe_retries\" --probe-interval \"$probe_interval\" $backup_flag" ||
     die "gcp-edge control-plane rollout to $tag failed; aborting before orb and controller steps (orb $orb_host untouched)"
   say "gcp-edge control-plane is on $tag and passed the Feature Map contract"
 }
@@ -131,11 +158,12 @@ REMOTE_MISSIONS
   if [ "$dry_run" -ne 1 ]; then
     grep -q '^FLEET_MISSIONS_REF ' <<<"$out" || die "missions fast-forward did not report FLEET_MISSIONS_REF"
     read -r _ old_main new_main <<<"$(printf '%s\n' "$out" | grep '^FLEET_MISSIONS_REF ' | tail -n 1)"
+    [[ "$old_main" =~ ^[0-9a-f]{40}$ && "$new_main" =~ ^[0-9a-f]{40}$ ]] || die "missions fast-forward reported invalid commit ids"
   fi
-  ssh_run "$gcp_host" "SPAWN_BIN=\"$rsi_dir/bin/spawn\" bash \"$repo_dir/deploy/controller.sh\" update \"$controller_name\" \"$controller_git_dir\" \"$target_head\"" || die "controller.sh update failed"
-  ssh_run "$gcp_host" "bash \"$repo_dir/deploy/controller.sh\" verify \"$controller_name\"" || die "controller.sh verify failed"
+  ssh_run "$gcp_host" "SPAWN_BIN=\"$(dq_esc "$rsi_dir")/bin/spawn\" bash \"$(dq_esc "$repo_dir")/deploy/controller.sh\" update \"$(dq_esc "$controller_name")\" \"$(dq_esc "$controller_git_dir")\" \"$target_head\"" || die "controller.sh update failed"
+  ssh_run "$gcp_host" "bash \"$(dq_esc "$repo_dir")/deploy/controller.sh\" verify \"$(dq_esc "$controller_name")\"" || die "controller.sh verify failed"
   if [ "$dry_run" -ne 1 ] && [ -n "$old_main" ] && [ -n "$new_main" ]; then
-    ssh_run "$gcp_host" "\"$rsi_dir/bin/spawn\" mission moved --source \"$missions_git\" --from \"$old_main\" --to \"$new_main\"" || die "spawn mission moved failed"
+    ssh_run "$gcp_host" "\"$(dq_esc "$rsi_dir")/bin/spawn\" mission moved --source \"$(dq_esc "$missions_git")\" --from \"$old_main\" --to \"$new_main\"" || die "spawn mission moved failed"
     say "recorded spawn mission moved ${old_main:0:12} -> ${new_main:0:12}"
   fi
 }
@@ -143,11 +171,11 @@ REMOTE_MISSIONS
 phase_align() {
   say "phase 4/4: final alignment check"
   local gcp_cur orb_cur gcp_tag orb_tag nodes_json node_active target_head tpl truth_script aligned=1
-  gcp_cur=$(ssh_capture "$gcp_host" "readlink -- \"$rsi_dir/current\"" "releases/$tag")
-  orb_cur=$(ssh_capture "$orb_host" "readlink -- \"$rsi_dir/current\"" "releases/$tag")
+  gcp_cur=$(ssh_capture "$gcp_host" "readlink -- \"$(dq_esc "$rsi_dir")/current\"" "releases/$tag")
+  orb_cur=$(ssh_capture "$orb_host" "readlink -- \"$(dq_esc "$rsi_dir")/current\"" "releases/$tag")
   gcp_tag=$(basename -- "$(printf '%s' "$gcp_cur" | tr -d '[:space:]')")
   orb_tag=$(basename -- "$(printf '%s' "$orb_cur" | tr -d '[:space:]')")
-  nodes_json=$(ssh_capture "$gcp_host" "\"$rsi_dir/bin/spawn\" node list --json" '[]')
+  nodes_json=$(ssh_capture "$gcp_host" "\"$(dq_esc "$rsi_dir")/bin/spawn\" node list --json" '[]')
   node_active=$(printf '%s' "$nodes_json" | jq -r '[.[] | select(.status == "active" or .state == "active")] | length' 2>/dev/null | tr -d '[:space:]' || echo 0)
   target_head=$(gcp_target_head)
   tpl=$(cat <<'REMOTE_TRUTH'
@@ -200,7 +228,9 @@ REMOTE_TRUTH
   fi
   [ "$gcp_tag" = "$tag" ] || { warn "alignment: $gcp_host current=$gcp_tag != $tag"; aligned=0; }
   [ "$orb_tag" = "$tag" ] || { warn "alignment: $orb_host current=$orb_tag != $tag"; aligned=0; }
-  [[ "$node_active" =~ ^[0-9]+$ ]] && [ "$node_active" -ge "$nodes_expected" ] || { warn "alignment: active nodes $node_active < $nodes_expected"; aligned=0; }
+  if ! [[ "$node_active" =~ ^[0-9]+$ ]] || [ "$node_active" -lt "$nodes_expected" ]; then
+    warn "alignment: active nodes $node_active < $nodes_expected"; aligned=0
+  fi
   ssh_run "$gcp_host" "$truth_script" || { warn "alignment: Feature Map truth/purity check failed on $gcp_host"; aligned=0; }
   if [ "$aligned" -eq 1 ]; then say "ROLLOUT ALIGNED: $gcp_host == $orb_host == $tag; nodes $node_active/$nodes_expected; truth purity clean"
   else die "rollout finished but alignment check failed"; fi

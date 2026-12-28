@@ -43,21 +43,3 @@ gate_scratch() {
     fi
     printf '%s\n' "$gate_scratch_dir"
 }
-
-gate_scratch_owner() {
-    owner_file=$1/$GATE_SCRATCH_OWNER
-    owner_here=$(proc_identity) || owner_here=""
-    if [ ! -f "$owner_file" ] || [ -L "$owner_file" ] || [ -z "$owner_here" ] || [ -z "$(proc_start "$$")" ]; then
-        echo unknown; return 0
-    fi
-    owner_pid="" owner_start="" owner_boot="" owner_ns="" owner_rest=""
-    IFS=' ' read -r owner_pid owner_start owner_boot owner_ns owner_rest <"$owner_file" 2>/dev/null || :
-    case "$owner_pid$owner_start" in '' | *[!0-9]*) echo unknown; return 0 ;; esac
-    if [ -z "$owner_pid" ] || [ -z "$owner_start" ] || [ -z "$owner_boot" ] || [ -z "$owner_ns" ] || [ -n "$owner_rest" ]; then
-        echo unknown
-    elif [ "$owner_boot" != "${owner_here% *}" ]; then echo gone
-    elif [ "$owner_ns" != "${owner_here#* }" ]; then echo unknown
-    elif [ "$(proc_start "$owner_pid")" = "$owner_start" ]; then echo alive
-    else echo gone
-    fi
-}

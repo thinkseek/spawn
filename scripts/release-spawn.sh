@@ -11,8 +11,9 @@
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck disable=SC2034
 prog=release-spawn die_prefix="error: " usage_src=${BASH_SOURCE[0]}
-# shellcheck source=scripts/lib-common.sh
+# shellcheck source=scripts/lib-common.sh disable=SC1091
 . "$script_dir/lib-common.sh"
 require_bash44 "$prog"
 
@@ -39,7 +40,7 @@ declare -A val_flags=(
 )
 while [ "$#" -gt 0 ]; do
   if [ -n "${val_flags[$1]+x}" ]; then
-    [ "$#" -ge 2 ] && [ -n "$2" ] || die_usage "$1 requires a value"
+    if [ "$#" -lt 2 ] || [ -z "$2" ]; then die_usage "$1 requires a value"; fi
     printf -v "${val_flags[$1]}" '%s' "$2"; shift 2
   else
     case "$1" in
@@ -75,6 +76,10 @@ done
 [ -z "$tag" ] || { [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$tag" != */* ]]; } || die_usage "invalid --tag '$tag'"
 case "$sha_arg" in
   "" | -* | +* | *:* | *\** | *\?* | *\[* | *..* | *@\{* | *[[:space:]]* | *[[:cntrl:]]*) die_usage "invalid --sha '$sha_arg'" ;;
+esac
+case "$source_repo" in
+  -*) die_usage "invalid --source-repo '$source_repo'" ;;
+  *[[:cntrl:]]*) die_usage "invalid --source-repo (control characters not allowed)" ;;
 esac
 
 source_is_local=0
@@ -244,7 +249,9 @@ resolve_aarch64_cross_tools() {
   local cc_bin="${CC_aarch64_unknown_linux_gnu:-$(command -v aarch64-linux-gnu-zigcc 2>/dev/null || command -v aarch64-linux-gnu-gcc 2>/dev/null || true)}"
   local ar_bin="${AR_aarch64_unknown_linux_gnu:-$(command -v aarch64-linux-gnu-zigar 2>/dev/null || command -v aarch64-linux-gnu-ar 2>/dev/null || true)}"
   local ld_bin="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-$cc_bin}"
-  [ -n "$cc_bin" ] && [ -n "$ar_bin" ] || die "cross-compiling linux/aarch64 requires aarch64-linux-gnu-{zigcc/gcc,zigar/ar}"
+  if [ -z "$cc_bin" ] || [ -z "$ar_bin" ]; then
+    die "cross-compiling linux/aarch64 requires aarch64-linux-gnu-{zigcc/gcc,zigar/ar}"
+  fi
   printf '%s\n%s\n%s\n' "$cc_bin" "$ar_bin" "$ld_bin"
 }
 check_target_toolchain() {
@@ -287,11 +294,16 @@ build_version_from_commit() {
   local ws_ver rev_count
   ws_ver=$(run_unlocked git -C "$1" show "${2}:Cargo.toml" 2>/dev/null | python3 -c 'import re, sys; m = re.search(r"(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*\"([^\"]+)\"", sys.stdin.read()); print(m.group(1) if m else "0.1.0")')
   rev_count=$(run_unlocked git -C "$1" rev-list --first-parent --count "$2") || die "cannot count commits at $2"
-  [[ "$rev_count" =~ ^[0-9]+$ ]] && [ "$rev_count" -ge 1 ] || die "invalid commit count '$rev_count'"
+  if ! [[ "$rev_count" =~ ^[0-9]+$ ]] || [ "$rev_count" -lt 1 ]; then
+    die "invalid commit count '$rev_count'"
+  fi
   [[ "$ws_ver" =~ ^([0-9]+)\.([0-9]+)\.0$ ]] && printf '%s\n' "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${rev_count}" || printf '%s\n' "$ws_ver"
 }
 build_version_from_tag() { [[ "$1" =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)-.+ ]] && printf '%s\n' "${BASH_REMATCH[1]}" || printf '%s\n' "${1#v}"; }
-infer_gh_repo() { local u; u=$(run_unlocked git -C "$1" remote get-url origin 2>/dev/null || true); [[ "$u" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]] && printf '%s' "${BASH_REMATCH[1]}" || true; }
+infer_gh_repo() {
+  local u; u=$(run_unlocked git -C "$1" remote get-url origin 2>/dev/null || true)
+  if [[ "$u" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; fi
+}
 gh_state_query() {
   local re=$1 desc=$2 out_msg rc=0; shift 2
   out_msg=$(run_net gh "$@" 2>&1) || rc=$?
@@ -315,8 +327,8 @@ acquire_lock 9 "$cache_dir/release.lock" LOCK_FALLBACK_DIR
 
 # 1. Sync & pin exact full commit in fixed-path clean checkout
 t_sync_start=$(now_ms); repo_dir="$cache_dir/repo"
-if [ ! -d "$repo_dir/.git" ]; then say "initializing clean release checkout at $repo_dir"; run_net git clone --no-checkout "$source_repo" "$repo_dir"
-else run_unlocked git -C "$repo_dir" remote set-url origin "$source_repo"; fi
+if [ ! -d "$repo_dir/.git" ]; then say "initializing clean release checkout at $repo_dir"; run_net git clone --no-checkout -- "$source_repo" "$repo_dir"
+else run_unlocked git -C "$repo_dir" remote set-url origin -- "$source_repo"; fi
 
 target_commit=""
 if [[ "$sha_arg" =~ ^[0-9a-fA-F]{40}$ ]]; then target_commit=$(printf '%s' "$sha_arg" | tr '[:upper:]' '[:lower:]')
@@ -337,7 +349,9 @@ if [ -n "$target_commit" ]; then
 else
   say "fetching ref '$sha_arg' from $source_repo_safe"
   run_net git -C "$repo_dir" fetch --no-tags -- origin "$sha_arg" || die "could not fetch ref '$sha_arg'"
-  [ -f "$repo_dir/.git/FETCH_HEAD" ] && [ "$(awk 'NF > 0 { c++ } END { print c + 0 }' "$repo_dir/.git/FETCH_HEAD")" -eq 1 ] || die "ambiguous FETCH_HEAD for '$sha_arg'"
+  if [ ! -f "$repo_dir/.git/FETCH_HEAD" ] || [ "$(awk 'NF > 0 { c++ } END { print c + 0 }' "$repo_dir/.git/FETCH_HEAD")" -ne 1 ]; then
+    die "ambiguous FETCH_HEAD for '$sha_arg'"
+  fi
   full_sha=$(run_unlocked git -C "$repo_dir" rev-parse --verify --end-of-options "FETCH_HEAD^{commit}" 2>/dev/null) || die "fetched ref did not resolve to a commit"
 fi
 [ "$(run_unlocked git -C "$repo_dir" rev-parse --is-shallow-repository)" != "true" ] || die "shallow release checkout $repo_dir not allowed"
@@ -385,7 +399,8 @@ fi
 # 2. Parallel build phase
 t_build_start=$(now_ms)
 log_dir=$(mktemp -d "$cache_dir/run-logs.XXXXXX"); SCRATCH_DIRS+=("$log_dir")
-bundled_lld_dir=""; bundled_lld_dir=$(detect_bundled_lld_dir) && say "using bundled LLD from $bundled_lld_dir" || true
+bundled_lld_dir=""
+if bundled_lld_dir=$(detect_bundled_lld_dir); then say "using bundled LLD from $bundled_lld_dir"; fi
 
 build_rust_target() {
   exec 8>&- 9>&-; export SPAWN_RELEASE_WORKER_TOKEN="$RUN_WORKER_TOKEN"
@@ -475,7 +490,9 @@ primary_stage="$run_stage/$primary_slug" primary_bin_dir=$(bin_dir_for "$primary
 verify_arch_binaries "$primary_bin_dir" "$primary_target"
 primary_manifest_args=(--mode control-plane --bin-dir "$primary_bin_dir" --web-dir "$web_cache_slot/dist" --feature-root "$repo_dir" --scanned-at-ms "$commit_ms" --out-dir "$primary_stage")
 if [ "$primary_target" != "$host_target" ]; then
-  [ -n "$spawn_bin_override" ] && [ -x "$spawn_bin_override" ] || die "non-host primary $primary_target requires executable --spawn-bin"
+  if [ -z "$spawn_bin_override" ] || [ ! -x "$spawn_bin_override" ]; then
+    die "non-host primary $primary_target requires executable --spawn-bin"
+  fi
   primary_manifest_args+=(--spawn-bin "$spawn_bin_override")
 fi
 run_build_env "$manifest_builder" "${primary_manifest_args[@]}"

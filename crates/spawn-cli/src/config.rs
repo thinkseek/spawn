@@ -190,43 +190,13 @@ pub(crate) fn read_token_file(
     env_name: &str,
     path: &Path,
 ) -> Result<zeroize::Zeroizing<String>, String> {
-    use std::io::Read as _;
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-    let shown = path.display();
-    let fail = |e: std::io::Error| format!("{env_name} {shown}: {e}");
-    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
-        .bits()
-        .cast_signed();
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(fail)?;
-    let meta = file.metadata().map_err(fail)?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{env_name} {shown} must be a regular file"));
-    }
-    let mode = meta.mode() & 0o7777;
-    if mode != 0o400 && mode != 0o600 {
-        return Err(format!(
-            "{env_name} {shown} has mode {mode:o}: must be 0400 or 0600"
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(GATEWAY_ADMIN_MAX_TOKEN_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(fail)?;
-    if bytes.len() as u64 > GATEWAY_ADMIN_MAX_TOKEN_FILE {
-        return Err(format!(
-            "{env_name} {shown} is over {GATEWAY_ADMIN_MAX_TOKEN_FILE} bytes"
-        ));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{env_name} {shown} is not UTF-8"))?;
+    let text =
+        crate::config_file::read_private_secret_file(env_name, path, GATEWAY_ADMIN_MAX_TOKEN_FILE)?;
     let trimmed = text.trim();
     if trimmed.len() < GATEWAY_ADMIN_MIN_TOKEN || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(format!(
-            "{env_name} {shown} must hold one token of at least {GATEWAY_ADMIN_MIN_TOKEN} visible ASCII bytes"
+            "{env_name} {} must hold one token of at least {GATEWAY_ADMIN_MIN_TOKEN} visible ASCII bytes",
+            path.display()
         ));
     }
     Ok(zeroize::Zeroizing::new(trimmed.to_string()))

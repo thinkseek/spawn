@@ -15,6 +15,28 @@ candidate=${1:-$(git -C "$repo" rev-parse --short=12 HEAD)}
 [ -x "$live/bin/spawn" ] || die "no live binary $live/bin/spawn"
 [ -f "$live/spawn.env" ] || die "no $live/spawn.env"
 
+check_env_file() {
+  local file=$1 line number=0 name value why=""
+  [ -f "$file" ] || die "no $file"
+  while IFS= read -r line || [ -n "$line" ]; do
+    number=$((number + 1)); why=""
+    if [[ $line == *$'\r' ]]; then why="CRLF line ending (use LF)"
+    elif [[ $line =~ ^[[:space:]]*$ ]]; then continue
+    elif [[ $line =~ ^[[:space:]]*# ]]; then [[ $line == *\\ ]] && why="# comment ending in backslash" || continue
+    elif [[ $line =~ ^[[:space:]]*export[[:space:]] ]]; then why="leading 'export ' not supported by systemd EnvironmentFile"
+    elif [[ $line =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+      name=${line%%=*} value=${line#"$name="}
+      if [[ -z $value ]]; then continue
+      elif [[ $value == \'* ]]; then [[ $value =~ ^\'[^\']*\'$ ]] && continue || why="unclosed single quote"
+      elif [[ $value == \"* ]]; then [[ $value =~ ^\"[^\"\$\`\\]*\"$ ]] && continue || why="double quote contains \$, \`, \" or \\"
+      elif [[ $value == *[[:space:]\$\`\;\&\|\(\)\<\>\"\'\\~]* ]]; then why="unquoted special character/whitespace"
+      else continue; fi
+    else why="not NAME=value, # comment, or blank line"; fi
+    die "$file:$number: $why"
+  done <"$file"
+}
+check_env_file "$live/spawn.env"
+
 set -a
 # shellcheck disable=SC1091
 . "$live/spawn.env"
