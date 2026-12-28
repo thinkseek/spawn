@@ -23,7 +23,14 @@ fn invalid(reason: impl Into<String>) -> DagError {
     }
 }
 
-fn index_nodes(plan: &DagPlan) -> Result<BTreeMap<&str, &NodeSpec>, DagError> {
+pub(super) fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
+    plan.nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect()
+}
+
+fn validate_and_index_nodes(plan: &DagPlan) -> Result<BTreeMap<&str, &NodeSpec>, DagError> {
     let mut by_id = BTreeMap::new();
     for node in &plan.nodes {
         check_ascii_token("node id", &node.id, DAG_ID_CAP)?;
@@ -218,7 +225,7 @@ pub fn validate_plan_topology(plan: &DagPlan) -> Result<Vec<String>, DagError> {
             limit: plan.budget.max_nodes,
         });
     }
-    let by_id = index_nodes(plan)?;
+    let by_id = validate_and_index_nodes(plan)?;
     check_root(plan, &by_id)?;
     for node in &plan.nodes {
         if node.parent.is_some() {

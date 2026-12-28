@@ -233,7 +233,6 @@ fn filter_contracted_wave_frontier(work: &Work, eligible: &mut BTreeSet<i64>) {
             crate::coord_store::dag::WaveCandidate {
                 id: task.id,
                 source: held.contract.source.as_str(),
-                base_commit: &held.contract.base.commit,
                 leases,
                 in_flight: *in_flight,
                 candidate_assigned: *candidate_assigned,

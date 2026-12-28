@@ -10,7 +10,7 @@ use super::wire::RECORD_CAP;
 use crate::id::CommitId;
 
 /// The first line of every baseline attestation statement.
-pub const BASELINE_MAGIC: &[u8] = b"spawn-feature-baseline-v1\n";
+const BASELINE_MAGIC: &[u8] = b"spawn-feature-baseline-v1\n";
 
 impl crate::feature_coverage::FeatureCheck {
     /// The `(kind, check)` pair a baseline run executes, `None` for review.
@@ -75,7 +75,7 @@ pub fn is_commit_sha(commit: &str) -> bool {
 }
 
 impl BaselineAttestationStatement {
-    /// The signed bytes, [`BASELINE_MAGIC`] then compact JSON; refused for a
+    /// The signed bytes, `spawn-feature-baseline-v1\n` then compact JSON; refused for a
     pub fn encode(&self) -> Result<Vec<u8>, CoordError> {
         let what = "baseline attestation";
         let invalid = |reason| CoordError::Invalid { what, reason };

@@ -1533,96 +1533,38 @@ fn dag_metrics_for_production_tree(
     registry: &FeatureRegistry,
     tree: &feature_deps::ProductionDependencyTree,
 ) -> (Option<usize>, Option<usize>) {
-    use spawn_core::coord::dag::{
-        DAG_SCHEMA_VERSION, DagBudget, DagPlan, MAX_DAG_DEPTH, MAX_DAG_FANOUT, MAX_DAG_NODES,
-        MAX_DAG_REWORK, NodeKind, NodeSpec, plan_waves,
-    };
-    use spawn_core::id::CommitId;
-    if !tree.cycle_nodes.is_empty()
-        || registry.features.is_empty()
-        || registry.features.len() + 1 > MAX_DAG_NODES
-    {
+    use spawn_core::coord::dag::{MAX_DAG_FANOUT, MAX_DAG_NODES};
+    let n = registry.features.len();
+    if !tree.cycle_nodes.is_empty() || n == 0 {
         return (None, None);
     }
-    let Ok(base) = CommitId::new("0000000000000000000000000000000000000000") else {
-        return (None, None);
-    };
-    let mut deps: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for e in &tree.edges {
-        deps.entry(e.from.as_str()).or_default().push(e.to.clone());
-    }
-    let mk = |id: String,
-              parent: Option<String>,
-              layer: u32,
-              kind: NodeKind,
-              depends_on: Vec<String>| NodeSpec {
-        id,
-        parent,
-        layer,
-        kind,
-        depends_on,
-        leases: Vec::new(),
-        base_commit: base.clone(),
-    };
-    let feat_nodes: Vec<NodeSpec> = registry
-        .features
-        .iter()
-        .map(|f| {
-            mk(
-                f.id.clone(),
-                Some("feature-root".to_string()),
-                1,
-                NodeKind::LeafUnit,
-                deps.remove(f.id.as_str()).unwrap_or_default(),
-            )
-        })
-        .collect();
-    let mut nodes = vec![mk(
-        "feature-root".to_string(),
-        None,
-        0,
-        NodeKind::ContractRoot,
-        Vec::new(),
-    )];
-    if feat_nodes.len() <= MAX_DAG_FANOUT {
-        nodes.extend(feat_nodes);
+    let (overhead, total) = if n <= MAX_DAG_FANOUT {
+        (1, 1 + n)
     } else {
-        let shards = feat_nodes.len().div_ceil(MAX_DAG_FANOUT);
-        if 1 + shards + feat_nodes.len() > MAX_DAG_NODES {
-            return (None, None);
-        }
-        for (idx, chunk) in feat_nodes.chunks(MAX_DAG_FANOUT).enumerate() {
-            let sid = format!("shard-{idx:03}");
-            nodes.push(mk(
-                sid.clone(),
-                Some("feature-root".to_string()),
-                1,
-                NodeKind::DomainCore,
-                Vec::new(),
-            ));
-            for mut n in chunk.iter().cloned() {
-                n.parent = Some(sid.clone());
-                n.layer = 2;
-                nodes.push(n);
-            }
-        }
-    }
-    let plan = DagPlan {
-        schema_version: DAG_SCHEMA_VERSION.to_string(),
-        plan_id: "feature-map-waves".to_string(),
-        root_base: base,
-        budget: DagBudget {
-            max_depth: MAX_DAG_DEPTH,
-            max_fanout: MAX_DAG_FANOUT,
-            max_nodes: MAX_DAG_NODES,
-            max_rework: MAX_DAG_REWORK,
-        },
-        nodes,
+        (2, 1 + n.div_ceil(MAX_DAG_FANOUT) + n)
     };
-    match plan_waves(&plan) {
-        Ok(s) => (Some(s.wave_count), Some(s.critical_path_len)),
-        Err(_) => (None, None),
+    if total > MAX_DAG_NODES {
+        return (None, None);
     }
+    let mut deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for e in &tree.edges {
+        deps.entry(e.from.as_str()).or_default().push(e.to.as_str());
+    }
+    let mut depth: BTreeMap<&str, usize> = BTreeMap::new();
+    for wave in &tree.waves {
+        for id in wave {
+            let prior = deps
+                .get(id.as_str())
+                .into_iter()
+                .flatten()
+                .filter_map(|d| depth.get(d).copied())
+                .max()
+                .unwrap_or(0);
+            depth.insert(id.as_str(), prior + 1);
+        }
+    }
+    let span = overhead + depth.into_values().max().unwrap_or(0);
+    (Some(span), Some(span))
 }
 
 fn cmd_plan_waves(args: &[String]) -> Result<i32, String> {

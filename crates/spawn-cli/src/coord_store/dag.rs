@@ -10,7 +10,7 @@ use spawn_core::coord::dag::{
     MAX_DAG_FANOUT, MAX_DAG_NODES, MAX_DAG_REWORK, NodeKind, NodeSpec, analyze_critical_path,
     audit_leases, impacted_by_paths, plan_waves,
 };
-use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath, leases_conflict};
+use spawn_core::coord::{FileLockLease, LeaseMode, RepoPath, leases_conflict};
 use spawn_core::id::CommitId;
 use spawn_host::agent_files::read_regular;
 use spawn_host::tree_path::TreePath;
@@ -21,7 +21,6 @@ pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 pub(crate) struct WaveCandidate<'a> {
     pub(crate) id: i64,
     pub(crate) source: &'a str,
-    pub(crate) base_commit: &'a CommitId,
     pub(crate) leases: &'a [FileLockLease],
     pub(crate) in_flight: bool,
     pub(crate) candidate_assigned: bool,
@@ -31,31 +30,11 @@ fn synthetic_commit() -> CommitId {
     CommitId::new("0000000000000000000000000000000000000000").expect("valid synthetic commit")
 }
 
-fn valid_dag_commit(commit: &CommitId) -> CommitId {
-    if spawn_core::coord::dag::validate_commit_id("base_commit", commit).is_ok() {
-        commit.clone()
-    } else {
-        synthetic_commit()
-    }
-}
-
 fn task_node_id(id: i64) -> String {
     if id >= 0 {
         format!("task-{id:019}")
     } else {
         format!("task-neg-{:019}", id.unsigned_abs())
-    }
-}
-
-fn to_dag_lease(lease: &FileLockLease) -> DagLeaseSpec {
-    let (kind, path) = match &lease.path {
-        LeasePath::File(p) => (DagLeaseKind::File, p.as_str().to_owned()),
-        LeasePath::Dir(p) => (DagLeaseKind::Dir, p.as_str().to_owned()),
-    };
-    DagLeaseSpec {
-        path,
-        kind,
-        mode: lease.mode,
     }
 }
 
@@ -132,49 +111,6 @@ fn sharded_plan(
     }
 }
 
-fn source_wave_ready(candidates: &[&WaveCandidate<'_>]) -> Vec<i64> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-    if candidates.len() > MAX_VIEW_DAG_TASKS {
-        return greedy_wave_ready(candidates);
-    }
-    let root_base = valid_dag_commit(candidates[0].base_commit);
-    let mut id_map = BTreeMap::new();
-    let task_nodes: Vec<NodeSpec> = candidates
-        .iter()
-        .map(|cand| {
-            let node_id = task_node_id(cand.id);
-            id_map.insert(node_id.clone(), cand.id);
-            NodeSpec {
-                id: node_id,
-                parent: None,
-                layer: 1,
-                kind: NodeKind::LeafUnit,
-                depends_on: Vec::new(),
-                leases: cand.leases.iter().map(to_dag_lease).collect(),
-                base_commit: valid_dag_commit(cand.base_commit),
-            }
-        })
-        .collect();
-    let plan = sharded_plan("dispatch-frontier", "root", root_base, task_nodes);
-    match plan_waves(&plan) {
-        Ok(schedule) => schedule
-            .waves
-            .into_iter()
-            .find_map(|w| {
-                let ids: Vec<i64> = w
-                    .nodes
-                    .iter()
-                    .filter_map(|id| id_map.get(id).copied())
-                    .collect();
-                (!ids.is_empty()).then_some(ids)
-            })
-            .unwrap_or_default(),
-        Err(_) => greedy_wave_ready(candidates),
-    }
-}
-
 pub(crate) fn wave_ready_assigned(items: &[WaveCandidate<'_>]) -> BTreeSet<i64> {
     let mut by_source: BTreeMap<&str, Vec<&WaveCandidate<'_>>> = BTreeMap::new();
     for item in items {
@@ -195,7 +131,7 @@ pub(crate) fn wave_ready_assigned(items: &[WaveCandidate<'_>]) -> BTreeSet<i64> 
             .collect();
         waiting.sort_by_key(|i| i.id);
         waiting.dedup_by_key(|i| i.id);
-        ready.extend(source_wave_ready(&waiting));
+        ready.extend(greedy_wave_ready(&waiting));
     }
     ready
 }
@@ -608,10 +544,7 @@ pub(crate) fn compute_workspace_impact(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn commit() -> CommitId {
-        CommitId::new("a".repeat(40)).unwrap()
-    }
+    use spawn_core::coord::LeasePath;
 
     fn dir_lock(path: &str, mode: LeaseMode) -> FileLockLease {
         FileLockLease {
@@ -622,7 +555,6 @@ mod tests {
 
     #[test]
     fn wave_ready_and_view_dag_projection_contract() {
-        let base = commit();
         let (l1, l2, l3) = (
             [dir_lock("crates/a", LeaseMode::Exclusive)],
             [dir_lock("crates/a/sub", LeaseMode::Exclusive)],
@@ -631,7 +563,6 @@ mod tests {
         let mk = |id, source, leases, in_flight, candidate_assigned| WaveCandidate {
             id,
             source,
-            base_commit: &base,
             leases,
             in_flight,
             candidate_assigned,

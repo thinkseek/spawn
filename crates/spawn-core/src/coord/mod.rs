@@ -43,12 +43,7 @@ pub use env_hygiene::{find_test_env_in_production, is_documentation_path, is_pur
 pub use error::CoordError;
 pub use extend::{Extension, extension};
 pub use facts::{cited, fact_digests};
-pub use fission::{
-    AdmittedSplit, BudgetField, CONFLICT_TRAILER, FissionContext, Lineage,
-    MAX_ACTIVE_SUBTASKS_PER_RESIDENT, MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, RESIDENT_ID_CAP,
-    SPLIT_BRIEF_CAP, SPLIT_TITLE_CAP, SplitError, SplitProposal, SplitRejection, SubTaskProposal,
-    admit_split, lease_subset_of, parse_split_json,
-};
+pub use fission::{CONFLICT_TRAILER, MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, lease_subset_of};
 pub use handoff::{
     Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HANDOFF_PATH, HandoffDraft,
     HandoffPacket, Outcome,

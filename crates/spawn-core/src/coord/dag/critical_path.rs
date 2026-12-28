@@ -1,24 +1,20 @@
 //! Longest directed path through a validated coordination plan.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::topology::{node_dependencies, validate_plan_topology};
+use super::topology::{index_nodes, node_dependencies, validate_plan_topology};
 use super::types::{DagError, DagPlan, NodeSpec};
 
-/// Longest directed path of a plan, counted in nodes, plus how wide each layer is.
+/// Longest directed path of a plan, counted in nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CriticalPathReport {
-    /// Deepest declared layer in the plan. The root is layer 0.
-    pub max_layer: u32,
     /// Nodes on [`Self::bottleneck_path`], counting the root and the sink.
     pub critical_path_len: usize,
     /// Node ids of one longest path, root first and the terminal sink last.
     pub bottleneck_path: Vec<String>,
-    /// How many nodes declare each layer, keyed by the layer number.
-    pub layer_widths: BTreeMap<u32, usize>,
 }
 
 struct Reach {
@@ -28,60 +24,11 @@ struct Reach {
     via: Option<String>,
 }
 
-fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
-    plan.nodes
-        .iter()
-        .map(|node| (node.id.as_str(), node))
-        .collect()
-}
-
-fn dependency_order<'a>(
-    plan: &'a DagPlan,
-    by_id: &BTreeMap<&'a str, &'a NodeSpec>,
-) -> Vec<&'a str> {
-    let mut pending: BTreeMap<&'a str, BTreeSet<String>> = BTreeMap::new();
-    let mut followers: BTreeMap<&'a str, BTreeSet<&'a str>> = BTreeMap::new();
-    for node in &plan.nodes {
-        let mut predecessors = BTreeSet::new();
-        for dependency in node_dependencies(node) {
-            let Some((&predecessor, _)) = by_id.get_key_value(dependency.as_str()) else {
-                continue;
-            };
-            followers
-                .entry(predecessor)
-                .or_default()
-                .insert(node.id.as_str());
-            predecessors.insert(predecessor.to_owned());
-        }
-        pending.insert(node.id.as_str(), predecessors);
-    }
-    let mut ready: BTreeSet<&'a str> = pending
-        .iter()
-        .filter(|(_, predecessors)| predecessors.is_empty())
-        .map(|(&id, _)| id)
-        .collect();
-    let mut order = Vec::with_capacity(plan.nodes.len());
-    while let Some(id) = ready.pop_first() {
-        order.push(id);
-        for &follower in followers.get(id).into_iter().flatten() {
-            let left = pending.get_mut(follower).expect("follower indexed");
-            left.remove(id);
-            if left.is_empty() {
-                ready.insert(follower);
-            }
-        }
-    }
-    order
-}
-
-fn reach_of<'a>(
-    order: &[&'a str],
-    by_id: &BTreeMap<&'a str, &'a NodeSpec>,
-) -> BTreeMap<String, Reach> {
+fn reach_of(order: &[String], by_id: &BTreeMap<&str, &NodeSpec>) -> BTreeMap<String, Reach> {
     let mut reach: BTreeMap<String, Reach> = BTreeMap::new();
     for id in order {
         let mut best: Option<Reach> = None;
-        for predecessor in node_dependencies(by_id[id]) {
+        for predecessor in node_dependencies(by_id[id.as_str()]) {
             let Some(prior) = reach.get(&predecessor) else {
                 continue;
             };
@@ -92,7 +39,7 @@ fn reach_of<'a>(
             best = Some(prefer(best, candidate, &reach));
         }
         reach.insert(
-            (*id).to_owned(),
+            id.clone(),
             best.unwrap_or(Reach {
                 length: 1,
                 via: None,
@@ -153,27 +100,17 @@ fn terminal_sink(reach: &BTreeMap<String, Reach>) -> Option<String> {
     sink
 }
 
-fn layer_widths(plan: &DagPlan) -> BTreeMap<u32, usize> {
-    let mut widths = BTreeMap::new();
-    for node in &plan.nodes {
-        *widths.entry(node.layer).or_insert(0) += 1;
-    }
-    widths
-}
-
 /// Longest directed path of `plan`, in node count, after its topology checks.
 pub fn analyze_critical_path(plan: &DagPlan) -> Result<CriticalPathReport, DagError> {
-    validate_plan_topology(plan)?;
+    let topo = validate_plan_topology(plan)?;
     let by_id = index_nodes(plan);
-    let reach = reach_of(&dependency_order(plan, &by_id), &by_id);
+    let reach = reach_of(&topo, &by_id);
     let sink = terminal_sink(&reach).ok_or_else(|| DagError::InvalidTopology {
         reason: "plan has no nodes".to_owned(),
     })?;
     let bottleneck_path = bottleneck(&sink, &reach);
     Ok(CriticalPathReport {
-        max_layer: plan.nodes.iter().map(|node| node.layer).max().unwrap_or(0),
         critical_path_len: bottleneck_path.len(),
         bottleneck_path,
-        layer_widths: layer_widths(plan),
     })
 }
