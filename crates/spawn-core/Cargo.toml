@@ -26,6 +26,7 @@ testing = []
 
 [dev-dependencies]
 spawn-core = { path = ".", features = ["testing"] }
+spawn-cas = { path = "../spawn-cas" }
 
 [lints]
 workspace = true
