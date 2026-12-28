@@ -972,6 +972,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "spawn-cas",
  "spawn-core",
  "thiserror",
 ]

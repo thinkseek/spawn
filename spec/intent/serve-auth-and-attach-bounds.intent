@@ -1,0 +1,28 @@
+node serve-auth-and-attach-bounds
+  must_hold: Gateway pre-auth rate limits debit only the source address while post-auth node buckets apply only after signature verification so spoofed node ids cannot drain a victim bucket
+  must_hold: Serve transport enforces framing bounds and deadlines on request lines, headers, chunked bodies, and content length before forwarding malformed, ambiguous, or unsupported-version requests
+  must_hold: Attach tickets and WebSocket slots cap concurrent sessions and per-peer slots under drain, and local and remote upstream attach queues stay bounded with linear decoder work
+  must_hold: Read-only viewer roles, sd1 device tokens, and unknown session roles fail closed to read-only or observe-only and cannot mutate or open interactive PTY input without explicit operator access
+  must_not: Debit a victim node bucket before signature verification or forward malformed, unsupported-version, duplicated, chunk-smuggled, or oversized requests
+  must_not: Admit attach sessions beyond slot caps, accept replayed tickets, let upstream queues grow unbounded, or relay viewer or observe-mode input into an interactive PTY
+  must_not: Treat viewer, expired, sd1 viewer, or unknown credentials as mutable operators on HTTP or attach routes
+  positive p_pre_auth_source_limit oracle=test:spoofed_invalid_signature_requests_do_not_drain_victim_node_bucket: Spoofed invalid-signature requests fail closed without draining the victim node bucket
+  positive p_limiter_buckets oracle=test:fixtures_rejects_prefix_artifacts_rate_limits_and_pkcs8: Source and node limiter buckets refill independently and consume separately
+  positive p_scb1_pre_auth oracle=test:scb1_pre_auth_validation_and_core_module_contracts: SCB1 batch framing and malformed or oversized bodies fail closed before DB access
+  positive p_transport_framing oracle=test:chunked_dechunking_and_request_line_version_contract: Chunked requests dechunk to bounded Content-Length and unsupported versions are refused
+  positive p_transport_oversize oracle=test:framing_real_socket_refusals_leave_door_healthy: Oversized, duplicated-length, and HTTP/2 requests are refused before tiny_http and the door stays healthy
+  positive p_attach_slots oracle=test:attach_slots_exempt_loopback_proxy_peers: Attach slots enforce the per-peer cap for remote peers and exempt loopback proxy peers
+  positive p_local_queue_bound oracle=test:local_attach_outbound_queue_overflow_returns_error: Local attach outbound queue bounds input and returns an overflow error
+  positive p_remote_queue_bound oracle=test:remote_attach_overflow_reports_error_and_closes_session_cleanly: Remote attach overflow reports an error and closes the session cleanly
+  positive p_viewer_readonly oracle=test:viewer_token_rbac_and_sse_concurrency_under_reads_one: Viewer tokens are refused mutations with 403 while reads and SSE stay concurrent
+  positive p_device_viewer_role oracle=test:device_token_principal_deadlines_and_constant_time_eq_contracts: Device token roles mark viewers non-mutable and enforce stream windows
+  positive p_ticket_viewer_forbidden oracle=test:ticket_authorization_matrix_viewer_403_observe_only_409_operator_200: Viewer attach ticket returns 403, observe-only returns 409, and operator returns 200
+  positive p_observe_mode_input oracle=test:observe_rejects_input_and_interactive_session_relays_input_resize_and_close: Observe attach rejects input while interactive mode relays input, resize, and close
+  positive p_web_viewer_default oracle=test:phase4_serve_auth_and_attach_bounds_oracle: Unknown session roles and sd1 device tokens resolve to read-only viewer defaults
+  counterexample c_spoof_bucket_drain oracle=test:spoofed_invalid_signature_requests_do_not_drain_victim_node_bucket: Invalid signatures with spoofed node ids must not consume the victim node bucket
+  counterexample c_transport_oversize oracle=test:framing_real_socket_refusals_leave_door_healthy: Oversized headers, duplicated lengths, and HTTP/2 requests must be refused before tiny_http
+  counterexample c_attach_slot_exhaustion oracle=test:attach_slots_exempt_loopback_proxy_peers: A remote peer over the slot cap must receive AttachBusy::Peer
+  counterexample c_queue_overflow oracle=test:remote_attach_overflow_reports_error_and_closes_session_cleanly: Remote upstream queue overflow must reject further frames and close cleanly
+  counterexample c_viewer_interactive_attach oracle=test:ticket_authorization_matrix_viewer_403_observe_only_409_operator_200: A viewer token must be refused interactive attach with 403 read-only
+  counterexample c_observe_input_relay oracle=test:observe_rejects_input_and_interactive_session_relays_input_resize_and_close: Observe mode must reject input and never relay input frames upstream
+  counterexample c_web_unknown_role oracle=test:phase4_serve_auth_and_attach_bounds_oracle: Unknown role fallback must resolve to viewer and never operator

@@ -1,0 +1,25 @@
+node cas-merkle-and-gc-safety
+  must_hold: Canonical Merkle trees, snapshots, and manifests sort inputs deterministically so content IDs are stable, and projected Git OID collisions return the canonical ledger snapshot
+  must_hold: Snapshot and checkpoint lineage reject duplicate or over-cap parent digests and blob or tree parents while validated parents dedupe before ancestor reads
+  must_hold: Cross-namespace LRU GC deletes an object only when no other namespace references it, preserves pinned persistent chunks, and every writer holds the shared GC lock
+  must_hold: Chunked verification, cas/have probes, TreeWalker expansion, and batch-put pre-validation enforce 256 MiB and chunk-count caps and dedupe work before writing or charging entries
+  must_not: Accept duplicate, over-cap, blob, or tree snapshot parents or return a non-canonical snapshot on Git OID collision
+  must_not: Delete shared objects still referenced by another namespace, skip the GC lock, or write or charge batch entries past the 256 MiB or chunk-count cap before validation
+  positive p_canonical_snapshot oracle=test:publish_commit_v2_returns_canonical_snapshot_on_projected_git_oid_collision: A projected Git OID collision returns the existing canonical ledger snapshot id
+  positive p_tree_order_determinism oracle=test:phase4_cas_merkle_and_gc_safety_oracle: Trees and snapshots encode identically across insertion orders and repeated puts
+  positive p_snapshot_parent_bounds oracle=test:snapshot_decode_rejects_duplicate_and_excess_parents: Snapshot encode and decode reject duplicate and over-1024 parents while accepting 1024
+  positive p_checkpoint_lineage oracle=test:cas_sync_checkpoint_rejects_malformed_snapshot_lineage: Checkpoints reject duplicate and excess parent lineage before ancestor reads
+  positive p_checkpoint_blob_parent oracle=test:cas_sync_checkpoint_rejects_blob_parent_snapshot: Checkpoints reject blob digests masquerading as parent_snapshot lineage
+  positive p_gc_cross_namespace oracle=test:lru_gc_keeps_objects_referenced_by_another_namespace: Namespace A GC retains an object referenced by namespace B until all references go
+  positive p_gc_shared_lock oracle=test:non_persistent_writers_hold_shared_gc_lock: Namespace puts and chunk-index publishes block while the exclusive GC lock is held
+  positive p_pinned_persistent_gc oracle=test:gc_persistent_protects_chunks_of_pinned_chunked_blob: Persistent GC retains every chunk index and chunk of a pinned chunked blob
+  positive p_batch_prevalidate oracle=test:cas_sync_batch_put_prevalidates_chunk_indexes: Batch-put validates every ChunkIndex before writing earlier entries
+  positive p_chunk_caps oracle=test:chunk_index_verification_caps_file_size_and_chunk_count: Chunked blob verification enforces the 256 MiB file-size cap and 1024 chunk cap
+  positive p_tree_walker_memo oracle=test:tree_walker_expands_shared_chunked_blob_once_and_keeps_exact_graph: TreeWalker expands a shared chunked blob once and keeps the exact graph
+  counterexample c_duplicate_parents oracle=test:snapshot_decode_rejects_duplicate_and_excess_parents: Duplicate or over-1024 snapshot parents must fail encode and decode
+  counterexample c_malformed_lineage oracle=test:cas_sync_checkpoint_rejects_malformed_snapshot_lineage: Duplicate and excess checkpoint parent digests must be refused
+  counterexample c_blob_parent_snapshot oracle=test:cas_sync_checkpoint_rejects_blob_parent_snapshot: A blob digest cannot be accepted as parent_snapshot lineage
+  counterexample c_gc_cross_namespace_eviction oracle=test:lru_gc_keeps_objects_referenced_by_another_namespace: GC in one namespace must not delete an object referenced by another namespace
+  counterexample c_gc_unlocked_writer oracle=test:non_persistent_writers_hold_shared_gc_lock: Namespace writers must block while exclusive GC holds the lock
+  counterexample c_batch_prevalidate_mutation oracle=test:cas_sync_batch_put_prevalidates_chunk_indexes: An invalid ChunkIndex entry must leave earlier batch entries unwritten
+  counterexample c_cap_bypass oracle=test:chunk_index_verification_caps_file_size_and_chunk_count: Over-cap file size or chunk count must be rejected as a corrupt index
