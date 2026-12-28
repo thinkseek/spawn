@@ -21,11 +21,11 @@ use spawn_postgres::{
 };
 
 use super::super::chain_proof::{
-    CachedTaskOutcome, FeatureTruth, LivePromotionPolicy, PROOF_CACHE_CAP, ProofCacheKey,
-    RejectedTaskProof, SingleTruthContext, SingleTruthSummary, UnverifiedLandedTask,
-    VerifiedTaskProof, VerifyClock, VerifyEnv, attach_single_truth, build_proof_cache_key,
-    merge_single_truth_into_graph, mission_release_evidence, trust_policy_digest,
-    verify_mission_tasks_crypto, verify_task_with_cache,
+    CachedChainLinkProof, CachedMissionChainOutcome, FeatureTruth, LivePromotionPolicy,
+    PROOF_CACHE_CAP, ProofCacheKey, RejectedTaskProof, SingleTruthContext, SingleTruthSummary,
+    UnverifiedLandedTask, VerifiedTaskProof, VerifyClock, VerifyEnv, attach_single_truth,
+    build_proof_cache_key, cached_verify, merge_single_truth_into_graph, mission_release_evidence,
+    trust_policy_digest, verify_mission_tasks_crypto,
 };
 use super::super::model::{Relation, Spec};
 use super::read_map;
@@ -605,7 +605,8 @@ fn single_truth_rollup_cycles_and_strict_adt_contract() {
 
 #[test]
 fn proof_cache_hits_invalidation_and_capacity_cap_contract() {
-    let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
+    let cache: Mutex<HashMap<ProofCacheKey, CachedMissionChainOutcome>> =
+        Mutex::new(HashMap::new());
     let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas");
     let mut trust = TrustPolicy::default();
     trust.gate_keys.insert("gate-1".to_string(), [1u8; 32]);
@@ -626,13 +627,19 @@ fn proof_cache_hits_invalidation_and_capacity_cap_contract() {
     assert_ne!(key1, thin_key);
 
     let calls = Cell::new(0usize);
-    let verified = CachedTaskOutcome::Verified {
-        changed_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
-        commit: "a".repeat(40),
-        proof_hash: Sha256::of(b"proof-101").to_string(),
+    let verified = CachedMissionChainOutcome {
+        verified_links: vec![CachedChainLinkProof {
+            task_id: 101,
+            changed_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
+            commit: "a".repeat(40),
+            proof_hash: Sha256::of(b"proof-101").to_string(),
+        }],
+        verified_head: Some("a".repeat(40)),
+        verified_anchor: None,
+        rejected: Vec::new(),
     };
     let run = |k: ProofCacheKey| {
-        verify_task_with_cache(&cache, Some(k), || {
+        cached_verify(&cache, Some(k), || {
             calls.set(calls.get() + 1);
             Ok(verified.clone())
         })
@@ -652,8 +659,9 @@ fn proof_cache_hits_invalidation_and_capacity_cap_contract() {
     assert_eq!(calls.get(), 3);
 
     for idx in 0..=(PROOF_CACHE_CAP + 5) {
+        let task_id = 1000 + i64::try_from(idx).expect("idx");
         let k = ProofCacheKey {
-            task_id: 1000 + i64::try_from(idx).expect("idx"),
+            task_id,
             contract_digest: format!("c-{idx}"),
             handoff_digest: format!("h-{idx}"),
             verifier_digest: None,
@@ -662,9 +670,12 @@ fn proof_cache_hits_invalidation_and_capacity_cap_contract() {
             cas_dir: cas_dir.clone(),
             persisted_chain_digest: None,
         };
-        verify_task_with_cache(&cache, Some(k), || {
-            Ok(CachedTaskOutcome::Rejected {
-                reason: "cap".to_string(),
+        cached_verify(&cache, Some(k), || {
+            Ok(CachedMissionChainOutcome {
+                verified_links: Vec::new(),
+                verified_head: None,
+                verified_anchor: None,
+                rejected: vec![(task_id, "cap".to_string())],
             })
         })
         .expect("insert bounded");
@@ -676,7 +687,8 @@ fn proof_cache_hits_invalidation_and_capacity_cap_contract() {
 fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
     use crate::coord_cli::TaskChainVerifyError;
 
-    let cache: Mutex<HashMap<ProofCacheKey, CachedTaskOutcome>> = Mutex::new(HashMap::new());
+    let cache: Mutex<HashMap<ProofCacheKey, CachedMissionChainOutcome>> =
+        Mutex::new(HashMap::new());
     let cas_dir = PathBuf::from("/tmp/w3b-cache-test-cas-2");
     let key_for = |id: i64, c: String, h: String| {
         build_proof_cache_key(
@@ -691,16 +703,22 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
 
     let calls = Cell::new(0usize);
     for _ in 0..2 {
-        let out = verify_task_with_cache(&cache, None, || {
+        let out = cached_verify(&cache, None, || {
             calls.set(calls.get() + 1);
-            Ok(CachedTaskOutcome::Verified {
-                changed_files_set: BTreeSet::new(),
-                commit: "b".repeat(40),
-                proof_hash: Sha256::of(b"p").to_string(),
+            Ok(CachedMissionChainOutcome {
+                verified_links: vec![CachedChainLinkProof {
+                    task_id: 201,
+                    changed_files_set: BTreeSet::new(),
+                    commit: "b".repeat(40),
+                    proof_hash: Sha256::of(b"p").to_string(),
+                }],
+                verified_head: Some("b".repeat(40)),
+                verified_anchor: None,
+                rejected: Vec::new(),
             })
         })
         .expect("uncached ok");
-        assert!(matches!(out, CachedTaskOutcome::Verified { .. }));
+        assert_eq!(out.verified_links.len(), 1);
     }
     assert_eq!(calls.get(), 2);
 
@@ -712,19 +730,17 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
     .unwrap();
     let crypto_calls = Cell::new(0usize);
     for _ in 0..2 {
-        let out = verify_task_with_cache(&cache, Some(crypto_key.clone()), || {
+        let out = cached_verify(&cache, Some(crypto_key.clone()), || {
             crypto_calls.set(crypto_calls.get() + 1);
-            Err(TaskChainVerifyError::Cryptographic(
-                "invalid_signature".to_string(),
-            ))
+            Ok(CachedMissionChainOutcome {
+                verified_links: Vec::new(),
+                verified_head: None,
+                verified_anchor: None,
+                rejected: vec![(203, "invalid_signature".to_string())],
+            })
         })
         .unwrap();
-        assert_eq!(
-            out,
-            CachedTaskOutcome::Rejected {
-                reason: "invalid_signature".to_string()
-            }
-        );
+        assert_eq!(out.rejected, vec![(203, "invalid_signature".to_string())]);
     }
     assert_eq!(crypto_calls.get(), 1);
 
@@ -736,9 +752,9 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
     .unwrap();
     let transient_calls = Cell::new(0usize);
     for _ in 0..2 {
-        let err = verify_task_with_cache(&cache, Some(transient_key.clone()), || {
+        let err = cached_verify(&cache, Some(transient_key.clone()), || {
             transient_calls.set(transient_calls.get() + 1);
-            Err(TaskChainVerifyError::Transient("pg timeout".to_string()))
+            Err(TaskChainVerifyError::Transient("pg timeout".to_string()).into_message())
         })
         .unwrap_err();
         assert_eq!(err, "pg timeout");

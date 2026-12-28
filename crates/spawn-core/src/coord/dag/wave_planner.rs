@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::lease_matrix::nodes_leases_conflict;
-use super::topology::{node_dependencies, validate_plan_topology};
+use super::topology::{index_nodes, node_dependencies, validate_plan_topology};
 use super::types::{DAG_SCHEMA_VERSION, DagError, DagPlan, NodeSpec, PlannedWave, WaveSchedule};
 
 /// Fold `plan` into waves that may run together.
@@ -13,13 +13,6 @@ pub fn plan_waves(plan: &DagPlan) -> Result<WaveSchedule, DagError> {
     let critical_path_len = critical_path_len(&topo, &by_id);
     let waves = pack_waves(&by_id)?;
     Ok(schedule_of(plan, critical_path_len, waves))
-}
-
-fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
-    plan.nodes
-        .iter()
-        .map(|node| (node.id.as_str(), node))
-        .collect()
 }
 
 fn critical_path_len(topo: &[String], by_id: &BTreeMap<&str, &NodeSpec>) -> usize {

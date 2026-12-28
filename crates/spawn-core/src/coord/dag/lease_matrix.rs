@@ -1,7 +1,6 @@
 //! Pure lease algebra over a wave of DAG nodes.
 
-use super::super::lease::{FileLockLease, LeaseMode, leases_conflict};
-use super::super::path::RepoPath;
+use super::super::lease::{FileLockLease, leases_conflict};
 use super::types::{DagError, NodeSpec};
 
 /// Every lease of `node` as a file lock, in plan order.
@@ -25,13 +24,6 @@ pub fn find_wave_lease_conflict(nodes: &[&NodeSpec]) -> Result<Option<(String, S
     Ok(first_colliding_pair(&compiled))
 }
 
-/// Whether `node` holds an exclusive lease that covers `path`.
-pub fn exclusive_lease_covers_path(node: &NodeSpec, path: &RepoPath) -> Result<bool, DagError> {
-    Ok(compile_node_leases(node)?
-        .iter()
-        .any(|lease| lease.mode == LeaseMode::Exclusive && lease.path.covers(path)))
-}
-
 fn compile_wave<'a>(
     nodes: &[&'a NodeSpec],
 ) -> Result<Vec<(&'a str, Vec<FileLockLease>)>, DagError> {
@@ -41,7 +33,7 @@ fn compile_wave<'a>(
         .collect()
 }
 
-fn pair_conflicts(left: &[FileLockLease], right: &[FileLockLease]) -> bool {
+pub(super) fn pair_conflicts(left: &[FileLockLease], right: &[FileLockLease]) -> bool {
     left.iter().any(|left_lease| {
         right
             .iter()

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::super::path::RepoPath;
 use super::lease_matrix::compile_node_leases;
-use super::topology::{node_dependencies, validate_plan_topology};
+use super::topology::{index_nodes, node_dependencies, validate_plan_topology};
 use super::types::{DagError, DagPlan, NodeSpec};
 
 /// Nodes a change at [`origin`](ImpactedSubgraph::origin) reaches, split from
@@ -95,13 +95,6 @@ fn multi_from_origins(
         downstream,
         unaffected,
     }
-}
-
-fn index_nodes(plan: &DagPlan) -> BTreeMap<&str, &NodeSpec> {
-    plan.nodes
-        .iter()
-        .map(|node| (node.id.as_str(), node))
-        .collect()
 }
 
 fn reachable_downstream(
