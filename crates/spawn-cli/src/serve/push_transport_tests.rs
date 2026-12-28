@@ -150,3 +150,67 @@ fn aes128gcm_round_trips_with_independent_rfc8291_receiver() {
         serde_json::from_slice(&plaintext[..plaintext.len() - 1]).expect("plaintext JSON");
     assert_eq!(decoded, payload);
 }
+
+#[test]
+fn audit60_push_endpoint_validation_blocks_ssrf_and_option_injection() {
+    use super::{CurlTransport, PushTransport as _, origin_of};
+    use crate::serve::push::{validate_endpoint, validate_push_keys};
+
+    for good in [
+        "https://push.example/a",
+        "https://fcm.googleapis.com/fcm/send/abc?x=1",
+        "https://[2001:db8::1]:443/x",
+    ] {
+        assert!(validate_endpoint(good).is_ok(), "expected allowed: {good}");
+    }
+    let overlong = format!("https://push.example/{}", "a".repeat(2048));
+    for bad in [
+        "",
+        "--url",
+        "file:///etc/passwd",
+        "http://push.example/a",
+        "https://user:pass@push.example/a",
+        "https://push.example/a#frag",
+        "https://push.example/a b",
+        "https://push.example/a\nhttp://x",
+        "https://localhost/a",
+        "https://printer.local/a",
+        "https://127.0.0.1/a",
+        "https://10.0.0.1/a",
+        "https://172.16.0.1/a",
+        "https://192.168.1.1/a",
+        "https://169.254.169.254/latest",
+        "https://[::1]/a",
+        "https://[fe80::1]/a",
+        "https://[fc00::1]/a",
+        "https://[::ffff:127.0.0.1]/a",
+        "https://2130706433/a",
+        "https://0x7f000001/a",
+        overlong.as_str(),
+    ] {
+        assert!(
+            validate_endpoint(bad).is_err(),
+            "expected rejection: {bad:?}"
+        );
+    }
+    assert!(validate_push_keys(&"A".repeat(87), &"B".repeat(22)).is_ok());
+    assert!(validate_push_keys(&"A".repeat(257), &"B".repeat(22)).is_err());
+    assert!(validate_push_keys(&"A".repeat(87), &"B".repeat(129)).is_err());
+    assert!(validate_push_keys("not base64!", &"B".repeat(22)).is_err());
+    assert_eq!(
+        origin_of("https://push.example/a/b?x=1").unwrap(),
+        "https://push.example"
+    );
+    assert!(origin_of("http://push.example/a").is_err());
+    assert!(origin_of("https://127.0.0.1/a").is_err());
+
+    let (public, private) = VapidKey::generate().unwrap();
+    let transport = CurlTransport::new(VapidKey::load(&public, &private).unwrap());
+    let request = PushRequest {
+        endpoint: "https://127.0.0.1/a".into(),
+        p256dh: "A".repeat(87),
+        auth: "B".repeat(22),
+        payload: json!({}),
+    };
+    assert!(transport.send(&request).is_err());
+}

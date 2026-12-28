@@ -157,6 +157,12 @@ fn alerts_cli_time_scrub_host_and_task_notice_contract() {
         .is_some()
     );
     assert!(!scrub("postgres://u:secretpw@host/db").contains("secretpw"));
+    assert_eq!(scrub("\u{00A0}http://x"), "\u{00A0}http://x");
+    assert_eq!(scrub("\u{2003}https://u:p@h"), "\u{2003}https://u:***@h");
+    assert_eq!(
+        scrub("a\u{00A0}http://u:p@h tail"),
+        "a\u{00A0}http://u:***@h tail"
+    );
     let scrubbed = scrub_value(&json!({"url": "postgres://u:secretpw@host/db"}));
     assert!(!scrubbed["url"].as_str().unwrap().contains("secretpw"));
     assert_eq!(crossing(false, 950, 900, 750, false), Crossing::Fire);

@@ -276,36 +276,56 @@ pub(super) fn extract_device_cookie(request: &Request) -> Option<&str> {
 }
 
 pub(super) fn is_https_request(request: &Request) -> bool {
-    request.headers().iter().any(|hdr| {
+    let mut https = false;
+    for hdr in request.headers() {
         let value = hdr.value.as_str();
-        (hdr.field.equiv("X-Forwarded-Proto")
-            && !value
-                .split(',')
-                .all(|scheme| scheme.trim().eq_ignore_ascii_case("http")))
-            || (hdr.field.equiv("Forwarded") && !forwarded_is_plain_http(value))
-    })
+        if hdr.field.equiv("X-Forwarded-Proto") {
+            let schemes: Vec<&str> = value.split(',').map(str::trim).collect();
+            if schemes
+                .iter()
+                .any(|s| !s.eq_ignore_ascii_case("http") && !s.eq_ignore_ascii_case("https"))
+            {
+                return false;
+            }
+            https |= schemes.iter().any(|s| s.eq_ignore_ascii_case("https"));
+        } else if hdr.field.equiv("Forwarded") {
+            match forwarded_proto(value) {
+                Some(true) => https = true,
+                Some(false) => {}
+                None => return false,
+            }
+        }
+    }
+    https
 }
 
+#[cfg(test)]
 fn forwarded_is_plain_http(value: &str) -> bool {
-    split_outside_quotes(value, ',')
-        .is_some_and(|elements| elements.into_iter().all(forwarded_element_is_plain_http))
+    forwarded_proto(value) == Some(false)
 }
 
-fn forwarded_element_is_plain_http(element: &str) -> bool {
-    let Some(pairs) = split_outside_quotes(element, ';') else {
-        return false;
-    };
-    let mut names: Vec<String> = Vec::with_capacity(pairs.len());
-    pairs.into_iter().all(|pair| {
-        forwarded_pair(pair).is_some_and(|(name, value)| {
+fn forwarded_proto(value: &str) -> Option<bool> {
+    let mut https = false;
+    for element in split_outside_quotes(value, ',')? {
+        let pairs = split_outside_quotes(element, ';')?;
+        let mut names: Vec<String> = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let (name, value) = forwarded_pair(pair)?;
             let name = name.to_ascii_lowercase();
-            let plain = !names.contains(&name)
-                && forwarded_value_is_valid(&name, &value)
-                && (name != "proto" || value.eq_ignore_ascii_case("http"));
-            names.push(name);
-            plain
-        })
-    })
+            if names.contains(&name) || !forwarded_value_is_valid(&name, &value) {
+                return None;
+            }
+            names.push(name.clone());
+            if name == "proto" {
+                if value.eq_ignore_ascii_case("https") {
+                    https = true;
+                } else if !value.eq_ignore_ascii_case("http") {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(https)
 }
 
 fn forwarded_value_is_valid(name: &str, value: &str) -> bool {
@@ -644,7 +664,8 @@ pub(super) fn origin_names_host(
     let Some((scheme, origin_auth)) = origin_raw.trim().split_once("://") else {
         return false;
     };
-    let default_port = if scheme.eq_ignore_ascii_case("https") {
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let default_port = if is_https && https_request {
         443_u16
     } else if !https_request && scheme.eq_ignore_ascii_case("http") {
         80_u16
@@ -1754,3 +1775,6 @@ mod tests {
         assert_eq!(header_values(&resp, "Allow"), vec!["GET"]);
     }
 }
+#[cfg(test)]
+#[path = "device_auth_tests.rs"]
+mod audit60_tests;

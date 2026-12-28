@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::OFlags;
@@ -45,11 +45,60 @@ fn check_allowed(flags: &Flags, allowed: &str) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_KEY_BYTES: u64 = 64 * 1024;
+
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     Ok(())
+}
+
+fn write_private_file(dest: &Path, data: &[u8]) -> Result<(), String> {
+    ensure_parent(dest)?;
+    let name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("bad output name")?;
+    let now = std::time::SystemTime::now();
+    let stamp = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dest.with_file_name(format!(".{name}.tmp.{stamp}"));
+    let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed();
+    let attempt = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, dest)
+    })();
+    if let Err(e) = attempt {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", dest.display()));
+    }
+    Ok(())
+}
+
+fn read_bounded<R: std::io::Read>(reader: R, label: &str) -> Result<Zeroizing<String>, String> {
+    let mut buf = Zeroizing::new(String::new());
+    reader
+        .take(MAX_KEY_BYTES + 1)
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("{label}: {e}"))?;
+    if buf.len() as u64 > MAX_KEY_BYTES {
+        return Err(format!("{label}: exceeds {MAX_KEY_BYTES} bytes"));
+    }
+    Ok(buf)
 }
 
 fn print_pubkey(sk: &ArchiveSecretKey) {
@@ -96,18 +145,23 @@ fn keygen(args: &[String]) -> Result<(), String> {
 
 fn load_secret_key(spec: &str) -> Result<ArchiveSecretKey, String> {
     let text = if spec == "-" {
-        let mut buf = Zeroizing::new(String::new());
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| format!("read stdin: {e}"))?;
-        buf
+        read_bounded(std::io::stdin(), "stdin")?
     } else {
-        let path = Path::new(spec);
-        let meta = fs::symlink_metadata(path).map_err(|e| format!("{spec}: {e}"))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let flags = flags.bits().cast_signed();
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(Path::new(spec))
+            .map_err(|e| format!("{spec}: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("{spec}: {e}"))?;
+        if !meta.file_type().is_file() {
             return Err(format!("{spec}: must be a regular file"));
         }
-        Zeroizing::new(fs::read_to_string(path).map_err(|e| format!("{spec}: {e}"))?)
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!("{spec}: insecure key permissions"));
+        }
+        read_bounded(&file, spec)?
     };
     let trimmed = text.trim();
     if trimmed.starts_with(SRW1_SECKEY_PREFIX) {
@@ -184,8 +238,7 @@ fn decrypt_file(args: &[String]) -> Result<(), String> {
         &sk,
         &fs::read(&in_p).map_err(|e| format!("{}: {e}", in_p.display()))?,
     )?;
-    ensure_parent(&out_p)?;
-    fs::write(&out_p, &plain).map_err(|e| format!("{}: {e}", out_p.display()))?;
+    write_private_file(&out_p, &plain)?;
     println!(
         "decrypted {} bytes -> {} (sha256:{})",
         plain.len(),
@@ -257,19 +310,28 @@ pub(crate) fn reassemble_rows(
         verify_bytes(row.id, "plain", &plain, row.plain_bytes, &row.plain_sha256)?;
         let dest = safe_export_path(out_root, row)?;
         ensure_parent(&dest)?;
+        let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed();
         let mut f = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(flags)
             .open(&dest)
             .map_err(|e| format!("open {}: {e}", dest.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", dest.display()))?;
+        if files_touched.insert(dest.clone()) {
+            f.set_len(0)
+                .map_err(|e| format!("truncate {}: {e}", dest.display()))?;
+        }
         let off =
             u64::try_from(row.byte_offset).map_err(|_| format!("segment {} bad offset", row.id))?;
         f.seek(SeekFrom::Start(off))
             .and_then(|_| f.write_all(&plain))
+            .and_then(|()| f.sync_all())
             .map_err(|e| format!("write {}: {e}", dest.display()))?;
-        files_touched.insert(dest);
         stats.segments += 1;
         stats.plain_bytes += plain.len() as u64;
     }
@@ -285,12 +347,26 @@ fn fetch_ciphertext(
     if row.storage_backend == "local" || (s3_reader.is_none() && local_dir.is_some()) {
         let root =
             local_dir.ok_or_else(|| format!("segment {} is local; pass --local-dir", row.id))?;
-        let path = root.join(&row.storage_key);
+        let path = safe_local_storage_path(root, &row.storage_key)?;
         return fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()));
     }
     s3_reader
         .ok_or_else(|| format!("segment {} is in S3/R2; pass --r2-env", row.id))?
         .get_object(&row.storage_key)
+}
+
+fn safe_local_storage_path(root: &Path, key: &str) -> Result<PathBuf, String> {
+    if key.is_empty() || Path::new(key).is_absolute() || key.contains(['\\', '\0']) {
+        return Err("unsafe storage_key".into());
+    }
+    let mut path = root.to_path_buf();
+    for seg in key.split('/') {
+        if matches!(seg, "" | "." | "..") {
+            return Err("unsafe storage_key".into());
+        }
+        path.push(seg);
+    }
+    Ok(path)
 }
 
 fn safe_export_path(out_root: &Path, row: &RawSessionSegmentRow) -> Result<PathBuf, String> {

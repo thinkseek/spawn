@@ -11,6 +11,95 @@ use super::answers;
 use super::ipc::{RoleConnPool, ServePools, with_write};
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+const MAX_ENDPOINT_LEN: usize = 2048;
+const MAX_P256DH_LEN: usize = 256;
+const MAX_AUTH_LEN: usize = 128;
+
+fn blocked_ipv4(ip: core::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    matches!(a, 0 | 10 | 127)
+        || ((a == 100 && (64..=127).contains(&b)) || (a == 169 && b == 254))
+        || (a == 192 && b == 168)
+        || (a == 172 && (16..=31).contains(&b))
+        || a >= 224
+}
+
+fn blocked_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let is_local = |s: &str| h == s || h.ends_with(&format!(".{s}"));
+    if is_local("localhost") || is_local("local") {
+        return true;
+    }
+    if let Ok(v6) = h.parse::<core::net::Ipv6Addr>() {
+        return v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_unique_local()
+            || v6.is_unicast_link_local()
+            || v6.is_multicast()
+            || v6.to_ipv4_mapped().is_some_and(blocked_ipv4);
+    }
+    if let Ok(v4) = h.parse::<core::net::Ipv4Addr>() {
+        return blocked_ipv4(v4);
+    }
+    let odd =
+        |l: &str| !l.is_empty() && (l.bytes().all(|b| b.is_ascii_digit()) || l.starts_with("0x"));
+    h.split('.').all(odd)
+}
+
+/// Validate a Web Push endpoint before storage or outbound curl use.
+pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+    let bad = || "invalid push endpoint".to_owned();
+    if endpoint.is_empty()
+        || endpoint.len() > MAX_ENDPOINT_LEN
+        || !endpoint.starts_with("https://")
+        || endpoint.starts_with('-')
+        || !endpoint
+            .chars()
+            .all(|c| !c.is_control() && !c.is_whitespace())
+        || endpoint.contains(['@', '#', '\\'])
+    {
+        return Err(bad());
+    }
+    let auth = endpoint[8..].split(['/', '?']).next().unwrap_or("");
+    let bracketed = auth.starts_with('[');
+    let (host, port) = if let Some(rest) = auth.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']').ok_or_else(bad)?;
+        let p = tail.strip_prefix(':');
+        if !tail.is_empty() && p.is_none() {
+            return Err(bad());
+        }
+        (h, p)
+    } else if let Some((h, p)) = auth.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (auth, None)
+    };
+    if port.is_some_and(|p| {
+        p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()
+    }) || host.is_empty()
+        || (!bracketed && host.contains(':'))
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+        || blocked_host(host)
+    {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_push_keys(p256dh: &str, auth: &str) -> Result<(), String> {
+    let ok = |s: &str, max: usize| {
+        (8..=max).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if ok(p256dh, MAX_P256DH_LEN) && ok(auth, MAX_AUTH_LEN) {
+        Ok(())
+    } else {
+        Err("push keys must be base64url and within length limits".to_owned())
+    }
+}
 
 pub(crate) fn b64url(bytes: &[u8]) -> String {
     B64.encode(bytes)
@@ -165,6 +254,8 @@ pub(crate) fn subscribe(
             "endpoint and keys.p256dh/keys.auth are required".to_owned(),
         ));
     }
+    validate_endpoint(endpoint).map_err(|e| (400, e))?;
+    validate_push_keys(p256dh, auth).map_err(|e| (400, e))?;
     human_write(
         human,
         "register",

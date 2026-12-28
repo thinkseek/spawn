@@ -184,9 +184,25 @@ pub(crate) fn atomic_write(dest: &Path, body: &str) -> Result<(), String> {
         .ok_or("bad name")?;
     mkdir(par)?;
     let tmp = par.join(format!(".{base}.tmp.{}", tmp_id()));
-    fs::write(&tmp, body).map_err(err("write"))?;
-    chmod(&tmp, 0o644)?;
-    fs::rename(&tmp, dest).map_err(err("rename"))
+    let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed();
+    let result = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(&tmp)
+            .map_err(err("open"))?;
+        f.write_all(body.as_bytes()).map_err(err("write"))?;
+        f.set_permissions(fs::Permissions::from_mode(0o644))
+            .map_err(err("chmod"))?;
+        f.sync_all().map_err(err("sync"))?;
+        fs::rename(&tmp, dest).map_err(err("rename"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,7 +499,9 @@ pub(crate) fn redact_line(raw: &str) -> String {
             out.push(' ');
         }
         if let Some(pos) = tok.find("://") {
-            let st = tok[..pos].rfind(sc).map_or(0, |i| i + 1);
+            let st = tok[..pos]
+                .rfind(sc)
+                .map_or(0, |i| i + tok[i..].chars().next().map_or(1, char::len_utf8));
             if tok[st..pos].starts_with(|c: char| c.is_ascii_alphabetic()) {
                 out.push_str(&tok[..st]);
                 out.push_str("<url>");

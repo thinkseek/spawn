@@ -754,13 +754,15 @@ pub(crate) struct ArtifactSweepCtx<'a> {
     pub(crate) now: SystemTime,
 }
 
-fn collect_digests_from_text(text: &str, out: &mut BTreeSet<String>) {
+pub(super) fn collect_digests_from_text(text: &str, out: &mut BTreeSet<String>) {
     for algo in ["sha256:", "blake3:"] {
         let mut rest = text;
         while let Some(pos) = rest.find(algo) {
             let after = &rest[pos + algo.len()..];
-            if after.len() >= 64 && after[..64].bytes().all(|b| b.is_ascii_hexdigit()) {
-                out.insert(format!("{algo}{}", after[..64].to_ascii_lowercase()));
+            if let Some(candidate) = after.get(..64)
+                && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                out.insert(format!("{algo}{}", candidate.to_ascii_lowercase()));
             }
             rest = after;
         }

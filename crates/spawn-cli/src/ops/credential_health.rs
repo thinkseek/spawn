@@ -334,13 +334,16 @@ pub(super) fn parse_upstream_probes(raw: &str) -> Vec<(String, String, Option<St
     out
 }
 
+pub(super) fn bearer_token(token: Option<&str>) -> Option<&str> {
+    token
+        .map(str::trim)
+        .filter(|t| super::systemd::valid_serve_token(t))
+}
+
 fn probe_health_with_bearer(url: &str, token: Option<&str>) -> String {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
-    let Some(tok) = token
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && !t.contains(['\r', '\n', '"']))
-    else {
+    let Some(tok) = bearer_token(token) else {
         return probe_health(url);
     };
     let Ok(mut child) = Command::new("curl")

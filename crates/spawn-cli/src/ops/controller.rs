@@ -289,14 +289,16 @@ fn gen_busy(dir: &Path, path: &Path, base: &str) -> bool {
     false
 }
 
-fn is_gen(name: &str, base: &str) -> bool {
+pub(super) fn is_gen(name: &str, base: &str) -> bool {
     let Some(rest) = base.strip_prefix(&format!("{name}-")) else {
         return false;
     };
     if rest.len() == 40 {
         return is_hex40(rest);
     }
-    rest.len() >= 49 && is_hex40(&rest[..40]) && rest.as_bytes()[40] == b'-'
+    rest.len() >= 49
+        && rest.get(..40).is_some_and(is_hex40)
+        && rest.as_bytes().get(40) == Some(&b'-')
 }
 
 fn gc_unlocked(dir: &Path, name: &str) -> Result<Vec<String>, String> {

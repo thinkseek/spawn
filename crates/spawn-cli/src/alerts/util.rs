@@ -7,7 +7,9 @@ pub(crate) fn scrub(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(index) = rest.find("://") {
-        let start = rest[..index].rfind(sep).map_or(0, |at| at + 1);
+        let start = rest[..index].rfind(sep).map_or(0, |at| {
+            at + rest[at..].chars().next().map_or(1, char::len_utf8)
+        });
         let end = rest[index..].find(sep).unwrap_or(rest.len() - index);
         out.push_str(&rest[..start]);
         out.push_str(&redact(&rest[start..index + end]));

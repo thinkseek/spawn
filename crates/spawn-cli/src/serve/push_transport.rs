@@ -12,7 +12,7 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use serde_json::{Value, json};
 use spawn_postgres::{PostgresStore, PushClaim};
 
-use super::push::{VapidKey, b64url, ensure_vapid};
+use super::push::{VapidKey, b64url, ensure_vapid, validate_endpoint, validate_push_keys};
 
 const TTL_SECS: u64 = 2_419_200;
 const VAPID_SUB: &str = "mailto:spawn-vapid@localhost";
@@ -82,12 +82,14 @@ fn vapid_jwt(key: &VapidKey, aud: &str) -> Result<String, String> {
     Ok(format!("{input}.{}", b64url(signature.as_ref())))
 }
 
-fn origin_of(endpoint: &str) -> String {
-    let rest = endpoint.strip_prefix("https://").unwrap_or(endpoint);
-    match rest.split('/').next() {
-        Some(host) if !host.is_empty() => format!("https://{host}"),
-        _ => "https://push".to_owned(),
-    }
+fn origin_of(endpoint: &str) -> Result<String, String> {
+    validate_endpoint(endpoint)?;
+    let host = endpoint
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "push endpoint has no https origin".to_owned())?;
+    Ok(format!("https://{host}"))
 }
 
 /// Encrypt JSON payload with RFC 8291 (`aes128gcm`).
@@ -178,12 +180,16 @@ impl CurlTransport {
 
 impl PushTransport for CurlTransport {
     fn send(&self, request: &PushRequest) -> Result<SendStatus, String> {
+        validate_endpoint(&request.endpoint)?;
+        validate_push_keys(&request.p256dh, &request.auth)?;
         let body = encrypt(request)?;
-        let jwt = vapid_jwt(&self.vapid, &origin_of(&request.endpoint))?;
+        let jwt = vapid_jwt(&self.vapid, &origin_of(&request.endpoint)?)?;
         let authorization = format!("vapid t={jwt}, k={}", self.vapid.public_b64);
         let mut child = Command::new("curl")
             .args([
                 "-sS",
+                "--proto",
+                "=https",
                 "-o",
                 "/dev/null",
                 "-w",
@@ -192,7 +198,6 @@ impl PushTransport for CurlTransport {
                 "30",
                 "-X",
                 "POST",
-                &request.endpoint,
                 "-H",
                 &format!("Authorization: {authorization}"),
                 "-H",
@@ -203,6 +208,8 @@ impl PushTransport for CurlTransport {
                 "Content-Encoding: aes128gcm",
                 "--data-binary",
                 "@-",
+                "--",
+                &request.endpoint,
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
