@@ -190,6 +190,24 @@ fn d6_v1_golden_fastcdc_merkle_mutations_and_git_oid_projection() {
 }
 
 #[test]
+fn blob_oid_cache_validates_size_for_reused_digest() {
+    let s = Scratch::new("oid-size");
+    let store = Store::open(s.0.join("cas")).unwrap();
+    let stored = store.put_blob(NS_BLOB, &mut Cursor::new(b"v1")).unwrap();
+    let tree = Tree::from_entries(vec![
+        TreeEntry::file("a.txt", &stored.digest, 2),
+        TreeEntry::file("b.txt", &stored.digest, 3),
+    ])
+    .unwrap();
+    let digest = store.put_tree(&tree).unwrap();
+    let mut cache = GitOidCache::new();
+    assert!(matches!(
+        project_tree_oid(&store, &digest, &mut cache),
+        Err(CasError::CorruptIndex { .. })
+    ));
+}
+
+#[test]
 fn d6_v2_commit_golden_dual_decode_and_fail_closed_validation() {
     let s = Scratch::new("v2");
     let store = Store::open(s.0.join("cas")).unwrap();

@@ -154,6 +154,7 @@ pub struct GitOidCache {
     pub trees: HashMap<Digest, GitOid>,
     /// Cached CAS blob digest (`<= GIT_POINTER_THRESHOLD`) -> Git blob OID.
     pub blobs: HashMap<Digest, GitOid>,
+    blob_sizes: HashMap<Digest, u64>,
 }
 
 impl GitOidCache {
@@ -170,10 +171,23 @@ pub trait GitOidMemo {
     fn get_tree(&self, digest: &Digest) -> Option<GitOid>;
     /// Lookup cached Git blob OID for CAS blob `digest`.
     fn get_blob(&self, digest: &Digest) -> Option<GitOid>;
+    /// Lookup a cached Git blob OID only when recorded for `(digest, size)`.
+    ///
+    /// Implementations that cannot prove the size must return `None` so the
+    /// caller recomputes and validates the blob size.
+    fn get_blob_sized(&self, digest: &Digest, size: u64) -> Option<GitOid> {
+        let _ = (digest, size);
+        None
+    }
     /// Store projected Git tree OID for `spawn-tree-v1` `digest`.
     fn put_tree(&mut self, digest: &Digest, oid: GitOid);
     /// Store projected Git blob OID for CAS blob `digest`.
     fn put_blob(&mut self, digest: &Digest, oid: GitOid);
+    /// Store projected Git blob OID for CAS blob `(digest, size)`.
+    fn put_blob_sized(&mut self, digest: &Digest, size: u64, oid: GitOid) {
+        let _ = size;
+        self.put_blob(digest, oid);
+    }
 }
 
 impl GitOidMemo for GitOidCache {
@@ -183,11 +197,23 @@ impl GitOidMemo for GitOidCache {
     fn get_blob(&self, digest: &Digest) -> Option<GitOid> {
         self.blobs.get(digest).copied()
     }
+    fn get_blob_sized(&self, digest: &Digest, size: u64) -> Option<GitOid> {
+        if self.blob_sizes.get(digest) == Some(&size) {
+            self.blobs.get(digest).copied()
+        } else {
+            None
+        }
+    }
     fn put_tree(&mut self, digest: &Digest, oid: GitOid) {
         self.trees.insert(digest.clone(), oid);
     }
     fn put_blob(&mut self, digest: &Digest, oid: GitOid) {
         self.blobs.insert(digest.clone(), oid);
+        self.blob_sizes.remove(digest);
+    }
+    fn put_blob_sized(&mut self, digest: &Digest, size: u64, oid: GitOid) {
+        self.blobs.insert(digest.clone(), oid);
+        self.blob_sizes.insert(digest.clone(), size);
     }
 }
 
@@ -231,11 +257,11 @@ pub fn project_tree_oid_with_io<E: From<CasError>>(
             TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
                 let blob = Digest::from_raw_sha256(entry.id);
                 if entry.size <= GIT_POINTER_THRESHOLD {
-                    if let Some(cached) = cache.get_blob(&blob) {
+                    if let Some(cached) = cache.get_blob_sized(&blob, entry.size) {
                         cached
                     } else {
                         let computed = compute_blob(&blob, entry.size)?;
-                        cache.put_blob(&blob, computed);
+                        cache.put_blob_sized(&blob, entry.size, computed);
                         computed
                     }
                 } else {

@@ -14,6 +14,8 @@ use crate::{CasError, Digest, GitOid, Store};
 
 pub(crate) const REFS_JOURNAL: &str = "refs.journal";
 const TAIL_SCAN_CHUNK: usize = 8192;
+const JOURNAL_READ_CHUNK: usize = 8192;
+const MAX_JOURNAL_LINE_BYTES: usize = 1 << 20;
 const LATEST_SEQ_CACHE_MAX_ENTRIES: usize = 512;
 
 /// One committed ref transition recorded in `refs.journal`.
@@ -128,23 +130,75 @@ fn open_journal_for_read(path: &Path) -> Result<Option<fs::File>, CasError> {
     Ok(Some(file))
 }
 
-fn parse_committed_lines(
-    committed: &[u8],
+fn parse_committed_line(
+    raw_line: &[u8],
     max_seq: &mut u64,
-    mut entries: Option<&mut Vec<JournalEntry>>,
+    entries: Option<&mut Vec<JournalEntry>>,
 ) -> Result<(), CasError> {
-    for raw_line in committed.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-        let text = std::str::from_utf8(raw_line)
-            .map_err(|_| CasError::BadFormat("non-utf8 committed line in refs.journal"))?;
-        let entry: JournalEntry = serde_json::from_str(text)
-            .map_err(|_| CasError::BadFormat("malformed committed JSON line in refs.journal"))?;
-        validate_entry(&entry)?;
-        *max_seq = (*max_seq).max(entry.seq);
-        if let Some(out) = entries.as_deref_mut() {
-            out.push(entry);
-        }
+    if raw_line.is_empty() {
+        return Ok(());
+    }
+    let text = std::str::from_utf8(raw_line)
+        .map_err(|_| CasError::BadFormat("non-utf8 committed line in refs.journal"))?;
+    let entry: JournalEntry = serde_json::from_str(text)
+        .map_err(|_| CasError::BadFormat("malformed committed JSON line in refs.journal"))?;
+    validate_entry(&entry)?;
+    *max_seq = (*max_seq).max(entry.seq);
+    if let Some(out) = entries {
+        out.push(entry);
     }
     Ok(())
+}
+
+fn parse_journal_stream(
+    reader: &mut impl Read,
+    start_offset: u64,
+    mut max_seq: u64,
+    mut entries: Option<&mut Vec<JournalEntry>>,
+) -> Result<(u64, u64), CasError> {
+    let mut chunk = [0_u8; JOURNAL_READ_CHUNK];
+    let mut line = Vec::new();
+    let mut position = start_offset;
+    let mut valid_end = start_offset;
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => return Ok((valid_end, max_seq)),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let mut at = 0;
+        while at < n {
+            let rest = &chunk[at..n];
+            if let Some(rel) = rest.iter().position(|&b| b == b'\n') {
+                let piece = &rest[..rel];
+                if line.len().saturating_add(piece.len()) > MAX_JOURNAL_LINE_BYTES {
+                    return Err(CasError::BadFormat(
+                        "refs.journal line exceeds the 1 MiB cap",
+                    ));
+                }
+                line.extend_from_slice(piece);
+                parse_committed_line(&line, &mut max_seq, entries.as_deref_mut())?;
+                line.clear();
+                let newline_end = at + rel + 1;
+                valid_end = position
+                    .checked_add(offset_u64(newline_end)?)
+                    .ok_or(CasError::BadFormat("journal offset overflow"))?;
+                at = newline_end;
+            } else {
+                if line.len().saturating_add(rest.len()) > MAX_JOURNAL_LINE_BYTES {
+                    return Err(CasError::BadFormat(
+                        "refs.journal line exceeds the 1 MiB cap",
+                    ));
+                }
+                line.extend_from_slice(rest);
+                at = n;
+            }
+        }
+        position = position
+            .checked_add(offset_u64(n)?)
+            .ok_or(CasError::BadFormat("journal offset overflow"))?;
+    }
 }
 
 /// Crash-safe reader and `flock`-serialized writer (`O_NOFOLLOW`) for `refs.journal`.
@@ -204,13 +258,8 @@ impl RefJournal {
         let Some(mut file) = open_journal_for_read(&self.path)? else {
             return Ok(Vec::new());
         };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') else {
-            return Ok(Vec::new());
-        };
-        let (mut entries, mut max_seq) = (Vec::new(), 0_u64);
-        parse_committed_lines(&bytes[..last_nl], &mut max_seq, Some(&mut entries))?;
+        let mut entries = Vec::new();
+        parse_journal_stream(&mut file, 0, 0, Some(&mut entries))?;
         Ok(entries)
     }
 
@@ -233,40 +282,23 @@ impl RefJournal {
                 return Ok(entry.max_seq);
             }
             if entry.valid_end > 0 {
-                file.seek(SeekFrom::Start(entry.valid_end - 1))?;
-                let mut tail = Vec::with_capacity(
-                    usize::try_from(file_len - (entry.valid_end - 1)).unwrap_or(0),
+                file.seek(SeekFrom::Start(entry.valid_end))?;
+                let (valid_end, seq) =
+                    parse_journal_stream(&mut file, entry.valid_end, entry.max_seq, None)?;
+                store_latest_seq_cache(
+                    &self.path,
+                    ValidatedPrefix {
+                        dev,
+                        ino,
+                        valid_end,
+                        max_seq: seq,
+                    },
                 );
-                file.read_to_end(&mut tail)?;
-                if tail.first() == Some(&b'\n') {
-                    let Some(last_nl) = tail[1..].iter().rposition(|&b| b == b'\n') else {
-                        return Ok(entry.max_seq);
-                    };
-                    let mut seq = entry.max_seq;
-                    parse_committed_lines(&tail[1..=last_nl], &mut seq, None)?;
-                    store_latest_seq_cache(
-                        &self.path,
-                        ValidatedPrefix {
-                            dev,
-                            ino,
-                            valid_end: entry.valid_end + offset_u64(last_nl)? + 1,
-                            max_seq: seq,
-                        },
-                    );
-                    return Ok(seq);
-                }
+                return Ok(seq);
             }
         }
         file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-        file.read_to_end(&mut bytes)?;
-        let (valid_end, mut max_seq) = (0_u64, 0_u64);
-        let valid_end = if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
-            parse_committed_lines(&bytes[..last_nl], &mut max_seq, None)?;
-            offset_u64(last_nl)? + 1
-        } else {
-            valid_end
-        };
+        let (valid_end, max_seq) = parse_journal_stream(&mut file, 0, 0, None)?;
         store_latest_seq_cache(
             &self.path,
             ValidatedPrefix {

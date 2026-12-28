@@ -152,6 +152,7 @@ impl Store {
         let _lock = self.lock_gc()?;
         let pinned = self.pinned()?;
         let persistent = self.persistent_digests()?;
+        let mut references = self.reference_counts()?;
         for namespace in read_dir_or_empty(&self.root().join("access"))? {
             if !namespace.file_type()?.is_dir() {
                 continue;
@@ -178,32 +179,64 @@ impl Store {
                                 .push(format!("remove {}: {e}", record.path.display()));
                             continue;
                         }
+                        decrement_ref(&mut references, &record.digest);
                         total -= record.size;
                         continue;
                     }
-                    let object = self.object_path(&record.digest);
-                    let removal = self
-                        .lock_object_repair()
-                        .and_then(|_| Ok(remove_missing_ok(&object)?));
-                    if let Err(e) = removal {
+                    let other_refs = references
+                        .get(&record.digest)
+                        .copied()
+                        .unwrap_or(1)
+                        .saturating_sub(1);
+                    let mut freed = false;
+                    if other_refs == 0 {
+                        let object = self.object_path(&record.digest);
+                        let removal = self
+                            .lock_object_repair()
+                            .and_then(|_| Ok(remove_missing_ok(&object)?));
+                        if let Err(e) = removal {
+                            report
+                                .errors
+                                .push(format!("remove {}: {e}", object.display()));
+                            continue;
+                        }
+                        freed = true;
+                    } else if let Err(e) = remove_missing_ok(&record.path) {
                         report
                             .errors
-                            .push(format!("remove {}: {e}", object.display()));
+                            .push(format!("remove {}: {e}", record.path.display()));
                         continue;
                     }
-                    if let Err(e) = remove_missing_ok(&record.path) {
+                    if freed && let Err(e) = remove_missing_ok(&record.path) {
                         report
                             .errors
                             .push(format!("remove {}: {e}", record.path.display()));
                     }
+                    decrement_ref(&mut references, &record.digest);
                     total -= record.size;
-                    report.freed_bytes += record.size;
-                    report.evicted.push(record.digest);
+                    if freed {
+                        report.freed_bytes += record.size;
+                        report.evicted.push(record.digest);
+                    }
                 }
             }
             report.namespace_use.insert(name, total);
         }
         Ok(())
+    }
+
+    fn reference_counts(&self) -> Result<BTreeMap<Digest, usize>, CasError> {
+        let mut counts = BTreeMap::new();
+        for namespace in read_dir_or_empty(&self.root().join("access"))? {
+            if !namespace.file_type()?.is_dir() {
+                continue;
+            }
+            visit_access_dir(&namespace.path(), |digest, _, _| {
+                *counts.entry(digest).or_insert(0) += 1;
+                Ok(())
+            })?;
+        }
+        Ok(counts)
     }
 
     pub(crate) fn persistent_digests(&self) -> Result<BTreeSet<Digest>, CasError> {
@@ -236,6 +269,18 @@ impl Store {
             Ok(())
         })?;
         Ok(records)
+    }
+}
+
+fn decrement_ref(counts: &mut BTreeMap<Digest, usize>, digest: &Digest) {
+    let zero = if let Some(count) = counts.get_mut(digest) {
+        *count = count.saturating_sub(1);
+        *count == 0
+    } else {
+        false
+    };
+    if zero {
+        counts.remove(digest);
     }
 }
 

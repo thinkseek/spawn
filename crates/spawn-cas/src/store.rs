@@ -359,7 +359,7 @@ fn read_file_bounded(
     let mut bytes = Vec::with_capacity(usize::try_from(hint).unwrap_or(0).min(16 << 20));
     if let Some(cap) = max_len {
         io::Read::by_ref(file)
-            .take(cap + 1)
+            .take(cap.saturating_add(1))
             .read_to_end(&mut bytes)?;
         let got = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if got > cap {
@@ -682,9 +682,7 @@ impl Store {
         want: &Digest,
     ) -> Result<PathBuf, CasError> {
         check_name("namespace", namespace)?;
-        let _gc_guard = crate::gc::is_persistent_namespace(namespace)
-            .then(|| self.lock_gc_shared())
-            .transpose()?;
+        let _gc_guard = self.lock_gc_shared()?;
         self.commit_unlocked(namespace, staged, want)
     }
 
@@ -723,7 +721,7 @@ impl Store {
     ) -> Result<PathBuf, CasError> {
         check_name("namespace", namespace)?;
         let persistent = crate::gc::is_persistent_namespace(namespace);
-        let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
+        let _gc_guard = self.lock_gc_shared()?;
         if self.has(want) {
             let target = self.object_path(want);
             self.mark_present(namespace, want, &target, persistent)?;
@@ -782,7 +780,7 @@ impl Store {
     ) -> Result<(PathBuf, bool), CasError> {
         check_name("namespace", namespace)?;
         let persistent = crate::gc::is_persistent_namespace(namespace);
-        let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
+        let _gc_guard = self.lock_gc_shared()?;
         let target = self.object_path(digest);
         let max_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let initial_probe = self.read_with_bounded(digest, OnDamage::Keep, max_len);
@@ -791,6 +789,7 @@ impl Store {
             return Ok((target, false));
         }
         let missing_on_probe = matches!(initial_probe, Err(ref e) if e.is_not_found());
+        crate::digest::verify_bytes(bytes, digest)?;
         let staged = self.stage_temp_file(
             "repair",
             bytes,
@@ -1138,12 +1137,16 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         };
-        let written = file.write_all(text.as_bytes());
+        let written = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
         drop(file);
-        if let Err(e) = written.and_then(|()| fs::rename(&staged, directory.join(name))) {
+        let published = written.and_then(|()| fs::rename(&staged, directory.join(name)));
+        if let Err(e) = published {
             remove_missing_ok(&staged)?;
             return Err(e.into());
         }
+        sync_parent_dir(&directory.join(name))?;
         Ok(())
     }
 

@@ -923,7 +923,10 @@ impl Parser {
                         Tok::Punct(p) => Some(p),
                         _ => None,
                     };
-                    if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) {
+                    let eq_eq = tokens
+                        .get(idx + 1)
+                        .is_some_and(|t| t.tok == Tok::Punct(b'='));
+                    if matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) || eq_eq {
                         return;
                     }
                     is_aug_all = name == "__all__" && prev == Some(b'+');

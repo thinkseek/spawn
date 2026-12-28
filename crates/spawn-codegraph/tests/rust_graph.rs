@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use spawn_codegraph::{build_from_table, wants};
-use spawn_core::feature_deps::{CodeGraph, EdgeKind, Scope};
+use spawn_core::feature_deps::{CodeGraph, DiagnosticCode, EdgeKind, Scope};
 
 fn edges_of(g: &CodeGraph) -> BTreeSet<(&str, &str, EdgeKind, Scope)> {
     g.edges
@@ -284,4 +284,172 @@ fn python_barrels_pyproject_stubs_importlib_and_cycles() {
         has_edge(&g, "tests/test_api.py", "src/demo/cyc_a/__init__.py")
             || !g.diagnostics.is_empty()
     );
+}
+
+#[test]
+fn toml_parser_caps_nesting_depth_without_overflow() {
+    let deep = format!("bad = {}\n", "[".repeat(200_000));
+    let g = build_from_table(&[("Cargo.toml", &deep)]);
+    assert!(g.diagnostics.iter().any(|d| {
+        d.path == "Cargo.toml"
+            && d.code == DiagnosticCode::ManifestUnsupported
+            && d.message.contains("nest past")
+    }));
+    let deep_py = format!("[project]\ndependencies = {}\n", "[".repeat(200_000));
+    let gp = build_from_table(&[("pyproject.toml", &deep_py)]);
+    assert!(
+        gp.diagnostics
+            .iter()
+            .any(|d| d.path == "pyproject.toml" && d.code == DiagnosticCode::ManifestUnsupported)
+    );
+}
+
+#[test]
+fn python_relative_import_rejects_climbing_past_top_level_package() {
+    let table: &[(&str, &str)] = &[
+        (
+            "pyproject.toml",
+            "[project]\nname=\"demo\"\nversion=\"0.1.0\"\n",
+        ),
+        ("src/demo/__init__.py", ""),
+        ("src/demo/a.py", "from ... import x\nfrom .. import y\n"),
+        ("x.py", "V = 1\n"),
+        ("y.py", "W = 2\n"),
+        ("src/y.py", "W = 3\n"),
+    ];
+    let g = build_from_table(table);
+    assert!(!has_edge(&g, "src/demo/a.py", "x.py"));
+    assert!(!has_edge(&g, "src/demo/a.py", "y.py"));
+    assert!(!has_edge(&g, "src/demo/a.py", "src/y.py"));
+    assert!(g.diagnostics.iter().any(|d| {
+        d.path == "src/demo/a.py"
+            && d.code == DiagnosticCode::Unresolved
+            && d.message.contains("climbs past package root")
+    }));
+}
+
+#[test]
+fn ecma_slash_after_postfix_operators_stays_division() {
+    let table: &[(&str, &str)] = &[
+        ("package.json", r#"{"name":"r"}"#),
+        (
+            "src/a.ts",
+            "const x = 1;\nexport const n = x++ / 2; import z from './z';\nexport { z };\n",
+        ),
+        (
+            "src/b.ts",
+            "const x = 1;\nexport const n = x-- / 2; import q from './q';\nexport { q };\n",
+        ),
+        (
+            "src/c.ts",
+            "export const n = (globalThis as any)! / 2; import w from './w';\nexport { w };\n",
+        ),
+        ("src/z.ts", "export default 1;\n"),
+        ("src/q.ts", "export default 1;\n"),
+        ("src/w.ts", "export default 1;\n"),
+    ];
+    let g = build_from_table(table);
+    assert!(has_edge(&g, "src/a.ts", "src/z.ts"));
+    assert!(has_edge(&g, "src/b.ts", "src/q.ts"));
+    assert!(has_edge(&g, "src/c.ts", "src/w.ts"));
+}
+
+#[test]
+fn tsconfig_catch_all_paths_missing_bare_import_is_unresolved() {
+    let table: &[(&str, &str)] = &[
+        ("package.json", r#"{"name":"root"}"#),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"*":["src/*"]}}}"#,
+        ),
+        (
+            "src/a.ts",
+            "import missing from 'no-such-pkg';\nexport { missing };\n",
+        ),
+    ];
+    let g = build_from_table(table);
+    assert!(g.diagnostics.iter().any(|d| {
+        d.path == "src/a.ts"
+            && d.code == DiagnosticCode::Unresolved
+            && d.message.contains("no-such-pkg")
+    }));
+    assert_eq!(g.external_imports, 0);
+}
+
+#[test]
+fn rust_inline_cfg_test_module_sees_dev_dependencies() {
+    let table: &[(&str, &str)] = &[
+        ("Cargo.toml", "[workspace]\nmembers=[\"lib\",\"devtool\"]\n"),
+        (
+            "devtool/Cargo.toml",
+            "[package]\nname=\"fx-devtool\"\nversion=\"0.1.0\"\n",
+        ),
+        ("devtool/src/lib.rs", "pub struct Fixture;\n"),
+        (
+            "lib/Cargo.toml",
+            "[package]\nname=\"fx-lib\"\nversion=\"0.1.0\"\n[dev-dependencies]\nfx-devtool={path=\"../devtool\"}\n",
+        ),
+        (
+            "lib/src/lib.rs",
+            "pub fn f() {}\n#[cfg(test)]\nmod tests {\n    use fx_devtool::Fixture;\n    #[test]\n    fn t() { let _: Fixture; }\n}\n",
+        ),
+    ];
+    let g = build_from_table(table);
+    let edges = edges_of(&g);
+    assert!(edges.contains(&(
+        "lib/src/lib.rs",
+        "devtool/src/lib.rs",
+        EdgeKind::Use,
+        Scope::Test,
+    )));
+}
+
+#[test]
+fn rust_workspace_dependencies_are_keyed_by_workspace_root() {
+    let table: &[(&str, &str)] = &[
+        (
+            "ws1/Cargo.toml",
+            "[workspace]\nmembers=[\"app\",\"one\"]\n[workspace.dependencies]\ncommon={package=\"ws-one\"}\n",
+        ),
+        (
+            "ws1/one/Cargo.toml",
+            "[package]\nname=\"ws-one\"\nversion=\"0.1.0\"\n",
+        ),
+        ("ws1/one/src/lib.rs", "pub struct Thing;\n"),
+        (
+            "ws1/app/Cargo.toml",
+            "[package]\nname=\"ws1-app\"\nversion=\"0.1.0\"\n[dependencies]\ncommon={workspace=true}\n",
+        ),
+        ("ws1/app/src/lib.rs", "pub use common::Thing;\n"),
+        (
+            "ws2/Cargo.toml",
+            "[workspace]\nmembers=[\"app\",\"two\"]\n[workspace.dependencies]\ncommon={package=\"ws-two\"}\n",
+        ),
+        (
+            "ws2/two/Cargo.toml",
+            "[package]\nname=\"ws-two\"\nversion=\"0.1.0\"\n",
+        ),
+        ("ws2/two/src/lib.rs", "pub struct Thing;\n"),
+        (
+            "ws2/app/Cargo.toml",
+            "[package]\nname=\"ws2-app\"\nversion=\"0.1.0\"\n[dependencies]\ncommon={workspace=true}\n",
+        ),
+        ("ws2/app/src/lib.rs", "pub use common::Thing;\n"),
+    ];
+    let g = build_from_table(table);
+    assert!(has_edge(&g, "ws1/app/src/lib.rs", "ws1/one/src/lib.rs"));
+    assert!(has_edge(&g, "ws2/app/src/lib.rs", "ws2/two/src/lib.rs"));
+    assert!(!has_edge(&g, "ws1/app/src/lib.rs", "ws2/two/src/lib.rs"));
+    assert!(!has_edge(&g, "ws2/app/src/lib.rs", "ws1/one/src/lib.rs"));
+}
+
+#[test]
+fn python_comparison_equality_does_not_export_identifier() {
+    let facts = spawn_codegraph::python::parse("x == y\n").unwrap();
+    assert!(facts.exports.is_empty());
+    assert!(facts.imports.is_empty());
+    let facts = spawn_codegraph::python::parse("x = y\n").unwrap();
+    assert!(facts.exports.contains("x"));
+    let facts = spawn_codegraph::python::parse("x != y\n").unwrap();
+    assert!(facts.exports.is_empty());
 }

@@ -256,6 +256,24 @@ impl PythonGraph<'_> {
             .or_else(|| self.lookup_in_dir("", segments))
     }
 
+    fn top_level_package(&self, dir: &str) -> String {
+        let mut boundary = dir.to_string();
+        let mut found = self.find_init(dir).is_some();
+        let mut at = dir;
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            at = parent;
+            if self.find_init(at).is_some() {
+                boundary = at.to_string();
+                found = true;
+            }
+        }
+        if self.find_init("").is_some() {
+            boundary.clear();
+            found = true;
+        }
+        if found { boundary } else { dir.to_string() }
+    }
+
     fn resolve_relative_base(&self, from: &str, imp: &PyImport) -> Option<String> {
         let from_dir = dir_of(from);
         let mut dir = if let Some(pkg) = &imp.package_arg {
@@ -266,8 +284,9 @@ impl PythonGraph<'_> {
             from_dir.to_string()
         };
         let unit_root = nearest(&self.units, from_dir).map_or("", |(r, _)| r);
+        let package_root = self.top_level_package(&dir);
         for _ in 1..imp.level {
-            if dir.is_empty() || dir == unit_root {
+            if dir.is_empty() || dir == unit_root || dir == package_root {
                 return None;
             }
             dir = dir_of(&dir).to_string();
