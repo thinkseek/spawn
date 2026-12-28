@@ -1,0 +1,20 @@
+node cli-mission-push-and-scratch-fencing
+  must_hold: mission push authenticates the source mission before mutating the source repository, disables repository hooks, withdraws pending requests on git failure, bounds wait, and mission moved accepts only canonical lowercase 40-hex commits
+  must_hold: TempDirGuard creates fresh private 0700 random directories refusing pre-created symlinks, handoff goals preserve initial_prompt over legacy prompt and summary, and scratch owner claims serialize under an exclusive flock
+  must_not: Mutate a source repository before authorization, run repo hooks, leak an unwithdrawn push request, accept non-canonical move commits or unbounded wait, follow pre-created temp symlinks, drop initial_prompt on handoff, or race concurrent scratch claims
+  positive p_push_auth_before_mutation oracle=test:push_checks_source_auth_before_mutating_the_source_repo: Mission push refuses unauthorized sources before writing owner refs to the source repo
+  positive p_push_hooks_disabled oracle=test:push_ignores_source_repo_hooks_and_records_the_request: Mission push disables source repo hooks and records the pending request
+  positive p_push_withdraw_on_failure oracle=test:push_withdraws_the_pending_request_when_git_mutation_fails: A failed git mutation withdraws the pending push request and leaves the owner ref unset
+  positive p_push_wait_bounded oracle=test:mission_push_wait_is_bounded_and_never_overflows_instant: Mission push wait is bounded to at most 86400 seconds and never overflows Instant
+  positive p_moved_canonical_sha oracle=test:mission_moved_requires_canonical_lowercase_commit_shas: Mission moved accepts only canonical lowercase 40-hex commit SHAs for from and to
+  positive p_temp_dir_guard_private oracle=test:temp_dir_guard_is_private_and_refuses_pre_created_symlinks: TempDirGuard creates fresh 0700 random directories and refuses pre-created symlinks without touching victims
+  positive p_handoff_goal_prompt oracle=test:handoff_goal_preserves_initial_prompt_with_legacy_prompt_fallback: Handoff goal prefers initial_prompt over legacy prompt and checkpoint summary with a safe default
+  positive p_scratch_owner_flock oracle=test:concurrent_claims_are_serialized_by_the_exclusive_lock: Concurrent scratch owner claims serialize under an exclusive flock so exactly one wins
+  positive p_behavioral_oracle oracle=test:phase6_intent_spec_net_contract_oracle: Source contracts keep pre-auth mission push, disabled hooks, rollback, bounded wait, canonical moved SHAs, private temp dirs, handoff prompt order, and flocked scratch claims
+  counterexample c_push_pre_auth_mutation oracle=test:push_checks_source_auth_before_mutating_the_source_repo: An unauthorized mission push must never write a ref into the source repository
+  counterexample c_push_hook_execution oracle=test:push_ignores_source_repo_hooks_and_records_the_request: Repository hooks must never execute during mission push
+  counterexample c_push_request_leak oracle=test:push_withdraws_the_pending_request_when_git_mutation_fails: A failed git push must not leave a pending source push request behind
+  counterexample c_moved_noncanonical_sha oracle=test:mission_moved_requires_canonical_lowercase_commit_shas: Mission moved must reject refs, short SHAs, and uppercase SHAs
+  counterexample c_temp_dir_symlink_follow oracle=test:temp_dir_guard_is_private_and_refuses_pre_created_symlinks: Pre-created symlink paths must never be followed or reused as private temp dirs
+  counterexample c_handoff_prompt_loss oracle=test:handoff_goal_preserves_initial_prompt_with_legacy_prompt_fallback: Handoff must not discard a non-empty initial_prompt in favor of stale prompt text
+  counterexample c_scratch_claim_race oracle=test:concurrent_claims_are_serialized_by_the_exclusive_lock: Concurrent scratch claims must never both win the same directory

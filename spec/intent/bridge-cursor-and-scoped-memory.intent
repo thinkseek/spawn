@@ -1,0 +1,16 @@
+node bridge-cursor-and-scoped-memory
+  must_hold: Transcript replacement resets the line cursor while preserving native session identity, ending or unmounting executions fail closed on input and keys, and delivery marks normalize moved and retry suffixes to the base key
+  must_hold: Scoped memory reads accept only bounded regular UTF-8 notes while rejecting symlinks and FIFOs, and Bridge drop detaches hung mount workers after the bounded mount drain
+  must_not: Resume a replaced transcript from a stale line cursor, accept input or keys on an ending execution, create suffixed delivery marks, read symlink FIFO or oversized notes, or hang Bridge drop on a stuck mount worker
+  positive p_transcript_cursor oracle=test:codex_transcript_replacement_resets_line_cursor: Replacing a codex transcript resets the line cursor and re-reads lines while preserving native session ids
+  positive p_gemini_cursor oracle=test:gemini_transcript_replacement_resets_line_cursor: Replacing a gemini transcript resets the line cursor and preserves native session ids
+  positive p_ending_input_guard oracle=test:input_and_key_fail_closed_while_the_execution_is_ending: Input and key commands fail closed while an execution is ending report or unmounting instead of reaching the PTY
+  positive p_delivery_mark_base_key oracle=test:moved_and_retry_delivery_marks_use_the_base_key: Moved and retry delivery keys normalize to the base key when creating the task delivery mark
+  positive p_scoped_memory_regular_files oracle=test:scoped_memory_note_reads_reject_symlink_fifo_and_oversized_files: Scoped memory loads only regular bounded UTF-8 notes and rejects symlinks, FIFOs, and oversized files
+  positive p_bounded_mount_drain oracle=test:bridge_drop_detaches_hung_mount_worker_within_bounded_drain: Bridge drop waits only up to mount_drain before detaching a hung mount worker
+  positive p_behavioral_oracle oracle=test:phase6_intent_spec_net_contract_oracle: Source contracts keep the transcript cursor reset, ending input guard, base delivery mark, descriptor-safe memory read, and bounded mount drain
+  counterexample c_transcript_stale_cursor oracle=test:codex_transcript_replacement_resets_line_cursor: A replaced transcript must never resume from the old line cursor or drop native ids
+  counterexample c_ending_input_leak oracle=test:input_and_key_fail_closed_while_the_execution_is_ending: Ending or unmounting executions must never accept input or keys
+  counterexample c_delivery_mark_suffix oracle=test:moved_and_retry_delivery_marks_use_the_base_key: Moved and retry keys must never create suffixed delivery marks
+  counterexample c_scoped_memory_special_file oracle=test:scoped_memory_note_reads_reject_symlink_fifo_and_oversized_files: Symlink, FIFO, and oversized note files must never be read as scoped memory
+  counterexample c_mount_drop_hang oracle=test:bridge_drop_detaches_hung_mount_worker_within_bounded_drain: Dropping a Bridge must never hang beyond the bounded mount drain window
