@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::coord::{
-    BaseRef, Canonical, ContextRef, FileLockLease, Sibling, TaskContract, Text, leases_conflict,
+    BaseRef, Canonical, ContextRef, FileLockLease, IntentSpec, Sibling, TaskContract, Text,
+    leases_conflict,
 };
 use spawn_core::event::ModelProfile;
 use spawn_core::feature_coverage::FeatureRegistry;
@@ -196,6 +197,7 @@ pub(crate) struct Task {
     pub(crate) feature: Option<String>,
     pub(crate) files: Vec<String>,
     pub(crate) adt_contract: Option<AdtContract>,
+    pub(crate) intent: Option<IntentSpec>,
 }
 
 impl Task {
@@ -231,6 +233,7 @@ impl Task {
             feature: None,
             files: Vec::new(),
             adt_contract: None,
+            intent: None,
         }
     }
 }
@@ -456,6 +459,13 @@ fn task_of(text: &str, at: &str) -> Result<Task, String> {
         adt_contract: match v.get("adt_contract") {
             None | Some(Value::Null) => None,
             Some(c) => AdtContract::parse(c, at)?,
+        },
+        intent: match v.get("intent") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(
+                serde_json::from_value(raw.clone())
+                    .map_err(|e| format!("{at}: malformed `intent`: {e}"))?,
+            ),
         },
     })
 }
@@ -1116,6 +1126,13 @@ pub(crate) fn brief(
             }
         }
     }
+    if let Some(intent) = &task.intent {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            spawn_core::coord::render_worker_intent_brief(intent, 400)
+        );
+    }
     out.push_str(STANDING_RULES);
     out.push_str(&verification_policy_note(task));
     if let ObjectiveKind::Recurring {
@@ -1371,6 +1388,7 @@ struct ObjectiveContractParams<'a> {
     root: Option<&'a Path>,
     feature_id: Option<&'a str>,
     extra_files: &'a [String],
+    intent: Option<&'a IntentSpec>,
     assignment: ObjectiveAssignment<'a>,
 }
 
@@ -1654,7 +1672,7 @@ fn assign_contracted_objective(
         acceptance: spec.acceptance.clone(),
         context: context.clone(),
         split_from: None,
-        intent: None,
+        intent: p.intent.cloned(),
     };
     spawn_postgres::credential_free("contract", &build(1)).map_err(|e| e.to_string())?;
     let kept = match &cas {
@@ -1798,6 +1816,7 @@ fn assign(
         root,
         feature_id: task.feature.as_deref(),
         extra_files: &task.files,
+        intent: task.intent.as_ref(),
         assignment: ObjectiveAssignment {
             mission: mission.id,
             objective: id,

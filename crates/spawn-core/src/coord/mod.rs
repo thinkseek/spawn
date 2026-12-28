@@ -46,8 +46,11 @@ pub use handoff::{
     HandoffPacket, Outcome,
 };
 pub use intent::{
-    IntentChain, IntentReceipt, IntentSpec, IntentViolation, RefinementEdge, TightnessCheck,
-    TightnessCheckKind, Witness, WitnessOracle, parse_intent_document, parse_intent_dsl,
+    IntentChain, IntentDrift, IntentReceipt, IntentSpec, IntentViolation, RefinementEdge,
+    TightnessCheck, TightnessCheckKind, Witness, WitnessOracle, contract_intent_violations,
+    default_delivery_conservation_chain, delivery_conservation_metrics,
+    evaluate_conservation_witnesses, format_intent_drift_summary, format_witness_dsl,
+    parse_intent_document, parse_intent_dsl, render_adversarial_brief, render_worker_intent_brief,
     verify_intent_chain, verify_intent_node, verify_refinement_edge,
 };
 pub use lease::{FileLockLease, LeaseMode, LeasePath, leases_conflict};

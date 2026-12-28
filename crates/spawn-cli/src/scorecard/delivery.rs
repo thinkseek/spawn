@@ -3,12 +3,26 @@
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
+use spawn_core::coord::{
+    IntentDrift, delivery_conservation_metrics, evaluate_conservation_witnesses,
+    format_intent_drift_summary, parse_intent_dsl,
+};
 use spawn_postgres::PostgresStore;
 
 use super::time::format_rfc3339;
 use super::{Failure, Query, When, parse_query, validate_query, window};
 
 const USAGE: &str = "usage: spawn scorecard delivery [--mission N] [--since <time>] [--until <time>] [--json] [--tasks]";
+pub(crate) const DELIVERY_CONSERVATION_INTENT: &str =
+    include_str!("../../../../spec/intent/delivery-conservation.intent");
+
+pub(crate) fn evaluate_delivery_intent_drift(report: &Value) -> Vec<IntentDrift> {
+    parse_intent_dsl(DELIVERY_CONSERVATION_INTENT)
+        .map(|chain| {
+            evaluate_conservation_witnesses(&chain, &delivery_conservation_metrics(report))
+        })
+        .unwrap_or_default()
+}
 
 pub(crate) fn measure_json(st: &PostgresStore, q: &Query, tasks: bool) -> Result<Value, Failure> {
     let (mission, since, until) = parse_query(q)?;
@@ -21,11 +35,15 @@ pub(crate) fn measure_json(st: &PostgresStore, q: &Query, tasks: bool) -> Result
     let mut out = st
         .delivery_outcome_report(win.since, win.until, mission)
         .map_err(err)?;
-    if tasks && let Some(obj) = out.as_object_mut() {
-        let rows = st
-            .delivery_outcome_tasks(win.since, win.until, mission)
-            .map_err(err)?;
-        obj.insert("tasks".into(), json!(rows));
+    let drifts = evaluate_delivery_intent_drift(&out);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("intent_drift".into(), json!(drifts));
+        if tasks {
+            let rows = st
+                .delivery_outcome_tasks(win.since, win.until, mission)
+                .map_err(err)?;
+            obj.insert("tasks".into(), json!(rows));
+        }
     }
     Ok(out)
 }
@@ -125,6 +143,8 @@ pub(crate) fn format_report(rep: &Value) -> String {
         let _ = writeln!(out, "{label}: {}", brief(val));
     }
     let _ = writeln!(out, "conservation: wall_gap={} unclassified={}", ov["wall_gap_ms"], ov["unclassified_events"]);
+    let drifts: Vec<IntentDrift> = serde_json::from_value(rep["intent_drift"].clone()).unwrap_or_else(|_| evaluate_delivery_intent_drift(rep));
+    let _ = writeln!(out, "{}", format_intent_drift_summary(&drifts, 400));
     for tk in rep["tasks"].as_array().into_iter().flatten() {
         let (id, mid, tt, oc) = (&tk["task_id"], &tk["mission_id"], &tk["task_type"], &tk["outcome"]);
         let _ = writeln!(out, "  #{id} m#{mid} {tt} {oc} actors={} wall={}ms events={}", brief(&tk["actors"]), tk["wall_clock_ms"]["total_ms"], brief(&tk["events"]));

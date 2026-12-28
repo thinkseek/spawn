@@ -279,7 +279,7 @@ fn contract_input_intent_passthrough_and_source_gate() {
             .any(|(code, _, _)| code == "witness_acceptance_unmatched")
     );
 
-    // Invalid intents are refused at the source.
+    // Invalid intents are refused at the source (including unanchored or unmatched witnesses).
     for (spec, expected_code) in [
         (
             sample_spec(false, false, false),
@@ -287,6 +287,10 @@ fn contract_input_intent_passthrough_and_source_gate() {
         ),
         (sample_spec(true, true, false), "self_reviewed_tightness"),
         (sample_spec(true, false, true), "boundary_overlap"),
+        (
+            sample_spec(true, false, false),
+            "witness_acceptance_unmatched",
+        ),
     ] {
         let raw = serde_json::to_vec(&json!({ "goal": "bad", "intent": spec })).expect("j");
         let inp = ContractInput::parse(&raw).expect("parse");
@@ -295,4 +299,59 @@ fn contract_input_intent_passthrough_and_source_gate() {
             .expect_err(expected_code);
         assert!(err.contains(expected_code), "{expected_code} not in: {err}");
     }
+}
+
+#[test]
+fn dogfood_delivery_conservation_intent_verifies_and_detects_drift() {
+    let chain = parse_intent_dsl(crate::scorecard::delivery::DELIVERY_CONSERVATION_INTENT)
+        .expect("dogfood spec must parse");
+    let receipt = verify_intent_chain(&chain, true).expect("dogfood spec must verify strictly");
+    assert_eq!(receipt.node_count, 1);
+    let builtin = spawn_core::coord::default_delivery_conservation_chain();
+    assert!(verify_intent_chain(&builtin, true).is_ok());
+    assert_eq!(chain.nodes[0].witnesses, builtin.nodes[0].witnesses);
+
+    let clean = json!({
+        "since_ms": 0, "until_ms": 1000, "coverage": {},
+        "overall": {
+            "wall_gap_ms": 0, "unclassified_events": 0,
+            "events": { "unclassified": {} },
+            "actors": { "ambiguous": 0 },
+            "failure_reasons": { "manual_cancel": 3 }
+        },
+        "activity_window": { "events": { "unclassified": {} } }
+    });
+    assert!(crate::scorecard::delivery::evaluate_delivery_intent_drift(&clean).is_empty());
+    assert!(crate::scorecard::delivery::format_report(&clean).contains("intent_drift: clean"));
+
+    let leaky = json!({
+        "since_ms": 0, "until_ms": 1000, "coverage": {},
+        "overall": {
+            "wall_gap_ms": 250, "unclassified_events": 2,
+            "events": { "unclassified": { "task.odd": 1 } },
+            "actors": { "ambiguous": 2 },
+            "failure_reasons": { "infra_friction": 4, "gate_aborted": 1 }
+        },
+        "activity_window": { "events": { "unclassified": { "task.act": 1 } } }
+    });
+    let drifts = crate::scorecard::delivery::evaluate_delivery_intent_drift(&leaky);
+    let metrics: Vec<&str> = drifts.iter().map(|d| d.metric.as_str()).collect();
+    assert_eq!(
+        metrics,
+        vec![
+            "wall_gap_ms",
+            "unclassified_events",
+            "ambiguous_actors",
+            "failure_infra_friction",
+            "failure_gate_aborted",
+        ]
+    );
+    let rendered = crate::scorecard::delivery::format_report(&leaky);
+    assert!(rendered.contains("intent_drift: 5 violation(s)"));
+    assert!(
+        spawn_core::coord::format_intent_drift_summary(&drifts, 80).len() <= 80
+            && spawn_core::coord::render_worker_intent_brief(&sample_spec(true, false, false), 60)
+                .len()
+                <= 60
+    );
 }

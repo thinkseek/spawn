@@ -3014,6 +3014,10 @@
         {
           "kind": "depends_on",
           "target": "cap-agent-grading"
+        },
+        {
+          "kind": "depends_on",
+          "target": "cap-verifiable-chain-kernel"
         }
       ],
       "provenance": {
@@ -5614,6 +5618,7 @@
         "spec/intent/cairn.h",
         "spec/intent/cairn.proof.json",
         "spec/intent/cairn.release.ll",
+        "spec/intent/delivery-conservation.intent",
         "spec/intent/gate_policy.ca",
         "spec/intent/node_upgrade.ca",
         "spec/intent/quota_routing.ca",

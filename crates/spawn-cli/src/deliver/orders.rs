@@ -490,13 +490,23 @@ pub(crate) fn report_line(report: &ReportNote) -> String {
             "{review}; the worker's report, quoted: «{}»",
             one_line(&report.report, 400)
         ),
-        Some(h) => format!(
-            "{review}; outcome {}; handoff {} (`spawn context show {}` for its \
-             summary, facts and artifacts)",
-            outcome_line(&h.outcome),
-            h.digest,
-            h.digest,
-        ),
+        Some(h) => {
+            let adv = if matches!(h.outcome, Outcome::Done {}) {
+                format!(
+                    "; `spawn context intent adversarial-brief --task {}`",
+                    report.id
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "{review}; outcome {}; handoff {} (`spawn context show {}` for its \
+                 summary, facts and artifacts{adv})",
+                outcome_line(&h.outcome),
+                h.digest,
+                h.digest,
+            )
+        }
     }
 }
 

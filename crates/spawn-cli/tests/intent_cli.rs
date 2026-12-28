@@ -719,4 +719,32 @@ fn pg_task_contract_source_gate_rejects_bad_intent_and_persists_valid_intent() {
     let held = store.task_contract_held(t_open).unwrap().expect("held");
     let expected: IntentSpec = serde_json::from_value(valid_intent).unwrap();
     assert_eq!(held.contract.intent, Some(expected));
+    assert_adversarial_brief_task(&tid, &env);
+}
+
+fn assert_adversarial_brief_task(tid: &str, env: &[(&str, &str)]) {
+    let task_brief = run_spawn(
+        &["context", "intent", "adversarial-brief", "--task", tid],
+        None,
+        env,
+    );
+    assert_eq!(
+        task_brief.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&task_brief.stderr)
+    );
+    let tb = json_out(&task_brief);
+    assert_eq!(tb["node"]["id"], json!("i-good"));
+    assert!(tb["node"].get("tightness_checks").is_none());
+    assert!(
+        tb["blind_round_trip_prompt"].is_string()
+            && tb["adversarial_spec_gaming_prompt"].is_string()
+    );
+    let missing_task = run_spawn(
+        &["context", "intent", "adversarial-brief", "--task", "999999"],
+        None,
+        env,
+    );
+    assert_eq!(missing_task.status.code(), Some(1));
 }

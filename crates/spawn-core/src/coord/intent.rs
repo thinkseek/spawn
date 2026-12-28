@@ -6,6 +6,7 @@ use super::text::{NonEmpty, Text};
 use super::wire::{Canonical, digest_canonical};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::fmt::Write as _;
 
 macro_rules! doc_structs { ($($(#[$m:meta])* $n:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? };)*) => { $($(#[$m])* #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(deny_unknown_fields)] pub struct $n { $(#[doc = stringify!($f)] $(#[$fm])* pub $f: $t,)* } impl $n { fn new($($f: $t),*) -> Self { Self { $($f),* } } })* }; }
 macro_rules! doc_enums { ($($(#[$m:meta])* $tag:literal $n:ident { $($v:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? }),* $(,)? };)*) => { $($(#[$m])* #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(tag = $tag, rename_all = "snake_case", deny_unknown_fields)] pub enum $n { $(#[doc = stringify!($v)] $v { $(#[doc = stringify!($f)] $(#[$fm])* $f: $t,)* },)* })* }; }
@@ -22,6 +23,7 @@ doc_structs! {
     #[doc = "Refinement edge decomposing a parent intent node into child nodes."] RefinementEdge { parent_id: Text<120>, child_ids: NonEmpty<Vec<Text<120>>>, witness_map: Map<Text<64>, NonEmpty<Vec<Text<120>>>> };
     #[doc = "Complete intent DAG combining nodes and refinement edges."] IntentChain { nodes: NonEmpty<Vec<IntentSpec>>, #[serde(default, skip_serializing_if = "Vec::is_empty")] edges: Vec<RefinementEdge> };
     #[doc = "Deterministic receipt emitted when an [`IntentChain`] passes verification."] IntentReceipt { node_count: usize, edge_count: usize, chain_digest: Sha256 };
+    #[doc = "Observed conservation violation against an [`IntentChain`] witness."] IntentDrift { node_id: Text<120>, witness_id: Text<64>, metric: Text<120>, observed: u64, max_violation: u64, claim: Text<400> };
 }
 impl Canonical for IntentSpec {}
 impl Witness {
@@ -430,31 +432,165 @@ pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes 
         }
     }
 }
+/// Format a single [`Witness`] in canonical `.intent` DSL syntax.
+#[rustfmt::skip]
+pub fn format_witness_dsl(witness: &Witness) -> String {
+    let (kw, id, cl, or) = match witness {
+        Witness::Positive { id, claim, oracle } => ("positive", id.as_str(), claim.as_str(), oracle),
+        Witness::Counterexample { id, claim, oracle } => ("counterexample", id.as_str(), claim.as_str(), oracle),
+    };
+    let Some(or) = or else { return format!("{kw} {id}: {cl}"); };
+    let spec = match or {
+        WitnessOracle::Check { name } => format!("check:{}", name.as_str()),
+        WitnessOracle::Test { name } => format!("test:{}", name.as_str()),
+        WitnessOracle::Scenario { name } => format!("scenario:{}", name.as_str()),
+        WitnessOracle::Conservation { metric, max_violation: m } => format!("conservation:{}:{m}", metric.as_str()),
+    };
+    format!("{kw} {id} oracle={spec}: {cl}")
+}
+
+#[rustfmt::skip]
+fn clip_utf8(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes { return raw.to_string(); }
+    match max_bytes.checked_sub('…'.len_utf8()) {
+        Some(keep) => format!("{}…", &raw[..raw.floor_char_boundary(keep)]),
+        None => raw[..raw.floor_char_boundary(max_bytes)].to_string(),
+    }
+}
+
+/// Render a compact single-block intent summary safely truncated on a UTF-8 boundary.
+#[rustfmt::skip]
+pub fn render_worker_intent_brief(spec: &IntentSpec, max_bytes: usize) -> String {
+    let join = |xs: &[Text<400>]| xs.iter().map(Text::as_str).collect::<Vec<_>>().join("; ");
+    let wits: Vec<_> = spec.witnesses.iter().map(|w| match w.oracle() {
+        Some(WitnessOracle::Check { name }) => format!("{}(check:{})", w.id().as_str(), name.as_str()),
+        Some(WitnessOracle::Test { name }) => format!("{}(test:{})", w.id().as_str(), name.as_str()),
+        Some(WitnessOracle::Scenario { name }) => format!("{}(scenario:{})", w.id().as_str(), name.as_str()),
+        Some(WitnessOracle::Conservation { metric, max_violation: m }) => format!("{}(conservation:{}<={m})", w.id().as_str(), metric.as_str()),
+        None => w.id().as_str().to_string(),
+    }).collect();
+    let flat = format!(
+        "Intent {} | must_hold: {} | must_not: {} | witnesses: {}",
+        spec.id.as_str(), join(&spec.must_hold), join(&spec.must_not), wits.join(", ")
+    ).split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_utf8(&flat, max_bytes)
+}
+
+/// Render stripped `(blind_round_trip_prompt, adversarial_spec_gaming_prompt)` without `tightness_checks`.
+#[rustfmt::skip]
+pub fn render_adversarial_brief(spec: &IntentSpec) -> (String, String) {
+    let mut blk = format!("node {}\n", spec.id.as_str());
+    for s in spec.must_hold.iter() { let _ = writeln!(blk, "  must_hold: {}", s.as_str()); }
+    for s in spec.must_not.iter() { let _ = writeln!(blk, "  must_not: {}", s.as_str()); }
+    for w in spec.witnesses.iter() { let _ = writeln!(blk, "  {}", format_witness_dsl(w)); }
+    let blind = format!(
+        "Blind round-trip audit (parent intent, siblings, and edges stripped).\nRead ONLY:\n\n{blk}\n\
+         1. Reconstruct the real goal solely from must_hold, must_not, and witnesses.\n\
+         2. Flag ambiguities or unstated boundaries where literal compliance diverges.\n\
+         3. Emit TightnessCheck JSON (kind={{\"kind\":\"blind_round_trip\"}}, reviewer_id != author_id)."
+    );
+    let gaming = format!(
+        "Adversarial spec-gaming audit (parent intent, siblings, and edges stripped).\nRead ONLY:\n\n{blk}\n\
+         1. Construct shortcut/malicious implementations passing 100% of must_hold and witnesses literally while breaking the real goal.\n\
+         2. Name each exploit ID (<=64 chars) and the counterexample witness needed to close it.\n\
+         3. Emit TightnessCheck JSON (kind={{\"kind\":\"adversarial_spec_gaming\"}}, reviewer_id != author_id, surviving_exploits=[...])."
+    );
+    (blind, gaming)
+}
+
+/// Evaluate every `Conservation` oracle on `chain` against observed `metrics`.
+#[rustfmt::skip]
+pub fn evaluate_conservation_witnesses(chain: &IntentChain, metrics: &Map<String, u64>) -> Vec<IntentDrift> {
+    let mut out = Vec::new();
+    for node in chain.nodes.iter() {
+        for wt in node.witnesses.iter() {
+            if let Some(WitnessOracle::Conservation { metric, max_violation }) = wt.oracle()
+                && let Some(&observed) = metrics.get(metric.as_str())
+                && observed > *max_violation
+            {
+                out.push(IntentDrift::new(node.id.clone(), wt.id().clone(), metric.clone(), observed, *max_violation, wt.claim().clone()));
+            }
+        }
+    }
+    out
+}
+
+const BENIGN_FAILURES: &str = "manual_cancel mission_dropped already_solved_on_base migration_cleanup delivery_reissued reassigned supervisor_cancel system_cancel";
+
+/// Extract conservation metrics from a delivery outcome JSON report.
+#[rustfmt::skip]
+pub fn delivery_conservation_metrics(report: &serde_json::Value) -> Map<String, u64> {
+    let sum = |v: &serde_json::Value| -> u64 { v.as_object().into_iter().flatten().map(|(_, n)| n.as_u64().unwrap_or(0)).sum() };
+    let ov = &report["overall"];
+    let mut m = Map::from([
+        ("wall_gap_ms".into(), ov["wall_gap_ms"].as_i64().and_then(|g| u64::try_from(g).ok()).unwrap_or(0)),
+        ("unclassified_events".into(), sum(&ov["events"]["unclassified"]).saturating_add(sum(&report["activity_window"]["events"]["unclassified"]))),
+        ("ambiguous_actors".into(), ov["actors"]["ambiguous"].as_u64().unwrap_or(0)),
+    ]);
+    for (k, v) in ov["failure_reasons"].as_object().into_iter().flatten() {
+        let n = v.as_u64().unwrap_or(0);
+        if n > 0 && !BENIGN_FAILURES.split_whitespace().any(|b| b == k) {
+            let slug: String = k.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c.to_ascii_lowercase() } else { '_' }).collect();
+            m.insert(format!("failure_{}", if slug.is_empty() { "unknown" } else { &slug }), n);
+        }
+    }
+    m
+}
+
+/// Built-in delivery conservation chain matching `spec/intent/delivery-conservation.intent`.
+#[rustfmt::skip]
+pub fn default_delivery_conservation_chain() -> IntentChain {
+    fn t<const N: usize>(s: &str) -> Text<N> { Text::new(s).expect("const text") }
+    let c = |id, m, cl| Witness::Counterexample { id: t(id), claim: t(cl), oracle: Some(WitnessOracle::Conservation { metric: t(m), max_violation: 0 }) };
+    let ws = vec![
+        Witness::Positive { id: t("p_delivery_outcome"), claim: t("Delivery outcome projection passes conservation and attribution tests"), oracle: Some(WitnessOracle::Test { name: t("delivery_outcome") }) },
+        c("c_wall_gap_zero", "wall_gap_ms", "Wall-clock phase accounting must conserve with wall_gap_ms == 0"),
+        c("c_unclassified_events", "unclassified_events", "Cohort and activity unclassified events must remain 0"),
+        c("c_ambiguous_actors", "ambiguous_actors", "Ambiguous actor attributions must remain 0"),
+        c("c_failure_infra_friction", "failure_infra_friction", "Infrastructure friction failures must remain 0"),
+        c("c_failure_gate_aborted", "failure_gate_aborted", "Gate aborted failures must remain 0"),
+    ];
+    let spec = IntentSpec::new(t("delivery-conservation"), NonEmpty::new(vec![t("Wall-clock phases, events, and actors conserve with zero gaps")]).expect("ne"), NonEmpty::new(vec![t("Silently drop wall-clock gaps, unclassified events, or ambiguous actors")]).expect("ne"), NonEmpty::new(ws).expect("ne"), Vec::new());
+    IntentChain::new(NonEmpty::new(vec![spec]).expect("ne"), Vec::new())
+}
+
+/// Format a compact 1-line summary of [`IntentDrift`] items bounded to `max_bytes`.
+#[rustfmt::skip]
+pub fn format_intent_drift_summary(drifts: &[IntentDrift], max_bytes: usize) -> String {
+    if drifts.is_empty() { return clip_utf8("intent_drift: clean", max_bytes); }
+    let items: Vec<_> = drifts.iter().map(|d| format!("{}({}={}>{})", d.witness_id.as_str(), d.metric.as_str(), d.observed, d.max_violation)).collect();
+    clip_utf8(&format!("intent_drift: {} violation(s) [{}]", drifts.len(), items.join(", ")), max_bytes)
+}
+
+/// Verify an [`IntentSpec`] against contract `acceptance` criteria (and optional `producer`).
+#[rustfmt::skip]
+pub fn contract_intent_violations(spec: &IntentSpec, acceptance: &[Acceptance], producer: Option<&str>) -> Vec<IntentViolation> {
+    use {Acceptance as A, WitnessOracle as O};
+    let mut ivs = verify_node(spec, true, producer);
+    let list = if acceptance.is_empty() { &[A::Review {}][..] } else { acceptance };
+    for wt in spec.witnesses.iter() {
+        let miss = match wt.oracle() {
+            Some(O::Check { name }) => !list.contains(&A::Check { name: name.clone() }),
+            Some(O::Test { name }) => !list.contains(&A::Test { name: name.clone() }),
+            Some(O::Scenario { name }) => !list.contains(&A::Scenario { name: name.clone() }),
+            Some(O::Conservation { .. }) => list.iter().all(|a| matches!(a, A::Review {})),
+            None => false,
+        };
+        emit!(miss => ivs, WitnessAcceptanceUnmatched { node_id: spec.id.clone(), witness_id: wt.id().clone(), oracle: wt.oracle().cloned().expect("oracle") });
+    }
+    ivs
+}
+
 pub(super) fn verify_link_intent(
     index: usize,
     ctr: &TaskContract,
     producer: &Text<200>,
     out: &mut CVs,
 ) {
-    use {Acceptance as A, WitnessOracle as O};
     let Some(spec) = &ctr.intent else {
         return;
     };
-    let (mut ivs, acc) = (
-        verify_node(spec, true, Some(producer.as_str())),
-        &ctr.acceptance,
-    );
-    for wt in spec.witnesses.iter() {
-        let miss = match wt.oracle() {
-            Some(O::Check { name }) => !acc.contains(&A::Check { name: name.clone() }),
-            Some(O::Test { name }) => !acc.contains(&A::Test { name: name.clone() }),
-            Some(O::Scenario { name }) => !acc.contains(&A::Scenario { name: name.clone() }),
-            Some(O::Conservation { .. }) => acc.iter().all(|a| matches!(a, A::Review {})),
-            _ => false,
-        };
-        emit!(miss => ivs, WitnessAcceptanceUnmatched { node_id: spec.id.clone(), witness_id: wt.id().clone(), oracle: wt.oracle().cloned().expect("oracle") });
-    }
-    for violation in ivs {
+    for violation in contract_intent_violations(spec, &ctr.acceptance, Some(producer.as_str())) {
         out.push(ChainViolation::IntentViolation { index, violation });
     }
 }
