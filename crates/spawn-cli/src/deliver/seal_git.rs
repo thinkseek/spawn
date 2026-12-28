@@ -22,7 +22,7 @@ use super::prompts::HANDOFF;
 use super::reports::context_store;
 use super::seal::{
     CommitView, Entry, MAX_SEAL_BLOB_BYTES, REGISTRY, RegistryFile, SealRefusal, Sealing, Sources,
-    Violation, added, check, fits, parse_draft_for_seal, seal,
+    Violation, added, check, check_intent, fits, parse_draft_for_seal, seal,
 };
 use crate::coord_store::cas::ContextCas;
 
@@ -1018,6 +1018,16 @@ pub(crate) fn remote_report(
         }
         Err(r) => return Ok(draft_only(r.describe())),
     };
+    let intent_violations = check_intent(&contracted.contract, &packet);
+    if !intent_violations.is_empty() {
+        return Ok(work_invalid(
+            intent_violations
+                .iter()
+                .map(Violation::describe)
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
     if let Err(e) = spawn_postgres::credential_free("handoff", &packet) {
         return Ok(draft_only(e.to_string()));
     }

@@ -123,11 +123,19 @@ JSON {{\"contract\":\"<digest>\",\"outcome\":{{\"type\":\"done\"}}|\
     }
     room = notes_room + reserve;
     let opening = fit(&mut room, "", opening);
+    let intent = held.contract.intent.as_ref().and_then(|spec| {
+        fit(
+            &mut room,
+            "Intent: ",
+            &spawn_core::coord::render_worker_intent_brief(spec, 220),
+        )
+    });
     let goal = fit(&mut room, GOAL, held.contract.goal.as_str());
     let mut parts = vec![binding];
     parts.extend(opening);
     parts.push(intro);
     parts.extend(goal);
+    parts.extend(intent);
     parts.extend(kept);
     parts.push(tail);
     parts.join(SEPARATOR)

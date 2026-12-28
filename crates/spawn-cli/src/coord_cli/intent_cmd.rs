@@ -1,12 +1,12 @@
 //! `spawn context intent check|adversarial-brief|witness-from-delivery`.
 
 use std::cmp::Reverse;
-use std::fmt::Write as _;
 
 use serde_json::{Value, json};
+pub(crate) use spawn_core::coord::format_witness_dsl;
 use spawn_core::coord::{
     Acceptance, IntentChain, IntentSpec, IntentViolation, Text, Witness, WitnessOracle,
-    parse_intent_document, verify_intent_chain, verify_intent_node,
+    parse_intent_document, render_adversarial_brief, verify_intent_chain,
 };
 
 use super::{MAX_CHAIN_BUNDLE_BYTES, print_json, read_source_capped};
@@ -15,7 +15,7 @@ use crate::scorecard::time::{DAY_MS, format_rfc3339, parse_rfc3339, parse_span};
 const BENIGN: &str = "manual_cancel mission_dropped already_solved_on_base migration_cleanup delivery_reissued reassigned supervisor_cancel system_cancel";
 const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["kind","author_id","reviewer_id"],"properties":{"kind":{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["adversarial_spec_gaming","blind_round_trip"]}}},"author_id":{"type":"string","minLength":1,"maxLength":120},"reviewer_id":{"type":"string","minLength":1,"maxLength":120,"description":"Must differ from author_id"},"surviving_exploits":{"type":"array","default":[],"items":{"type":"string","minLength":1,"maxLength":64}}}}"#;
 pub(crate) const INTENT_USAGE: &str = "usage: spawn context intent check [--require-leaf-oracles] [--json] <file|->
-       spawn context intent adversarial-brief --node <id> [--json] <file|->
+       spawn context intent adversarial-brief (--node <id> <file|-> | --task <id>) [--json]
        spawn context intent witness-from-delivery [--since <time>] [--until <time>] [--mission N] [--format dsl|json] [--json]";
 
 pub(super) type ViolationTuple = (String, Option<String>, String);
@@ -28,8 +28,8 @@ pub(super) fn violation_parts(v: &IntentViolation) -> ViolationTuple {
     (code.into(), node, format!("{code}: {val}"))
 }
 
-pub(super) fn validate_intent_spec(spec: &IntentSpec) -> Result<(), String> {
-    let vs = verify_intent_node(spec, false);
+pub(super) fn validate_intent_spec(spec: &IntentSpec, acc: &[Acceptance]) -> Result<(), String> {
+    let vs = spawn_core::coord::contract_intent_violations(spec, acc, None);
     if vs.is_empty() {
         return Ok(());
     }
@@ -37,24 +37,14 @@ pub(super) fn validate_intent_spec(spec: &IntentSpec) -> Result<(), String> {
     Err(format!("contract intent refused: {}", msg.join("; ")))
 }
 
-#[rustfmt::skip]
-pub(super) fn contract_intent_violations(spec: &IntentSpec, acc: &[Acceptance]) -> Vec<ViolationTuple> {
-    let mut out: Vec<_> = verify_intent_node(spec, false).iter().map(violation_parts).collect();
-    let list = if acc.is_empty() { &[Acceptance::Review {}][..] } else { acc };
-    for wt in spec.witnesses.iter() {
-        let miss = match wt.oracle() {
-            Some(WitnessOracle::Check { name }) => !list.contains(&Acceptance::Check { name: name.clone() }),
-            Some(WitnessOracle::Test { name }) => !list.contains(&Acceptance::Test { name: name.clone() }),
-            Some(WitnessOracle::Scenario { name }) => !list.contains(&Acceptance::Scenario { name: name.clone() }),
-            Some(WitnessOracle::Conservation { .. }) => list.iter().all(|a| matches!(a, Acceptance::Review {})),
-            None => false,
-        };
-        if miss {
-            let msg = format!("witness '{}' oracle {:?} unmatched by acceptance", wt.id().as_str(), wt.oracle());
-            out.push(("witness_acceptance_unmatched".into(), Some(spec.id.as_str().into()), msg));
-        }
-    }
-    out
+pub(super) fn contract_intent_violations(
+    spec: &IntentSpec,
+    acc: &[Acceptance],
+) -> Vec<ViolationTuple> {
+    spawn_core::coord::contract_intent_violations(spec, acc, None)
+        .iter()
+        .map(violation_parts)
+        .collect()
 }
 
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
@@ -116,53 +106,47 @@ fn check_command(rest: &[String]) -> Result<i32, String> {
 }
 
 #[rustfmt::skip]
-pub(crate) fn format_witness_dsl(witness: &Witness) -> String {
-    let (kw, id, cl, or) = match witness {
-        Witness::Positive { id, claim, oracle } => ("positive", id, claim, oracle),
-        Witness::Counterexample { id, claim, oracle } => ("counterexample", id, claim, oracle),
-    };
-    let (id, cl) = (id.as_str(), cl.as_str());
-    let Some(or) = or else { return format!("{kw} {id}: {cl}"); };
-    let spec = match or {
-        WitnessOracle::Check { name } => format!("check:{}", name.as_str()),
-        WitnessOracle::Test { name } => format!("test:{}", name.as_str()),
-        WitnessOracle::Scenario { name } => format!("scenario:{}", name.as_str()),
-        WitnessOracle::Conservation { metric, max_violation: m } => format!("conservation:{}:{m}", metric.as_str()),
-    };
-    format!("{kw} {id} oracle={spec}: {cl}")
+fn adversarial_brief_node(spec: &IntentSpec) -> Value {
+    let mut node = spec.clone();
+    node.tightness_checks.clear();
+    let (blind, gaming) = render_adversarial_brief(&node);
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap_or_default();
+    json!({ "node": node, "blind_round_trip_prompt": blind, "adversarial_spec_gaming_prompt": gaming, "expected_tightness_receipt_schema": schema })
 }
 
-#[rustfmt::skip]
 pub(crate) fn adversarial_brief_bytes(bytes: &[u8], node_id: &str) -> Result<Value, String> {
     let chain = parse_capped(bytes)?;
-    let target = chain.nodes.iter().find(|n| n.id.as_str() == node_id);
-    let mut node = target.ok_or_else(|| format!("intent node '{node_id}' not found"))?.clone();
-    node.tightness_checks.clear();
-    let mut blk = format!("node {}\n", node.id.as_str());
-    for s in node.must_hold.iter() { let _ = writeln!(blk, "  must_hold: {}", s.as_str()); }
-    for s in node.must_not.iter() { let _ = writeln!(blk, "  must_not: {}", s.as_str()); }
-    for w in node.witnesses.iter() { let _ = writeln!(blk, "  {}", format_witness_dsl(w)); }
-    let schema: Value = serde_json::from_str(SCHEMA).unwrap_or_default();
-    let blind = format!(
-        "Blind round-trip audit (parent intent, siblings, and edges stripped).\nRead ONLY:\n\n{blk}\n\
-         1. Reconstruct the real goal solely from must_hold, must_not, and witnesses.\n\
-         2. Flag ambiguities or unstated boundaries where literal compliance diverges.\n\
-         3. Emit TightnessCheck JSON (kind={{\"kind\":\"blind_round_trip\"}}, reviewer_id != author_id)."
-    );
-    let gaming = format!(
-        "Adversarial spec-gaming audit (parent intent, siblings, and edges stripped).\nRead ONLY:\n\n{blk}\n\
-         1. Construct shortcut/malicious implementations passing 100% of must_hold and witnesses literally while breaking the real goal.\n\
-         2. Name each exploit ID (<=64 chars) and the counterexample witness needed to close it.\n\
-         3. Emit TightnessCheck JSON (kind={{\"kind\":\"adversarial_spec_gaming\"}}, reviewer_id != author_id, surviving_exploits=[...])."
-    );
-    Ok(json!({ "node": node, "blind_round_trip_prompt": blind, "adversarial_spec_gaming_prompt": gaming, "expected_tightness_receipt_schema": schema }))
+    let target = chain
+        .nodes
+        .iter()
+        .find(|n| n.id.as_str() == node_id)
+        .ok_or_else(|| format!("intent node '{node_id}' not found"))?;
+    Ok(adversarial_brief_node(target))
 }
 
 #[rustfmt::skip]
 fn adversarial_brief_command(rest: &[String]) -> Result<i32, String> {
-    let (_, nid, src) = parse_doc_args(rest, true)?;
-    let id = nid.filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("--node <id> is required\n{INTENT_USAGE}"))?;
-    let raw = read_source_capped(&src, MAX_CHAIN_BUNDLE_BYTES, "an intent document")?;
+    let (mut nid, mut tid, mut src, mut it) = (None::<String>, None::<String>, None::<String>, rest.iter());
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--node=") { if nid.replace(v.into()).is_some() { return Err(format!("duplicate --node\n{INTENT_USAGE}")); } }
+        else if a == "--node" { let v = it.next().ok_or_else(|| format!("--node requires an id\n{INTENT_USAGE}"))?; if nid.replace(v.clone()).is_some() { return Err(format!("duplicate --node\n{INTENT_USAGE}")); } }
+        else if let Some(v) = a.strip_prefix("--task=") { if tid.replace(v.into()).is_some() { return Err(format!("duplicate --task\n{INTENT_USAGE}")); } }
+        else if a == "--task" { let v = it.next().ok_or_else(|| format!("--task requires an id\n{INTENT_USAGE}"))?; if tid.replace(v.clone()).is_some() { return Err(format!("duplicate --task\n{INTENT_USAGE}")); } }
+        else if a == "--json" {}
+        else if matches!(a.as_str(), "-h" | "--help") { return Err(INTENT_USAGE.into()); }
+        else if a != "-" && a.starts_with('-') { return Err(format!("unknown flag {a}\n{INTENT_USAGE}")); }
+        else if src.replace(a.clone()).is_some() { return Err(INTENT_USAGE.into()); }
+    }
+    if let Some(raw_id) = tid {
+        if nid.is_some() || src.is_some() { return Err(format!("cannot combine --task with --node or a file\n{INTENT_USAGE}")); }
+        let id = raw_id.parse::<i64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--task {raw_id}: expected positive task id"))?;
+        let held = crate::open_store()?.task_contract_held(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("task {id} has no active contract"))?;
+        let spec = held.contract.intent.as_ref().ok_or_else(|| format!("task {id} contract has no intent"))?;
+        print_json(&adversarial_brief_node(spec));
+        return Ok(0);
+    }
+    let id = nid.filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("--node <id> or --task <id> is required\n{INTENT_USAGE}"))?;
+    let raw = read_source_capped(&src.ok_or(INTENT_USAGE)?, MAX_CHAIN_BUNDLE_BYTES, "an intent document")?;
     print_json(&adversarial_brief_bytes(&raw, id.trim())?);
     Ok(0)
 }

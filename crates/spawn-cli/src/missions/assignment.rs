@@ -617,6 +617,15 @@ pub(super) fn accept(store: &PostgresStore, flags: &Flags) -> Result<Value, Stri
     Ok(json!({ "task": task, "accepted": true }))
 }
 
+#[rustfmt::skip]
+fn verify_review_intent(ctx: &spawn_postgres::TaskSigningContext, task: i64) -> Result<(), String> {
+    let Some(spec) = &ctx.held.contract.intent else { return Ok(()); };
+    let ivs = spawn_core::coord::contract_intent_violations(spec, &ctx.held.contract.acceptance, Some(&ctx.producer));
+    if ivs.is_empty() { return Ok(()); }
+    let detail: Vec<_> = ivs.iter().map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}"))).collect();
+    Err(format!("task {task} intent verification failed before review attestation: {}", detail.join("; ")))
+}
+
 pub(super) fn sign_review_attestation(
     ctx: &spawn_postgres::TaskSigningContext,
     task: i64,
@@ -636,6 +645,7 @@ pub(super) fn sign_review_attestation(
             ctx.producer
         ));
     }
+    verify_review_intent(ctx, task)?;
     let acceptance = &ctx.held.contract.acceptance;
     if !acceptance
         .iter()

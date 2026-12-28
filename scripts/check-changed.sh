@@ -69,6 +69,7 @@ for f in "${CHANGED[@]}"; do
   case "$f" in
     scripts/rsi/*.sh) [ -f "$f" ] && RSI_SH_FILES+=("$f") ;;
     scripts/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;;
+    spec/intent/*.intent) for c in spawn-core spawn-cli; do case " ${CRATES[*]:-} " in *" $c "*) ;; *) CRATES+=("$c") ;; esac; done ;;
   esac
   if [[ "$f" == crates/*/* ]]; then
     crate=${f#crates/}; crate=${crate%%/*}

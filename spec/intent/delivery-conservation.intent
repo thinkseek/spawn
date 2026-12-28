@@ -1,0 +1,15 @@
+# Spawn dogfood intent specification: delivery outcome conservation invariants
+# Law #1 (wall-clock phase conservation) & Law #2 (event/actor classification conservation)
+
+node delivery-conservation
+  must_hold: Wall-clock phases plus unaccounted_ms conserve to total_ms with zero wall_gap_ms
+  must_hold: Every delivery event classifies into a responsibility domain with zero unclassified events
+  must_hold: Every delivery intervention attributes to a known actor with zero ambiguous actors
+  must_not: Silently drop wall-clock gaps, unclassified events, or ambiguous actor attributions
+  must_not: Normalize infrastructure friction or gate aborts as expected delivery outcomes
+  positive p_delivery_outcome oracle=test:delivery_outcome: Delivery outcome projection passes conservation and attribution tests
+  counterexample c_wall_gap_zero oracle=conservation:wall_gap_ms:0: Wall-clock phase accounting must conserve with wall_gap_ms == 0
+  counterexample c_unclassified_events oracle=conservation:unclassified_events:0: Cohort and activity unclassified events must remain 0
+  counterexample c_ambiguous_actors oracle=conservation:ambiguous_actors:0: Ambiguous actor attributions must remain 0
+  counterexample c_failure_infra_friction oracle=conservation:failure_infra_friction:0: Infrastructure friction failures must remain 0
+  counterexample c_failure_gate_aborted oracle=conservation:failure_gate_aborted:0: Gate aborted failures must remain 0

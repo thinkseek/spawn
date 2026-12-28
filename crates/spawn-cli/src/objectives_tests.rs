@@ -1478,4 +1478,19 @@ fn backlog_task_parses_files_list() {
     );
     let empty = super::task_of(r#"{"id":8,"title":"t","prompt":"p"}"#, "008.json").expect("parse");
     assert!(empty.files.is_empty());
+    assert!(empty.intent.is_none());
+
+    let with_intent = super::task_of(
+        r#"{"id":9,"title":"t","prompt":"p","intent":{
+            "id":"obj-9","must_hold":["keep zero gap"],"must_not":["skip checks"],
+            "witnesses":[
+                {"polarity":"positive","id":"p1","claim":"ok","oracle":{"kind":"check","name":"clippy"}},
+                {"polarity":"counterexample","id":"c1","claim":"zero","oracle":{"kind":"conservation","metric":"wall_gap_ms","max_violation":0}}
+            ]
+        }}"#,
+        "009.json",
+    )
+    .expect("parse intent");
+    assert!(with_intent.intent.is_some());
+    assert!(brief(&with_intent, None, &[], &[], None).contains("Intent obj-9 | must_hold:"));
 }

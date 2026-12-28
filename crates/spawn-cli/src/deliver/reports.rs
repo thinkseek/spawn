@@ -18,7 +18,7 @@ use spawn_postgres::{HeldContract, PostgresStore, TaskMerge};
 use super::context_pack::ContextPack;
 use super::prompts::{CONTEXT_DIR, HANDOFF, one_line};
 use super::seal::{
-    D6Tree, SealRefusal, Sealing, Violation, added, check, parse_draft_for_seal, seal,
+    D6Tree, SealRefusal, Sealing, Violation, added, check, check_intent, parse_draft_for_seal, seal,
 };
 use super::state::{NOT_READY_FREE, TaskRow, Waits, Work, not_ready_streak_diagnostic};
 use super::unfinished;
@@ -536,7 +536,8 @@ fn decide_handoff(
         Err(r) => return Ok(Decided::Refused(NotTaken::Seal(r))),
     };
     let added_paths = added(&packet.touched, &turn, &base_tree)?;
-    let violations = check(&held.contract, &packet.touched, &added_paths, &turn)?;
+    let mut violations = check(&held.contract, &packet.touched, &added_paths, &turn)?;
+    violations.extend(check_intent(&held.contract, &packet));
     if !violations.is_empty() {
         return Ok(Decided::Refused(NotTaken::Broken(violations)));
     }

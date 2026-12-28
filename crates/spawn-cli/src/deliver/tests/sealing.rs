@@ -984,3 +984,143 @@ fn handoff_credential_gate_seals_wordlike_names_and_names_token_fields() {
         "raw token leaked into refusal: {message}"
     );
 }
+
+fn sample_intent_contract() -> spawn_core::coord::TaskContract {
+    use spawn_core::coord::{IntentSpec, NonEmpty, TaskContract, Witness, WitnessOracle};
+    let mut contract = TaskContract::decode(super::GOLDEN_CONTRACT).unwrap();
+    contract.intent = Some(IntentSpec {
+        id: Text::new("wire-intent").unwrap(),
+        must_hold: NonEmpty::new(vec![Text::new("preserve invariants").unwrap()]).unwrap(),
+        must_not: NonEmpty::new(vec![Text::new("drop failures").unwrap()]).unwrap(),
+        witnesses: NonEmpty::new(vec![
+            Witness::Positive {
+                id: Text::new("p_check").unwrap(),
+                claim: Text::new("clippy stays clean").unwrap(),
+                oracle: Some(WitnessOracle::Check {
+                    name: Text::new("clippy").unwrap(),
+                }),
+            },
+            Witness::Counterexample {
+                id: Text::new("c_test").unwrap(),
+                claim: Text::new("unit test catches drift").unwrap(),
+                oracle: Some(WitnessOracle::Test {
+                    name: Text::new("intent_unit").unwrap(),
+                }),
+            },
+            Witness::Counterexample {
+                id: Text::new("c_cons").unwrap(),
+                claim: Text::new("wall gap stays zero").unwrap(),
+                oracle: Some(WitnessOracle::Conservation {
+                    metric: Text::new("wall_gap_ms").unwrap(),
+                    max_violation: 0,
+                }),
+            },
+        ])
+        .unwrap(),
+        tightness_checks: Vec::new(),
+    });
+    contract.goal = Text::new("G".repeat(1800)).unwrap();
+    contract
+}
+
+#[test]
+fn check_intent_sealing_contract() {
+    use super::super::seal::check_intent;
+    use spawn_core::coord::{Blocker, Evidence, Fact, Failure, NonEmpty, Outcome};
+
+    let contract = sample_intent_contract();
+    let commit = CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap();
+    let mk_packet = |outcome: Outcome, facts: Vec<Fact>| HandoffPacket {
+        task: contract.task,
+        contract: contract.digest().unwrap(),
+        commit: commit.clone(),
+        outcome,
+        summary: Text::new("summary").unwrap(),
+        facts,
+        artifacts: Vec::new(),
+        touched: BTreeSet::new(),
+        open: Vec::new(),
+    };
+    let ok_done = mk_packet(
+        Outcome::Done {},
+        vec![Fact {
+            claim: Text::new("clippy ok").unwrap(),
+            evidence: Evidence::Check {
+                name: Text::new("clippy").unwrap(),
+                commit: commit.clone(),
+                passed: true,
+            },
+        }],
+    );
+    assert!(check_intent(&contract, &ok_done).is_empty());
+
+    let fail_done = mk_packet(
+        Outcome::Done {},
+        vec![Fact {
+            claim: Text::new("unit failed").unwrap(),
+            evidence: Evidence::Test {
+                name: Text::new("intent_unit").unwrap(),
+                commit: commit.clone(),
+                passed: false,
+            },
+        }],
+    );
+    let vs = check_intent(&contract, &fail_done);
+    assert_eq!(vs.len(), 1);
+    assert!(vs[0].describe().contains("c_test"));
+
+    let blocked = mk_packet(
+        Outcome::Blocked {
+            on: NonEmpty::new(vec![Blocker::Dependency { task: 9 }]).unwrap(),
+        },
+        fail_done.facts.clone(),
+    );
+    let failed = mk_packet(
+        Outcome::Failed {
+            failure: Failure::Budget {},
+        },
+        fail_done.facts,
+    );
+    assert!(check_intent(&contract, &blocked).is_empty());
+    assert!(check_intent(&contract, &failed).is_empty());
+}
+
+#[test]
+fn stub_prompt_intent_budget_and_report_line_contract() {
+    use super::super::news::{ReportNote, report_line};
+    use super::super::prompts::{STUB_CAP, stub};
+
+    let contract = sample_intent_contract();
+    let held = spawn_postgres::HeldContract {
+        revision: 1,
+        digest: contract.digest().unwrap(),
+        prior_bundle: None,
+        contract,
+    };
+    let rendered = stub("You are a Spawn worker.", 42, 7, &held, &["short note"]);
+    assert!(
+        rendered.len() <= STUB_CAP,
+        "stub exceeded STUB_CAP: {}",
+        rendered.len()
+    );
+    assert!(rendered.contains("Intent: Intent wire-intent | must_hold:"));
+
+    let dig = Sha256::of(b"ho-intent");
+    let mk_note = |oc: serde_json::Value| -> ReportNote {
+        serde_json::from_value(serde_json::json!({
+            "id": 77, "mission_id": 2, "kind": "ephemeral", "session_id": "s",
+            "revisions": 1, "report": "", "handoff": {"digest": dig.to_string(), "outcome": oc}
+        }))
+        .unwrap()
+    };
+    assert!(
+        report_line(&mk_note(serde_json::json!({"type": "done"})))
+            .contains("spawn context intent adversarial-brief --task 77")
+    );
+    assert!(
+        !report_line(&mk_note(
+            serde_json::json!({"type": "failed", "failure": {"type": "budget"}})
+        ))
+        .contains("adversarial-brief")
+    );
+}

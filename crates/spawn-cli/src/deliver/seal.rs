@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use spawn_cas::{Digest, OnDamage, TreeEntryKind};
 use spawn_core::coord::{
     Artifact, Canonical, DraftFact, Evidence, EvidenceRef, Fact, HandoffDraft, HandoffPacket,
-    Invariant, MAGIC, Outcome, RECORD_CAP, RepoPath, Sha256, TaskContract, Text,
+    Invariant, MAGIC, Outcome, RECORD_CAP, RepoPath, Sha256, TaskContract, Text, WitnessOracle,
 };
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
 use spawn_core::id::CommitId;
@@ -437,6 +437,7 @@ pub(crate) enum Violation {
     Unregistered { paths: Vec<RepoPath> },
     RegistryUnreadable { why: String },
     OutsideLeases { paths: Vec<RepoPath> },
+    Intent { detail: String },
 }
 
 fn listed(paths: &[RepoPath]) -> String {
@@ -472,8 +473,28 @@ impl Violation {
                     listed(paths)
                 )
             }
+            Self::Intent { detail } => format!("its intent contract is not satisfied: {detail}"),
         }
     }
+}
+
+#[rustfmt::skip]
+pub(crate) fn check_intent(contract: &TaskContract, packet: &HandoffPacket) -> Vec<Violation> {
+    let Some(spec) = &contract.intent else { return Vec::new(); };
+    let mut out: Vec<_> = spawn_core::coord::verify_intent_node(spec, true)
+        .into_iter()
+        .map(|v| Violation::Intent { detail: serde_json::to_string(&v).unwrap_or_else(|_| format!("{v:?}")) })
+        .collect();
+    if !matches!(packet.outcome, Outcome::Done {}) { return out; }
+    for wt in spec.witnesses.iter() {
+        let failed = match wt.oracle() {
+            Some(WitnessOracle::Check { name }) => packet.facts.iter().any(|f| matches!(&f.evidence, Evidence::Check { name: n, passed: false, .. } if n == name)),
+            Some(WitnessOracle::Test { name }) => packet.facts.iter().any(|f| matches!(&f.evidence, Evidence::Test { name: n, passed: false, .. } if n == name)),
+            _ => false,
+        };
+        if failed { out.push(Violation::Intent { detail: format!("witness '{}' failed in handoff facts", wt.id().as_str()) }); }
+    }
+    out
 }
 
 pub(crate) fn added(

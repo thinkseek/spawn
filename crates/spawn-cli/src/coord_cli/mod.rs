@@ -56,7 +56,7 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        spawn context verify-chain --trust-anchors <file> <file|->
        spawn context preflight [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
        spawn context intent check [--require-leaf-oracles] [--json] <file|->
-       spawn context intent adversarial-brief --node <id> [--json] <file|->
+       spawn context intent adversarial-brief (--node <id> <file|-> | --task <id>) [--json]
        spawn context intent witness-from-delivery [--since <time>] [--until <time>] [--mission N] [--format dsl|json] [--json]
       (show: prints the coordination object sha256:<hex> byte for byte, its spawn-context-v1
        bytes: from the D6 store's context namespace, or, when it is not there, rebuilt from

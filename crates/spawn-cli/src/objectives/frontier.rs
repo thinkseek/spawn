@@ -6,6 +6,10 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
+use spawn_core::coord::{
+    IntentDrift, default_delivery_conservation_chain, delivery_conservation_metrics,
+    evaluate_conservation_witnesses, format_intent_drift_summary, parse_intent_dsl,
+};
 use spawn_core::feature_coverage::{FeatureRegistry, IntentClause};
 use spawn_postgres::PostgresStore;
 
@@ -15,6 +19,7 @@ use crate::feature_inventory::DEFAULT_REGISTRY_REL as REGISTRY;
 
 const AGENT: &str = "agent_worker_planner_";
 const SNAPSHOT_MAX: usize = 3500;
+const DRIFT_MAX: usize = 300;
 const ROOT_INTENT_MAX: usize = 900;
 const STUCK_AFTER: usize = 3;
 const GATE_CHECK: &str = "check-features.sh";
@@ -94,7 +99,13 @@ pub(crate) fn plan_mission(
     if let Some(e) = gate_missing(at.mission) {
         return Err(e);
     }
-    let brief = snapshot(&at, &frontier(store, &at, read_map)?, &outcomes(store, id)?);
+    let drift = delivery_drift(store, &at);
+    let brief = snapshot_with_drift(
+        &at,
+        &frontier(store, &at, read_map)?,
+        &outcomes(store, id)?,
+        &drift,
+    );
     if dry_run {
         return Ok(
             json!({"mission": id, "head": at.head, "snapshot": brief, "contract": contract(&at)}),
@@ -202,7 +213,8 @@ fn plan_stalled(
     } {
         return fire_alert(store, id, tag, &why).map(|_| false);
     }
-    let brief = snapshot(at, &features, &outcomes(store, id)?);
+    let drift = delivery_drift(store, at);
+    let brief = snapshot_with_drift(at, &features, &outcomes(store, id)?, &drift);
     let task = dispatch(store, at, &brief, cas)?["task"].clone();
     let repair = if at.gaps.is_empty() { "" } else { " (repair)" };
     println!("integrate: frontier planner{repair}: mission {id}: task {task} at {head}");
@@ -441,7 +453,34 @@ fn gate_checks_line(gate: &str) -> String {
     )
 }
 
+fn delivery_drift(store: &PostgresStore, at: &Planned<'_>) -> Vec<IntentDrift> {
+    let Ok(now) = store.database_now_ms() else {
+        return Vec::new();
+    };
+    let since = now.saturating_sub(7 * crate::scorecard::time::DAY_MS);
+    let Ok(rep) = store.delivery_outcome_report(since, now, Some(at.id)) else {
+        return Vec::new();
+    };
+    let src = Path::new(str_of(&at.mission["sources"][0]));
+    let chain = crate::sources::main_blob(src, "spec/intent/delivery-conservation.intent")
+        .ok()
+        .flatten()
+        .and_then(|dsl| parse_intent_dsl(&dsl).ok())
+        .unwrap_or_else(default_delivery_conservation_chain);
+    evaluate_conservation_witnesses(&chain, &delivery_conservation_metrics(&rep))
+}
+
+#[cfg(test)]
 fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> String {
+    snapshot_with_drift(at, features, outcomes, &[])
+}
+
+fn snapshot_with_drift(
+    at: &Planned<'_>,
+    features: &[Value],
+    outcomes: &[Outcome],
+    drifts: &[IntentDrift],
+) -> String {
     let (id, dir, head) = (at.id, &at.backlog, &at.head);
     let next = at
         .tasks
@@ -512,6 +551,12 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
             o.objective,
             clip(o.reason.as_deref().unwrap_or("-"), 60)
         );
+    }
+    if !drifts.is_empty() {
+        let cap = DRIFT_MAX.min(SNAPSHOT_MAX.saturating_sub(text.len() + tail.len() + 2));
+        if cap > 0 {
+            let _ = writeln!(tail, "{}", format_intent_drift_summary(drifts, cap));
+        }
     }
     let mut fr: Vec<_> = features.iter().filter(|f| open(f)).collect();
     fr.sort_by_key(|f| (truth(f).to_string(), str_of(&f["id"]).to_string()));

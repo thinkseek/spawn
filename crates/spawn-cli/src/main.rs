@@ -126,7 +126,7 @@ const MORE_USAGE: &str = concat!(
      spawn context verify-chain --trust-anchors <file> <file|->\n       \
      spawn context preflight [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]\n       \
      spawn context intent check [--require-leaf-oracles] [--json] <file|->\n       \
-     spawn context intent adversarial-brief --node <id> [--json] <file|->\n       \
+     spawn context intent adversarial-brief (--node <id> <file|-> | --task <id>) [--json]\n       \
      spawn context intent witness-from-delivery [--since <time>] [--until <time>] [--mission N] [--format dsl|json] [--json]\n       \
      spawn handoff check <path> [--contract <sha256>] [--json]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \

@@ -115,7 +115,7 @@ impl ContractInput {
         invariants: BTreeSet<Invariant>,
     ) -> Result<TaskContract, String> {
         if let Some(spec) = &self.intent {
-            super::intent_cmd::validate_intent_spec(spec)?;
+            super::intent_cmd::validate_intent_spec(spec, &self.acceptance)?;
         }
         let acceptance = if self.acceptance.is_empty() {
             vec![Acceptance::Review {}]
@@ -768,7 +768,7 @@ pub(crate) fn plan(
 ) -> Result<Plan, String> {
     let input = &file.input;
     if let Some(spec) = &input.intent {
-        super::intent_cmd::validate_intent_spec(spec)?;
+        super::intent_cmd::validate_intent_spec(spec, &input.acceptance)?;
     }
     let protected = input.protected_bytes(&file.dir)?;
     let mission_source = store
