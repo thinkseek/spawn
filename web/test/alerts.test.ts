@@ -169,3 +169,42 @@ test("desktop attention tab title and window attendance", () => {
   assert.equal(AA.isWindowAttended({ visibilityState: "visible", hasFocus: () => true } as never), true);
   assert.equal(AA.isWindowAttended({ visibilityState: "hidden", hasFocus: () => false } as never), false);
 });
+
+test("automations board normalizer drops or defaults malformed items without throwing", () => {
+  const board = AU.normalizeAutomationsBoard({
+    automations: [
+      { id: 1, name: "scheduled", state: { kind: "active" }, paid_auth: { kind: "subscription_only" }, outbound_auth: { kind: "draft_only" }, trigger_spec: { kind: "schedule", cron: "0 * * * *", timezone: "UTC", misfire: { kind: "skip" } } },
+      { id: 2, name: "bad-trigger", state: { kind: "active" }, trigger_spec: { kind: "nope" } },
+      { name: "missing-id", state: { kind: "active" }, trigger_spec: { kind: "event", source: "s", event_type: "e" } },
+      null,
+      { id: 3, name: "defaulted", state: { kind: "bogus" }, paid_auth: { kind: "bogus" }, outbound_auth: { kind: "bogus" }, delivery_target: { kind: "bogus" }, trigger_spec: { kind: "event", source: "s", event_type: "e" } },
+    ],
+    timeline: [
+      { run_id: 10, outbound_state: { kind: "nope" }, status: "weird" },
+      { outbound_state: { kind: "not_required" } },
+      { run_id: 11, outbound_state: null },
+      "junk",
+    ],
+    summary: {
+      deliverables: [{ run_id: 10, deliverable_ref: "d", outbound_state: { kind: "published_oops" } }, { deliverable_ref: "no-run" }, 7],
+      decisions_needed: [
+        { automation_id: 1, run_id: 10, category: "draft_awaiting_publish", summary: "ok" },
+        { run_id: 10, category: "missing-automation" },
+        { automation_id: 1, run_id: "bad", category: "x", summary: "y" },
+      ],
+    },
+  });
+  assert.deepEqual(board.automations.map((a) => a.id), [1, 3]);
+  assert.deepEqual(board.automations[1].state, { kind: "stopped", stop_reason: { kind: "unknown" } });
+  assert.deepEqual(board.automations[1].paid_auth, { kind: "subscription_only" });
+  assert.deepEqual(board.automations[1].outbound_auth, { kind: "draft_only" });
+  assert.deepEqual(board.automations[1].delivery_target, { kind: "mission_report", location: "" });
+  for (const item of board.automations) assert.equal(typeof AU.describeTrigger(item.trigger_spec), "string");
+  assert.deepEqual(board.timeline.map((r) => r.run_id), [10, 11]);
+  assert.equal(board.timeline[0].status, "blocked");
+  assert.deepEqual(board.timeline[0].outbound_state, { kind: "not_required" });
+  assert.deepEqual(board.timeline[1].outbound_state, { kind: "not_required" });
+  assert.deepEqual(board.summary.deliverables.map((d) => d.run_id), [10]);
+  assert.deepEqual(board.summary.deliverables[0].outbound_state, { kind: "not_required" });
+  assert.deepEqual(board.summary.decisions_needed.map((d) => [d.automation_id, d.run_id]), [[1, 10], [1, null]]);
+});

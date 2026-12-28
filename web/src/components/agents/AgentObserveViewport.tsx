@@ -19,6 +19,8 @@ import { isHoverOnlyMouseReport, TerminalInputWriter } from "../../terminalInput
 import { createTerminalLinkProvider, type TerminalLinkRow } from "../../terminalLinks.ts";
 import { FOCUS_RING, cx, useLocale } from "../ui";
 import {
+  DEFAULT_INTERACTIVE_COLS,
+  DEFAULT_INTERACTIVE_ROWS,
   FIT_FONT_MAX_PX,
   INTERACTIVE_FONT_MIN_PX,
   INTERACTIVE_FONT_SIZE_PX,
@@ -92,8 +94,8 @@ interface ViewSession {
 
 type FollowState = "bottom" | "away" | "new";
 
-const INITIAL_COLS = 80;
-const INITIAL_ROWS = 24;
+const INITIAL_COLS = DEFAULT_INTERACTIVE_COLS;
+const INITIAL_ROWS = DEFAULT_INTERACTIVE_ROWS;
 const BUFFER_HOOK_LINES = 60;
 const BUFFER_HOOK_MAX_CHARS = 4000;
 const BUFFER_HOOK_THROTTLE_MS = 150;
@@ -333,13 +335,13 @@ export function AgentObserveViewport({
       bufferHookTimer = clearTimer(bufferHookTimer);
       s.ackTimer = clearTimer(s.ackTimer);
       s.ackCtx = null;
-      inputWriter.abort();
       safeCall(() => s.writer.dispose());
       safeCall(() => s.term.dispose());
     };
     const emitState = (state: AttachConnectionState) => {
       if (disposed) return;
       host.dataset.xtermLive = state.kind === "live" ? "1" : "0";
+      if (state.kind === "live" && state.mode === "interactive") inputWriter.flush();
       if (state.kind !== "live") setFollowState("bottom");
       onStateChangeRef.current?.(state);
     };
@@ -588,6 +590,7 @@ export function AgentObserveViewport({
             sessionInteractive = confirmedInteractive;
             host.dataset.interactive = confirmedInteractive ? "true" : "false";
             if (!confirmedInteractive) {
+              inputWriter.abort();
               appliedGrid = null;
               pinnedFit = null;
               pendingResizeCols = null;

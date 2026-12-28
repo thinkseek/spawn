@@ -1,5 +1,6 @@
 // Agents console helpers, agent status, roster, terminal links, and xterm theme contracts.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import "./harness/tsxLoader.ts";
 
@@ -92,6 +93,10 @@ test("interactive grid clamps, uses 11px on mobile (<640px) vs desktop 13px, and
   const desktop = computeInteractiveGrid({ widthPx: 1252, heightPx: 740, viewportWidthPx: 1280 });
   assert.equal(desktop.fontSize, 13);
   assert.ok(desktop.cols * desktop.cellWidthPx <= 1252);
+  const zero = computeInteractiveGrid({ widthPx: 0, heightPx: 0, viewportWidthPx: 1280 });
+  assert.deepEqual([zero.cols, zero.rows, zero.fontSize], [80, 24, 13]);
+  const zeroMobile = computeInteractiveGrid({ widthPx: 0, heightPx: 400, viewportWidthPx: 390 });
+  assert.deepEqual([zeroMobile.cols, zeroMobile.rows, zeroMobile.fontSize], [80, 24, MOBILE_INTERACTIVE_FONT_PX]);
 
   assert.equal(interactiveKeyAction({ key: "c", ctrlKey: true } as never, true), "copy-selection");
   assert.equal(interactiveKeyAction({ key: "a" } as never, false), "passthrough");
@@ -1652,4 +1657,15 @@ test("switching T3 terminal while send is pending drops late failure from previo
   assert.equal(ta().value, ""); assert.ok(!container.textContent.includes("boom-from-A"));
   miniFire(container.find("composer form", (el) => el.tagName === "FORM"), "submit"); await miniSettle();
   assert.equal(sent.length, 1);
+});
+
+test("snapshot ETag bypass is scoped to refreshSeq increments on the same address", async () => {
+  const { snapshotRefreshBypass } = await import("../src/agent-runtime/actions.ts");
+  assert.equal(snapshotRefreshBypass({ address: "a", refreshSeq: 0 }, { address: "a", refreshSeq: 1 }), true);
+  assert.equal(snapshotRefreshBypass({ address: "a", refreshSeq: 2 }, { address: "b", refreshSeq: 2 }), false);
+  assert.equal(snapshotRefreshBypass({ address: "a", refreshSeq: 2 }, { address: "b", refreshSeq: 9 }), false);
+  assert.equal(snapshotRefreshBypass({ address: "a", refreshSeq: 2 }, { address: "a", refreshSeq: 2 }), false);
+  const src = readFileSync(new URL("../src/components/agents/terminalPrimitives.tsx", import.meta.url), "utf8");
+  assert.match(src, /snapshotRefreshBypass/);
+  assert.doesNotMatch(src, /bypassNextRef\.current = refreshSeq > 0/);
 });

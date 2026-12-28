@@ -997,6 +997,12 @@ export function sourceLabel(source: FeatureSource): string {
 
 export const isExternal = (source: FeatureSource): boolean => !source.native && source.url !== null;
 
+/** Only absolute http(s) URLs with a host and no whitespace/control bytes may render as external links. */
+export function isSafeHttpUrl(raw: string | null | undefined): raw is string {
+  if (typeof raw !== "string" || !/^https?:\/\//i.test(raw) || /[\u0000- \u007f]/.test(raw)) return false;
+  try { const url = new URL(raw); return (url.protocol === "http:" || url.protocol === "https:") && url.hostname !== ""; } catch { return false; }
+}
+
 export function newestVerification(feature: Feature): FeatureVerification | null {
   let newest: FeatureVerification | null = null;
   for (const v of feature.evidence.verifications) {

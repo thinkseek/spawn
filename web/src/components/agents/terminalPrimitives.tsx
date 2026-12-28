@@ -17,6 +17,7 @@ import {
   type StyledSpan,
   type TuiSnapshot,
 } from "../../agentRuntime.ts";
+import { snapshotRefreshBypass } from "../../agent-runtime/actions.ts";
 import { fetchGlobalAgentSnapshot } from "../../agentRuntimeApi.ts";
 import { fetchGlobalAgents, peekGlobalAgents } from "../../globalAgents.ts";
 import { getServeToken, live, type AuthSessionInfo } from "../../api.ts";
@@ -455,8 +456,14 @@ export function useTerminalSnapshot({
   );
 
   const bypassNextRef = useRef(false);
+  const bypassScopeRef = useRef<{ address: string | null; refreshSeq: number }>({
+    address: null,
+    refreshSeq: -1,
+  });
   useEffect(() => {
-    bypassNextRef.current = refreshSeq > 0;
+    const next = { address, refreshSeq };
+    bypassNextRef.current = snapshotRefreshBypass(bypassScopeRef.current, next);
+    bypassScopeRef.current = next;
   }, [address, refreshSeq]);
 
   useVisiblePoll(

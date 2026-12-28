@@ -156,6 +156,10 @@ export function sessionRoleForVerifiedSession(
   return tokenRole.kind === "viewer" ? tokenRole : { kind: "viewer", expiresAtMs: nowMs + TEN_YEARS_MS };
 }
 
+export const AUTH_SESSION_RETRY_MAX = 5;
+export function isTransientAuthSessionError(status: number, code?: string): boolean { return code === "invalid_payload" || status === 0 || status === 408 || status === 425 || status === 429 || status >= 500; }
+export function authSessionRetryDelayMs(retry: number): number | null { return Number.isInteger(retry) && retry >= 0 && retry < AUTH_SESSION_RETRY_MAX ? Math.min(8_000, 500 * 2 ** retry) : null; }
+
 const epochAdvanced = (beforeE: number, afterE: number, beforeS: number, afterS: number) =>
   afterE === beforeE + 1 && afterS === beforeS;
 

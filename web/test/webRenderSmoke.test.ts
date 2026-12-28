@@ -518,6 +518,12 @@ test("FeatureInspector and ActiveSpineView render all 5 FeatureTruth variants an
         {
           id: "cap-live", title: "Live Cap", kind: "capability", derives_from: ["intent-live"],
           single_truth: { kind: "live", commit: commitA, proof_hash: proofA, deploy_event: 77 },
+          sources: [
+            { kind: "link", ref: "link:safe", url: "https://spawn.example/docs", native: false, linked: true },
+            { kind: "link", ref: "link:js", url: "javascript:alert(1)", native: false, linked: true },
+            { kind: "link", ref: "link:data", url: "data:text/html,hi", native: false, linked: true },
+            { kind: "link", ref: "link:proto", url: "//evil.example", native: false, linked: true },
+          ],
           objective_rows: [{ id: 12, title: "Live objective", status: "open", adt_contract: { summary: "One closed enum", types: ["enum Kind"], invariants: ["No duplicate rows"] } }],
         },
         {
@@ -553,6 +559,9 @@ test("FeatureInspector and ActiveSpineView render all 5 FeatureTruth variants an
     commitA, proofA, "deploy #77", rootProof, "Root intent (Rule ①)", "intent-live",
     "Claims of live state derive from objective proof.", "ADT contract", "One closed enum", "enum Kind", "No duplicate rows",
   ]);
+  const liveSourceHtml = inspect("cap-live");
+  hasAll(liveSourceHtml, ['href="https://spawn.example/docs"', 'target="_blank"', 'rel="noopener noreferrer"', "link safe", "link js"]);
+  lacksAll(liveSourceHtml, ['href="javascript:', 'href="data:', 'href="//evil.example']);
   hasAll(renderAt("en", RootIntentBar, {
     intent: mission.intent, features: mission.features,
     selected: { kind: "clause", clause_id: "intent-live" }, onSelect: noop, onFocusCapability: noop,

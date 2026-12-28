@@ -21,6 +21,8 @@ import type { BadgeTone } from "../ui/badge";
 export const DISCOVERY_POLL_MS = 3_000;
 export const SNAPSHOT_POLL_MS = 2_000;
 export const SNAPSHOT_POLL_LIVE_MS = 5_000;
+export const DEFAULT_INTERACTIVE_COLS = 80;
+export const DEFAULT_INTERACTIVE_ROWS = 24;
 export const FIT_FONT_MIN_PX = 9.5;
 export const FIT_FONT_MAX_PX = 12;
 export const MONO_CHAR_ADVANCE_RATIO = 0.6;
@@ -149,8 +151,10 @@ const nonNegOr = (v: number | undefined) =>
 export function computeInteractiveGrid(input: InteractiveGridInput): InteractiveGrid {
   const ratio = posOr(input.charAdvanceRatio, MONO_CHAR_ADVANCE_RATIO);
   const lineHeight = posOr(input.lineHeight, INTERACTIVE_LINE_HEIGHT);
-  const usableW = Math.max(0, nonNegOr(input.widthPx) - nonNegOr(input.paddingX));
-  const usableH = Math.max(0, nonNegOr(input.heightPx) - nonNegOr(input.paddingY));
+  const widthPx = nonNegOr(input.widthPx);
+  const heightPx = nonNegOr(input.heightPx);
+  const usableW = Math.max(0, widthPx - nonNegOr(input.paddingX));
+  const usableH = Math.max(0, heightPx - nonNegOr(input.paddingY));
   const effectiveViewportW =
     typeof input.viewportWidthPx === "number" && Number.isFinite(input.viewportWidthPx) && input.viewportWidthPx > 0
       ? input.viewportWidthPx
@@ -158,6 +162,15 @@ export function computeInteractiveGrid(input: InteractiveGridInput): Interactive
   const isNarrow = effectiveViewportW > 0 && effectiveViewportW < MOBILE_VIEWPORT_MAX_PX;
   const defaultFont = isNarrow ? MOBILE_INTERACTIVE_FONT_PX : INTERACTIVE_FONT_SIZE_PX;
   const minFont = isNarrow ? MOBILE_INTERACTIVE_FONT_PX : INTERACTIVE_FONT_MIN_PX;
+  if (widthPx <= 0 || heightPx <= 0) {
+    return {
+      cols: DEFAULT_INTERACTIVE_COLS,
+      rows: DEFAULT_INTERACTIVE_ROWS,
+      fontSize: defaultFont,
+      cellWidthPx: defaultFont * ratio,
+      cellHeightPx: defaultFont * lineHeight,
+    };
+  }
   let fontSize =
     typeof input.fontSize === "number" &&
     Number.isFinite(input.fontSize) &&
