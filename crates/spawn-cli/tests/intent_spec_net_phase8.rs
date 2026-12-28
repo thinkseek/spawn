@@ -7,53 +7,58 @@
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
 //! real source contracts, real `spawn-core` behavior, and offline repo suites.
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use spawn_core::coord::{
     Acceptance, FileLockLease, IntentChain, IntentSpec, IntentViolation, LeaseMode, LeasePath,
     NonEmpty, ProtectedList, RepoPath, Text, TightnessCheck, TightnessCheckKind, Witness,
     WitnessOracle, contract_intent_violations, leases_conflict, leases_overlap,
     parse_intent_document, parse_intent_dsl, verify_intent_chain,
 };
-struct SpecSource {
-    label: &'static str,
-    node: &'static str,
-    source: &'static str,
-}
-const ALL_SPECS: [(&str, &str); 25] = [
-    ("spec/intent/delivery-conservation.intent", include_str!("../../../spec/intent/delivery-conservation.intent")),
-    ("spec/intent/task-lifecycle.intent", include_str!("../../../spec/intent/task-lifecycle.intent")),
-    ("spec/intent/quota-routing.intent", include_str!("../../../spec/intent/quota-routing.intent")),
-    ("spec/intent/d6-cas-integrity.intent", include_str!("../../../spec/intent/d6-cas-integrity.intent")),
-    ("spec/intent/integrate-land.intent", include_str!("../../../spec/intent/integrate-land.intent")),
-    ("spec/intent/node-gateway-lease.intent", include_str!("../../../spec/intent/node-gateway-lease.intent")),
-    ("spec/intent/backup-restore-drill.intent", include_str!("../../../spec/intent/backup-restore-drill.intent")),
-    ("spec/intent/gateway-rate-limit-and-cas-quota.intent", include_str!("../../../spec/intent/gateway-rate-limit-and-cas-quota.intent")),
-    ("spec/intent/serve-auth-and-attach-isolation.intent", include_str!("../../../spec/intent/serve-auth-and-attach-isolation.intent")),
-    ("spec/intent/objective-frontier-and-budget.intent", include_str!("../../../spec/intent/objective-frontier-and-budget.intent")),
-    ("spec/intent/ops-secret-and-backup-hygiene.intent", include_str!("../../../spec/intent/ops-secret-and-backup-hygiene.intent")),
-    ("spec/intent/cas-merkle-and-gc-safety.intent", include_str!("../../../spec/intent/cas-merkle-and-gc-safety.intent")),
-    ("spec/intent/serve-auth-and-attach-bounds.intent", include_str!("../../../spec/intent/serve-auth-and-attach-bounds.intent")),
-    ("spec/intent/reissue-and-model-family-independence.intent", include_str!("../../../spec/intent/reissue-and-model-family-independence.intent")),
-    ("spec/intent/d6-workspace-and-observe-only-isolation.intent", include_str!("../../../spec/intent/d6-workspace-and-observe-only-isolation.intent")),
-    ("spec/intent/automations-cost-and-monitor-csrf.intent", include_str!("../../../spec/intent/automations-cost-and-monitor-csrf.intent")),
-    ("spec/intent/bridge-cursor-and-scoped-memory.intent", include_str!("../../../spec/intent/bridge-cursor-and-scoped-memory.intent")),
-    ("spec/intent/host-cas-merkle-depth-and-gc-isolation.intent", include_str!("../../../spec/intent/host-cas-merkle-depth-and-gc-isolation.intent")),
-    ("spec/intent/cli-mission-push-and-scratch-fencing.intent", include_str!("../../../spec/intent/cli-mission-push-and-scratch-fencing.intent")),
-    ("spec/intent/web-security-and-pty-bounds.intent", include_str!("../../../spec/intent/web-security-and-pty-bounds.intent")),
-    ("spec/intent/cli-credential-and-verify-isolation.intent", include_str!("../../../spec/intent/cli-credential-and-verify-isolation.intent")),
-    ("spec/intent/core-toml-producer-model-glob-and-lock-order.intent", include_str!("../../../spec/intent/core-toml-producer-model-glob-and-lock-order.intent")),
-    ("spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent", include_str!("../../../spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent")),
-    ("spec/intent/drift-unpause-producer-model-protected-boundaries.intent", include_str!("../../../spec/intent/drift-unpause-producer-model-protected-boundaries.intent")),
-    ("spec/intent/ops-deploy-secret-scrub-relay-checkers.intent", include_str!("../../../spec/intent/ops-deploy-secret-scrub-relay-checkers.intent")),
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+const ALL_SPECS: [&str; 25] = [
+    "spec/intent/delivery-conservation.intent",
+    "spec/intent/task-lifecycle.intent",
+    "spec/intent/quota-routing.intent",
+    "spec/intent/d6-cas-integrity.intent",
+    "spec/intent/integrate-land.intent",
+    "spec/intent/node-gateway-lease.intent",
+    "spec/intent/backup-restore-drill.intent",
+    "spec/intent/gateway-rate-limit-and-cas-quota.intent",
+    "spec/intent/serve-auth-and-attach-isolation.intent",
+    "spec/intent/objective-frontier-and-budget.intent",
+    "spec/intent/ops-secret-and-backup-hygiene.intent",
+    "spec/intent/cas-merkle-and-gc-safety.intent",
+    "spec/intent/serve-auth-and-attach-bounds.intent",
+    "spec/intent/reissue-and-model-family-independence.intent",
+    "spec/intent/d6-workspace-and-observe-only-isolation.intent",
+    "spec/intent/automations-cost-and-monitor-csrf.intent",
+    "spec/intent/bridge-cursor-and-scoped-memory.intent",
+    "spec/intent/host-cas-merkle-depth-and-gc-isolation.intent",
+    "spec/intent/cli-mission-push-and-scratch-fencing.intent",
+    "spec/intent/web-security-and-pty-bounds.intent",
+    "spec/intent/cli-credential-and-verify-isolation.intent",
+    "spec/intent/core-toml-producer-model-glob-and-lock-order.intent",
+    "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent",
+    "spec/intent/drift-unpause-producer-model-protected-boundaries.intent",
+    "spec/intent/ops-deploy-secret-scrub-relay-checkers.intent",
 ];
-const NEW_SPECS: [SpecSource; 3] = [
-    SpecSource { label: "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent", node: "serve-transport-ipc-rbac-gateway-bounds", source: include_str!("../../../spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent") },
-    SpecSource { label: "spec/intent/drift-unpause-producer-model-protected-boundaries.intent", node: "drift-unpause-producer-model-protected-boundaries", source: include_str!("../../../spec/intent/drift-unpause-producer-model-protected-boundaries.intent") },
-    SpecSource { label: "spec/intent/ops-deploy-secret-scrub-relay-checkers.intent", node: "ops-deploy-secret-scrub-relay-checkers", source: include_str!("../../../spec/intent/ops-deploy-secret-scrub-relay-checkers.intent") },
+const NEW_SPECS: [(&str, &str); 3] = [
+    (
+        "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent",
+        "serve-transport-ipc-rbac-gateway-bounds",
+    ),
+    (
+        "spec/intent/drift-unpause-producer-model-protected-boundaries.intent",
+        "drift-unpause-producer-model-protected-boundaries",
+    ),
+    (
+        "spec/intent/ops-deploy-secret-scrub-relay-checkers.intent",
+        "ops-deploy-secret-scrub-relay-checkers",
+    ),
 ];
+#[rustfmt::skip]
 const SERVE_HOLDS: &[&[&str]] = &[
     &["p_passthrough_read_deadline", "p_upgrade_body_length", "p_unit_transport_deadline", "p_behavioral_oracle"],
     &["p_ipc_rbac", "p_unit_ipc_viewer"],
@@ -61,6 +66,7 @@ const SERVE_HOLDS: &[&[&str]] = &[
     &["p_gateway_body_progress", "p_unit_gateway_slowloris"],
     &["p_raw_session_hardening", "p_terminal_bridge_hardening", "p_unit_raw_session", "p_unit_bridge_listener"],
 ];
+#[rustfmt::skip]
 const SERVE_MUST_NOT: &[&[&str]] = &[
     &["c_passthrough_deadline_cleared"],
     &["c_ipc_viewer_mutation"],
@@ -68,18 +74,21 @@ const SERVE_MUST_NOT: &[&[&str]] = &[
     &["c_gateway_slowloris_batch_order"],
     &["c_raw_session_blob_leak", "c_bridge_stall"],
 ];
+#[rustfmt::skip]
 const DRIFT_HOLDS: &[&[&str]] = &[
     &["p_drift_retry_plan", "p_idle_reminder_attempt", "p_unit_drift_note", "p_unit_idle_reminder", "p_behavioral_oracle"],
     &["p_unpause_retry_plan", "p_unpause_resume_state", "p_unit_unpause", "p_unit_pg_resume"],
     &["p_thin_chain_producer_model", "p_unit_producer_model"],
     &["p_protected_boundaries", "p_unit_protected"],
 ];
+#[rustfmt::skip]
 const DRIFT_MUST_NOT: &[&[&str]] = &[
     &["c_drift_retry_unbounded"],
     &["c_unpause_base_key_reuse"],
     &["c_thin_chain_omission"],
     &["c_protected_prefix_leak"],
 ];
+#[rustfmt::skip]
 const OPS_HOLDS: &[&[&str]] = &[
     &["p_deploy_clean_env", "p_controller_web_guard", "p_deploy_script_suite"],
     &["p_model_relay_chain", "p_model_relay_script"],
@@ -87,6 +96,7 @@ const OPS_HOLDS: &[&[&str]] = &[
     &["p_checker_fail_closed", "p_pg_url_script", "p_checker_script_suites"],
     &["p_code_health_hardening", "p_backup_private_unit", "p_upgrade_stage_unit", "p_behavioral_oracle"],
 ];
+#[rustfmt::skip]
 const OPS_MUST_NOT: &[&[&str]] = &[
     &["c_deploy_secret_inherit"],
     &["c_model_relay_direct_path"],
@@ -96,9 +106,14 @@ const OPS_MUST_NOT: &[&[&str]] = &[
 ];
 fn witness_maps(
     label: &str,
-) -> (&'static [&'static [&'static str]], &'static [&'static [&'static str]]) {
+) -> (
+    &'static [&'static [&'static str]],
+    &'static [&'static [&'static str]],
+) {
     match label {
-        "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent" => (SERVE_HOLDS, SERVE_MUST_NOT),
+        "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent" => {
+            (SERVE_HOLDS, SERVE_MUST_NOT)
+        }
         "spec/intent/drift-unpause-producer-model-protected-boundaries.intent" => {
             (DRIFT_HOLDS, DRIFT_MUST_NOT)
         }
@@ -242,26 +257,36 @@ fn missing_oracle_anchors(
         })
         .collect()
 }
-fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
+fn assert_rule_map(spec: &str, node: &IntentSpec) {
     let witnesses: BTreeMap<&str, &Witness> = node
         .witnesses
         .iter()
         .map(|w| (w.id().as_str(), w))
         .collect();
-    let (holds_map, musts_map) = witness_maps(spec.label);
-    assert_eq!(node.must_hold.len(), holds_map.len(), "{}: must_hold count", spec.label);
-    assert_eq!(node.must_not.len(), musts_map.len(), "{}: must_not count", spec.label);
+    let (holds_map, musts_map) = witness_maps(spec);
+    assert_eq!(
+        node.must_hold.len(),
+        holds_map.len(),
+        "{spec}: must_hold count"
+    );
+    assert_eq!(
+        node.must_not.len(),
+        musts_map.len(),
+        "{spec}: must_not count"
+    );
     let mut mapped = BTreeSet::new();
     for (rule, ids) in node.must_hold.iter().map(Text::as_str).zip(holds_map) {
-        assert!(!ids.is_empty(), "{}: must_hold '{rule}' has no positive witness", spec.label);
+        assert!(
+            !ids.is_empty(),
+            "{spec}: must_hold '{rule}' has no positive witness"
+        );
         for id in *ids {
             let witness = witnesses
                 .get(id)
-                .unwrap_or_else(|| panic!("{}: missing positive witness '{id}'", spec.label));
+                .unwrap_or_else(|| panic!("{spec}: missing positive witness '{id}'"));
             assert!(
                 witness.is_positive(),
-                "{}: witness '{id}' must be positive for rule '{rule}'",
-                spec.label
+                "{spec}: witness '{id}' must be positive for rule '{rule}'"
             );
             mapped.insert(*id);
         }
@@ -269,17 +294,15 @@ fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
     for (rule, ids) in node.must_not.iter().map(Text::as_str).zip(musts_map) {
         assert!(
             !ids.is_empty(),
-            "{}: must_not '{rule}' has no counterexample witness",
-            spec.label
+            "{spec}: must_not '{rule}' has no counterexample witness"
         );
         for id in *ids {
             let witness = witnesses
                 .get(id)
-                .unwrap_or_else(|| panic!("{}: missing counterexample witness '{id}'", spec.label));
+                .unwrap_or_else(|| panic!("{spec}: missing counterexample witness '{id}'"));
             assert!(
                 !witness.is_positive(),
-                "{}: witness '{id}' must be a counterexample for rule '{rule}'",
-                spec.label
+                "{spec}: witness '{id}' must be a counterexample for rule '{rule}'"
             );
             mapped.insert(*id);
         }
@@ -287,8 +310,7 @@ fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
     assert_eq!(
         mapped,
         witnesses.keys().copied().collect::<BTreeSet<_>>(),
-        "{}: every witness must anchor at least one rule",
-        spec.label
+        "{spec}: every witness must anchor at least one rule"
     );
 }
 #[test]
@@ -316,13 +338,11 @@ fn phase8_all_25_specs_verify_strictly_and_anchor_real_oracles() {
             on_disk.insert(format!("spec/intent/{name}"));
         }
     }
-    let listed: BTreeSet<String> = ALL_SPECS
-        .iter()
-        .map(|(label, _)| (*label).to_string())
-        .collect();
+    let listed: BTreeSet<String> = ALL_SPECS.iter().map(|label| (*label).to_string()).collect();
     assert_eq!(on_disk, listed, "workspace .intent inventory must match");
-    for (label, source) in ALL_SPECS {
-        let chain = parse_chain(source);
+    for label in ALL_SPECS {
+        let source = read_raw(&root, label);
+        let chain = parse_chain(&source);
         let receipt = verify_intent_chain(&chain, true)
             .unwrap_or_else(|violations| panic!("{label}: verify: {violations:?}"));
         assert_eq!(receipt.node_count, chain.nodes.len(), "{label}: node count");
@@ -358,36 +378,34 @@ fn phase8_new_specs_verify_and_anchor_every_rule() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (real_fns, _) = real_rust_test_names(&root);
     let real_checks = real_check_names(&root);
-    for spec in &NEW_SPECS {
-        let chain = parse_chain(spec.source);
+    for (label, node_name) in NEW_SPECS {
+        let source = read_raw(&root, label);
+        let chain = parse_chain(&source);
         let receipt = verify_intent_chain(&chain, true)
-            .unwrap_or_else(|violations| panic!("{}: verify: {violations:?}", spec.label));
+            .unwrap_or_else(|violations| panic!("{label}: verify: {violations:?}"));
         assert_eq!((receipt.node_count, receipt.edge_count), (1, 0));
         let node = single_spec(&chain);
-        assert_eq!(node.id.as_str(), spec.node);
+        assert_eq!(node.id.as_str(), node_name);
         let missing = missing_oracle_anchors(&node, &real_fns, &real_checks);
         assert!(
             missing.is_empty(),
-            "{}: every witness must anchor a real #[test] fn, missing {missing:?}",
-            spec.label
+            "{label}: every witness must anchor a real #[test] fn, missing {missing:?}"
         );
         for witness in node.witnesses.iter() {
             assert!(
                 matches!(witness.oracle(), Some(WitnessOracle::Test { .. })),
-                "{}: witness '{}' must use a real test oracle",
-                spec.label,
+                "{label}: witness '{}' must use a real test oracle",
                 witness.id().as_str()
             );
             if let Some(WitnessOracle::Test { name }) = witness.oracle() {
                 assert!(
                     real_fns.contains(name.as_str()),
-                    "{}: oracle '{}' must resolve to a real #[test] fn in the workspace",
-                    spec.label,
+                    "{label}: oracle '{}' must resolve to a real #[test] fn in the workspace",
                     name.as_str()
                 );
             }
         }
-        assert_rule_map(spec, &node);
+        assert_rule_map(label, &node);
     }
 }
 fn assert_witness_mutations(
@@ -557,12 +575,13 @@ fn phase8_specs_reject_adversarial_mutations_for_every_witness() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (real_fns, _) = real_rust_test_names(&root);
     let real_checks = real_check_names(&root);
-    for source in &NEW_SPECS {
-        let chain = parse_chain(source.source);
+    for (label, _) in NEW_SPECS {
+        let source = read_raw(&root, label);
+        let chain = parse_chain(&source);
         let spec = single_spec(&chain);
-        assert_witness_mutations(source.label, &spec, &real_fns, &real_checks);
-        assert_boundary_mutations(source.label, &spec);
-        assert_tightness_mutations(source.label, &spec);
+        assert_witness_mutations(label, &spec, &real_fns, &real_checks);
+        assert_boundary_mutations(label, &spec);
+        assert_tightness_mutations(label, &spec);
     }
 }
 fn repo_root() -> PathBuf {
@@ -590,6 +609,23 @@ fn assert_contains(source: &str, rel: &str, needles: &[&str]) {
 }
 fn assert_absent(source: &str, rel: &str, needles: &[&str]) {
     for needle in needles {
+        assert!(
+            !source.contains(needle),
+            "{rel} must not contain retired or unsafe anchor: {needle}"
+        );
+    }
+}
+const ANCHOR_SEP: char = '\u{1f}';
+fn assert_contains_packed(source: &str, rel: &str, needles: &str) {
+    for needle in needles.split(ANCHOR_SEP) {
+        assert!(
+            source.contains(needle),
+            "{rel} must contain contract anchor: {needle}"
+        );
+    }
+}
+fn assert_absent_packed(source: &str, rel: &str, needles: &str) {
+    for needle in needles.split(ANCHOR_SEP) {
         assert!(
             !source.contains(needle),
             "{rel} must not contain retired or unsafe anchor: {needle}"
@@ -650,17 +686,25 @@ fn run_repo_script(root: &Path, interpreter: &str, rel: &str) -> String {
 fn assert_serve_transport_passthrough(root: &Path) {
     let rel = "crates/spawn-cli/src/serve/transport.rs";
     let transport = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &transport,
         rel,
-        &[
-            "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) | ClientFraming::Passthrough => true,", "fn update_request_read_deadline(&mut self, now: Instant) { if !self.awaiting_request_bytes() { self.request_read_deadline = None; } else if self.request_read_deadline.is_none() { self.request_read_deadline = Some(now.checked_add(self.request_read_timeout).unwrap_or(now)); } }", "fn request_read_expired(&self, now: Instant) -> bool { self.request_read_deadline.is_some_and(|at| now >= at) }",
-            "fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> { let mut open = up.open; open.request_read_deadline = None;", "|| o.request_read_expired(now) || o.down_stall_deadline.is_some_and(|at| now >= at) || o.idle_deadline.is_some_and(|at| now >= at)", "|| u.open.request_read_expired(now)",
-            "HeaderBodyMode::Upgrade => ClientFraming::Passthrough,", "const DOWNSTREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);", "const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(65);",
-            "const MAX_RELAY_CONNECTIONS: usize = 1024;", "const MAX_RELAY_PER_PEER: usize = 128;", "fn admit_within_caps(total: usize, same_peer: usize) -> bool { total < MAX_RELAY_CONNECTIONS && same_peer < MAX_RELAY_PER_PEER }",
-            "let same_peer = lock(&self.peers.clients) .values() .filter(|c| c.peer.ip() == peer.ip()) .count(); if !admit_within_caps(self.connections.len(), same_peer) {", "self.down_stall_deadline = Some(now + DOWNSTREAM_STALL_TIMEOUT);", "self.idle_deadline = Some(clock().monotonic + IDLE_KEEPALIVE_TIMEOUT);",
-            "fn arm_idle_deadline(&mut self, clock: &mut dyn FnMut() -> Clocks) { if self.down.is_empty() && self.up.is_empty() && self.response_state == ResponseState::Received && matches!(&self.framing, ClientFraming::Headers { buf } if buf.is_empty()) {", "self.response_state = ResponseState::Received; self.idle_deadline = None;", "self.response_state = ResponseState::Pending; self.idle_deadline = None;",
-        ],
+        "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) | ClientFraming::Passthrough => true,\u{1f}fn update_request_read_deadline(&mut self, now: Instant) { if !self.awaiting_request_bytes() { self.request_read_deadline = None; } else if self.request_read_deadline.is_none() { self.request_read_deadline = Some(now.checked_add(self.request_read_timeout).unwrap_or(now)); } }\u{1f}fn request_read_expired(&self, now: Instant) -> bool { self.request_read_deadline.is_some_and(|at| now >= at) }\u{1f}fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> { let mut open = up.open; open.request_read_deadline = None;\u{1f}|| o.request_read_expired(now) || o.down_stall_deadline.is_some_and(|at| now >= at) || o.idle_deadline.is_some_and(|at| now >= at)",
+    );
+    assert_contains_packed(
+        &transport,
+        rel,
+        "|| u.open.request_read_expired(now)\u{1f}HeaderBodyMode::Upgrade => ClientFraming::Passthrough,\u{1f}const DOWNSTREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);\u{1f}const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(65);\u{1f}const MAX_RELAY_CONNECTIONS: usize = 1024;",
+    );
+    assert_contains_packed(
+        &transport,
+        rel,
+        "const MAX_RELAY_PER_PEER: usize = 128;\u{1f}fn admit_within_caps(total: usize, same_peer: usize) -> bool { total < MAX_RELAY_CONNECTIONS && same_peer < MAX_RELAY_PER_PEER }\u{1f}let same_peer = lock(&self.peers.clients) .values() .filter(|c| c.peer.ip() == peer.ip()) .count(); if !admit_within_caps(self.connections.len(), same_peer) {\u{1f}self.down_stall_deadline = Some(now + DOWNSTREAM_STALL_TIMEOUT);\u{1f}self.idle_deadline = Some(clock().monotonic + IDLE_KEEPALIVE_TIMEOUT);",
+    );
+    assert_contains_packed(
+        &transport,
+        rel,
+        "fn arm_idle_deadline(&mut self, clock: &mut dyn FnMut() -> Clocks) { if self.down.is_empty() && self.up.is_empty() && self.response_state == ResponseState::Received && matches!(&self.framing, ClientFraming::Headers { buf } if buf.is_empty()) {\u{1f}self.response_state = ResponseState::Received; self.idle_deadline = None;\u{1f}self.response_state = ResponseState::Pending; self.idle_deadline = None;",
     );
     assert_absent(
         &transport,
@@ -687,25 +731,24 @@ fn assert_serve_transport_passthrough(root: &Path) {
     assert!(!admit(0, max_peer));
     let rel = "crates/spawn-cli/src/serve/transport/tests.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {", "assert!(matches!(open.framing, ClientFraming::Passthrough));", "assert_eq!( open.request_read_deadline, Some(base + Duration::from_millis(50)) );",
-            "fn downstream_write_stall_and_idle_keepalive_deadlines_are_bounded() {", "assert_eq!(open.idle_deadline, Some(base + IDLE_KEEPALIVE_TIMEOUT));", "assert_eq!( open.down_stall_deadline, Some(base + DOWNSTREAM_STALL_TIMEOUT) );",
-            "fn relay_admit_enforces_total_and_per_peer_connection_caps() {", "assert!(!admit_within_caps(MAX_RELAY_CONNECTIONS, 0));", "assert!(!admit_within_caps(0, MAX_RELAY_PER_PEER));",
-        ],
+        "fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {\u{1f}assert!(matches!(open.framing, ClientFraming::Passthrough));\u{1f}assert_eq!( open.request_read_deadline, Some(base + Duration::from_millis(50)) );\u{1f}fn downstream_write_stall_and_idle_keepalive_deadlines_are_bounded() {\u{1f}assert_eq!(open.idle_deadline, Some(base + IDLE_KEEPALIVE_TIMEOUT));",
+    );
+    assert_contains_packed(
+        &tests,
+        rel,
+        "assert_eq!( open.down_stall_deadline, Some(base + DOWNSTREAM_STALL_TIMEOUT) );\u{1f}fn relay_admit_enforces_total_and_per_peer_connection_caps() {\u{1f}assert!(!admit_within_caps(MAX_RELAY_CONNECTIONS, 0));\u{1f}assert!(!admit_within_caps(0, MAX_RELAY_PER_PEER));",
     );
 }
 fn assert_serve_upgrade_body_length(root: &Path) {
     let rel = "crates/spawn-cli/src/serve.rs";
     let serve = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &serve,
         rel,
-        &[
-            "fn read_body(request: &mut Request) -> Result<Vec<u8>, (u16, String)> { use std::io::Read; if request.body_length().is_none() && request_connection_upgrade(request) { return Err(( 400, format!(\"{BAD_REQUEST}an upgrade request with a body must declare a Content-Length\"), )); }", "pub(super) fn request_connection_upgrade(request: &Request) -> bool {", "an upgrade request with a body must declare a Content-Length",
-        ],
+        "fn read_body(request: &mut Request) -> Result<Vec<u8>, (u16, String)> { use std::io::Read; if request.body_length().is_none() && request_connection_upgrade(request) { return Err(( 400, format!(\"{BAD_REQUEST}an upgrade request with a body must declare a Content-Length\"), )); }\u{1f}pub(super) fn request_connection_upgrade(request: &Request) -> bool {\u{1f}an upgrade request with a body must declare a Content-Length",
     );
     let guard = offset_of(
         &serve,
@@ -719,60 +762,44 @@ fn assert_serve_upgrade_body_length(root: &Path) {
     );
     let rel = "crates/spawn-cli/src/serve/tests/mod.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn upgrade_framed_logout_without_declared_body_length_is_refused_promptly() {", "Connection: Upgrade\\r\\n\\r\\n", "assert!(text.starts_with(\"HTTP/1.1 400\"), \"got: {text:?}\");",
-        ],
+        "fn upgrade_framed_logout_without_declared_body_length_is_refused_promptly() {\u{1f}Connection: Upgrade\\r\\n\\r\\n\u{1f}assert!(text.starts_with(\"HTTP/1.1 400\"), \"got: {text:?}\");",
     );
 }
 fn assert_serve_ipc_rbac(root: &Path) {
     let rel = "crates/spawn-cli/src/serve/ipc/routes.rs";
     let routes = read_normalized(root, rel);
-    assert_contains(
+    assert_contains(&routes, rel, &["AuthPrincipal::LocalOwner"]);
+    assert_absent_packed(
         &routes,
         rel,
-        &[
-            "AuthPrincipal::LocalOwner",
-        ],
-    );
-    assert_absent(
-        &routes,
-        rel,
-        &[
-            "if !ipc_agent_principal(req).can_mutate() {", "if !access.can_mutate() && !matches!(req.method.as_str(), \"GET\" | \"HEAD\") {",
-        ],
+        "if !ipc_agent_principal(req).can_mutate() {\u{1f}if !access.can_mutate() && !matches!(req.method.as_str(), \"GET\" | \"HEAD\") {",
     );
     let rel = "crates/spawn-cli/src/serve/auth_token.rs";
     let auth = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &auth,
         rel,
-        &[
-            "pub(super) const READONLY_MUTATION_ERROR: &str = \"read-only viewer token cannot mutate state\";", "pub(super) const fn can_mutate(&self) -> bool { matches!( self, Self::LocalOwner | Self::AdminToken | Self::DeviceOperator { .. } ) }",
-        ],
+        "pub(super) const READONLY_MUTATION_ERROR: &str = \"read-only viewer token cannot mutate state\";\u{1f}pub(super) const fn can_mutate(&self) -> bool { matches!( self, Self::LocalOwner | Self::AdminToken | Self::DeviceOperator { .. } ) }",
     );
     let rel = "crates/spawn-cli/src/serve/ipc/tests.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn ipc_viewer_role_cannot_post_api_mutations() {", "for path in [\"/api/master/message\", \"/api/missions/1/pause\"] {", "assert_eq!(st, 403, \"{path}: {}\", String::from_utf8_lossy(&body));",
-            "let get = \"GET /api/overview HTTP/1.1\\r\\nHost: localhost\\r\\nX-Spawn-Role: viewer\\r\\nConnection: close\\r\\n\\r\\n\";", "assert_ne!(st, 403);", "assert_eq!(st, 404);",
-        ],
+        "fn ipc_viewer_role_cannot_post_api_mutations() {\u{1f}for path in [\"/api/master/message\", \"/api/missions/1/pause\"] {\u{1f}assert_eq!(st, 403, \"{path}: {}\", String::from_utf8_lossy(&body));\u{1f}let get = \"GET /api/overview HTTP/1.1\\r\\nHost: localhost\\r\\nX-Spawn-Role: viewer\\r\\nConnection: close\\r\\n\\r\\n\";\u{1f}assert_ne!(st, 403);",
     );
+    assert_contains_packed(&tests, rel, "assert_eq!(st, 404);");
 }
 fn assert_serve_ipc_connection_caps(root: &Path) {
     let rel = "crates/spawn-cli/src/serve/ipc/admit.rs";
     let admit = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &admit,
         rel,
-        &[
-            "pub(super) const MAX_IPC_CONNECTIONS: usize = 128;", "pub(super) fn connect(admissions: &Arc<Self>) -> Option<ConnectionLease> { let previous = admissions.connections.fetch_add(1, Ordering::AcqRel); if previous >= MAX_IPC_CONNECTIONS { admissions.connections.fetch_sub(1, Ordering::AcqRel); None } else { Some(ConnectionLease(Arc::clone(admissions))) } }", "impl Drop for ConnectionLease { fn drop(&mut self) { self.0.connections.fetch_sub(1, Ordering::AcqRel); } }",
-        ],
+        "pub(super) const MAX_IPC_CONNECTIONS: usize = 128;\u{1f}pub(super) fn connect(admissions: &Arc<Self>) -> Option<ConnectionLease> { let previous = admissions.connections.fetch_add(1, Ordering::AcqRel); if previous >= MAX_IPC_CONNECTIONS { admissions.connections.fetch_sub(1, Ordering::AcqRel); None } else { Some(ConnectionLease(Arc::clone(admissions))) } }\u{1f}impl Drop for ConnectionLease { fn drop(&mut self) { self.0.connections.fetch_sub(1, Ordering::AcqRel); } }",
     );
     let max = parse_usize_const(&admit, "MAX_IPC_CONNECTIONS", rel);
     assert_eq!(max, 128);
@@ -787,12 +814,10 @@ fn assert_serve_ipc_connection_caps(root: &Path) {
     assert!(live < max, "dropped RAII lease must free a slot");
     let rel = "crates/spawn-cli/src/serve/ipc/mod.rs";
     let ipc = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &ipc,
         rel,
-        &[
-            "use self::admit::{Admissions, Answering, ConnectionLease};", "let Some(lease) = Admissions::connect(&state.admissions) else { drop(stream); continue; };", "let _lease: ConnectionLease = lease;",
-        ],
+        "use self::admit::{Admissions, Answering, ConnectionLease};\u{1f}let Some(lease) = Admissions::connect(&state.admissions) else { drop(stream); continue; };\u{1f}let _lease: ConnectionLease = lease;",
     );
     let rel = "crates/spawn-cli/src/serve/ipc/http.rs";
     let http = read_normalized(root, rel);
@@ -813,33 +838,31 @@ fn assert_serve_ipc_connection_caps(root: &Path) {
     assert_eq!(cap, 8_193);
     let rel = "crates/spawn-cli/src/serve/ipc/tests.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn ipc_crlf_line_cap_and_connection_ceiling_are_bounded() {", "for _ in 0..super::admit::MAX_IPC_CONNECTIONS {", "assert!(super::admit::Admissions::connect(&admissions).is_none());",
-        ],
+        "fn ipc_crlf_line_cap_and_connection_ceiling_are_bounded() {\u{1f}for _ in 0..super::admit::MAX_IPC_CONNECTIONS {\u{1f}assert!(super::admit::Admissions::connect(&admissions).is_none());",
     );
 }
 fn assert_gateway_body_progress(root: &Path) {
     let rel = "crates/spawn-node-gateway/src/http.rs";
     let http = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &http,
         rel,
-        &[
-            "struct BodyProgress { started: Instant, base: Duration, min_rate: u64, bytes: u64, }", "fn deadline(self) -> Instant { let extra = self .base .saturating_add(Duration::from_secs(self.bytes / self.min_rate.max(1)));", "fn set_body_progress(&self, timeouts: Timeouts) { self.deadline.set(None); self.progress.set(Some(BodyProgress { started: Instant::now(), base: timeouts.body_base, min_rate: timeouts.body_min_rate, bytes: 0, })); }",
-            "p.bytes = p.bytes.saturating_add(read as u64); self.progress.set(Some(p));", "pub(crate) fn arm_meta_deadline(&mut self) { self.body .get_mut() .get_mut() .set_deadline(self.timeouts.head); }", "pub(crate) fn arm_body_progress(&mut self) { self.body .get_mut() .get_mut() .set_body_progress(self.timeouts); }",
-        ],
+        "struct BodyProgress { started: Instant, base: Duration, min_rate: u64, bytes: u64, }\u{1f}fn deadline(self) -> Instant { let extra = self .base .saturating_add(Duration::from_secs(self.bytes / self.min_rate.max(1)));\u{1f}fn set_body_progress(&self, timeouts: Timeouts) { self.deadline.set(None); self.progress.set(Some(BodyProgress { started: Instant::now(), base: timeouts.body_base, min_rate: timeouts.body_min_rate, bytes: 0, })); }\u{1f}p.bytes = p.bytes.saturating_add(read as u64); self.progress.set(Some(p));\u{1f}pub(crate) fn arm_meta_deadline(&mut self) { self.body .get_mut() .get_mut() .set_deadline(self.timeouts.head); }",
+    );
+    assert_contains_packed(
+        &http,
+        rel,
+        "pub(crate) fn arm_body_progress(&mut self) { self.body .get_mut() .get_mut() .set_body_progress(self.timeouts); }",
     );
     let rel = "crates/spawn-node-gateway/src/gateway.rs";
     let gateway = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &gateway,
         rel,
-        &[
-            "if let Some(cap) = line_cap { request.arm_meta_deadline();", "request.arm_body_progress();",
-        ],
+        "if let Some(cap) = line_cap { request.arm_meta_deadline();\u{1f}request.arm_body_progress();",
     );
     let body_fn = offset_of(
         &gateway,
@@ -892,14 +915,15 @@ fn assert_gateway_body_progress(root: &Path) {
     );
     let rel = "crates/spawn-node-gateway/tests/fixtures.rs";
     let fixtures = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &fixtures,
         rel,
-        &[
-            "fn pre_auth_body_progress_deadline_rejects_declared_length_slowloris() {", "fn result_meta_line_uses_small_fixed_deadline_not_declared_length() {", "body_base: Duration::from_millis(150), body_min_rate: 1,",
-            "head: Duration::from_millis(150), body_base: Duration::from_secs(30), body_min_rate: 1,", "\"slowloris held the worker for {elapsed:?}\"", "\"partial result meta line held the worker for {elapsed:?}\"",
-            "let (text, elapsed) = read_status_within(&mut stream, Duration::from_secs(3));", "(503, Some(\"busy\")), \"lease authorization must run before batch decoding\"",
-        ],
+        "fn pre_auth_body_progress_deadline_rejects_declared_length_slowloris() {\u{1f}fn result_meta_line_uses_small_fixed_deadline_not_declared_length() {\u{1f}body_base: Duration::from_millis(150), body_min_rate: 1,\u{1f}head: Duration::from_millis(150), body_base: Duration::from_secs(30), body_min_rate: 1,\u{1f}\"slowloris held the worker for {elapsed:?}\"",
+    );
+    assert_contains_packed(
+        &fixtures,
+        rel,
+        "\"partial result meta line held the worker for {elapsed:?}\"\u{1f}let (text, elapsed) = read_status_within(&mut stream, Duration::from_secs(3));\u{1f}(503, Some(\"busy\")), \"lease authorization must run before batch decoding\"",
     );
 }
 fn assert_gateway_raw_session(root: &Path) {
@@ -908,9 +932,7 @@ fn assert_gateway_raw_session(root: &Path) {
     assert_contains(
         &raw,
         rel,
-        &[
-            "self.cleanup_refused_segment(storage_backend, &object_key, newly_written);",
-        ],
+        &["self.cleanup_refused_segment(storage_backend, &object_key, newly_written);"],
     );
     let key_fn = offset_of(
         &raw,
@@ -931,12 +953,10 @@ fn assert_gateway_raw_session(root: &Path) {
         key_fn < parse && backend_check < parse,
         "raw-session key and backend must be validated before parsing metadata"
     );
-    assert_contains(
+    assert_contains_packed(
         &raw,
         rel,
-        &[
-            "Err((_, err)) => { self.cleanup_refused_segment(storage_backend, &object_key, newly_written); return Err(err); }", "fn cleanup_refused_segment(&self, backend: &str, object_key: &str, newly_written: bool) { if !newly_written { return; }",
-        ],
+        "Err((_, err)) => { self.cleanup_refused_segment(storage_backend, &object_key, newly_written); return Err(err); }\u{1f}fn cleanup_refused_segment(&self, backend: &str, object_key: &str, newly_written: bool) { if !newly_written { return; }",
     );
     let rel = "crates/spawn-node-gateway/src/s3_offload.rs";
     let s3 = read_normalized(root, rel);
@@ -947,12 +967,10 @@ fn assert_gateway_raw_session(root: &Path) {
     );
     let rel = "crates/spawn-node-gateway/src/gateway.rs";
     let gateway = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &gateway,
         rel,
-        &[
-            "raw_sessions_dir: Option<PathBuf>,", "pub(crate) fn raw_sessions_dir(&self) -> Option<&std::path::Path> { self.raw_sessions_dir.as_deref() }", "pub(crate) fn raw_sessions_tmp_root(&self) -> PathBuf { self.raw_sessions_dir .clone() .unwrap_or_else(|| self.artifacts.join(\"raw-sessions\")) }",
-        ],
+        "raw_sessions_dir: Option<PathBuf>,\u{1f}pub(crate) fn raw_sessions_dir(&self) -> Option<&std::path::Path> { self.raw_sessions_dir.as_deref() }\u{1f}pub(crate) fn raw_sessions_tmp_root(&self) -> PathBuf { self.raw_sessions_dir .clone() .unwrap_or_else(|| self.artifacts.join(\"raw-sessions\")) }",
     );
     let rel = "crates/spawn-node-gateway/tests/raw_sessions.rs";
     let tests = read_normalized(root, rel);
@@ -970,9 +988,7 @@ fn assert_terminal_bridge(root: &Path) {
     assert_contains(
         &bridge,
         rel,
-        &[
-            "if !stream .admin_rx .extend_within_cap(&buf[..n], MAX_BRIDGE_WS_PAYLOAD)",
-        ],
+        &["if !stream .admin_rx .extend_within_cap(&buf[..n], MAX_BRIDGE_WS_PAYLOAD)"],
     );
     let extend = offset_of(
         &bridge,
@@ -990,30 +1006,22 @@ fn assert_terminal_bridge(root: &Path) {
     );
     let rel = "crates/spawn-node-gateway/src/terminal_bridge/runtime.rs";
     let runtime = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &runtime,
         rel,
-        &[
-            "pub(super) fn listener_alive(&self) -> bool { let state = lock(&self.listener); matches!(&*state, ListenerState::Running(t) if !t.is_finished()) }", "ListenerState::Starting => return Some(false),", "*state = ListenerState::Starting;",
-            "if matches!(&*state, ListenerState::Starting) { *state = ListenerState::None; } return None;", "*lock(&self.listener) = ListenerState::Running(handle);",
-        ],
+        "pub(super) fn listener_alive(&self) -> bool { let state = lock(&self.listener); matches!(&*state, ListenerState::Running(t) if !t.is_finished()) }\u{1f}ListenerState::Starting => return Some(false),\u{1f}*state = ListenerState::Starting;\u{1f}if matches!(&*state, ListenerState::Starting) { *state = ListenerState::None; } return None;\u{1f}*lock(&self.listener) = ListenerState::Running(handle);",
     );
-    assert_absent(
+    assert_absent_packed(
         &runtime,
         rel,
-        &[
-            "lock(&self.listener) .as_ref() .is_some_and(|t| !t.is_finished())", "let mut thread = lock(&self.listener);",
-        ],
+        "lock(&self.listener) .as_ref() .is_some_and(|t| !t.is_finished())\u{1f}let mut thread = lock(&self.listener);",
     );
     let rel = "crates/spawn-node-gateway/src/terminal_bridge/audit44_tests.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn pump_stream_processes_back_to_back_max_input_frames_without_cap_trip() {", "fn listener_alive_does_not_block_during_slow_listener_startup() {", "for _ in 0..5 { wire.extend_from_slice(&encode_herdr_wire(WIRE_DATA, &payload).unwrap()); }",
-            "let alive = bridge.inner.listener_alive();", "assert!(!alive);",
-        ],
+        "fn pump_stream_processes_back_to_back_max_input_frames_without_cap_trip() {\u{1f}fn listener_alive_does_not_block_during_slow_listener_startup() {\u{1f}for _ in 0..5 { wire.extend_from_slice(&encode_herdr_wire(WIRE_DATA, &payload).unwrap()); }\u{1f}let alive = bridge.inner.listener_alive();\u{1f}assert!(!alive);",
     );
 }
 // ---------------------------------------------------------------------------
@@ -1022,15 +1030,20 @@ fn assert_terminal_bridge(root: &Path) {
 fn assert_drift_retry(root: &Path) {
     let rel = "crates/spawn-cli/src/dispatch/drift.rs";
     let drift = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &drift,
         rel,
-        &[
-            "const NOTE_RETRIES: usize = 2;", "pub(super) enum NotePlan<'a> { Done, Wait, Send(String), Exhausted { attempts: usize, last: &'a Sent }, }", "pub(super) fn note_plan<'a>(key: &str, dispatched: &'a [Sent], now_ms: i64) -> NotePlan<'a> {",
-            ".filter(|s| s.key == key || s.key.starts_with(&retry))", ".any(|s| worker::reached_with(s.succeeded, s.error.as_deref())) { return NotePlan::Done; }", "if now_ms < finished.saturating_add(crate::deliver::retry_wait_ms(attempts.len())) { return NotePlan::Wait; }",
-            "if attempts.len() > NOTE_RETRIES { return NotePlan::Exhausted { attempts: attempts.len(), last, }; }", "NotePlan::Send(format!(\"{retry}{}\", attempts.len()))", "fn note_line(key: &str, session_id: &str, submitted: bool) -> String { if submitted { format!(\"dispatch: {key} -> {session_id}\") } else { format!(\"dispatch: {key}: not submitted (command already recorded or session busy)\") } }",
-            "NotePlan::Exhausted { attempts, last } => {", "refresh note not delivered after {attempts} attempts", "let outbound = match note_plan(&key, &facts.dispatched, super::now_ms()) {",
-        ],
+        "const NOTE_RETRIES: usize = 2;\u{1f}pub(super) enum NotePlan<'a> { Done, Wait, Send(String), Exhausted { attempts: usize, last: &'a Sent }, }\u{1f}pub(super) fn note_plan<'a>(key: &str, dispatched: &'a [Sent], now_ms: i64) -> NotePlan<'a> {\u{1f}.filter(|s| s.key == key || s.key.starts_with(&retry))\u{1f}.any(|s| worker::reached_with(s.succeeded, s.error.as_deref())) { return NotePlan::Done; }",
+    );
+    assert_contains_packed(
+        &drift,
+        rel,
+        "if now_ms < finished.saturating_add(crate::deliver::retry_wait_ms(attempts.len())) { return NotePlan::Wait; }\u{1f}if attempts.len() > NOTE_RETRIES { return NotePlan::Exhausted { attempts: attempts.len(), last, }; }\u{1f}NotePlan::Send(format!(\"{retry}{}\", attempts.len()))\u{1f}fn note_line(key: &str, session_id: &str, submitted: bool) -> String { if submitted { format!(\"dispatch: {key} -> {session_id}\") } else { format!(\"dispatch: {key}: not submitted (command already recorded or session busy)\") } }\u{1f}NotePlan::Exhausted { attempts, last } => {",
+    );
+    assert_contains_packed(
+        &drift,
+        rel,
+        "refresh note not delivered after {attempts} attempts\u{1f}let outbound = match note_plan(&key, &facts.dispatched, super::now_ms()) {",
     );
     assert_absent(&drift, rel, &["facts .sent(&key) .is_some_and"]);
     let retries = parse_usize_const(&drift, "NOTE_RETRIES", rel);
@@ -1049,20 +1062,15 @@ fn assert_drift_retry(root: &Path) {
     );
     let rel = "crates/spawn-cli/src/dispatch/digest.rs";
     let digest = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &digest,
         rel,
-        &[
-            "const IDLE_REMINDER_MAX_BUCKET: u32 = 6;", "pub(crate) const IDLE_REMINDER_KEY_PREFIX: &str = \"dispatch-idle-reminder-\";", "let _count = rest.rsplit_once('-')?.1.parse::<u32>().ok()?;",
-            "let attempt = u32::try_from(history.len()).unwrap_or(u32::MAX); let bucket = attempt.min(IDLE_REMINDER_MAX_BUCKET);", "key: format!( \"{IDLE_REMINDER_KEY_PREFIX}{}-{bucket}-{attempt}\", supervisor.observation_event_id.unwrap_or(0) ),",
-        ],
+        "const IDLE_REMINDER_MAX_BUCKET: u32 = 6;\u{1f}pub(crate) const IDLE_REMINDER_KEY_PREFIX: &str = \"dispatch-idle-reminder-\";\u{1f}let _count = rest.rsplit_once('-')?.1.parse::<u32>().ok()?;\u{1f}let attempt = u32::try_from(history.len()).unwrap_or(u32::MAX); let bucket = attempt.min(IDLE_REMINDER_MAX_BUCKET);\u{1f}key: format!( \"{IDLE_REMINDER_KEY_PREFIX}{}-{bucket}-{attempt}\", supervisor.observation_event_id.unwrap_or(0) ),",
     );
-    assert_absent(
+    assert_absent_packed(
         &digest,
         rel,
-        &[
-            "let bucket = u32::try_from(history.len()) .unwrap_or(u32::MAX) .min(IDLE_REMINDER_MAX_BUCKET);", "format!( \"{IDLE_REMINDER_KEY_PREFIX}{}-{bucket}\",",
-        ],
+        "let bucket = u32::try_from(history.len()) .unwrap_or(u32::MAX) .min(IDLE_REMINDER_MAX_BUCKET);\u{1f}format!( \"{IDLE_REMINDER_KEY_PREFIX}{}-{bucket}\",",
     );
     let max_bucket = parse_u32_const(&digest, "IDLE_REMINDER_MAX_BUCKET", rel);
     assert_eq!(max_bucket, 6);
@@ -1085,33 +1093,23 @@ fn assert_drift_retry(root: &Path) {
     assert_eq!(legacy_suffix, Some(6));
     let rel = "crates/spawn-cli/src/dispatch/drift/tests.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn refresh_note_retries_failed_attempts_with_backoff_and_skips_reached() {", "matches!(plan, NotePlan::Exhausted { attempts: 3, last } if last.key == format!(\"{key}-retry-2\"))",
-        ],
+        "fn refresh_note_retries_failed_attempts_with_backoff_and_skips_reached() {\u{1f}matches!(plan, NotePlan::Exhausted { attempts: 3, last } if last.key == format!(\"{key}-retry-2\"))",
     );
     let rel = "crates/spawn-cli/src/dispatch/digest_tests.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn idle_drain_reminder_keys_carry_uncapped_attempt_beyond_bucket_cap() {", "if key == &format!(\"{IDLE_REMINDER_KEY_PREFIX}77-6-7\")",
-        ],
+        "fn idle_drain_reminder_keys_carry_uncapped_attempt_beyond_bucket_cap() {\u{1f}if key == &format!(\"{IDLE_REMINDER_KEY_PREFIX}77-6-7\")",
     );
 }
 fn assert_unpause_retry(root: &Path) {
     let rel = "crates/spawn-cli/src/deliver/state.rs";
     let state = read_normalized(root, rel);
-    assert_contains(
-        &state,
-        rel,
-        &[
-            "key: next_key,",
-        ],
-    );
+    assert_contains(&state, rel, &["key: next_key,"]);
     assert_absent(&state, rel, &["facts.sent(&key).is_some()"]);
     let base = format!("unpause-{}-{}-{}", 1, 60, "session_resident_core");
     assert_eq!(base, "unpause-1-60-session_resident_core");
@@ -1180,12 +1178,10 @@ fn assert_unpause_retry(root: &Path) {
     );
     let rel = "crates/spawn-cli/src/deliver/tests/lifecycle.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn unpause_failed_resume_retries_with_backoff_and_stops_when_reached() {", "vec![format!(\"{base_key}-retry-1\")]",
-        ],
+        "fn unpause_failed_resume_retries_with_backoff_and_stops_when_reached() {\u{1f}vec![format!(\"{base_key}-retry-1\")]",
     );
     let rel = "crates/spawn-postgres/tests/admission.rs";
     let admission = read_normalized(root, rel);
@@ -1201,9 +1197,7 @@ fn assert_thin_chain_producer_model(root: &Path) {
     assert_contains(
         &chain,
         rel,
-        &[
-            "include!(\"export_chain_boundary_tests.rs\");",
-        ],
+        &["include!(\"export_chain_boundary_tests.rs\");"],
     );
     let mismatch = offset_of(
         &chain,
@@ -1221,30 +1215,20 @@ fn assert_thin_chain_producer_model(root: &Path) {
     );
     let rel = "crates/spawn-cli/src/coord_cli/export_chain_boundary_tests.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
-        &tests,
-        rel,
-        &[
-            "msg.contains(\"producer_model\")",
-        ],
-    );
+    assert_contains(&tests, rel, &["msg.contains(\"producer_model\")"]);
 }
 fn assert_protected_boundaries(root: &Path) {
     let rel = "crates/spawn-core/src/coord/protected.rs";
     let protected = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &protected,
         rel,
-        &[
-            "fn covers(rule: &str, path: &str) -> bool { if rule.ends_with('/') { path.starts_with(rule) } else { path == rule || path .strip_prefix(rule) .is_some_and(|rest| rest.starts_with('/')) } }", "!self.excepted.iter().any(|rule| covers(rule, path)) && self.prefixes.iter().any(|rule| covers(rule, path))",
-        ],
+        "fn covers(rule: &str, path: &str) -> bool { if rule.ends_with('/') { path.starts_with(rule) } else { path == rule || path .strip_prefix(rule) .is_some_and(|rest| rest.starts_with('/')) } }\u{1f}!self.excepted.iter().any(|rule| covers(rule, path)) && self.prefixes.iter().any(|rule| covers(rule, path))",
     );
-    assert_absent(
+    assert_absent_packed(
         &protected,
         rel,
-        &[
-            "path.starts_with(excepted.as_str())", "path.starts_with(prefix.as_str())",
-        ],
+        "path.starts_with(excepted.as_str())\u{1f}path.starts_with(prefix.as_str())",
     );
     let list = ProtectedList::parse(
         b"scripts/rsi/gate.sh\nrsi/scenarios/protected\nweb/\n!web/index.html\n!docs/\n# comment\n\n",
@@ -1298,12 +1282,10 @@ fn assert_protected_boundaries(root: &Path) {
     );
     let rel = "crates/spawn-core/src/coord/tests/chain.rs";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "fn protected_list_enforces_path_component_boundaries() {", "assert!(!list.protects(\"scripts/rsi/gate.sh.bak\"));",
-        ],
+        "fn protected_list_enforces_path_component_boundaries() {\u{1f}assert!(!list.protects(\"scripts/rsi/gate.sh.bak\"));",
     );
 }
 // ---------------------------------------------------------------------------
@@ -1312,21 +1294,20 @@ fn assert_protected_boundaries(root: &Path) {
 fn assert_deploy_secret_scrub(root: &Path) {
     let rel = "deploy/deploy.sh";
     let deploy = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &deploy,
         rel,
-        &[
-            "clean_env() { # run an untrusted step with only a minimal non-secret allowlist (env -i)", "local -a env_args=(env -i \"PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}\")", "for name in HOME TMPDIR CARGO_HOME RUSTUP_HOME XDG_CACHE_HOME SPAWN_GATE_CACHE SPAWN_GATE_BIN SPAWN_CHECK_BIN LANG LC_ALL; do",
-            "[ -z \"${!name+x}\" ] || env_args+=(\"$name=${!name}\")", "(cd \"$export_dir\" && clean_env cargo fetch --locked -q)", "gate_bin=$(clean_env \"$gate_fetcher\" --install-to spawn-gate \"$gate_staged\") || die \"failed to stage spawn-gate\"",
-            "clean_env \"$gate_fetcher\" --verify-file spawn-gate \"$gate_staged\"", "clean_env \"$gate_fetcher\" --platform linux-x86_64 --install-to spawn-gate \"$gate_x86_staged\"", "clean_env \"$gate_fetcher\" --platform linux-aarch64 --install-to spawn-gate \"$gate_arm_staged\"",
-        ],
+        "clean_env() { # run an untrusted step with only a minimal non-secret allowlist (env -i)\u{1f}local -a env_args=(env -i \"PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}\")\u{1f}for name in HOME TMPDIR CARGO_HOME RUSTUP_HOME XDG_CACHE_HOME SPAWN_GATE_CACHE SPAWN_GATE_BIN SPAWN_CHECK_BIN LANG LC_ALL; do\u{1f}[ -z \"${!name+x}\" ] || env_args+=(\"$name=${!name}\")\u{1f}(cd \"$export_dir\" && clean_env cargo fetch --locked -q)",
     );
-    assert_absent(
+    assert_contains_packed(
         &deploy,
         rel,
-        &[
-            "(cd \"$export_dir\" && cargo fetch --locked -q)", "gate_bin=$(\"$gate_fetcher\" --install-to spawn-gate \"$gate_staged\")",
-        ],
+        "gate_bin=$(clean_env \"$gate_fetcher\" --install-to spawn-gate \"$gate_staged\") || die \"failed to stage spawn-gate\"\u{1f}clean_env \"$gate_fetcher\" --verify-file spawn-gate \"$gate_staged\"\u{1f}clean_env \"$gate_fetcher\" --platform linux-x86_64 --install-to spawn-gate \"$gate_x86_staged\"\u{1f}clean_env \"$gate_fetcher\" --platform linux-aarch64 --install-to spawn-gate \"$gate_arm_staged\"",
+    );
+    assert_absent_packed(
+        &deploy,
+        rel,
+        "(cd \"$export_dir\" && cargo fetch --locked -q)\u{1f}gate_bin=$(\"$gate_fetcher\" --install-to spawn-gate \"$gate_staged\")",
     );
     let list_start = offset_of(&deploy, "for name in ", "clean_env allowlist");
     let list_rest = &deploy[list_start..];
@@ -1362,29 +1343,27 @@ fn assert_deploy_secret_scrub(root: &Path) {
     }
     let rel = "deploy/controller.sh";
     let controller = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &controller,
         rel,
-        &[
-            "\"TMPDIR=${TMPDIR:-/tmp}\"", "SPAWN_BIN=\"$bin\" SPAWN_GATE_SCENARIOS=\"$scenarios\" sh \"$scenarios/check-features.sh\"", "cd \"$target\" && env -i \"PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}\" \"HOME=${HOME:-/}\"",
-            "[ -d \"$tmp/web\" ] && [ ! -L \"$tmp/web\" ] && [ ! -e \"$tmp/web/node_modules\" ] && [ ! -L \"$tmp/web/node_modules\" ] && [ \"$(readlink -f \"$tmp/web\")\" = \"$(readlink -f \"$tmp\")/web\" ] || die \"$commit invalid web/ for node_modules\"", "inherit_gate_slots() {", "for entry in \"$dir/$name-\"*; do [ -d \"$entry\" ] && adopt_gate_slots_from \"$entry\" \"${entry##*/}\" && return 0 done return 0 }",
-        ],
+        "\"TMPDIR=${TMPDIR:-/tmp}\"\u{1f}SPAWN_BIN=\"$bin\" SPAWN_GATE_SCENARIOS=\"$scenarios\" sh \"$scenarios/check-features.sh\"\u{1f}cd \"$target\" && env -i \"PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}\" \"HOME=${HOME:-/}\"\u{1f}[ -d \"$tmp/web\" ] && [ ! -L \"$tmp/web\" ] && [ ! -e \"$tmp/web/node_modules\" ] && [ ! -L \"$tmp/web/node_modules\" ] && [ \"$(readlink -f \"$tmp/web\")\" = \"$(readlink -f \"$tmp\")/web\" ] || die \"$commit invalid web/ for node_modules\"\u{1f}inherit_gate_slots() {",
     );
-    assert_absent(
+    assert_contains_packed(
         &controller,
         rel,
-        &[
-            "cd \"$target\" && SPAWN_BIN=$bin SPAWN_GATE_SCENARIOS=$scenarios sh \"$scenarios/check-features.sh\"", "[ -d \"$tmp/web\" ] && [ ! -e \"$tmp/web/node_modules\" ] || die \"$commit invalid web/ for node_modules\"",
-        ],
+        "for entry in \"$dir/$name-\"*; do [ -d \"$entry\" ] && adopt_gate_slots_from \"$entry\" \"${entry##*/}\" && return 0 done return 0 }",
+    );
+    assert_absent_packed(
+        &controller,
+        rel,
+        "cd \"$target\" && SPAWN_BIN=$bin SPAWN_GATE_SCENARIOS=$scenarios sh \"$scenarios/check-features.sh\"\u{1f}[ -d \"$tmp/web\" ] && [ ! -e \"$tmp/web/node_modules\" ] || die \"$commit invalid web/ for node_modules\"",
     );
     let rel = "deploy/test-controller.sh";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "a symlinked web/ is refused before copy_modules even with node_modules supplied", "check \"web-symlink refused\" [ \"$rc\" -ne 0 ]", "assert_grep \"web-symlink error\" \"invalid web/\" \"$scratch/err-web\"",
-        ],
+        "a symlinked web/ is refused before copy_modules even with node_modules supplied\u{1f}check \"web-symlink refused\" [ \"$rc\" -ne 0 ]\u{1f}assert_grep \"web-symlink error\" \"invalid web/\" \"$scratch/err-web\"",
     );
 }
 fn assert_model_relay_chain(root: &Path) {
@@ -1392,9 +1371,7 @@ fn assert_model_relay_chain(root: &Path) {
     assert_contains(
         &reload,
         "deploy/systemd/spawn-model-relay-reload.service",
-        &[
-            "TimeoutStartSec=30s",
-        ],
+        &["TimeoutStartSec=30s"],
     );
     assert!(
         !reload.contains("[Install]"),
@@ -1405,7 +1382,8 @@ fn assert_model_relay_chain(root: &Path) {
         &path,
         "deploy/systemd/spawn-model-relay.path",
         &[
-            "PathChanged=/run/keep/deepseek.api-key", "Unit=spawn-model-relay-reload.service",
+            "PathChanged=/run/keep/deepseek.api-key",
+            "Unit=spawn-model-relay-reload.service",
         ],
     );
     assert!(
@@ -1417,7 +1395,8 @@ fn assert_model_relay_chain(root: &Path) {
         &service,
         "deploy/systemd/spawn-model-relay.service",
         &[
-            "LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key", "RestartPreventExitStatus=243 78",
+            "LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key",
+            "RestartPreventExitStatus=243 78",
         ],
     );
     assert!(
@@ -1428,49 +1407,38 @@ fn assert_model_relay_chain(root: &Path) {
     );
     let rel = "deploy/sync-units.sh";
     let sync = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &sync,
         rel,
-        &[
-            "for relay in spawn-jev-relay spawn-model-relay; do", "active_relays+=(\"$relay\")", "reload_name=$relay-reload.service",
-            "systemctl --user enable --now \"$relay.path\"", "say \"enabled and started $relay.path (Keep re-delivery restarts $relay.service via $relay-reload.service)\"",
-        ],
+        "for relay in spawn-jev-relay spawn-model-relay; do\u{1f}active_relays+=(\"$relay\")\u{1f}reload_name=$relay-reload.service\u{1f}systemctl --user enable --now \"$relay.path\"\u{1f}say \"enabled and started $relay.path (Keep re-delivery restarts $relay.service via $relay-reload.service)\"",
     );
-    assert_absent(
+    assert_absent_packed(
         &sync,
         rel,
-        &[
-            "jev_chain_active", "if [ -f \"$src/spawn-jev-relay.path\" ] &&",
-        ],
+        "jev_chain_active\u{1f}if [ -f \"$src/spawn-jev-relay.path\" ] &&",
     );
     let rel = "deploy/systemd/README.md";
     let readme = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &readme,
         rel,
-        &[
-            "Current tree baseline (pinned in `scripts/keep/test-credential-health.sh`): `total=31 keep_managed=3 no_secrets=5 pending_migration=23 go_units_pg_isolation=ok` and `core_daemon_units=2/6(restart_guard_ready=6)`.", "`spawn-model-relay` (`.path`, `-reload.service`)",
-        ],
+        "Current tree baseline (pinned in `scripts/keep/test-credential-health.sh`): `total=31 keep_managed=3 no_secrets=5 pending_migration=23 go_units_pg_isolation=ok` and `core_daemon_units=2/6(restart_guard_ready=6)`.\u{1f}`spawn-model-relay` (`.path`, `-reload.service`)",
     );
     let rel = "deploy/test-sync-units.sh";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "model-relay path triggers reload oneshot chain", "model-relay reload chain installed & path enabled", "model-relay chain skips non-model host",
-        ],
+        "model-relay path triggers reload oneshot chain\u{1f}model-relay reload chain installed & path enabled\u{1f}model-relay chain skips non-model host",
     );
 }
 fn assert_docker_hygiene(root: &Path) {
     let rel = "deploy/docker/Dockerfile";
     let dockerfile = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &dockerfile,
         rel,
-        &[
-            "ARG RUST_IMAGE=rust:1.95-bookworm", "&& find /var/lib/apt/lists -mindepth 1 -delete",
-        ],
+        "ARG RUST_IMAGE=rust:1.95-bookworm\u{1f}&& find /var/lib/apt/lists -mindepth 1 -delete",
     );
     assert_absent(
         &dockerfile,
@@ -1517,34 +1485,27 @@ fn assert_docker_hygiene(root: &Path) {
     }
     let rel = "deploy/test-docker-boundary.sh";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "Dockerfile RUST_IMAGE version matches rust-toolchain.toml", ".dockerignore is a regular file", "Dockerfile clears apt lists portably",
-        ],
+        "Dockerfile RUST_IMAGE version matches rust-toolchain.toml\u{1f}.dockerignore is a regular file\u{1f}Dockerfile clears apt lists portably",
     );
 }
 fn assert_checker_fail_closed(root: &Path) {
     let rel = "scripts/check-docs.py";
     let docs = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &docs,
         rel,
-        &[
-            "def verify_sha_lines(manifest: Path, text: str, base_dir: Path, report: Report) -> int:", "markdown = manifest.suffix.lower() == \".md\"", "blocks = [lines]",
-            "malformed checksum line (expected '<64-hex> <path>')", "elif raw_line.strip() and not raw_line.lstrip().startswith(\"#\"):",
-        ],
+        "def verify_sha_lines(manifest: Path, text: str, base_dir: Path, report: Report) -> int:\u{1f}markdown = manifest.suffix.lower() == \".md\"\u{1f}blocks = [lines]\u{1f}malformed checksum line (expected '<64-hex> <path>')\u{1f}elif raw_line.strip() and not raw_line.lstrip().startswith(\"#\"):",
     );
     assert_absent(&docs, rel, &["if not match: continue"]);
     let rel = "scripts/check-cairn-wiring.py";
     let cairn = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &cairn,
         rel,
-        &[
-            "if not isinstance(want_go, str) or re.fullmatch(r\"[0-9a-f]{64}\", want_go) is None:", "f\"{stem}: proof missing a 64-hex go_sha256 for sibling ../spawn-node/{go_sibling} (sibling repo exists at {sibling_node})\"",
-        ],
+        "if not isinstance(want_go, str) or re.fullmatch(r\"[0-9a-f]{64}\", want_go) is None:\u{1f}f\"{stem}: proof missing a 64-hex go_sha256 for sibling ../spawn-node/{go_sibling} (sibling repo exists at {sibling_node})\"",
     );
     assert_absent(
         &cairn,
@@ -1553,12 +1514,10 @@ fn assert_checker_fail_closed(root: &Path) {
     );
     let rel = "scripts/pg-url.sh";
     let pg_url = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &pg_url,
         rel,
-        &[
-            "case $- in *f*) pg_url_had_f=1 ;; *) pg_url_had_f=0; set -f ;; esac", "[ \"$pg_url_had_f\" = 1 ] || set +f",
-        ],
+        "case $- in *f*) pg_url_had_f=1 ;; *) pg_url_had_f=0; set -f ;; esac\u{1f}[ \"$pg_url_had_f\" = 1 ] || set +f",
     );
     let disable = offset_of(&pg_url, "pg_url_had_f=0; set -f ;;", "pg-url disable glob");
     let restore = offset_of(
@@ -1569,79 +1528,72 @@ fn assert_checker_fail_closed(root: &Path) {
     assert!(disable < restore, "pg-url must restore caller glob option");
     let rel = "scripts/test-check-docs.sh";
     let tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &tests,
         rel,
-        &[
-            "T48 malformed line in README checksum block", "T49 malformed line in .sha256 manifest", "malformed checksum line",
-        ],
+        "T48 malformed line in README checksum block\u{1f}T49 malformed line in .sha256 manifest\u{1f}malformed checksum line",
     );
     let rel = "scripts/test-pg-url.sh";
     let pg_tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &pg_tests,
         rel,
-        &[
-            "query glob characters are not pathname-expanded", "dbname=spawn_*",
-        ],
+        "query glob characters are not pathname-expanded\u{1f}dbname=spawn_*",
     );
 }
 fn assert_code_health_backup_upgrade(root: &Path) {
     let rel = "scripts/check-code-health.py";
     let health = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &health,
         rel,
-        &[
-            "WATCH_EXT = (\".rs\", \".sql\", \".sh\", \".bash\", \".py\", \".ts\", \".tsx\")", "SHELL_COMMENT_RE = re.compile(", "code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in \"'\\\"\" else \"\", raw)",
-            "(\"shell-rm-rf-unsafe\", re.compile(", "--recursive", "RUST_CFG_ATTR = re.compile(r\"#!?\\[\\s*cfg_attr\\s*\\(([^\\]]*)\\]\")",
-            "RUST_NESTED_ATTR = re.compile(r\"\\b(?:allow|expect)\\s*\\(([^)]*)\\)\")", "bodies.extend(n.group(1) for n in RUST_NESTED_ATTR.finditer(m.group(1)))", "if p.endswith((\".sh\", \".bash\")):",
-        ],
+        "WATCH_EXT = (\".rs\", \".sql\", \".sh\", \".bash\", \".py\", \".ts\", \".tsx\")\u{1f}SHELL_COMMENT_RE = re.compile(\u{1f}code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in \"'\\\"\" else \"\", raw)\u{1f}(\"shell-rm-rf-unsafe\", re.compile(\u{1f}--recursive",
     );
-    assert_absent(
+    assert_contains_packed(
         &health,
         rel,
-        &[
-            "re.sub(r\"(?:^|[\\s;|&])#.*\", \"\", raw)", "if p.endswith(\".sh\"):",
-        ],
+        "RUST_CFG_ATTR = re.compile(r\"#!?\\[\\s*cfg_attr\\s*\\(([^\\]]*)\\]\")\u{1f}RUST_NESTED_ATTR = re.compile(r\"\\b(?:allow|expect)\\s*\\(([^)]*)\\)\")\u{1f}bodies.extend(n.group(1) for n in RUST_NESTED_ATTR.finditer(m.group(1)))\u{1f}if p.endswith((\".sh\", \".bash\")):",
+    );
+    assert_absent_packed(
+        &health,
+        rel,
+        "re.sub(r\"(?:^|[\\s;|&])#.*\", \"\", raw)\u{1f}if p.endswith(\".sh\"):",
     );
     let rel = "scripts/test-check-code-health.sh";
     let health_tests = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &health_tests,
         rel,
-        &[
-            "# 4b. Quote-aware comments, broadened rm -R / --recursive --force, and .bash scanning", "rm --recursive --force /tmp/z", "cfg_attr(not(test), allow(dead_code))",
-            "cfg_attr(feature = \"x\", expect(clippy::too_many_lines))", "run_chg chg_deploy deploy/ok.sh",
-        ],
+        "# 4b. Quote-aware comments, broadened rm -R / --recursive --force, and .bash scanning\u{1f}rm --recursive --force /tmp/z\u{1f}cfg_attr(not(test), allow(dead_code))\u{1f}cfg_attr(feature = \"x\", expect(clippy::too_many_lines))\u{1f}run_chg chg_deploy deploy/ok.sh",
     );
     let rel = "scripts/check-changed.sh";
     let changed = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &changed,
         rel,
-        &[
-            "deploy/*.sh|scripts/*.sh|scripts/*/*.sh|scripts/*/*/*.sh|rsi/scenarios/*.sh) [ -f \"$f\" ] && SH_FILES+=(\"$f\") ;;", "[ \"$DRY_RUN\" -eq 1 ] || export SHELLCHECK_OPTS=\"${SHELLCHECK_OPTS:+$SHELLCHECK_OPTS }-S error\"",
-        ],
+        "deploy/*.sh|scripts/*.sh|scripts/*/*.sh|scripts/*/*/*.sh|rsi/scenarios/*.sh) [ -f \"$f\" ] && SH_FILES+=(\"$f\") ;;\u{1f}[ \"$DRY_RUN\" -eq 1 ] || export SHELLCHECK_OPTS=\"${SHELLCHECK_OPTS:+$SHELLCHECK_OPTS }-S error\"",
     );
     let rel = "crates/spawn-cli/src/backup.rs";
     let backup = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &backup,
         rel,
-        &[
-            "#[cfg(unix)] fn mode_of(meta: &fs::Metadata) -> u32 { use std::os::unix::fs::MetadataExt; meta.mode() & 0o777 }", "fn private_file(path: &Path, what: &str) -> Result<File, String> {", "OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,",
-            "File::from(fd)", "let meta = file .metadata() .map_err(|e| format!(\"{what} {}: {e}\", path.display()))?;", "let mode = mode_of(&meta); ensure_ok(matches!(mode, 0o400 | 0o600), || {",
-            "let mut opened = private_file(&f, \"the R2 environment\")?;", "opened .read_to_string(&mut txt) .map_err(|e| format!(\"the R2 environment {}: {e}\", f.display()))?;", "drop(private_file(&key.file, \"the backup key\")?);",
-            "fn private_files_reject_symlinks_and_broad_modes() {", "write_mode(&secret, \"x\", 0o700);", "assert!(private_file(&link, \"the secret\").is_err());",
-        ],
+        "#[cfg(unix)] fn mode_of(meta: &fs::Metadata) -> u32 { use std::os::unix::fs::MetadataExt; meta.mode() & 0o777 }\u{1f}fn private_file(path: &Path, what: &str) -> Result<File, String> {\u{1f}OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,\u{1f}File::from(fd)\u{1f}let meta = file .metadata() .map_err(|e| format!(\"{what} {}: {e}\", path.display()))?;",
     );
-    assert_absent(
+    assert_contains_packed(
         &backup,
         rel,
-        &[
-            "fn mode_of(path: &Path) -> Option<u32>", "fs::read_to_string(&f)",
-        ],
+        "let mode = mode_of(&meta); ensure_ok(matches!(mode, 0o400 | 0o600), || {\u{1f}let mut opened = private_file(&f, \"the R2 environment\")?;\u{1f}opened .read_to_string(&mut txt) .map_err(|e| format!(\"the R2 environment {}: {e}\", f.display()))?;\u{1f}drop(private_file(&key.file, \"the backup key\")?);\u{1f}fn private_files_reject_symlinks_and_broad_modes() {",
+    );
+    assert_contains_packed(
+        &backup,
+        rel,
+        "write_mode(&secret, \"x\", 0o700);\u{1f}assert!(private_file(&link, \"the secret\").is_err());",
+    );
+    assert_absent_packed(
+        &backup,
+        rel,
+        "fn mode_of(path: &Path) -> Option<u32>\u{1f}fs::read_to_string(&f)",
     );
     let rel = "crates/spawn-cli/src/backup/store.rs";
     let store = read_normalized(root, rel);
@@ -1652,12 +1604,10 @@ fn assert_code_health_backup_upgrade(root: &Path) {
     );
     let rel = "crates/spawn-cli/src/ops/upgrade.rs";
     let upgrade = read_normalized(root, rel);
-    assert_contains(
+    assert_contains_packed(
         &upgrade,
         rel,
-        &[
-            "pub(crate) fn stage_release_download(", "pub(crate) fn publish_staged_release(rsi: &Path, tag: &str, stage: &Path) -> Result<(), String> {",
-        ],
+        "pub(crate) fn stage_release_download(\u{1f}pub(crate) fn publish_staged_release(rsi: &Path, tag: &str, stage: &Path) -> Result<(), String> {",
     );
     assert_absent(&upgrade, rel, &["pub(crate) fn download_release("]);
     let rel = "crates/spawn-cli/src/ops/upgrade_tests.rs";
@@ -1665,9 +1615,7 @@ fn assert_code_health_backup_upgrade(root: &Path) {
     assert_contains(
         &upgrade_tests,
         rel,
-        &[
-            "fn download_release_verifies_sha256_for_x86_and_aarch64() {",
-        ],
+        &["fn download_release_verifies_sha256_for_x86_and_aarch64() {"],
     );
     assert_absent(
         &upgrade_tests,
@@ -1813,12 +1761,10 @@ fn gateway_raw_session_refusal_contract() {
     assert_gateway_raw_session(&root);
     let rel = "crates/spawn-node-gateway/src/raw_sessions.rs";
     let raw = read_normalized(&root, rel);
-    assert_contains(
+    assert_contains_packed(
         &raw,
         rel,
-        &[
-            "if meta.recipient_key_id != expected_key_id { return Err(BAD); }", "if dest.exists() { let _ = fs::remove_file(tmp_path); return Ok(false); }", "fn persist_local_immutable(root: &Path, object_key: &str, tmp_path: &Path) -> Result<bool, String> {",
-        ],
+        "if meta.recipient_key_id != expected_key_id { return Err(BAD); }\u{1f}if dest.exists() { let _ = fs::remove_file(tmp_path); return Ok(false); }\u{1f}fn persist_local_immutable(root: &Path, object_key: &str, tmp_path: &Path) -> Result<bool, String> {",
     );
     let key = offset_of(
         &raw,
