@@ -664,7 +664,7 @@ fn is_zero_cash_rejects_unpriced_and_accepts_zero_opp_sub() {
         BillingSpec::PayPerUse {
             per_pass_cash_micro_usd: Some(500_000),
         },
-        emp.clone(),
+        emp,
     );
     let unpriced = with_evidence(
         sample_candidate(
@@ -675,7 +675,7 @@ fn is_zero_cash_rejects_unpriced_and_accepts_zero_opp_sub() {
         BillingSpec::PayPerUse {
             per_pass_cash_micro_usd: None,
         },
-        emp.clone(),
+        emp,
     );
     let zero_sub = with_evidence(
         sample_candidate(
@@ -733,4 +733,164 @@ fn is_zero_cash_rejects_unpriced_and_accepts_zero_opp_sub() {
         .cost
         .effect_loss;
     assert_eq!(paid_with_unlim - base_paid, 350_000);
+}
+
+#[test]
+fn peer_evidence_accumulator_matches_batch_aggregation() {
+    let obs = vec![
+        PeerTaskObservation {
+            preset_id: "p-a".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::FirstPass {},
+            queue_secs: 30,
+            prep_secs: 15,
+            exec_secs: 200,
+            verify_secs: 40,
+        },
+        PeerTaskObservation {
+            preset_id: "p-a".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::QualityRework {
+                rework_rounds: 2,
+                rework_secs: 120,
+            },
+            queue_secs: 10,
+            prep_secs: 15,
+            exec_secs: 90,
+            verify_secs: 60,
+        },
+        PeerTaskObservation {
+            preset_id: "p-a".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::Timeout { exec_secs: 480 },
+            queue_secs: 50,
+            prep_secs: 15,
+            exec_secs: 300,
+            verify_secs: 25,
+        },
+        PeerTaskObservation {
+            preset_id: "p-a".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::InfraFault {
+                bucket: crate::grading::FrictionBucket::ControllerHostFault {},
+            },
+            queue_secs: 99,
+            prep_secs: 99,
+            exec_secs: 99,
+            verify_secs: 99,
+        },
+        PeerTaskObservation {
+            preset_id: "p-a".into(),
+            difficulty: TaskDifficulty::L2,
+            outcome: PeerOutcome::FirstPass {},
+            queue_secs: 5,
+            prep_secs: 15,
+            exec_secs: 140,
+            verify_secs: 30,
+        },
+        PeerTaskObservation {
+            preset_id: "p-b".into(),
+            difficulty: TaskDifficulty::L1,
+            outcome: PeerOutcome::Timeout { exec_secs: 150 },
+            queue_secs: 0,
+            prep_secs: 10,
+            exec_secs: 220,
+            verify_secs: 20,
+        },
+    ];
+    let mut acc = PeerEvidenceAccumulator::default();
+    for item in &obs {
+        acc.push(item);
+    }
+    let expected = aggregate_peer_evidence(&obs);
+    for ((preset, diff), stats) in &expected {
+        assert_eq!(acc.stats(preset, *diff), Some(*stats));
+    }
+    assert_eq!(acc.stats("missing", TaskDifficulty::L2), None);
+    assert_eq!(acc.into_stats_map(), expected);
+}
+
+#[test]
+fn select_resource_winner_matches_select_resource_across_policies() {
+    let free = BillingSpec::PayPerUse {
+        per_pass_cash_micro_usd: Some(0),
+    };
+    let fast = with_evidence(
+        sample_candidate(
+            sample_preset("p-fast", "agy", "fast", SkillGrade::L2),
+            "n1",
+            vec!["fast"],
+        ),
+        free.clone(),
+        stats_mix("p-fast", TaskDifficulty::L2, 8, 2, 10, 90, 20),
+    );
+    let solid = with_evidence(
+        sample_candidate(
+            sample_preset("p-solid", "claude", "solid", SkillGrade::L3),
+            "n2",
+            vec!["solid"],
+        ),
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(120_000),
+        },
+        stats_mix("p-solid", TaskDifficulty::L2, 10, 0, 20, 180, 30),
+    );
+    let sub = with_evidence(
+        sample_candidate(
+            sample_preset("p-sub", "codex", "sub", SkillGrade::L2),
+            "n1",
+            vec!["sub"],
+        ),
+        BillingSpec::Subscription {
+            pool_id: "pool-1".into(),
+            unit_cost_units: 1,
+            base_opportunity_micro_usd: 50_000,
+        },
+        stats_mix("p-sub", TaskDifficulty::L2, 9, 1, 15, 150, 25),
+    );
+    let pools = vec![SharedQuotaPool {
+        pool_id: "pool-1".into(),
+        snapshot: QuotaSnapshotInput::Observed {
+            remaining_units: 50,
+            total_units: 100,
+            reserved_units: 0,
+            observed_at_ms: 1_000,
+            resets_at_ms: None,
+        },
+        cooling_until_ms: None,
+    }];
+    for policy in RoutingPolicy::ALL {
+        let req = ResourceRoutingRequest {
+            difficulty: TaskDifficulty::L2,
+            policy,
+            ..ResourceRoutingRequest::default()
+        };
+        let full = select_resource(
+            &req,
+            &[fast.clone(), solid.clone(), sub.clone()],
+            &pools,
+            1_000,
+        );
+        let winner = select_resource_winner(
+            &req,
+            &[fast.clone(), solid.clone(), sub.clone()],
+            &pools,
+            1_000,
+        );
+        assert_eq!(winner, full.selected.map(|s| s.summary));
+    }
+    let impossible = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L3,
+        policy: RoutingPolicy::Auto,
+        required_capabilities: vec!["nonexistent".into()],
+        ..ResourceRoutingRequest::default()
+    };
+    assert_eq!(
+        select_resource_winner(&impossible, &[fast, solid, sub], &pools, 1_000),
+        None
+    );
+    assert_eq!(
+        select_resource_winner(&impossible, &[], &pools, 1_000),
+        None
+    );
 }

@@ -620,7 +620,7 @@ pub struct PeerTaskObservation {
 }
 
 /// Aggregated peer-task statistics for one `(preset_id, difficulty)` slice.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerTaskStats {
     /// Judged peer tasks (`FirstPass` + `QualityRework`; infra faults strictly excluded).
     pub judged_samples: u32,
@@ -671,87 +671,114 @@ impl PeerTaskStats {
     }
 }
 
-/// Aggregate raw peer-task observations into [`PeerTaskStats`] per `(preset_id, difficulty)`.
-pub fn aggregate_peer_evidence(
-    observations: &[PeerTaskObservation],
-) -> BTreeMap<(String, TaskDifficulty), PeerTaskStats> {
-    #[derive(Default)]
-    struct Acc {
-        judged: u32,
-        first_pass: u32,
-        timeouts: u32,
-        infra: u32,
-        rework_rounds: u64,
-        queue_samples: Vec<u64>,
-        prep_samples: Vec<u64>,
-        exec_samples: Vec<u64>,
-        verify_samples: Vec<u64>,
-        rework_samples: Vec<u64>,
-    }
+#[derive(Default)]
+struct PeerAcc {
+    stats: PeerTaskStats,
+    rework_rounds: u64,
+    queue_samples: Vec<u64>,
+    prep_samples: Vec<u64>,
+    exec_samples: Vec<u64>,
+    verify_samples: Vec<u64>,
+    rework_samples: Vec<u64>,
+}
 
-    fn pct(samples: &mut [u64], p: usize) -> u64 {
-        if samples.is_empty() {
-            return 0;
-        }
-        samples.sort_unstable();
-        samples[(samples.len() * p).div_ceil(100).saturating_sub(1)]
-    }
+fn insert_sorted(v: &mut Vec<u64>, x: u64) {
+    v.insert(v.partition_point(|&e| e <= x), x);
+}
 
-    let mut map: BTreeMap<(String, TaskDifficulty), Acc> = BTreeMap::new();
-    for obs in observations {
-        let entry = map
-            .entry((obs.preset_id.clone(), obs.difficulty))
-            .or_default();
+fn sorted_pct(v: &[u64], p: usize) -> u64 {
+    if v.is_empty() {
+        0
+    } else {
+        v[(v.len() * p).div_ceil(100).saturating_sub(1)]
+    }
+}
+
+impl PeerAcc {
+    fn push(&mut self, obs: &PeerTaskObservation) {
         let mut exec_obs = obs.exec_secs;
         match obs.outcome {
             PeerOutcome::InfraFault { .. } => {
-                entry.infra = entry.infra.saturating_add(1);
-                continue;
+                self.stats.infra_fault_samples = self.stats.infra_fault_samples.saturating_add(1);
+                return;
             }
             PeerOutcome::FirstPass {} => {
-                entry.first_pass = entry.first_pass.saturating_add(1);
+                self.stats.first_pass_samples = self.stats.first_pass_samples.saturating_add(1);
             }
             PeerOutcome::QualityRework {
                 rework_rounds,
                 rework_secs,
             } => {
-                entry.rework_rounds = entry
+                self.rework_rounds = self
                     .rework_rounds
                     .saturating_add(u64::from(rework_rounds.max(1)));
-                entry.rework_samples.push(rework_secs);
+                insert_sorted(&mut self.rework_samples, rework_secs);
             }
             PeerOutcome::Timeout { exec_secs } => {
-                entry.timeouts = entry.timeouts.saturating_add(1);
-                entry.rework_rounds = entry.rework_rounds.saturating_add(1);
+                self.stats.timeout_samples = self.stats.timeout_samples.saturating_add(1);
+                self.rework_rounds = self.rework_rounds.saturating_add(1);
                 exec_obs = exec_obs.max(exec_secs);
-                entry.rework_samples.push(exec_obs);
+                insert_sorted(&mut self.rework_samples, exec_obs);
             }
         }
-        entry.judged = entry.judged.saturating_add(1);
-        entry.queue_samples.push(obs.queue_secs);
-        entry.prep_samples.push(obs.prep_secs);
-        entry.exec_samples.push(exec_obs);
-        entry.verify_samples.push(obs.verify_secs);
+        self.stats.judged_samples = self.stats.judged_samples.saturating_add(1);
+        self.stats.total_rework_rounds = self.rework_rounds;
+        insert_sorted(&mut self.queue_samples, obs.queue_secs);
+        insert_sorted(&mut self.prep_samples, obs.prep_secs);
+        insert_sorted(&mut self.exec_samples, exec_obs);
+        insert_sorted(&mut self.verify_samples, obs.verify_secs);
+        self.stats.avg_queue_secs = sorted_pct(&self.queue_samples, 50);
+        self.stats.avg_prep_secs = sorted_pct(&self.prep_samples, 50);
+        self.stats.avg_exec_secs = sorted_pct(&self.exec_samples, 50);
+        self.stats.p80_exec_secs = sorted_pct(&self.exec_samples, 80);
+        self.stats.avg_verify_secs = sorted_pct(&self.verify_samples, 50);
+        self.stats.avg_rework_secs_when_reworked = sorted_pct(&self.rework_samples, 50);
+    }
+}
+
+/// Incremental aggregator maintaining sorted timing distributions per `(preset_id, difficulty)`.
+#[derive(Default)]
+pub struct PeerEvidenceAccumulator {
+    buckets: BTreeMap<String, BTreeMap<TaskDifficulty, PeerAcc>>,
+}
+
+impl PeerEvidenceAccumulator {
+    /// Fold one observation into its `(preset_id, difficulty)` bucket.
+    pub fn push(&mut self, obs: &PeerTaskObservation) {
+        self.buckets
+            .entry(obs.preset_id.clone())
+            .or_default()
+            .entry(obs.difficulty)
+            .or_default()
+            .push(obs);
     }
 
-    map.into_iter()
-        .map(|(key, mut acc)| {
-            let stats = PeerTaskStats {
-                judged_samples: acc.judged,
-                first_pass_samples: acc.first_pass,
-                timeout_samples: acc.timeouts,
-                infra_fault_samples: acc.infra,
-                total_rework_rounds: acc.rework_rounds,
-                avg_queue_secs: pct(&mut acc.queue_samples, 50),
-                avg_prep_secs: pct(&mut acc.prep_samples, 50),
-                avg_exec_secs: pct(&mut acc.exec_samples, 50),
-                p80_exec_secs: pct(&mut acc.exec_samples, 80),
-                avg_verify_secs: pct(&mut acc.verify_samples, 50),
-                avg_rework_secs_when_reworked: pct(&mut acc.rework_samples, 50),
-            };
-            (key, stats)
-        })
-        .collect()
+    /// Return aggregated stats for `(preset_id, difficulty)` without allocating.
+    pub fn stats(&self, preset_id: &str, difficulty: TaskDifficulty) -> Option<PeerTaskStats> {
+        self.buckets
+            .get(preset_id)?
+            .get(&difficulty)
+            .map(|b| b.stats)
+    }
+
+    /// Consume into a flat `(preset_id, difficulty)` stats map.
+    pub fn into_stats_map(self) -> BTreeMap<(String, TaskDifficulty), PeerTaskStats> {
+        self.buckets
+            .into_iter()
+            .flat_map(|(id, m)| m.into_iter().map(move |(d, b)| ((id.clone(), d), b.stats)))
+            .collect()
+    }
+}
+
+/// Aggregate raw peer-task observations into [`PeerTaskStats`] per `(preset_id, difficulty)`.
+pub fn aggregate_peer_evidence(
+    observations: &[PeerTaskObservation],
+) -> BTreeMap<(String, TaskDifficulty), PeerTaskStats> {
+    let mut acc = PeerEvidenceAccumulator::default();
+    for obs in observations {
+        acc.push(obs);
+    }
+    acc.into_stats_map()
 }
 
 /// One execution resource candidate (graded preset + node + billing + capabilities + peer evidence).
@@ -1202,6 +1229,59 @@ impl EvaluatedCandidate<'_> {
     }
 }
 
+fn rank_eligible<'a>(
+    req: &ResourceRoutingRequest,
+    mut eligible: Vec<EvaluatedCandidate<'a>>,
+    routed: TaskDifficulty,
+) -> (Vec<EvaluatedCandidate<'a>>, EvidenceMode, bool) {
+    let max = eligible
+        .iter()
+        .map(|e| e.candidate.peer_evidence.judged_samples)
+        .max()
+        .unwrap_or(0);
+    let mode = if max >= MIN_EVIDENCE_SAMPLES {
+        EvidenceMode::EmpiricalPeerEvidence {}
+    } else {
+        EvidenceMode::TrustedGradingFallback {
+            min_samples: MIN_EVIDENCE_SAMPLES,
+            max_observed_samples: max,
+        }
+    };
+    let cold = matches!(mode, EvidenceMode::TrustedGradingFallback { .. });
+    apply_global_effect_loss(req, routed, &mut eligible);
+    eligible.sort_by(|a, b| compare_candidates(req.policy, cold, a, b));
+    (eligible, mode, cold)
+}
+
+/// Fast-path winner selection skipping rejected/alternative explanation strings.
+pub(crate) fn select_resource_winner(
+    request: &ResourceRoutingRequest,
+    candidates: &[ResourceCandidate],
+    pools: &[SharedQuotaPool],
+    now_ms: i64,
+) -> Option<CandidateSummary> {
+    let routed = request.difficulty.for_rework(request.quality_rejections);
+    let pool_map = pools
+        .iter()
+        .map(|p| {
+            (
+                p.pool_id.as_str(),
+                p.resolve(now_ms, request.quota_ttl_secs),
+            )
+        })
+        .collect();
+    let eligible: Vec<_> = candidates
+        .iter()
+        .filter_map(|c| {
+            evaluate_candidate(request, c, &pool_map, routed.required_grade(), now_ms).ok()
+        })
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    Some(rank_eligible(request, eligible, routed).0[0].to_summary())
+}
+
 /// Deterministically hard-filter, estimate, rank, and explain execution
 pub fn select_resource(
     request: &ResourceRoutingRequest,
@@ -1211,12 +1291,12 @@ pub fn select_resource(
 ) -> ResourceSelectionDecision {
     let routed_difficulty = request.difficulty.for_rework(request.quality_rejections);
     let required_grade = routed_difficulty.required_grade();
-    let pool_map: BTreeMap<&str, QuotaFreshness> = pools
+    let pool_map = pools
         .iter()
-        .map(|pool| {
+        .map(|p| {
             (
-                pool.pool_id.as_str(),
-                pool.resolve(now_ms, request.quota_ttl_secs),
+                p.pool_id.as_str(),
+                p.resolve(now_ms, request.quota_ttl_secs),
             )
         })
         .collect();
@@ -1251,22 +1331,7 @@ pub fn select_resource(
         );
     }
 
-    let max_observed = eligible
-        .iter()
-        .map(|e| e.candidate.peer_evidence.judged_samples)
-        .max()
-        .unwrap_or(0);
-    let evidence_mode = if max_observed >= MIN_EVIDENCE_SAMPLES {
-        EvidenceMode::EmpiricalPeerEvidence {}
-    } else {
-        EvidenceMode::TrustedGradingFallback {
-            min_samples: MIN_EVIDENCE_SAMPLES,
-            max_observed_samples: max_observed,
-        }
-    };
-    let cold_start = matches!(evidence_mode, EvidenceMode::TrustedGradingFallback { .. });
-    apply_global_effect_loss(request, routed_difficulty, &mut eligible);
-    eligible.sort_by(|a, b| compare_candidates(request.policy, cold_start, a, b));
+    let (eligible, evidence_mode, cold_start) = rank_eligible(request, eligible, routed_difficulty);
 
     let winner = &eligible[0];
     let selected = SelectedCandidate {
