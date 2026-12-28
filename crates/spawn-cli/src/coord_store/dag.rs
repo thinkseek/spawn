@@ -1,282 +1,14 @@
-//! Live coordination DAG adapters shared across `deliver`, `coord_view`, `serve`,
-//! `integrate`, and `coord_cli`.
+//! Direct Cargo workspace crate dependency BFS shared by `integrate` and `preflight`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use serde::Serialize;
-use spawn_core::coord::dag::{
-    DAG_SCHEMA_VERSION, DagBudget, DagLeaseKind, DagLeaseSpec, DagPlan, MAX_DAG_DEPTH,
-    MAX_DAG_FANOUT, MAX_DAG_NODES, MAX_DAG_REWORK, NodeKind, NodeSpec, analyze_critical_path,
-    audit_leases, impacted_by_paths, plan_waves,
-};
-use spawn_core::coord::{FileLockLease, LeaseMode, RepoPath, leases_conflict};
-use spawn_core::id::CommitId;
+use spawn_core::coord::RepoPath;
 use spawn_host::agent_files::read_regular;
 use spawn_host::tree_path::TreePath;
 
-const MAX_VIEW_DAG_TASKS: usize = 240;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-
-pub(crate) struct WaveCandidate<'a> {
-    pub(crate) id: i64,
-    pub(crate) source: &'a str,
-    pub(crate) leases: &'a [FileLockLease],
-    pub(crate) in_flight: bool,
-    pub(crate) candidate_assigned: bool,
-}
-
-fn synthetic_commit() -> CommitId {
-    CommitId::new("0000000000000000000000000000000000000000").expect("valid synthetic commit")
-}
-
-fn task_node_id(id: i64) -> String {
-    if id >= 0 {
-        format!("task-{id:019}")
-    } else {
-        format!("task-neg-{:019}", id.unsigned_abs())
-    }
-}
-
-fn any_lease_conflict(left: &[FileLockLease], right: &[FileLockLease]) -> bool {
-    left.iter()
-        .any(|l| right.iter().any(|r| leases_conflict(l, r)))
-}
-
-fn greedy_wave_ready(candidates: &[&WaveCandidate<'_>]) -> Vec<i64> {
-    let mut chosen: Vec<&WaveCandidate<'_>> = Vec::new();
-    for &cand in candidates {
-        if !chosen
-            .iter()
-            .any(|r| any_lease_conflict(cand.leases, r.leases))
-        {
-            chosen.push(cand);
-        }
-    }
-    chosen.into_iter().map(|c| c.id).collect()
-}
-
-fn sharded_plan(
-    plan_id: &str,
-    root_id: &str,
-    root_base: CommitId,
-    children: Vec<NodeSpec>,
-) -> DagPlan {
-    let mut nodes = vec![NodeSpec {
-        id: root_id.to_owned(),
-        parent: None,
-        layer: 0,
-        kind: NodeKind::ContractRoot,
-        depends_on: Vec::new(),
-        leases: Vec::new(),
-        base_commit: root_base.clone(),
-    }];
-    if children.len() <= MAX_DAG_FANOUT {
-        for mut child in children {
-            child.parent = Some(root_id.to_owned());
-            child.layer = 1;
-            nodes.push(child);
-        }
-    } else {
-        for (idx, chunk) in children.chunks(MAX_DAG_FANOUT).enumerate() {
-            let shard_id = format!("shard-{idx:03}");
-            nodes.push(NodeSpec {
-                id: shard_id.clone(),
-                parent: Some(root_id.to_owned()),
-                layer: 1,
-                kind: NodeKind::DomainCore,
-                depends_on: Vec::new(),
-                leases: Vec::new(),
-                base_commit: root_base.clone(),
-            });
-            for child in chunk {
-                let mut placed = child.clone();
-                placed.parent = Some(shard_id.clone());
-                placed.layer = 2;
-                nodes.push(placed);
-            }
-        }
-    }
-    DagPlan {
-        schema_version: DAG_SCHEMA_VERSION.to_owned(),
-        plan_id: plan_id.to_owned(),
-        root_base,
-        budget: DagBudget {
-            max_depth: MAX_DAG_DEPTH,
-            max_fanout: MAX_DAG_FANOUT,
-            max_nodes: MAX_DAG_NODES,
-            max_rework: MAX_DAG_REWORK,
-        },
-        nodes,
-    }
-}
-
-pub(crate) fn wave_ready_assigned(items: &[WaveCandidate<'_>]) -> BTreeSet<i64> {
-    let mut by_source: BTreeMap<&str, Vec<&WaveCandidate<'_>>> = BTreeMap::new();
-    for item in items {
-        by_source.entry(item.source).or_default().push(item);
-    }
-    let mut ready = BTreeSet::new();
-    for group in by_source.into_values() {
-        let active: Vec<_> = group.iter().copied().filter(|i| i.in_flight).collect();
-        let mut waiting: Vec<_> = group
-            .iter()
-            .copied()
-            .filter(|i| {
-                i.candidate_assigned
-                    && !active
-                        .iter()
-                        .any(|r| any_lease_conflict(i.leases, r.leases))
-            })
-            .collect();
-        waiting.sort_by_key(|i| i.id);
-        waiting.dedup_by_key(|i| i.id);
-        ready.extend(greedy_wave_ready(&waiting));
-    }
-    ready
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ViewDagTask {
-    pub(crate) id: i64,
-    pub(crate) predecessor: Option<i64>,
-    pub(crate) dependencies: Vec<i64>,
-    pub(crate) leases: Vec<DagLeaseSpec>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct LiveDagProjection {
-    pub(crate) node_count: usize,
-    pub(crate) truncated_tasks: usize,
-    pub(crate) wave_count: usize,
-    pub(crate) max_wave_width: usize,
-    pub(crate) critical_path_len: usize,
-    pub(crate) critical_path_tasks: Vec<i64>,
-    pub(crate) waves: Vec<Vec<i64>>,
-    pub(crate) lease_conflicts: Vec<(i64, i64)>,
-}
-
-fn reaches(from: i64, target: i64, edges: &BTreeMap<i64, BTreeSet<i64>>) -> bool {
-    let (mut seen, mut queue) = (BTreeSet::new(), VecDeque::from([from]));
-    while let Some(cur) = queue.pop_front() {
-        if cur == target {
-            return true;
-        }
-        if seen.insert(cur)
-            && let Some(nexts) = edges.get(&cur)
-        {
-            queue.extend(nexts.iter().copied().filter(|n| !seen.contains(n)));
-        }
-    }
-    false
-}
-
-fn build_view_waits(
-    sorted: &[&ViewDagTask],
-    included: &BTreeSet<i64>,
-) -> BTreeMap<i64, BTreeSet<i64>> {
-    let mut waits_on: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
-    for &task in sorted {
-        let raw_deps: BTreeSet<i64> = task
-            .predecessor
-            .into_iter()
-            .chain(task.dependencies.iter().copied())
-            .filter(|&d| d != task.id && included.contains(&d))
-            .collect();
-        for dep in raw_deps {
-            if !reaches(dep, task.id, &waits_on) {
-                waits_on.entry(task.id).or_default().insert(dep);
-            }
-        }
-    }
-    waits_on
-}
-
-pub(crate) fn project_view_dag(tasks: &[ViewDagTask]) -> Option<LiveDagProjection> {
-    if tasks.is_empty() {
-        return None;
-    }
-    let mut sorted: Vec<&ViewDagTask> = tasks.iter().collect();
-    sorted.sort_by_key(|t| t.id);
-    sorted.dedup_by_key(|t| t.id);
-    let truncated_tasks = sorted.len().saturating_sub(MAX_VIEW_DAG_TASKS);
-    sorted.truncate(MAX_VIEW_DAG_TASKS);
-    let included: BTreeSet<i64> = sorted.iter().map(|t| t.id).collect();
-    let waits_on = build_view_waits(&sorted, &included);
-
-    let root_base = synthetic_commit();
-    let mut id_map = BTreeMap::new();
-    let task_nodes: Vec<NodeSpec> = sorted
-        .iter()
-        .map(|&task| {
-            let node_id = task_node_id(task.id);
-            id_map.insert(node_id.clone(), task.id);
-            let depends_on = waits_on
-                .get(&task.id)
-                .map(|ds| ds.iter().map(|&d| task_node_id(d)).collect())
-                .unwrap_or_default();
-            let leases = task
-                .leases
-                .iter()
-                .filter(|s| s.to_file_lock_lease().is_ok())
-                .cloned()
-                .collect();
-            NodeSpec {
-                id: node_id,
-                parent: None,
-                layer: 1,
-                kind: NodeKind::LeafUnit,
-                depends_on,
-                leases,
-                base_commit: root_base.clone(),
-            }
-        })
-        .collect();
-    let plan = sharded_plan("coordinator-view", "view-root", root_base, task_nodes);
-    let (schedule, crit, audit) = (
-        plan_waves(&plan).ok()?,
-        analyze_critical_path(&plan).ok()?,
-        audit_leases(&plan).ok()?,
-    );
-    let waves: Vec<Vec<i64>> = schedule
-        .waves
-        .into_iter()
-        .filter_map(|w| {
-            let real: Vec<i64> = w
-                .nodes
-                .iter()
-                .filter_map(|id| id_map.get(id).copied())
-                .collect();
-            (!real.is_empty()).then_some(real)
-        })
-        .collect();
-    let max_wave_width = waves.iter().map(Vec::len).max().unwrap_or(0);
-    let critical_path_tasks: Vec<i64> = crit
-        .bottleneck_path
-        .iter()
-        .filter_map(|id| id_map.get(id).copied())
-        .collect();
-    let mut lease_conflicts: Vec<(i64, i64)> = audit
-        .conflicting_pairs
-        .iter()
-        .filter_map(|(l, r)| {
-            let (a, b) = (id_map.get(l).copied()?, id_map.get(r).copied()?);
-            Some(if a <= b { (a, b) } else { (b, a) })
-        })
-        .collect();
-    lease_conflicts.sort_unstable();
-    lease_conflicts.dedup();
-    Some(LiveDagProjection {
-        node_count: sorted.len(),
-        truncated_tasks,
-        wave_count: waves.len(),
-        max_wave_width,
-        critical_path_len: critical_path_tasks.len(),
-        critical_path_tasks,
-        waves,
-        lease_conflicts,
-    })
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct WorkspaceImpact {
@@ -286,6 +18,13 @@ pub(crate) struct WorkspaceImpact {
     pub(crate) impacted_crates: Vec<String>,
     pub(crate) unaffected_crates: Vec<String>,
     pub(crate) recommended_fast_commands: Vec<String>,
+}
+
+struct ParsedMember {
+    package_name: String,
+    member_rel: String,
+    build_deps: BTreeSet<String>,
+    dev_deps: BTreeSet<String>,
 }
 
 fn read_manifest_from_fs(repo_root: &Path, rel: &str) -> Result<Option<String>, String> {
@@ -322,11 +61,12 @@ fn is_root_wide_path(path: &RepoPath) -> bool {
     ) || raw.starts_with(".cargo/")
 }
 
-struct ParsedMember {
-    package_name: String,
-    member_rel: String,
-    build_deps: BTreeSet<String>,
-    dev_deps: BTreeSet<String>,
+fn dir_covers(dir: &str, path: &RepoPath) -> bool {
+    let raw = path.as_str();
+    raw == dir
+        || raw
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn collect_table_deps(
@@ -420,71 +160,14 @@ where
     Ok((parsed, pkg_names))
 }
 
-fn build_workspace_crate_dag<F>(
-    mut read_manifest: F,
-) -> Result<(DagPlan, BTreeMap<String, BTreeSet<String>>), String>
-where
-    F: FnMut(&str) -> Result<Option<String>, String>,
-{
-    let (parsed, pkg_names) = read_parsed_members(&mut read_manifest)?;
-    let mut dev_dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let root_base = synthetic_commit();
-    let crate_nodes: Vec<NodeSpec> = parsed
-        .into_iter()
-        .map(|m| {
-            let pkg = m.package_name;
-            let depends_on = m
-                .build_deps
-                .into_iter()
-                .filter(|d| *d != pkg && pkg_names.contains(d))
-                .collect();
-            for dev_dep in m.dev_deps {
-                if dev_dep != pkg && pkg_names.contains(&dev_dep) {
-                    dev_dependents
-                        .entry(dev_dep)
-                        .or_default()
-                        .insert(pkg.clone());
-                }
-            }
-            NodeSpec {
-                id: pkg,
-                parent: None,
-                layer: 1,
-                kind: NodeKind::DomainCore,
-                depends_on,
-                leases: vec![DagLeaseSpec {
-                    path: m.member_rel,
-                    kind: DagLeaseKind::Dir,
-                    mode: LeaseMode::Shared,
-                }],
-                base_commit: root_base.clone(),
-            }
-        })
-        .collect();
-    Ok((
-        sharded_plan("workspace-crates", "workspace", root_base, crate_nodes),
-        dev_dependents,
-    ))
-}
-
-fn is_synthetic_workspace_id(id: &str) -> bool {
-    id == "workspace" || id.starts_with("shard-")
-}
-
 pub(crate) fn compute_workspace_impact_with_reader<F>(
-    read_manifest: F,
+    mut read_manifest: F,
     touched: &[RepoPath],
 ) -> Result<WorkspaceImpact, String>
 where
     F: FnMut(&str) -> Result<Option<String>, String>,
 {
-    let (plan, dev_dependents) = build_workspace_crate_dag(read_manifest)?;
-    let all_crates: BTreeSet<String> = plan
-        .nodes
-        .iter()
-        .map(|n| n.id.clone())
-        .filter(|id| !is_synthetic_workspace_id(id))
-        .collect();
+    let (parsed, all_crates) = read_parsed_members(&mut read_manifest)?;
     if touched.iter().any(is_root_wide_path) {
         return Ok(WorkspaceImpact {
             root_wide: true,
@@ -495,17 +178,41 @@ where
             recommended_fast_commands: vec!["cargo test --workspace --locked".to_owned()],
         });
     }
-    let sliced = impacted_by_paths(&plan, touched).map_err(|e| e.to_string())?;
-    let direct_crates: BTreeSet<String> = sliced
-        .origins
-        .into_iter()
-        .filter(|id| !is_synthetic_workspace_id(id))
-        .collect();
-    let mut downstream_crates: BTreeSet<String> = sliced
-        .downstream
-        .into_iter()
-        .filter(|id| !is_synthetic_workspace_id(id))
-        .collect();
+    let mut build_dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut dev_dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut direct_crates = BTreeSet::new();
+    for m in parsed {
+        if touched.iter().any(|p| dir_covers(&m.member_rel, p)) {
+            direct_crates.insert(m.package_name.clone());
+        }
+        for dep in m.build_deps {
+            if dep != m.package_name && all_crates.contains(&dep) {
+                build_dependents
+                    .entry(dep)
+                    .or_default()
+                    .insert(m.package_name.clone());
+            }
+        }
+        for dep in m.dev_deps {
+            if dep != m.package_name && all_crates.contains(&dep) {
+                dev_dependents
+                    .entry(dep)
+                    .or_default()
+                    .insert(m.package_name.clone());
+            }
+        }
+    }
+    let mut downstream_crates = BTreeSet::new();
+    let mut queue: VecDeque<String> = direct_crates.iter().cloned().collect();
+    while let Some(pkg) = queue.pop_front() {
+        if let Some(users) = build_dependents.get(&pkg) {
+            for user in users {
+                if !direct_crates.contains(user) && downstream_crates.insert(user.clone()) {
+                    queue.push_back(user.clone());
+                }
+            }
+        }
+    }
     let affected: Vec<String> = direct_crates.union(&downstream_crates).cloned().collect();
     for pkg in &affected {
         if let Some(users) = dev_dependents.get(pkg) {
@@ -544,78 +251,6 @@ pub(crate) fn compute_workspace_impact(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spawn_core::coord::LeasePath;
-
-    fn dir_lock(path: &str, mode: LeaseMode) -> FileLockLease {
-        FileLockLease {
-            path: LeasePath::Dir(RepoPath::new(path).unwrap()),
-            mode,
-        }
-    }
-
-    #[test]
-    fn wave_ready_and_view_dag_projection_contract() {
-        let (l1, l2, l3) = (
-            [dir_lock("crates/a", LeaseMode::Exclusive)],
-            [dir_lock("crates/a/sub", LeaseMode::Exclusive)],
-            [dir_lock("crates/b", LeaseMode::Exclusive)],
-        );
-        let mk = |id, source, leases, in_flight, candidate_assigned| WaveCandidate {
-            id,
-            source,
-            leases,
-            in_flight,
-            candidate_assigned,
-        };
-        assert_eq!(
-            wave_ready_assigned(&[
-                mk(1, "/repo/a", &l1, false, true),
-                mk(2, "/repo/a", &l2, false, true),
-                mk(3, "/repo/a", &l3, false, true),
-                mk(4, "/repo/other", &l1, false, true),
-            ])
-            .into_iter()
-            .collect::<Vec<_>>(),
-            [1, 3, 4]
-        );
-        assert_eq!(
-            wave_ready_assigned(&[
-                mk(1, "/repo/a", &l1, true, false),
-                mk(2, "/repo/a", &l2, false, true),
-                mk(3, "/repo/a", &l3, false, true),
-            ])
-            .into_iter()
-            .collect::<Vec<_>>(),
-            [3]
-        );
-        let shared = [dir_lock("docs", LeaseMode::Shared)];
-        let many: Vec<_> = (1..=70)
-            .map(|id| mk(id, "/repo/a", &shared, false, true))
-            .collect();
-        assert_eq!(wave_ready_assigned(&many).len(), 70);
-
-        let mut forward: Vec<ViewDagTask> = (1..=200)
-            .map(|id| ViewDagTask {
-                id,
-                predecessor: (id % 25 == 0).then_some(id - 10),
-                dependencies: (id % 6 == 0).then_some(id - 1).into_iter().collect(),
-                leases: vec![DagLeaseSpec {
-                    path: format!("crates/area_{id}"),
-                    kind: DagLeaseKind::Dir,
-                    mode: LeaseMode::Exclusive,
-                }],
-            })
-            .collect();
-        let first = project_view_dag(&forward).unwrap();
-        forward.reverse();
-        assert_eq!(first, project_view_dag(&forward).unwrap());
-        assert_eq!((first.node_count, first.truncated_tasks), (200, 0));
-        assert!(
-            first.wave_count >= 2
-                && first.critical_path_len >= 2
-                && first.lease_conflicts.is_empty()
-        );
-    }
 
     #[test]
     fn workspace_impact_isolation_downstream_renamed_dev_deps_and_symlinks() {
@@ -634,7 +269,7 @@ mod tests {
 
         let core = compute_workspace_impact(
             repo_root,
-            &[RepoPath::new("crates/spawn-core/src/coord/dag/proof.rs").unwrap()],
+            &[RepoPath::new("crates/spawn-core/src/coord/chain.rs").unwrap()],
         )
         .unwrap();
         assert!(core.direct_crates.contains("spawn-core"));

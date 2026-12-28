@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use spawn_core::command::{Claimed, CommandAction};
-use spawn_core::coord::{Blocker, Failure, Outcome, Sha256};
+use spawn_core::coord::{Blocker, Failure, FileLockLease, Outcome, Sha256, leases_conflict};
 use spawn_core::id::CommandId;
 use spawn_core::mission::TaskState;
 use spawn_core::observation::Ambiguity;
@@ -205,8 +205,19 @@ pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
     eligible
 }
 
+fn leases_overlap(left: &[FileLockLease], right: &[FileLockLease]) -> bool {
+    left.iter()
+        .any(|l| right.iter().any(|r| leases_conflict(l, r)))
+}
+
+#[derive(Default)]
+struct SourceWave {
+    active: Vec<Vec<FileLockLease>>,
+    waiting: Vec<(i64, Vec<FileLockLease>)>,
+}
+
 fn filter_contracted_wave_frontier(work: &Work, eligible: &mut BTreeSet<i64>) {
-    let mut active_and_waiting = Vec::new();
+    let mut by_source: BTreeMap<&str, SourceWave> = BTreeMap::new();
     let mut has_assigned_candidate = false;
     for task in &work.tasks {
         let Some(held) = &task.contract else {
@@ -215,34 +226,30 @@ fn filter_contracted_wave_frontier(work: &Work, eligible: &mut BTreeSet<i64>) {
         if task.is_finished() {
             continue;
         }
-        let in_flight = task.state != TaskState::Assigned;
-        let candidate_assigned = task.state == TaskState::Assigned && eligible.contains(&task.id);
-        if !in_flight && !candidate_assigned {
-            continue;
+        let leases: Vec<FileLockLease> = held.contract.leases.iter().cloned().collect();
+        let entry = by_source.entry(held.contract.source.as_str()).or_default();
+        if task.state != TaskState::Assigned {
+            entry.active.push(leases);
+        } else if eligible.contains(&task.id) {
+            has_assigned_candidate = true;
+            entry.waiting.push((task.id, leases));
         }
-        has_assigned_candidate |= candidate_assigned;
-        let leases: Vec<_> = held.contract.leases.iter().cloned().collect();
-        active_and_waiting.push((task, held, leases, in_flight, candidate_assigned));
     }
     if !has_assigned_candidate {
         return;
     }
-    let wave_items: Vec<_> = active_and_waiting
-        .iter()
-        .map(|(task, held, leases, in_flight, candidate_assigned)| {
-            crate::coord_store::dag::WaveCandidate {
-                id: task.id,
-                source: held.contract.source.as_str(),
-                leases,
-                in_flight: *in_flight,
-                candidate_assigned: *candidate_assigned,
+    for mut wave in by_source.into_values() {
+        wave.waiting.sort_by_key(|(id, _)| *id);
+        wave.waiting.dedup_by_key(|(id, _)| *id);
+        let mut chosen: Vec<&[FileLockLease]> = Vec::new();
+        for (id, leases) in &wave.waiting {
+            let blocked = wave.active.iter().any(|a| leases_overlap(leases, a))
+                || chosen.iter().any(|c| leases_overlap(leases, c));
+            if blocked {
+                eligible.remove(id);
+            } else {
+                chosen.push(leases.as_slice());
             }
-        })
-        .collect();
-    let allowed = crate::coord_store::dag::wave_ready_assigned(&wave_items);
-    for (task, _, _, _, candidate_assigned) in &active_and_waiting {
-        if *candidate_assigned && !allowed.contains(&task.id) {
-            eligible.remove(&task.id);
         }
     }
 }

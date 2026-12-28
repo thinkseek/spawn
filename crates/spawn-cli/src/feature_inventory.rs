@@ -1533,7 +1533,8 @@ fn dag_metrics_for_production_tree(
     registry: &FeatureRegistry,
     tree: &feature_deps::ProductionDependencyTree,
 ) -> (Option<usize>, Option<usize>) {
-    use spawn_core::coord::dag::{MAX_DAG_FANOUT, MAX_DAG_NODES};
+    const MAX_DAG_FANOUT: usize = 64;
+    const MAX_DAG_NODES: usize = 256;
     let n = registry.features.len();
     if !tree.cycle_nodes.is_empty() || n == 0 {
         return (None, None);

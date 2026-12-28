@@ -16,7 +16,7 @@ fn path_role_classification_and_predicates() {
                 "crates/spawn-core/src/lib.rs",
                 "crates/spawn-core/src/redact.rs",
                 "./crates/spawn-cli/src/main.rs",
-                "crates/spawn-core/src/coord/dag/types.rs",
+                "crates/spawn-core/src/coord/chain.rs",
                 "web/src/App.tsx",
                 "scripts/disk.sh",
                 "deploy/controller.sh",

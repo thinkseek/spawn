@@ -5,7 +5,6 @@ mod bundle;
 mod chain;
 mod classify;
 mod contract;
-pub mod dag;
 mod digest;
 mod drift;
 mod env_hygiene;
