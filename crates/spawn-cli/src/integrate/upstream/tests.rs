@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::super::landing::commit_landing;
 use super::super::remote::{GRAFT_CONFIG_ENV, GraftRepoMode, graft_change_id, load_graft_config};
 use super::{
-    UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode,
+    UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode, commit_sync_step,
     graft_change_id_push_option, parse_github_slug, parse_graft_radar_overlaps, parse_pr_status,
     probe_graft_radar, push_attest_and_land_graft, sanitize_graft_message, squash_graft_candidate,
     sync_bare_from_graft, sync_bare_repo,
@@ -1134,6 +1134,235 @@ fn per_repo_clean_pr_and_merkle_prune_roundtrip_preserves_reference_tree() {
     assert_eq!(
         git(&["--git-dir", &local, "show", &format!("{to}:engine/lib.rs")]).unwrap(),
         "pub fn v() -> u32 { 2 }"
+    );
+}
+
+#[test]
+fn pruned_sync_atomic_ref_update_and_recovery_after_head_lock() {
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-upstream-pruned-lock-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (_origin, url, u0, _orig_ref) = seed_origin_with_reference_tree(&root.0);
+    let local = root.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &url, &local]).unwrap();
+    for (k, v) in [
+        ("spawn.upstream.pruneTopTree", "reference"),
+        ("spawn.upstream.keepInPrunedTree", "reference/README.md"),
+    ] {
+        git(&["--git-dir", &local, "config", k, v]).unwrap();
+    }
+    let lock = root.0.join("source.git/refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    let first = sync_bare_repo(&local, "main");
+    assert!(
+        matches!(first, UpstreamSyncOutcome::Failed(_)),
+        "locked refs/heads/main must fail the transaction: {first:?}"
+    );
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
+        u0
+    );
+    assert!(
+        git(&[
+            "--git-dir",
+            &local,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/spawn-upstream/main"
+        ])
+        .is_err(),
+        "atomic transaction must not advance refs/spawn-upstream/main on failure"
+    );
+    std::fs::remove_file(&lock).unwrap();
+    git(&[
+        "--git-dir",
+        &local,
+        "update-ref",
+        "refs/spawn-upstream/main",
+        &u0,
+    ])
+    .unwrap();
+    let UpstreamSyncOutcome::Advanced {
+        from,
+        to,
+        archived_diverged: None,
+    } = sync_bare_repo(&local, "main")
+    else {
+        panic!("legacy partial upstream ref must not short-circuit to Unchanged");
+    };
+    assert_eq!(from, u0);
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
+        to
+    );
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/spawn-upstream/main"]).unwrap(),
+        u0
+    );
+    let tree = git(&[
+        "--git-dir",
+        &local,
+        "ls-tree",
+        "-r",
+        "--name-only",
+        &to,
+        "reference",
+    ])
+    .unwrap();
+    assert_eq!(tree, "reference/README.md");
+    commit_sync_step(&local, "main", (&u0, &to), || {
+        Err("transient step failure".to_string())
+    })
+    .expect_err("simulated step failure");
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
+        u0
+    );
+    let UpstreamSyncOutcome::Advanced { to: recovered, .. } = sync_bare_repo(&local, "main") else {
+        panic!("rolled-back pruned sync must re-advance instead of staying Unchanged");
+    };
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
+        recovered
+    );
+    assert_eq!(
+        sync_bare_repo(&local, "main"),
+        UpstreamSyncOutcome::Unchanged {}
+    );
+}
+
+#[test]
+fn sync_step_failure_rolls_back_main_and_next_sync_re_advances() {
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-upstream-rollback-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (local, c0, work_origin) = setup_bare_pair(&root.0);
+    let _c1 = commit_file(&work_origin, "a.txt", "v1\n", "c1");
+    push_main(&work_origin);
+    let UpstreamSyncOutcome::Advanced { from, to, .. } = sync_bare_repo(&local, "main") else {
+        panic!("expected initial advance");
+    };
+    assert_eq!(from, c0);
+    let err = commit_sync_step(&local, "main", (&from, &to), || {
+        Err("transient step failure".to_string())
+    })
+    .expect_err("step must fail");
+    assert_eq!(err, "transient step failure");
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
+        c0
+    );
+    let UpstreamSyncOutcome::Advanced {
+        from: retry_from,
+        to: retry_to,
+        ..
+    } = sync_bare_repo(&local, "main")
+    else {
+        panic!("failed step rollback must not leave next sync stranded on Unchanged");
+    };
+    assert_eq!(
+        (retry_from.as_str(), retry_to.as_str()),
+        (c0.as_str(), to.as_str())
+    );
+    commit_sync_step(&local, "main", (&retry_from, &retry_to), || Ok(())).expect("step succeeds");
+    assert_eq!(
+        sync_bare_repo(&local, "main"),
+        UpstreamSyncOutcome::Unchanged {}
+    );
+}
+
+#[test]
+fn clean_pr_commit_is_deterministic_and_push_retry_succeeds() {
+    use super::{GitHubRepoConfig, clean_pr_message, prepare_pr_commit};
+    use std::time::Duration;
+
+    let root =
+        TempDir(std::env::temp_dir().join(format!("spawn-upstream-pr-det-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (origin, url, _u0, _orig_ref) = seed_origin_with_reference_tree(&root.0);
+    let local = root.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &url, &local]).unwrap();
+    for (k, v) in [
+        ("spawn.upstream.cleanPr", "true"),
+        ("spawn.upstream.pruneTopTree", "reference"),
+        ("spawn.upstream.keepInPrunedTree", "reference/README.md"),
+        ("user.name", "contributor"),
+        ("user.email", "contributor@users.noreply.github.com"),
+    ] {
+        git(&["--git-dir", &local, "config", k, v]).unwrap();
+    }
+    let cfg = GitHubRepoConfig::load(&local);
+    let UpstreamSyncOutcome::Advanced { to: t0, .. } = sync_bare_repo(&local, "main") else {
+        panic!("expected initial pruned advance");
+    };
+    let mirror = root.0.join("mirror.git");
+    let cand = build_candidate_with_handoff(&root.0, &local, &mirror);
+    let task: super::super::Task = serde_json::from_value(json!({
+        "id": 101, "agent_id": "agent_pr", "session_id": "sess_pr", "state": "landing",
+        "objective": 7, "brief": "Objective 7: deterministic PR\n\nDetails",
+        "report": "## What changed\nRetry safe.\n"
+    }))
+    .unwrap();
+    let msg = clean_pr_message(&task);
+    let mut clean_cfg = cfg.clone();
+    clean_cfg.prune_top_tree = None;
+    clean_cfg.keep_in_pruned_tree = None;
+    let (pr_oid_a, from_source) =
+        prepare_pr_commit(&mirror, &local, "main", (&t0, &cand), &msg, &cfg).expect("pr commit");
+    assert!(from_source);
+    let (clean_oid_a, clean_from_source) =
+        prepare_pr_commit(&mirror, &local, "main", (&t0, &cand), &msg, &clean_cfg)
+            .expect("clean pr commit");
+    assert!(!clean_from_source);
+    thread::sleep(Duration::from_millis(1100));
+    let (pr_oid_b, _) =
+        prepare_pr_commit(&mirror, &local, "main", (&t0, &cand), &msg, &cfg).expect("retry pr");
+    let (clean_oid_b, _) =
+        prepare_pr_commit(&mirror, &local, "main", (&t0, &cand), &msg, &clean_cfg)
+            .expect("retry clean pr");
+    assert_eq!(
+        pr_oid_a, pr_oid_b,
+        "pruned PR commit OID must be deterministic"
+    );
+    assert_eq!(
+        clean_oid_a, clean_oid_b,
+        "clean PR commit OID must be deterministic"
+    );
+    git(&[
+        "--git-dir",
+        &local,
+        "push",
+        "-q",
+        "--",
+        &url,
+        &format!("{pr_oid_a}:refs/heads/spawn/task-101-aaaaaaaa"),
+    ])
+    .expect("initial push before transient gh failure");
+    git(&[
+        "--git-dir",
+        &local,
+        "push",
+        "-q",
+        "--",
+        &url,
+        &format!("{pr_oid_b}:refs/heads/spawn/task-101-aaaaaaaa"),
+    ])
+    .expect("retry push with identical OID must be a clean no-op");
+    assert_eq!(
+        git(&[
+            "--git-dir",
+            &origin,
+            "rev-parse",
+            "refs/heads/spawn/task-101-aaaaaaaa"
+        ])
+        .unwrap(),
+        pr_oid_a
     );
 }
 

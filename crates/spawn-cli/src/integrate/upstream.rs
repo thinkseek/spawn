@@ -1,6 +1,7 @@
 //! GitHub `origin/main` Single Source of Truth (SSOT) read/write loop.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -385,11 +386,27 @@ fn sync_one(
         }
         Ok(())
     };
-    if let Err(e) = step() {
+    if let Err(e) = commit_sync_step(src, br, (from, to), step) {
         return UpstreamSyncOutcome::Failed(e);
     }
     refresh_controllers(src, to, gates);
     out
+}
+
+fn commit_sync_step(
+    src: &str,
+    br: &str,
+    (from, to): (&str, &str),
+    step: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if let Err(e) = step() {
+        let head = format!("refs/heads/{br}");
+        if let Err(rb) = git_in(src, &["update-ref", &head, from, to]) {
+            eprintln!("integrate: rollback {head} {to} -> {from} failed: {rb}");
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub(super) fn sync_bare_repo(source: &str, branch: &str) -> UpstreamSyncOutcome {
@@ -493,9 +510,6 @@ fn sync_bare_pruned(
         let spec = format!("+{head}:{rref}");
         git_in(source, &["fetch", "--prune", "origin", &spec])?;
         let remote_oid = git_in(source, &["rev-parse", "--verify", "--quiet", &rref])?;
-        if old_upstream.as_deref() == Some(remote_oid.as_str()) {
-            return Ok(UpstreamSyncOutcome::Unchanged {});
-        }
         let replacement = match cfg.keep_in_pruned_tree.as_deref() {
             Some(keep) => {
                 let keep_file = keep.rsplit_once('/').map_or(keep, |(_, f)| f);
@@ -516,6 +530,21 @@ fn sync_bare_pruned(
         };
         let thin_tree =
             rewrite_top_tree_entry(source, &remote_oid, prune_dir, replacement.as_deref())?;
+        let head_tree = git_in(
+            source,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{head}^{{tree}}"),
+            ],
+        )
+        .ok();
+        if old_upstream.as_deref() == Some(remote_oid.as_str())
+            && head_tree.as_deref() == Some(thin_tree.as_str())
+        {
+            return Ok(UpstreamSyncOutcome::Unchanged {});
+        }
         let ff_upstream = old_upstream
             .as_deref()
             .is_some_and(|old| git_is_ancestor(source, old, &remote_oid));
@@ -524,6 +553,7 @@ fn sync_bare_pruned(
             let c = commit_landing_with_identity(
                 source,
                 cfg.identity(),
+                None,
                 &[&thin_tree, "-p", &local, "-m", &msg],
             )?;
             (c, None)
@@ -534,13 +564,22 @@ fn sync_bare_pruned(
             let s8 = &local[..local.len().min(8)];
             let arch = format!("refs/spawn-archive/diverged-{secs}-{s8}");
             git_in(source, &["update-ref", &arch, &local])?;
-            let c =
-                commit_landing_with_identity(source, cfg.identity(), &[&thin_tree, "-m", &msg])?;
+            let c = commit_landing_with_identity(
+                source,
+                cfg.identity(),
+                None,
+                &[&thin_tree, "-m", &msg],
+            )?;
             (c, Some(arch))
         };
         hydrate_thin_commit_blobs(source, &thin_commit)?;
-        git_in(source, &["update-ref", &uref, &remote_oid])?;
-        git_in(source, &["update-ref", &head, &thin_commit, &local])?;
+        update_refs_transaction(
+            source,
+            &[
+                (&head, &thin_commit, Some(local.as_str())),
+                (&uref, &remote_oid, old_upstream.as_deref()),
+            ],
+        )?;
         Ok(UpstreamSyncOutcome::Advanced {
             from: local,
             to: thin_commit,
@@ -548,6 +587,49 @@ fn sync_bare_pruned(
         })
     };
     run().unwrap_or_else(UpstreamSyncOutcome::Failed)
+}
+
+fn update_refs_transaction(
+    source: &str,
+    updates: &[(&str, &str, Option<&str>)],
+) -> Result<(), String> {
+    let mut input = String::from("start\n");
+    for (name, new, old) in updates {
+        match old {
+            Some(old) => {
+                let _ = writeln!(input, "update {name} {new} {old}");
+            }
+            None => {
+                let _ = writeln!(input, "update {name} {new}");
+            }
+        }
+    }
+    input.push_str("commit\n");
+    let mut child = Command::new("git")
+        .arg("--git-dir")
+        .arg(source)
+        .args(["update-ref", "--stdin"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn git update-ref: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("write git update-ref stdin: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait git update-ref: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git update-ref transaction failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn sync_bare_from_graft(
@@ -801,10 +883,13 @@ pub(super) fn prepare_pr_commit(
     } else {
         msg.as_str()
     };
+    let ts = git_in(&mpath, &["show", "-s", "--format=%ct", cand])?;
+    let date = format!("{ts} +0000");
     let Some(prune_dir) = cfg.prune_top_tree.as_deref() else {
         let oid = commit_landing_with_identity(
             &mpath,
             cfg.identity(),
+            Some(&date),
             &[&clean_tree, "-p", base, "-m", body],
         )?;
         return Ok((oid, false));
@@ -814,6 +899,7 @@ pub(super) fn prepare_pr_commit(
     let staged = commit_landing_with_identity(
         &mpath,
         cfg.identity(),
+        Some(&date),
         &[&clean_tree, "-p", base, "-m", body],
     )?;
     let stage_ref = "refs/spawn-staging/pr";
@@ -837,6 +923,7 @@ pub(super) fn prepare_pr_commit(
     let pr_oid = commit_landing_with_identity(
         source,
         cfg.identity(),
+        Some(&date),
         &[&reattached?, "-p", &upstream_main, "-m", body],
     )?;
     Ok((pr_oid, true))

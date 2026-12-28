@@ -2091,6 +2091,65 @@ mod database_tests {
                 Some(&self.harness.cas_dir),
             )
         }
+
+        fn publish_integrate_candidate(&self) -> spawn_host::PublishedSnapshot {
+            publish_tree_commit(
+                &self.harness.cas,
+                &self.harness.ledger,
+                &PublishSpec {
+                    project: &self.project,
+                    kind: spawn_host::D6RefKind::Branch,
+                    ref_name: "refs/heads/integrate-candidate",
+                    files: &[(b"hello.txt", b"updated line\nsecond line\n")],
+                    parents: &[
+                        self.base_pub.snapshot.clone(),
+                        self.task_pub.snapshot.clone(),
+                    ],
+                    at_ms: 1_700_000_200_000,
+                    msg: "integrate candidate",
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn d6_integrate_two_parent_candidate_lands_ff_only() {
+        let f = D6ReviewFixture::new("missions_d6_integrate_ff", "missions-d6-integrate-ff");
+        let cand = f.publish_integrate_candidate();
+        assert_ne!(cand.git_oid, f.task_pub.git_oid);
+        record_task_gate_acceptance(
+            &f.harness.store,
+            f.task_id,
+            &f.base_pub.git_oid.to_hex(),
+            &cand.git_oid.to_hex(),
+            &f.project,
+        );
+        f.execute_land(super::LandMode::FfOnly, false)
+            .expect("two-parent integrate candidate ff-only land succeeds");
+        assert_eq!(
+            latest_main_ref_snapshot(&f.harness.store, &f.project),
+            cand.snapshot.to_string()
+        );
+    }
+
+    #[test]
+    fn d6_integrate_two_parent_candidate_lands_squash() {
+        let f = D6ReviewFixture::new("missions_d6_integrate_sq", "missions-d6-integrate-sq");
+        let cand = f.publish_integrate_candidate();
+        assert_ne!(cand.git_oid, f.task_pub.git_oid);
+        record_task_gate_acceptance(
+            &f.harness.store,
+            f.task_id,
+            &f.base_pub.git_oid.to_hex(),
+            &cand.git_oid.to_hex(),
+            &f.project,
+        );
+        f.execute_land(super::LandMode::Squash, false)
+            .expect("two-parent integrate candidate squash land succeeds");
+        assert_eq!(
+            latest_main_ref_snapshot(&f.harness.store, &f.project),
+            cand.snapshot.to_string()
+        );
     }
 
     #[test]

@@ -253,23 +253,27 @@ pub(super) fn merged_tree(
 }
 
 pub(crate) fn commit_landing(mirror_path: &str, arguments: &[&str]) -> Result<String, String> {
-    commit_landing_with_identity(mirror_path, LANDING_IDENTITY, arguments)
+    commit_landing_with_identity(mirror_path, LANDING_IDENTITY, None, arguments)
 }
 
 pub(super) fn commit_landing_with_identity(
     mirror_path: &str,
     (name, email): (&str, &str),
+    date: Option<&str>,
     arguments: &[&str],
 ) -> Result<String, String> {
-    let output = sources::controller_git()
-        .args(["--git-dir", mirror_path, "commit-tree", "--no-gpg-sign"])
+    let mut cmd = sources::controller_git();
+    cmd.args(["--git-dir", mirror_path, "commit-tree", "--no-gpg-sign"])
         .args(arguments)
         .env("GIT_AUTHOR_NAME", name)
         .env("GIT_AUTHOR_EMAIL", email)
         .env("GIT_COMMITTER_NAME", name)
-        .env("GIT_COMMITTER_EMAIL", email)
-        .output()
-        .map_err(|error| format!("run git: {error}"))?;
+        .env("GIT_COMMITTER_EMAIL", email);
+    if let Some(date) = date {
+        cmd.env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date);
+    }
+    let output = cmd.output().map_err(|error| format!("run git: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "git commit-tree: {}",
