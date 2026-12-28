@@ -28,6 +28,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 const LINGER: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const ASK_WAIT: Duration = Duration::from_secs(5);
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const UPGRADE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RELAY_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RELAY_CONTENT_LENGTH: u64 = 4 * 1024 * 1024;
@@ -791,6 +792,7 @@ fn fail_client(client: TcpStream, gate: &Gate) -> Option<Connection> {
 enum FrameError {
     HeaderTooLarge,
     BadRequest,
+    VersionNotSupported,
     ContentTooLarge { is_head: bool },
 }
 
@@ -803,6 +805,11 @@ impl FrameError {
                 b"",
             ),
             FrameError::BadRequest => ("400 Bad Request", "text/plain; charset=utf-8", b""),
+            FrameError::VersionNotSupported => (
+                "505 HTTP Version Not Supported",
+                "text/plain; charset=utf-8",
+                b"",
+            ),
             FrameError::ContentTooLarge { .. } => (
                 "413 Payload Too Large",
                 "application/json; charset=utf-8",
@@ -834,6 +841,7 @@ enum HeaderBodyMode {
 struct HeaderRouting {
     body: HeaderBodyMode,
     connection_close: bool,
+    is_head: bool,
 }
 
 fn trim_bytes(bytes: &[u8], pred: impl Fn(u8) -> bool) -> &[u8] {
@@ -857,6 +865,7 @@ fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
 enum RequestLineProtocol {
     Http10,
     OtherSupported,
+    VersionUnsupported,
     Rejected,
 }
 
@@ -881,8 +890,9 @@ impl RequestLineInfo {
         let (method, path, version) = (tokens.next(), tokens.next(), tokens.next());
         let protocol = match (path, version) {
             (Some(_), Some(b"HTTP/1.0")) => RequestLineProtocol::Http10,
-            (Some(_), Some(b"HTTP/0.9" | b"HTTP/1.1" | b"HTTP/2.0" | b"HTTP/3.0")) => {
-                RequestLineProtocol::OtherSupported
+            (Some(_), Some(b"HTTP/0.9" | b"HTTP/1.1")) => RequestLineProtocol::OtherSupported,
+            (Some(_), Some(other)) if other.starts_with(b"HTTP/") => {
+                RequestLineProtocol::VersionUnsupported
             }
             _ => RequestLineProtocol::Rejected,
         };
@@ -947,6 +957,11 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
         line_index += 1;
         cursor = rest;
     }
+    match request_line.protocol {
+        RequestLineProtocol::VersionUnsupported => return Err(FrameError::VersionNotSupported),
+        RequestLineProtocol::Rejected => return Err(FrameError::BadRequest),
+        RequestLineProtocol::Http10 | RequestLineProtocol::OtherSupported => {}
+    }
     let expect_fails = first_expect.is_some_and(|v| !v.eq_ignore_ascii_case(b"100-continue"));
     let http10 = request_line.protocol == RequestLineProtocol::Http10;
     let mut first_connection_upgrade = false;
@@ -957,8 +972,7 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     } else {
         tiny_http_connection_closes(http10, None)
     };
-    let connection_close =
-        request_line.protocol == RequestLineProtocol::Rejected || expect_fails || connection_closes;
+    let connection_close = expect_fails || connection_closes;
     if (cl_values.len() >= 2 && cl_values[1..].iter().any(|v| *v != cl_values[0]))
         || (has_te && !cl_values.is_empty())
     {
@@ -992,6 +1006,7 @@ fn parse_header_routing(block: &[u8]) -> Result<HeaderRouting, FrameError> {
     Ok(HeaderRouting {
         body,
         connection_close,
+        is_head: request_line.is_head,
     })
 }
 
@@ -1015,6 +1030,9 @@ fn parse_header_field<'a>(
         matches!(b, b' ' | b'\t' | b'\r' | b'\n')
     });
     if field.eq_ignore_ascii_case(b"transfer-encoding") {
+        if *has_te || !value.eq_ignore_ascii_case(b"chunked") {
+            return Err(FrameError::BadRequest);
+        }
         *has_te = true;
     } else if field.eq_ignore_ascii_case(b"connection") && first_connection.is_none() {
         *first_connection = Some(value);
@@ -1027,31 +1045,62 @@ fn parse_header_field<'a>(
 }
 
 #[derive(Debug)]
+enum ChunkedState {
+    Size { line: Vec<u8> },
+    Data { remaining: usize },
+    ChunkCrlf { seen_cr: bool },
+    FinalCrlf { seen_cr: bool },
+}
+
+#[derive(Debug)]
+struct ChunkedBody {
+    head: Vec<u8>,
+    body: Vec<u8>,
+    is_head: bool,
+    state: ChunkedState,
+}
+
+#[derive(Debug)]
 enum ClientFraming {
     Headers { buf: Vec<u8> },
     FixedBody { remaining: u64 },
-    ChunkedSize { line: Vec<u8> },
-    ChunkedData { remaining: usize },
-    ChunkedChunkCrlf { seen_cr: bool },
-    ChunkedFinalCrlf { seen_cr: bool },
+    Chunked(ChunkedBody),
     Passthrough,
 }
 
-fn feed_crlf(
-    seen_cr: &mut bool,
-    input: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<Option<usize>, FrameError> {
+fn rewritten_chunked_head(block: &[u8]) -> Vec<u8> {
+    let mut head = Vec::with_capacity(block.len() + 24);
+    let mut cursor = block;
+    let mut first = true;
+    while !cursor.is_empty() {
+        let (line, rest) = match cursor.windows(2).position(|w| w == b"\r\n") {
+            Some(pos) => (&cursor[..pos], &cursor[pos + 2..]),
+            None => (cursor, &[][..]),
+        };
+        let is_te = !first
+            && line.split(|b| *b == b':').next().is_some_and(|field| {
+                trim_bytes(field, |b| matches!(b, b' ' | b'\t'))
+                    .eq_ignore_ascii_case(b"transfer-encoding")
+            });
+        if !is_te {
+            head.extend_from_slice(line);
+            head.extend_from_slice(b"\r\n");
+        }
+        first = false;
+        cursor = rest;
+    }
+    head
+}
+
+fn feed_crlf(seen_cr: &mut bool, input: &[u8]) -> Result<Option<usize>, FrameError> {
     if *seen_cr {
         if input[0] != b'\n' {
             return Err(FrameError::BadRequest);
         }
-        out.extend_from_slice(b"\r\n");
         Ok(Some(1))
     } else if input[0] != b'\r' || (input.len() >= 2 && input[1] != b'\n') {
         Err(FrameError::BadRequest)
     } else if input.len() >= 2 {
-        out.extend_from_slice(b"\r\n");
         Ok(Some(2))
     } else {
         *seen_cr = true;
@@ -1095,30 +1144,52 @@ fn feed_headers(
     }
     let input_consumed = block_end - prev_len;
     let routing = if prev_len == 0 {
-        let r = parse_header_routing(&input[..start])?;
+        let routing = parse_header_routing(&input[..start])?;
+        if matches!(routing.body, HeaderBodyMode::Chunked) {
+            let head = rewritten_chunked_head(&input[..start]);
+            *close_latch |= routing.connection_close;
+            return Ok((
+                input_consumed,
+                Some(ClientFraming::Chunked(ChunkedBody {
+                    head,
+                    body: Vec::new(),
+                    is_head: routing.is_head,
+                    state: ChunkedState::Size { line: Vec::new() },
+                })),
+            ));
+        }
         out.extend_from_slice(&input[..block_end]);
-        r
+        routing
     } else {
         buf.extend_from_slice(&input[..input_consumed]);
-        let r = parse_header_routing(&buf[..start])?;
+        let routing = parse_header_routing(&buf[..start])?;
+        if matches!(routing.body, HeaderBodyMode::Chunked) {
+            let head = rewritten_chunked_head(&buf[..start]);
+            *close_latch |= routing.connection_close;
+            return Ok((
+                input_consumed,
+                Some(ClientFraming::Chunked(ChunkedBody {
+                    head,
+                    body: Vec::new(),
+                    is_head: routing.is_head,
+                    state: ChunkedState::Size { line: Vec::new() },
+                })),
+            ));
+        }
         out.extend_from_slice(buf);
-        r
+        routing
     };
     *close_latch |= routing.connection_close;
     let next = match routing.body {
         HeaderBodyMode::Upgrade => ClientFraming::Passthrough,
-        HeaderBodyMode::Chunked => ClientFraming::ChunkedSize { line: Vec::new() },
+        HeaderBodyMode::Chunked => unreachable!("chunked requests are buffered above"),
         HeaderBodyMode::None => ClientFraming::Headers { buf: Vec::new() },
         HeaderBodyMode::Fixed(n) => ClientFraming::FixedBody { remaining: n },
     };
     Ok((input_consumed, Some(next)))
 }
 
-fn feed_chunk_size(
-    line: &mut Vec<u8>,
-    input: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<(usize, Option<ClientFraming>), FrameError> {
+fn feed_chunk_size(line: &mut Vec<u8>, input: &[u8]) -> Result<(usize, Option<usize>), FrameError> {
     let Some(nl) = input.iter().position(|b| *b == b'\n') else {
         if line.len() + input.len() > MAX_CHUNK_SIZE_LINE {
             return Err(FrameError::BadRequest);
@@ -1154,13 +1225,7 @@ fn feed_chunk_size(
     .ok()
     .and_then(|n| usize::try_from(n).ok())
     .ok_or(FrameError::BadRequest)?;
-    out.extend_from_slice(with_lf);
-    let next = if size == 0 {
-        ClientFraming::ChunkedFinalCrlf { seen_cr: false }
-    } else {
-        ClientFraming::ChunkedData { remaining: size }
-    };
-    Ok((nl + 1, Some(next)))
+    Ok((nl + 1, Some(size)))
 }
 
 impl ClientFraming {
@@ -1216,33 +1281,62 @@ impl ClientFraming {
                 }
                 Ok(take)
             }
-            ClientFraming::ChunkedSize { line } => {
-                let (n, next) = feed_chunk_size(line, input, out)?;
-                if let Some(next) = next {
-                    *self = next;
-                }
-                Ok(n)
-            }
-            ClientFraming::ChunkedData { remaining } => {
-                let take = (*remaining).min(input.len());
-                out.extend_from_slice(&input[..take]);
-                *remaining -= take;
-                if *remaining == 0 {
-                    *self = ClientFraming::ChunkedChunkCrlf { seen_cr: false };
-                }
-                Ok(take)
-            }
-            ClientFraming::ChunkedChunkCrlf { seen_cr }
-            | ClientFraming::ChunkedFinalCrlf { seen_cr } => {
-                let Some(n) = feed_crlf(seen_cr, input, out)? else {
-                    return Ok(1);
+            ClientFraming::Chunked(chunked) => {
+                let mut finished = false;
+                let consumed = match &mut chunked.state {
+                    ChunkedState::Size { line } => {
+                        let (n, size) = feed_chunk_size(line, input)?;
+                        if let Some(size) = size {
+                            if chunked.body.len().saturating_add(size)
+                                > usize::try_from(MAX_RELAY_CONTENT_LENGTH).unwrap_or(usize::MAX)
+                            {
+                                return Err(FrameError::ContentTooLarge {
+                                    is_head: chunked.is_head,
+                                });
+                            }
+                            chunked.state = if size == 0 {
+                                ChunkedState::FinalCrlf { seen_cr: false }
+                            } else {
+                                ChunkedState::Data { remaining: size }
+                            };
+                        }
+                        n
+                    }
+                    ChunkedState::Data { remaining } => {
+                        let take = (*remaining).min(input.len());
+                        chunked.body.extend_from_slice(&input[..take]);
+                        *remaining -= take;
+                        if *remaining == 0 {
+                            chunked.state = ChunkedState::ChunkCrlf { seen_cr: false };
+                        }
+                        take
+                    }
+                    ChunkedState::ChunkCrlf { seen_cr } => {
+                        let Some(n) = feed_crlf(seen_cr, input)? else {
+                            return Ok(1);
+                        };
+                        chunked.state = ChunkedState::Size { line: Vec::new() };
+                        n
+                    }
+                    ChunkedState::FinalCrlf { seen_cr } => {
+                        let Some(n) = feed_crlf(seen_cr, input)? else {
+                            return Ok(1);
+                        };
+                        finished = true;
+                        n
+                    }
                 };
-                *self = if matches!(self, ClientFraming::ChunkedFinalCrlf { .. }) {
-                    ClientFraming::Headers { buf: Vec::new() }
-                } else {
-                    ClientFraming::ChunkedSize { line: Vec::new() }
-                };
-                Ok(n)
+                if finished {
+                    let head = std::mem::take(&mut chunked.head);
+                    let body = std::mem::take(&mut chunked.body);
+                    out.extend_from_slice(&head);
+                    out.extend_from_slice(
+                        format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
+                    );
+                    out.extend_from_slice(&body);
+                    *self = ClientFraming::Headers { buf: Vec::new() };
+                }
+                Ok(consumed)
             }
             ClientFraming::Passthrough => {
                 out.extend_from_slice(input);
@@ -1279,6 +1373,8 @@ struct Open {
     down: Pending,
     client_dir: ClientDirection,
     deadline: StreamDeadline,
+    request_read_deadline: Option<Instant>,
+    request_read_timeout: Duration,
     abort_deadlines: Vec<(u64, Instant)>,
     framing: ClientFraming,
     bridge_used: bool,
@@ -1342,8 +1438,30 @@ impl Open {
             && stream_window(self.deadline, clocks) == StreamWindow::Expired
     }
 
+    fn request_read_expired(&self, now: Instant) -> bool {
+        self.request_read_deadline.is_some_and(|at| now >= at)
+    }
+
+    fn awaiting_request_bytes(&self) -> bool {
+        match &self.framing {
+            ClientFraming::Headers { buf } => !buf.is_empty(),
+            ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true,
+            ClientFraming::Passthrough => false,
+        }
+    }
+
+    fn update_request_read_deadline(&mut self, now: Instant) {
+        if !self.awaiting_request_bytes() {
+            self.request_read_deadline = None;
+        } else if self.request_read_deadline.is_none() {
+            self.request_read_deadline =
+                Some(now.checked_add(self.request_read_timeout).unwrap_or(now));
+        }
+    }
+
     fn any_deadline_expired(&self, clocks: Clocks) -> bool {
         self.expired(clocks)
+            || self.request_read_expired(clocks.monotonic)
             || self
                 .earliest_abort_at()
                 .is_some_and(|at| clocks.monotonic >= at)
@@ -1355,7 +1473,12 @@ impl Open {
             StreamWindow::Remaining(left) => clocks.monotonic.checked_add(left),
             StreamWindow::Expired => (!self.down.is_empty()).then_some(clocks.monotonic),
         };
-        match (stream, self.earliest_abort_at()) {
+        let read = self.request_read_deadline;
+        let earliest = match (stream, self.earliest_abort_at()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match (earliest, read) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -1423,8 +1546,10 @@ impl Open {
                     }
                     if let Err(error) = frame_result {
                         let raw = error.raw_response();
-                        let headers_never_forwarded =
-                            matches!(self.framing, ClientFraming::Headers { .. });
+                        let headers_never_forwarded = matches!(
+                            self.framing,
+                            ClientFraming::Headers { .. } | ClientFraming::Chunked(_)
+                        );
                         if headers_never_forwarded && !self.bridge_used {
                             return Step::RefuseNow(raw);
                         }
@@ -1432,6 +1557,8 @@ impl Open {
                         if headers_never_forwarded && !self.bridge_will_close {
                             self.pending_reject = Some(raw);
                         }
+                    } else {
+                        self.update_request_read_deadline(clock().monotonic);
                     }
                 }
                 Err(e) if not_now(&e) => {}
@@ -1953,7 +2080,7 @@ impl Relay {
                 break;
             };
             let paused = match listener.accept() {
-                Ok((client, peer)) => match self.admit(client, peer) {
+                Ok((client, peer)) => match self.admit(client, peer, now) {
                     Ok(()) => {
                         self.said_paused = false;
                         continue;
@@ -1981,7 +2108,7 @@ impl Relay {
         Ok(())
     }
 
-    fn admit(&mut self, client: TcpStream, peer: SocketAddr) -> io::Result<()> {
+    fn admit(&mut self, client: TcpStream, peer: SocketAddr, now: Instant) -> io::Result<()> {
         client.set_nonblocking(true)?;
         let _ = client.set_nodelay(true);
         let source = self.sources.as_mut().map(Sources::draw).transpose()?;
@@ -2019,6 +2146,8 @@ impl Relay {
                 down: Pending::default(),
                 client_dir: ClientDirection::Open,
                 deadline: StreamDeadline::Unbounded,
+                request_read_deadline: Some(now.checked_add(REQUEST_READ_TIMEOUT).unwrap_or(now)),
+                request_read_timeout: REQUEST_READ_TIMEOUT,
                 abort_deadlines: Vec::new(),
                 framing: ClientFraming::new(),
                 bridge_used: false,
@@ -2525,6 +2654,7 @@ impl Relay {
             .filter(|(_, conn)| match conn {
                 Connection::Open(o) => {
                     o.earliest_abort_at().is_some_and(|at| now >= at)
+                        || o.request_read_expired(now)
                         || (!o.down.is_empty() && o.expired(Clocks::now()))
                 }
                 Connection::Upgrading(u) => {
@@ -2544,6 +2674,11 @@ impl Relay {
             .collect();
         for id in late {
             let next = match self.connections.remove(&id) {
+                Some(Connection::Open(o)) if o.request_read_expired(now) => {
+                    self.peers.remove(&o.key);
+                    drop(o.bridge);
+                    fail_client(o.client, &o.gate)
+                }
                 Some(Connection::Open(o)) => self.client_gone(o),
                 Some(Connection::Upgrading(u)) => {
                     let reason = u

@@ -223,7 +223,10 @@ impl AttachSlots {
     }
 
     fn take(&self, peer: Option<IpAddr>) -> Result<AttachSlot, AttachBusy> {
-        if let Some(ip) = peer {
+        let counted = peer
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| !ip.is_loopback());
+        if let Some(ip) = counted {
             let mut peers = lock(&self.peers);
             if *peers.get(&ip).unwrap_or(&0) >= WS_PER_PEER {
                 return Err(AttachBusy::Peer);
@@ -1907,48 +1910,65 @@ fn herdr_err(kind: GlobalErrorKind, msg: impl Into<String>) -> GlobalHerdrError 
     GlobalHerdrError::new(kind, msg)
 }
 
+fn queue_upstream_close(stream: &mut UpstreamAttach) {
+    if let Err(error) = stream.queue_close() {
+        eprintln!("serve-attach: herdr close queue failed: {error}");
+    }
+}
+
 impl RemoteAttachStream {
     fn eof(&self) -> bool {
         self.eof
     }
 
-    fn queue_wire(&mut self, wire_type: u8, payload: &[u8]) {
-        if self.outbound.len().saturating_add(9 + payload.len()) > REMOTE_ATTACH_MAX_OUTBOUND {
-            return;
+    fn queue_wire(&mut self, wire_type: u8, payload: &[u8]) -> Result<(), GlobalHerdrError> {
+        let frame_len = 9usize.saturating_add(payload.len());
+        if self.outbound.len().saturating_add(frame_len) > REMOTE_ATTACH_MAX_OUTBOUND {
+            return Err(herdr_err(
+                GlobalErrorKind::Unavailable,
+                format!("remote attach outbound queue exceeded {REMOTE_ATTACH_MAX_OUTBOUND} bytes"),
+            ));
         }
-        let Ok(len) = u32::try_from(payload.len()) else {
-            return;
-        };
+        let len = u32::try_from(payload.len()).map_err(|_| {
+            herdr_err(
+                GlobalErrorKind::Internal,
+                "remote attach frame payload exceeds u32 length",
+            )
+        })?;
         self.outbound.extend(&1u32.to_le_bytes());
         self.outbound.push_back(wire_type);
         self.outbound.extend(&len.to_le_bytes());
         self.outbound.extend(payload);
+        Ok(())
     }
 
-    fn queue_credit(&mut self, bytes: u32) {
-        self.queue_wire(WIRE_CREDIT, &bytes.to_le_bytes());
+    fn queue_credit(&mut self, bytes: u32) -> Result<(), GlobalHerdrError> {
+        self.queue_wire(WIRE_CREDIT, &bytes.to_le_bytes())
     }
 
-    fn queue_close(&mut self) {
+    fn queue_close(&mut self) -> Result<(), GlobalHerdrError> {
         if !self.close_queued {
+            self.queue_wire(WIRE_CLOSE, &[])?;
             self.close_queued = true;
-            self.queue_wire(WIRE_CLOSE, &[]);
         }
+        Ok(())
     }
 
-    fn queue_input(&mut self, data: &[u8]) {
+    fn queue_input(&mut self, data: &[u8]) -> Result<(), GlobalHerdrError> {
         if self.mode.is_interactive() {
-            self.queue_wire(WIRE_DATA, data);
+            self.queue_wire(WIRE_DATA, data)?;
         }
+        Ok(())
     }
 
-    fn queue_resize(&mut self, cols: u16, rows: u16) {
+    fn queue_resize(&mut self, cols: u16, rows: u16) -> Result<(), GlobalHerdrError> {
         if self.mode.is_interactive() {
             let mut payload = [0_u8; 4];
             payload[0..2].copy_from_slice(&cols.to_le_bytes());
             payload[2..4].copy_from_slice(&rows.to_le_bytes());
-            self.queue_wire(WIRE_RESIZE, &payload);
+            self.queue_wire(WIRE_RESIZE, &payload)?;
         }
+        Ok(())
     }
 
     fn outbound_pending(&self) -> bool {
@@ -2067,7 +2087,7 @@ impl AsFd for RemoteAttachStream {
 
 impl Drop for RemoteAttachStream {
     fn drop(&mut self) {
-        self.queue_close();
+        let _ = self.queue_close();
         if !self.outbound.is_empty() {
             let _ = self.stream.set_nonblocking(false);
             let _ = self
@@ -2107,17 +2127,17 @@ impl UpstreamAttach {
     fn eof(&self) -> bool {
         delegate_upstream!(self, eof())
     }
-    fn queue_credit(&mut self, b: u32) {
-        delegate_upstream!(self, queue_credit(b));
+    fn queue_credit(&mut self, b: u32) -> Result<(), GlobalHerdrError> {
+        delegate_upstream!(self, queue_credit(b))
     }
-    fn queue_close(&mut self) {
-        delegate_upstream!(self, queue_close());
+    fn queue_close(&mut self) -> Result<(), GlobalHerdrError> {
+        delegate_upstream!(self, queue_close())
     }
-    fn queue_input(&mut self, d: &[u8]) {
-        delegate_upstream!(self, queue_input(d));
+    fn queue_input(&mut self, d: &[u8]) -> Result<(), GlobalHerdrError> {
+        delegate_upstream!(self, queue_input(d))
     }
-    fn queue_resize(&mut self, c: u16, r: u16) {
-        delegate_upstream!(self, queue_resize(c, r));
+    fn queue_resize(&mut self, c: u16, r: u16) -> Result<(), GlobalHerdrError> {
+        delegate_upstream!(self, queue_resize(c, r))
     }
     fn outbound_pending(&self) -> bool {
         delegate_upstream!(self, outbound_pending())
@@ -2876,6 +2896,7 @@ fn valid_close_code(code: u16) -> bool {
 #[derive(Debug)]
 struct WsDecoder {
     buf: Vec<u8>,
+    head: usize,
     message: Vec<u8>,
     message_opcode: Option<u8>,
 }
@@ -2887,25 +2908,38 @@ impl WsDecoder {
         }
         Ok(Self {
             buf: initial,
+            head: 0,
             message: Vec::new(),
             message_opcode: None,
         })
     }
 
     fn buffer_len(&self) -> usize {
-        self.buf.len()
+        self.buf.len().saturating_sub(self.head)
     }
 
     fn clear(&mut self) {
         self.buf.clear();
+        self.head = 0;
         self.message.clear();
         self.message_opcode = None;
     }
 
+    fn compact_if_needed(&mut self) {
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= self.buf.len() / 2 {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) -> Result<(), WsProtocolError> {
-        if self.buf.len().saturating_add(bytes.len()) > MAX_CLIENT_BUF {
+        if self.buffer_len().saturating_add(bytes.len()) > MAX_CLIENT_BUF {
             return Err(WsProtocolError::new(CLOSE_TOO_BIG));
         }
+        self.compact_if_needed();
         self.buf.extend_from_slice(bytes);
         Ok(())
     }
@@ -2967,10 +3001,11 @@ impl WsDecoder {
     }
 
     fn parse_frame(&mut self) -> Result<Option<ParsedFrame>, WsProtocolError> {
-        if self.buf.len() < 2 {
+        let available = &self.buf[self.head..];
+        if available.len() < 2 {
             return Ok(None);
         }
-        let (first, second) = (self.buf[0], self.buf[1]);
+        let (first, second) = (available[0], available[1]);
         let (fin, opcode) = (first & 0x80 != 0, first & 0x0F);
         if first & 0x70 != 0 {
             return Err(WsProtocolError::new(CLOSE_PROTOCOL));
@@ -2978,20 +3013,20 @@ impl WsDecoder {
         let masked = second & 0x80 != 0;
         let (header_len, payload_len): (usize, usize) = match second & 0x7F {
             126 => {
-                if self.buf.len() < 4 {
+                if available.len() < 4 {
                     return Ok(None);
                 }
-                let declared = u16::from_be_bytes([self.buf[2], self.buf[3]]);
+                let declared = u16::from_be_bytes([available[2], available[3]]);
                 if declared < 126 {
                     return Err(WsProtocolError::new(CLOSE_PROTOCOL));
                 }
                 (4, usize::from(declared))
             }
             127 => {
-                if self.buf.len() < 10 {
+                if available.len() < 10 {
                     return Ok(None);
                 }
-                let raw = u64::from_be_bytes(self.buf[2..10].try_into().expect("8"));
+                let raw = u64::from_be_bytes(available[2..10].try_into().expect("8"));
                 if raw < 65_536 {
                     return Err(WsProtocolError::new(CLOSE_PROTOCOL));
                 }
@@ -3006,15 +3041,16 @@ impl WsDecoder {
             return Err(WsProtocolError::new(CLOSE_PROTOCOL));
         }
         let frame_len = header_len + 4 + payload_len;
-        if self.buf.len() < frame_len {
+        if available.len() < frame_len {
             return Ok(None);
         }
-        let mask: [u8; 4] = self.buf[header_len..header_len + 4].try_into().expect("4");
-        let mut payload = self.buf[header_len + 4..frame_len].to_vec();
+        let mask: [u8; 4] = available[header_len..header_len + 4].try_into().expect("4");
+        let mut payload = available[header_len + 4..frame_len].to_vec();
         for (i, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[i % 4];
         }
-        self.buf.drain(..frame_len);
+        self.head += frame_len;
+        self.compact_if_needed();
         match opcode {
             OP_TEXT | OP_BINARY => Ok(Some(ParsedFrame::Data {
                 opcode,
@@ -3349,7 +3385,7 @@ fn deadline_expired(deadline: StreamDeadline) -> bool {
 
 fn expire_session(client: std::net::TcpStream, herdr: &mut UpstreamAttach) {
     eprintln!("serve-attach: session deadline expired; resetting client");
-    herdr.queue_close();
+    queue_upstream_close(herdr);
     let _ = herdr.flush_outbound();
     reset_with_linger_zero(client);
 }
@@ -3435,7 +3471,7 @@ struct ClientEventCtx<'a> {
 
 impl ClientEventCtx<'_> {
     fn close_with(&mut self, code: u16, reason: &[u8]) {
-        self.herdr.queue_close();
+        queue_upstream_close(self.herdr);
         begin_close(
             self.out,
             self.close_sent,
@@ -3445,6 +3481,15 @@ impl ClientEventCtx<'_> {
             Instant::now(),
             CloseQueue::TruncateToCurrentFrame,
         );
+    }
+
+    fn fail_upstream_queue(&mut self, error: &GlobalHerdrError) -> bool {
+        eprintln!("serve-attach: herdr upstream queue overflow: {error}");
+        self.close_with(CLOSE_INTERNAL, b"upstream outbound queue limit");
+        if let Some(down) = self.closing.as_mut() {
+            down.wait_echo = false;
+        }
+        true
     }
 
     fn handle_event(&mut self, event: WsEvent) -> bool {
@@ -3458,13 +3503,23 @@ impl ClientEventCtx<'_> {
                         if ack >= 1 && ack <= *self.pending_ack && u32::try_from(ack).is_ok() =>
                     {
                         *self.pending_ack -= ack;
-                        self.herdr
-                            .queue_credit(u32::try_from(ack).expect("guard proved u32"));
+                        if let Err(error) = self
+                            .herdr
+                            .queue_credit(u32::try_from(ack).expect("guard proved u32"))
+                        {
+                            return self.fail_upstream_queue(&error);
+                        }
                         *self.ack_stall_since = (*self.pending_ack != 0).then(Instant::now);
                     }
-                    Ok(ClientControl::Input(text)) => self.herdr.queue_input(text.as_bytes()),
+                    Ok(ClientControl::Input(text)) => {
+                        if let Err(error) = self.herdr.queue_input(text.as_bytes()) {
+                            return self.fail_upstream_queue(&error);
+                        }
+                    }
                     Ok(ClientControl::Resize { cols, rows }) => {
-                        self.herdr.queue_resize(cols, rows);
+                        if let Err(error) = self.herdr.queue_resize(cols, rows) {
+                            return self.fail_upstream_queue(&error);
+                        }
                     }
                     _ => self
                         .close_with(CLOSE_POLICY, b"unsupported or invalid attach control frame"),
@@ -3490,7 +3545,7 @@ impl ClientEventCtx<'_> {
             WsEvent::Pong(_) => {}
             WsEvent::Close { code } => {
                 *self.client_echoed_close = true;
-                self.herdr.queue_close();
+                queue_upstream_close(self.herdr);
                 if !*self.close_sent {
                     *self.close_sent = true;
                     self.out
@@ -3582,7 +3637,7 @@ enum FlushOutcome {
 
 impl SessionState<'_> {
     fn close_with(&mut self, code: u16, reason: &[u8], now: Instant, queue: CloseQueue) {
-        self.herdr.stream.queue_close();
+        queue_upstream_close(self.herdr.stream);
         begin_close(
             &mut self.out,
             &mut self.close_sent,
@@ -3627,7 +3682,7 @@ impl SessionState<'_> {
         {
             eprintln!("serve-attach: herdr outbound write{label}: {error}");
             self.herdr.dead = true;
-            self.herdr.stream.queue_close();
+            queue_upstream_close(self.herdr.stream);
             if self.closing.is_none() {
                 self.close_with(
                     CLOSE_INTERNAL,
@@ -3703,7 +3758,7 @@ impl SessionState<'_> {
                 match client.read(&mut self.read_chunk[..read_len]) {
                     Ok(0) => {
                         self.client = ClientPhase::Eof;
-                        self.herdr.stream.queue_close();
+                        queue_upstream_close(self.herdr.stream);
                         if !self.herdr.dead && self.herdr.stream.flush_outbound().is_err() {
                             eprintln!(
                                 "serve-attach: herdr outbound flush on client half-close failed"
@@ -3840,7 +3895,7 @@ impl SessionState<'_> {
         if matches!(self.drain, DrainPhase::Running) && draining() {
             self.drain = DrainPhase::Draining;
             if self.close_sent {
-                self.herdr.stream.queue_close();
+                queue_upstream_close(self.herdr.stream);
                 if let Some(down) = self.closing.as_mut()
                     && down.extend_on_progress
                 {
@@ -5025,6 +5080,140 @@ mod tests {
             pane_json_payload(true, Some("n252/t60"), &lines, true)["source"],
             "observed"
         );
+    }
+
+    #[test]
+    fn ws_decoder_handles_many_small_pong_frames_linearly() {
+        let count = 20_000usize;
+        let frame = masked_frame(OP_PONG, true, b"", [1, 2, 3, 4]);
+        assert_eq!(frame.len(), 6);
+        let mut wire = Vec::with_capacity(count * frame.len());
+        for _ in 0..count {
+            wire.extend_from_slice(&frame);
+        }
+        assert!(wire.len() <= MAX_CLIENT_BUF);
+        let total = wire.len();
+        let mut dec = WsDecoder::new(wire).unwrap();
+        for i in 0..count {
+            assert_eq!(dec.next_event().unwrap(), Some(WsEvent::Pong(Vec::new())));
+            if i == 0 {
+                assert_eq!(dec.head, frame.len());
+                assert_eq!(dec.buf.len(), total);
+            }
+        }
+        assert_eq!(dec.buffer_len(), 0);
+        assert!(dec.buf.is_empty());
+        assert_eq!(dec.head, 0);
+    }
+
+    #[test]
+    fn attach_slots_exempt_loopback_proxy_peers() {
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let guards: Vec<_> = (0..=WS_PER_PEER)
+            .map(|_| take_slot(Some(loopback)).unwrap())
+            .collect();
+        assert!(lock(&ATTACH_SLOTS.peers).is_empty());
+        drop(guards);
+
+        let peer_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let peer_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let guards_a: Vec<_> = (0..WS_PER_PEER)
+            .map(|_| take_slot(Some(peer_a)).unwrap())
+            .collect();
+        assert_eq!(take_slot(Some(peer_a)).err(), Some(AttachBusy::Peer));
+        let guard_b = take_slot(Some(peer_b)).unwrap();
+        drop((guards_a, guard_b));
+    }
+
+    fn test_remote_stream(mode: AttachMode) -> RemoteAttachStream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        drop(client);
+        RemoteAttachStream {
+            stream,
+            eof: false,
+            inbound: Vec::new(),
+            outbound: VecDeque::new(),
+            close_queued: false,
+            mode,
+        }
+    }
+
+    #[test]
+    fn local_attach_outbound_queue_overflow_returns_error() {
+        let (sock, _dir, _frames, mock) =
+            spawn_mock_herdr(true, |conn, frames| drain_wire_frames(conn, frames, false));
+        let mut stream = HerdrAttachStream::open_with_mode(&sock, "t1", 80, 24, true).unwrap();
+        let chunk = vec![b'x'; MAX_INPUT_DATA_BYTES];
+        let mut queued = 0usize;
+        let error = loop {
+            match stream.queue_input(&chunk) {
+                Ok(()) => {
+                    queued += 1;
+                    assert!(queued < 64);
+                }
+                Err(error) => break error,
+            }
+        };
+        assert!(queued >= 15);
+        assert!(error.message.contains("outbound queue exceeded"), "{error}");
+        assert!(stream.outbound_pending());
+        drop(stream);
+        mock.join().unwrap();
+    }
+
+    #[test]
+    fn remote_attach_overflow_reports_error_and_closes_session_cleanly() {
+        let max = REMOTE_ATTACH_MAX_OUTBOUND;
+        let mut remote = test_remote_stream(AttachMode::Interactive);
+        assert!(remote.queue_input(&vec![b'a'; max - 9]).is_ok());
+        assert!(remote.queue_credit(7).is_err());
+        assert!(remote.queue_resize(80, 24).is_err());
+        assert!(remote.queue_input(b"x").is_err());
+        assert!(remote.queue_close().is_err());
+        assert!(!remote.close_queued);
+        assert_eq!(remote.outbound.len(), max);
+        remote.outbound.clear();
+        assert!(remote.queue_close().is_ok());
+        assert!(remote.close_queued);
+        assert_eq!(remote.outbound.len(), 9);
+        assert_eq!(remote.outbound[4], WIRE_CLOSE);
+
+        let mut full = test_remote_stream(AttachMode::Interactive);
+        assert!(full.queue_input(&vec![b'z'; max - 9]).is_ok());
+        let mut upstream = UpstreamAttach::Remote(full);
+        let mut dec = WsDecoder::new(masked_frame(
+            OP_TEXT,
+            true,
+            br#"{"type":"input","data":"hi"}"#,
+            [1, 2, 3, 4],
+        ))
+        .unwrap();
+        let (
+            mut out,
+            mut close_sent,
+            mut closing,
+            mut echoed,
+            mut pending_ack,
+            mut stall,
+            mut fail,
+        ) = (WsOut::default(), false, None, false, 0u64, None, None);
+        let mut ctx = ClientEventCtx {
+            out: &mut out,
+            herdr: &mut upstream,
+            close_sent: &mut close_sent,
+            closing: &mut closing,
+            client_echoed_close: &mut echoed,
+            pending_ack: &mut pending_ack,
+            ack_stall_since: &mut stall,
+            protocol_failure: &mut fail,
+            mode: AttachMode::Interactive,
+        };
+        assert!(ctx.drain(&mut dec));
+        assert!(close_sent);
+        assert_eq!(&out.bytes[2..4], &CLOSE_INTERNAL.to_be_bytes());
     }
 
     #[test]

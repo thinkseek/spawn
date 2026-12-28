@@ -19,7 +19,12 @@ fn ticket_wire_framing_guards_and_busy_refusal_contract() {
         (
             "POST /api/agents/t1/attach-ticket HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\
              Origin: http://127.0.0.1:PORT\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-            411,
+            404,
+        ),
+        (
+            "POST /api/agents/t1/attach-ticket HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\
+             Origin: http://127.0.0.1:PORT\r\nTransfer-Encoding: gzip\r\n\r\n",
+            400,
         ),
         (
             "POST /api/agents/t1/attach-ticket HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\
