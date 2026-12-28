@@ -20,6 +20,22 @@ export interface ProjectResidentCardModel {
   resumableNodes: number;
 }
 
+export function humanizeResidentSession(
+  sessionId: string,
+  name: string,
+  locale: Locale,
+): string | null {
+  const trimmed = sessionId.trim();
+  if (!trimmed || trimmed === `session_resident_${name}`) return null;
+  const stripped = trimmed
+    .replace(/^session_resident_/i, "")
+    .replace(/^session_/i, "")
+    .replace(/[_-]+/g, " ")
+    .trim();
+  if (!stripped || stripped.toLowerCase() === name.trim().toLowerCase()) return null;
+  return tr(locale, `专属会话 · ${stripped}`, `Session · ${stripped}`);
+}
+
 export function deriveProjectResidents(
   residents: readonly Resident[] | undefined,
   missions: readonly Mission[] | undefined,
@@ -109,7 +125,18 @@ export function ProjectResidentsBand(p: {
                 <ToneChip tone={card.tone}>{card.stateLabel}</ToneChip>
               </div>
               {card.missionTitle && <p className="line-clamp-1 text-micro font-medium text-foreground/90" title={card.missionTitle}>{card.missionTitle}</p>}
-              <p className="truncate font-mono text-[10px] text-faint-foreground" title={card.sessionId}>{card.sessionId}</p>
+              {(() => {
+                const sessionHint =
+                  humanizeResidentSession(card.sessionId, card.name, p.locale) ??
+                  (!card.missionTitle
+                    ? t("专属常驻会话 · 待绑定项目", "Dedicated resident session · no active mission")
+                    : null);
+                return sessionHint ? (
+                  <p className="truncate text-micro text-faint-foreground" title={card.sessionId}>
+                    {sessionHint}
+                  </p>
+                ) : null;
+              })()}
             </div>
             <div className="flex items-center justify-between gap-2 border-t border-surface-border/60 pt-2 text-micro">
               <span className="inline-flex min-w-0 items-center gap-1 text-faint-foreground">
@@ -118,9 +145,28 @@ export function ProjectResidentsBand(p: {
               </span>
               <div className="flex shrink-0 items-center gap-2">
                 {card.missionId !== null && p.onOpenMission && (
-                  <button type="button" onClick={() => p.onOpenMission?.(card.missionId!)} className={cx("rounded text-[11px] font-medium text-muted-foreground hover:text-foreground", FOCUS_RING)}>{t("项目", "Mission")}</button>
+                  <button
+                    type="button"
+                    onClick={() => p.onOpenMission?.(card.missionId!)}
+                    className={cx(
+                      "rounded text-[11px] font-medium text-muted-foreground hover:text-foreground pointer-coarse:inline-flex pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px] pointer-coarse:items-center pointer-coarse:justify-center pointer-coarse:px-2",
+                      FOCUS_RING,
+                    )}
+                  >
+                    {t("项目", "Mission")}
+                  </button>
                 )}
-                <button type="button" onClick={() => p.onOpenAgent(card.sessionId)} className={cx("rounded text-[11px] font-medium text-info hover:underline", FOCUS_RING)}>{t("会话 ↗", "Session ↗")}</button>
+                <button
+                  type="button"
+                  title={t(`打开常驻会话 (${card.sessionId})`, `Open resident session (${card.sessionId})`)}
+                  onClick={() => p.onOpenAgent(card.sessionId)}
+                  className={cx(
+                    "rounded text-[11px] font-medium text-info hover:underline pointer-coarse:inline-flex pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px] pointer-coarse:items-center pointer-coarse:justify-center pointer-coarse:px-2",
+                    FOCUS_RING,
+                  )}
+                >
+                  {t("会话 ↗", "Session ↗")}
+                </button>
               </div>
             </div>
           </div>
