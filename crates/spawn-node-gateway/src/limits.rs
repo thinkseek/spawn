@@ -111,8 +111,23 @@ impl Limiter {
         Rates::unpack(self.rates.load(Ordering::Acquire))
     }
 
-    /// Consumes one token from both `source` and `node_id` buckets, or returns false.
-    pub fn allow(&self, class: Class, source: IpAddr, node_id: &str) -> bool {
+    /// Consumes one token from `source`'s pre-auth bucket, or returns false.
+    ///
+    /// Runs before any signature verification, so it must never allocate or
+    /// debit an attacker-chosen [`Subject::Node`] bucket.
+    pub fn allow_source(&self, class: Class, source: IpAddr) -> bool {
+        self.take_subject(class, Subject::Source(source))
+    }
+
+    /// Consumes one token from `node_id`'s post-auth bucket, or returns false.
+    ///
+    /// Callers must only invoke this after the request signature has been
+    /// verified against the cached or ledger-pinned node key.
+    pub fn allow_node(&self, class: Class, node_id: &str) -> bool {
+        self.take_subject(class, Subject::Node(node_id.to_string()))
+    }
+
+    fn take_subject(&self, class: Class, subject: Subject) -> bool {
         let (rates, now) = (self.rates(), Instant::now());
         let mut buckets = self
             .buckets
@@ -125,13 +140,7 @@ impl Limiter {
             });
         }
         let cap = rates.of(class);
-        take(&mut buckets, (class, Subject::Source(source)), cap, now)
-            && take(
-                &mut buckets,
-                (class, Subject::Node(node_id.to_string())),
-                cap,
-                now,
-            )
+        take(&mut buckets, (class, subject), cap, now)
     }
 }
 

@@ -108,7 +108,7 @@ impl Gateway {
         db_meta["storage_backend"] = Value::String(storage_backend.to_string());
         db_meta["storage_key"] = Value::String(object_key.clone());
 
-        let cached_key = self.verify_cached(checked)?;
+        let cached_key = self.cached_key(&checked.envelope.node_id);
         let env = &checked.envelope;
         let (called, _) = self
             .verified_ledger_call(checked, cached_key, false, |l, c| {

@@ -567,20 +567,9 @@ impl Gateway {
                 _ => BAD,
             });
         }
-        let class = match verb {
-            Verb::Artifact(_)
-            | Verb::RegistryManifest
-            | Verb::CasHave
-            | Verb::CasObjectGet { .. }
-            | Verb::CasObjectPut { .. }
-            | Verb::CasBatchGet
-            | Verb::CasBatchPut { .. }
-            | Verb::RawSessionSegment => Class::Artifact,
-            _ => Class::Api,
-        };
         if !self
             .limiter
-            .allow(class, source_address(request), &envelope.node_id)
+            .allow_source(verb_class(&verb), source_address(request))
         {
             return Err(Refusal::RateLimited.into());
         }
@@ -715,12 +704,32 @@ impl Gateway {
         })
     }
 
+    /// Debits the authenticated node's rate-limit bucket.
+    ///
+    /// Must only be called after the request signature has verified against
+    /// the cached or pinned node key.
+    fn charge_authenticated_node(&self, checked: &Checked<'_>) -> Result<(), Answer> {
+        if self
+            .limiter
+            .allow_node(verb_class(&checked.verb), &checked.envelope.node_id)
+        {
+            Ok(())
+        } else {
+            Err(Refusal::RateLimited.into())
+        }
+    }
+
+    pub(crate) fn cached_key(&self, node_id: &str) -> Option<PublicKey> {
+        self.keys.get(node_id).map(|cached| cached.key)
+    }
+
     pub(crate) fn verify_cached(&self, checked: &Checked<'_>) -> Result<Option<PublicKey>, Answer> {
         match self.keys.get(&checked.envelope.node_id) {
             Some(cached) => {
                 checked
                     .verify(&cached.key)
                     .map_err(|_| Answer::from(Refusal::BadSignature))?;
+                self.charge_authenticated_node(checked)?;
                 Ok(Some(cached.key))
             }
             None => Ok(None),
@@ -736,6 +745,7 @@ impl Gateway {
         checked
             .verify(&cached.key)
             .map_err(|_| Answer::from(Refusal::BadSignature))?;
+        self.charge_authenticated_node(checked)?;
         Ok(cached.node_name)
     }
 
@@ -914,6 +924,10 @@ impl Gateway {
         let (Some(key), true) = (verified, called.committed) else {
             return Err((verified.is_some(), Answer::Refuse(Refusal::Unavailable)));
         };
+        if cached_key.is_none() {
+            self.charge_authenticated_node(checked)
+                .map_err(|err| (true, err))?;
+        }
         if insert_key {
             self.keys.insert(&env.node_id, key, &env.boot_id);
         } else {
@@ -977,6 +991,7 @@ impl Gateway {
         checked
             .verify(&pubkey)
             .map_err(|_| Answer::Refuse(Refusal::BadSignature))?;
+        self.charge_authenticated_node(checked)?;
         let spec_bytes = &body[span::member(body, "spec").ok_or(BAD)?];
         NodeSpec::parse(spec_bytes).map_err(|_| BAD)?;
         let spec: Value = serde_json::from_slice(spec_bytes).map_err(|_| BAD)?;
@@ -1065,6 +1080,9 @@ impl Gateway {
             let (Some(key), true) = (verified, called.committed) else {
                 return Err(Refusal::Unavailable.into());
             };
+            if cached_key.is_none() {
+                self.charge_authenticated_node(checked)?;
+            }
             self.publish_verified_key(
                 &envelope.node_id,
                 key,
@@ -1454,6 +1472,20 @@ pub fn build_grant_with_offload(
         return Err(format!("{}: {} bytes", grant.job_id, bytes.len()));
     }
     Ok(bytes)
+}
+
+fn verb_class(verb: &Verb) -> Class {
+    match verb {
+        Verb::Artifact(_)
+        | Verb::RegistryManifest
+        | Verb::CasHave
+        | Verb::CasObjectGet { .. }
+        | Verb::CasObjectPut { .. }
+        | Verb::CasBatchGet
+        | Verb::CasBatchPut { .. }
+        | Verb::RawSessionSegment => Class::Artifact,
+        _ => Class::Api,
+    }
 }
 
 fn verify_with_cached(

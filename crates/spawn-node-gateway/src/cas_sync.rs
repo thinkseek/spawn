@@ -1,18 +1,19 @@
 //! Cross-host D6 CAS incremental sync, batch get/put, and durable checkpoint endpoints.
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use spawn_cas::{
-    ChunkIndex, CommitObject, CommitV2, Digest, GitOid, GitOidCache, JournalEntry, NS_BLOB,
-    NS_TREE, OnDamage, Snapshot, Store, Tree, TreeEntryKind, WriteBarrier, project_snapshot_oid,
-    sha256_of,
+    Algo, ChunkIndex, CommitObject, CommitV2, Digest, GitOid, GitOidCache, JournalEntry,
+    MAX_VERIFIED_CHUNKED_FILE_BYTES, NS_BLOB, NS_TREE, OnDamage, Snapshot, Store, Tree,
+    TreeEntryKind, WriteBarrier, project_snapshot_oid, sha256_of,
 };
 use spawn_node_proto::cas_batch::{
-    BatchGetEncoder, CAS_BATCH_MAX_PAYLOAD_BYTES, CasBatchGetRequest, CasBatchPutResponse,
-    decode_batch_put,
+    BatchGetEncoder, CAS_BATCH_MAX_PAYLOAD_BYTES, CasBatchGetRequest, CasBatchPutEntry,
+    CasBatchPutResponse, decode_batch_put,
 };
 use spawn_node_proto::cas_sync::{
     CAS_GLOBAL_MAX_STAGED_BYTES, CAS_JOB_MAX_STAGED_BYTES, CAS_MAX_OBJECT_BYTES,
@@ -340,6 +341,115 @@ fn cas_present_verified(cas: &Store, digest: &Digest) -> Result<u64, spawn_cas::
     cas.verify_stored_chunk_index(digest)
 }
 
+/// Probes each unique digest at most once while preserving request order and
+/// duplicate entries in the `have` / `missing` response arrays.
+fn partition_cas_have(
+    raw_digests: Vec<String>,
+    mut probe: impl FnMut(&Digest) -> bool,
+) -> Result<(Vec<String>, Vec<String>), Answer> {
+    let mut probed: HashMap<Digest, bool> = HashMap::new();
+    let (mut have, mut missing) = (Vec::new(), Vec::new());
+    for raw in raw_digests {
+        let digest = Digest::parse(&raw).map_err(|_| BAD)?;
+        let present = if let Some(&present) = probed.get(&digest) {
+            present
+        } else {
+            let present = probe(&digest);
+            probed.insert(digest, present);
+            present
+        };
+        if present {
+            have.push(raw);
+        } else {
+            missing.push(raw);
+        }
+    }
+    Ok((have, missing))
+}
+
+struct DecodedBatchPut {
+    digests: Vec<Digest>,
+    decoded: Vec<Option<ChunkIndex>>,
+    total_bytes: u64,
+}
+
+fn decode_batch_put_entries(entries: &[CasBatchPutEntry]) -> Result<DecodedBatchPut, Answer> {
+    let mut digests = Vec::with_capacity(entries.len());
+    let mut decoded = Vec::with_capacity(entries.len());
+    let mut total_bytes = 0u64;
+    for entry in entries {
+        let digest = Digest::from_raw_sha256(entry.digest);
+        decoded.push(decode_cas_put_payload(entry.kind, &digest, &entry.payload)?);
+        digests.push(digest);
+        total_bytes =
+            total_bytes.saturating_add(u64::try_from(entry.payload.len()).unwrap_or(u64::MAX));
+    }
+    Ok(DecodedBatchPut {
+        digests,
+        decoded,
+        total_bytes,
+    })
+}
+
+/// Pre-validates every batch entry before any entry is written to disk.
+fn prevalidate_batch_entries(
+    cas: &Store,
+    entries: &[CasBatchPutEntry],
+    decoded: &[Option<ChunkIndex>],
+    digests: &[Digest],
+) -> Result<(), Answer> {
+    let mut earlier: HashMap<Digest, &[u8]> = HashMap::new();
+    for ((entry, chunk_idx), digest) in entries.iter().zip(decoded).zip(digests) {
+        if entry.kind == CasObjectKind::ChunkIndex {
+            let idx = chunk_idx.as_ref().ok_or(BAD)?;
+            validate_batch_chunk_index(cas, digest, idx, &earlier)?;
+        } else if matches!(entry.kind, CasObjectKind::Blob | CasObjectKind::Chunk) {
+            earlier.insert(digest.clone(), entry.payload.as_slice());
+        }
+    }
+    Ok(())
+}
+
+/// Validates a batch-put `ChunkIndex` against existing CAS chunks plus earlier
+/// Blob/Chunk entries in the same batch, before any entry is written to disk.
+fn validate_batch_chunk_index(
+    cas: &Store,
+    digest: &Digest,
+    idx: &ChunkIndex,
+    earlier: &HashMap<Digest, &[u8]>,
+) -> Result<(), Answer> {
+    if &idx.file_id != digest || idx.file_size > MAX_VERIFIED_CHUNKED_FILE_BYTES {
+        return Err(BAD);
+    }
+    let sum = idx
+        .chunks
+        .iter()
+        .try_fold(0u64, |acc, chunk| acc.checked_add(u64::from(chunk.len)))
+        .ok_or(BAD)?;
+    if sum != idx.file_size {
+        return Err(BAD);
+    }
+    let mut hasher = Algo::Sha256.hasher();
+    for chunk in &idx.chunks {
+        let bytes: Cow<'_, [u8]> = if let Some(bytes) = earlier.get(&chunk.id) {
+            Cow::Borrowed(*bytes)
+        } else {
+            Cow::Owned(
+                cas.read_with_bounded(&chunk.id, OnDamage::Keep, u64::from(chunk.len))
+                    .map_err(|_| BAD)?,
+            )
+        };
+        if u64::try_from(bytes.len()).ok() != Some(u64::from(chunk.len)) {
+            return Err(BAD);
+        }
+        hasher.update(&bytes);
+    }
+    if hasher.finish() != *digest {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
 fn decode_cas_put_payload(
     kind: CasObjectKind,
     digest: &Digest,
@@ -471,35 +581,6 @@ fn verify_blob_present_cas(
     Ok(size)
 }
 
-fn require_authorized_blob(
-    cas: &Store,
-    digest: &Digest,
-    label: &str,
-    out: &mut HashSet<Digest>,
-) -> Result<(), spawn_cas::CasError> {
-    if !cas.has_blob(digest) {
-        return Err(spawn_cas::CasError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("CAS {label} {digest} has neither object nor chunk index"),
-        )));
-    }
-    collect_authorized_blob(cas, digest, out)
-}
-
-fn collect_authorized_blob(
-    cas: &Store,
-    blob: &Digest,
-    out: &mut HashSet<Digest>,
-) -> Result<(), spawn_cas::CasError> {
-    out.insert(blob.clone());
-    if cas.chunk_index_path(blob).is_file() {
-        for chunk in &cas.read_chunk_index(blob)?.chunks {
-            out.insert(chunk.id.clone());
-        }
-    }
-    Ok(())
-}
-
 /// Reads a snapshot or commit envelope's `(tree, parents)` if `digest` decodes as either.
 fn read_envelope_links(cas: &Store, digest: &Digest) -> Option<(Digest, Vec<Digest>)> {
     if let Ok(snap) = cas.read_merkle_snapshot(digest) {
@@ -516,6 +597,7 @@ struct TreeWalker<'a> {
     sizes: HashMap<Digest, u64>,
     heights: HashMap<Digest, u32>,
     active: HashSet<Digest>,
+    expanded_blobs: HashSet<Digest>,
 }
 
 impl<'a> TreeWalker<'a> {
@@ -526,7 +608,36 @@ impl<'a> TreeWalker<'a> {
             sizes: HashMap::new(),
             heights: HashMap::new(),
             active: HashSet::new(),
+            expanded_blobs: HashSet::new(),
         }
+    }
+
+    fn require_authorized_blob(
+        &mut self,
+        digest: &Digest,
+        label: &str,
+    ) -> Result<(), spawn_cas::CasError> {
+        if !self.cas.has_blob(digest) {
+            return Err(spawn_cas::CasError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("CAS {label} {digest} has neither object nor chunk index"),
+            )));
+        }
+        self.collect_authorized_blob(digest)
+    }
+
+    fn collect_authorized_blob(&mut self, blob: &Digest) -> Result<(), spawn_cas::CasError> {
+        self.graph.insert(blob.clone());
+        if !self.expanded_blobs.insert(blob.clone()) {
+            return Ok(());
+        }
+        if self.cas.chunk_index_path(blob).is_file() {
+            let chunks = self.cas.read_chunk_index(blob)?.chunks;
+            for chunk in chunks {
+                self.graph.insert(chunk.id);
+            }
+        }
+        Ok(())
     }
 
     fn visit(&mut self, tree_digest: &Digest, depth: u32) -> Result<u32, spawn_cas::CasError> {
@@ -557,7 +668,7 @@ impl<'a> TreeWalker<'a> {
                 }
                 TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
                     verify_blob_present_cas(self.cas, &id, Some(entry.size), &mut self.sizes)?;
-                    collect_authorized_blob(self.cas, &id, &mut self.graph)?;
+                    self.collect_authorized_blob(&id)?;
                 }
                 TreeEntryKind::Gitlink => {}
             }
@@ -590,7 +701,7 @@ fn expand_root_into(
         seed_trees.push(tree);
         lineage.extend(parents);
     } else {
-        require_authorized_blob(walker.cas, root, "root", &mut walker.graph)?;
+        walker.require_authorized_blob(root, "root")?;
         return Ok(());
     }
     while let Some(parent) = lineage.pop() {
@@ -609,7 +720,7 @@ fn expand_root_into(
             seed_trees.push(tree);
             lineage.extend(grandparents);
         } else {
-            require_authorized_blob(walker.cas, &parent, "ancestor", &mut walker.graph)?;
+            walker.require_authorized_blob(&parent, "ancestor")?;
         }
     }
     for tree in seed_trees {
@@ -928,13 +1039,24 @@ impl JobGrants {
         digests: &[Digest],
         now_ms: u64,
     ) {
+        self.complete_upload_slots_partial(job_id, lease_epoch, digests, digests, now_ms);
+    }
+
+    fn complete_upload_slots_partial(
+        &self,
+        job_id: &str,
+        lease_epoch: u64,
+        all: &[Digest],
+        written: &[Digest],
+        now_ms: u64,
+    ) {
         let uploaded = {
             let mut jobs = lock(&self.jobs);
             let Some(grant) = jobs.get_mut(&(job_id.to_owned(), lease_epoch)) else {
                 return;
             };
             grant.last_touch_ms = now_ms;
-            for d in digests {
+            for d in all {
                 release_pending_ref(&mut grant.pending_uploads, d);
             }
             Arc::clone(&grant.uploaded)
@@ -942,7 +1064,7 @@ impl JobGrants {
         let mut set = uploaded
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for d in digests {
+        for d in written {
             set.insert(d.clone());
         }
     }
@@ -1104,6 +1226,18 @@ impl BatchUploadSlots<'_> {
             now_ms,
         );
     }
+
+    /// Releases every pending slot and marks only the already-written digests uploaded.
+    pub(crate) fn commit_partial(mut self, written: &[Digest], now_ms: u64) {
+        self.committed = true;
+        self.grants.complete_upload_slots_partial(
+            &self.job_id,
+            self.lease_epoch,
+            &self.digests,
+            written,
+            now_ms,
+        );
+    }
 }
 
 impl Drop for BatchUploadSlots<'_> {
@@ -1261,15 +1395,9 @@ impl Gateway {
         self.authorize_cas_lease(checked, &req.job_id, req.lease_epoch, false, now)?;
         let cas = self.cas_store()?;
         let view = self.cas_grants.view(cas, &req.job_id, req.lease_epoch, now);
-        let (mut have, mut missing) = (Vec::new(), Vec::new());
-        for raw in req.digests {
-            let digest = Digest::parse(&raw).map_err(|_| BAD)?;
-            if view.allows(&digest) && cas_present_verified(cas, &digest).is_ok() {
-                have.push(raw);
-            } else {
-                missing.push(raw);
-            }
-        }
+        let (have, missing) = partition_cas_have(req.digests, |digest| {
+            view.allows(digest) && cas_present_verified(cas, digest).is_ok()
+        })?;
         let resp = CasHaveResponse {
             v: VERSION,
             have,
@@ -1463,18 +1591,14 @@ impl Gateway {
         rid: &Rid,
     ) -> Flow {
         let batch = decode_batch_put(checked.signed_body).map_err(|_| BAD)?;
-        let mut digests = Vec::with_capacity(batch.entries.len());
-        let mut decoded = Vec::with_capacity(batch.entries.len());
-        let mut total_bytes = 0u64;
-        for entry in &batch.entries {
-            let digest = Digest::from_raw_sha256(entry.digest);
-            decoded.push(decode_cas_put_payload(entry.kind, &digest, &entry.payload)?);
-            digests.push(digest);
-            total_bytes =
-                total_bytes.saturating_add(u64::try_from(entry.payload.len()).unwrap_or(u64::MAX));
-        }
+        let DecodedBatchPut {
+            digests,
+            decoded,
+            total_bytes,
+        } = decode_batch_put_entries(&batch.entries)?;
         self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
+        prevalidate_batch_entries(cas, &batch.entries, &decoded, &digests)?;
         let upload_slots = self
             .cas_grants
             .reserve_upload_slots_batch(&query.job_id, query.lease_epoch, digests.clone(), now)
@@ -1495,7 +1619,8 @@ impl Gateway {
                 budget: &self.cas_staging,
                 reservation: Some(res),
             });
-        let mut batch_committed = Vec::new();
+        let (mut batch_committed, mut written_digests, mut failure) =
+            (Vec::new(), Vec::new(), None::<Answer>);
         for ((entry, chunk_idx), digest) in batch.entries.iter().zip(decoded).zip(digests) {
             let put_entry = PutEntry {
                 node_id: &checked.envelope.node_id,
@@ -1507,17 +1632,25 @@ impl Gateway {
                 chunk_idx,
                 now,
             };
-            let (was_stored, structural) = if batch_reservation.is_some() {
+            let outcome = if batch_reservation.is_some() {
                 Self::write_cas_entry_with_barrier(
                     cas,
                     &put_entry,
                     WriteBarrier::DeferredToSyncStore,
-                )?
+                )
             } else {
-                self.commit_cas_put_entry(cas, &put_entry, WriteBarrier::DeferredToSyncStore)?
+                self.commit_cas_put_entry(cas, &put_entry, WriteBarrier::DeferredToSyncStore)
+            };
+            let (was_stored, structural) = match outcome {
+                Ok(result) => result,
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
             };
             if was_stored {
                 stored += 1;
+                written_digests.push(digest.clone());
                 if entry.kind != CasObjectKind::ChunkIndex {
                     any_deferred = true;
                 }
@@ -1536,15 +1669,18 @@ impl Gateway {
                 deduped += 1;
             }
         }
-        if any_deferred {
-            cas.sync_store()
-                .map_err(|_| Answer::Refuse(Refusal::Unavailable))?;
+        if failure.is_none() && any_deferred && cas.sync_store().is_err() {
+            failure = Some(Answer::Refuse(Refusal::Unavailable));
         }
         if let Some(guard) = batch_reservation {
             guard.commit_split(&batch_committed);
         }
         self.cas_grants
             .invalidate_closures_batch(&non_structural, any_structural);
+        if let Some(err) = failure {
+            upload_slots.commit_partial(&written_digests, now);
+            return Err(err);
+        }
         upload_slots.commit(now);
         let resp = CasBatchPutResponse {
             v: VERSION,
@@ -1565,6 +1701,9 @@ impl Gateway {
         now: u64,
     ) -> Result<ClosureGraph, Answer> {
         let snapshot = cas.read_merkle_snapshot(snapshot_digest).map_err(|_| BAD)?;
+        if snapshot.parents.len() > MAX_LINEAGE_SNAPSHOTS {
+            return Err(BAD);
+        }
         let mut walker = TreeWalker::new(cas);
         walker.graph.insert(snapshot_digest.clone());
         walker.graph.insert(snapshot.tree.clone());
@@ -1573,17 +1712,18 @@ impl Gateway {
         let mut lineage = Vec::new();
         let mut lineage_visited = 0usize;
         for parent in &snapshot.parents {
+            if !seen_lineage.insert(parent.clone()) {
+                continue;
+            }
+            lineage_visited = lineage_visited.saturating_add(1);
+            if lineage_visited > MAX_LINEAGE_SNAPSHOTS {
+                return Err(BAD);
+            }
             walker.graph.insert(parent.clone());
             let (tree, grandparents) = read_envelope_links(cas, parent).ok_or(BAD)?;
             walker.graph.insert(tree.clone());
             walker.visit(&tree, 0).map_err(|_| BAD)?;
-            if seen_lineage.insert(parent.clone()) {
-                lineage_visited = lineage_visited.saturating_add(1);
-                if lineage_visited > MAX_LINEAGE_SNAPSHOTS {
-                    return Err(BAD);
-                }
-                lineage.extend(grandparents);
-            }
+            lineage.extend(grandparents);
         }
         while let Some(ancestor) = lineage.pop() {
             if !seen_lineage.insert(ancestor.clone()) {
@@ -1599,7 +1739,8 @@ impl Gateway {
                 walker.visit(&tree, 0).map_err(|_| BAD)?;
                 lineage.extend(grandparents);
             } else {
-                require_authorized_blob(cas, &ancestor, "ancestor", &mut walker.graph)
+                walker
+                    .require_authorized_blob(&ancestor, "ancestor")
                     .map_err(|_| BAD)?;
             }
         }
@@ -1615,10 +1756,13 @@ impl Gateway {
                 return Err(BAD);
             }
             verify_blob_present_cas(cas, &digest, None, &mut walker.sizes).map_err(|_| BAD)?;
-            collect_authorized_blob(cas, &digest, &mut walker.graph).map_err(|_| BAD)?;
+            walker.collect_authorized_blob(&digest).map_err(|_| BAD)?;
         }
         if let Some(parent) = req.parent_snapshot.as_deref() {
             let parent_digest = Digest::parse(parent).map_err(|_| BAD)?;
+            if read_envelope_links(cas, &parent_digest).is_none() {
+                return Err(BAD);
+            }
             walker.graph.insert(parent_digest.clone());
             if !seen_lineage.contains(&parent_digest)
                 && parent_digest != *snapshot_digest
@@ -2016,6 +2160,110 @@ mod leased_object_wait_tests {
             elapsed < Duration::from_millis(500),
             "unauthorized read must fail fast, elapsed={elapsed:?}"
         );
+    }
+
+    #[test]
+    fn cas_have_probes_each_unique_digest_once_and_preserves_duplicates() {
+        let a = sha256_of(b"have-a");
+        let b = sha256_of(b"have-b");
+        let mut calls = HashMap::new();
+        let (have, missing) = partition_cas_have(
+            vec![
+                a.to_string(),
+                a.to_string(),
+                b.to_string(),
+                a.to_string(),
+                b.to_string(),
+            ],
+            |digest| {
+                *calls.entry(digest.clone()).or_insert(0usize) += 1;
+                digest == &a
+            },
+        )
+        .unwrap();
+        assert_eq!(have, vec![a.to_string(), a.to_string(), a.to_string()]);
+        assert_eq!(missing, vec![b.to_string(), b.to_string()]);
+        assert_eq!(calls.get(&a), Some(&1));
+        assert_eq!(calls.get(&b), Some(&1));
+    }
+
+    #[test]
+    fn tree_walker_expands_shared_chunked_blob_once_and_keeps_exact_graph() {
+        let env = TempCas::new("memo");
+        let cas = Arc::clone(&env.cas);
+        let (c1, c2) = (&b"chunk-one"[..], &b"chunk-two"[..]);
+        let whole = [c1, c2].concat();
+        let file_id = sha256_of(&whole);
+        let chunk1 = sha256_of(c1);
+        let chunk2 = sha256_of(c2);
+        cas.put(NS_BLOB, &mut &c1[..], &chunk1).unwrap();
+        cas.put(NS_BLOB, &mut &c2[..], &chunk2).unwrap();
+        let idx = ChunkIndex {
+            file_id: file_id.clone(),
+            file_size: u64::try_from(whole.len()).unwrap(),
+            chunker: spawn_cas::CHUNKER_FASTCDC_V1,
+            chunks: vec![
+                spawn_cas::ChunkRef {
+                    id: chunk1.clone(),
+                    len: u32::try_from(c1.len()).unwrap(),
+                },
+                spawn_cas::ChunkRef {
+                    id: chunk2.clone(),
+                    len: u32::try_from(c2.len()).unwrap(),
+                },
+            ],
+        };
+        cas.put_chunk_index(NS_BLOB, &idx).unwrap();
+        let entries = |prefix: &str| -> Vec<spawn_cas::TreeEntry> {
+            (0..64)
+                .map(|i| {
+                    spawn_cas::TreeEntry::file(format!("{prefix}{i:02}"), &file_id, idx.file_size)
+                })
+                .collect()
+        };
+        let first = cas
+            .put_tree(&spawn_cas::Tree::from_entries(entries("a")).unwrap())
+            .unwrap();
+        let second = cas
+            .put_tree(&spawn_cas::Tree::from_entries(entries("b")).unwrap())
+            .unwrap();
+
+        let mut walker = TreeWalker::new(&cas);
+        walker.visit(&first, 0).unwrap();
+        let expected: HashSet<Digest> = [
+            first.clone(),
+            file_id.clone(),
+            chunk1.clone(),
+            chunk2.clone(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(walker.graph, expected);
+        assert_eq!(walker.expanded_blobs.len(), 1);
+        assert!(walker.expanded_blobs.contains(&file_id));
+
+        // Corrupt the on-disk chunk index after the first expansion: a walk of
+        // a second tree sharing the same chunked blob must reuse the memoized
+        // expansion instead of re-reading and failing on the index.
+        let idx_path = cas.chunk_index_path(&file_id);
+        std::fs::set_permissions(
+            &idx_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::write(&idx_path, b"corrupt").unwrap();
+        std::fs::set_permissions(
+            &idx_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o444),
+        )
+        .unwrap();
+
+        walker.visit(&second, 0).unwrap();
+        let expected: HashSet<Digest> = [first, second, file_id, chunk1, chunk2]
+            .into_iter()
+            .collect();
+        assert_eq!(walker.graph, expected);
+        assert_eq!(walker.expanded_blobs.len(), 1);
     }
 
     /// An authorized object that never arrives gives up at the bounded deadline.

@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use spawn_cas::{
-    CHUNK_MAX, COMMIT_V2_MAGIC, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2,
-    DEFAULT_PERSISTENT_GC_GRACE, Digest, GcFenceBinding, GitOid, GitOidCache, JournalEntry,
-    NS_BLOB, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation, WorkBoundary,
-    WorkChange, bind_gc_fence, empty_tree_digest, fastcdc_gear_table, git_blob_oid_of_bytes,
-    next_chunk_len, project_blob_oid, project_snapshot_oid, project_tree_oid, sha256_of,
-    verify_gc_fence,
+    CHUNK_MAX, COMMIT_V2_MAGIC, CasError, CommitActor, CommitIntent, CommitObject, CommitOrigin,
+    CommitV2, DEFAULT_PERSISTENT_GC_GRACE, Digest, GcFenceBinding, GitOid, GitOidCache,
+    JournalEntry, NS_BLOB, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
+    WorkBoundary, WorkChange, bind_gc_fence, empty_tree_digest, fastcdc_gear_table,
+    git_blob_oid_of_bytes, next_chunk_len, project_blob_oid, project_snapshot_oid,
+    project_tree_oid, sha256_of, verify_gc_fence,
 };
 
 struct Scratch(PathBuf);
@@ -59,6 +59,45 @@ fn v1_snap(tree: Digest, msg: &str) -> Snapshot {
         commit_body: format!("author a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\n{msg}\n")
             .into_bytes(),
     }
+}
+
+#[test]
+fn snapshot_decode_rejects_duplicate_and_excess_parents() {
+    let tree = empty_tree_digest();
+    let parent = sha256_of(b"parent-1");
+    let body = b"ok\n";
+    let snapshot_bytes = |parents: &[Digest]| {
+        use std::fmt::Write as _;
+        let mut header = format!("spawn-snapshot-v1\ntree {tree}\n");
+        for parent in parents {
+            let _ = writeln!(header, "parent {parent}");
+        }
+        let _ = writeln!(header, "commit {}", body.len());
+        let mut bytes = header.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    };
+
+    let dup = snapshot_bytes(&[parent.clone(), parent.clone()]);
+    assert!(matches!(
+        Snapshot::decode(&dup),
+        Err(CasError::BadFormat(_))
+    ));
+    let dup_snapshot = Snapshot {
+        tree: tree.clone(),
+        parents: vec![parent.clone(), parent],
+        commit_body: body.to_vec(),
+    };
+    assert!(matches!(dup_snapshot.encode(), Err(CasError::BadFormat(_))));
+
+    let over: Vec<Digest> = (0..=1024u32).map(|i| sha256_of(&i.to_be_bytes())).collect();
+    assert!(matches!(
+        Snapshot::decode(&snapshot_bytes(&over)),
+        Err(CasError::BadFormat(_))
+    ));
+
+    let max: Vec<Digest> = (0..1024u32).map(|i| sha256_of(&i.to_be_bytes())).collect();
+    assert!(Snapshot::decode(&snapshot_bytes(&max)).is_ok());
 }
 
 #[test]
