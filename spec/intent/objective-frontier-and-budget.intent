@@ -1,0 +1,57 @@
+# Spawn objective frontier, scorecard delivery truth, and mission budget intent specification
+# Anchors continuous frontier planning, alert lifecycle, gate-check repair,
+# conservation-safe delivery reporting, distinct-family review sign-off, and
+# fail-closed atomic budget accounting.
+
+node objective-frontier-and-budget
+  must_hold: Frontier planning dispatches at most one planner task per source with exclusive leases and halts deferred or paused missions
+  must_hold: Stuck planner alerts open once per head, clear on gate checks, pause, close, or head move, and refire only on a new head
+  must_hold: Repair planning names broken objectives whose check the gate lacks and yields their tasks until the gate check exists
+  must_hold: Frontier snapshots stay within the snapshot cap, respect ordering and root intent bounds, and render conservation drift without double-counting
+  must_hold: Delivery outcome conservation counts unclassified events as the max of cohort and activity window so overlapping windows never double-count
+  must_hold: Scorecard delivery reports truthful window modes and conserves failure, actor, compute, and quality axes
+  must_hold: Cross-model sign-off requires a distinct model family and a reviewer outside the producer family before tightness is accepted
+  must_hold: Atomic budget reservations and daily caps fail closed so concurrent spend never oversubscribes or silently overruns
+  must_hold: Over-budget outcomes are recorded as explicit over_budget task failures that close or continue by attempt policy rather than silently succeeding
+  must_hold: Delivery conservation drift flows back into frontier snapshots and the built-in delivery-conservation intent evaluates zero-tolerance metrics
+  must_not: Dispatch duplicate planner tasks or alerts for one source or head, or bypass paused, halted, in-flight, or missing gate-check guards
+  must_not: Double-count overlapping cohort and activity unclassified events or report unclassified delivery drift as clean
+  must_not: Accept self-reviewed or same-family sign-off or admit work that exceeds an atomic budget cap or daily spend limit
+  must_not: Misreport delivery axes, actor attribution, or quality routing, or silently retire over-budget work
+  positive p_frontier_alert_cycle oracle=test:frontier_alert_clearing_refire_closed_and_head_move_contract: Frontier alerts clear on pause, close, and head move and refire only on new heads
+  positive p_frontier_dispatch_guards oracle=test:stalled_domain_dispatch_guards_and_sibling_exclusivity_contract: Stalled domain dispatch enforces in-flight, gate-check, L3 grading, and sibling exclusivity guards
+  positive p_selection_limits oracle=test:selection_workers_limits_and_metrics_matrix: Objective selection respects workers, limits, dependencies, and metrics
+  positive p_repair_verifier oracle=test:repair_planner_scope_halts_and_stuck_guards_contract: Repair planning scopes broken objectives, one repair per head, and validates backlog paths
+  positive p_gate_gap_yields oracle=test:an_objective_whose_check_the_gate_lacks_is_held_and_its_task_yields: An objective whose check the gate lacks is held and its task yields
+  positive p_backlog_problems oracle=test:backlog_problems_name_a_check_the_gate_lacks: Backlog problems name the missing gate check explicitly
+  positive p_stuck_planner_guard oracle=test:stuck_planner_guard_contract: Stuck planner detection counts only planner failures and landed work
+  positive p_snapshot_ordering oracle=test:snapshot_ordering_gate_checks_and_root_intent_bounds_contract: Snapshot ordering, gate checks, and root intent bounds are enforced
+  positive p_snapshot_drift_cap oracle=test:snapshot_with_drift_renders_conservation_drift_within_cap_and_no_double_count: Frontier snapshots render conservation drift within the cap without double-counting
+  positive p_delivery_six_axes oracle=test:delivery_outcome_six_axes_conservation_and_activity_window: Delivery outcome six axes conserve with an independent activity window
+  positive p_delivery_activity_window oracle=test:delivery_outcome_activity_window_is_independent_of_cohort_window: Delivery activity window stays independent of the cohort window
+  positive p_delivery_axes_quality oracle=test:delivery_outcome_matrix_keeps_outcomes_coverage_rbac_and_new_axes: Delivery outcome keeps outcomes, coverage, RBAC, and new axes truthful
+  positive p_delivery_actors oracle=test:delivery_outcome_actors_and_review_events_keep_auto_and_null_out_of_human: Delivery actors keep auto and null out of the human axis
+  positive p_delivery_compute_axis oracle=test:delivery_outcome_compute_axis_does_not_multiply_agent_runtime_on_gate_aborts: Delivery compute axis does not multiply agent runtime on gate aborts
+  positive p_delivery_quality_routing oracle=test:delivery_outcome_routes_note_infra_and_omitted_quality_remote_refusal_out_of_quality: Delivery quality routing moves note, infra, and remote refusal out of quality
+  positive p_delivery_keeps_quality oracle=test:delivery_outcome_keeps_omitted_quality_and_by_review_in_quality: Delivery quality keeps omitted quality and by-review events inside quality
+  positive p_scorecard_delivery_cli oracle=test:scorecard_delivery_cli_matches_api_and_reports_window_modes: Scorecard delivery CLI matches the API and reports window modes
+  positive p_model_family_review oracle=test:tightness_blocks_same_model_family_and_producer_family_self_review: Tightness blocks same-model-family and producer-family self review
+  positive p_budget_reserve_concurrency oracle=test:admission_policy_precedence_concurrent_budget_reservations_and_settlement: Concurrent atomic budget reservations never oversubscribe an account
+  positive p_budget_daily_cap oracle=test:revival_enforces_project_policy_and_pre_outbound_checks_cumulative_daily_cap: Pre-outbound revalidation enforces the cumulative project daily cap
+  positive p_budget_grant_once oracle=test:budget_reserve_same_key_concurrent_consumes_grant_exactly_once: Same-key concurrent reserves consume a grant exactly once
+  positive p_budget_outbound_replay oracle=test:budget_mark_outbound_concurrent_replays_blocked_before_settlement: Concurrent outbound replay is blocked before settlement
+  positive p_over_budget_accounting oracle=test:grading_overruns_and_retire_matrix: Over-budget outcomes track continuation windows, branch work, and retire records
+  positive p_attempts_over_budget oracle=test:attempts_yields_mission4_fixtures_and_order_problems_matrix: Over-budget outcomes count as failures and drive yields and ordering checks
+  counterexample c_planner_duplicate_dispatch oracle=test:stalled_domain_dispatch_guards_and_sibling_exclusivity_contract: A second planner task for one source or an in-flight planner must be refused
+  counterexample c_planner_missing_gate_check oracle=test:repair_planner_scope_halts_and_stuck_guards_contract: Repair planning must refuse after one repair per head and reject unsafe backlog paths
+  counterexample c_gate_gap_task_unheld oracle=test:an_objective_whose_check_the_gate_lacks_is_held_and_its_task_yields: A task for an objective missing its gate check must yield instead of dispatching
+  counterexample c_stuck_alert_refire oracle=test:frontier_alert_clearing_refire_closed_and_head_move_contract: A cleared alert must not refire on the same head and closes without new dispatch
+  counterexample c_unclassified_double_count oracle=test:snapshot_with_drift_renders_conservation_drift_within_cap_and_no_double_count: Overlapping cohort and activity unclassified counts must use max and never sum
+  counterexample c_unclassified_overlap_metrics oracle=test:tightness_blocks_same_model_family_and_producer_family_self_review: Overlapping unclassified metrics must report 3 rather than 6
+  counterexample c_same_family_signoff oracle=test:tightness_blocks_same_model_family_and_producer_family_self_review: Same-family and producer-family reviewers must be rejected as self review
+  counterexample c_budget_oversubscribe oracle=test:admission_policy_precedence_concurrent_budget_reservations_and_settlement: Four concurrent reserves of 0.40 against 1.00 must admit exactly two
+  counterexample c_daily_cap_overrun oracle=test:revival_enforces_project_policy_and_pre_outbound_checks_cumulative_daily_cap: A dispatch exceeding the project daily cap must fail before the outbound call runs
+  counterexample c_budget_replay_overrun oracle=test:budget_mark_outbound_concurrent_replays_blocked_before_settlement: A concurrent outbound replay must not create a second receipt or overrun
+  counterexample c_over_budget_silent oracle=test:grading_overruns_and_retire_matrix: An over-budget continuation must hold only within its bounded window and fail closed after
+  counterexample c_delivery_axis_double_count oracle=test:delivery_outcome_compute_axis_does_not_multiply_agent_runtime_on_gate_aborts: Gate aborts must not double-count compute or agent runtime
+  counterexample c_delivery_quality_misroute oracle=test:delivery_outcome_routes_note_infra_and_omitted_quality_remote_refusal_out_of_quality: Note, infra, and omitted quality refusals must not be reported as quality failures
