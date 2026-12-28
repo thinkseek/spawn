@@ -765,32 +765,100 @@ fn server_error_episode_key_fire_update_and_quiet_clear_contract() {
             .any(|e| matches!(e, Event::Clear { .. }))
     );
 
-    // Transient 503 (e.g. rolling deploy PG lock timeout) clears after 3m quiet, not 30m.
+    // Transient 503 (e.g. rolling deploy PG lock timeout) requires 3 hits within
+    // the window, then clears after 3m quiet, not 30m.
     let fp_503 = "abcdef0123456789";
     let t_503 = 3_000 + 1_900_000;
-    spool
-        .append(&ServerErrorRecord {
-            service: Service::SpawnServe,
-            route: "/api/home".into(),
-            status: 503,
-            fingerprint: fp_503.into(),
-            summary: "busy".into(),
-            at_ms: t_503,
-            build_sha: None,
-        })
-        .unwrap();
+    let mk_503 = |at_ms: i64| ServerErrorRecord {
+        service: Service::SpawnServe,
+        route: "/api/home".into(),
+        status: 503,
+        fingerprint: fp_503.into(),
+        summary: "busy".into(),
+        at_ms,
+        build_sha: None,
+    };
     let key_503 = episode_key(Service::SpawnServe, fp_503, t_503);
-    assert_eq!(fires(&run(t_503 + 1_000)), [key_503.as_str()]);
+    spool.append(&mk_503(t_503)).unwrap();
     assert!(
-        run(t_503 + 179_000).is_empty(),
+        fires(&run(t_503 + 1_000)).is_empty(),
+        "single 503 hit must not fire"
+    );
+    spool.append(&mk_503(t_503 + 10_000)).unwrap();
+    assert!(
+        fires(&run(t_503 + 11_000)).is_empty(),
+        "two 503 hits must not fire"
+    );
+    spool.append(&mk_503(t_503 + 20_000)).unwrap();
+    let fired = run(t_503 + 21_000);
+    assert_eq!(fires(&fired), [key_503.as_str()]);
+    assert!(
+        fired.iter().any(|e| matches!(e, Event::Fire { key, evidence, .. }
+            if key == &key_503 && evidence["count"] == 3)),
+        "third 503 hit fires with count 3"
+    );
+    assert!(
+        run(t_503 + 20_000 + 179_000).is_empty(),
         "503 episode must stay open before transient quiet threshold"
     );
     assert!(
-        run(t_503 + 180_000)
+        run(t_503 + 20_000 + 180_000)
             .iter()
             .any(|e| matches!(e, Event::Clear { key, .. } if key == &key_503)),
         "503 episode must clear after 3m quiet"
     );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+}
+
+#[test]
+fn transient_503_below_threshold_hits_prune_without_firing() {
+    fn step(m: &mut Monitor, now: i64) -> Vec<Event> {
+        let (mut out, mut lines) = (Vec::new(), Vec::new());
+        m.read_server_errors(now, &mut out, &mut lines);
+        let evs = decided(m, out);
+        commit(m, &evs);
+        evs
+    }
+    let fp = "fedcba9876543210";
+    let path = std::env::temp_dir().join(format!("se-503-prune-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let spool = Spool::new(path.clone());
+    let mk = |at_ms: i64| ServerErrorRecord {
+        service: Service::SpawnServe,
+        route: "/api/home".into(),
+        status: 503,
+        fingerprint: fp.into(),
+        summary: "busy".into(),
+        at_ms,
+        build_sha: None,
+    };
+    let mut cfg = settings();
+    cfg.server_error_log = Some(path.clone());
+    let mut m = Monitor::with(cfg);
+
+    let t0 = 1_000;
+    spool.append(&mk(t0)).unwrap();
+    assert!(step(&mut m, t0 + 1_000).is_empty());
+    spool.append(&mk(t0 + 10_000)).unwrap();
+    assert!(step(&mut m, t0 + 11_000).is_empty());
+    let first_key = episode_key(Service::SpawnServe, fp, t0);
+    assert!(m.server_episodes.contains_key(&first_key));
+
+    // Quiet for >= 180_000ms: the un-fired 1-2 hit episode is pruned without firing.
+    assert!(step(&mut m, t0 + 10_000 + 180_000).is_empty());
+    assert!(!m.server_episodes.contains_key(&first_key));
+    assert!(!m.known.contains_key(&first_key));
+    assert!(!m.server_shape_current.values().any(|k| k == &first_key));
+
+    // A later single 503 starts a fresh episode and also does not fire.
+    let t1 = t0 + 10_000 + 190_000;
+    spool.append(&mk(t1)).unwrap();
+    let fresh_key = episode_key(Service::SpawnServe, fp, t1);
+    assert_ne!(fresh_key, first_key);
+    assert!(step(&mut m, t1 + 1_000).is_empty());
+    assert!(m.server_episodes.contains_key(&fresh_key));
+    assert!(!m.known.contains_key(&fresh_key));
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}.lock", path.display()));
 }
