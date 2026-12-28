@@ -15,7 +15,8 @@ use spawn_core::grading::{
 use spawn_postgres::NodeV1;
 
 use super::resource_routing::{
-    build_live_candidates, load_live_routing_inputs, observation_from_episode,
+    build_live_candidates, episode_in_preset_window, load_live_routing_inputs,
+    observation_from_episode, preset_window_starts,
 };
 use crate::model_prices::Prices;
 use crate::{Flags, open_store};
@@ -67,7 +68,12 @@ pub(crate) fn api_evaluation(
     let mut by_preset: BTreeMap<String, Vec<PeerTaskObservation>> = BTreeMap::new();
     let mut by_preset_diff: BTreeMap<String, BTreeMap<TaskDifficulty, Vec<PeerTaskObservation>>> =
         BTreeMap::new();
-    for o in episodes.iter().filter_map(observation_from_episode) {
+    let windows = preset_window_starts(catalog);
+    for o in episodes
+        .iter()
+        .filter(|ep| episode_in_preset_window(ep, &windows))
+        .filter_map(observation_from_episode)
+    {
         by_preset_diff
             .entry(o.preset_id.clone())
             .or_default()
@@ -84,7 +90,7 @@ pub(crate) fn api_evaluation(
     let board = build_leaderboard(catalog, &by_preset, &by_preset_diff);
     let matrix = build_scenario_matrix(catalog, nodes, episodes, prices, now_ms);
     let score = build_system_score(&board, &matrix);
-    let attribution = build_loss_attribution(episodes, friction, now_ms);
+    let attribution = build_loss_attribution(catalog, episodes, friction, now_ms);
     let (drift, _) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
     let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
     let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction, &drift);
@@ -257,11 +263,14 @@ fn build_system_score(rows: &[Value], cells: &[Value]) -> Value {
 }
 
 fn build_loss_attribution(
+    catalog: &[GradedPreset],
     episodes: &[TaskEpisode],
     friction: &FrictionSummary,
     now_ms: i64,
 ) -> Value {
-    let floor = now_ms.saturating_sub(30 * super::drift_matrix::DAY_MS);
+    let floor = super::friction_since_ms(catalog)
+        .unwrap_or(0)
+        .max(now_ms.saturating_sub(30 * super::drift_matrix::DAY_MS));
     let (mut rm, mut mc, mut hc) = (0u64, 0u64, 0u64);
     for ep in episodes {
         if ep.outcome == EpisodeOutcome::InFlight
@@ -272,7 +281,7 @@ fn build_loss_attribution(
         let stepped = ep.first_preset_id != ep.preset_id
             && ep.first_preset_id.is_some()
             && ep.preset_id.is_some()
-            && (ep.rework > 0 || ep.reroutes > 0);
+            && ep.quality_rejections > 0;
         if stepped {
             rm += 1;
         } else if ep.outcome == EpisodeOutcome::Aborted && ep.reports == 0 {

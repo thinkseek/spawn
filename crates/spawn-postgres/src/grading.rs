@@ -84,7 +84,8 @@ with ev as (
            and ((e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb
                 or ((e.kind -> 'detail' -> 'record' ->> 'quality') is null
                     and e.kind -> 'detail' -> 'record' ->> 'by' = 'remote-report-refused')))
-          or (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'))
+          or ((e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'
+              and coalesce(e.kind -> 'detail' -> 'record' -> 'action' ->> 'type', '') <> 'refresh_facts')))
 select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
        e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
        (e.r ->> 'quality')::boolean as quality, e.r ->> 'refusal_kind' as refusal_kind,

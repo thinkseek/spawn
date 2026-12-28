@@ -417,6 +417,22 @@ fn scorecard_excludes_note_infra_and_omitted_quality_remote_refusal() {
 }
 
 #[test]
+fn refresh_facts_drift_is_not_counted_as_friction() {
+    let mut s = Story::default();
+    s.mission(1, true)
+        .assign(at(0), 20, 1, None, "spawn_supervisor")
+        .rec(
+            at(1),
+            json!({"type": "task.drifted", "id": 20, "drift_action": "refresh_facts"}),
+        )
+        .task(20, "task.landed", at(2));
+    assert_eq!(
+        ledger_of(&s.history()),
+        vec![(20, "first_pass".into(), Vec::<String>::new())]
+    );
+}
+
+#[test]
 fn time_window_and_math_primitives_matrix() {
     assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(

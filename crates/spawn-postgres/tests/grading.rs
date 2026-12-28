@@ -971,6 +971,14 @@ fn landing_infra_stale_drift_and_mission_resumed_semantics() {
             "action": {"type": "rebase", "paths": ["src/lib.rs"]},
         }),
     );
+    rec(
+        &mut client,
+        &json!({
+            "type": "task.drifted", "id": t_drift, "contract": "a".repeat(64),
+            "cause": {"type": "main_moved", "from": "1".repeat(40), "to": "2".repeat(40), "event": 2},
+            "action": {"type": "refresh_facts", "stale": ["b".repeat(64)]},
+        }),
+    );
 
     let frictions = store.grading_frictions(0).unwrap();
     let by_task = |tid: i64| -> Vec<(FrictionBucket, u64)> {
@@ -1107,6 +1115,73 @@ fn episode_replay_sql_parity_for_non_quality_refusals_and_multi_delivery() {
     let ep_remote = eps.iter().find(|e| e.task_id == t_remote).unwrap();
     assert_eq!(ep_remote.deliveries, 2);
     assert!(ep_remote.first_delivered_at_ms.unwrap() <= ep_remote.delivered_at_ms.unwrap());
+
+    assert_remote_report_refused_quality(&store, &mut client, m);
+}
+
+fn assert_remote_report_refused_quality(store: &PostgresStore, client: &mut Client, m: i64) {
+    // spawn_task_remote_report_refused must emit explicit quality=true when p_quality is true
+    // so #1120's quality-is-null rule only exempts legacy omitted-quality rows.
+    let assign = |brief: &str| {
+        store
+            .task_assign_as(&Assignment {
+                difficulty: i32::from(TaskDifficulty::L2.rank()),
+                preset: Some("p"),
+                ..Assignment::new(m, "ephemeral", "w", brief, "default")
+            })
+            .unwrap()
+    };
+    let (t_quality, t_non_quality) = (assign("rq"), assign("rnq"));
+    for (tid, jid, cmd, q) in [
+        (t_quality, "agent-rq-01", 21, true),
+        (t_non_quality, "agent-rnq-01", 22, false),
+    ] {
+        client
+            .execute(
+                "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms) \
+                 values ($1, 'agent', 'completed', $2, $3, '{}'::jsonb, 1000)",
+                &[&jid, &m, &tid],
+            )
+            .unwrap();
+        client
+            .query_one(
+                "select spawn_control_record($1)",
+                &[&json!({"type": "task.delivered", "id": tid, "command_id": cmd, "remote_job": jid})],
+            )
+            .unwrap();
+        store
+            .task_remote_report_refused(tid, jid, "refused", 3, q, "draft_only")
+            .unwrap();
+    }
+    let mut stored_q = |tid: i64| -> Option<bool> {
+        client
+            .query_one(
+                "select (kind -> 'detail' -> 'record' -> 'quality')::boolean from spawn_events \
+                  where session_id = 'session_control' and event_name = 'control.recorded' \
+                    and kind -> 'detail' -> 'record' ->> 'type' = 'task.reviewed' \
+                    and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1 \
+                  order by id desc limit 1",
+                &[&tid],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(
+        (stored_q(t_quality), stored_q(t_non_quality)),
+        (Some(true), Some(false))
+    );
+    client
+        .batch_execute("select spawn_control_refold()")
+        .unwrap();
+    let (eps2, _, ok2, drifts2) = store.episode_parity_report(Some(m), false).unwrap();
+    assert!(ok2, "drifts2: {drifts2:?}");
+    let qr2 = |id| {
+        eps2.iter()
+            .find(|e| e.task_id == id)
+            .unwrap()
+            .quality_rejections
+    };
+    assert_eq!((qr2(t_quality), qr2(t_non_quality)), (1, 0));
 }
 
 #[test]
