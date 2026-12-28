@@ -989,6 +989,7 @@ fn scoped_memory_is_path_bound_read_only_global_and_absent_from_proofs() {
         result: &result,
         result_merge: &result_merge,
         producer: &producer,
+        producer_model: None,
         attestation: &attestation,
         merkle_changes: &[],
         sources: &[],

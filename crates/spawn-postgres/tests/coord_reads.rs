@@ -8,8 +8,9 @@ use serde_json::json;
 use spawn_core::control::{ControlRecord, ReportBody, TaskDriftedRecord};
 use spawn_core::coord::LeaseMode::{Exclusive, Shared};
 use spawn_core::coord::{
-    Blocker, Canonical, DecisionRecord, DriftAction, DriftCause, Failure, HandoffPacket, Invariant,
-    NonEmpty, Outcome, RepoPath, Sha256, Subject, Supersedes, Text,
+    Blocker, Canonical, ContractSplitRef, DecisionRecord, DriftAction, DriftCause, Failure,
+    HandoffPacket, IntentSpec, Invariant, NonEmpty, Outcome, RepoPath, Sha256, Subject, Supersedes,
+    Text, Witness, WitnessOracle,
 };
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
@@ -328,4 +329,240 @@ fn coord_drift_valid_digests_idempotency_and_coordinator_view_inputs() {
     assert_eq!(store.pending_drifts().unwrap().len(), 1);
     store.task_cancel(t).unwrap();
     assert!(store.pending_drifts().unwrap().is_empty());
+}
+
+#[test]
+fn reissue_preserves_sealed_contract_as_revision_one() {
+    let (store, schema) = store("reissue_preserves_contract");
+    let mut db = admin(&schema);
+    let m = store
+        .mission_add("Reissue contract", &json!([SRC]), "human")
+        .unwrap();
+    let intent = IntentSpec {
+        id: text("reissue-intent"),
+        must_hold: NonEmpty::new(vec![text("keeps its contract")]).unwrap(),
+        must_not: NonEmpty::new(vec![text("drops the contract")]).unwrap(),
+        witnesses: NonEmpty::new(vec![
+            Witness::Positive {
+                id: text("p1"),
+                claim: text("delivered"),
+                oracle: Some(WitnessOracle::Check {
+                    name: text("check-clippy"),
+                }),
+            },
+            Witness::Counterexample {
+                id: text("c1"),
+                claim: text("empty delivery"),
+                oracle: Some(WitnessOracle::Check {
+                    name: text("check-clippy"),
+                }),
+            },
+        ])
+        .unwrap(),
+        tightness_checks: Vec::new(),
+    };
+    let old = store
+        .task_assign_contracted(
+            &Assignment::new(m, "ephemeral", "contracted", "contracted work", "default"),
+            |id| {
+                let mut c = contract(id, m, SRC, 1, &[lease("src/a/", Exclusive)]);
+                c.goal = text("preserve contract across reissue");
+                c.invariants.insert(Invariant::NoBuildTimeCode {});
+                c.split_from = Some(ContractSplitRef {
+                    parent_contract: Sha256::of(b"parent-contract"),
+                    parent_depth: 0,
+                    parent_budget: 2,
+                    allocated_budget: 1,
+                });
+                c.intent = Some(intent.clone());
+                Ok(c)
+            },
+        )
+        .unwrap()
+        .task;
+    let old_held = store.task_contract_held(old).unwrap().unwrap();
+    let new = store.task_reissue(old, &json!(["empty turn"])).unwrap();
+    let new_held = store
+        .task_contract_held(new)
+        .unwrap()
+        .expect("re-issued task carries the copied contract");
+    assert_eq!(new_held.revision, 1);
+    assert_eq!(new_held.contract.task, new);
+    assert_eq!(new_held.contract.leases, old_held.contract.leases);
+    assert_eq!(new_held.contract.invariants, old_held.contract.invariants);
+    assert_eq!(new_held.contract.intent, old_held.contract.intent);
+    assert_eq!(new_held.contract.acceptance, old_held.contract.acceptance);
+    assert_eq!(new_held.contract.goal, old_held.contract.goal);
+    assert!(new_held.contract.split_from.is_none());
+    assert_eq!(new_held.contract.digest().unwrap(), new_held.digest);
+    let new_leases: i64 = db
+        .query_one("select count(*) from coord_leases where task = $1", &[&new])
+        .unwrap()
+        .get(0);
+    let old_leases: i64 = db
+        .query_one("select count(*) from coord_leases where task = $1", &[&old])
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        new_leases,
+        i64::try_from(old_held.contract.leases.len()).unwrap()
+    );
+    assert_eq!(old_leases, 0);
+    assert!(store.lease_holders(SRC, new).unwrap().is_empty());
+}
+
+#[test]
+fn reissue_preserves_continues() {
+    let (store, schema) = store("reissue_preserves_continues");
+    let mut db = admin(&schema);
+    let m = store
+        .mission_add("Reissue continues", &json!([SRC]), "human")
+        .unwrap();
+    let predecessor = store
+        .task_assign_as(&Assignment::new(
+            m,
+            "ephemeral",
+            "predecessor",
+            "predecessor work",
+            "default",
+        ))
+        .unwrap();
+    let continuing = store
+        .task_assign_as(&Assignment::new(
+            m,
+            "ephemeral",
+            "continuing",
+            "continuing work",
+            "default",
+        ))
+        .unwrap();
+    db.execute(
+        "update mission_tasks set continues = $1 where id = $2",
+        &[&predecessor, &continuing],
+    )
+    .unwrap();
+    let continued = store.task_reissue(continuing, &json!(["timeout"])).unwrap();
+    let successor_continues: Option<i64> = db
+        .query_one(
+            "select continues from mission_tasks where id = $1",
+            &[&continued],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(successor_continues, Some(predecessor));
+}
+
+#[test]
+fn reissue_and_reassign_preserve_direct_engine_metadata() {
+    let (store, schema) = store("reissue_direct_engine_meta");
+    let mut db = admin(&schema);
+    let m = store
+        .mission_add("Direct engine metadata", &json!([SRC]), "human")
+        .unwrap();
+    let direct = store
+        .task_assign_as(&Assignment {
+            pin: true,
+            engine: Some("codex"),
+            model_label: Some("gpt-5.4"),
+            ..Assignment::new(m, "ephemeral", "direct", "direct engine work", "default")
+        })
+        .unwrap();
+    let direct_new = store.task_reissue(direct, &json!(["timeout"])).unwrap();
+    let row = db
+        .query_one(
+            "select engine, model_label, pinned from mission_tasks where id = $1",
+            &[&direct_new],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("codex"));
+    assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("gpt-5.4"));
+    assert!(row.get::<_, bool>(2));
+
+    let prior = store
+        .task_assign_as(&Assignment::new(
+            m,
+            "ephemeral",
+            "prior",
+            "prior work",
+            "default",
+        ))
+        .unwrap();
+    let reassigned_old = store
+        .task_assign_as(&Assignment {
+            engine: Some("codex"),
+            model_label: Some("gpt-5.5"),
+            ..Assignment::new(m, "ephemeral", "reassign", "reassign work", "default")
+        })
+        .unwrap();
+    db.execute(
+        "update mission_tasks set continues = $1 where id = $2",
+        &[&prior, &reassigned_old],
+    )
+    .unwrap();
+    store.task_delivered(reassigned_old, 1).unwrap();
+    let reassigned = store
+        .task_reassign(reassigned_old, Some("fresh worker"))
+        .unwrap();
+    let new_id = reassigned["task"].as_i64().unwrap();
+    let row = db
+        .query_one(
+            "select engine, model_label, continues from mission_tasks where id = $1",
+            &[&new_id],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0).as_deref(), Some("codex"));
+    assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("gpt-5.5"));
+    assert_eq!(row.get::<_, Option<i64>>(2), Some(prior));
+}
+
+#[test]
+fn task_signing_context_and_chain_evidence_carry_producer_model() {
+    let (store, _schema) = store("producer_model_context");
+    let m = store
+        .mission_add("Producer model", &json!([SRC]), "human")
+        .unwrap();
+    let t = store
+        .task_assign_contracted(
+            &Assignment {
+                engine: Some("codex"),
+                model_label: Some("claude-sonnet-4-5"),
+                ..Assignment::new(m, "ephemeral", "w", "model work", "default")
+            },
+            |id| Ok(contract(id, m, SRC, 1, &[lease("src/a/", Exclusive)])),
+        )
+        .unwrap()
+        .task;
+    let held = store.task_contract_held(t).unwrap().unwrap();
+    let pkt = sealed(t, &held.contract);
+    let base_s = held.contract.base.snapshot.to_string();
+    store
+        .record_snapshot(
+            &base_s,
+            held.contract.base.commit.as_str(),
+            &format!("sha256:{}", "e".repeat(64)),
+            &[],
+            SRC,
+            1,
+        )
+        .unwrap();
+    store
+        .record_snapshot(
+            &format!("sha256:{}", "f".repeat(64)),
+            pkt.commit.as_str(),
+            &format!("sha256:{}", "e".repeat(64)),
+            &[base_s],
+            SRC,
+            2,
+        )
+        .unwrap();
+    store.task_delivered(t, 1).unwrap();
+    assert!(store.task_reported_handoff(&pkt).unwrap());
+    let ctx = store.task_signing_context(t).unwrap().expect("context");
+    assert_eq!(ctx.producer_model.as_deref(), Some("claude-sonnet-4-5"));
+    let caveats = store.task_chain_evidences(&[t]).unwrap();
+    let evidence = caveats.into_iter().next().unwrap().expect("evidence");
+    assert_eq!(
+        evidence.producer_model.as_deref(),
+        Some("claude-sonnet-4-5")
+    );
 }

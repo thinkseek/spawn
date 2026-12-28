@@ -2,7 +2,7 @@
 
 mod decide;
 mod export_chain;
-mod intent_cmd;
+pub(crate) mod intent_cmd;
 mod preflight;
 pub(crate) mod revision;
 

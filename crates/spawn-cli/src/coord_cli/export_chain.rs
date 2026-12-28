@@ -70,12 +70,20 @@ fn build_bundle_owned(
             snapshot: evidence.result_snapshot,
         };
         let result_merge = merge_binding_for(evidence)?;
+        let producer_model = evidence
+            .producer_model
+            .as_deref()
+            .map(|raw| {
+                Text::new(raw).map_err(|e| format!("task {task} producer model {raw:?}: {e}"))
+            })
+            .transpose()?;
         let proof = compute_proof_digest(&ProofInputs {
             contract: &evidence.held.digest,
             handoff: &evidence.handoff_digest,
             result: &result,
             result_merge: &result_merge,
             producer: &producer,
+            producer_model: producer_model.as_ref(),
             attestation: &attestation,
             merkle_changes: &merkle_changes,
             sources: &sources,
@@ -87,6 +95,7 @@ fn build_bundle_owned(
             result,
             result_merge,
             producer,
+            producer_model,
             attestation,
             proof,
             merkle_changes,
@@ -881,6 +890,7 @@ mod tests {
             },
             judged_base_tree: btree,
             producer: prod.into(),
+            producer_model: None,
             handoff_digest: hdig,
             handoff,
             handoff_snapshot: rsnap,
@@ -1010,6 +1020,45 @@ mod tests {
                 2
             );
         }
+    }
+
+    #[test]
+    fn build_bundle_carries_producer_model_and_binds_it_in_proof() {
+        let (gk, _, vd, trust) = standard_trust(7, "gate-runner-1", b"gate-bin", None);
+        let (m, s) = added(b"pub fn ok() {}\n");
+        let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+        let (s0, s1) = (Sha256::of(b"s0"), Sha256::of(b"s1"));
+        let mut ev = evidence(1, &c1, &c2, s0, s1, "agent_worker_objective_7", gate_acc());
+        ev.producer_model = Some("claude-sonnet-4-5".into());
+        attach_gate(&mut ev, &gk, "gate-runner-1", vd, b"pm1", &m);
+        let bundle = plain_bundle(
+            std::slice::from_ref(&ev),
+            std::slice::from_ref(&m),
+            std::slice::from_ref(&s),
+        );
+        let link = &bundle.links.as_slice()[0];
+        assert_eq!(
+            link.producer_model.as_ref().map(Text::as_str),
+            Some("claude-sonnet-4-5")
+        );
+        verify_chain(&bundle, &trust, verify_ed25519_raw).expect("producer model verifies");
+        let tampered = NonEmpty::new(vec![ChainLink {
+            producer_model: Some(Text::new("gpt-5").unwrap()),
+            ..link.clone()
+        }])
+        .unwrap();
+        let mutated = ChainBundle {
+            links: tampered,
+            ..bundle
+        };
+        let violations = verify_chain(&mutated, &trust, verify_ed25519_raw)
+            .expect_err("producer model is bound in the proof");
+        assert!(
+            violations
+                .iter()
+                .any(|v| matches!(v, ChainViolation::ProofDigestMismatch { index: 0, .. })),
+            "got {violations:?}"
+        );
     }
 
     #[test]
