@@ -206,7 +206,16 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
 fn resolved(path: &Path) -> PathBuf {
+    resolved_at(path, 0)
+}
+
+fn resolved_at(path: &Path, hops: usize) -> PathBuf {
+    if hops > MAX_SYMLINK_HOPS {
+        return PathBuf::new();
+    }
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     loop {
@@ -219,6 +228,17 @@ fn resolved(path: &Path) -> PathBuf {
             }
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return PathBuf::new(),
             Err(_) => {
+                if let Ok(meta) = fs::symlink_metadata(&existing)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = fs::read_link(&existing)
+                {
+                    let base = existing.parent().unwrap_or(Path::new(""));
+                    let mut expanded = lexical(&base.join(target));
+                    for part in rest.iter().rev() {
+                        expanded.push(part);
+                    }
+                    return resolved_at(&expanded, hops + 1);
+                }
                 let Some(name) = existing.file_name().map(OsStr::to_os_string) else {
                     return lexical(path);
                 };

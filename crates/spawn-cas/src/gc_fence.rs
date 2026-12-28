@@ -485,13 +485,13 @@ impl Store {
             );
             match action {
                 GcAction::Delete => {
-                    self.remove_persistent_access(&digest)?;
                     if !ephemeral.contains(&digest) {
                         let _repair_lock = self.lock_object_repair()?;
                         if remove_missing_ok(&obj_path)? {
                             report.freed_bytes += obj_meta.len();
                         }
                     }
+                    self.remove_persistent_access(&digest)?;
                     report.deleted_objects.push(digest);
                 }
                 GcAction::Defer => {

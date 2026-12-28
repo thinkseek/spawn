@@ -34,6 +34,7 @@ struct Krate {
     scope: Scope,
     is_lib: bool,
     externs: BTreeMap<String, usize>,
+    test_externs: BTreeMap<String, usize>,
     root_module: usize,
 }
 
@@ -246,12 +247,16 @@ pub(crate) fn build_rust(
 
 impl Graph<'_> {
     fn read_sources(&mut self, sources: &BTreeMap<String, String>) {
-        let mut workspace_packages = BTreeMap::new();
+        let mut workspace_packages: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (path, text) in sources.iter().filter(|(p, _)| crate::is_cargo_manifest(p)) {
             match manifest::read_cargo(text) {
                 Ok(manifest) => {
-                    for dep in &manifest.workspace_dependencies {
-                        workspace_packages.insert(dep.alias.clone(), dep.package.clone());
+                    if !manifest.workspace_dependencies.is_empty() {
+                        let root = dir_of(path).to_string();
+                        let deps = workspace_packages.entry(root).or_default();
+                        for dep in &manifest.workspace_dependencies {
+                            deps.insert(dep.alias.clone(), dep.package.clone());
+                        }
                     }
                     if let Some(package) = manifest.package.clone() {
                         self.units.push(PackageUnit {
@@ -292,9 +297,22 @@ impl Graph<'_> {
             }
         }
         for unit in &mut self.units {
+            let mut at = unit.unit.root.as_str();
+            let workspace = loop {
+                if let Some(deps) = workspace_packages.get(at) {
+                    break Some(deps);
+                }
+                if at.is_empty() {
+                    break None;
+                }
+                at = dir_of(at);
+            };
+            let Some(workspace) = workspace else {
+                continue;
+            };
             for dep in &mut unit.manifest.dependencies {
                 if dep.from_workspace
-                    && let Some(package) = workspace_packages.get(&dep.alias)
+                    && let Some(package) = workspace.get(&dep.alias)
                 {
                     dep.package.clone_from(package);
                 }
@@ -384,6 +402,7 @@ impl Graph<'_> {
                     scope,
                     is_lib,
                     externs: BTreeMap::new(),
+                    test_externs: BTreeMap::new(),
                     root_module: 0,
                 });
             }
@@ -427,12 +446,22 @@ impl Graph<'_> {
                 if allowed && let Some(&lib) = lib_of.get(&target_unit) {
                     krate.externs.insert(dep.alias.replace('-', "_"), lib);
                 }
+                let test_allowed = match krate.scope {
+                    Scope::Prod => {
+                        matches!(dep.kind, manifest::DepKind::Normal | manifest::DepKind::Dev)
+                    }
+                    _ => allowed,
+                };
+                if test_allowed && let Some(&lib) = lib_of.get(&target_unit) {
+                    krate.test_externs.insert(dep.alias.replace('-', "_"), lib);
+                }
             }
             if !krate.is_lib
                 && let (Some(&lib), Some(ident)) =
                     (lib_of.get(&krate.unit), lib_ident.get(&krate.unit))
             {
                 krate.externs.insert(ident.clone(), lib);
+                krate.test_externs.insert(ident.clone(), lib);
             }
         }
         for (i, unit) in self.units.iter_mut().enumerate() {
@@ -559,6 +588,15 @@ impl Graph<'_> {
         self.module_facts(module).map_or(&[], |f| f.uses.as_slice())
     }
 
+    fn externs_for(&self, at: usize) -> &BTreeMap<String, usize> {
+        let krate = &self.crates[self.modules[at].krate];
+        if self.modules[at].test && krate.scope == Scope::Prod {
+            &krate.test_externs
+        } else {
+            &krate.externs
+        }
+    }
+
     fn resolve(
         &self,
         at: usize,
@@ -618,8 +656,9 @@ impl Graph<'_> {
             return Lookup::TooDeep;
         }
         let krate = &self.crates[self.modules[at].krate];
+        let externs = self.externs_for(at);
         if leading_colon {
-            return krate.externs.get(first).map_or(Lookup::External, |&lib| {
+            return externs.get(first).map_or(Lookup::External, |&lib| {
                 self.walk(self.crates[lib].root_module, &segments[1..], depth, None)
             });
         }
@@ -647,7 +686,7 @@ impl Graph<'_> {
                 if let Some(&child) = self.modules[at].children.get(name) {
                     return self.walk(child, &segments[1..], depth, None);
                 }
-                if let Some(&lib) = krate.externs.get(name) {
+                if let Some(&lib) = externs.get(name) {
                     return self.walk(self.crates[lib].root_module, &segments[1..], depth, None);
                 }
                 if self

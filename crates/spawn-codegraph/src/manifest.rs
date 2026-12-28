@@ -61,6 +61,8 @@ fn toml_err<T>(line: u32, message: impl Into<String>) -> Result<T, TomlError> {
     })
 }
 
+const MAX_TOML_DEPTH: usize = 128;
+
 fn parse_toml(text: &str) -> Result<Table, TomlError> {
     TomlParser(CharCursor::new(text)).document()
 }
@@ -145,7 +147,7 @@ impl TomlParser {
                     return self.err("expected = after a key");
                 }
                 self.skip_blank();
-                let value = self.value()?;
+                let value = self.value(0)?;
                 self.end_of_line()?;
                 let table = self.table_at(&mut root, &current).map_err(at_line)?;
                 self.insert(table, &keys, value).map_err(at_line)?;
@@ -183,7 +185,10 @@ impl TomlParser {
         }
     }
 
-    fn value(&mut self) -> Result<Value, TomlError> {
+    fn value(&mut self, depth: usize) -> Result<Value, TomlError> {
+        if depth > MAX_TOML_DEPTH {
+            return self.err(format!("values nest past {MAX_TOML_DEPTH} levels"));
+        }
         match self.0.peek() {
             Some('"') => self
                 .read_string('"', self.0.starts_with("\"\"\""), true)
@@ -193,7 +198,7 @@ impl TomlParser {
                 .map(Value::Str),
             Some('[') => self
                 .delimited(']', |this, items: &mut Vec<Value>| {
-                    items.push(this.value()?);
+                    items.push(this.value(depth + 1)?);
                     Ok(())
                 })
                 .map(Value::Array),
@@ -205,7 +210,7 @@ impl TomlParser {
                         return this.err("expected = in an inline table");
                     }
                     this.skip_blank();
-                    let val = this.value()?;
+                    let val = this.value(depth + 1)?;
                     this.insert(table, &keys, val)
                 })
                 .map(Value::Table),
@@ -859,7 +864,8 @@ impl TsPathMap {
             if let Some((prefix, suffix)) = pattern.split_once('*')
                 && !suffix.contains('*')
             {
-                wildcards.push((prefix.len(), idx));
+                // `+ 1` keeps a catch-all `"*"` pattern distinguishable from no match.
+                wildcards.push((prefix.len() + 1, idx));
             }
         }
         Self {

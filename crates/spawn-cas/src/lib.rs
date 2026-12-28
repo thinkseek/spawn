@@ -25,7 +25,8 @@ use std::path::PathBuf;
 
 pub use chunker::{
     CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, CHUNKER_FASTCDC_V1, ChunkIndex, ChunkRef,
-    MAX_VERIFIED_CHUNKED_FILE_BYTES, StoredBlob, fastcdc_gear_table, next_chunk_len,
+    MAX_VERIFIED_CHUNKED_FILE_BYTES, MAX_VERIFIED_CHUNKED_FILE_CHUNKS, StoredBlob,
+    fastcdc_gear_table, next_chunk_len,
 };
 pub use commit::{
     COMMIT_V2_MAGIC, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, WorkBoundary,

@@ -145,12 +145,56 @@ impl Lexer<'_> {
         }
     }
 
+    fn token_ends_expr(tok: Option<&Tok>) -> bool {
+        match tok {
+            Some(Tok::Ident(word)) => !REGEX_AFTER_KEYWORDS.contains(&word.as_str()),
+            Some(Tok::Str(_) | Tok::Template(_) | Tok::Value) => true,
+            Some(Tok::Punct(p)) => matches!(p, b')' | b']'),
+            None => false,
+        }
+    }
+
     fn regex_allowed(&self) -> bool {
-        match self.tokens.last().map(|t| &t.tok) {
+        let prev = self.tokens.last().map(|t| &t.tok);
+        let before_last = self
+            .tokens
+            .len()
+            .checked_sub(2)
+            .and_then(|i| self.tokens.get(i))
+            .map(|t| &t.tok);
+        match prev {
             None => true,
             Some(Tok::Ident(word)) => REGEX_AFTER_KEYWORDS.contains(&word.as_str()),
-            Some(Tok::Punct(p)) => !matches!(p, b')' | b']'),
             Some(Tok::Str(_) | Tok::Template(_) | Tok::Value) => false,
+            Some(Tok::Punct(b'+' | b'-')) => {
+                let doubled = prev.is_some_and(|tok| match (tok, before_last) {
+                    (Tok::Punct(a), Some(Tok::Punct(b))) => a == b,
+                    _ => false,
+                });
+                if doubled {
+                    let before_op = self
+                        .tokens
+                        .len()
+                        .checked_sub(3)
+                        .and_then(|i| self.tokens.get(i))
+                        .map(|t| &t.tok);
+                    !Self::token_ends_expr(before_op)
+                } else {
+                    true
+                }
+            }
+            Some(Tok::Punct(b'!')) => {
+                let mut at = self.tokens.len() - 1;
+                while at > 0 && matches!(self.tokens[at - 1].tok, Tok::Punct(b'!')) {
+                    at -= 1;
+                }
+                let before_op = at
+                    .checked_sub(1)
+                    .and_then(|i| self.tokens.get(i))
+                    .map(|t| &t.tok);
+                !Self::token_ends_expr(before_op)
+            }
+            Some(Tok::Punct(p)) => !matches!(p, b')' | b']'),
         }
     }
 

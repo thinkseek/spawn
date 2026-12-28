@@ -21,6 +21,8 @@ pub const CHUNK_AVG: usize = 1_048_576;
 pub const CHUNK_MAX: usize = 4_194_304;
 /// Maximum total logical file bytes that full chunk-closure verification walks (256 MiB).
 pub const MAX_VERIFIED_CHUNKED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum chunks a verified chunk index may list (256 MiB / 256 KiB minimum chunk).
+pub const MAX_VERIFIED_CHUNKED_FILE_CHUNKS: usize = 1024;
 
 pub(crate) const CHUNKS_MAGIC: &[u8] = b"spawn-chunks-v1\n";
 const MASK_S: u64 = 0xFFFF_FC00_0000_0000;
@@ -245,6 +247,15 @@ impl Store {
         namespace: &str,
         reader: &mut impl Read,
     ) -> Result<StoredBlob, CasError> {
+        self.put_blob_capped(namespace, reader, MAX_VERIFIED_CHUNKED_FILE_BYTES)
+    }
+
+    fn put_blob_capped(
+        &self,
+        namespace: &str,
+        reader: &mut impl Read,
+        max_bytes: u64,
+    ) -> Result<StoredBlob, CasError> {
         let mut buf = vec![0_u8; 64 * 1024];
         let (mut available, mut eof) = read_up_to(reader, &mut buf)?;
         if !eof {
@@ -275,15 +286,23 @@ impl Store {
                 eof = hit_eof;
             }
             let cut = next_chunk_len(&buf[..available.min(CHUNK_MAX)]);
+            let cut_u64 =
+                u64::try_from(cut).map_err(|_| CasError::BadFormat("chunk len overflow"))?;
+            let next_size = total_size
+                .checked_add(cut_u64)
+                .ok_or(CasError::BadFormat("blob size overflow"))?;
+            if next_size > max_bytes {
+                return Err(CasError::TooLarge {
+                    kind: "chunked blob",
+                    size: usize::try_from(next_size).unwrap_or(usize::MAX),
+                    max: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+                });
+            }
             let chunk_bytes = &buf[..cut];
             let chunk_digest = sha256_of(chunk_bytes);
             self.put_or_repair_hashed_bytes(namespace, chunk_bytes, &chunk_digest)?;
             whole_hasher.update(chunk_bytes);
-            total_size = total_size
-                .checked_add(
-                    u64::try_from(cut).map_err(|_| CasError::BadFormat("chunk len overflow"))?,
-                )
-                .ok_or(CasError::BadFormat("blob size overflow"))?;
+            total_size = next_size;
             chunks.push(ChunkRef {
                 id: chunk_digest,
                 len: u32::try_from(cut)
@@ -322,7 +341,6 @@ impl Store {
         encoded: &[u8],
     ) -> Result<(), CasError> {
         let persistent = crate::gc::is_persistent_namespace(namespace);
-        let _gc_guard = persistent.then(|| self.lock_gc_shared()).transpose()?;
         let staged = self.stage_temp_file("cidx", encoded, 0o444, true, persistent)?;
         self.chunk_index_dir(file_id)?;
         let target = self.chunk_index_path(file_id);
@@ -372,6 +390,9 @@ impl Store {
                 "chunked file exceeds the 256 MiB verified closure cap",
             ));
         }
+        if idx.chunks.len() > MAX_VERIFIED_CHUNKED_FILE_CHUNKS {
+            return Err(corrupt("chunk index exceeds the chunk count cap"));
+        }
         let sum = idx
             .chunks
             .iter()
@@ -399,6 +420,14 @@ impl Store {
             want: digest.clone(),
             reason,
         };
+        if index.file_size > MAX_VERIFIED_CHUNKED_FILE_BYTES {
+            return Err(corrupt(
+                "chunked file exceeds the 256 MiB verified closure cap",
+            ));
+        }
+        if index.chunks.len() > MAX_VERIFIED_CHUNKED_FILE_CHUNKS {
+            return Err(corrupt("chunk index exceeds the chunk count cap"));
+        }
         let (mut whole_hasher, mut written) = (Hasher::from_sha256(), 0_u64);
         for chunk in &index.chunks {
             let bytes = match self.read_with_bounded(&chunk.id, on_damage, u64::from(chunk.len)) {
@@ -496,6 +525,7 @@ impl Store {
             });
         }
         let _journal_lock = self.lock_refs_journal()?;
+        let _gc_guard = self.lock_gc_shared()?;
         self.verify_chunk_index(&index.file_id, index)?;
         self.write_chunk_index(namespace, &index.file_id, &encoded)
     }
@@ -510,5 +540,69 @@ impl Store {
 impl Hasher {
     pub(crate) fn from_sha256() -> Self {
         crate::Algo::Sha256.hasher()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::{NS_ARTIFACTS, Store};
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "scas-chunker-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("mkdir");
+            Self(path)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn put_blob_rejects_past_cap_before_writing_excess_chunk() {
+        let scratch = Scratch::new("cap");
+        let store = Store::open(scratch.0.join("cas")).unwrap();
+        let cap = u64::try_from(2 * CHUNK_MAX).unwrap();
+        let total = 3 * CHUNK_MAX;
+        let mut data = Vec::with_capacity(total);
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        while data.len() < total {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            data.extend_from_slice(&state.to_le_bytes());
+        }
+        let mut reader = data.as_slice();
+        assert!(matches!(
+            store.put_blob_capped(NS_ARTIFACTS, &mut reader, cap),
+            Err(CasError::TooLarge { .. })
+        ));
+        let stored_bytes: u64 = store
+            .objects(crate::Algo::Sha256)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.meta.len())
+            .sum();
+        assert!(stored_bytes <= cap);
+        assert!(
+            fs::read_dir(store.root().join("chunk-index"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 }
