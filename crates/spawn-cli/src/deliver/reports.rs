@@ -72,6 +72,20 @@ pub(super) fn put_aside(workspace: &Path, task: i64) {
     }
 }
 
+fn delivery_base_key(key: &str) -> &str {
+    let mut base = key;
+    loop {
+        let stripped = ["-moved-", "-retry-"].into_iter().find_map(|suffix| {
+            let (head, tail) = base.rsplit_once(suffix)?;
+            (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())).then_some(head)
+        });
+        match stripped {
+            Some(head) => base = head,
+            None => return base,
+        }
+    }
+}
+
 pub(crate) fn mark_delivery(mounts: &Mounts, order: &Order) -> Result<(), String> {
     let Some(workspace) = mounts.dir(&order.agent_id) else {
         return Ok(());
@@ -79,8 +93,7 @@ pub(crate) fn mark_delivery(mounts: &Mounts, order: &Order) -> Result<(), String
     if order.task.is_none() {
         return Ok(());
     }
-    let key = order.key.split("-retry-").next().unwrap_or(&order.key);
-    let mark = delivery_mark(key);
+    let mark = delivery_mark(delivery_base_key(&order.key));
     create_new(&workspace, &mark)
         .map(|_| ())
         .map_err(|error| format!("mark {}: {error}", workspace.join(mark.as_path()).display()))
