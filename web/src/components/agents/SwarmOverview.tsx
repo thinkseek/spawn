@@ -311,6 +311,32 @@ function paneActivityText(t: DiscoveredTerminal | null): string | null {
   return raw || null;
 }
 
+function resolveGuardianCardStatus(
+  nodeOnline: boolean,
+  pane: DiscoveredTerminal | null,
+  rawState: string | null,
+  liveAddress: string | null,
+  activity: string | null,
+  screenPreview: readonly string[] | null,
+  locale: Locale,
+): GuardianCardStatus {
+  const baseStatus = guardianStatusOf(nodeOnline, pane, rawState);
+  return baseStatus === "idle" &&
+    deriveAgentPresence(
+      {
+        guardianStatus: baseStatus,
+        nodeOnline,
+        liveAddress,
+        role: "guardian",
+        activity,
+        screenPreview,
+      },
+      locale,
+    ).kind === "attention"
+    ? "attention"
+    : baseStatus;
+}
+
 export function deriveNodeGuardians(
   nodes: readonly NodeRow[] | null | undefined,
   rosterAgents: readonly RosterAgent[] | null,
@@ -350,21 +376,15 @@ export function deriveNodeGuardians(
           ? tr(locale, "守护服务在线，点击打开终端", "Guardian ready · click to open terminal")
           : tr(locale, "尚未上岗，点击一键唤醒", "Standby · click to wake up"));
     const screenPreview = pickPreviewLines(pane?.screen_preview, g?.screen_preview);
-    const status: GuardianCardStatus =
-      baseStatus === "idle" &&
-      deriveAgentPresence(
-        {
-          guardianStatus: baseStatus,
-          nodeOnline,
-          liveAddress,
-          role: "guardian",
-          activity,
-          screenPreview,
-        },
-        locale,
-      ).kind === "attention"
-        ? "attention"
-        : baseStatus;
+    const status = resolveGuardianCardStatus(
+      nodeOnline,
+      pane,
+      g?.state ?? null,
+      liveAddress,
+      activity,
+      screenPreview,
+      locale,
+    );
     const agentId = pane?.labels?.["spawn_agent_id"] ?? g?.agent_id ?? `agent_guardian_${node.name}`;
     const sessionId =
       pane?.labels?.["spawn_session_id"] ??
@@ -398,7 +418,17 @@ export function deriveNodeGuardians(
   // Include live guardian panes whose node wasn't yet in fleet.nodes.
   for (const [nodeName, pane] of liveGuardianPanes) {
     if (cards.has(nodeName)) continue;
-    const status = guardianStatusOf(true, pane, null);
+    const activity = paneActivityText(pane) ?? tr(locale, "守护终端在线，点击直连", "Guardian live — click to attach");
+    const screenPreview = pickPreviewLines(pane.screen_preview);
+    const status = resolveGuardianCardStatus(
+      true,
+      pane,
+      null,
+      pane.address,
+      activity,
+      screenPreview,
+      locale,
+    );
     cards.set(nodeName, {
       nodeName,
       nodeOnline: true,
@@ -410,10 +440,10 @@ export function deriveNodeGuardians(
         pane.labels?.["spawn_session_id"] ??
         (pane.origin.kind === "spawn_managed" ? pane.origin.owner_session : null) ??
         `session_guardian_${nodeName}`,
-      activity: paneActivityText(pane) ?? tr(locale, "守护终端在线，点击直连", "Guardian live — click to attach"),
-      screenPreview: pickPreviewLines(pane.screen_preview),
+      activity,
+      screenPreview,
       coresHint: null,
-      engineHint: pane.agent ?? null,
+      engineHint: pane.labels?.["spawn_engine"] ?? pane.agent ?? null,
       modelHint: pane.labels?.["spawn_model"] ?? null,
       primaryModel: null,
       fallback: pane.labels?.["spawn_guardian_fallback"] === "true",

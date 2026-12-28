@@ -70,8 +70,8 @@ const BOILERPLATE_PATTERNS: readonly RegExp[] = [
 const API_ERROR_PATTERNS: readonly RegExp[] = [
   /\bapi\s+error\b/i,
   /\brequest\s+rejected\s*\((?:429|502|503|504|529)\)/i,
-  /(?:api\s+error|request\s+rejected|http\s+429|status\s+429|\(429\)|429\s+too\s+many|quota_exhausted|rate_limit).*(?:upstream\s+account\s+quota|quota\s+usage\s+limit)/i,
-  /(?:upstream\s+account\s+quota|quota\s+usage\s+limit).*(?:api\s+error|request\s+rejected|http\s+429|status\s+429|\(429\)|429\s+too\s+many|quota_exhausted|rate_limit)/i,
+  /(?:\bapi\s+error\b|\brequest\s+rejected\b|\bhttp\s+429\b|\bstatus\s+429\b|\(429\)|\b429\s+too\s+many\b|\bquota_exhausted\b|\brate_limit\b).*(?:upstream\s+account\s+quota|quota\s+usage\s+limit)/i,
+  /(?:upstream\s+account\s+quota|quota\s+usage\s+limit).*(?:\bapi\s+error\b|\brequest\s+rejected\b|\bhttp\s+429\b|\bstatus\s+429\b|\(429\)|\b429\s+too\s+many\b|\bquota_exhausted\b|\brate_limit\b)/i,
   /\bquota[_\s]+exhausted\b/i,
   /\brate\s+limit\s+exceeded\b/i,
   /\bno\s+eligible\s+upstream\s+account\b/i,

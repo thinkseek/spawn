@@ -811,17 +811,22 @@ test("deriveAgentPresence and deriveNodeGuardians catch 429 API errors, CLI moda
   assert.equal(api429.kind, "attention");
   assert.equal(api429.verb, "API 故障");
 
-  const quotaProse = deriveAgentPresence(
-    {
-      guardianStatus: "idle",
-      nodeOnline: true,
-      liveAddress: "n252/t1g",
-      role: "guardian",
-      screenPreview: ["Issue #1429 documents the upstream account quota usage limit."],
-    },
-    "zh",
-  );
-  assert.equal(quotaProse.kind, "idle");
+  for (const prose of [
+    "Issue #1429 documents the upstream account quota usage limit.",
+    "Issue #1429 Too many retries when displaying the quota usage limit",
+  ]) {
+    const quotaProse = deriveAgentPresence(
+      {
+        guardianStatus: "idle",
+        nodeOnline: true,
+        liveAddress: "n252/t1g",
+        role: "guardian",
+        screenPreview: [prose],
+      },
+      "zh",
+    );
+    assert.equal(quotaProse.kind, "idle", prose);
+  }
 
   const codexModal = deriveAgentPresence(
     {
@@ -916,6 +921,23 @@ test("deriveAgentPresence and deriveNodeGuardians catch 429 API errors, CLI moda
     deriveNodeGuardians(liveBlockedNodes as never, [], [liveBlockedPane] as never, "zh")[0].status,
     "attention",
   );
+
+  // Fallback live guardian pane whose node is not yet in fleet.nodes promotes preview modal to attention and prefers spawn_engine.
+  const orphanPane = {
+    ...pane,
+    address: "n253/t9g",
+    machine: "n253",
+    name: "t9g",
+    agent: "node",
+    agent_status: "idle",
+    labels: { spawn_role: "node_guardian", spawn_engine: "codex" },
+    screen_preview: ["Update available", "enter continue · esc skip"],
+  };
+  const orphanCards = deriveNodeGuardians([] as never, [], [orphanPane] as never, "zh");
+  assert.equal(orphanCards[0].status, "attention");
+  assert.equal(orphanCards[0].engineHint, "codex");
+  assert.equal(countSwarmBuckets([], orphanCards).attention, 1);
+  assert.equal(countSwarmBuckets([], orphanCards).idle, 0);
 });
 
 test("formatEngineLabel normalizes product engine names cleanly", () => {
