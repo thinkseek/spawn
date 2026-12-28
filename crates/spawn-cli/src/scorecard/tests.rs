@@ -374,6 +374,49 @@ fn landing_infra_stale_drift_and_resume_actor_semantics() {
 }
 
 #[test]
+fn scorecard_excludes_note_infra_and_omitted_quality_remote_refusal() {
+    let mut story = Story::default();
+    story
+        .mission(1, true)
+        .assign(at(0), 20, 1, None, "spawn_supervisor")
+        .rec(
+            at(1),
+            json!({"type": "task.reviewed", "id": 20, "accepted": false, "by": "remote-report-refused", "note": "handoff too large"}),
+        )
+        .task(20, "task.landed", at(2))
+        .assign(at(0), 21, 1, None, "spawn_supervisor")
+        .rec(
+            at(1),
+            json!({"type": "task.gated", "id": 21, "verdict": "rejected", "reason": "gate stopped", "note": "base does not build", "gate_ms": 0}),
+        )
+        .rec(
+            at(1),
+            json!({"type": "task.gated", "id": 21, "verdict": "rejected", "reason": "unrelated", "note": "verify_chain: untrusted_verifier_digest", "gate_ms": 0}),
+        )
+        .task(21, "task.landed", at(2));
+    let h = story.history();
+    assert_eq!(
+        ledger_of(&h),
+        vec![
+            (
+                20,
+                "first_pass".into(),
+                vec!["handoff_schema_reject".into()]
+            ),
+            (
+                21,
+                "first_pass".into(),
+                vec!["lease_or_patch_cap".into(), "lease_or_patch_cap".into()],
+            ),
+        ]
+    );
+    let d = dimensions(&counts(&h, Scope::Fleet, win(0, 24)), None);
+    assert_eq!(d["first_pass"]["first_pass"], json!(1));
+    assert_eq!(d["rework"]["by_verdict"]["rejected"], json!(0));
+    assert_eq!(d["reliability"]["by_kind"]["gate_infrastructure"], json!(2));
+}
+
+#[test]
 fn time_window_and_math_primitives_matrix() {
     assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
     assert_eq!(

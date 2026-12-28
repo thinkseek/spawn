@@ -814,9 +814,19 @@ impl AttemptFailureKind {
         refusal_kind: Option<&str>,
         reason: Option<&str>,
     ) -> Option<Self> {
+        Self::of_gate_event_with_note(verdict, refusal_kind, reason, None)
+    }
+
+    /// [`Self::of_gate_event`] checking both `reason` and `note` for infra refusals.
+    pub fn of_gate_event_with_note(
+        verdict: &str,
+        refusal_kind: Option<&str>,
+        reason: Option<&str>,
+        note: Option<&str>,
+    ) -> Option<Self> {
         let parsed = GateVerdict::parse(verdict)?;
         if parsed == GateVerdict::Rejected
-            && crate::control::is_gate_infra_refusal(refusal_kind, reason, None)
+            && crate::control::is_gate_infra_refusal(refusal_kind, reason, note)
         {
             return Some(Self::SystemFriction {
                 bucket: FrictionBucket::LeaseOrPatchCap {},
@@ -836,17 +846,29 @@ impl AttemptFailureKind {
         quality: Option<bool>,
         refusal_kind: Option<&str>,
     ) -> Option<Self> {
-        match (accepted, quality) {
-            (true, _) => None,
-            (false, Some(false)) => Some(Self::SystemFriction {
+        Self::of_review_by(accepted, quality, refusal_kind, None)
+    }
+
+    /// [`Self::of_review`] also honoring `by = "remote-report-refused"` when `quality` is omitted.
+    pub fn of_review_by(
+        accepted: bool,
+        quality: Option<bool>,
+        refusal_kind: Option<&str>,
+        by: Option<&str>,
+    ) -> Option<Self> {
+        if accepted {
+            return None;
+        }
+        if crate::control::is_non_quality_review(quality, by) {
+            return Some(Self::SystemFriction {
                 bucket: if refusal_kind == Some("classifier_trip") {
                     FrictionBucket::PromptSafetyTrip {}
                 } else {
                     FrictionBucket::HandoffSchemaReject {}
                 },
-            }),
-            (false, _) => Some(Self::AgentQuality {}),
+            });
         }
+        Some(Self::AgentQuality {})
     }
 }
 
