@@ -1,0 +1,298 @@
+//! Unit tests for `spawn context intent`, `ContractInput.intent`, and `witnesses_from_report`.
+
+use std::collections::BTreeSet;
+
+use serde_json::json;
+use spawn_core::coord::{
+    Canonical, IntentSpec, NonEmpty, TaskContract, Text, TightnessCheck, TightnessCheckKind,
+    Witness, WitnessOracle, parse_intent_dsl, verify_intent_chain,
+};
+
+use super::intent_cmd::{
+    adversarial_brief_bytes, check_bytes, contract_intent_violations, format_witness_dsl,
+    witnesses_from_report,
+};
+use super::revision::{Binding, ContractInput};
+
+const GOLDEN_CONTRACT: &[u8] =
+    include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
+
+const SAMPLE_CHAIN_DSL: &str = r"
+node root-secret-parent
+  must_hold: PARENT_SECRET_GOAL_TEXT_9911
+  must_not: silently drop unclassified events
+  positive p_cov oracle=conservation:wall_gap_ms:0: zero wall gap
+  counterexample c_cov oracle=check:cargo-test: unclosed gap fails
+  tightness adversarial_spec_gaming author=SECRET_AUTHOR_ALPHA reviewer=SECRET_REVIEWER_BETA
+
+node leaf-a
+  must_hold: phase accounting sums to total_ms
+  must_not: silently drop unclassified events
+  positive p_cov oracle=conservation:wall_gap_ms:0: zero wall gap
+  counterexample c_cov oracle=check:cargo-test: unclosed gap fails
+  tightness blind_round_trip author=LEAF_PRIOR_AUTHOR reviewer=LEAF_PRIOR_REVIEWER
+
+node leaf-b
+  must_hold: SIBLING_SECRET_TEXT_7744
+  must_not: silently drop unclassified events
+  positive p_b oracle=test:coord::b: sibling positive
+  counterexample c_b oracle=check:clippy: sibling negative
+
+refine root-secret-parent -> leaf-a, leaf-b
+  cover p_cov -> leaf-a
+  cover c_cov -> leaf-a
+";
+
+fn sample_spec(with_counterexample: bool, self_review: bool, overlap: bool) -> IntentSpec {
+    let mut witnesses = vec![Witness::Positive {
+        id: Text::new("p1").expect("id"),
+        claim: Text::new("keeps contract wire stable").expect("c"),
+        oracle: Some(WitnessOracle::Check {
+            name: Text::new("clippy").expect("n"),
+        }),
+    }];
+    if with_counterexample {
+        witnesses.push(Witness::Counterexample {
+            id: Text::new("c1").expect("id"),
+            claim: Text::new("rejects drift").expect("c"),
+            oracle: Some(WitnessOracle::Conservation {
+                metric: Text::new("wall_gap_ms").expect("m"),
+                max_violation: 0,
+            }),
+        });
+    }
+    let must_not = if overlap {
+        vec![Text::new("preserve wire bytes").expect("mn")]
+    } else {
+        vec![Text::new("never break legacy contracts").expect("mn")]
+    };
+    let tightness_checks = if self_review {
+        vec![TightnessCheck {
+            kind: TightnessCheckKind::AdversarialSpecGaming {},
+            author_id: Text::new("model-a").expect("a"),
+            reviewer_id: Text::new("model-a").expect("r"),
+            surviving_exploits: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    };
+    IntentSpec {
+        id: Text::new("intent-task-1").expect("id"),
+        must_hold: NonEmpty::new(vec![Text::new("preserve wire bytes").expect("mh")]).expect("ne"),
+        must_not: NonEmpty::new(must_not).expect("ne"),
+        witnesses: NonEmpty::new(witnesses).expect("ne"),
+        tightness_checks,
+    }
+}
+
+#[test]
+fn intent_check_handles_dsl_json_and_leaf_oracle_violations() {
+    let valid_dsl = r"
+node root
+  must_hold: keep accounting exact
+  must_not: hide unclassified events
+  positive p1 oracle=conservation:wall_gap_ms:0: wall gap stays 0
+  counterexample c1 oracle=check:cargo-test: unclosed gap rejected
+";
+    let (code, ok) = check_bytes(valid_dsl.as_bytes(), true).expect("check");
+    assert_eq!((code, &ok["ok"]), (0, &json!(true)));
+    assert_eq!(ok["receipt"]["node_count"], json!(1));
+
+    let chain = parse_intent_dsl(valid_dsl).expect("parse");
+    let as_json = serde_json::to_vec(&chain).expect("json");
+    let (jcode, jok) = check_bytes(&as_json, true).expect("json check");
+    assert_eq!((jcode, &jok["receipt"]), (0, &ok["receipt"]));
+
+    let unanchored = r"
+node leaf
+  must_hold: keep accounting exact
+  must_not: hide unclassified events
+  positive p1: unanchored positive
+  counterexample c1: unanchored negative
+";
+    let (c_loose, _) = check_bytes(unanchored.as_bytes(), false).expect("loose");
+    let (c_strict, strict_body) = check_bytes(unanchored.as_bytes(), true).expect("strict");
+    assert_eq!((c_loose, c_strict), (0, 1));
+    assert!(
+        strict_body["violations"]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .any(|v| v["type"] == "unanchored_witness")
+    );
+    assert!(check_bytes(b"not valid intent syntax", false).is_err());
+}
+
+#[test]
+fn adversarial_brief_strips_parent_siblings_and_prior_tightness() {
+    let brief = adversarial_brief_bytes(SAMPLE_CHAIN_DSL.as_bytes(), "leaf-a").expect("brief");
+    assert_eq!(brief["node"]["id"], json!("leaf-a"));
+    assert!(brief["node"].get("tightness_checks").is_none());
+    let serialized = serde_json::to_string(&brief).expect("ser");
+    for forbidden in [
+        "root-secret-parent",
+        "PARENT_SECRET_GOAL_TEXT_9911",
+        "SECRET_AUTHOR_ALPHA",
+        "SECRET_REVIEWER_BETA",
+        "leaf-b",
+        "SIBLING_SECRET_TEXT_7744",
+        "LEAF_PRIOR_AUTHOR",
+        "LEAF_PRIOR_REVIEWER",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "brief leaked forbidden context '{forbidden}': {serialized}"
+        );
+    }
+    assert!(
+        brief["blind_round_trip_prompt"]
+            .as_str()
+            .expect("blind")
+            .contains("phase accounting sums to total_ms")
+    );
+    assert!(
+        brief["adversarial_spec_gaming_prompt"]
+            .as_str()
+            .expect("gaming")
+            .contains("adversarial_spec_gaming")
+    );
+    assert_eq!(
+        brief["expected_tightness_receipt_schema"]["required"],
+        json!(["kind", "author_id", "reviewer_id"])
+    );
+    assert!(
+        adversarial_brief_bytes(SAMPLE_CHAIN_DSL.as_bytes(), "missing-node")
+            .expect_err("missing")
+            .contains("missing-node")
+    );
+}
+
+#[test]
+fn witnesses_from_report_maps_anomalies_and_roundtrips_through_dsl() {
+    let clean = json!({
+        "overall": {
+            "wall_gap_ms": 0,
+            "events": { "unclassified": {} },
+            "actors": { "ambiguous": 0 },
+            "failure_reasons": { "manual_cancel": 5, "mission_dropped": 2 }
+        },
+        "activity_window": { "events": { "unclassified": {} } }
+    });
+    assert!(witnesses_from_report(&clean).is_empty());
+
+    let leaky = json!({
+        "overall": {
+            "wall_gap_ms": 1450,
+            "events": { "unclassified": { "task.weird": 2 } },
+            "actors": { "ambiguous": 3 },
+            "failure_reasons": {
+                "manual_cancel": 99,
+                "already_solved_on_base": 40,
+                "infra_friction": 7,
+                "quality_rejected": 4,
+                "gate_aborted": 2
+            }
+        },
+        "activity_window": { "events": { "unclassified": { "task.extra": 1 } } }
+    });
+    let ws = witnesses_from_report(&leaky);
+    let ids: Vec<&str> = ws.iter().map(|w| w.id().as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "wall_gap_zero",
+            "zero_unclassified_events",
+            "zero_ambiguous_actors",
+            "fail_infra_friction",
+            "fail_quality_rejected",
+        ]
+    );
+
+    // Every emitted DSL line must parse cleanly when pasted into a `.intent` node.
+    let mut doc = String::from(
+        "node delivery-loop\n  must_hold: delivery invariants conserve\n  must_not: drop anomalies\n  positive p_ok oracle=check:delivery: delivery report clean\n",
+    );
+    for w in &ws {
+        let line = format_witness_dsl(w);
+        assert!(line.starts_with("counterexample "), "{line}");
+        doc.push_str("  ");
+        doc.push_str(&line);
+        doc.push('\n');
+    }
+    let parsed = parse_intent_dsl(&doc).expect("emitted DSL must parse");
+    assert!(verify_intent_chain(&parsed, true).is_ok());
+
+    // Activity-only unclassified events also trigger `zero_unclassified_events`.
+    let act_only = json!({
+        "overall": {
+            "wall_gap_ms": 0,
+            "events": { "unclassified": {} },
+            "actors": { "ambiguous": 0 },
+            "failure_reasons": {}
+        },
+        "activity_window": { "events": { "unclassified": { "task.mystery": 1 } } }
+    });
+    assert_eq!(
+        witnesses_from_report(&act_only)
+            .iter()
+            .map(|w| w.id().as_str())
+            .collect::<Vec<_>>(),
+        vec!["zero_unclassified_events"]
+    );
+}
+
+#[test]
+fn contract_input_intent_passthrough_and_source_gate() {
+    let golden = TaskContract::decode(GOLDEN_CONTRACT).expect("golden");
+    let binding = || Binding {
+        task: 42,
+        revision: 1,
+        mission: 7,
+        source: golden.source.clone(),
+        base: golden.base.clone(),
+        context: golden.context.clone(),
+    };
+
+    // intent = None preserves exact legacy behavior.
+    let plain = ContractInput::parse(br#"{"goal":"keep compat"}"#).expect("plain");
+    assert!(plain.intent.is_none());
+    let built_plain = plain.contract(binding(), BTreeSet::new()).expect("ok");
+    assert!(built_plain.intent.is_none());
+
+    // Valid intent passes through.
+    let valid_spec = sample_spec(true, false, false);
+    let body = serde_json::to_vec(&json!({
+        "goal": "wire intent",
+        "acceptance": [{"type": "check", "name": "clippy"}],
+        "intent": valid_spec,
+    }))
+    .expect("json");
+    let with_intent = ContractInput::parse(&body).expect("parse");
+    let built = with_intent
+        .contract(binding(), BTreeSet::new())
+        .expect("ok");
+    assert_eq!(built.intent, Some(valid_spec.clone()));
+    assert!(contract_intent_violations(&valid_spec, &with_intent.acceptance).is_empty());
+    assert!(
+        contract_intent_violations(&valid_spec, &[])
+            .iter()
+            .any(|(code, _, _)| code == "witness_acceptance_unmatched")
+    );
+
+    // Invalid intents are refused at the source.
+    for (spec, expected_code) in [
+        (
+            sample_spec(false, false, false),
+            "missing_counterexample_witness",
+        ),
+        (sample_spec(true, true, false), "self_reviewed_tightness"),
+        (sample_spec(true, false, true), "boundary_overlap"),
+    ] {
+        let raw = serde_json::to_vec(&json!({ "goal": "bad", "intent": spec })).expect("j");
+        let inp = ContractInput::parse(&raw).expect("parse");
+        let err = inp
+            .contract(binding(), BTreeSet::new())
+            .expect_err(expected_code);
+        assert!(err.contains(expected_code), "{expected_code} not in: {err}");
+    }
+}

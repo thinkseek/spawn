@@ -10,20 +10,21 @@ use spawn_core::coord::dag::{
     DagPlan, analyze_critical_path, audit_leases, impacted_nodes, plan_waves,
 };
 use spawn_core::coord::{
-    Invariant, ProtectedList, RECORD_CAP, RepoPath, Sha256, find_test_env_in_production,
-    is_documentation_path, is_pure_binary_asset,
+    IntentReceipt, Invariant, ProtectedList, RECORD_CAP, RepoPath, Sha256,
+    find_test_env_in_production, is_documentation_path, is_pure_binary_asset, verify_intent_chain,
 };
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
 use spawn_core::stage_progress::{GateStage, GateStageProgress};
 use spawn_host::agent_files::read_regular;
 use spawn_host::tree_path::TreePath;
 
+use super::intent_cmd::{contract_intent_violations, read_intent_chain, violation_parts};
 use super::revision::ContractInput;
 use super::{print_json, read_capped, read_source_capped};
 use crate::coord_store::dag::{WorkspaceImpact, compute_workspace_impact};
 
-pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>]
-      (offline coordination and crate-impact preflight with zero DB, Cargo, or env reads;
+pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
+      (offline coordination, intent, and crate-impact preflight with zero DB, Cargo, or env reads;
        with --repo-root and no --touched it auto-discovers changed/untracked paths via git
        and checks docs/feature-map/registry.json coverage; emits
        {ok, stage_progress, elapsed_ms, elapsed_us, dag, dag_impact, workspace_impact, violations}
@@ -42,11 +43,12 @@ struct PreflightArgs {
     touched: Vec<RepoPath>,
     repo_root: Option<PathBuf>,
     git_base: Option<String>,
+    intent: Option<String>,
 }
 
 impl PreflightArgs {
-    fn is_pure_plan_only(&self) -> bool {
-        self.plan.is_some()
+    fn is_offline_spec_only(&self) -> bool {
+        (self.plan.is_some() || self.intent.is_some())
             && self.touched.is_empty()
             && self.contract.is_none()
             && self.protected.is_none()
@@ -106,6 +108,8 @@ struct PreflightResponse {
     dag: Option<DagPreflightSummary>,
     dag_impact: Option<DagImpactSummary>,
     workspace_impact: Option<WorkspaceImpact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<IntentReceipt>,
     violations: Vec<PreflightViolation>,
 }
 
@@ -136,7 +140,8 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
         mut touched_raw,
         mut repo_root,
         mut git_base,
-    ) = (None, None, None, None, None, None, None);
+        mut intent,
+    ) = (None, None, None, None, None, None, None, None);
     let mut index = 0;
     while index < rest.len() {
         let arg = rest[index].as_str();
@@ -149,6 +154,7 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
             "--touched" => &mut touched_raw,
             "--repo-root" => &mut repo_root,
             "--git-base" => &mut git_base,
+            "--intent" => &mut intent,
             _ => return Err(format!("unexpected argument {arg:?}\n{PREFLIGHT_USAGE}")),
         };
         if slot.is_some() {
@@ -163,6 +169,11 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
     if changed_node.is_some() && plan.is_none() {
         return Err(format!("--changed-node requires --plan\n{PREFLIGHT_USAGE}"));
     }
+    if plan.as_deref() == Some("-") && intent.as_deref() == Some("-") {
+        return Err(format!(
+            "cannot read both --plan and --intent from stdin\n{PREFLIGHT_USAGE}"
+        ));
+    }
     let args = PreflightArgs {
         plan,
         changed_node,
@@ -175,6 +186,7 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
             .unwrap_or_default(),
         repo_root: repo_root.map(PathBuf::from),
         git_base,
+        intent,
     };
     if args.plan.is_none()
         && args.contract.is_none()
@@ -182,6 +194,7 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
         && args.touched.is_empty()
         && args.repo_root.is_none()
         && args.git_base.is_none()
+        && args.intent.is_none()
     {
         return Err(PREFLIGHT_USAGE.to_string());
     }
@@ -523,6 +536,58 @@ fn discover_changed_paths(root: &Path, git_base: Option<&str>) -> Result<Vec<Rep
     Ok(paths)
 }
 
+fn evaluate_intent(
+    source: &str,
+    violations: &mut Vec<PreflightViolation>,
+) -> Result<Option<IntentReceipt>, String> {
+    match verify_intent_chain(&read_intent_chain(source)?, true) {
+        Ok(receipt) => Ok(Some(receipt)),
+        Err(ivs) => {
+            for v in &ivs {
+                let (code, node, msg) = violation_parts(v);
+                violations.push(PreflightViolation::new(
+                    "intent",
+                    code,
+                    node.as_deref(),
+                    msg,
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn check_contract_invariants(
+    contract: &ContractInput,
+    loaded_digests: &BTreeSet<Sha256>,
+    violations: &mut Vec<PreflightViolation>,
+) {
+    if let Some(spec) = &contract.intent {
+        for (code, node, msg) in contract_intent_violations(spec, &contract.acceptance) {
+            violations.push(PreflightViolation::new(
+                "contract_intent",
+                code,
+                node.as_deref(),
+                msg,
+            ));
+        }
+    }
+    for inv in &contract.invariants {
+        if let Invariant::ProtectedPathsUntouched { list } = inv
+            && !loaded_digests.contains(list)
+        {
+            violations.push(PreflightViolation::new(
+                "protected_paths_untouched",
+                "missing_protected_list",
+                None,
+                format!(
+                    "contract declares protected_paths_untouched ({list}) but matching protected list bytes were not supplied"
+                ),
+            ));
+        }
+    }
+}
+
 pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let args = parse_args(rest)?;
     let started = Instant::now();
@@ -532,25 +597,16 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         Some(source) => evaluate_dag(source, args.changed_node.as_deref(), &mut violations)?,
         None => (None, None),
     };
+    let intent_receipt = match args.intent.as_deref() {
+        Some(source) => evaluate_intent(source, &mut violations)?,
+        None => None,
+    };
     let (contract, protected_lists, loaded_digests) =
         load_contract_and_protected(args.contract.as_deref(), args.protected.as_deref())?;
     if let Some(c) = &contract {
-        for inv in &c.invariants {
-            if let Invariant::ProtectedPathsUntouched { list } = inv
-                && !loaded_digests.contains(list)
-            {
-                violations.push(PreflightViolation::new(
-                    "protected_paths_untouched",
-                    "missing_protected_list",
-                    None,
-                    format!(
-                        "contract declares protected_paths_untouched ({list}) but matching protected list bytes were not supplied"
-                    ),
-                ));
-            }
-        }
+        check_contract_invariants(c, &loaded_digests, &mut violations);
     }
-    let workspace_impact = if args.is_pure_plan_only() {
+    let workspace_impact = if args.is_offline_spec_only() {
         None
     } else if args.touched.is_empty() {
         let discovered = discover_changed_paths(repo_root, args.git_base.as_deref())?;
@@ -615,6 +671,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         dag,
         dag_impact,
         workspace_impact,
+        intent: intent_receipt,
         violations,
     };
     let code = i32::from(!response.ok);
@@ -642,6 +699,7 @@ mod tests {
             protected: None,
             acceptance: Vec::new(),
             split_from: None,
+            intent: None,
         };
         let protected = ProtectedList::parse(b".spawn/\nsecret.txt\n").expect("prot");
         let handoff = RepoPath::new(spawn_core::coord::handoff::HANDOFF_PATH).expect("hp");

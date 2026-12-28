@@ -3,6 +3,7 @@
 mod dag_cmd;
 mod decide;
 mod export_chain;
+mod intent_cmd;
 mod preflight;
 pub(crate) mod revision;
 mod split;
@@ -16,6 +17,8 @@ use self::revision as input;
 pub(crate) mod bundle_tests;
 #[cfg(test)]
 mod guard_tests;
+#[cfg(test)]
+mod intent_tests;
 #[cfg(test)]
 mod tests;
 
@@ -55,7 +58,10 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        spawn context verify-chain --trust-anchors <file> <file|->
        spawn context plan-waves <file|->
        spawn context verify-dag <file|->
-       spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>]
+       spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
+       spawn context intent check [--require-leaf-oracles] [--json] <file|->
+       spawn context intent adversarial-brief --node <id> [--json] <file|->
+       spawn context intent witness-from-delivery [--since <time>] [--until <time>] [--mission N] [--format dsl|json] [--json]
       (show: prints the coordination object sha256:<hex> byte for byte, its spawn-context-v1
        bytes: from the D6 store's context namespace, or, when it is not there, rebuilt from
        the log (a contract, a decision or a sealed handoff) and written back. The bytes are
@@ -68,8 +74,10 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        refused.
        verify-dag: folds a dag verify request JSON against its event log, exiting 0 when the
        log folds or 1 when refused.
-       preflight: offline coordination, contract, ADR-013, and crate-impact check, exiting 0
-       when clear or 1 on violations)";
+       preflight: offline coordination, contract, intent, ADR-013, and crate-impact check,
+       exiting 0 when clear or 1 on violations.
+       intent: checks .intent/JSON specs, builds stripped blind adversarial briefs, and turns
+       delivery outcome anomalies into counterexample witnesses)";
 
 pub(crate) const VERIFY_CHAIN_USAGE: &str =
     "usage: spawn context verify-chain --trust-anchors <file> <file|->
@@ -119,6 +127,7 @@ pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
         Some((verb, tail)) if verb == "plan-waves" => dag_cmd::plan_waves_command(tail),
         Some((verb, tail)) if verb == "verify-dag" => dag_cmd::verify_dag_command(tail),
         Some((verb, tail)) if verb == "preflight" => preflight::command(tail),
+        Some((verb, tail)) if verb == "intent" => intent_cmd::command(tail),
         _ => Err(CONTEXT_USAGE.to_string()),
     }
 }
