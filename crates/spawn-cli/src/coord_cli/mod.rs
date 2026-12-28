@@ -1,6 +1,5 @@
 //! Shared context plane CLI (`spawn task contract|split`, `spawn decide`, `spawn context ...`).
 
-mod dag_cmd;
 mod decide;
 mod export_chain;
 mod intent_cmd;
@@ -56,9 +55,7 @@ pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|tas
 pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--cas-dir <dir>]
        spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]
        spawn context verify-chain --trust-anchors <file> <file|->
-       spawn context plan-waves <file|->
-       spawn context verify-dag <file|->
-       spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
+       spawn context preflight [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
        spawn context intent check [--require-leaf-oracles] [--json] <file|->
        spawn context intent adversarial-brief --node <id> [--json] <file|->
        spawn context intent witness-from-delivery [--since <time>] [--until <time>] [--mission N] [--format dsl|json] [--json]
@@ -70,10 +67,6 @@ pub(crate) const CONTEXT_USAGE: &str = "usage: spawn context show <digest> [--ca
        records, D6 Merkle diffs/sources, and protected lists for `verify-chain`.
        verify-chain: stateless verification of a chain bundle JSON against --trust-anchors,
        exiting 0 on receipt or 1 on violations.
-       plan-waves: folds a dag plan JSON into waves, exiting 0 when the plan folds or 1 when
-       refused.
-       verify-dag: folds a dag verify request JSON against its event log, exiting 0 when the
-       log folds or 1 when refused.
        preflight: offline coordination, contract, intent, ADR-013, and crate-impact check,
        exiting 0 when clear or 1 on violations.
        intent: checks .intent/JSON specs, builds stripped blind adversarial briefs, and turns
@@ -124,8 +117,6 @@ pub(crate) fn context_command(rest: &[String]) -> Result<i32, String> {
         Some((verb, tail)) if verb == "show" => show_command(tail),
         Some((verb, tail)) if verb == "export-chain" => export_chain::command(tail),
         Some((verb, tail)) if verb == "verify-chain" => verify_chain_command(tail),
-        Some((verb, tail)) if verb == "plan-waves" => dag_cmd::plan_waves_command(tail),
-        Some((verb, tail)) if verb == "verify-dag" => dag_cmd::verify_dag_command(tail),
         Some((verb, tail)) if verb == "preflight" => preflight::command(tail),
         Some((verb, tail)) if verb == "intent" => intent_cmd::command(tail),
         _ => Err(CONTEXT_USAGE.to_string()),

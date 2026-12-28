@@ -6,9 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Serialize;
-use spawn_core::coord::dag::{
-    DagPlan, analyze_critical_path, audit_leases, impacted_nodes, plan_waves,
-};
 use spawn_core::coord::{
     IntentReceipt, Invariant, ProtectedList, RECORD_CAP, RepoPath, Sha256,
     find_test_env_in_production, is_documentation_path, is_pure_binary_asset, verify_intent_chain,
@@ -20,24 +17,21 @@ use spawn_host::tree_path::TreePath;
 
 use super::intent_cmd::{contract_intent_violations, read_intent_chain, violation_parts};
 use super::revision::ContractInput;
-use super::{print_json, read_capped, read_source_capped};
+use super::{print_json, read_capped};
 use crate::coord_store::dag::{WorkspaceImpact, compute_workspace_impact};
 
-pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
+pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
       (offline coordination, intent, and crate-impact preflight with zero DB, Cargo, or env reads;
        with --repo-root and no --touched it auto-discovers changed/untracked paths via git
        and checks docs/feature-map/registry.json coverage; emits
-       {ok, stage_progress, elapsed_ms, elapsed_us, dag, dag_impact, workspace_impact, violations}
+       {ok, stage_progress, elapsed_ms, elapsed_us, workspace_impact, violations}
        and exits 0 when clear or 1 on violations)";
 
-const MAX_DAG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct PreflightArgs {
-    plan: Option<String>,
-    changed_node: Option<String>,
     contract: Option<PathBuf>,
     protected: Option<PathBuf>,
     touched: Vec<RepoPath>,
@@ -48,31 +42,13 @@ struct PreflightArgs {
 
 impl PreflightArgs {
     fn is_offline_spec_only(&self) -> bool {
-        (self.plan.is_some() || self.intent.is_some())
+        self.intent.is_some()
             && self.touched.is_empty()
             && self.contract.is_none()
             && self.protected.is_none()
             && self.repo_root.is_none()
             && self.git_base.is_none()
     }
-}
-
-#[derive(Debug, Serialize)]
-struct DagPreflightSummary {
-    plan_id: String,
-    node_count: usize,
-    wave_count: usize,
-    max_wave_width: usize,
-    critical_path_len: usize,
-    critical_path: Vec<String>,
-    lease_conflict_count: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct DagImpactSummary {
-    origin: String,
-    impacted: Vec<String>,
-    unchanged: BTreeSet<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,8 +81,6 @@ struct PreflightResponse {
     stage_progress: GateStageProgress,
     elapsed_ms: u64,
     elapsed_us: u64,
-    dag: Option<DagPreflightSummary>,
-    dag_impact: Option<DagImpactSummary>,
     workspace_impact: Option<WorkspaceImpact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     intent: Option<IntentReceipt>,
@@ -132,23 +106,13 @@ fn parse_touched_list(raw: &str) -> Result<Vec<RepoPath>, String> {
 }
 
 fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
-    let (
-        mut plan,
-        mut changed_node,
-        mut contract,
-        mut protected,
-        mut touched_raw,
-        mut repo_root,
-        mut git_base,
-        mut intent,
-    ) = (None, None, None, None, None, None, None, None);
+    let (mut contract, mut protected, mut touched_raw, mut repo_root, mut git_base, mut intent) =
+        (None, None, None, None, None, None);
     let mut index = 0;
     while index < rest.len() {
         let arg = rest[index].as_str();
         let slot = match arg {
             "-h" | "--help" => return Err(PREFLIGHT_USAGE.to_string()),
-            "--plan" => &mut plan,
-            "--changed-node" => &mut changed_node,
             "--contract" => &mut contract,
             "--protected" => &mut protected,
             "--touched" => &mut touched_raw,
@@ -166,17 +130,7 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
         *slot = Some(val.clone());
         index += 2;
     }
-    if changed_node.is_some() && plan.is_none() {
-        return Err(format!("--changed-node requires --plan\n{PREFLIGHT_USAGE}"));
-    }
-    if plan.as_deref() == Some("-") && intent.as_deref() == Some("-") {
-        return Err(format!(
-            "cannot read both --plan and --intent from stdin\n{PREFLIGHT_USAGE}"
-        ));
-    }
     let args = PreflightArgs {
-        plan,
-        changed_node,
         contract: contract.map(PathBuf::from),
         protected: protected.map(PathBuf::from),
         touched: touched_raw
@@ -188,8 +142,7 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
         git_base,
         intent,
     };
-    if args.plan.is_none()
-        && args.contract.is_none()
+    if args.contract.is_none()
         && args.protected.is_none()
         && args.touched.is_empty()
         && args.repo_root.is_none()
@@ -199,60 +152,6 @@ fn parse_args(rest: &[String]) -> Result<PreflightArgs, String> {
         return Err(PREFLIGHT_USAGE.to_string());
     }
     Ok(args)
-}
-
-fn evaluate_dag(
-    source: &str,
-    changed_node: Option<&str>,
-    violations: &mut Vec<PreflightViolation>,
-) -> Result<(Option<DagPreflightSummary>, Option<DagImpactSummary>), String> {
-    let bytes = read_source_capped(source, MAX_DAG_BYTES, "a dag plan")?;
-    let plan: DagPlan = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("dag plan JSON refused: {error}"))?;
-    let schedule = match plan_waves(&plan) {
-        Ok(s) => s,
-        Err(err) => {
-            violations.push(PreflightViolation::new(
-                "dag",
-                err.wire_code(),
-                None,
-                err.to_string(),
-            ));
-            return Ok((None, None));
-        }
-    };
-    let critical = analyze_critical_path(&plan).map_err(|err| err.to_string())?;
-    let leases = audit_leases(&plan).map_err(|err| err.to_string())?;
-    let summary = DagPreflightSummary {
-        plan_id: schedule.plan_id,
-        node_count: schedule.node_count,
-        wave_count: schedule.wave_count,
-        max_wave_width: schedule.max_wave_width,
-        critical_path_len: schedule.critical_path_len,
-        critical_path: critical.bottleneck_path,
-        lease_conflict_count: leases.conflicting_pairs.len(),
-    };
-    let impact = changed_node.and_then(|node| match impacted_nodes(&plan, node) {
-        Ok(sliced) => {
-            let mut impacted = vec![sliced.origin.clone()];
-            impacted.extend(sliced.downstream);
-            Some(DagImpactSummary {
-                origin: sliced.origin,
-                impacted,
-                unchanged: sliced.unaffected,
-            })
-        }
-        Err(err) => {
-            violations.push(PreflightViolation::new(
-                "dag_impact",
-                err.wire_code(),
-                None,
-                err.to_string(),
-            ));
-            None
-        }
-    });
-    Ok((Some(summary), impact))
 }
 
 type LoadedInputs = (Option<ContractInput>, Vec<ProtectedList>, BTreeSet<Sha256>);
@@ -593,10 +492,6 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     let started = Instant::now();
     let repo_root = args.repo_root.as_deref().unwrap_or_else(|| Path::new("."));
     let mut violations = Vec::new();
-    let (dag, dag_impact) = match args.plan.as_deref() {
-        Some(source) => evaluate_dag(source, args.changed_node.as_deref(), &mut violations)?,
-        None => (None, None),
-    };
     let intent_receipt = match args.intent.as_deref() {
         Some(source) => evaluate_intent(source, &mut violations)?,
         None => None,
@@ -668,8 +563,6 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         stage_progress,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         elapsed_us: u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
-        dag,
-        dag_impact,
         workspace_impact,
         intent: intent_receipt,
         violations,

@@ -124,9 +124,7 @@ const MORE_USAGE: &str = concat!(
      spawn context show <digest> [--cas-dir <dir>]\n       \
      spawn context export-chain --tasks <id1[,id2,...]> [--cas-dir <dir>]\n       \
      spawn context verify-chain --trust-anchors <file> <file|->\n       \
-     spawn context plan-waves <file|->\n       \
-     spawn context verify-dag <file|->\n       \
-     spawn context preflight [--plan <file|->] [--changed-node <id>] [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]\n       \
+     spawn context preflight [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]\n       \
      spawn context intent check [--require-leaf-oracles] [--json] <file|->\n       \
      spawn context intent adversarial-brief --node <id> [--json] <file|->\n       \
      spawn context intent witness-from-delivery [--since <time>] [--until <time>] [--mission N] [--format dsl|json] [--json]\n       \
@@ -562,12 +560,9 @@ pub(crate) fn dispatch() -> Result<i32, String> {
         _ => {}
     }
     let stateless_ctx = row.name == "context"
-        && rest.first().is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "preflight" | "plan-waves" | "verify-dag" | "verify-chain"
-            )
-        });
+        && rest
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "preflight" | "verify-chain"));
     let effective = cli_config.or_else(|| {
         (!stateless_ctx)
             .then(|| env_value("SPAWN_CONFIG"))
