@@ -3443,12 +3443,16 @@ fn session_control_l3_precedes_node_rows_d6_refs_and_source_move_lists() {
         "spawn_node_gw_beat",
         "spawn_node_gw_result",
         "spawn_node_gw_checkpoint",
+        "spawn_node_gw_spec",
         "spawn_node_admin",
         "spawn_node_sweep",
+        "spawn_node_auto_undegrade",
         "spawn_remote_job_recover",
+        "spawn_remote_job_fault",
         "spawn_node_gw_runtime",
         "spawn_source_moved",
         "spawn_integrator_record",
+        "spawn_human_task_checkpoint_action",
     ] {
         let body = body_of(name);
         let at = body
@@ -3474,4 +3478,36 @@ fn session_control_l3_precedes_node_rows_d6_refs_and_source_move_lists() {
         .expect("runtime locks the mission L2");
     let runtime_l3 = runtime.find(l3).expect("runtime locks session_control L3");
     assert!(mission_l2 < runtime_l3, "runtime must order L2 before L3");
+    let fault = body_of("spawn_remote_job_fault");
+    let fault_l2 = fault
+        .find("pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission))")
+        .expect("fault locks the mission L2");
+    let fault_l3 = fault.find(l3).expect("fault locks session_control L3");
+    assert!(fault_l2 < fault_l3, "fault must order L2 before L3");
+    let checkpoint = body_of("spawn_human_task_checkpoint_action");
+    let checkpoint_l3 = checkpoint
+        .find(l3)
+        .expect("checkpoint locks session_control L3");
+    let d6_pos = checkpoint
+        .find("pg_advisory_xact_lock(1399957360)")
+        .expect("checkpoint locks D6 refs");
+    assert!(
+        checkpoint_l3 < d6_pos,
+        "checkpoint must order L3 before D6 refs"
+    );
+}
+
+#[test]
+fn human_master_message_takes_topology_shard_shared_before_session_l3() {
+    let body = body_of("spawn_human_master_message");
+    let l0 = body
+        .find("perform spawn_lock_migrate_shared();")
+        .expect("l0");
+    let shard = body
+        .find("perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));")
+        .expect("shard");
+    let l3 = body
+        .find("perform pg_advisory_xact_lock(1399957401, hashtext(v_session));")
+        .expect("l3");
+    assert!(l0 < shard && shard < l3, "L0 {l0}, shard {shard}, L3 {l3}");
 }

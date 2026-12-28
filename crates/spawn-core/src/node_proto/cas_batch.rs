@@ -334,11 +334,6 @@ impl BatchGetEncoder {
         self.push(digest, CAS_BATCH_STATUS_TRUNCATED_RETRY, &[]);
     }
 
-    /// Appends an already-built record verbatim.
-    pub fn push_record(&mut self, record: &CasBatchGetRecord) {
-        self.push(&record.digest, record.status, &record.payload);
-    }
-
     /// Bytes encoded so far, header included.
     pub fn encoded_len(&self) -> usize {
         self.out.len()

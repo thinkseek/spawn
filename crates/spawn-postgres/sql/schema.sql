@@ -1383,6 +1383,7 @@ begin
         raise exception 'a message holds no control character but tab and line ends' using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     -- One message at a time decides on the supervisor's state.
     perform pg_advisory_xact_lock(1399957401, hashtext(v_session));
     select c.id, c.action, c.session_id into v_first, v_first_action, v_first_session
@@ -9426,6 +9427,7 @@ declare
     v_auth record;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select * into v_auth
       from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, true, false,
                p_spec_sha256 is null or p_spec_sha256 !~ '^[0-9a-f]{64}$'
@@ -10477,6 +10479,7 @@ begin
         raise exception 'the degraded-node cooldown is a non-negative number of milliseconds' using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     for v_rec in select * from spawn_node_state where degraded = true order by name for update loop
         v_reason := null;
         -- Only an enrolled, not admin-drained node with a fresh ready beat is a candidate.
@@ -10809,6 +10812,7 @@ begin
         select k.mission_id into v_lock_mission from mission_tasks k where k.id = v_j.task_id;
         perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     end if;
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     -- Every node the judging may change, first, in name order.
     perform 1 from spawn_node_state n
      where n.node_id = v_j.node_id or n.node_id = any(v_j.fault_nodes) order by n.name

@@ -219,10 +219,12 @@ fn seal_link_with_producer(
         sha(&format!("evidence:{tag}")),
     );
     let producer = text(producer_id);
+    let producer_model = producer_model.map(t200);
     let stmt = AttestationStatement {
         contract: contract_digest,
         handoff: handoff_digest,
         producer: producer.clone(),
+        producer_model: producer_model.clone(),
         result: result.clone(),
         result_merge: ResultMerge::Direct {},
         acceptance: contract.acceptance.clone(),
@@ -243,7 +245,6 @@ fn seal_link_with_producer(
         evidence_digest,
         signature: sign_statement(GATE, &stmt),
     };
-    let producer_model = producer_model.map(t200);
     let result_merge = ResultMerge::Direct {};
     let proof = compute_proof_digest(&ProofInputs {
         contract: &contract_digest,
@@ -725,7 +726,14 @@ fn verify_chain_enforces_single_link_intent_and_acceptance_anchoring() {
     );
     let ok_bundle = bundle_of(
         anchor.clone(),
-        vec![seal_link(ok_contract, r1.clone(), rel, "t1")],
+        vec![seal_link_with_producer(
+            ok_contract,
+            r1.clone(),
+            rel,
+            "t1",
+            WORKER,
+            Some("claude-opus-4-5"),
+        )],
     );
     verify_chain(&ok_bundle, &trust_policy(), test_verify_sig).expect("valid intent link passes");
 
@@ -744,7 +752,14 @@ fn verify_chain_enforces_single_link_intent_and_acceptance_anchoring() {
     );
     let missing_acc_bundle = bundle_of(
         anchor.clone(),
-        vec![seal_link(missing_acc_contract, r1.clone(), rel, "t1")],
+        vec![seal_link_with_producer(
+            missing_acc_contract,
+            r1.clone(),
+            rel,
+            "t1",
+            WORKER,
+            Some("claude-opus-4-5"),
+        )],
     );
     let errs = verify_chain(&missing_acc_bundle, &trust_policy(), test_verify_sig)
         .expect_err("unmatched oracle must fail");
@@ -788,7 +803,17 @@ fn verify_chain_rejects_self_reviewed_tightness_in_link() {
         vec![Acceptance::Check { name: text("fmt") }],
         Some(self_rev),
     );
-    let bad_bundle = bundle_of(anchor, vec![seal_link(bad_contract, r1, rel, "t1")]);
+    let bad_bundle = bundle_of(
+        anchor,
+        vec![seal_link_with_producer(
+            bad_contract,
+            r1,
+            rel,
+            "t1",
+            WORKER,
+            Some("claude-opus-4-5"),
+        )],
+    );
     let errs = verify_chain(&bad_bundle, &trust_policy(), test_verify_sig)
         .expect_err("self-reviewed intent must fail");
     assert!(errs.contains(&ChainViolation::IntentViolation {
@@ -1224,7 +1249,17 @@ fn tightness_blocks_same_model_family_and_producer_family_self_review() {
         vec![Acceptance::Check { name: text("fmt") }],
         Some(producer_self),
     );
-    let bundle = bundle_of(anchor, vec![seal_link(contract, r1, rel, "t1")]);
+    let bundle = bundle_of(
+        anchor,
+        vec![seal_link_with_producer(
+            contract,
+            r1,
+            rel,
+            "t1",
+            WORKER,
+            Some("worker-intent-v3"),
+        )],
+    );
     let errs = verify_chain(&bundle, &trust_policy(), test_verify_sig)
         .expect_err("producer family reviewer must fail");
     assert!(errs.contains(&ChainViolation::IntentViolation {
@@ -1423,6 +1458,130 @@ fn cross_contract_without_intent(task: i64, base: BaseRef, rel: &str) -> TaskCon
         vec![Acceptance::Check { name: text("fmt") }],
         None,
     )
+}
+
+#[test]
+fn producer_model_mutation_breaks_signature_even_with_recomputed_proof() {
+    let anchor = base_ref(1, "s0");
+    let r1 = base_ref(2, "s1");
+    let rel = "crates/spawn-core/src/coord/intent.rs";
+    let contract = cross_contract_without_intent(53, anchor.clone(), rel);
+    let link = seal_link_with_producer(
+        contract,
+        r1.clone(),
+        rel,
+        "t1",
+        WORKER,
+        Some("claude-sonnet-4-5"),
+    );
+    verify_chain(
+        &bundle_of(anchor.clone(), vec![link.clone()]),
+        &trust_policy(),
+        test_verify_sig,
+    )
+    .expect("baseline producer model verifies");
+    let mut tampered = link;
+    tampered.producer_model = Some(t200("gpt-5"));
+    let contract_digest = tampered.contract.digest().expect("contract digest");
+    let handoff_digest = tampered.handoff.digest().expect("handoff digest");
+    tampered.proof = compute_proof_digest(&ProofInputs {
+        contract: &contract_digest,
+        handoff: &handoff_digest,
+        result: &tampered.result,
+        result_merge: &tampered.result_merge,
+        producer: &tampered.producer,
+        producer_model: tampered.producer_model.as_ref(),
+        attestation: &tampered.attestation,
+        merkle_changes: &tampered.merkle_changes,
+        sources: &tampered.touched_production_sources,
+    })
+    .expect("recomputed proof");
+    let errs = verify_chain(
+        &bundle_of(anchor.clone(), vec![tampered]),
+        &trust_policy(),
+        test_verify_sig,
+    )
+    .expect_err("mutated producer_model must fail attestation signature");
+    assert!(
+        errs.iter().any(|v| matches!(
+            v,
+            ChainViolation::InvalidAttestationSignature { index: 0, .. }
+        )),
+        "got {errs:?}"
+    );
+    assert!(
+        !errs
+            .iter()
+            .any(|v| matches!(v, ChainViolation::ProofDigestMismatch { .. })),
+        "proof matches but signature must fail: {errs:?}"
+    );
+}
+
+#[test]
+fn producer_model_rejects_blank_and_requires_signed_model_for_tightness() {
+    let anchor = base_ref(1, "s0");
+    let r1 = base_ref(2, "s1");
+    let rel = "crates/spawn-core/src/coord/intent.rs";
+    let blank = seal_link_with_producer(
+        cross_contract_without_intent(54, anchor.clone(), rel),
+        r1.clone(),
+        rel,
+        "t2",
+        WORKER,
+        Some("   "),
+    );
+    let errs = verify_chain(
+        &bundle_of(anchor.clone(), vec![blank]),
+        &trust_policy(),
+        test_verify_sig,
+    )
+    .expect_err("blank producer_model must be rejected");
+    assert!(
+        errs.iter()
+            .any(|v| matches!(v, ChainViolation::InvalidProducerModel { index: 0, .. })),
+        "got {errs:?}"
+    );
+
+    let tightness = spec(
+        "missing-producer-model",
+        &["goal"],
+        &["no leak"],
+        vec![
+            pos("p1", "ok", Some(check_oracle("fmt"))),
+            ce("c1", "bad", Some(check_oracle("fmt"))),
+        ],
+        vec![TightnessCheck {
+            kind: TightnessCheckKind::BlindRoundTrip {},
+            author_id: t120("claude-opus-4"),
+            reviewer_id: t120("gpt-5"),
+            surviving_exploits: vec![],
+        }],
+    );
+    let missing = seal_link_with_producer(
+        contract_with_intent(
+            55,
+            anchor.clone(),
+            rel,
+            vec![Acceptance::Check { name: text("fmt") }],
+            Some(tightness),
+        ),
+        r1,
+        rel,
+        "t3",
+        WORKER,
+        None,
+    );
+    let errs = verify_chain(
+        &bundle_of(anchor, vec![missing]),
+        &trust_policy(),
+        test_verify_sig,
+    )
+    .expect_err("tightness_checks require signed producer_model");
+    assert!(
+        errs.iter()
+            .any(|v| matches!(v, ChainViolation::InvalidProducerModel { index: 0, .. })),
+        "got {errs:?}"
+    );
 }
 
 #[test]

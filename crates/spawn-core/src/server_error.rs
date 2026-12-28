@@ -7,8 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::thread;
 
@@ -943,37 +942,23 @@ enum WriterMsg {
 /// Handle to the process-wide background spool flusher.
 pub struct SpoolWriter {
     tx: SyncSender<WriterMsg>,
-    dropped: Arc<AtomicU64>,
 }
 
 impl SpoolWriter {
     fn start(spool: Spool) -> Arc<Self> {
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(SINK_QUEUE_CAPACITY);
-        let dropped = Arc::new(AtomicU64::new(0));
         let _ = thread::Builder::new()
             .name("spawn-server-error-spool".to_owned())
             .spawn(move || writer_loop(&spool, &rx));
-        Arc::new(Self { tx, dropped })
+        Arc::new(Self { tx })
     }
 
     fn try_write_record(&self, record: &ServerErrorRecord) {
         let Ok(mut line) = serde_json::to_vec(record) else {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
         line.push(b'\n');
-        match self.tx.try_send(WriterMsg::Line(line)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Number of records discarded because the bounded queue was full (or
-    #[must_use]
-    pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        let _ = self.tx.try_send(WriterMsg::Line(line));
     }
 
     fn flush(&self) {

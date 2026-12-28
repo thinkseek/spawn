@@ -142,6 +142,9 @@ impl TomlParser {
                 current = keys;
             } else {
                 let keys = self.key_path()?;
+                if current.len() + keys.len() > MAX_TOML_DEPTH {
+                    return self.err(format!("keys nest past {MAX_TOML_DEPTH} levels"));
+                }
                 self.skip_blank();
                 if self.0.bump() != Some('=') {
                     return self.err("expected = after a key");
@@ -161,6 +164,9 @@ impl TomlParser {
             self.skip_blank();
             if self.0.peek() != Some('.') {
                 return Ok(keys);
+            }
+            if keys.len() >= MAX_TOML_DEPTH {
+                return self.err(format!("keys nest past {MAX_TOML_DEPTH} levels"));
             }
             self.0.bump();
             self.skip_blank();
@@ -205,12 +211,16 @@ impl TomlParser {
             Some('{') => self
                 .delimited('}', |this, table: &mut Table| {
                     let keys = this.key_path()?;
+                    if depth + keys.len() > MAX_TOML_DEPTH {
+                        return this
+                            .err(format!("inline tables nest past {MAX_TOML_DEPTH} levels"));
+                    }
                     this.skip_blank();
                     if this.0.bump() != Some('=') {
                         return this.err("expected = in an inline table");
                     }
                     this.skip_blank();
-                    let val = this.value(depth + 1)?;
+                    let val = this.value(depth + keys.len())?;
                     this.insert(table, &keys, val)
                 })
                 .map(Value::Table),

@@ -14,6 +14,9 @@ fn is_zero_cash(c: &EvaluatedCandidate<'_>) -> bool {
         c.candidate.billing,
         BillingSpec::PayPerUse {
             per_pass_cash_micro_usd: None
+        } | BillingSpec::HybridOverflow {
+            overflow_per_pass_cash_micro_usd: None,
+            ..
         }
     ) && c.estimate.cost.incremental_cash_micro_usd == 0
         && c.estimate.cost.subscription_opportunity_micro_usd == 0

@@ -475,7 +475,9 @@ fn bill_line_from_obj(
     sanitize_bill_line(BillLine {
         source: base.source.clone(),
         document_id: base.document_id.clone(),
-        line_key: opt_str(obj, "line_key").unwrap_or(fallback_key),
+        line_key: opt_str(obj, "line_key")
+            .filter(|k| !k.trim().is_empty())
+            .unwrap_or(fallback_key),
         currency: opt_str(obj, "currency").unwrap_or_else(|| base.currency.clone()),
         amount,
         fx_rate_to_usd: doc_decimal(obj, "fx_rate_to_usd").or_else(|| base.fx_rate_to_usd.clone()),

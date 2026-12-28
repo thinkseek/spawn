@@ -100,3 +100,40 @@ fn credential_check_covers_progress_items_evidence_and_attribution() {
 
     assert!(validate_cross_model_handoff(&handoff(), &target()).is_ok());
 }
+
+#[test]
+fn credential_check_covers_data_boundary_and_native_session_id() {
+    let mut h = handoff();
+    h.data_boundary.cell_id = format!("c0 {SECRET}");
+    let err = validate_handoff_text_and_digests(&h).expect_err("cell leak");
+    assert!(
+        matches!(err, HandoffRefusal::CredentialLeakDetected { ref field } if field == "data_boundary.cell_id"),
+        "unexpected error: {err:?}"
+    );
+
+    let mut h = handoff();
+    h.data_boundary.project = format!("spawn {SECRET}");
+    let err = validate_handoff_text_and_digests(&h).expect_err("project leak");
+    assert!(
+        matches!(err, HandoffRefusal::CredentialLeakDetected { ref field } if field == "data_boundary.project"),
+        "unexpected error: {err:?}"
+    );
+
+    let mut h = handoff();
+    h.data_boundary.required_labels = vec![format!("label {SECRET}")];
+    let err = validate_handoff_text_and_digests(&h).expect_err("label leak");
+    assert!(
+        matches!(err, HandoffRefusal::CredentialLeakDetected { ref field } if field == "data_boundary.required_labels[0]"),
+        "unexpected error: {err:?}"
+    );
+
+    let mut h = handoff();
+    h.native_session = NativeSessionDisposition::CompatibleSameHostResume {
+        session_id: format!("session {SECRET}"),
+    };
+    let err = validate_handoff_text_and_digests(&h).expect_err("session leak");
+    assert!(
+        matches!(err, HandoffRefusal::CredentialLeakDetected { ref field } if field == "native_session.session_id"),
+        "unexpected error: {err:?}"
+    );
+}

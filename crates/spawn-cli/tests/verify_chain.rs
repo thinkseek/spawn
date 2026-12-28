@@ -119,6 +119,7 @@ fn build_signed_bundle(
         contract: cdig,
         handoff: hdig,
         producer: producer.clone(),
+        producer_model: None,
         result: result.clone(),
         result_merge: ResultMerge::Direct {},
         acceptance: contract.acceptance.clone(),

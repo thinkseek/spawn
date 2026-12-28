@@ -81,6 +81,20 @@ fn shared_parent_and_contains_link_is_not_a_cycle() {
 }
 
 #[test]
+fn glob_double_star_backtracking_is_bounded() {
+    let pattern = format!("{}z", "**/".repeat(20));
+    let path = vec!["seg"; 20].join("/");
+    let started = std::time::Instant::now();
+    assert!(!glob_matches(&pattern, &path));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "elapsed {:?}",
+        started.elapsed()
+    );
+    assert!(glob_matches(&pattern, &format!("{path}/z")));
+}
+
+#[test]
 fn scan_counts_include_duplicates_and_invalid_paths_in_invalid_relations() {
     let registry = registry(vec![
         node("dup", FeatureKind::Domain, None, &["../escape.rs"], vec![]),

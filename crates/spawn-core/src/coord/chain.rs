@@ -198,6 +198,9 @@ pub struct AttestationStatement {
     pub handoff: Sha256,
     /// Producer identity bound under the verifier/reviewer signature to prevent post-sign mutation.
     pub producer: Text<200>,
+    /// Producer model label bound under the verifier/reviewer signature, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_model: Option<Text<200>>,
     /// Resulting commit and D6 snapshot attested by this verdict.
     pub result: BaseRef,
     /// Relationship between `handoff.commit` and `result`.
@@ -231,6 +234,9 @@ pub struct ReviewAttestationStatement {
     pub handoff: Sha256,
     /// Producer identity bound under the reviewer signature to prevent post-sign mutation.
     pub producer: Text<200>,
+    /// Producer model label bound under the reviewer signature, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_model: Option<Text<200>>,
     /// Sealed worker handoff baseline (`handoff.commit` + `handoff_snapshot`).
     pub handoff_ref: BaseRef,
     /// Contract acceptance criteria attested by this reviewer.
@@ -499,6 +505,13 @@ pub enum ChainViolation {
         role: PrincipalRole,
         /// Offending identity value.
         identity: Text<200>,
+    },
+    /// Producer model label is missing where required or not trimmed printable text.
+    InvalidProducerModel {
+        /// Zero-based link index.
+        index: usize,
+        /// Validation failure description.
+        reason: String,
     },
     /// Reviewer identity canonically matches producer identity.
     SelfVerification {
@@ -1498,6 +1511,7 @@ impl<F: Fn(&[u8; 32], &[u8], &[u8]) -> bool> AttestationCtx<'_, F> {
                     contract,
                     handoff,
                     producer: self.link.producer.clone(),
+                    producer_model: self.link.producer_model.clone(),
                     result: self.link.result.clone(),
                     result_merge: self.link.result_merge.clone(),
                     acceptance: self.link.contract.acceptance.clone(),
@@ -1538,6 +1552,7 @@ impl<F: Fn(&[u8; 32], &[u8], &[u8]) -> bool> AttestationCtx<'_, F> {
                     contract,
                     handoff,
                     producer: self.link.producer.clone(),
+                    producer_model: self.link.producer_model.clone(),
                     handoff_ref: handoff_ref.clone(),
                     acceptance: self.link.contract.acceptance.clone(),
                     reviewer: reviewer.clone(),
@@ -1545,6 +1560,27 @@ impl<F: Fn(&[u8; 32], &[u8], &[u8]) -> bool> AttestationCtx<'_, F> {
                 })
             },
         );
+    }
+}
+
+fn verify_producer_model(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
+    if let Some(model) = &link.producer_model {
+        if !is_valid_principal_identity(model.as_str()) {
+            violations.push(ChainViolation::InvalidProducerModel {
+                index,
+                reason: "producer_model must be trimmed non-empty printable text".into(),
+            });
+        }
+    } else if link
+        .contract
+        .intent
+        .as_ref()
+        .is_some_and(|spec| !spec.tightness_checks.is_empty())
+    {
+        violations.push(ChainViolation::InvalidProducerModel {
+            index,
+            reason: "tightness_checks require a signed producer_model".into(),
+        });
     }
 }
 
@@ -1561,6 +1597,7 @@ where
             identity: link.producer.clone(),
         });
     }
+    verify_producer_model(index, link, violations);
     let has_machine = link
         .contract
         .acceptance

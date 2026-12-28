@@ -184,6 +184,32 @@ fn rust_modules_reexports_macros_scopes_and_parser_safety() {
 }
 
 #[test]
+fn oversized_toml_dotted_keys_and_inline_tables_are_bounded() {
+    let dotted = "a.".repeat(20_000) + "a";
+    let cases = [
+        format!("[{dotted}]\nx = 1\n"),
+        format!("[package]\nname = \"deep\"\n{dotted} = 1\n"),
+        format!(
+            "[package]\nname = \"inline\"\nx = {}1{}\n",
+            "{ a = ".repeat(20_000),
+            " }".repeat(20_000)
+        ),
+    ];
+    for (idx, body) in cases.iter().enumerate() {
+        let path = format!("p{idx}/Cargo.toml");
+        let graph = build_from_table(&[(&path, body.as_str())]);
+        assert!(
+            graph
+                .diagnostics
+                .iter()
+                .any(|d| d.path == path && d.code == DiagnosticCode::ManifestUnsupported),
+            "case {idx}: {:?}",
+            graph.diagnostics
+        );
+    }
+}
+
+#[test]
 fn ecma_tsconfig_exports_barrels_assets_and_lexer_safety() {
     let table: &[(&str, &str)] = &[
         (

@@ -15,6 +15,7 @@ use super::paths::{dir_of, join, normalize};
 
 const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RUST_PARSE_CACHE: usize = 2048;
+const MAX_RUST_PARSE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 type ParseResult = Result<FileFacts, String>;
 
@@ -80,6 +81,7 @@ enum Lookup {
 struct RustParseCache {
     buckets: HashMap<u64, Vec<(Arc<str>, ParseResult)>>,
     entries: usize,
+    bytes: usize,
 }
 
 fn rust_parse_cache() -> &'static Mutex<RustParseCache> {
@@ -145,6 +147,9 @@ fn parse_misses_in_parallel(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (orig_idx, hash, facts) in &parsed {
+            if facts.is_err() {
+                continue;
+            }
             let text = items[*orig_idx].1.as_str();
             if cache
                 .buckets
@@ -153,9 +158,12 @@ fn parse_misses_in_parallel(
             {
                 continue;
             }
-            if cache.entries >= MAX_RUST_PARSE_CACHE {
+            if cache.entries >= MAX_RUST_PARSE_CACHE
+                || cache.bytes + text.len() > MAX_RUST_PARSE_CACHE_BYTES
+            {
                 cache.buckets.clear();
                 cache.entries = 0;
+                cache.bytes = 0;
             }
             cache
                 .buckets
@@ -163,6 +171,7 @@ fn parse_misses_in_parallel(
                 .or_default()
                 .push((Arc::from(text), facts.clone()));
             cache.entries += 1;
+            cache.bytes += text.len();
         }
     }
     for (orig_idx, _, facts) in parsed {

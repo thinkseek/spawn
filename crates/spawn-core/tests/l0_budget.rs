@@ -36,3 +36,19 @@ fn cairn_l0_budget_cross_repo_invariants_hold() {
     assert_eq!(adaptive_gate_grant_mb(0, 8_192, 4_096), 12_288);
     assert_eq!(adaptive_gate_grant_mb(2_023, 0, 4_096), 12_288);
 }
+
+#[test]
+fn cairn_wrappers_match_kernel_saturation_at_i32_max() {
+    assert_eq!(
+        grant_for_usable_mb(i64::from(i32::MAX) - 1, 4_096),
+        i64::from(i32::MAX)
+    );
+    let cap = i64::from(i32::MAX) - 4_095;
+    assert_eq!(
+        resolve_l0_budget(None, cap),
+        L0Budget {
+            charge_mb: i64::from(i32::MAX),
+            mount_mb: cap,
+        }
+    );
+}

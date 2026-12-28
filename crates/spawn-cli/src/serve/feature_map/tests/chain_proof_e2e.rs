@@ -892,6 +892,10 @@ fn seal_and_gate_task(
         contract: contract_digest,
         handoff: hd,
         producer: Text::new(&tc.producer).expect("p"),
+        producer_model: tc
+            .producer_model
+            .as_deref()
+            .map(|raw| Text::new(raw).expect("producer model")),
         result: BaseRef {
             commit: CommitId::new(rc).expect("rc"),
             snapshot: input.result_snap,

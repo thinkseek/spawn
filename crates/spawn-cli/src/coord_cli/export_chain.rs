@@ -806,6 +806,10 @@ mod tests {
             contract: ev.held.digest,
             handoff: ev.handoff_digest,
             producer: Text::new(&ev.producer).expect("p"),
+            producer_model: ev
+                .producer_model
+                .as_deref()
+                .map(|raw| Text::new(raw).expect("producer model")),
             result: BaseRef {
                 commit: ev.result_commit.clone(),
                 snapshot: ev.result_snapshot,
@@ -1163,6 +1167,10 @@ mod tests {
             contract: mix.held.digest,
             handoff: mix.handoff_digest,
             producer: Text::new(&mix.producer).expect("p"),
+            producer_model: mix
+                .producer_model
+                .as_deref()
+                .map(|raw| Text::new(raw).expect("producer model")),
             handoff_ref: BaseRef {
                 commit: mix.handoff.commit.clone(),
                 snapshot: mix.handoff_snapshot,
@@ -1392,6 +1400,10 @@ mod tests {
             contract: req.contract_digest,
             handoff: hd,
             producer: Text::new(&ctx.producer).expect("p"),
+            producer_model: ctx
+                .producer_model
+                .as_deref()
+                .map(|raw| Text::new(raw).expect("producer model")),
             result: BaseRef {
                 commit: CommitId::new(rc).expect("rc"),
                 snapshot: req.rs,
