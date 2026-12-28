@@ -279,7 +279,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
             getAuthEpoch() === epochBefore + 1 &&
             getAuthSyncEpoch() === syncBefore;
       if (!stillCurrent) return;
-      if (bearerBefore !== null) setServeToken(null, { keepLive: true });
+      if (bearerBefore !== null) setServeToken(null, { keepLive: true, advanceEpoch: false });
       setBindLabel("");
       setBindFeedback(
         t("已记住当前设备，下次无需输入令牌。", "This device is remembered; no token needed next time."),

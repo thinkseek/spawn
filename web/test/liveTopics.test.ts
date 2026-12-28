@@ -10,6 +10,7 @@ import {
 import {
   STREAM_URL, BACKOFF_MIN_MS, BACKOFF_MAX_MS, STALE_MS, transportHealth, transportUp, backoffMs,
   streamUrl, streamHeaders, ALL_TOPICS, EVENT_NAMES, recordDomain, eventDomain, recordType, topicsOf,
+  LiveStream,
 } from "../src/stream.ts";
 
 test("poll cadence stretches live intervals and clamps checked-at", () => {
@@ -91,4 +92,34 @@ test("liveTopics standalone release contract has zero node_modules/react imports
     const src = readFileSync(new URL(rel, import.meta.url), "utf8");
     assert.doesNotMatch(src, /\bfrom\s+["'](?!node:|\.)[^"']+["']/, `${rel} must not import bare packages`);
   }
+});
+
+test("LiveStream clears its cursor on stop and reconnects fresh with the new auth epoch", async () => {
+  let epoch = 0, token = "tok-a";
+  const calls: Array<{ url: string; auth?: string }> = [], statuses: string[] = [];
+  let releaseFirst: ((r: Response) => void) | null = null;
+  const stream = new LiveStream({
+    authEpoch: () => epoch, headers: () => ({ Authorization: `Bearer ${token}` }), setTimer: () => 0, clearTimer: () => {}, document: null, online: null,
+    fetch: (url: string, init: { headers: Record<string, string> }) => {
+      calls.push({ url, auth: init.headers.Authorization });
+      if (calls.length === 1) return new Promise<Response>((resolve) => { releaseFirst = resolve; });
+      const frame = new TextEncoder().encode('id: 7\nevent: ready\ndata: {"latest_event_id":7}\n\n');
+      let sent = false, pending: Promise<{ done: boolean }> | null = null;
+      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({
+        read: async () => { if (!sent) { sent = true; return { done: false, value: frame }; } return (pending ??= new Promise(() => {})); },
+        cancel: async () => {},
+      }) } });
+    },
+  } as never);
+  stream.subscribe((s: { kind: string; status?: { state: string } }) => { if (s.kind === "status" && s.status) statuses.push(s.status.state); });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  stream.start(); await tick();
+  assert.equal(calls.length, 1); assert.ok(releaseFirst);
+  epoch = 1; token = "tok-b"; stream.restart();
+  releaseFirst!(new Response("nope", { status: 401 }));
+  await tick(); await tick();
+  assert.equal(calls.length, 2);
+  assert.deepEqual([calls[1]?.url, calls[1]?.auth, statuses.includes("unauthorized"), stream.lastEventId], ["/api/stream", "Bearer tok-b", false, 7]);
+  stream.stop();
+  assert.deepEqual([stream.lastEventId, stream.status.last_event_id], [null, null]);
 });

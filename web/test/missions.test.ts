@@ -4,6 +4,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import "./harness/tsxLoader.ts";
 import * as M from "../src/missions.ts";
 import * as TL from "../src/missionTimeline.ts";
 import * as ACT from "../src/taskActivity.ts";
@@ -127,4 +128,43 @@ test("shift guard constants and task remote status helpers", () => {
   const guard = SG.createShiftGuard(el);
   guard.dispose();
   assert.equal(TR.taskRemoteLine(null, 1000, "en"), null);
+});
+
+test("TaskPanel drops late verification responses after switching tasks", async (t) => {
+  const { installMiniDom, MiniElement, miniFire, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  for (const name of ["HTMLElement", "Element", "Node"]) Object.defineProperty(globalThis, name, { value: MiniElement, configurable: true, writable: true });
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {} });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  if (typeof globalThis.ResizeObserver === "undefined") Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+  const [{ createElement: h }, { createRoot }, { TaskPanel }, { setLocale }] = await Promise.all([
+    import("react"), import("react-dom/client"), import("../src/components/missions/TaskPanel.tsx"), import("../src/i18n.ts"),
+  ]);
+  setLocale("en");
+  let resolveMaster: ((r: Response) => void) | null = null;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/master/message")) return new Promise<Response>((resolve) => { resolveMaster = resolve; });
+    if (url.includes("/api/deliverables")) return Response.json({ items: [] });
+    return Response.json({ task_id: 1, mission_id: 7, task_state: "accepted", sync: null, checkpoints: [] });
+  });
+  const mission = { id: 7, text: "M", state: "active", gate: null, tasks: [] } as never;
+  const lane = { key: "lane", mission, name: "Mission", state: "active", halted: null, counts: {}, bars: [], lastActivity: 1 } as never;
+  const bar = (id: number) => ({
+    key: `task:${id}`, label: `Task ${id}`, start: 1, end: 2, segments: [], verdicts: [], returns: [], outcome: "open", attempts: 1, stalled: false,
+    task: { id, kind: "resident", agent_id: "a", session_id: "s", brief: "Do it", brief_bytes: null, state: "accepted", raw_state: "accepted", candidate: null, objective: null, metric: null, report: null, report_bytes: null, review_note: null, review_note_bytes: null, created_at_ms: 1, updated_at_ms: 2, model: "default", stages: [], activity: null, remote: null, recovery: null, last_gate: null, sync: null, label: `Task ${id}` },
+  });
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => root.unmount());
+  const render = (id: number) => root.render(h(TaskPanel, { bar: bar(id), lane, now: 2, guards: null, reduceMotion: true, onClose: () => {}, onZoom: () => {} }));
+  render(1); await miniSettle();
+  miniFire(container.find("accept button", (el) => el.getAttribute("data-testid") === "task-accept-master"), "click");
+  await miniSettle();
+  assert.ok(resolveMaster);
+  render(2); await miniSettle();
+  assert.ok(container.textContent.includes("Task 2"));
+  resolveMaster!(Response.json({ command_id: 5 }, { status: 202 }));
+  await miniSettle();
+  assert.equal(container.textContent.includes("Sent acceptance decision to Master."), false);
 });

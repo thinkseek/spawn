@@ -668,7 +668,7 @@ export function MissionTimeline(p: {
             <AnimatePresence>
               {selectedRow && (
                 <TaskPanel
-                  key="task"
+                  key={selectedRow.key}
                   bar={selectedRow.bar}
                   lane={selectedRow.lane}
                   now={clock}

@@ -1,8 +1,8 @@
 import { Check, Clock, Layers, Lock, OctagonAlert, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { apiHeaders } from "../../api";
-import { useVisiblePoll } from "../../hooks/useCommon";
+import { apiHeaders, getAuthEpoch } from "../../api";
+import { useAuthReset, useVisiblePoll } from "../../hooks/useCommon";
 import { useStorePoll } from "../../storePoll";
 import {
   EPISODE_OUTCOMES,
@@ -135,12 +135,18 @@ export function GradingView({
   const [epData, setEpData] = useState<EpisodesResponse | null>(null);
   const [epError, setEpError] = useState<string | null>(null);
   const etagRef = useRef<string | null>(null);
+  useAuthReset(() => {
+    etagRef.current = null;
+    setEpData(null);
+    setEpError(null);
+  });
   useVisiblePoll(
     true,
     POLL_MS,
     async (signal) => {
+      const ep = getAuthEpoch();
       const res = await fetchOptionalEpisodes({ signal, headers: apiHeaders(), etag: etagRef.current });
-      if (signal.aborted) return;
+      if (signal.aborted || getAuthEpoch() !== ep) return;
       if (res.ok) {
         etagRef.current = res.etag;
         setEpError(null);

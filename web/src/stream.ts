@@ -126,6 +126,7 @@ export interface LiveStatus {
   error: string | null;
   leader: boolean;
   last_event_id: number | null;
+  auth_epoch: number;
 }
 
 export type TransportHealth =
@@ -499,6 +500,7 @@ export interface LiveDeps {
     } | null;
   }>;
   headers: () => Record<string, string>;
+  authEpoch?: () => number;
   url?: string;
   channel?: (() => ChannelLike | null) | null;
   locks?: LocksLike | null;
@@ -514,8 +516,8 @@ type Wire = { type: "signal"; signal: LiveSignal } | { type: "hello" } | { type:
 const QUIET_FAILURE = "no keepalive: the stream went quiet";
 
 export class LiveStream {
-  private readonly deps: Required<Omit<LiveDeps, "channel" | "locks" | "document" | "online">> &
-    Pick<LiveDeps, "channel" | "locks" | "document" | "online">;
+  private readonly deps: Required<Omit<LiveDeps, "channel" | "locks" | "document" | "online" | "authEpoch">> &
+    Pick<LiveDeps, "channel" | "locks" | "document" | "online" | "authEpoch">;
   private readonly listeners = new Set<(signal: LiveSignal) => void>();
   private channel: ChannelLike | null = null;
   private started = false;
@@ -542,6 +544,7 @@ export class LiveStream {
     error: null,
     leader: false,
     last_event_id: null,
+    auth_epoch: 0,
   };
 
   constructor(deps: LiveDeps) {
@@ -560,6 +563,10 @@ export class LiveStream {
   }
   get lastEventId(): number | null {
     return this.cursor;
+  }
+
+  private authEpochValue(): number {
+    return this.deps.authEpoch?.() ?? 0;
   }
 
   subscribe(listener: (signal: LiveSignal) => void): () => void {
@@ -618,6 +625,8 @@ export class LiveStream {
     this.paused = true;
     this.reconnectNow = false;
     this.attempt = 0;
+    this.cursor = null;
+    this.current = { ...this.current, last_event_id: null };
     this.clear();
     this.probeAbort?.abort();
     this.abort?.abort();
@@ -626,6 +635,22 @@ export class LiveStream {
     this.releaseLock = null;
     rel?.();
     this.setStatus({ state: "idle", retry_at_ms: null, error: null, leader: this.leader });
+  }
+
+  restart(): void {
+    this.cursor = null;
+    this.current = { ...this.current, last_event_id: null };
+    if (!this.started || this.stopped) return;
+    this.paused = false;
+    this.attempt = 0;
+    if (!this.leader) return this.wake();
+    if (this.abort !== null) {
+      this.reconnectNow = true;
+      this.abort.abort();
+      return;
+    }
+    this.clear();
+    void this.connect();
   }
 
   private requestLeadership(): void {
@@ -777,7 +802,12 @@ export class LiveStream {
   }
 
   private setStatus(change: Partial<LiveStatus>): void {
-    this.current = { ...this.current, ...change, last_event_id: this.cursor };
+    this.current = {
+      ...this.current,
+      auth_epoch: this.authEpochValue(),
+      ...change,
+      last_event_id: this.cursor,
+    };
     this.send({ kind: "status", status: this.current });
   }
 
@@ -820,6 +850,7 @@ export class LiveStream {
 
   private async connect(): Promise<void> {
     if (this.abort !== null) return;
+    const epoch = this.authEpochValue();
     const controller = new AbortController();
     this.abort = controller;
     this.lastByteAt = this.deps.now();
@@ -834,8 +865,12 @@ export class LiveStream {
         cache: "no-store",
       });
       if (res.status === 401) {
-        unauthorized = true;
-        failure = "HTTP 401: the token is missing or wrong";
+        if (this.authEpochValue() !== epoch) {
+          this.reconnectNow = true;
+        } else {
+          unauthorized = true;
+          failure = "HTTP 401: the token is missing or wrong";
+        }
       } else if (!res.ok || res.body === null) {
         failure = `HTTP ${res.status}`;
       } else {
@@ -854,6 +889,11 @@ export class LiveStream {
       this.staleTimer = null;
     }
     if (this.paused) return;
+    if (this.authEpochValue() !== epoch) {
+      this.cursor = null;
+      this.current = { ...this.current, last_event_id: null };
+      this.reconnectNow = true;
+    }
     if (this.reconnectNow) {
       this.reconnectNow = false;
       this.attempt = 0;

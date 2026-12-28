@@ -51,14 +51,18 @@ const RULE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 const FILE_PATH_CHIP =
   /^(?:[\w.@/-]+\/[\w.-]+|[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|sh|md|json|yaml|yml|toml|css|html|sql|go|txt):\d+)(?::\d+)?(?::\d+)?$/;
 
-function isSafeMediaUrl(url: string): boolean {
+export function isSafeMediaUrl(url: string): boolean {
   const u = url.trim();
-  return (
-    u.startsWith("/api/deliverables/media/") ||
-    u.startsWith("https://") ||
-    u.startsWith("http://localhost") ||
-    u.startsWith("http://127.0.0.1")
-  );
+  if (u.startsWith("/api/deliverables/media/")) return true;
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol === "https:") return true;
+    if (parsed.protocol === "http:")
+      return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  } catch {
+    /* relative or malformed */
+  }
+  return false;
 }
 
 function isSafeLinkUrl(url: string): boolean {
@@ -230,10 +234,11 @@ function parse(source: string, depth = 0): Block[] {
     const body: string[] = [];
     while (index < lines.length) {
       const current = lines[index];
+      const currentImg = IMAGE_LINE.exec(current);
       if (
         current.trim() === "" ||
         FENCE.test(current) ||
-        IMAGE_LINE.test(current) ||
+        (currentImg !== null && isSafeMediaUrl(currentImg[2])) ||
         HEADING.test(current) ||
         RULE.test(current) ||
         BULLET.test(current) ||

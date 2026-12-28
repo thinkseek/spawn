@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   SquareTerminal,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { postMaster } from "../../api";
 import { clockTime, formatDuration, relativeTime, stageDuration } from "../../format";
@@ -151,9 +151,16 @@ export function TaskPanel(p: {
   const traceHash = task.session_id ? withRouteContext(`#/sessions/${encodeURIComponent(task.session_id)}`, ctx) : null;
   const gradingHash = withRouteContext("#/grading", ctx);
   const evidenceHash = withRouteContext("#/features", { missionId: lane.mission.id, from: returnHash });
+  const taskIdentity = `${lane.mission.id ?? "m"}:${task.id ?? bar.key}`;
+  const identityRef = useRef(taskIdentity);
+  identityRef.current = taskIdentity;
+  const verifyEpochRef = useRef(0);
+  useEffect(() => () => { verifyEpochRef.current += 1; }, []);
 
   const sendVerification = async (op: "accept" | "revise") => {
     if (readOnly || verifyState.kind === "sending") return;
+    const epoch = ++verifyEpochRef.current;
+    const current = () => identityRef.current === taskIdentity && verifyEpochRef.current === epoch;
     const taskTag = task.id !== null ? `T#${task.id}` : title;
     let bodyText: string;
     if (op === "accept") {
@@ -179,6 +186,7 @@ export function TaskPanel(p: {
         : undefined;
     try {
       const reply = await postMaster(masterBody(bodyText, "auto", newKey(), masterCtx));
+      if (!current()) return;
       const verdict = masterVerdict(reply.status, reply.body);
       if (verdict.state === "sent") {
         setReviseOpen(false);
@@ -194,6 +202,7 @@ export function TaskPanel(p: {
         setVerifyState({ kind: "error", message: verdict.error });
       }
     } catch (cause) {
+      if (!current()) return;
       setVerifyState({
         kind: "error",
         message: cause instanceof Error ? cause.message : t("发送失败，请重试。", "Send failed; please retry."),
@@ -525,6 +534,7 @@ export function TaskPanel(p: {
         )}
         {task.id !== null && (
           <TaskCheckpoints
+            key={task.id}
             taskId={task.id}
             settled={terminal}
             initialSync={task.sync}

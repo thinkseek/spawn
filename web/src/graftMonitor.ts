@@ -46,6 +46,20 @@ const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : nu
 export const graftMonitorUrl = (w: GraftMonitorWindow = "24h"): string =>
   `/api/graft/monitor?window=${GRAFT_MONITOR_WINDOWS.includes(w) ? w : "24h"}`;
 
+export function safeConsoleUrl(raw: string | null | undefined): string {
+  const value = (raw ?? "").trim();
+  if (value.startsWith("/") && !value.startsWith("//") && !value.startsWith("/\\")) return value;
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") return value;
+    } catch {
+      /* malformed URL */
+    }
+  }
+  return "/graft/";
+}
+
 export function normalizeGraftMonitor(raw: unknown): GraftMonitorResponse {
   const root = obj(raw), sum = obj(root?.summary), lp = obj(root?.live_primary), thr = obj(root?.thresholds);
   if (!root || !sum) throw new Error("invalid graft monitor payload");
@@ -59,7 +73,7 @@ export function normalizeGraftMonitor(raw: unknown): GraftMonitorResponse {
       hosts_stale: readNonNeg(sum.hosts_stale), total_rss_mib: readNonNeg(sum.total_rss_mib),
       unhealthy_peers: readNonNeg(sum.unhealthy_peers), open_alerts: readNonNeg(sum.open_alerts),
       guardians_live: readNonNeg(sum.guardians_live), guardians_total: readNonNeg(sum.guardians_total),
-      l1_heals_window: readNonNeg(sum.l1_heals_window), console_url: txt(sum.console_url) ?? "/graft/",
+      l1_heals_window: readNonNeg(sum.l1_heals_window), console_url: safeConsoleUrl(txt(sum.console_url)),
     },
     thresholds: {
       rss_warn_mib: readNonNeg(thr?.rss_warn_mib) || 256, rss_heal_mib: readNonNeg(thr?.rss_heal_mib) || 512,

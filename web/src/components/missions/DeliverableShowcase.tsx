@@ -25,6 +25,20 @@ interface DeliverableMediaItem {
   url: string;
 }
 
+export function safeDeliverableMediaUrl(raw: string): string | null {
+  const url = raw.trim();
+  if (url.startsWith("/api/deliverables/") && !url.includes("..") && !url.includes("\\")) return url;
+  if (/^https?:\/\//i.test(url)) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") return url;
+    } catch {
+      /* malformed URL */
+    }
+  }
+  return null;
+}
+
 function normalizeMediaList(raw: unknown): DeliverableMediaItem[] {
   const items = raw && typeof raw === "object" && "items" in raw ? (raw as { items?: unknown }).items : null;
   if (!Array.isArray(items)) return [];
@@ -32,6 +46,8 @@ function normalizeMediaList(raw: unknown): DeliverableMediaItem[] {
     if (!row || typeof row !== "object") return [];
     const r = row as Record<string, unknown>;
     if (typeof r.sha256 !== "string" || typeof r.url !== "string" || typeof r.mission_id !== "number") return [];
+    const url = safeDeliverableMediaUrl(r.url);
+    if (url === null) return [];
     return [{
       sha256: r.sha256,
       mission_id: r.mission_id,
@@ -43,7 +59,7 @@ function normalizeMediaList(raw: unknown): DeliverableMediaItem[] {
       mime: typeof r.mime === "string" ? r.mime : "image/png",
       size_bytes: typeof r.size_bytes === "number" ? r.size_bytes : 0,
       created_at_ms: typeof r.created_at_ms === "number" ? r.created_at_ms : 0,
-      url: r.url,
+      url,
     }];
   });
 }
@@ -121,29 +137,33 @@ export function DeliverableShowcase({
       prev?.focus?.({ preventScroll: true });
     };
   }, [active]);
-  if (media.length === 0 && deliverables.length === 0) return null;
+  const safeMedia = media.flatMap((m) => {
+    const url = safeDeliverableMediaUrl(m.url);
+    return url === null ? [] : [{ ...m, url }];
+  });
+  if (safeMedia.length === 0 && deliverables.length === 0) return null;
   const mediaByTask = new Map<number, DeliverableMediaItem>();
-  for (const m of media) if (m.task_id !== null && !mediaByTask.has(m.task_id)) mediaByTask.set(m.task_id, m);
+  for (const m of safeMedia) if (m.task_id !== null && !mediaByTask.has(m.task_id)) mediaByTask.set(m.task_id, m);
   return (
     <div data-testid="mission-delivery-strip" className="space-y-2.5 border-t border-surface-border px-3 py-2.5 text-caption">
-      {media.length > 0 && (
+      {safeMedia.length > 0 && (
         <div className="space-y-1.5">
           <div className="flex items-center gap-1.5 text-micro font-medium text-muted-foreground">
             <Camera size={12} aria-hidden="true" />
             <span>{t("视觉成果与截图", "Visual deliverables & screenshots")}</span>
-            <span className="tnum rounded-chip bg-inset px-1.5 py-px text-faint-foreground">{media.length}</span>
-            {media.length > 4 && (
+            <span className="tnum rounded-chip bg-inset px-1.5 py-px text-faint-foreground">{safeMedia.length}</span>
+            {safeMedia.length > 4 && (
               <button
                 type="button"
                 onClick={() => setShowAllMedia((v) => !v)}
                 className={cx("ml-auto rounded-chip px-1.5 py-0.5 text-micro text-accent-ink hover:underline pointer-coarse:min-h-9", FOCUS_RING)}
               >
-                {showAllMedia ? t("收起", "Less") : t(`展开全部 (${media.length})`, `Show all (${media.length})`)}
+                {showAllMedia ? t("收起", "Less") : t(`展开全部 (${safeMedia.length})`, `Show all (${safeMedia.length})`)}
               </button>
             )}
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
-            {(showAllMedia ? media : media.slice(0, 4)).map((item) => {
+            {(showAllMedia ? safeMedia : safeMedia.slice(0, 4)).map((item) => {
               const [zh, en] = KIND_LABELS[item.kind] ?? [item.kind, item.kind];
               return (
                 <button

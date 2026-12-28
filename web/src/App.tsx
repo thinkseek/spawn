@@ -49,8 +49,9 @@ import { useAttentionAlerts } from "./attentionAlerts";
 import { actionDestination, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
 import { HOME_URL } from "./homeApi";
 import {
-  authSessionRetryDelayMs, createSignOutCoordinator, isDeviceTokenFormat, isTransientAuthSessionError,
-  sessionRoleForVerifiedSession, shouldClearAfterLogout, shouldClearBearerAfterAutoBind, type SignOutResult,
+  AUTH_SESSION_SLOW_RETRY_MS, AUTH_SESSION_TIMEOUT_MS, authSessionRetryDelayMs, createSignOutCoordinator,
+  isDeviceTokenFormat, isTransientAuthSessionError, sessionRoleForVerifiedSession,
+  shouldClearAfterLogout, shouldClearBearerAfterAutoBind, type SignOutResult,
 } from "./deviceAuth";
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
@@ -632,6 +633,7 @@ const SSE_LINK_STATE = {
 interface ShellAuth {
   authSession: AuthSessionInfo | null;
   authSessionPending: boolean;
+  authSessionError: string | null;
   tokenRole: SessionRole;
   isReadOnly: boolean;
   readOnlyRef: ReturnType<typeof useLatestRef<boolean>>;
@@ -642,9 +644,12 @@ interface ShellAuth {
 function useShellAuth(hasStoredToken: boolean): ShellAuth {
   const [authSessionState, setAuthSessionState] = useState<{ epoch: number; info: AuthSessionInfo } | null>(null);
   const [authSessionPending, setAuthSessionPending] = useState(true);
+  const [authSessionError, setAuthSessionError] = useState<string | null>(null);
   const [sessionRefreshSeq, setSessionRefreshSeq] = useState(0);
   const autoBindAttemptedForTokenRef = useRef<string | null>(null);
   const authSyncGenRef = useRef(0);
+  const settledRef = useRef(false);
+  const verifiedRef = useRef(false);
   const mountedRef = useMountedRef();
   const currentAuthEpoch = getAuthEpoch();
   const authSession =
@@ -656,65 +661,147 @@ function useShellAuth(hasStoredToken: boolean): ShellAuth {
   const isReadOnly = tokenRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
   const readOnlyRef = useLatestRef(isReadOnly);
 
-  const refresh = useCallback(() => {
+  const refreshIdentity = useCallback(() => {
+    verifiedRef.current = false;
     setAuthSessionState(null);
-    setAuthSessionPending(true);
+    if (!settledRef.current) setAuthSessionPending(true);
+    setSessionRefreshSeq((n) => n + 1);
+  }, []);
+  const refreshBackground = useCallback(() => {
     setSessionRefreshSeq((n) => n + 1);
   }, []);
 
   useEffect(() => {
-    const u1 = subscribeAuthEpoch(refresh);
+    const u1 = subscribeAuthEpoch(refreshIdentity);
     const u2 = subscribeAuthSync(() => {
       authSyncGenRef.current += 1;
-      refresh();
+      refreshIdentity();
     });
     return () => {
       u1();
       u2();
     };
-  }, [refresh]);
+  }, [refreshIdentity]);
 
   useEffect(() => {
-    if (authSession !== null) return;
-    const onOnline = () => refresh();
-    const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
+    const onOnline = () => refreshBackground();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refreshBackground();
+    };
     window.addEventListener("online", onOnline);
     document.addEventListener("visibilitychange", onVisible);
-    return () => { window.removeEventListener("online", onOnline); document.removeEventListener("visibilitychange", onVisible); };
-  }, [authSession, refresh]);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refreshBackground]);
 
   useEffect(() => {
     let cancelled = false, retryTimer: number | null = null, retries = 0;
-    const controller = new AbortController(), requestEpoch = getAuthEpoch(), requestSyncGen = authSyncGenRef.current;
-    const stale = () => cancelled || controller.signal.aborted || getAuthEpoch() !== requestEpoch || authSyncGenRef.current !== requestSyncGen;
-    const retryOrSettle = (status: number, code?: string) => {
-      const delay = status !== 401 && isTransientAuthSessionError(status, code) ? authSessionRetryDelayMs(retries) : null;
-      if (delay === null) { setAuthSessionState(null); setAuthSessionPending(false); return; }
+    const lifecycle = new AbortController();
+    const requestEpoch = getAuthEpoch(), requestSyncGen = authSyncGenRef.current;
+    const stale = () =>
+      cancelled ||
+      lifecycle.signal.aborted ||
+      getAuthEpoch() !== requestEpoch ||
+      authSyncGenRef.current !== requestSyncGen;
+    const scheduleSlowRetry = () => {
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!stale()) void run();
+      }, AUTH_SESSION_SLOW_RETRY_MS);
+    };
+    const retryOrSettle = (status: number, message: string, code?: string) => {
+      const transient = status !== 401 && isTransientAuthSessionError(status, code);
+      const delay = transient ? authSessionRetryDelayMs(retries) : null;
+      if (delay === null) {
+        settledRef.current = true;
+        setAuthSessionPending(false);
+        if (transient) {
+          setAuthSessionError(message);
+          if (!verifiedRef.current) setAuthSessionState(null);
+          scheduleSlowRetry();
+        } else {
+          setAuthSessionError(null);
+          verifiedRef.current = false;
+          setAuthSessionState(null);
+        }
+        return;
+      }
       retries += 1;
-      retryTimer = window.setTimeout(() => { retryTimer = null; if (!stale()) void run(); }, delay);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!stale()) void run();
+      }, delay);
     };
     const run = async () => {
-      const res = await fetchAuthSession(controller.signal).catch(() => null);
+      const attempt = new AbortController();
+      const abortAttempt = () => attempt.abort();
+      lifecycle.signal.addEventListener("abort", abortAttempt);
+      const timeout = window.setTimeout(abortAttempt, AUTH_SESSION_TIMEOUT_MS);
+      const res = await fetchAuthSession(attempt.signal).catch(() => null);
+      window.clearTimeout(timeout);
+      lifecycle.signal.removeEventListener("abort", abortAttempt);
       if (stale()) return;
-      if (!res) return retryOrSettle(0);
-      if (!res.ok) return retryOrSettle(res.status, res.code);
+      if (!res) {
+        return retryOrSettle(
+          0,
+          tr(getLocale(), "会话校验超时或网络异常", "Session check timed out or network failed"),
+        );
+      }
+      if (!res.ok) return retryOrSettle(res.status, res.message || `HTTP ${res.status}`, res.code);
+      retries = 0;
+      settledRef.current = true;
+      verifiedRef.current = true;
       setAuthSessionPending(false);
+      setAuthSessionError(null);
       setAuthSessionState({ epoch: requestEpoch, info: res.data });
       const currentBearer = getServeToken();
-      if (res.data.authenticated && !res.data.cookie_bound && currentBearer && isDeviceTokenFormat(currentBearer) && autoBindAttemptedForTokenRef.current !== currentBearer) {
+      if (
+        res.data.authenticated &&
+        !res.data.cookie_bound &&
+        currentBearer &&
+        isDeviceTokenFormat(currentBearer) &&
+        autoBindAttemptedForTokenRef.current !== currentBearer
+      ) {
         autoBindAttemptedForTokenRef.current = currentBearer;
         const epochBefore = getAuthEpoch(), syncBefore = authSyncGenRef.current;
-        const bind = await bindCurrentDeviceCookie({ mint_new: false }, controller.signal).catch(() => null);
-        if (mountedRef.current && shouldClearBearerAfterAutoBind(bind, currentBearer, getServeToken(), epochBefore, getAuthEpoch(), syncBefore, authSyncGenRef.current)) {
-          setServeToken(null, { keepLive: true });
+        const bind = await bindCurrentDeviceCookie({ mint_new: false }, lifecycle.signal).catch(() => null);
+        if (
+          mountedRef.current &&
+          shouldClearBearerAfterAutoBind(
+            bind,
+            currentBearer,
+            getServeToken(),
+            epochBefore,
+            getAuthEpoch(),
+            syncBefore,
+            authSyncGenRef.current,
+          )
+        ) {
+          setServeToken(null, { keepLive: true, advanceEpoch: false });
         }
       }
     };
     void run();
-    return () => { cancelled = true; if (retryTimer !== null) window.clearTimeout(retryTimer); controller.abort(); };
+    return () => {
+      cancelled = true;
+      lifecycle.abort();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
   }, [hasStoredToken, sessionRefreshSeq, mountedRef]);
 
-  return { authSession, authSessionPending, tokenRole, isReadOnly, readOnlyRef, sessionRefreshSeq, refresh };
+  return {
+    authSession,
+    authSessionPending,
+    authSessionError,
+    tokenRole,
+    isReadOnly,
+    readOnlyRef,
+    sessionRefreshSeq,
+    refresh: refreshBackground,
+  };
 }
 
 const subscribeHash = (onChange: () => void): (() => void) => {
@@ -743,13 +830,18 @@ function DashboardShell(p: {
             <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-white/10 bg-black/25 px-3 sm:px-4">
               <button type="button" data-back-to-swarm="" data-mobile-back="" onClick={backToSwarmOverview} className={cx("inline-flex h-7 items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.05] px-2 text-caption leading-none whitespace-nowrap text-foreground hover:bg-white/[0.1] max-sm:h-11 max-sm:min-w-[44px] max-sm:justify-center pointer-coarse:h-11", FOCUS_RING)}>← {t("返回", "Back")}</button>
               <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{t("独立终端", "Terminal")}</span>
+              {auth.authSessionError && (
+                <span role="status" data-auth-session-degraded="" className="max-w-[45%] truncate text-micro text-warning">
+                  {t("会话校验异常", "Session check failed")}
+                </span>
+              )}
             </header>
             <div className="flex min-h-0 min-w-0 w-full flex-1 items-center justify-center p-6"><Loading label={t("正在校验会话…", "Verifying session…")} /></div>
           </main>
         ) : (
           <RouteErrorBoundary resetKey={`terminal:${auth.sessionRefreshSeq}:${route.detail ?? ""}`}>
             <Suspense fallback={<PageFrame title={navLabel("terminal", locale)} />}>
-              <StandaloneTerminalView key={`${auth.sessionRefreshSeq}:${route.detail ?? ""}`} address={route.detail} role={auth.tokenRole} onBackToConsole={backToSwarmOverview} />
+              <StandaloneTerminalView key={route.detail ?? ""} address={route.detail} role={auth.tokenRole} onBackToConsole={backToSwarmOverview} />
             </Suspense>
           </RouteErrorBoundary>
         )}
@@ -766,15 +858,16 @@ function DashboardShellBody(p: {
   auth: ShellAuth;
 }) {
   const { hasStoredToken, signingOut, onSignOut } = p;
-  const { authSession, tokenRole, isReadOnly, readOnlyRef } = p.auth;
+  const { authSession, authSessionError, tokenRole, isReadOnly, readOnlyRef } = p.auth;
   const { locale, t } = useLocale();
   useEffect(() => {
     live.start();
     const unsubscribe = live.subscribe((signal) => {
       if (signal.kind === "ready" && signal.recent_stall) recordServerStall(signal.recent_stall);
       if (signal.kind !== "status") return;
-      const { state: sseState, error: sseError } = signal.status;
+      const { state: sseState, error: sseError, auth_epoch: sseAuthEpoch } = signal.status;
       if (sseState === "unauthorized") {
+        if (sseAuthEpoch !== getAuthEpoch()) return;
         const epochBefore = getAuthEpoch();
         const syncBefore = getAuthSyncEpoch();
         reportUnauthorizedStatus(401);
@@ -1193,6 +1286,14 @@ function DashboardShellBody(p: {
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ServerStallBanner />
+        {authSessionError && (
+          <div role="status" data-auth-session-degraded="" className="flex shrink-0 items-center gap-2 bg-wait-tint px-4 py-1.5 text-caption text-warning">
+            <span className="min-w-0 flex-1 truncate">
+              {t("会话校验暂不可用，当前按只读方式运行并后台重试：", "Session verification unavailable; running read-only while retrying: ")}
+              {authSessionError}
+            </span>
+          </div>
+        )}
         {subnavConfig && <WorkspaceSubnav {...subnavConfig} />}
         {view !== "missions" && view !== "fleet" && view !== "inbox" && (
           <ProjectContextBar

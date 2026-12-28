@@ -181,6 +181,17 @@ function isGenericActivity(raw: string | undefined): boolean {
   return GENERIC_ACTIVITY_SET.has(raw.trim().toLowerCase());
 }
 
+const SECRET_INLINE_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|sd1\.[A-Za-z0-9._-]+|spw_[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b|\b(?:token|secret|password|authorization)\s*[:=]\s*\S+/gi;
+
+function redactPresenceText(raw: string): string {
+  return raw
+    .replace(/\bhttps?:\/\/\S+/gi, "[url]")
+    .replace(SECRET_INLINE_RE, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function truncateText(text: string | undefined, maxLen: number): string {
   if (!text) return "";
   const normalized = text.replace(/\s+/g, " ").trim();
@@ -388,11 +399,13 @@ function productizeSummaryLine(raw: string | undefined, locale: Locale): string 
   if (ROUTINE_OPS_PATTERNS.some((re) => re.test(cleaned))) {
     return tr(locale, "已完成本轮巡检，一切正常", "Latest check complete · all healthy");
   }
-  const sanitized = cleaned
-    .replace(RAW_SHA_VERSION_PARENS_RE, "")
-    .replace(/\s+/g, " ")
-    .replace(/\s+([。，、；：.,;:])/g, "$1")
-    .trim();
+  const sanitized = redactPresenceText(
+    cleaned
+      .replace(RAW_SHA_VERSION_PARENS_RE, "")
+      .replace(/\s+/g, " ")
+      .replace(/\s+([。，、；：.,;:])/g, "$1")
+      .trim(),
+  );
   if (!sanitized || ONLY_SHA_OR_VERSION_RE.test(sanitized)) return null;
   return truncateText(sanitized, 72);
 }
@@ -412,7 +425,7 @@ function findAttentionLine(candidates: readonly string[]): string | null {
     const cleaned = stripClaudePrefix(raw);
     if (!cleaned || DURATION_ONLY_RE.test(cleaned)) continue;
     if (ATTENTION_PATTERNS.some((re) => re.test(cleaned))) {
-      return truncateText(cleaned, 72);
+      return truncateText(redactPresenceText(cleaned), 72);
     }
   }
   return null;
@@ -426,7 +439,7 @@ function findPatternLine(
     const cleaned = stripClaudePrefix(raw);
     if (!cleaned || DURATION_ONLY_RE.test(cleaned)) continue;
     if (patterns.some((re) => re.test(cleaned))) {
-      return truncateText(cleaned, 72);
+      return truncateText(redactPresenceText(cleaned), 72);
     }
   }
   return null;
@@ -509,9 +522,11 @@ export function deriveAgentPresence(input: AgentPresenceInput, locale: Locale): 
     };
   }
   const rawNewestFirst = [
-    ...(rawActivity ? [stripDecor(rawActivity)] : []),
+    ...(cleanActivity ? [cleanActivity] : []),
     ...[...(input.screenPreview ?? [])].reverse().map((line) => stripDecor(line)),
-  ].filter(Boolean);
+  ]
+    .map(redactPresenceText)
+    .filter(Boolean);
   const apiErrorLine = findPatternLine(rawNewestFirst, API_ERROR_PATTERNS);
   if (apiErrorLine !== null) {
     return {
