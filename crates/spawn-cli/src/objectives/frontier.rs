@@ -1209,4 +1209,61 @@ mod tests {
                 && text.contains("- undefined cap-000")
         );
     }
+
+    #[test]
+    fn snapshot_with_drift_renders_conservation_drift_within_cap_and_no_double_count() {
+        let overlap_report = json!({
+            "overall": {
+                "wall_gap_ms": 0,
+                "events": { "unclassified": { "task.odd": 2, "task.weird": 1 } },
+                "actors": { "ambiguous": 0 },
+                "failure_reasons": {}
+            },
+            "activity_window": {
+                "events": { "unclassified": { "task.odd": 2, "task.weird": 1 } }
+            }
+        });
+        let metrics = super::delivery_conservation_metrics(&overlap_report);
+        assert_eq!(metrics.get("unclassified_events").copied(), Some(3));
+        assert_eq!(
+            super::delivery_conservation_metrics(&json!({
+                "overall": { "events": { "unclassified": {} } },
+                "activity_window": { "events": { "unclassified": { "task.a": 2 } } }
+            }))
+            .get("unclassified_events")
+            .copied(),
+            Some(2)
+        );
+        assert_eq!(
+            super::delivery_conservation_metrics(&json!({
+                "overall": { "events": { "unclassified": { "task.a": 4 } } },
+                "activity_window": { "events": { "unclassified": { "task.b": 1 } } }
+            }))
+            .get("unclassified_events")
+            .copied(),
+            Some(4)
+        );
+
+        let drifts = super::evaluate_conservation_witnesses(
+            &super::default_delivery_conservation_chain(),
+            &metrics,
+        );
+        assert_eq!(drifts.len(), 1);
+        assert_eq!(drifts[0].observed, 3);
+
+        let mission = json!({"text": "Keep delivery invariants exact"});
+        let text = super::snapshot_with_drift(
+            &base_planned(&mission),
+            &undefined_features(300),
+            &[],
+            &drifts,
+        );
+        assert!(text.len() <= super::SNAPSHOT_MAX, "len={}", text.len());
+        assert!(
+            text.contains("intent_drift: 1 violation(s)")
+                && text.contains("unclassified_events=3>0")
+                && !text.contains("unclassified_events=6"),
+            "{text}"
+        );
+    }
 }

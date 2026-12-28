@@ -1215,15 +1215,18 @@ fn reassign_contract_view(
 }
 
 pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
-    if let Some((verb, tail)) = rest.split_first() {
-        match verb.as_str() {
-            "commits" => return task_commits_cmd(tail),
-            "diff" => return task_diff_cmd(tail),
-            "land" => return task_land_cmd(tail),
-            "contract" => return crate::coord_cli::task_contract_command(tail),
-            "remote" => return task_remote_cmd(tail),
-            _ => {}
-        }
+    let Some((verb, tail)) = rest.split_first() else {
+        return Err(USAGE.to_string());
+    };
+    match verb.as_str() {
+        "commits" => return task_commits_cmd(tail),
+        "diff" => return task_diff_cmd(tail),
+        "land" => return task_land_cmd(tail),
+        "contract" => return crate::coord_cli::task_contract_command(tail),
+        "remote" => return task_remote_cmd(tail),
+        "assign" | "accept" | "reject" | "cancel" | "abort-landing" | "release" | "restart"
+        | "reassign" | "steal" | "stages" | "media" => {}
+        other => return Err(format!("unknown task subcommand '{other}'\n{USAGE}")),
     }
     let (verb, flags) = split_with(rest, |v| {
         if v == "assign" {

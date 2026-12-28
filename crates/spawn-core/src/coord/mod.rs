@@ -51,7 +51,7 @@ pub use intent::{
     default_delivery_conservation_chain, delivery_conservation_metrics,
     evaluate_conservation_witnesses, format_intent_drift_summary, format_witness_dsl,
     parse_intent_document, parse_intent_dsl, render_adversarial_brief, render_worker_intent_brief,
-    verify_intent_chain, verify_intent_node, verify_refinement_edge,
+    same_model_family, verify_intent_chain, verify_intent_node, verify_refinement_edge,
 };
 pub use lease::{FileLockLease, LeaseMode, LeasePath, leases_conflict};
 pub use path::{REPO_PATH_CAP, RepoPath};
