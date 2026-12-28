@@ -74,17 +74,21 @@ create unique index if not exists spawn_automation_runs_dedup
     on spawn_automation_runs (automation_id, dedup_key);
 
 do $$
+declare
+    v_index oid;
 begin
-    if exists (
-        select 1 from pg_indexes
-         where schemaname = current_schema()
-           and indexname = 'spawn_automation_runs_event_dedup'
-    ) and not exists (
-        select 1 from pg_indexes
-         where schemaname = current_schema()
-           and indexname = 'spawn_automation_runs_event_dedup'
-           and indexdef like '%(automation_id, event_source, event_id)%'
-    ) then
+    -- Resolve only the current-schema index OID first: `pg_indexes` deparses
+    -- every index in the database before the schemaname filter, racing
+    -- concurrent `drop schema ... cascade` in sibling test schemas (XX000).
+    select c.oid into v_index
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = current_schema()
+       and c.relkind in ('i', 'I')
+       and c.relname = 'spawn_automation_runs_event_dedup';
+    if v_index is not null
+       and coalesce(pg_get_indexdef(v_index), '') not like '%(automation_id, event_source, event_id)%'
+    then
         execute 'drop index spawn_automation_runs_event_dedup';
     end if;
 end $$;

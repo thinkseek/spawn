@@ -1286,6 +1286,46 @@ fn model_family_normalizes_provider_prefixes_and_effort_suffixes() {
         crate::coord::intent::model_family("acme/model-a-v2-high"),
         "model-a"
     );
+    for qwen in [
+        "qwen2.5-72b-instruct",
+        "qwen3-235b",
+        "qwen-max",
+        "alibaba/qwen2.5-coder-32b",
+    ] {
+        assert_eq!(
+            crate::coord::intent::model_family(qwen),
+            "qwen",
+            "{qwen} must normalize to the qwen family"
+        );
+    }
+    for mistral in [
+        "mistral-large-latest",
+        "mixtral-8x22b-instruct",
+        "codestral-latest",
+        "mistralai/mistral-small",
+    ] {
+        assert_eq!(
+            crate::coord::intent::model_family(mistral),
+            "mistral",
+            "{mistral} must normalize to the mistral family"
+        );
+    }
+    assert!(crate::coord::same_model_family(
+        "qwen2.5-72b-instruct",
+        "qwen3-235b-a22b"
+    ));
+    assert!(crate::coord::same_model_family(
+        "mistral-large-latest",
+        "mixtral-8x7b"
+    ));
+    assert!(crate::coord::same_model_family(
+        "codestral-latest",
+        "mistral-small"
+    ));
+    assert!(!crate::coord::same_model_family(
+        "qwen2.5-72b",
+        "mistral-large"
+    ));
     assert!(crate::coord::same_model_family(
         "anthropic/claude-opus-4-5",
         "claude-sonnet-4-5"
