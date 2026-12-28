@@ -804,7 +804,7 @@ impl History {
         self.tokens.retain(|t| inside(t.at));
         self.ab_gains.retain(|(at, _, _)| inside(*at));
         self.ab_experiments.retain(|e| inside(e.at_ms));
-        let v_since = since.min(until.saturating_sub(7 * super::time::DAY_MS));
+        let v_since = since.saturating_sub(7 * super::time::DAY_MS);
         self.verifications
             .retain(|v| v_since <= v.at && v.at < until);
         self.tasks

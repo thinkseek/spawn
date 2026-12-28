@@ -1344,3 +1344,52 @@ fn usd_cost_trend_reflects_pg_usd_per_landing_direction() {
     );
     assert_eq!(super::usd_cost_trend(Some(f64::NAN), Some(1.0), true), None);
 }
+
+#[test]
+fn scorecard_clip_retains_rolling_seven_day_verifications_for_previous_and_day_windows() {
+    use super::history::Verification;
+
+    let prev = Window {
+        since: 8 * DAY_MS,
+        until: 9 * DAY_MS,
+    };
+    let current = Window {
+        since: 9 * DAY_MS,
+        until: 10 * DAY_MS,
+    };
+    let mut history = History {
+        verifications: vec![
+            Verification {
+                at: 5 * DAY_MS / 2,
+                ok: true,
+            },
+            Verification {
+                at: 26 * DAY_MS / 10,
+                ok: true,
+            },
+            Verification {
+                at: 27 * DAY_MS / 10,
+                ok: false,
+            },
+            Verification {
+                at: 17 * DAY_MS / 2,
+                ok: true,
+            },
+        ],
+        ..History::default()
+    };
+
+    history.clip(prev.since, current.until);
+    assert_eq!(history.verifications.len(), 4);
+
+    let before = counts(&history, Scope::Fleet, prev);
+    assert_eq!(
+        (before.verifications.ok, before.verifications.total),
+        (3, 4)
+    );
+    assert!(before.verifications.rolling_7d);
+
+    let now = counts(&history, Scope::Fleet, current);
+    assert_eq!((now.verifications.ok, now.verifications.total), (1, 1));
+    assert!(now.verifications.rolling_7d);
+}

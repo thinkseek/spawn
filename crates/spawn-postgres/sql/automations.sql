@@ -68,12 +68,29 @@ create table if not exists spawn_automation_runs (
     finished_at_ms  bigint
 );
 
--- Deduplicate schedules by (automation_id, dedup_key) and events by (event_source, event_id).
+-- Deduplicate schedules by (automation_id, dedup_key) and events per automation by
+-- (automation_id, event_source, event_id) so multiple matching automations both fire.
 create unique index if not exists spawn_automation_runs_dedup
     on spawn_automation_runs (automation_id, dedup_key);
 
+do $$
+begin
+    if exists (
+        select 1 from pg_indexes
+         where schemaname = current_schema()
+           and indexname = 'spawn_automation_runs_event_dedup'
+    ) and not exists (
+        select 1 from pg_indexes
+         where schemaname = current_schema()
+           and indexname = 'spawn_automation_runs_event_dedup'
+           and indexdef like '%(automation_id, event_source, event_id)%'
+    ) then
+        execute 'drop index spawn_automation_runs_event_dedup';
+    end if;
+end $$;
+
 create unique index if not exists spawn_automation_runs_event_dedup
-    on spawn_automation_runs (event_source, event_id)
+    on spawn_automation_runs (automation_id, event_source, event_id)
     where event_source is not null and event_id is not null;
 
 -- At most one active/in-flight run per automation (prevents overlapping ghost work).

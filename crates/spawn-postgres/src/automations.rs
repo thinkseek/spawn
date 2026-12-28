@@ -152,6 +152,8 @@ pub enum RunDispatchMode {
         task_brief: String,
         /// Billing mode (`subscription` or `paid`).
         billing: String,
+        /// Estimated paid cost in micro-USD recorded until completion.
+        estimated_cost_usd_micros: i64,
     },
 }
 
@@ -362,6 +364,17 @@ impl PostgresStore {
         )
     }
 
+    /// Count every run ever admitted for an automation (monotonic attempt sequence).
+    pub fn automation_run_count(&self, automation_id: i64) -> Result<i64, StoreError> {
+        row::get(
+            &self.query_one(
+                "select count(*) from spawn_automation_runs where automation_id = $1",
+                &[&automation_id],
+            )?,
+            0,
+        )
+    }
+
     /// Earliest `next_due_ms` across active automations.
     pub fn automation_next_due_ms(&self) -> Result<Option<i64>, StoreError> {
         row::get(
@@ -524,11 +537,13 @@ impl PostgresStore {
             |tx| {
                 let row = tx
                     .query_one(
-                        "select automation_id, mission_id from spawn_automation_runs where id = $1",
+                        "select automation_id, mission_id, task_id, cost_usd_micros from spawn_automation_runs where id = $1",
                         &[&req.run_id],
                     )
                     .map_err(|e| backend(&e))?;
                 let (automation_id, mission_id): (i64, i64) = (row::get(&row, 0)?, row::get(&row, 1)?);
+                let task_id: Option<i64> = row::get(&row, 2)?;
+                let stored_cost: i64 = row::get(&row, 3)?;
                 lock_mission_tx(tx, mission_id)?;
                 let status: String = row::get(
                     &tx.query_one(
@@ -546,7 +561,27 @@ impl PostgresStore {
                     req.deliverable_ref.as_deref().map(redact),
                     req.decision_needed.as_deref().map(redact),
                 );
-                let cost = req.cost_usd_micros.max(0);
+                let ledger_cost = match task_id {
+                    Some(tid) => row::get::<i64>(
+                        &tx.query_one(
+                            "select coalesce(round(sum(usd) * 1000000), 0)::bigint \
+                               from spawn_cost_messages where task_id = $1",
+                            &[&tid],
+                        )
+                        .map_err(|e| backend(&e))?,
+                        0,
+                    )?
+                    .max(0),
+                    None => 0,
+                };
+                let explicit = req.cost_usd_micros.max(0);
+                let cost = if ledger_cost > 0 {
+                    ledger_cost
+                } else if explicit > 0 {
+                    explicit
+                } else {
+                    stored_cost.max(0)
+                };
                 tx.execute(
                     "update spawn_automation_runs set status = $2, cost_usd_micros = $3, deliverable_ref = $4, outbound_state = $5, decision_needed = $6, finished_at_ms = $7 where id = $1",
                     &[&req.run_id, &req.status.as_str(), &cost, &safe_ref, &outbound_json, &safe_decision, &req.finished_at_ms],
@@ -656,44 +691,47 @@ fn insert_admitted_run(
     auth_epoch: i64,
     trigger_kind: &str,
 ) -> Result<(i64, Option<i64>), StoreError> {
-    let (task_id, status, block_reason, billing, decision_needed, finished_at_ms) = match &req.mode
-    {
-        RunDispatchMode::Blocked {
-            reason,
-            decision_needed,
-        } => (
-            None,
-            RunStatus::Blocked.as_str(),
-            Some(redact(reason)),
-            "subscription".to_string(),
-            decision_needed.as_deref().map(redact),
-            Some(req.now_ms),
-        ),
-        RunDispatchMode::DispatchTask {
-            worker_label,
-            task_brief,
-            billing,
-        } => {
-            let safe_brief = redact(task_brief);
-            let tid: i64 = tx
-                .query_one(
-                    "select spawn_task_assign($1, 'ephemeral', $2, $3, 'default', \
-                     true, false, 2, null, null, null, null, null)",
-                    &[&mission_id, worker_label, &safe_brief],
+    let (task_id, status, block_reason, billing, decision_needed, finished_at_ms, initial_cost) =
+        match &req.mode {
+            RunDispatchMode::Blocked {
+                reason,
+                decision_needed,
+            } => (
+                None,
+                RunStatus::Blocked.as_str(),
+                Some(redact(reason)),
+                "subscription".to_string(),
+                decision_needed.as_deref().map(redact),
+                Some(req.now_ms),
+                0,
+            ),
+            RunDispatchMode::DispatchTask {
+                worker_label,
+                task_brief,
+                billing,
+                estimated_cost_usd_micros,
+            } => {
+                let safe_brief = redact(task_brief);
+                let tid: i64 = tx
+                    .query_one(
+                        "select spawn_task_assign($1, 'ephemeral', $2, $3, 'default', \
+                         true, false, 2, null, null, null, null, null)",
+                        &[&mission_id, worker_label, &safe_brief],
+                    )
+                    .map_err(|error| backend(&error))?
+                    .try_get(0)
+                    .map_err(corrupt)?;
+                (
+                    Some(tid),
+                    RunStatus::Running.as_str(),
+                    None,
+                    billing.clone(),
+                    None,
+                    None,
+                    (*estimated_cost_usd_micros).max(0),
                 )
-                .map_err(|error| backend(&error))?
-                .try_get(0)
-                .map_err(corrupt)?;
-            (
-                Some(tid),
-                RunStatus::Running.as_str(),
-                None,
-                billing.clone(),
-                None,
-                None,
-            )
-        }
-    };
+            }
+        };
     let run_id: i64 = tx
         .query_one(
             "insert into spawn_automation_runs ( \
@@ -702,7 +740,7 @@ fn insert_admitted_run(
                 cost_usd_micros, billing, outbound_state, decision_needed, \
                 started_at_ms, finished_at_ms \
              ) values ( \
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, $13, \
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $17, $13, \
                 '{\"kind\":\"not_required\"}'::jsonb, $14, $15, $16 \
              ) returning id",
             &[
@@ -722,6 +760,7 @@ fn insert_admitted_run(
                 &decision_needed,
                 &req.now_ms,
                 &finished_at_ms,
+                &initial_cost,
             ],
         )
         .map_err(|error| backend(&error))?
@@ -762,8 +801,8 @@ fn find_duplicate_run(
         && let Some(hit) = tx
             .query_opt(
                 "select id from spawn_automation_runs \
-                  where event_source = $1 and event_id = $2",
-                &[src, eid],
+                  where automation_id = $1 and event_source = $2 and event_id = $3",
+                &[&req.automation_id, src, eid],
             )
             .map_err(|error| backend(&error))?
     {

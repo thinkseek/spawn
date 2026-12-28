@@ -56,6 +56,7 @@ fn admit_req(
             worker_label: format!("auto-{automation_id}"),
             task_brief: format!("run {slot_label}"),
             billing: now_and_billing.1.into(),
+            estimated_cost_usd_micros: 0,
         },
     }
 }
