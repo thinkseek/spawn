@@ -205,6 +205,42 @@ const TABLE: &[(&str, &str)] = &[
         "https://u:p@x-api-key:8443",
         "https://u:[redacted]@x-api-key:8443",
     ),
+    (
+        r#"curl -H "User-Agent: Alice's Bot" -u 'alice:secret' https://api"#,
+        r#"curl -H "User-Agent: Alice's Bot" -u 'alice:[redacted]' https://api"#,
+    ),
+    (
+        "don't run app --password 'hunter2'",
+        "don't run app --password '[redacted]'",
+    ),
+    (
+        "can't connect: mysql -uroot -p'secret' db",
+        "can't connect: mysql -uroot -p'[redacted]' db",
+    ),
+    (
+        r#"{"msg": "user's login failed", "cmd": "app --password 'hunter2'"}"#,
+        r#"{"msg": "user's login failed", "cmd": "app --password '[redacted]'"}"#,
+    ),
+    (
+        "it's failing: sshpass -p 's3cr3t' ssh host",
+        "it's failing: sshpass -p '[redacted]' ssh host",
+    ),
+    (
+        r#"echo '5" display' && app --password "hunter2""#,
+        r#"echo '5" display' && app --password "[redacted]""#,
+    ),
+    (
+        "error running 'can't run app --password hunter2', next 'retry'",
+        "error running 'can't run app --password [redacted]', next 'retry'",
+    ),
+    (
+        "users' login: app --password 'hunter2'",
+        "users' login: app --password '[redacted]'",
+    ),
+    (
+        r#"{"cmd": "app --password ", "ok": true}"#,
+        r#"{"cmd": "app --password ", "ok": true}"#,
+    ),
     ("", ""),
 ];
 

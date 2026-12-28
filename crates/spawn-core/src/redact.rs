@@ -1117,20 +1117,41 @@ fn is_path_delimited_port(after_colon: &[u8]) -> bool {
     digits > 0 && after_colon.get(digits).is_some_and(|b| b"/?#".contains(b))
 }
 
-fn quote_is_open_on_line(bytes: &[u8], line_start: usize, pos: usize, q: u8) -> bool {
+fn open_quote_on_line(bytes: &[u8], line_start: usize, pos: usize) -> Option<u8> {
     let mut i = line_start;
-    let mut count = 0usize;
+    let mut open: Option<u8> = None;
     while i < pos {
-        if q == b'"' && bytes[i] == b'\\' && i + 1 < pos {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == q {
-            count += 1;
+        let b = bytes[i];
+        let is_apostrophe = b == b'\''
+            && i > line_start
+            && i + 1 < pos
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && bytes[i + 1].is_ascii_alphanumeric();
+        match open {
+            Some(b'"') => {
+                if b == b'\\' && i + 1 < pos {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    open = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' && !is_apostrophe {
+                    open = None;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if b == b'"' || (b == b'\'' && !is_apostrophe) {
+                    open = Some(b);
+                }
+            }
         }
         i += 1;
     }
-    count % 2 == 1
+    open
 }
 
 fn scan_double_quoted_end(bytes: &[u8], start: usize) -> usize {
@@ -1193,6 +1214,7 @@ fn flags(text: &str, trace: Option<&mut Trace>) -> String {
             let line = &lower[line_start..at];
             let scan_arg = |raw: usize| -> Option<(usize, usize)> {
                 let first_q = bytes.get(raw).copied().filter(|b| b"\"'".contains(b));
+                let outer_quote = open_quote_on_line(bytes, line_start, raw);
                 let mut end = raw;
                 let mut first_end = None;
                 while end < bytes.len()
@@ -1201,7 +1223,12 @@ fn flags(text: &str, trace: Option<&mut Trace>) -> String {
                 {
                     if let Some(&q @ (b'"' | b'\'')) = bytes.get(end).filter(|b| b"\"'".contains(b))
                     {
-                        if quote_is_open_on_line(bytes, line_start, raw, q) {
+                        if outer_quote == Some(q)
+                            && (end > raw
+                                || bytes.get(raw + 1).is_none_or(|b| {
+                                    b.is_ascii_whitespace() || b",;})]".contains(b)
+                                }))
+                        {
                             break;
                         }
                         let inner_start = end + 1;
