@@ -62,6 +62,27 @@ chmod 777 /tmp/x
 EOF
 chmod +x "$D/scripts/bad.sh" && git -C "$D" add scripts/bad.sh
 chk "$D" 1 shell-strict-flags shell-rm-rf-unsafe shell-eval shell-pipe-download shell-xtrace-on shell-caddy-reload shell-world-writable
+# 4b. Quote-aware comments, broadened rm -R / --recursive --force, and .bash scanning
+clone_fx sh_quote
+cat > "$D/scripts/quote.sh" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' 'safe # text' "safe # text"
+eval "$x"
+EOF
+chmod +x "$D/scripts/quote.sh" && git -C "$D" add scripts/quote.sh && chk "$D" 1 shell-eval
+clone_fx sh_rm_broad
+cat > "$D/scripts/rm.sh" <<'EOF'
+#!/bin/sh
+set -eu
+rm -Rf /tmp/x
+rm -R -f /tmp/y
+rm --recursive --force /tmp/z
+EOF
+chmod +x "$D/scripts/rm.sh" && git -C "$D" add scripts/rm.sh && chk "$D" 1 shell-rm-rf-unsafe
+clone_fx sh_bash
+printf '#!/bin/sh\nset -eu\nrm -rf /tmp/x\n' >"$D/scripts/bad.bash"
+chmod +x "$D/scripts/bad.bash" && git -C "$D" add scripts/bad.bash && chk "$D" 1 shell-rm-rf-unsafe
 # 5. Python bare except & except-pass fail, then pass with # risk-audit: / # noqa / allowlist
 clone_fx py_risk
 printf 'try:\n pass\nexcept:\n pass\ntry:\n pass\nexcept ValueError:\n pass\n' > "$D/scripts/bad.py"
@@ -79,7 +100,7 @@ EOF
 chk "$D" 1 watch-entry-missing allowlist-stale
 # 7. Rust suppression ratchets: allow/expect over cap fail; comments and raw strings are masked
 RC_EXTRA='"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0}'
-for attr in '#[allow(dead_code)]' '#[expect(dead_code)]' '#![allow(clippy::too_many_lines)]'; do
+for attr in '#[allow(dead_code)]' '#[expect(dead_code)]' '#![allow(clippy::too_many_lines)]' '#[cfg_attr(not(test), allow(dead_code))]' '#[cfg_attr(feature = "x", expect(clippy::too_many_lines))]'; do
   D=$(mktemp -d "$WORK/ratchet.XXXXXX"); cp -a "$FX/." "$D"
   write_watch "" "$RC_EXTRA"
   printf '%s\nfn f() {}\n' "$attr" > "$D/crates/demo/src/lib.rs"
@@ -210,13 +231,14 @@ printf 'use foo_bar::Thing;\nuse my_alias::Renamed;\nuse unix_only::U;\n' > "$D2
 chk "$D2" 1 unused-cargo-dep:ghost-dep
 # 14. scripts/check-changed.sh --dry-run routing (web-only, single-crate, script-only, added-file/feature-map)
 CHG="$ROOT/scripts/check-changed.sh"
-CF="$WORK/chg_base"; mkdir -p "$CF/crates/alpha/src" "$CF/crates/beta/src" "$CF/web/src" "$CF/scripts" "$CF/docs/feature-map"
+CF="$WORK/chg_base"; mkdir -p "$CF/crates/alpha/src" "$CF/crates/beta/src" "$CF/web/src" "$CF/scripts" "$CF/deploy" "$CF/docs/feature-map"
 printf '[package]\nname = "alpha"\n' > "$CF/crates/alpha/Cargo.toml"
 printf 'pub fn a() {}\n' > "$CF/crates/alpha/src/lib.rs"
 printf '[package]\nname = "beta"\n' > "$CF/crates/beta/Cargo.toml"
 printf 'pub fn b() {}\n' > "$CF/crates/beta/src/lib.rs"
 printf 'export const x = 1;\n' > "$CF/web/src/app.ts"
 printf '#!/usr/bin/env bash\nset -euo pipefail\necho ok\n' > "$CF/scripts/ok.sh"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho ok\n' > "$CF/deploy/ok.sh"
 printf '{}\n' > "$CF/docs/feature-map/registry.json"
 git -C "$CF" init -q && git -C "$CF" add -A && git -C "$CF" -c user.name=t -c user.email=t@e commit -q -m init
 has_line() { case "$1" in *"$2"*) passed=$((passed + 1)) ;; *) die_fail "check-changed missing '$2' in:\n$1" ;; esac; }
@@ -237,6 +259,8 @@ for s in "beta" "pnpm " "features check"; do no_line "$OUT" "$s"; done
 run_chg chg_sh scripts/ok.sh $'#!/usr/bin/env bash\nset -euo pipefail\necho hi'
 for s in "python3 -I scripts/check-code-health.py --enforce" "shellcheck scripts/ok.sh"; do has_line "$OUT" "$s"; done
 for s in "cargo " "pnpm "; do no_line "$OUT" "$s"; done
+run_chg chg_deploy deploy/ok.sh $'#!/usr/bin/env bash\nset -euo pipefail\necho hi'
+for s in "python3 -I scripts/check-code-health.py --enforce" "shellcheck deploy/ok.sh"; do has_line "$OUT" "$s"; done
 run_chg chg_add crates/alpha/src/extra.rs 'pub fn extra() {}'
 has_line "$OUT" "cargo run --bin spawn --locked -- features check --purity enforce --deps enforce"
 echo "test-check-code-health: $passed assertions passed"

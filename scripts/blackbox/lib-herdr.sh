@@ -114,13 +114,6 @@ herdr_run_real() {
     env HC_SOCKET="$hs_sock" HC_SESSION="$hs_sess" "$SPAWN_HERDR_REAL_CORE_PROGRAM" "$@"
 }
 
-herdr_server_status_json() { herdr_run_real server status --json 2>/dev/null; }
-
-herdr_server_pid() {
-    herdr_status=$(herdr_server_status_json) || return 0
-    printf '%s' "$herdr_status" | jq -r '.pid // empty' 2>/dev/null || true
-}
-
 herdr_ls_json() { herdr_run_real ls --json 2>/dev/null || printf '{"terminals":[]}\n'; }
 herdr_first_terminal() { herdr_ls_json | jq -r '(.terminals // [])[0] | (.address // empty)' 2>/dev/null || true; }
 

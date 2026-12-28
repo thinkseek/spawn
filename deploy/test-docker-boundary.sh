@@ -25,6 +25,16 @@ assert_grep "Dockerfile copies spawn-hc release binary" \
 check "Dockerfile runs as non-root spawn user" grep -qE '^USER spawn$' "$dockerfile"
 assert_grep "Dockerfile selects SPAWN_ENGINE_VIEW=container" "SPAWN_ENGINE_VIEW=container" "$dockerfile"
 check "run-inherit.sh passes bash syntax" bash -n "$runner"
+check "Dockerfile RUST_IMAGE version matches rust-toolchain.toml" bash -c '
+  tc=$(sed -n "s/^channel = \"\([^\"]*\)\"/\1/p" "$1"); d=$(sed -n "s/^ARG RUST_IMAGE=rust:\([^-]*\)-bookworm$/\1/p" "$2")
+  [ -n "$tc" ] && { [ "$tc" = "$d" ] || [ "$tc" = "$d.0" ]; }' _ "$here/rust-toolchain.toml" "$dockerfile"
+check "Dockerfile clears apt lists portably" bash -c '
+  grep -qF "find /var/lib/apt/lists -mindepth 1 -delete" "$1" && ! grep -qE "rm[[:space:]]+-rf /var/lib/apt/lists" "$1"' _ "$dockerfile"
+dockerignore=$here/.dockerignore
+check ".dockerignore is a regular file" test -f "$dockerignore"
+for ig in '.git' 'target' '.claude' '**/.env*' '*.key' '*.pem' 'rsi' 'web/node_modules'; do
+  check ".dockerignore excludes $ig" grep -qxF "$ig" "$dockerignore"
+done
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/test-docker-boundary.XXXXXX")
 trap 'chmod -R u+w "$scratch" 2>/dev/null || true; rm_tree "$scratch"' EXIT

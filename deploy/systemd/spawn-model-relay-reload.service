@@ -1,0 +1,12 @@
+[Unit]
+Description=Spawn: restart the model relay after Keep re-delivers its DeepSeek API key (#347 pattern)
+After=spawn-model-relay.service
+
+[Service]
+Type=oneshot
+# Triggered by spawn-model-relay.path on a Keep delivery/rotation. The path
+# unit's Unit= points here because starting an already-active relay is a
+# no-op; restart re-runs LoadCredential and loads the delivered key, and also
+# starts a stopped/failed relay (243/78) on first delivery.
+ExecStart=/usr/bin/systemctl --user restart spawn-model-relay.service
+TimeoutStartSec=30s

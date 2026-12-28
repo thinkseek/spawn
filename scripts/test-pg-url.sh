@@ -33,5 +33,10 @@ expect "a URL with no database leaves libpq's default (no stale value)" \
 expect "a socket URL" \
     "$(exported 'postgres://u@%2Ftmp%2Fs/db')" 'u|unset|/tmp/s|5432|db'
 expect "no URL exports nothing" "$(exported 'mysql://u@h/db')" 'not a URL'
+globdir=$(mktemp -d "${TMPDIR:-/tmp}/pg-url-glob.XXXXXX")
+: >"$globdir/dbname=spawn_1"
+expect "query glob characters are not pathname-expanded" \
+    "$(cd "$globdir" && exported 'postgres://u@h/?dbname=spawn_*')" 'u|unset|h|5432|spawn_*'
+rm -f "$globdir/dbname=spawn_1" && rmdir "$globdir"
 [ "$failed" -eq 0 ] && echo "test-pg-url: all passed" || echo "test-pg-url: $failed FAIL"
 [ "$failed" -eq 0 ]

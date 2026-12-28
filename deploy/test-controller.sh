@@ -265,6 +265,18 @@ for evil_case in "bin-symlink|bin|symlink" "slot-file|bin/spawn-gate|file" "ctrl
   [ "$ekind" = symlink ] && check "symlink escape ($lbl) untouched" [ -z "$(ls -A "$scratch/escape-$lbl")" ]
 done
 
+# P2-1: a symlinked web/ is refused before copy_modules even with node_modules supplied
+wsrc=$scratch/evil-web; git init -q "$wsrc"
+mkdir -p "$wsrc/rsi/scenarios" "$scratch/escape-web"
+echo ok >"$wsrc/rsi/scenarios/which"; ln -s "$scratch/escape-web" "$wsrc/web"
+git -C "$wsrc" add -A && git -C "$wsrc" -c user.name=t -c user.email=t@t commit -qm web
+wc=$(git -C "$wsrc" rev-parse HEAD)
+mod_plain=$scratch/mod-plain; mkdir -p "$mod_plain"; echo tool >"$mod_plain/tool"
+rc=0; ctl build web-symlink "$wsrc/.git" "$wc" "$mod_plain" >/dev/null 2>"$scratch/err-web" || rc=$?
+check "web-symlink refused" [ "$rc" -ne 0 ]
+check "web-symlink escape untouched" [ -z "$(ls -A "$scratch/escape-web")" ]
+assert_grep "web-symlink error" "invalid web/" "$scratch/err-web"
+
 # 8. #677 baseline smoke check on build/update/activate (not switch rollback)
 s677=$scratch/s677; git init -q "$s677"
 mk_exec "$scratch/fake-spawn-677" '#!/bin/sh

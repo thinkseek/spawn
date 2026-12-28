@@ -12,7 +12,7 @@ except ModuleNotFoundError:
     tomllib = None  # type: ignore[assignment]
 
 WATCH_PREFIX = ("crates/", "scripts/", "deploy/", "web/src/")
-WATCH_EXT = (".rs", ".sql", ".sh", ".py", ".ts", ".tsx")
+WATCH_EXT = (".rs", ".sql", ".sh", ".bash", ".py", ".ts", ".tsx")
 HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*\\?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$|[;&|)])")
 STRICT_RE = re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*[eu][a-zA-Z]*|-o\s+(?:errexit|nounset))\b")
 TRAP_RE = re.compile(r"(?:^|[;&|(\s])trap\s+")
@@ -29,6 +29,8 @@ ATTR_BRACKETS = re.compile(r"#\[[^\]]*\]")
 # `#[cfg(test)]` followed by any number of outer attributes then `mod name;`.
 CFG_TEST_MOD = re.compile(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*mod\s+(\w+)\s*;")
 RUST_ATTR = re.compile(r"#!?\[\s*(?:allow|expect)\s*\(([^\]]*)\)\s*\]")
+RUST_CFG_ATTR = re.compile(r"#!?\[\s*cfg_attr\s*\(([^\]]*)\]")
+RUST_NESTED_ATTR = re.compile(r"\b(?:allow|expect)\s*\(([^)]*)\)")
 RUST_SIGNALS = {"dead_or_unused": ("dead_code", "unused"), "too_many_lines": ("too_many_lines",), "too_many_arguments": ("too_many_arguments",)}
 # ADT hygiene ratchets (CORE.md Rule #4): counted definitions, not #[allow] suppressions, so no needles.
 ADT_SIGNALS = ("tagged_unit_variant", "bool_cartesian_struct")
@@ -46,10 +48,11 @@ BRACE_RE = re.compile(r"[{}]")
 TOP_DELIM_RE = re.compile(r"[,{}\[\]()]")
 STALE_SHRINK = 200
 PRUNE_DIRS = {".git", "target", "node_modules", "dist", ".venv", "__pycache__", ".cache"}
+SHELL_COMMENT_RE = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&]))#.*""")
 SHELL_RULES = (
     # (name, pattern, literal anchors): the pattern can only match when one anchor occurs,
     # so the C regex is skipped entirely on the vast majority of lines.
-    ("shell-rm-rf-unsafe", re.compile(r"\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\b"), ("rm",)),
+    ("shell-rm-rf-unsafe", re.compile(r"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*[fF]|-[a-zA-Z]*[fF][a-zA-Z]*[rR]|(?:-[rR]|--recursive)\s+(?:-[fF]|--force)|(?:-[fF]|--force)\s+(?:-[rR]|--recursive))\b"), ("rm",)),
     ("shell-eval", re.compile(r"(?:^|[;&|(\s])eval\s+"), ("eval",)),
     ("shell-pipe-download", re.compile(r"\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:ba|da|z|k)?sh\b"), ("curl", "wget")),
     ("shell-xtrace-on", re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*x[a-zA-Z]*|-o\s+xtrace)\b"), ("set",)),
@@ -65,7 +68,7 @@ def shell_lines(src: str) -> list[tuple[int, str, str]]:
         if delim is not None:
             if (raw.lstrip("\t") if tabs else raw) == delim: delim = None
             continue
-        code = re.sub(r"(?:^|[\s;|&])#.*", "", raw)
+        code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
         m = HEREDOC_RE.search(code)
         if m and not re.search(r"\(\([^)]*<<", code): tabs, delim = (m.group(1) == "-"), m.group(3)
         out.append((ln, raw, code))
@@ -209,10 +212,13 @@ def scan_rust(src: str) -> RustScan:
 
 
 def rust_suppressions(masked: str) -> dict[str, int]:
-    """Count #[allow|expect(..)] / #![..] attributes per bloat signal in already-masked Rust source."""
+    """Count #[allow|expect(..)] / #![..] and cfg_attr-nested attributes per bloat signal."""
     counts = dict.fromkeys(RUST_SIGNALS, 0)
-    for m in RUST_ATTR.finditer(masked):
-        for sig, needles in RUST_SIGNALS.items(): counts[sig] += any(n in m.group(1) for n in needles)
+    bodies = [m.group(1) for m in RUST_ATTR.finditer(masked)]
+    for m in RUST_CFG_ATTR.finditer(masked):
+        bodies.extend(n.group(1) for n in RUST_NESTED_ATTR.finditer(m.group(1)))
+    for body in bodies:
+        for sig, needles in RUST_SIGNALS.items(): counts[sig] += any(n in body for n in needles)
     return counts
 
 
@@ -509,7 +515,7 @@ def analyze(root: Path) -> dict:
         elif p.startswith("crates/") and p.endswith("/Cargo.toml") and p.count("/") == 2:
             cargo_tomls.append(p)
         if not p.startswith(("scripts/", "deploy/")): continue
-        if p.endswith(".sh"):
+        if p.endswith((".sh", ".bash")):
             sh_n += 1
             src = cache.text(p)
             slines, first = shell_lines(src), src.partition("\n")[0]

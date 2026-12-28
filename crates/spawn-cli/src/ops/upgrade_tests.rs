@@ -11,11 +11,11 @@ use serde_json::Value;
 use crate::ops::controller::{
     gc_controller, list_controllers, sync_spawn, update_controller, verify_controller,
 };
-use crate::ops::upgrade::{download_release, run as run_upgrade};
+use crate::ops::upgrade::{publish_staged_release, run as run_upgrade, stage_release_download};
 use crate::ops::upgrade_state::{
     OpsEnv, ProbeCfg, UpgradeRole, UpgradeState, activate_release_links, link_release_tag,
     now_epoch, prune_old_releases, read_upgrade_state, remove_tree, sha256_file, verify_release,
-    write_upgrade_state,
+    verify_release_dir, write_upgrade_state,
 };
 use crate::ops::watchdog::{WatchdogConfig, deployment_is_superseded, run_tick};
 use crate::test_scratch::TestScratch;
@@ -402,7 +402,7 @@ cp "{}/$rel" "$out"
     let curl = vec![mock_curl.to_string_lossy().into_owned()];
 
     // x86_64 download + verify
-    download_release(
+    let stage = stage_release_download(
         &rsi,
         "v9.0.0",
         "https://mock.local/releases",
@@ -410,11 +410,13 @@ cp "{}/$rel" "$out"
         "x86_64",
     )
     .unwrap();
+    verify_release_dir(&stage, UpgradeRole::WorkerNode).unwrap();
+    publish_staged_release(&rsi, "v9.0.0", &stage).unwrap();
     verify_release(&rsi, "v9.0.0", UpgradeRole::WorkerNode).unwrap();
 
     // aarch64 download + verify
     let rsi_arm = tmp.0.join("rsi-arm");
-    download_release(
+    let stage = stage_release_download(
         &rsi_arm,
         "v9.0.0",
         "https://mock.local/releases",
@@ -422,11 +424,13 @@ cp "{}/$rel" "$out"
         "aarch64",
     )
     .unwrap();
+    verify_release_dir(&stage, UpgradeRole::WorkerNode).unwrap();
+    publish_staged_release(&rsi_arm, "v9.0.0", &stage).unwrap();
     verify_release(&rsi_arm, "v9.0.0", UpgradeRole::WorkerNode).unwrap();
 
     // Tamper tarball -> download fails closed
     fs::write(server.join("spawn-linux-aarch64.tar.gz"), b"tampered").unwrap();
-    let err = download_release(
+    let err = stage_release_download(
         &rsi_arm,
         "v9.0.0",
         "https://mock.local/releases",

@@ -11,7 +11,7 @@ the deployed controller tree.
 | `spawn-integrate` | `spawn integrate`: lands gated missions via controller `scripts/rsi/gate.sh` and assigns objective tasks | `Restart=always`; per-mission halts clear via `spawn mission resume` |
 | `spawn-serve` | `spawn serve`: UI/API (`spawn_reader` reads; `spawn_human` canonical POSTs; [docs/api.md](../../docs/api.md)); off-loopback requires `SPAWN_SERVE_TOKEN` | `Restart=always` |
 | `spawn-jev-relay` (`.path`, `-reload.service`) | `spawn ops relay jev` (embeds `scripts/jev-relay.py`) on `127.0.0.1:8790` with Keep `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | Stopped on exit `243` until Keep writes key; `.path` triggers reload oneshot |
-| `spawn-model-relay` (`.path`) | `spawn ops relay model` (embeds `scripts/model-relay.py`) on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([ops.md](../../docs/ops.md)) | `RestartPreventExitStatus=243 78`; `.path` starts on delivery |
+| `spawn-model-relay` (`.path`, `-reload.service`) | `spawn ops relay model` (embeds `scripts/model-relay.py`) on `127.0.0.1:8791` (`GET /healthz`), Keep `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` ([ops.md](../../docs/ops.md)) | `RestartPreventExitStatus=243 78`; `.path` triggers reload oneshot |
 | `spawn-node-gateway` | Signed node ledger front on `SPAWN_NODE_GATEWAY_LISTEN` (`127.0.0.1:18096`; [node-protocol-v1.md](../../docs/node-protocol-v1.md)) using restricted `spawn_node_gateway` login in `~/.config/spawn/node-gateway.env` (`0600`) | `Restart=always` |
 | `spawn-core` | Phase 2 (`go-uds`): `spawn serve --ipc --ipc-sock %t/spawn/core.sock` ([api.md#local-ipc-v1](../../docs/api.md#local-ipc-v1)), zero TCP exposure | `Restart=always` |
 | `spawn-node-edge` (`.path`) | Phase 2 (`go-uds`): `spawn-node front --serve edge` HTTP/SSE/PWA front (zero `spawn.env`/`*DATABASE_URL*`; Keep `spawn-serve.token` ready) | `RestartPreventExitStatus=243 78` once cut over |
@@ -60,12 +60,15 @@ Install core user units once: copy to `~/.config/systemd/user/`, then `systemctl
 --user enable --now spawn-loop spawn-hc spawn-integrate spawn-serve spawn-jev-relay spawn-jev-relay.path
 spawn-model-relay`.
 
-### Keep rotation: the Jev relay reload chain (#347)
+### Keep rotation: the relay reload chains (#347)
 
 `spawn-jev-relay.path` (`PathChanged=/run/keep/typesafe.api-key`) triggers `spawn-jev-relay-reload.service`
 (`Type=oneshot`, no `[Install]`), which runs `systemctl --user restart spawn-jev-relay.service` so `LoadCredential`
-reloads rotated keys (direct path->service start is a no-op when active). `deploy/sync-units.sh --apply`
-installs/enables the chain on legacy relay hosts; `scripts/keep/credential-health.sh` compares delivered SHA-256 against
+reloads rotated keys (direct path->service start is a no-op when active). `spawn-model-relay.path` mirrors the same
+chain: `PathChanged=/run/keep/deepseek.api-key` triggers `spawn-model-relay-reload.service`, which runs
+`systemctl --user restart spawn-model-relay.service` (also covering first delivery after a boot when the relay is
+stopped/failed with 243/78). `deploy/sync-units.sh --apply` installs/enables each chain on hosts that already run its
+relay/path and skips hosts without it; `scripts/keep/credential-health.sh` compares delivered SHA-256 against
 `/run/user/<uid>/credentials/<unit>/<id>`.
 
 ### Backup verify/drill runtime contract (#348)
@@ -260,7 +263,7 @@ mission moved` (tracking via `deploy.pending`), releases the hold, and optionall
 | --- | --- | --- | --- | --- |
 | `spawn-jev-relay.service` | `keep_managed` | `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | `typesafe.api-key` | `RestartPreventExitStatus=243 78`, `:8790/healthz` |
 | `spawn-node-out.service` | `keep_managed` | `LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key` | `typesafe.api-key` | Zero PG env; `unix://%t/spawn/out.sock\|/out/v1/health` |
-| `spawn-model-relay.service` | `keep_managed` | `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` | `deepseek.api-key` | Wave K1 cut over (`RestartPreventExitStatus=243 78`, `:8791/healthz`) |
+| `spawn-model-relay.service` | `keep_managed` | `LoadCredential=deepseek.api-key:/run/keep/deepseek.api-key` | `deepseek.api-key` | Wave K1 cut over (`RestartPreventExitStatus=243 78`, `:8791/healthz`); `.path` -> `-reload.service` retries/restarts |
 | `spawn-fleet-test-db`, `spawn-node-gw` | `no_secrets` | None / optional non-secret override | None | `go_units_pg_isolation=ok` |
 | `spawn-node-edge.service` | `pending_migration` | Optional `node-edge.env` (zero PG env) | `spawn-serve.token` | Wave K2 prepared (`--require-serve-token-credential` + `.path` staged) |
 | `spawn-node-gateway.service` | `pending_migration` | `node-gateway.env` | `spawn-node-gateway.database-url` | Wave K3 prepared (binary reads `$CREDENTIALS_DIRECTORY`, `.path` staged) |
@@ -285,7 +288,7 @@ row in `scripts/keep/credentials.manifest`). Operator rollout once `/run/keep/de
 ```sh
 test -s /run/keep/deepseek.api-key && [ "$(stat -c %a /run/keep/deepseek.api-key)" = 600 ]
 bash scripts/keep/credential-health.sh --validate-manifest scripts/keep/credentials.manifest
-cp deploy/systemd/spawn-model-relay.{path,service} ~/.config/systemd/user/
+cp deploy/systemd/spawn-model-relay.{path,service} deploy/systemd/spawn-model-relay-reload.service ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now spawn-model-relay.path
 systemctl --user restart spawn-model-relay.service && curl -fsS http://127.0.0.1:8791/healthz
 ```

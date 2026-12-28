@@ -169,17 +169,10 @@ pub(crate) struct R2 {
     pub(crate) secret_key: String,
 }
 
-fn mode_of(path: &Path) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(path).ok().map(|meta| meta.mode() & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+#[cfg(unix)]
+fn mode_of(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    meta.mode() & 0o777
 }
 
 fn path_err(path: &Path, err: impl std::fmt::Display) -> String {
@@ -190,23 +183,40 @@ fn ensure_ok(cond: bool, msg: impl FnOnce() -> String) -> Result<(), String> {
     if cond { Ok(()) } else { Err(msg()) }
 }
 
-fn private_file(path: &Path, what: &str) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+fn private_file(path: &Path, what: &str) -> Result<File, String> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+        File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{what} {}: {e}", path.display()))?;
     ensure_ok(meta.is_file(), || {
         format!("{what} {} is not a file", path.display())
     })?;
     ensure_ok(meta.len() > 0, || {
         format!("{what} {} is empty", path.display())
     })?;
-    if let Some(mode) = mode_of(path) {
-        ensure_ok(mode.trailing_zeros() >= 6, || {
+    #[cfg(unix)]
+    {
+        let mode = mode_of(&meta);
+        ensure_ok(matches!(mode, 0o400 | 0o600), || {
             format!(
-                "{what} {} has mode {mode:o}: it must be 600",
+                "{what} {} has mode {mode:o}: it must be 600 (or 400)",
                 path.display()
             )
         })?;
     }
-    Ok(())
+    Ok(file)
 }
 
 pub(crate) fn key_name(named: Option<&str>) -> Result<String, String> {
@@ -325,7 +335,7 @@ fn host_private_key(name: &str, missing_prefix: &str) -> Result<Key, String> {
             format!("{missing_prefix} its key file {err} is not on this host")
         }
     })?;
-    private_file(&key.file, "the backup key")?;
+    drop(private_file(&key.file, "the backup key")?);
     Ok(key)
 }
 
@@ -440,8 +450,10 @@ fn resolve_backup_r2(
             (parse_env_file(&txt), true, format!("credential {CRED_R2}"))
         } else {
             let f = explicit_env_file.unwrap_or_else(|| home.join(".config/spawn/r2.env"));
-            private_file(&f, "the R2 environment")?;
-            let txt = fs::read_to_string(&f)
+            let mut opened = private_file(&f, "the R2 environment")?;
+            let mut txt = String::new();
+            opened
+                .read_to_string(&mut txt)
                 .map_err(|e| format!("the R2 environment {}: {e}", f.display()))?;
             (parse_env_file(&txt), false, f.display().to_string())
         };
@@ -4111,6 +4123,29 @@ mod tests {
             primary_cred
         );
         assert!(find_key_with_credentials("k2", Some(&cred_dir), None, &key_dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_files_reject_symlinks_and_broad_modes() {
+        use super::private_file;
+        let dir = crate::storage::tests::scratch("backup-private-mode");
+        let secret = dir.join("secret");
+        write_mode(&secret, "SPAWN_R2_ENDPOINT=https://x\n", 0o400);
+        assert!(private_file(&secret, "the secret").is_ok());
+        write_mode(&secret, "x", 0o600);
+        assert!(private_file(&secret, "the secret").is_ok());
+        write_mode(&secret, "x", 0o700);
+        assert!(
+            private_file(&secret, "the secret")
+                .unwrap_err()
+                .contains("must be 600")
+        );
+        write_mode(&secret, "x", 0o600);
+        let link = dir.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(private_file(&link, "the secret").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

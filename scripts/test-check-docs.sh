@@ -162,6 +162,10 @@ FIX=$(new_fixture); py_edit "$FIX/web/THIRD_PARTY_NOTICES.md" "s = s.replace('sr
 check_case "T18 missing affectui.sha256 ref" 1 "*.sha256" "THIRD_PARTY_NOTICES.md"
 FIX=$(new_fixture); : >"$FIX/web/src/components/ui/affectui.sha256"
 check_case "T19 empty affectui.sha256" 1 "affectui.sha256" "contains zero sha256 entries"
+FIX=$(new_fixture); py_edit "$FIX/deploy/systemd/README.md" "s = s.replace('deploy/systemd/spawn-x.service\n', 'deploy/systemd/spawn-x.service\nnot-a-checksum-line\n')"
+check_case "T48 malformed line in README checksum block" 1 "malformed checksum line" "not-a-checksum-line"
+FIX=$(new_fixture); printf 'this is not a sha256 line\n' >>"$FIX/web/src/components/ui/affectui.sha256"
+check_case "T49 malformed line in .sha256 manifest" 1 "malformed checksum line" "affectui.sha256"
 
 # T20-T27: GFM double-hyphen slugs, Pandoc {#id}, HTML anchors, fences, code-span placeholders
 FIX=$(new_fixture); printf '\n## Safety & Recovery\n\n[ok](#safety--recovery)\n' >>"$FIX/docs/guide.md"

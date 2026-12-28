@@ -1,0 +1,8 @@
+.git
+target
+.claude
+**/.env*
+*.key
+*.pem
+rsi
+web/node_modules

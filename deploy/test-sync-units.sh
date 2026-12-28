@@ -121,6 +121,13 @@ check "model-relay & jev-relay use LoadCredential, no EnvironmentFile" bash -c '
   grep -qE "^LoadCredential=deepseek\.api-key:/run/keep/deepseek\.api-key$" "$1/spawn-model-relay.service" &&
   grep -qE "^LoadCredential=typesafe\.api-key:/run/keep/typesafe\.api-key$" "$1/spawn-jev-relay.service" &&
   ! grep -qE "^EnvironmentFile=" "$1/spawn-model-relay.service" "$1/spawn-jev-relay.service"' _ "$repo_units"
+check "model-relay path triggers reload oneshot chain" bash -c '
+  grep -qxF "Unit=spawn-model-relay-reload.service" "$1/spawn-model-relay.path" &&
+  grep -qxF "After=spawn-model-relay.service" "$1/spawn-model-relay-reload.service" &&
+  grep -qxF "Type=oneshot" "$1/spawn-model-relay-reload.service" &&
+  grep -qxF "ExecStart=/usr/bin/systemctl --user restart spawn-model-relay.service" "$1/spawn-model-relay-reload.service" &&
+  grep -qxF "TimeoutStartSec=30s" "$1/spawn-model-relay-reload.service" &&
+  ! grep -qE "^\[Install\]" "$1/spawn-model-relay-reload.service"' _ "$repo_units"
 
 for u in spawn-serve.service spawn-core.service; do
   check "repo $u omits unconditional snapshot env & host-local lists drop-in" bash -c '
@@ -154,6 +161,21 @@ check "JEV #347 installs reload oneshot & enables path on Jev host" bash -c '
 rm -f "$SYSTEMCTL_LOG"
 SPAWN_UNIT_DIR="$jev_other" bash "$script" --apply "$jev_src" >/dev/null 2>&1
 check "JEV #347 skips non-Jev host completely" bash -c '[ ! -e "$1/spawn-jev-relay-reload.service" ] && [ ! -e "$2" ]' _ "$jev_other" "$SYSTEMCTL_LOG"
+
+# model-relay path->reload->service chain (model host vs non-model host)
+mod_src=$scratch/mod-src mod_u=$scratch/mod-u mod_other=$scratch/mod-o; mkdir -p "$mod_src" "$mod_u" "$mod_other"
+cp "$repo_units/spawn-model-relay.service" "$repo_units/spawn-model-relay.path" "$repo_units/spawn-model-relay-reload.service" "$mod_src/"
+printf '[Service]\nExecStart=old\n' >"$mod_u/spawn-model-relay.service"
+printf '[Path]\nPathChanged=/run/keep/deepseek.api-key\nUnit=spawn-model-relay.service\n' >"$mod_u/spawn-model-relay.path"
+rm -f "$SYSTEMCTL_LOG"
+SPAWN_UNIT_DIR="$mod_u" bash "$script" --apply "$mod_src" >/dev/null 2>&1
+check "model-relay reload chain installed & path enabled" bash -c '
+  cmp -s "$1/spawn-model-relay-reload.service" "$2/spawn-model-relay-reload.service" &&
+  grep -qxF -- "--user enable --now spawn-model-relay.path" "$3" &&
+  ! grep -q "try-restart spawn-model-relay-reload.service" "$3"' _ "$mod_src" "$mod_u" "$SYSTEMCTL_LOG"
+rm -f "$SYSTEMCTL_LOG"
+SPAWN_UNIT_DIR="$mod_other" bash "$script" --apply "$mod_src" >/dev/null 2>&1
+check "model-relay chain skips non-model host" bash -c '[ ! -e "$1/spawn-model-relay-reload.service" ] && [ ! -e "$2" ]' _ "$mod_other" "$SYSTEMCTL_LOG"
 
 # #348 six backup verify/drill units
 pg_gate=%h/.local/share/spawn-rsi/controllers/spawn/deploy/backup/pg-client-check.sh

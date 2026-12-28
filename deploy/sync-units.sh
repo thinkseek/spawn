@@ -73,7 +73,7 @@ listed() {
 }
 
 same=0
-jev_chain_active=0
+active_relays=()
 changed=() absent=() linked=() unlisted=() local_ok=()
 shopt -s nullglob
 for file in "$src"/spawn-*.service "$src"/spawn-*.timer "$src"/spawn-*.path; do
@@ -110,19 +110,21 @@ for dest in "$unit_dir"/spawn-*.d/*.conf; do
 done
 shopt -u nullglob
 
-if [ -f "$src/spawn-jev-relay.path" ] &&
-   { [ -e "$unit_dir/spawn-jev-relay.service" ] || [ -e "$unit_dir/spawn-jev-relay.path" ]; }; then
-  jev_chain_active=1
-  jev_reload_name=spawn-jev-relay-reload.service
-  jev_reload_src=$src/$jev_reload_name
-  jev_reload_dest=$unit_dir/$jev_reload_name
-  if [ -f "$jev_reload_src" ] && [ ! -e "$jev_reload_dest" ] && [ ! -L "$jev_reload_dest" ]; then
-    if [ "$mode" = --apply ]; then install_unit_file "$jev_reload_src" "$jev_reload_dest" 644
-    else say "missing (keep-relay chain): $jev_reload_name (diff -u $jev_reload_dest $jev_reload_src)"
+# Issue #347: Keep -> relay rotation chains (path -> reload oneshot -> restart).
+# The reload unit is absent on existing hosts and the generic absent rule only
+# names it, so install it here when that host already runs the relay/path.
+for relay in spawn-jev-relay spawn-model-relay; do
+  [ -f "$src/$relay.path" ] || continue
+  { [ -e "$unit_dir/$relay.service" ] || [ -e "$unit_dir/$relay.path" ]; } || continue
+  active_relays+=("$relay")
+  reload_name=$relay-reload.service
+  if [ -f "$src/$reload_name" ] && [ ! -e "$unit_dir/$reload_name" ] && [ ! -L "$unit_dir/$reload_name" ]; then
+    if [ "$mode" = --apply ]; then install_unit_file "$src/$reload_name" "$unit_dir/$reload_name" 644
+    else say "missing (keep-relay chain): $reload_name (diff -u $unit_dir/$reload_name $src/$reload_name)"
     fi
-    changed+=("$jev_reload_name")
+    changed+=("$reload_name")
   fi
-fi
+done
 
 if [ "${#changed[@]}" -gt 0 ] && [ "$mode" = --apply ]; then
   systemctl --user daemon-reload
@@ -143,9 +145,11 @@ if [ "${#changed[@]}" -gt 0 ] && [ "$mode" = --apply ]; then
   done
 fi
 
-if [ "$mode" = --apply ] && [ "$jev_chain_active" = 1 ] && [ -f "$src/spawn-jev-relay.path" ]; then
-  systemctl --user enable --now spawn-jev-relay.path
-  say "enabled and started spawn-jev-relay.path (Keep re-delivery restarts spawn-jev-relay.service via spawn-jev-relay-reload.service)"
+if [ "$mode" = --apply ] && [ "${#active_relays[@]}" -gt 0 ]; then
+  for relay in "${active_relays[@]}"; do
+    systemctl --user enable --now "$relay.path"
+    say "enabled and started $relay.path (Keep re-delivery restarts $relay.service via $relay-reload.service)"
+  done
 fi
 
 verb=differ

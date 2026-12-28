@@ -63,6 +63,7 @@ pg_url_parse() {
     *) pg_url_host=$(pg_url_decode "$pg_url_hostport") pg_url_port="" ;;
     esac
     pg_url_old_ifs=$IFS; IFS='&'
+    case $- in *f*) pg_url_had_f=1 ;; *) pg_url_had_f=0; set -f ;; esac
     for pg_url_pair in $pg_url_query; do
         IFS=$pg_url_old_ifs
         pg_url_value=$(pg_url_decode "${pg_url_pair#*=}")
@@ -77,6 +78,7 @@ pg_url_parse() {
         esac
     done
     IFS=$pg_url_old_ifs
+    [ "$pg_url_had_f" = 1 ] || set +f
     case "$pg_url_host" in *,*) return 1 ;; esac
     case "${pg_url_port:-5432}" in *[!0-9]*) return 1 ;; esac
     pg_url_port=${pg_url_port:-5432} pg_url_userinfo=""

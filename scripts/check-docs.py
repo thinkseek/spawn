@@ -268,25 +268,51 @@ def check_readme_parity(root: Path, report: Report) -> None:
 
 def verify_sha_lines(manifest: Path, text: str, base_dir: Path, report: Report) -> int:
     matched = 0
-    for lineno, raw_line in enumerate(text.splitlines(), start=1):
-        match = SHA_LINE_RE.match(raw_line)
-        if not match:
+    markdown = manifest.suffix.lower() == ".md"
+    lines = list(enumerate(text.splitlines(), start=1))
+    if markdown:
+        blocks, current, inside = [], [], False
+        for lineno, raw_line in lines:
+            if FENCE_RE.match(raw_line):
+                if inside:
+                    blocks.append(current)
+                current, inside = [], not inside
+            elif inside:
+                current.append((lineno, raw_line))
+        if inside:
+            blocks.append(current)
+    else:
+        blocks = [lines]
+    for block in blocks:
+        if markdown and not any(
+            SHA_LINE_RE.match(raw) or re.match(r"\s*[0-9a-fA-F]{16,}\b", raw)
+            for _, raw in block
+        ):
             continue
-        expected = match.group("hash").lower()
-        rel = match.group("path").strip()
-        matched += 1
-        target = base_dir / rel
-        if not target.is_file():
-            report.fail(
-                manifest, lineno, f"checksum target missing: {rel} (expected sha256 {expected[:12]}...)"
-            )
-            continue
-        actual = hashlib.sha256(target.read_bytes()).hexdigest()
-        report.checksums_verified += 1
-        if actual != expected:
-            report.fail(
-                manifest, lineno, f"sha256 mismatch for {rel}: embedded {expected} but file is {actual}"
-            )
+        for lineno, raw_line in block:
+            match = SHA_LINE_RE.match(raw_line)
+            if match:
+                expected = match.group("hash").lower()
+                rel = match.group("path").strip()
+                matched += 1
+                target = base_dir / rel
+                if not target.is_file():
+                    report.fail(
+                        manifest, lineno, f"checksum target missing: {rel} (expected sha256 {expected[:12]}...)"
+                    )
+                    continue
+                actual = hashlib.sha256(target.read_bytes()).hexdigest()
+                report.checksums_verified += 1
+                if actual != expected:
+                    report.fail(
+                        manifest, lineno, f"sha256 mismatch for {rel}: embedded {expected} but file is {actual}"
+                    )
+            elif raw_line.strip() and not raw_line.lstrip().startswith("#"):
+                report.fail(
+                    manifest,
+                    lineno,
+                    f"malformed checksum line (expected '<64-hex>  <path>'): {raw_line.strip()[:80]}",
+                )
     return matched
 
 

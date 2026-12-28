@@ -25,6 +25,14 @@ cd "$repo"
 . "$repo/deploy/detach.sh"
 
 say() { printf 'deploy: %s\n' "$*"; }
+clean_env() { # run an untrusted step with only a minimal non-secret allowlist (env -i)
+  local -a env_args=(env -i "PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}")
+  local name
+  for name in HOME TMPDIR CARGO_HOME RUSTUP_HOME XDG_CACHE_HOME SPAWN_GATE_CACHE SPAWN_GATE_BIN SPAWN_CHECK_BIN LANG LC_ALL; do
+    [ -z "${!name+x}" ] || env_args+=("$name=${!name}")
+  done
+  "${env_args[@]}" "$@"
+}
 die_hold() { die "$*; nothing was done, and an owner's hold on $missions stays held (deploy again, or: spawn mission release --source $missions)"; }
 
 validate_edge_mode() {
@@ -811,7 +819,7 @@ ln -s "$node_modules" "$export_dir/web/node_modules"
 sandbox_rw "$export_dir" "$target"; sandbox_ro "$node_modules"
 sandbox_env CARGO_TARGET_DIR "$target"; sandbox_env SPAWN_BUILD_SHA "$(git rev-parse --short=12 "$head")"
 say "fetching crates (cargo fetch --locked)"
-(cd "$export_dir" && cargo fetch --locked -q)
+(cd "$export_dir" && clean_env cargo fetch --locked -q)
 sandbox_run "$export_dir" cargo build --release -q
 sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner --logLevel warn --outDir "$1" --emptyOutDir' sh "$export_dir/web-dist"
 cp "$target/release/spawn" "$live/bin/spawn.staged"
@@ -822,14 +830,14 @@ cp "$target/release/spawn-node-gateway" "$live/bin/spawn-node-gateway.staged"
 gate_stage_dir=$export_dir/.gate-stage; mkdir -m 0700 "$gate_stage_dir"
 gate_fetcher=$repo/scripts/rsi/gate-fetch.sh
 gate_staged=$gate_stage_dir/spawn-gate
-gate_bin=$("$gate_fetcher" --install-to spawn-gate "$gate_staged") || die "failed to stage spawn-gate"
-[ "$gate_bin" = "$gate_staged" ] && "$gate_fetcher" --verify-file spawn-gate "$gate_staged" || die "staged spawn-gate failed verification"
+gate_bin=$(clean_env "$gate_fetcher" --install-to spawn-gate "$gate_staged") || die "failed to stage spawn-gate"
+[ "$gate_bin" = "$gate_staged" ] && clean_env "$gate_fetcher" --verify-file spawn-gate "$gate_staged" || die "staged spawn-gate failed verification"
 gate_x86_staged=$gate_stage_dir/spawn-gate-linux-x86_64
-gate_x86_bin=$("$gate_fetcher" --platform linux-x86_64 --install-to spawn-gate "$gate_x86_staged") || die "failed to stage linux-x86_64 spawn-gate"
-[ "$gate_x86_bin" = "$gate_x86_staged" ] && "$gate_fetcher" --platform linux-x86_64 --verify-file spawn-gate "$gate_x86_staged" || die "staged linux-x86_64 spawn-gate failed verification"
+gate_x86_bin=$(clean_env "$gate_fetcher" --platform linux-x86_64 --install-to spawn-gate "$gate_x86_staged") || die "failed to stage linux-x86_64 spawn-gate"
+[ "$gate_x86_bin" = "$gate_x86_staged" ] && clean_env "$gate_fetcher" --platform linux-x86_64 --verify-file spawn-gate "$gate_x86_staged" || die "staged linux-x86_64 spawn-gate failed verification"
 gate_arm_staged=$gate_stage_dir/spawn-gate-linux-aarch64
-gate_arm_bin=$("$gate_fetcher" --platform linux-aarch64 --install-to spawn-gate "$gate_arm_staged") || die "failed to stage linux-aarch64 spawn-gate"
-[ "$gate_arm_bin" = "$gate_arm_staged" ] && "$gate_fetcher" --platform linux-aarch64 --verify-file spawn-gate "$gate_arm_staged" || die "staged linux-aarch64 spawn-gate failed verification"
+gate_arm_bin=$(clean_env "$gate_fetcher" --platform linux-aarch64 --install-to spawn-gate "$gate_arm_staged") || die "failed to stage linux-aarch64 spawn-gate"
+[ "$gate_arm_bin" = "$gate_arm_staged" ] && clean_env "$gate_fetcher" --platform linux-aarch64 --verify-file spawn-gate "$gate_arm_staged" || die "staged linux-aarch64 spawn-gate failed verification"
 
 controller_dir=$(SPAWN_BIN=$live/bin/spawn.staged SPAWN_CONTROLLER_PIN_PID=$$ bash "$repo/deploy/controller.sh" build spawn \
   "$(git rev-parse --absolute-git-dir)" "$head" "$node_modules" "$gate_bin" \

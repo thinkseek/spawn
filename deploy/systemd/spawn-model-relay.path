@@ -6,8 +6,10 @@ Description=Spawn: start the model relay when Keep delivers its DeepSeek API key
 # once spawn-model-relay.service is cut over to LoadCredential, it starts
 # at boot without the file, fails with 243 and stays stopped. When Keep
 # then writes /run/keep/deepseek.api-key (closed after a write, or renamed
-# into place), this unit starts spawn-model-relay.service; it does nothing
-# while the relay runs. PathChanged alone, not PathExists: with PathExists
+# into place), this unit triggers spawn-model-relay-reload.service, a oneshot
+# that runs `systemctl --user restart spawn-model-relay.service`: a direct
+# path->service start is a no-op while the relay runs, so a rotated key would
+# never load (the #347 chain). PathChanged alone, not PathExists: with PathExists
 # systemd starts the relay again each time it stops while the file is there,
 # so an empty file (the relay exits 78) would be retried until the start
 # limit, which leaves this unit failed and a later good write unheard.
@@ -16,7 +18,7 @@ Description=Spawn: start the model relay when Keep delivers its DeepSeek API key
 # this unit again. /run/keep itself may be absent at first: systemd
 # watches the nearest parent that exists.
 PathChanged=/run/keep/deepseek.api-key
-Unit=spawn-model-relay.service
+Unit=spawn-model-relay-reload.service
 
 [Install]
 WantedBy=default.target
