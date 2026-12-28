@@ -499,7 +499,7 @@ fn append_sla_breach_diags(out: &mut Vec<Value>, rows: &[Value], cells: &[Value]
             (true, false, _) => (
                 "router_misclassification",
                 format!(
-                    "{d} interactive fell back to {g} preset {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s): no empirical {d} peer"
+                    "{d} interactive fell back to {g} preset {sel} (est {secs}s > {sla}s; exec {exec}s, q/verify {qv}s): no empirical {d} peer"
                 ),
                 format!("Collect >=5 empirical samples on faster {d} presets via async canary"),
                 "spawn grade status --json".into(),
@@ -507,7 +507,7 @@ fn append_sla_breach_diags(out: &mut Vec<Value>, rows: &[Value], cells: &[Value]
             (_, _, true) => (
                 "system_friction",
                 format!(
-                    "{d} interactive -> {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s)"
+                    "{d} interactive -> {sel} (est {secs}s > {sla}s; exec {exec}s, q/verify {qv}s)"
                 ),
                 "Exec is within SLA; reduce queue wait and gate verification latency before changing models".into(),
                 "spawn scorecard --json".into(),
@@ -515,7 +515,7 @@ fn append_sla_breach_diags(out: &mut Vec<Value>, rows: &[Value], cells: &[Value]
             (true, true, false) => (
                 "model_capability_or_speed",
                 format!(
-                    "{d} interactive chose {g} preset {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s) over {d} peers"
+                    "{d} interactive chose {g} preset {sel} (est {secs}s > {sla}s; exec {exec}s, q/verify {qv}s) over {d} peers"
                 ),
                 format!("Improve {d} peer CleanPass or reduce {sel} latency for interactive SLA"),
                 route_cmd,
@@ -523,7 +523,7 @@ fn append_sla_breach_diags(out: &mut Vec<Value>, rows: &[Value], cells: &[Value]
             (false, _, false) => (
                 "model_capability_or_speed",
                 format!(
-                    "{d} interactive -> {sel} (exec {exec}s + q/verify {qv}s = {secs}s > {sla}s)"
+                    "{d} interactive -> {sel} (est {secs}s > {sla}s; exec {exec}s, q/verify {qv}s)"
                 ),
                 "Restrict to async-only, switch harness, or disable preset".into(),
                 route_cmd,

@@ -369,7 +369,7 @@ fn sla_breach_blames_system_friction_when_exec_within_sla_and_gate_pushes_over()
         d["finding"]
             .as_str()
             .unwrap()
-            .contains("exec 259s + q/verify 193s")
+            .contains("exec 259s, q/verify 193s")
     );
 }
 

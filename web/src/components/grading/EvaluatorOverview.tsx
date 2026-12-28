@@ -155,9 +155,9 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             {subScores.map(([label, value, hint]) => (
               <div key={label} className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-3 py-2">
-                <div className="truncate text-micro text-muted-foreground" title={label}>{label}</div>
+                <div className="leading-snug text-micro text-muted-foreground" title={label}>{label}</div>
                 <div className="tnum font-mono text-title font-semibold text-foreground">{value}</div>
-                <div className="truncate text-micro text-faint-foreground" title={hint}>{hint}</div>
+                <div className="leading-snug text-micro text-faint-foreground" title={hint}>{hint}</div>
               </div>
             ))}
           </div>
@@ -178,14 +178,14 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                     {la.system_friction_24h !== null && <Badge tone={la.system_friction_24h === 0 ? "success" : "warning"}>{t(`基建摩擦近 24h: ${la.system_friction_24h} 次`, `Infra 24h: ${la.system_friction_24h}`)}</Badge>}
                   </div>
                 )}
-                <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                   {items.map(([key, display, n24]) => {
                     const isPrimary = la.primary_bottleneck === key;
                     const [zh, en] = BLAME_LABELS[key];
                     return (
-                      <div key={key} className={cx("flex min-w-0 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-micro", isPrimary ? "border-warning/60 bg-warning/5" : "border-surface-border bg-surface/50")}>
-                        <span className="min-w-0 truncate text-muted-foreground" title={t(zh, en)}>{t(zh, en)}</span>
-                        <span className="flex shrink-0 items-center gap-1.5 font-mono font-semibold text-foreground">
+                      <div key={key} className={cx("flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-md border px-2.5 py-1.5 text-micro", isPrimary ? "border-warning/60 bg-warning/5" : "border-surface-border bg-surface/50")}>
+                        <span className="min-w-0 text-muted-foreground" title={t(zh, en)}>{t(zh, en)}</span>
+                        <span className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono font-semibold text-foreground">
                           <span className="tnum">{display}</span>
                           {n24 !== null && <span className="font-normal text-faint-foreground">{`24h:${n24}`}</span>}
                           {isPrimary && <Badge tone="warning">{t("主瓶颈", "Top")}</Badge>}
@@ -355,7 +355,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                     <span>{cell.expected_secs ?? "—"}s{cell.sla_secs !== null ? ` (SLA ≤${cell.sla_secs}s)` : ""}</span>
                   </div>
                   {cell.exec_secs !== null && cell.queue_verify_secs !== null && (
-                    <div className="tnum text-micro text-faint-foreground">{t(`执行 ${cell.exec_secs}s + 队列/门禁 ${cell.queue_verify_secs}s = ${cell.expected_secs ?? "—"}s`, `exec ${cell.exec_secs}s + q/gate ${cell.queue_verify_secs}s = ${cell.expected_secs ?? "—"}s`)}</div>
+                    <div className="tnum text-micro text-faint-foreground">{t(`总预期 ${cell.expected_secs ?? "—"}s（执行 ${cell.exec_secs}s · 队列/门禁 ${cell.queue_verify_secs}s）`, `est ${cell.expected_secs ?? "—"}s (exec ${cell.exec_secs}s · q/gate ${cell.queue_verify_secs}s)`)}</div>
                   )}
                 </>
               ) : (
@@ -378,7 +378,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
           ) : (
             <ul className="divide-y divide-surface-border rounded-md border border-surface-border">
               {diagnostics.map((d) => (
-                <li key={d.id} className="flex flex-wrap items-start justify-between gap-3 px-3 py-2.5">
+                <li key={d.id} className="flex flex-col gap-2.5 px-3 py-2.5 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge tone={d.severity === "high" ? "danger" : d.severity === "medium" ? "warning" : "info"}>
@@ -390,19 +390,19 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                       {d.expected_score_gain !== null && d.expected_score_gain > 0 && (
                         <Badge tone="info">{`+${d.expected_score_gain} ${t("分", "pts")}`}</Badge>
                       )}
-                      <span className="font-mono text-label font-semibold text-foreground">{d.target}</span>
+                      <span className="min-w-0 break-words font-mono text-label font-semibold text-foreground">{d.target}</span>
                       <span className="text-micro text-faint-foreground">{d.category}</span>
                     </div>
                     <p className="text-caption text-foreground/90">{d.finding}</p>
                     <p className="min-w-0 break-words text-micro text-muted-foreground">
                       {d.recommended_action ? `${t("建议动作：", "Action: ")}${d.recommended_action} · ` : ""}
-                      <code className="font-mono break-all text-foreground/85 select-all">{d.rsi_command}</code>
+                      <code className="font-mono break-words text-foreground/85 select-all">{d.rsi_command}</code>
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => openMasterWithContext({ kind: "alert", id: d.id, severity: `${d.severity} · ${d.finding} -> ${d.rsi_command}` })}
-                    className={cx("inline-flex shrink-0 items-center gap-1 rounded-md border border-surface-border bg-surface px-2.5 py-1.5 text-micro font-medium text-foreground hover:bg-surface-hover", FOCUS_RING)}
+                    className={cx("inline-flex shrink-0 self-start items-center gap-1 rounded-md border border-surface-border bg-surface px-2.5 py-1.5 text-micro font-medium text-foreground hover:bg-surface-hover", FOCUS_RING)}
                   >
                     <MessageSquareText size={12} />
                     <span>{t("交给主控 RSI 升级", "Send to Master RSI")}</span>
