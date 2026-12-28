@@ -202,6 +202,7 @@ impl ReplayState {
             terminal_reason: None,
             assigned_seq: seq,
             assigned_at_ms: at_ms,
+            first_delivered_at_ms: None,
             delivered_at_ms: None,
             closed_seq: None,
             closed_at_ms: None,

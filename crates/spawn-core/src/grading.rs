@@ -816,12 +816,7 @@ impl AttemptFailureKind {
     ) -> Option<Self> {
         let parsed = GateVerdict::parse(verdict)?;
         if parsed == GateVerdict::Rejected
-            && (refusal_kind == Some("landing_infra")
-                || reason.is_some_and(|r| {
-                    let r = r.trim_start();
-                    r.starts_with("verify_chain refused")
-                        || r.starts_with("graft quarantine rejected")
-                }))
+            && crate::control::is_gate_infra_refusal(refusal_kind, reason, None)
         {
             return Some(Self::SystemFriction {
                 bucket: FrictionBucket::LeaseOrPatchCap {},

@@ -879,7 +879,7 @@ fn delivery_outcome_six_axes_conservation_and_activity_window() {
     assert_eq!(ov["cost"]["total_tokens"], 495 + 1500);
     assert!((ov["cost"]["total_usd"].as_f64().unwrap() - 0.8234).abs() < 1e-9);
     assert!((ov["cost"]["landed_usd"].as_f64().unwrap() - 0.3234).abs() < 1e-9);
-    assert_eq!((ov["cost"]["cancelled_sunk_usd"].as_f64(), ov["cost"]["in_flight_usd"].as_f64(), ov["cost"]["rework_tasks_usd"].as_f64()), (Some(0.5), Some(0.0), Some(0.5)));
+    assert_eq!((ov["cost"]["cancelled_sunk_usd"].as_f64(), ov["cost"]["in_flight_usd"].as_f64(), ov["cost"]["rework_tasks_usd"].as_f64()), (Some(0.5), Some(0.0), Some(0.0)));
     assert_eq!(ov["actors"], json!({"human": 3, "system": 1, "ambiguous": 1}));
     assert_eq!(ov["unclassified_events"], 3);
     assert_eq!((ov["events"]["unclassified"]["task.gated:mystery"].as_u64(), ov["events"]["unclassified"]["task.aborted"].as_u64(), ov["events"]["unclassified"]["task.over_budget"].as_u64()), (Some(1), Some(1), Some(1)));

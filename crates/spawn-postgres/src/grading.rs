@@ -66,8 +66,14 @@ with ev as (
         and e.recorded_at_ms >= $1 and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
         and (e.kind -> 'detail' -> 'record' ->> 'verdict') = v.verdict
         and (v.verdict <> 'rejected' or e.kind -> 'detail' -> 'record' ->> 'refusal_kind' = 'landing_infra'
-             or ltrim(coalesce(nullif(e.kind -> 'detail' -> 'record' ->> 'reason', ''), e.kind -> 'detail' -> 'record' ->> 'note', '')) like 'verify_chain refused%'
-             or ltrim(coalesce(nullif(e.kind -> 'detail' -> 'record' ->> 'reason', ''), e.kind -> 'detail' -> 'record' ->> 'note', '')) like 'graft quarantine rejected%')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'verify_chain refused')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'verify_chain: ')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'graft quarantine rejected')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'base does not build')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'verify_chain refused')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'verify_chain: ')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'graft quarantine rejected')
+             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'base does not build'))
       offset 0) e
   union all
   select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r

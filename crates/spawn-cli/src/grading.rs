@@ -602,7 +602,7 @@ fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
             eps.into_iter()
                 .map(|e| {
                     let timed_out = e.outcome == spawn_core::control::EpisodeOutcome::OverBudget;
-                    let start = e.delivered_at_ms.unwrap_or(e.assigned_at_ms);
+                    let start = e.first_delivered_at_ms().unwrap_or(e.assigned_at_ms);
                     let secs = e
                         .closed_at_ms
                         .map(|c| u64::try_from(c.saturating_sub(start).max(0)).unwrap_or(0) / 1000);

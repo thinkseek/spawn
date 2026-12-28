@@ -689,7 +689,7 @@ fn observed_outcome_from_episode(
 fn phase_timings_secs(ep: &TaskEpisode) -> (u64, u64, u64, u64) {
     let ms_diff =
         |end: i64, start: i64| u64::try_from(end.saturating_sub(start).max(0)).unwrap_or(0) / 1000;
-    let delivered = ep.delivered_at_ms.unwrap_or(ep.assigned_at_ms);
+    let delivered = ep.first_delivered_at_ms().unwrap_or(ep.assigned_at_ms);
     let first_reported = ep
         .stages
         .iter()

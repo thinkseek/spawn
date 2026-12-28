@@ -169,6 +169,7 @@ fn build_legacy_episode(
             .get("created_at_ms")
             .and_then(Value::as_i64)
             .unwrap_or(at_ms),
+        first_delivered_at_ms: delivered_at_ms,
         delivered_at_ms,
         closed_seq: closed_at.map(|c| c.seq),
         closed_at_ms: closed_at.map(|c| c.at_ms),
