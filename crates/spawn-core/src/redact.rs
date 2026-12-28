@@ -679,7 +679,7 @@ fn authority_host_start_at(bytes: &[u8], at: usize) -> Option<usize> {
             .is_some_and(|colon| {
                 !url_part[..colon].contains(&b'/')
                     && colon + 1 < last_at
-                    && !is_port(&url_part[colon + 1..last_at])
+                    && !is_path_delimited_port(&url_part[colon + 1..last_at])
             });
     userinfo_is_real.then_some(at + 3 + last_at + 1)
 }
@@ -1020,14 +1020,31 @@ fn auth_param_list_end(bytes: &[u8], mut end: usize, opening_quote: Option<u8>) 
     end
 }
 
+fn is_recognized_auth_scheme(token: &[u8]) -> bool {
+    const DIGIT_OR_HYPHEN_SCHEMES: &[&[u8]] = &[
+        b"oauth2",
+        b"aws4-hmac-sha256",
+        b"aws4",
+        b"scram-sha-256",
+        b"scram-sha-512",
+    ];
+    !token.is_empty()
+        && (token.iter().all(u8::is_ascii_alphabetic)
+            || DIGIT_OR_HYPHEN_SCHEMES
+                .iter()
+                .any(|s| token.eq_ignore_ascii_case(s)))
+}
+
 fn scheme_carrying_span(
     bytes: &[u8],
     mut start: usize,
     opening_quote: Option<u8>,
 ) -> (usize, usize) {
     let mut has_scheme = false;
-    let scheme_end = skip_while(bytes, start, |b| b.is_ascii_alphabetic());
-    if scheme_end > start {
+    let scheme_end = skip_while(bytes, start, |b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+    });
+    if scheme_end > start && is_recognized_auth_scheme(&bytes[start..scheme_end]) {
         let cred_start = skip_hspace(bytes, scheme_end);
         if cred_start > scheme_end
             && bytes
@@ -1080,7 +1097,7 @@ fn userinfo(text: &str, trace: Option<&mut Trace>) -> String {
             if let Some(last_at) = token.iter().rposition(|&b| b == b'@')
                 && let Some(colon) = token[..last_at].iter().position(|&b| b == b':')
                 && !token[..colon].contains(&b'/')
-                && !is_port(&token[colon + 1..last_at])
+                && !is_path_delimited_port(&token[colon + 1..last_at])
                 && let Some(span) = redact_span(bytes, start + colon + 1, start + last_at)
             {
                 return Ok(span);
@@ -1093,6 +1110,60 @@ fn userinfo(text: &str, trace: Option<&mut Trace>) -> String {
 fn is_port(after_colon: &[u8]) -> bool {
     let digits = skip_while(after_colon, 0, |b| b.is_ascii_digit());
     digits > 0 && after_colon.get(digits).is_none_or(|b| b"/?#".contains(b))
+}
+
+fn is_path_delimited_port(after_colon: &[u8]) -> bool {
+    let digits = skip_while(after_colon, 0, |b| b.is_ascii_digit());
+    digits > 0 && after_colon.get(digits).is_some_and(|b| b"/?#".contains(b))
+}
+
+fn open_quote_on_line(bytes: &[u8], line_start: usize, pos: usize) -> Option<u8> {
+    let mut i = line_start;
+    let mut open: Option<u8> = None;
+    while i < pos {
+        let b = bytes[i];
+        let is_apostrophe = b == b'\''
+            && i > line_start
+            && i + 1 < pos
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && bytes[i + 1].is_ascii_alphanumeric();
+        match open {
+            Some(b'"') => {
+                if b == b'\\' && i + 1 < pos {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    open = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' && !is_apostrophe {
+                    open = None;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if b == b'"' || (b == b'\'' && !is_apostrophe) {
+                    open = Some(b);
+                }
+            }
+        }
+        i += 1;
+    }
+    open
+}
+
+fn scan_double_quoted_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != b'"' && !matches!(bytes[end], b'\n' | b'\r') {
+        end += usize::from(
+            bytes[end] == b'\\'
+                && end + 1 < bytes.len()
+                && !matches!(bytes[end + 1], b'\n' | b'\r'),
+        ) + 1;
+    }
+    end.min(bytes.len())
 }
 
 fn secret_name(name: &[u8]) -> bool {
@@ -1118,11 +1189,8 @@ fn json_keys(text: &str, trace: Option<&mut Trace>) -> String {
                     let quote = skip_hspace(bytes, colon + 1);
                     if bytes.get(quote) == Some(&b'"') {
                         let value = quote + 1;
-                        let mut end = value;
-                        while end < bytes.len() && bytes[end] != b'"' {
-                            end += usize::from(bytes[end] == b'\\') + 1;
-                        }
-                        if let Some(span) = redact_span(bytes, value, end.min(bytes.len())) {
+                        let end = scan_double_quoted_end(bytes, value);
+                        if let Some(span) = redact_span(bytes, value, end) {
                             return Ok(span);
                         }
                     }
@@ -1144,25 +1212,85 @@ fn flags(text: &str, trace: Option<&mut Trace>) -> String {
             let flag_end = skip_while(bytes, at, |b| !b.is_ascii_whitespace() && b != b'=');
             let flag = &bytes[at..flag_end];
             let line = &lower[line_start..at];
+            let scan_arg = |raw: usize| -> Option<(usize, usize)> {
+                let first_q = bytes.get(raw).copied().filter(|b| b"\"'".contains(b));
+                let outer_quote = open_quote_on_line(bytes, line_start, raw);
+                let mut end = raw;
+                let mut first_end = None;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !b";&|)><".contains(&bytes[end])
+                {
+                    if let Some(&q @ (b'"' | b'\'')) = bytes.get(end).filter(|b| b"\"'".contains(b))
+                    {
+                        if outer_quote == Some(q)
+                            && (end > raw
+                                || bytes.get(raw + 1).is_none_or(|b| {
+                                    b.is_ascii_whitespace() || b",;})]".contains(b)
+                                }))
+                        {
+                            break;
+                        }
+                        let inner_start = end + 1;
+                        let inner_end = match q {
+                            b'"' => scan_double_quoted_end(bytes, inner_start),
+                            _ => skip_while(bytes, inner_start, |b| {
+                                b != q && !matches!(b, b'\n' | b'\r')
+                            }),
+                        };
+                        if end > raw && bytes.get(inner_end) != Some(&q) {
+                            break;
+                        }
+                        let close = inner_end + usize::from(bytes.get(inner_end) == Some(&q));
+                        if first_end.is_none() && end == raw {
+                            first_end = Some((inner_start, inner_end, close));
+                        }
+                        end = close;
+                    } else if bytes[end] == b'\\'
+                        && end + 1 < bytes.len()
+                        && !matches!(bytes[end + 1], b'\n' | b'\r')
+                    {
+                        end += 2;
+                    } else {
+                        end += 1;
+                    }
+                }
+                if first_q.is_some()
+                    && let Some((s, e, close)) = first_end
+                    && close == end
+                {
+                    return (e > s).then_some((s, e));
+                }
+                (end > raw).then_some((raw, end))
+            };
             let next = || -> Option<(usize, usize)> {
-                let raw = skip_while(bytes, flag_end, |b| b == b' ' || b == b'=');
-                let start = raw + usize::from(bytes.get(raw).is_some_and(|b| b"\"'".contains(b)));
-                let end = value_end(bytes, start, b"\"';&|");
-                (raw > flag_end && end > start).then_some((start, end))
+                let raw = if bytes.get(flag_end) == Some(&b'=') {
+                    flag_end + 1
+                } else {
+                    skip_while(bytes, flag_end, |b| b == b' ' || b == b'\t')
+                };
+                (raw > flag_end).then_some(())?;
+                scan_arg(raw)
             };
             let secret = match flag {
                 b"-u" | b"--user" => next().and_then(|(s, e)| {
                     let colon = bytes[s..e].iter().position(|&b| b == b':')?;
+                    if bytes[s + colon + 1..e]
+                        .iter()
+                        .any(|b| b == &b'"' || b == &b'\'')
+                    {
+                        return Some((s, e));
+                    }
                     (s + colon + 1 < e).then_some((s + colon + 1, e))
                 }),
                 b"--password" | b"--passwd" => next(),
                 b"-p" if line.trim_end().ends_with("sshpass") => next(),
-                _ if flag.len() > 2
+                _ if (flag.len() > 2 || (flag == b"-p" && bytes.get(flag_end) == Some(&b'=')))
                     && flag.starts_with(b"-p")
                     && !flag.starts_with(b"--")
                     && (line.contains("mysql") || line.contains("mariadb")) =>
                 {
-                    Some((at + 2, flag_end))
+                    scan_arg(at + 2)
                 }
                 _ => None,
             };
@@ -1184,7 +1312,8 @@ fn assignments(text: &str, trace: Option<&mut Trace>) -> String {
                 let quote = bytes.get(at + 1).copied().filter(|b| b"\"'".contains(b));
                 let start = at + 1 + usize::from(quote.is_some());
                 let end = match quote {
-                    Some(q) => skip_while(bytes, start, |b| b != q),
+                    Some(b'"') => scan_double_quoted_end(bytes, start),
+                    Some(q) => skip_while(bytes, start, |b| b != q && !matches!(b, b'\n' | b'\r')),
                     None => value_end(bytes, start, b"\"',;&"),
                 };
                 if let Some(span) = redact_span(bytes, start, end) {

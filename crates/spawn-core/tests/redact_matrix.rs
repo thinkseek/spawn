@@ -128,6 +128,119 @@ const TABLE: &[(&str, &str)] = &[
         "the build finished with 0 errors",
         "the build finished with 0 errors",
     ),
+    (
+        "https://user:123456@host/db",
+        "https://user:[redacted]@host/db",
+    ),
+    (
+        "https://host:8080/path/user@example.com",
+        "https://host:8080/path/user@example.com",
+    ),
+    (
+        "Authorization: OAuth2 tok_secret123",
+        "Authorization: OAuth2 [redacted]",
+    ),
+    (
+        "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCD/20261228",
+        "Authorization: AWS4-HMAC-SHA256 [redacted]",
+    ),
+    (
+        "Authorization: abc123 request_id=42",
+        "Authorization: [redacted] request_id=42",
+    ),
+    (
+        r#"--password "my secret pass" cmd"#,
+        r#"--password "[redacted]" cmd"#,
+    ),
+    (
+        r#"--password "a\"b c" cmd"#,
+        r#"--password "[redacted]" cmd"#,
+    ),
+    (
+        r#"--password "first"second cmd"#,
+        "--password [redacted] cmd",
+    ),
+    (
+        r#"-u "alice:p@ss word" cmd"#,
+        r#"-u "alice:[redacted]" cmd"#,
+    ),
+    (r#"-u "alice:one"two cmd"#, "-u [redacted] cmd"),
+    ("--password == next", "--password [redacted] next"),
+    ("mysql -uroot -pabc=def db", "mysql -uroot -p[redacted] db"),
+    ("mysql -uroot -p=secret db", "mysql -uroot -p[redacted] db"),
+    (
+        r#"mysql -uroot -pfirst"second" db"#,
+        "mysql -uroot -p[redacted] db",
+    ),
+    (
+        r#"mysql -uroot -p"my secret" db"#,
+        r#"mysql -uroot -p"[redacted]" db"#,
+    ),
+    (r#"PASSWORD="a\"b" next"#, r#"PASSWORD="[redacted]" next"#),
+    (
+        r#"{"cmd": "app --password hunter2", "ok": true}"#,
+        r#"{"cmd": "app --password [redacted]", "ok": true}"#,
+    ),
+    (
+        r#"{"cmd": "curl -u alice:secret", "ok": true}"#,
+        r#"{"cmd": "curl -u alice:[redacted]", "ok": true}"#,
+    ),
+    (
+        r#"CommandFinished { error: Some("app --password hunter2"), succeeded: false }"#,
+        r#"CommandFinished { error: Some("app --password [redacted]"), succeeded: false }"#,
+    ),
+    (
+        "error running 'app --password hunter2', retrying",
+        "error running 'app --password [redacted]', retrying",
+    ),
+    (
+        "error running 'mysql -uroot -psecret', retrying",
+        "error running 'mysql -uroot -p[redacted]', retrying",
+    ),
+    (
+        "postgres://user:secret@cookie:5432",
+        "postgres://user:[redacted]@cookie:5432",
+    ),
+    (
+        "https://u:p@x-api-key:8443",
+        "https://u:[redacted]@x-api-key:8443",
+    ),
+    (
+        r#"curl -H "User-Agent: Alice's Bot" -u 'alice:secret' https://api"#,
+        r#"curl -H "User-Agent: Alice's Bot" -u 'alice:[redacted]' https://api"#,
+    ),
+    (
+        "don't run app --password 'hunter2'",
+        "don't run app --password '[redacted]'",
+    ),
+    (
+        "can't connect: mysql -uroot -p'secret' db",
+        "can't connect: mysql -uroot -p'[redacted]' db",
+    ),
+    (
+        r#"{"msg": "user's login failed", "cmd": "app --password 'hunter2'"}"#,
+        r#"{"msg": "user's login failed", "cmd": "app --password '[redacted]'"}"#,
+    ),
+    (
+        "it's failing: sshpass -p 's3cr3t' ssh host",
+        "it's failing: sshpass -p '[redacted]' ssh host",
+    ),
+    (
+        r#"echo '5" display' && app --password "hunter2""#,
+        r#"echo '5" display' && app --password "[redacted]""#,
+    ),
+    (
+        "error running 'can't run app --password hunter2', next 'retry'",
+        "error running 'can't run app --password [redacted]', next 'retry'",
+    ),
+    (
+        "users' login: app --password 'hunter2'",
+        "users' login: app --password '[redacted]'",
+    ),
+    (
+        r#"{"cmd": "app --password ", "ok": true}"#,
+        r#"{"cmd": "app --password ", "ok": true}"#,
+    ),
     ("", ""),
 ];
 
