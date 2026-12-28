@@ -157,6 +157,16 @@ mod herdr_global_observe_only {
         std::thread::JoinHandle<()>,
     );
 
+    fn socket_scratch() -> Scratch {
+        let base = std::env::temp_dir();
+        let probe = base.join("ho-1234567-0/hc.sock");
+        if probe.to_string_lossy().len() <= 100 {
+            Scratch::new_in(&base, "ho")
+        } else {
+            Scratch::new_in(Path::new("/tmp"), "ho")
+        }
+    }
+
     fn mock_observe_only_socket(dir: &Path) -> MockSocket {
         let sock = dir.join("hc.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -207,7 +217,7 @@ mod herdr_global_observe_only {
 
     #[test]
     fn execute_rejects_mutating_actions_on_observe_only_terminal() {
-        let scratch = Scratch::new("herdr-obs");
+        let scratch = socket_scratch();
         let (sock, methods, stop, handle) = mock_observe_only_socket(scratch.path());
         let client = HerdrGlobalClient::at_socket(sock);
         let keys = KeyChordSequence::single(KeyChord::parse("enter").unwrap());
