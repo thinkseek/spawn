@@ -136,13 +136,12 @@ impl CronExpr {
         if until_ms <= after_ms {
             return Vec::new();
         }
-        let start_local = tz.utc_ms_to_local(after_ms - 86_400 * MS_PER_SEC);
-        let end_local = tz.utc_ms_to_local(until_ms + 86_400 * MS_PER_SEC);
+        let start_local = tz.utc_ms_to_local(after_ms.saturating_sub(86_400 * MS_PER_SEC));
+        let end_local = tz.utc_ms_to_local(until_ms.saturating_add(86_400 * MS_PER_SEC));
         let start_day = days_from_civil(start_local.year, start_local.month, start_local.day);
         let end_day = days_from_civil(end_local.year, end_local.month, end_local.day);
-        let clamped_start = start_day.max(end_day - 400);
         let mut out = Vec::new();
-        for z in clamped_start..=end_day {
+        for z in start_day..=end_day {
             let (year, month, day) = super::tz::civil_from_days(z);
             if !self.matches_date(year, month, day) {
                 continue;
@@ -257,7 +256,9 @@ pub fn evaluate_interval(
     let first_k = if effective_after < anchor_ms {
         0
     } else {
-        (effective_after - anchor_ms).div_euclid(step_ms) + 1
+        (effective_after.saturating_sub(anchor_ms))
+            .div_euclid(step_ms)
+            .saturating_add(1)
     };
     if now_ms <= effective_after {
         return Ok(SlotEvaluation {
@@ -267,7 +268,7 @@ pub fn evaluate_interval(
             next_due_ms: Some(anchor_ms.saturating_add(first_k.saturating_mul(step_ms))),
         });
     }
-    let last_k = (now_ms - anchor_ms).div_euclid(step_ms);
+    let last_k = (now_ms.saturating_sub(anchor_ms)).div_euclid(step_ms);
     let mut due = Vec::new();
     if last_k >= first_k {
         let start_k = first_k.max(last_k.saturating_sub(1023));
@@ -281,7 +282,7 @@ pub fn evaluate_interval(
             });
         }
     }
-    let next_due = anchor_ms.saturating_add((last_k + 1).saturating_mul(step_ms));
+    let next_due = anchor_ms.saturating_add(last_k.saturating_add(1).saturating_mul(step_ms));
     let effective_grace = on_time_grace_ms.min((step_ms / 2).max(1));
     Ok(apply_misfire(
         due,
@@ -403,3 +404,7 @@ fn parse_field(field: &str, min: u8, max: u8, normalize_dow: bool) -> Result<Vec
     }
     Ok(values)
 }
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod tests;

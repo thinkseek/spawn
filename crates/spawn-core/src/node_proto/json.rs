@@ -295,8 +295,9 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for OrderedMap<V> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
                 let mut entries: Vec<(String, V)> = Vec::new();
+                let mut seen = HashSet::new();
                 while let Some((key, value)) = access.next_entry::<String, V>()? {
-                    if entries.iter().any(|(name, _)| *name == key) {
+                    if !seen.insert(key.clone()) {
                         return Err(serde::de::Error::custom("duplicate key"));
                     }
                     entries.push((key, value));
@@ -307,3 +308,7 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for OrderedMap<V> {
         deserializer.deserialize_map(Entries(PhantomData))
     }
 }
+
+#[cfg(test)]
+#[path = "json_tests.rs"]
+mod tests;

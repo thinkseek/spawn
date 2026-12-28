@@ -1,5 +1,6 @@
 //! Agent drivers: what the Bridge needs to know about one engine (issue
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bridge::{
@@ -232,7 +233,8 @@ pub struct LineFacts {
 }
 
 /// A pending agy tool call that asks to cancel or kill background work,
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PendingCancel {
     /// `manage_task` killing, cancelling, or stopping a specific task id.
     Task {
@@ -1301,7 +1303,7 @@ pub(crate) fn driver_scan_dir(home: &EngineHome, subdir: &str) -> Option<String>
 
 pub(crate) fn reported_plain_session(line: &str, needles: &[&str]) -> Option<String> {
     let plain = strip_ansi(line);
-    let lower = plain.to_lowercase();
+    let lower = plain.to_ascii_lowercase();
     for needle in needles {
         if let Some(at) = lower.find(needle)
             && let Some(token) = plain[at + needle.len()..].split_whitespace().next()
@@ -1531,3 +1533,7 @@ pub(crate) fn find_footer_prompt<'a>(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "driver_tests.rs"]
+mod tests;

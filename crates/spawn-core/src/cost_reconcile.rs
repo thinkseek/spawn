@@ -379,12 +379,24 @@ pub fn parse_bill_json(
             }
             items
                 .into_iter()
-                .map(|mut item| {
+                .enumerate()
+                .map(|(idx, mut item)| {
                     if let serde_json::Value::Object(ref mut obj) = item {
                         if !obj.contains_key("ingested_at_ms") {
                             obj.insert(
                                 "ingested_at_ms".into(),
                                 serde_json::json!(default_ingested_at_ms),
+                            );
+                        }
+                        let blank_key = match obj.get("line_key") {
+                            None => true,
+                            Some(serde_json::Value::String(text)) => text.trim().is_empty(),
+                            Some(_) => false,
+                        };
+                        if blank_key {
+                            obj.insert(
+                                "line_key".into(),
+                                serde_json::Value::String(format!("line-{}", idx + 1)),
                             );
                         }
                         stringify_numeric(obj, "amount");
@@ -645,3 +657,7 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, ReconcileError> {
     }
     Ok(rows)
 }
+
+#[cfg(test)]
+#[path = "cost_reconcile_tests.rs"]
+mod tests;

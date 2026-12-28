@@ -1733,23 +1733,25 @@ pub fn slice_events_after_key(
     after_key: Option<&str>,
     limit: usize,
 ) -> (Vec<FusedAgentEvent>, Option<String>, bool, bool) {
-    let (mut durable, transient): (Vec<FusedAgentEvent>, Vec<FusedAgentEvent>) =
-        events.into_iter().partition(is_cursor_anchor_event);
-    let latest_key = durable.last().map(|ev| ev.canonical_key.clone());
+    let latest_key = events
+        .iter()
+        .rev()
+        .find(|ev| is_cursor_anchor_event(ev))
+        .map(|ev| ev.canonical_key.clone());
     let effective_limit = limit.max(1);
     let mut cursor_reset = false;
     let mut out = if let Some(cursor) = after_key.filter(|k| !k.is_empty()) {
-        if let Some(pos) = durable.iter().rposition(|ev| ev.canonical_key == cursor) {
-            durable.drain(..=pos);
-            durable
+        if let Some(pos) = events
+            .iter()
+            .rposition(|ev| is_cursor_anchor_event(ev) && ev.canonical_key == cursor)
+        {
+            events[pos + 1..].to_vec()
         } else {
             cursor_reset = true;
-            durable.extend(transient);
-            durable
+            events
         }
     } else {
-        durable.extend(transient);
-        durable
+        events
     };
     let truncated = out.len() > effective_limit;
     if truncated {
@@ -2001,3 +2003,7 @@ pub fn summarize_agent_observability(input: &SummaryInput<'_>) -> AgentObservabi
         last_error: acc.last_error,
     }
 }
+
+#[cfg(test)]
+#[path = "agent_events_tests.rs"]
+mod tests;

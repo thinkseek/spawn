@@ -15,7 +15,7 @@ use crate::port::{READ_LIMIT, StoreError, TerminalError};
 pub(super) struct ParsedLine {
     pub(super) start: usize,
     pub(super) facts: LineFacts,
-    pub(super) cursor_after: Option<LineCursor>,
+    pub(super) cursor_before: LineCursor,
 }
 
 pub(super) struct ParsedFollowed {
@@ -46,6 +46,14 @@ pub(super) fn chunk_has_unseen_turn_stop(
     })
 }
 
+fn pending_line_len(tail: &[u8], bytes: &[u8]) -> usize {
+    let retained = tail
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(tail, |at| &tail[at + 1..]);
+    retained.len().saturating_add(bytes.len())
+}
+
 impl Bridge {
     fn parse_followed_slice(
         driver: &dyn AgentDriver,
@@ -59,15 +67,12 @@ impl Bridge {
             let start = read;
             read += raw_line.len() + 1;
             let text = String::from_utf8_lossy(raw_line);
+            let cursor_before = probe.clone();
             let facts = driver.read_line(&text, &mut probe);
-            let ends_turn = facts
-                .events
-                .iter()
-                .any(|event| event.kind.checkpoint_reason() == Some(CheckpointReason::TurnStopped));
             lines.push(ParsedLine {
                 start,
                 facts,
-                cursor_after: ends_turn.then(|| probe.clone()),
+                cursor_before,
             });
         }
         ParsedFollowed {
@@ -111,13 +116,9 @@ impl Bridge {
         for ParsedLine {
             start,
             facts,
-            cursor_after,
-            ..
+            cursor_before,
         } in lines
         {
-            if let Some(cursor) = cursor_after {
-                active.follow.cursor = cursor;
-            }
             let events = facts.events;
             let has_turn_stop = events
                 .iter()
@@ -147,6 +148,7 @@ impl Bridge {
                     precommit,
                     report,
                 )? {
+                    active.follow.cursor = cursor_before;
                     active.follow.advance(&bytes[..start]);
                     return Ok(false);
                 }
@@ -254,7 +256,7 @@ impl Bridge {
                 active.follow.watch.clear_dirty();
                 return Ok(());
             }
-            if bytes.len() >= limit {
+            if pending_line_len(&active.follow.tail, &bytes) >= READ_LIMIT {
                 active.follow.advance(&bytes);
                 active.follow.watch.clear_dirty();
                 report.warnings.push(format!(
@@ -352,3 +354,7 @@ impl Bridge {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "output_tests.rs"]
+mod tests;

@@ -215,7 +215,6 @@ pub use mission_records::{
     ObjectiveSolvedRecord, ObjectiveVerifiedRecord, ResidentNamedRecord, ResidentProposedRecord,
 };
 pub use record::{CompatControlRecord, ControlRecord};
-pub use record_wire::control_kind_set;
 pub use replay::replay_task_episodes;
 pub use replay_checkpoint::ReplayCheckpointError;
 pub use replay_state::ReplayState;

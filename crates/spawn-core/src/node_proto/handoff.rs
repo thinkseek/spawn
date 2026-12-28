@@ -416,6 +416,57 @@ fn validate_handoff_text_and_digests(handoff: &CrossModelHandoff) -> Result<(), 
     for (idx, c) in handoff.constraints.iter().enumerate() {
         check_clean(format!("constraints[{idx}]"), c)?;
     }
+    for (idx, item) in handoff.progress.completed_items.iter().enumerate() {
+        check_clean(format!("progress.completed_items[{idx}]"), item)?;
+    }
+    for (idx, item) in handoff.progress.pending_items.iter().enumerate() {
+        check_clean(format!("progress.pending_items[{idx}]"), item)?;
+    }
+    for (idx, ev) in handoff.evidence.iter().enumerate() {
+        match ev {
+            HandoffEvidence::Blob { path, .. } => {
+                check_clean(format!("evidence[{idx}].path"), path)?;
+            }
+            HandoffEvidence::Test { name, .. } => {
+                check_clean(format!("evidence[{idx}].name"), name)?;
+            }
+            HandoffEvidence::Check { name, summary, .. } => {
+                check_clean(format!("evidence[{idx}].name"), name)?;
+                check_clean(format!("evidence[{idx}].summary"), summary)?;
+            }
+        }
+    }
+    if let Some(mission_id) = &handoff.attribution.mission_id {
+        check_clean("attribution.mission_id".to_string(), mission_id)?;
+    }
+    for (field, text) in [
+        (
+            "attribution.lineage_root_job_id",
+            &handoff.attribution.lineage_root_job_id,
+        ),
+        (
+            "attribution.predecessor_job_id",
+            &handoff.attribution.predecessor_job_id,
+        ),
+        (
+            "attribution.source_engine",
+            &handoff.attribution.source_engine,
+        ),
+        (
+            "attribution.source_model",
+            &handoff.attribution.source_model,
+        ),
+        (
+            "attribution.target_engine",
+            &handoff.attribution.target_engine,
+        ),
+        (
+            "attribution.target_model",
+            &handoff.attribution.target_model,
+        ),
+    ] {
+        check_clean(field.to_string(), text)?;
+    }
     let check_digest = |field: String, digest: &str| {
         cas_sync::check_sha256_digest(digest)
             .map_err(|_| HandoffRefusal::InvalidCheckpointDigest { field })
@@ -767,3 +818,7 @@ fn assess_unconfirmed_sync(
         confirmed_only_guarantee: true,
     }
 }
+
+#[cfg(test)]
+#[path = "handoff_tests.rs"]
+mod tests;

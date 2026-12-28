@@ -1021,25 +1021,45 @@ impl Beat {
     /// Serialize to JSON bytes, progressively trimming optional telemetry to fit 4 KB.
     pub fn to_bytes(&self) -> Result<Vec<u8>, Error> {
         let cap = Limit::Beat.bytes();
-        let bytes = json::to_vec(self);
-        if bytes.len() <= cap {
+        let try_fit = |beat: &Beat| -> Option<Vec<u8>> {
+            let bytes = json::to_vec(beat);
+            (bytes.len() <= cap).then_some(bytes)
+        };
+        if let Some(bytes) = try_fit(self) {
             return Ok(bytes);
         }
         let mut lean = self.clone();
         for l in &mut lean.leases {
             (l.phase, l.elapsed_s) = (None, None);
         }
-        let bytes = json::to_vec(&lean);
-        if bytes.len() <= cap {
+        if let Some(bytes) = try_fit(&lean) {
+            return Ok(bytes);
+        }
+        if let Some(guardian) = lean.guardian.as_mut() {
+            guardian.screen_preview = None;
+        }
+        if let Some(bytes) = try_fit(&lean) {
+            return Ok(bytes);
+        }
+        if let Some(guardian) = lean.guardian.as_mut() {
+            guardian.candidates.clear();
+        }
+        if let Some(bytes) = try_fit(&lean) {
             return Ok(bytes);
         }
         lean.disks.clear();
         lean.root_disk_misuse = None;
-        let bytes = json::to_vec(&lean);
-        let size = bytes.len();
-        (size <= cap).then_some(bytes).ok_or(Error::TooLarge {
+        lean.local_quotas.clear();
+        if let Some(bytes) = try_fit(&lean) {
+            return Ok(bytes);
+        }
+        if let Some(guardian) = lean.guardian.as_mut() {
+            guardian.activity = None;
+            guardian.last_error = None;
+        }
+        try_fit(&lean).ok_or_else(|| Error::TooLarge {
             limit: Limit::Beat,
-            size,
+            size: json::to_vec(&lean).len(),
         })
     }
 }
@@ -1125,3 +1145,7 @@ impl Ack {
         json::to_vec(self)
     }
 }
+
+#[cfg(test)]
+#[path = "heartbeat_tests.rs"]
+mod tests;

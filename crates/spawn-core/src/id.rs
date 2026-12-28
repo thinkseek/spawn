@@ -171,7 +171,15 @@ impl ExecutionId {
 impl TerminalName {
     /// Terminal that hosts one execution.
     pub fn for_execution(execution: &ExecutionId) -> Self {
-        Self(format!("spawn-{}", execution.as_str()))
+        const PREFIX: &str = "spawn-";
+        let execution = execution.as_str();
+        let max_body = MAX_LABEL_BYTES - PREFIX.len();
+        let body = if execution.len() > max_body {
+            &execution[..max_body]
+        } else {
+            execution
+        };
+        Self(format!("{PREFIX}{body}"))
     }
 }
 
@@ -195,3 +203,7 @@ impl WorkspaceId {
             .map_or(self.0.as_str(), |(_, path)| path)
     }
 }
+
+#[cfg(test)]
+#[path = "id_tests.rs"]
+mod tests;

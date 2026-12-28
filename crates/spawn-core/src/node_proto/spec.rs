@@ -41,14 +41,6 @@ impl Holds {
         ]
     }
 
-    /// `requires <@ holds`: every key `requires` names, `self` holds at
-    pub fn satisfies(&self, requires: &Self) -> bool {
-        self.pairs()
-            .into_iter()
-            .zip(requires.pairs())
-            .all(|((_, held), (_, wanted))| wanted.is_none() || held == wanted)
-    }
-
     /// True when no hold key is set.
     pub fn is_empty(&self) -> bool {
         self.pairs().iter().all(|(_, value)| value.is_none())

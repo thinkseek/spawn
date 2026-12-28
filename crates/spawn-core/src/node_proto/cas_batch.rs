@@ -356,6 +356,7 @@ impl BatchGetEncoder {
 
 /// Decodes a `batch-get` response (client parity and tests), validating the
 pub fn decode_batch_get_response(body: &[u8]) -> Result<Vec<CasBatchGetRecord>, Error> {
+    let mut payload_sum = 0usize;
     decode_scb1(
         body,
         |count| {
@@ -372,6 +373,15 @@ pub fn decode_batch_get_response(body: &[u8]) -> Result<Vec<CasBatchGetRecord>, 
             ) || (status != CAS_BATCH_STATUS_FOUND && !payload.is_empty())
             {
                 return Err(Error::Target);
+            }
+            if payload.len() > CAS_MAX_OBJECT_BYTES {
+                return Err(Error::Body("cas_batch_get entry payload over 4 MiB"));
+            }
+            payload_sum = payload_sum
+                .checked_add(payload.len())
+                .ok_or(Error::Body("cas_batch_get payload length overflow"))?;
+            if payload_sum > CAS_BATCH_MAX_PAYLOAD_BYTES {
+                return Err(Error::Body("cas_batch_get payload sum over 16 MiB"));
             }
             Ok(CasBatchGetRecord {
                 digest,
@@ -396,3 +406,7 @@ pub struct CasBatchPutResponse {
     /// Gateway Unix millisecond response timestamp.
     pub server_time_ms: u64,
 }
+
+#[cfg(test)]
+#[path = "cas_batch_tests.rs"]
+mod tests;

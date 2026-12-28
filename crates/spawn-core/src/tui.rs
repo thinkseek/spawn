@@ -23,17 +23,6 @@ pub const SPAWN_WORKSPACE_LABEL: &str = "spawn_workspace";
 /// Label key holding the remote `spawn_remote_jobs.job_id` set by `spawn-node`
 pub const SPAWN_JOB_ID_LABEL: &str = "spawn_job_id";
 
-/// Reserved label prefix protecting Spawn-managed terminal ownership metadata.
-pub const SPAWN_RESERVED_LABEL_PREFIX: &str = "spawn_";
-
-/// Returns `true` if `key` is reserved for Spawn-managed Herdr ownership/metadata
-pub fn is_reserved_spawn_label(key: &str) -> bool {
-    key.trim()
-        .as_bytes()
-        .get(..SPAWN_RESERVED_LABEL_PREFIX.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SPAWN_RESERVED_LABEL_PREFIX.as_bytes()))
-}
-
 /// Modifier bits carried by a [`KeyChord`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct KeyModifiers(u8);
@@ -563,16 +552,6 @@ impl TerminalAddress {
             let _ = first;
         }
         Ok(Self(raw.to_string()))
-    }
-
-    /// Constructs a validated federated `<machine>/<terminal>` address from single-segment inputs.
-    pub fn federated(machine: &str, terminal: &str) -> Result<Self, String> {
-        if machine.contains('/') || terminal.contains('/') {
-            return Err(format!(
-                "invalid federated terminal segments ({machine:?}, {terminal:?})"
-            ));
-        }
-        Self::parse(&format!("{machine}/{terminal}"))
     }
 
     /// Full validated address string (`"t1"` or `"n252/t1"`).
