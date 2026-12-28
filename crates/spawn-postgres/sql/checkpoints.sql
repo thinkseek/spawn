@@ -62,6 +62,8 @@ begin
             using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
+    perform pg_advisory_xact_lock(1399957360);
 
     if p_task_id is null or p_task_id <= 0
        or p_action is null

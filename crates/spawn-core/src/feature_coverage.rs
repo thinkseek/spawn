@@ -1054,19 +1054,6 @@ pub fn match_exclusion<'a>(policy: &'a BoundaryPolicy, path: &str) -> Option<&'a
         .find(|rule| glob_matches(&rule.pattern, trimmed))
 }
 
-/// Return the first explicit whole-subtree directory [`ExclusionRule`]
-pub fn match_directory_exclusion<'a>(
-    policy: &'a BoundaryPolicy,
-    dir_rel: &str,
-) -> Option<&'a ExclusionRule> {
-    let trimmed = dir_rel.trim_end_matches('/');
-    let probe = format!("{trimmed}/__probe__");
-    policy.exclusions.iter().find(|rule| {
-        rule.pattern.ends_with("/**")
-            && (glob_matches(&rule.pattern, trimmed) || glob_matches(&rule.pattern, &probe))
-    })
-}
-
 struct Segments<'a> {
     stack: [&'a str; 32],
     len: usize,
@@ -1115,14 +1102,27 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    match (pat.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..]))
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < path.len() {
+        if pi < pat.len() && pat[pi] == "**" {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if pi < pat.len() && segment_matches(pat[pi], path[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, ti));
+        } else {
+            return false;
         }
-        (None, Some(_)) | (Some(_), None) => false,
-        (Some(p), Some(s)) => segment_matches(p, s) && match_segments(&pat[1..], &path[1..]),
     }
+    while pi < pat.len() && pat[pi] == "**" {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 fn wildcard_match<T: PartialEq>(p: &[T], t: &[T], star: &T, qmark: &T) -> bool {

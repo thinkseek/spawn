@@ -619,6 +619,7 @@ impl TruthE2eEnv {
                 contract: held.digest,
                 handoff: hdig,
                 producer: Text::new(self.task_agent_id(tid)).unwrap(),
+                producer_model: bundle.links.as_slice()[0].producer_model.clone(),
                 result: BaseRef {
                     commit: CommitId::new(rsha).unwrap(),
                     snapshot: rsnap,

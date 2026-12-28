@@ -236,6 +236,7 @@ impl ContractedHarness {
                 contract: contract_digest,
                 handoff: handoff_digest,
                 producer: Text::new(producer).unwrap(),
+                producer_model: None,
                 result: BaseRef {
                     commit: CommitId::new(cand_sha).unwrap(),
                     snapshot: cand_snap.id.parse().unwrap(),

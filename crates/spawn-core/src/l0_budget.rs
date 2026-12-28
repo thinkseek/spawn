@@ -28,9 +28,7 @@ pub fn usable_tmpfs_mb(grant_mb: i64, headroom_mb: i64) -> i64 {
 #[must_use]
 pub fn grant_for_usable_mb(usable_mb: i64, headroom_mb: i64) -> i64 {
     let h = headroom_mb.max(0);
-    if let (Ok(u), Ok(h32)) = (i32::try_from(usable_mb), i32::try_from(h))
-        && (h32 == 0 || u <= h32 || u <= i32::MAX - h32)
-    {
+    if let (Ok(u), Ok(h32)) = (i32::try_from(usable_mb), i32::try_from(h)) {
         return i64::from(cairn_verified::spawn_l0_budget_grant_for_usable_mb(u, h32));
     }
     if h == 0 || usable_mb <= h {
@@ -97,9 +95,7 @@ pub fn adaptive_gate_grant_mb(max_peak_mb: i64, max_overflow_req_mb: i64, headro
 pub fn resolve_l0_budget(cost_mb: Option<i64>, cap_mb: i64) -> L0Budget {
     let has_cost = cost_mb.is_some_and(|v| v > 0);
     let c_val = cost_mb.unwrap_or(0);
-    if let (Ok(c32), Ok(cap32)) = (i32::try_from(c_val), i32::try_from(cap_mb))
-        && (has_cost || cap32 <= i32::MAX - 4_096)
-    {
+    if let (Ok(c32), Ok(cap32)) = (i32::try_from(c_val), i32::try_from(cap_mb)) {
         let out = cairn_verified::spawn_l0_budget_resolve_l0_budget(has_cost, c32, cap32);
         return L0Budget {
             charge_mb: i64::from(out.charge_mb),

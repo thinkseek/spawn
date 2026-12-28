@@ -7426,11 +7426,19 @@ fn sign_gate_attestation(
     };
     let evidence_digest =
         spawn_postgres::evidence_record_digest("task.gated", record_value).se()?;
+    let producer_model = ctx
+        .producer_model
+        .as_deref()
+        .map(|raw| {
+            Text::new(raw).map_err(|e| format!("task {task_id} producer model {raw:?}: {e}"))
+        })
+        .transpose()?;
     let statement = AttestationStatement {
         contract: ctx.held.digest,
         handoff: ctx.handoff_digest,
         producer: Text::new(&ctx.producer)
             .map_err(|e| format!("task {task_id} producer {:?}: {e}", ctx.producer))?,
+        producer_model,
         result,
         result_merge,
         acceptance: ctx.held.contract.acceptance.clone(),

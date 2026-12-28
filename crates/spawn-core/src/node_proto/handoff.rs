@@ -402,10 +402,36 @@ fn validate_target_auth_and_boundary(
     Ok(())
 }
 
+fn validate_handoff_boundary_fields(handoff: &CrossModelHandoff) -> Result<(), HandoffRefusal> {
+    let check_clean = |field: String, text: &str| {
+        (redact(text) == text)
+            .then_some(())
+            .ok_or(HandoffRefusal::CredentialLeakDetected { field })
+    };
+    check_clean(
+        "data_boundary.cell_id".to_string(),
+        &handoff.data_boundary.cell_id,
+    )?;
+    check_clean(
+        "data_boundary.project".to_string(),
+        &handoff.data_boundary.project,
+    )?;
+    for (idx, label) in handoff.data_boundary.required_labels.iter().enumerate() {
+        check_clean(format!("data_boundary.required_labels[{idx}]"), label)?;
+    }
+    if let NativeSessionDisposition::CompatibleSameHostResume { session_id } =
+        &handoff.native_session
+    {
+        check_clean("native_session.session_id".to_string(), session_id)?;
+    }
+    Ok(())
+}
+
 fn validate_handoff_text_and_digests(handoff: &CrossModelHandoff) -> Result<(), HandoffRefusal> {
     if handoff.goal.trim().is_empty() {
         return Err(HandoffRefusal::MissingGoal {});
     }
+    validate_handoff_boundary_fields(handoff)?;
     let check_clean = |field: String, text: &str| {
         (redact(text) == text)
             .then_some(())

@@ -671,6 +671,11 @@ pub(super) fn sign_review_attestation(
     let evidence_digest = spawn_postgres::evidence_record_digest("task.reviewed", &pre_sig).se()?;
     let producer = Text::new(&ctx.producer)
         .map_err(|e| format!("producer identity {:?}: {e}", ctx.producer))?;
+    let producer_model = ctx
+        .producer_model
+        .as_deref()
+        .map(|raw| Text::new(raw).map_err(|e| format!("producer model {raw:?}: {e}")))
+        .transpose()?;
     let reviewer_text =
         Text::new(reviewer).map_err(|e| format!("reviewer identity {reviewer:?}: {e}"))?;
     let handoff_ref = BaseRef {
@@ -682,6 +687,7 @@ pub(super) fn sign_review_attestation(
             contract: ctx.held.digest,
             handoff: ctx.handoff_digest,
             producer,
+            producer_model,
             handoff_ref,
             acceptance: acceptance.clone(),
             reviewer: reviewer_text,
@@ -699,6 +705,7 @@ pub(super) fn sign_review_attestation(
             contract: ctx.held.digest,
             handoff: ctx.handoff_digest,
             producer,
+            producer_model,
             result: handoff_ref,
             result_merge,
             acceptance: acceptance.clone(),

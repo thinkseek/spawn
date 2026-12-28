@@ -736,6 +736,74 @@ fn is_zero_cash_rejects_unpriced_and_accepts_zero_opp_sub() {
 }
 
 #[test]
+fn unpriced_hybrid_overflow_is_not_treated_as_zero_cash_hq_unlimited() {
+    let emp = stats_from_obs(
+        "p",
+        TaskDifficulty::L2,
+        &[(PeerOutcome::FirstPass {}, 60); 10],
+    );
+    let cand = |id: &str, billing: BillingSpec| {
+        with_evidence(
+            sample_candidate(
+                sample_preset(id, "claude", id, SkillGrade::L2),
+                "n252",
+                vec![id],
+            ),
+            billing,
+            emp,
+        )
+    };
+    let paid = cand(
+        "paid",
+        BillingSpec::PayPerUse {
+            per_pass_cash_micro_usd: Some(500_000),
+        },
+    );
+    let hybrid = cand(
+        "hybrid-unpriced",
+        BillingSpec::HybridOverflow {
+            pool_id: "pool-u".into(),
+            unit_cost_units: 1,
+            base_opportunity_micro_usd: 0,
+            overflow_per_pass_cash_micro_usd: None,
+        },
+    );
+    let zero_sub = cand(
+        "zero-sub",
+        BillingSpec::Subscription {
+            pool_id: "included:zero-sub".into(),
+            unit_cost_units: 1,
+            base_opportunity_micro_usd: 0,
+        },
+    );
+    let req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Async,
+        budget: BudgetConstraint {
+            paid_mode: PaidMode::AllowPaidUnbounded {},
+            max_incremental_cash_micro_usd: None,
+        },
+        ..ResourceRoutingRequest::default()
+    };
+    let pool_map = BTreeMap::new();
+    let mut with_hybrid = vec![
+        evaluate_candidate(&req, &hybrid, &pool_map, SkillGrade::L2, 1_000).expect("eligible"),
+        evaluate_candidate(&req, &paid, &pool_map, SkillGrade::L2, 1_000).expect("eligible"),
+    ];
+    super::effect_scoring::apply_global_effect_loss(&req, TaskDifficulty::L2, &mut with_hybrid);
+    let mut with_sub = vec![
+        evaluate_candidate(&req, &zero_sub, &pool_map, SkillGrade::L2, 1_000).expect("eligible"),
+        evaluate_candidate(&req, &paid, &pool_map, SkillGrade::L2, 1_000).expect("eligible"),
+    ];
+    super::effect_scoring::apply_global_effect_loss(&req, TaskDifficulty::L2, &mut with_sub);
+    assert_eq!(
+        with_sub[1].estimate.cost.effect_loss - with_hybrid[1].estimate.cost.effect_loss,
+        350_000
+    );
+}
+
+#[test]
 fn peer_evidence_accumulator_matches_batch_aggregation() {
     let obs = vec![
         PeerTaskObservation {
