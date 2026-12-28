@@ -61,7 +61,7 @@ pub struct AgentHandoffs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextRecord {
     /// Task contract (`task.contracted`).
-    Contract(TaskContract),
+    Contract(Box<TaskContract>),
     /// Decision (`decision.recorded`).
     Decision(DecisionRecord),
     /// Sealed handoff (`task.reported`).
@@ -606,7 +606,7 @@ impl PostgresStore {
                 let kind: String = row.get(0);
                 let body: Value = row.get(1);
                 if kind == "contract" {
-                    ContextRecord::Contract(parse(&kind, body)?)
+                    ContextRecord::Contract(Box::new(parse(&kind, body)?))
                 } else {
                     ContextRecord::Decision(parse(&kind, body)?)
                 }

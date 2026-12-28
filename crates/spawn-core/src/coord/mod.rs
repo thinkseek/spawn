@@ -14,6 +14,7 @@ mod extend;
 mod facts;
 pub mod fission;
 pub mod handoff;
+mod intent;
 mod lease;
 mod path;
 mod protected;
@@ -51,6 +52,11 @@ pub use fission::{
 pub use handoff::{
     Artifact, Blocker, DraftFact, Evidence, EvidenceRef, Fact, Failure, HANDOFF_PATH, HandoffDraft,
     HandoffPacket, Outcome,
+};
+pub use intent::{
+    IntentChain, IntentReceipt, IntentSpec, IntentViolation, RefinementEdge, TightnessCheck,
+    TightnessCheckKind, Witness, WitnessOracle, parse_intent_document, parse_intent_dsl,
+    verify_intent_chain, verify_intent_node, verify_refinement_edge,
 };
 pub use lease::{FileLockLease, LeaseMode, LeasePath, leases_conflict};
 pub use path::{REPO_PATH_CAP, RepoPath};

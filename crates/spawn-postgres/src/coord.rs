@@ -277,6 +277,7 @@ fn record_split_children_tx(
                 parent_budget,
                 allocated_budget: child.budget,
             }),
+            intent: None,
         };
         let text = canonical_text("contract", &child_contract)?;
         let digest = child_contract

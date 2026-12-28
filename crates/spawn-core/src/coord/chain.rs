@@ -12,6 +12,7 @@ use super::env_hygiene::{
 use super::error::CoordError;
 use super::fission::{MAX_CHILDREN_PER_SPLIT, MAX_FISSION_DEPTH, lease_subset_of};
 use super::handoff::{HandoffPacket, Outcome};
+use super::intent::{IntentViolation, verify_link_intent, verify_split_intent};
 use super::lease::FileLockLease;
 use super::path::RepoPath;
 use super::protected::ProtectedList;
@@ -834,6 +835,20 @@ pub enum ChainViolation {
         /// Maximum budget allocated to this contract by its ancestor split edge.
         allocated_budget: u64,
     },
+    /// Contract `intent` specification or witness-to-acceptance anchoring failed.
+    IntentViolation {
+        /// Zero-based link index.
+        index: usize,
+        /// Underlying intent violation.
+        violation: IntentViolation,
+    },
+    /// Parent-to-child split violated intent refinement laws.
+    SplitIntentViolation {
+        /// Parent contract digest.
+        parent: Sha256,
+        /// Underlying intent refinement violation.
+        violation: IntentViolation,
+    },
 }
 
 /// Borrowed inputs hashed into [`ChainLink::proof`] by [`compute_proof_digest`].
@@ -1156,6 +1171,7 @@ fn verify_link<F>(
         },
         violations,
     );
+    verify_link_intent(index, &link.contract, violations);
 }
 
 fn verify_link_continuity(
@@ -1608,7 +1624,7 @@ fn is_ignorable_format_char(ch: char) -> bool {
     )
 }
 
-fn canonical_principal(raw: &str) -> String {
+pub(super) fn canonical_principal(raw: &str) -> String {
     let stripped: String = raw
         .chars()
         .filter(|&ch| !ch.is_control() && !is_ignorable_format_char(ch))
@@ -2106,7 +2122,9 @@ fn verify_split_graph(
         adjacency.insert(edge.parent_contract, unique_children);
     }
 
-    detect_split_cycles(&adjacency, violations);
+    for contract in find_cycles(&adjacency) {
+        violations.push(ChainViolation::SplitCycle { contract });
+    }
 
     let mut effective_depths = BTreeMap::new();
     for (&parent, &declared) in &declared_depth {
@@ -2126,46 +2144,34 @@ fn verify_split_graph(
     effective_depths
 }
 
-fn detect_split_cycles(
-    adjacency: &BTreeMap<Sha256, Vec<Sha256>>,
-    violations: &mut Vec<ChainViolation>,
-) {
-    let mut state: BTreeMap<Sha256, u8> = BTreeMap::new();
-    let mut reported = BTreeSet::new();
-    let mut stack: Vec<(Sha256, usize)> = Vec::new();
-    for &start in adjacency.keys() {
-        if state.contains_key(&start) {
+pub(super) fn find_cycles<K: Ord + Copy>(adj: &BTreeMap<K, Vec<K>>) -> Vec<K> {
+    let (mut st, mut rep, mut stack, mut out) =
+        (BTreeMap::new(), BTreeSet::new(), Vec::new(), Vec::new());
+    for &start in adj.keys() {
+        if st.contains_key(&start) {
             continue;
         }
-        state.insert(start, 1);
-        stack.push((start, 0));
-        while let Some((node, next_idx)) = stack.last_mut() {
-            let cur = *node;
-            let idx = *next_idx;
-            let Some(children) = adjacency.get(&cur) else {
-                state.insert(cur, 2);
+        st.insert(start, 1u8);
+        stack.push((start, 0usize));
+        while let Some((cur, idx)) = stack.last_mut() {
+            let Some(cs) = adj.get(cur).filter(|cs| *idx < cs.len()) else {
+                st.insert(*cur, 2);
                 stack.pop();
                 continue;
             };
-            if idx >= children.len() {
-                state.insert(cur, 2);
-                stack.pop();
-                continue;
-            }
-            *next_idx += 1;
-            let child = children[idx];
-            match state.get(&child).copied() {
-                Some(1) if reported.insert(child) => {
-                    violations.push(ChainViolation::SplitCycle { contract: child });
-                }
+            let child = cs[*idx];
+            *idx += 1;
+            match st.get(&child).copied() {
+                Some(1) if rep.insert(child) => out.push(child),
                 None => {
-                    state.insert(child, 1);
+                    st.insert(child, 1);
                     stack.push((child, 0));
                 }
                 _ => {}
             }
         }
     }
+    out
 }
 
 fn compute_ancestor_depth(
@@ -2305,6 +2311,9 @@ fn verify_split_children(
                 });
             }
         }
+    }
+    if let Some(parent_spec) = &parent.intent {
+        verify_split_intent(parent_digest, parent_spec, resolved, violations);
     }
 }
 

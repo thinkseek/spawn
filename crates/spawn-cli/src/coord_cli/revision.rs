@@ -140,6 +140,7 @@ impl ContractInput {
             acceptance: NonEmpty::new(acceptance).map_err(|error| error.to_string())?,
             context: binding.context,
             split_from: self.split_from.clone(),
+            intent: None,
         })
     }
 }

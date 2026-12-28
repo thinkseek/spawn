@@ -337,6 +337,7 @@ impl ContractedHarness {
                         through_event: 1,
                     },
                     split_from: None,
+                    intent: None,
                 })
             })
             .expect("assign contracted");

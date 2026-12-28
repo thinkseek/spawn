@@ -1043,6 +1043,7 @@ mod tests {
                 through_event: task,
             },
             split_from: None,
+            intent: None,
         };
         let cdig = contract.digest().expect("cd");
         let handoff = HandoffPacket {
@@ -1672,6 +1673,7 @@ mod tests {
                 through_event: 1,
             },
             split_from: None,
+            intent: None,
         };
         store.task_contract(&pc).expect("pc");
         let pdig = pc.digest().expect("pd");

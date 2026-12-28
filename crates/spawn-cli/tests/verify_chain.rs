@@ -71,6 +71,7 @@ fn sample_contract_and_handoff(
             through_event: 1,
         },
         split_from: None,
+        intent: None,
     };
     let handoff = HandoffPacket {
         task: 700,

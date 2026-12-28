@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::digest::Sha256;
+use super::intent::IntentSpec;
 use super::lease::FileLockLease;
 use super::text::{NonEmpty, Text};
 use super::wire::Canonical;
@@ -53,6 +54,9 @@ pub struct TaskContract {
     /// Optional signed parent-split provenance when this task was created via fission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_from: Option<ContractSplitRef>,
+    /// Optional structured intent specification verified alongside the contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<IntentSpec>,
 }
 
 impl Canonical for TaskContract {}
