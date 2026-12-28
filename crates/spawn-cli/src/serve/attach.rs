@@ -2202,23 +2202,27 @@ fn open_attach(
     rows: u16,
 ) -> Result<UpstreamAttach, (u16, String)> {
     let local_err = match resolve_local_client(shared, address) {
-        Ok(client) => match client
-            .check_observe_allowed(address, visibility)
-            .map_err(super::agent_queue::agent_error_tuple)
-        {
-            Ok(()) => {
-                return HerdrAttachStream::open_with_mode(
-                    client.socket(),
-                    address,
-                    cols,
-                    rows,
-                    mode.is_interactive(),
-                )
-                .map(UpstreamAttach::Local)
-                .map_err(super::agent_queue::agent_error_tuple);
+        Ok(client) => {
+            let check = if mode.is_interactive() {
+                client.check_interactive_allowed(address, visibility)
+            } else {
+                client.check_observe_allowed(address, visibility)
+            };
+            match check.map_err(super::agent_queue::agent_error_tuple) {
+                Ok(()) => {
+                    return HerdrAttachStream::open_with_mode(
+                        client.socket(),
+                        address,
+                        cols,
+                        rows,
+                        mode.is_interactive(),
+                    )
+                    .map(UpstreamAttach::Local)
+                    .map_err(super::agent_queue::agent_error_tuple);
+                }
+                Err(e) => e,
             }
-            Err(e) => e,
-        },
+        }
         Err(e) => e,
     };
     if matches!(local_err.0, 404 | 503)

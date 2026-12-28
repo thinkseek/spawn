@@ -16,7 +16,8 @@ use spawn_core::agent_events::{
 };
 
 use crate::herdr_witness::ProcSnapshot;
-use crate::terminal_support::{boot_time_seconds, clock_ticks_per_second, proc_stat_after_comm};
+use crate::process::stat_after_comm;
+use crate::terminal_support::{boot_time_seconds, clock_ticks_per_second};
 
 const MAX_SCAN_DEPTH: usize = 8;
 const MAX_SCAN_FILES: usize = 400;
@@ -391,7 +392,7 @@ fn read_proc_start_time_and_ticks(pid: u32) -> (Option<SystemTime>, Option<u64>)
     let ticks = fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|s| {
-            proc_stat_after_comm(&s)?
+            stat_after_comm(&s)?
                 .split_whitespace()
                 .nth(19)?
                 .parse::<u64>()

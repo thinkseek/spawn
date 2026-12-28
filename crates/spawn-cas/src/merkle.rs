@@ -10,6 +10,8 @@ use crate::{CasError, Digest, NS_TREE, OnDamage, Store, WriteBarrier, sha256_of}
 pub(crate) const TREE_MAGIC: &[u8] = b"spawn-tree-v1\n";
 pub(crate) const SNAPSHOT_MAGIC: &[u8] = b"spawn-snapshot-v1\n";
 const MAX_SNAPSHOT_PARENTS: usize = 1_024;
+/// Canonical maximum nesting depth for recursive Merkle tree walkers and mutation paths.
+pub const MAX_TREE_DEPTH: usize = 128;
 
 fn validate_snapshot_parents(parents: &[Digest]) -> Result<(), CasError> {
     if parents.len() > MAX_SNAPSHOT_PARENTS {
@@ -477,6 +479,11 @@ fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), CasError> {
             }
             TreeMutation::Remove { path } => (path.as_slice(), false),
         };
+        if path.len() > MAX_TREE_DEPTH {
+            return Err(CasError::BadFormat(
+                "mutation path exceeds maximum tree depth",
+            ));
+        }
         if path.is_empty() || path.iter().any(|seg| !is_valid_entry_name(seg)) {
             return Err(CasError::BadFormat("invalid mutation path segment"));
         }

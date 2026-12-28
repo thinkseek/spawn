@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use spawn_cas::{
     CasError, CommitActor, CommitIntent, CommitObject, CommitV2, Digest, ExtraGcRoots,
-    GIT_POINTER_THRESHOLD, GcFenceBinding, GitOid, GitOidCache, GitOidMemo, JournalEntry, NS_BLOB,
-    OnDamage, PersistentGcReport, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
-    WriteBarrier, empty_tree_digest, git_commit_oid_of_tree_oid, is_valid_entry_name,
-    project_blob_oid, project_tree_oid_with_io, sha256_reader,
+    GIT_POINTER_THRESHOLD, GcFenceBinding, GitOid, GitOidCache, GitOidMemo, JournalEntry,
+    MAX_TREE_DEPTH, NS_BLOB, OnDamage, PersistentGcReport, Snapshot, Store, Tree, TreeEntry,
+    TreeEntryKind, TreeMutation, WriteBarrier, empty_tree_digest, git_commit_oid_of_tree_oid,
+    is_valid_entry_name, project_blob_oid, project_tree_oid_with_io, sha256_reader,
 };
 
 use crate::canonical_root;
@@ -1144,7 +1144,7 @@ impl CasMerkleStore {
         complete: &mut VerifiedCasObjects,
     ) -> Result<Option<Digest>, D6StoreError> {
         match self.cas.get_commit_object(snapshot) {
-            Ok(_) => self.missing_in_tree(tree, complete),
+            Ok(_) => self.missing_in_tree(tree, complete, 0),
             Err(e) if is_recoverable_damage(&e) => Ok(Some(snapshot.clone())),
             Err(e) => Err(e.into()),
         }
@@ -1154,7 +1154,13 @@ impl CasMerkleStore {
         &self,
         tree: &Digest,
         complete: &mut VerifiedCasObjects,
+        depth: usize,
     ) -> Result<Option<Digest>, D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         if complete.trees.contains(tree) || *tree == empty_tree_digest() {
             return Ok(None);
         }
@@ -1172,7 +1178,7 @@ impl CasMerkleStore {
                 continue;
             };
             let missing = if entry.kind == TreeEntryKind::Dir {
-                self.missing_in_tree(&digest, complete)?
+                self.missing_in_tree(&digest, complete, depth + 1)?
             } else {
                 self.missing_blob(&digest, complete)?
             };
@@ -1351,7 +1357,7 @@ impl CasMerkleStore {
             }
         }
         let mut out = BTreeMap::new();
-        self.flatten_recursive(root, &[], &mut out)?;
+        self.flatten_recursive(root, &[], &mut out, 0)?;
         let flat = Arc::new(out);
         let mut guard = lock_unpoison(&self.flatten_cache);
         if !guard.iter().any(|(d, _)| d == root) {
@@ -1368,7 +1374,13 @@ impl CasMerkleStore {
         tree_digest: &Digest,
         prefix: &[u8],
         out: &mut BTreeMap<Vec<u8>, TreeEntry>,
+        depth: usize,
     ) -> Result<(), D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         let tree = self.read_tree_arc(tree_digest)?;
         for entry in &tree.entries {
             let path = join_rel(prefix, &entry.name);
@@ -1376,7 +1388,7 @@ impl CasMerkleStore {
                 let sub = entry
                     .digest()
                     .ok_or_else(|| D6StoreError::InvalidInput("dir without digest".to_string()))?;
-                self.flatten_recursive(&sub, &path, out)?;
+                self.flatten_recursive(&sub, &path, out, depth + 1)?;
             } else {
                 out.insert(path, entry.clone());
             }
@@ -1420,10 +1432,16 @@ impl CasMerkleStore {
         right: &Digest,
     ) -> Result<BTreeSet<TreePath>, D6StoreError> {
         let mut changed = BTreeSet::new();
-        self.walk_diff_subtrees(&[], Some(left), Some(right), &mut |path, _, _| {
-            changed.insert(TreePath::from_bytes(path));
-            Ok(())
-        })?;
+        self.walk_diff_subtrees(
+            &[],
+            Some(left),
+            Some(right),
+            &mut |path, _, _| {
+                changed.insert(TreePath::from_bytes(path));
+                Ok(())
+            },
+            0,
+        )?;
         Ok(changed)
     }
 
@@ -1434,10 +1452,16 @@ impl CasMerkleStore {
         right: &Digest,
     ) -> Result<Vec<DiffTreeEntry>, D6StoreError> {
         let mut diffs = Vec::new();
-        self.walk_diff_subtrees(&[], Some(left), Some(right), &mut |path, l, r| {
-            diffs.push((TreePath::from_bytes(path), l.cloned(), r.cloned()));
-            Ok(())
-        })?;
+        self.walk_diff_subtrees(
+            &[],
+            Some(left),
+            Some(right),
+            &mut |path, l, r| {
+                diffs.push((TreePath::from_bytes(path), l.cloned(), r.cloned()));
+                Ok(())
+            },
+            0,
+        )?;
         diffs.sort_by(|(a, _, _), (b, _, _)| a.as_bytes().cmp(b.as_bytes()));
         Ok(diffs)
     }
@@ -1452,7 +1476,13 @@ impl CasMerkleStore {
             Option<&TreeEntry>,
             Option<&TreeEntry>,
         ) -> Result<(), D6StoreError>,
+        depth: usize,
     ) -> Result<(), D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         if left == right {
             return Ok(());
         }
@@ -1483,7 +1513,7 @@ impl CasMerkleStore {
             };
             let (ld, rd) = (sub(le)?, sub(re)?);
             if ld.is_some() || rd.is_some() {
-                self.walk_diff_subtrees(&path, ld.as_ref(), rd.as_ref(), on_diff)?;
+                self.walk_diff_subtrees(&path, ld.as_ref(), rd.as_ref(), on_diff, depth + 1)?;
             }
             let (ll, rl) = (
                 le.filter(|x| x.kind != TreeEntryKind::Dir),
@@ -1827,7 +1857,7 @@ impl CasMerkleStore {
             entries: prev_entries.as_ref(),
         });
         let mut report = MaterializeReport::default();
-        self.materialize_recursive(tree_digest, &dest_canon, b"", prev, &mut report)?;
+        self.materialize_recursive(tree_digest, &dest_canon, b"", prev, &mut report, 0)?;
         Ok(report)
     }
 
@@ -1838,7 +1868,13 @@ impl CasMerkleStore {
         prefix: &[u8],
         prev: Option<PrevLayer<'_>>,
         report: &mut MaterializeReport,
+        depth: usize,
     ) -> Result<(), D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         let tree = self.read_tree_arc(tree_digest)?;
         for entry in &tree.entries {
             if !is_valid_entry_name(&entry.name) {
@@ -1855,7 +1891,14 @@ impl CasMerkleStore {
                     let sub_digest = entry.digest().ok_or_else(|| {
                         D6StoreError::InvalidInput("dir entry missing digest".to_string())
                     })?;
-                    self.materialize_recursive(&sub_digest, dest_root, &rel_bytes, prev, report)?;
+                    self.materialize_recursive(
+                        &sub_digest,
+                        dest_root,
+                        &rel_bytes,
+                        prev,
+                        report,
+                        depth + 1,
+                    )?;
                 }
                 TreeEntryKind::File | TreeEntryKind::Executable => {
                     let mode = if entry.kind == TreeEntryKind::Executable {
@@ -2020,9 +2063,11 @@ fn try_hardlink_from_prev(
 
 pub(crate) fn has_tombstoned_large_trailer(commit_body: &[u8]) -> bool {
     let prefix = format!("{LARGE_FILE_TRAILER}:");
+    let pb = prefix.as_bytes();
     String::from_utf8_lossy(commit_body).lines().any(|line| {
-        let t = line.trim_start();
-        t.len() >= prefix.len() && t[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        let t = line.trim_start().as_bytes();
+        t.get(..pb.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(pb))
     })
 }
 
@@ -2227,6 +2272,7 @@ pub(crate) fn has_descendant(map: &BTreeMap<Vec<u8>, TreeEntry>, rel_dir: &[u8])
         .any(|(k, _)| k.len() > rel_dir.len() && k[rel_dir.len()] == b'/')
 }
 
+const MAX_IGNORE_FILE_BYTES: u64 = 1 << 20;
 const RULE_NEGATED: u8 = 1 << 0;
 const RULE_DIR_ONLY: u8 = 1 << 1;
 const RULE_ANCHORED: u8 = 1 << 2;
@@ -2384,7 +2430,21 @@ fn load_optional_ignore_file(
         Err(err) => return Err(err.into()),
     }
     let mut bytes = Vec::new();
-    open_regular_nofollow(path)?.read_to_end(&mut bytes)?;
+    let file = open_regular_nofollow(path)?;
+    if file.metadata()?.len() > MAX_IGNORE_FILE_BYTES {
+        return Err(D6StoreError::InvalidInput(format!(
+            "ignore file {} exceeds {MAX_IGNORE_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    file.take(MAX_IGNORE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_IGNORE_FILE_BYTES {
+        return Err(D6StoreError::InvalidInput(format!(
+            "ignore file {} exceeds {MAX_IGNORE_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
     let mut rules = Vec::new();
     for raw_line in bytes.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);

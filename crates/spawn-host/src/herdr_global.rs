@@ -916,6 +916,8 @@ impl HerdrGlobalClient {
     ) -> Result<(), KeySendError> {
         TerminalAddress::parse(address)
             .map_err(|msg| TerminalError(format!("invalid terminal address {address}: {msg}")))?;
+        self.check_interactive_allowed(address, DiscoveryScope::All)
+            .map_err(TerminalError::from)?;
         if let Some(want) = expected_guard {
             let actual = self.snapshot(address).map_err(TerminalError::from)?;
             want.verify(address, Some(&actual))?;
@@ -1119,7 +1121,6 @@ pub enum HerdrAttachFrame {
 pub struct HerdrAttachStream {
     stream: UnixStream,
     channel: u32,
-    resize_notifications: bool,
     mode: HerdrAttachMode,
     inbound: Vec<u8>,
     eof: bool,
@@ -1181,15 +1182,13 @@ impl HerdrAttachStream {
                 "herdr-core refused the framed hello (result.framed != true)",
             ));
         };
-        let (channel, resize_notifications) =
-            read_attach_channel_reply(&mut stream, deadline, ctx)?;
+        let (channel, _) = read_attach_channel_reply(&mut stream, deadline, ctx)?;
         stream
             .set_nonblocking(true)
             .map_err(|err| GlobalHerdrError::internal(format!("{ctx}: set nonblocking: {err}")))?;
         Ok(Self {
             stream,
             channel,
-            resize_notifications,
             mode: if interactive {
                 HerdrAttachMode::Interactive
             } else {
@@ -1213,12 +1212,6 @@ impl HerdrAttachStream {
     #[must_use]
     pub fn channel(&self) -> u32 {
         self.channel
-    }
-
-    /// Whether the core accepted RESIZE notifications for this channel.
-    #[must_use]
-    pub fn resize_notifications(&self) -> bool {
-        self.resize_notifications
     }
 
     /// Whether a clean EOF has been observed on the socket.

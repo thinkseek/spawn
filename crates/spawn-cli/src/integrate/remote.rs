@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use spawn_cas::{Digest, GitOid, TREE_SKIP_REGISTRY};
+use spawn_cas::{Digest, GitOid};
 use spawn_core::node_proto::artifact_path;
 use spawn_core::node_proto::grant::{ArtifactRole, ArtifactUrl, NODE_OWNED_ENV};
 use spawn_core::node_proto::result::{
@@ -70,6 +70,7 @@ const ADAPTIVE_TMPFS_SAMPLE_LIMIT: i64 = 10;
 pub(super) const NODE_MIN_FREE_GB: &str = "8";
 pub(super) const PG_MAJOR: &str = "16";
 pub(super) const REGISTRY_MANIFEST: &str = "registry-manifest.json";
+const TREE_SKIP_REGISTRY: [&str; 2] = [".package-cache", ".package-cache-mutate"];
 pub(super) const SPOOL_LOCK: &str = ".spool.lock";
 pub(super) const RESULTS_PAGE: usize = 1000;
 pub(super) const GATE_REMOTE_ENV: &str = "SPAWN_GATE_REMOTE";

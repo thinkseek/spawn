@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use sha1::{Digest as _, Sha1};
 
-use crate::merkle::{Snapshot, Tree, TreeEntry, TreeEntryKind};
+use crate::merkle::{MAX_TREE_DEPTH, Snapshot, Tree, TreeEntry, TreeEntryKind};
 use crate::{CasError, Digest, Store};
 
 /// Threshold above which Git blob projection uses a deterministic pointer blob (`100 MiB`).
@@ -238,6 +238,19 @@ pub fn project_tree_oid_with_io<E: From<CasError>>(
     read_tree: &mut impl FnMut(&Digest) -> Result<Arc<Tree>, E>,
     compute_blob: &mut impl FnMut(&Digest, u64) -> Result<GitOid, E>,
 ) -> Result<GitOid, E> {
+    project_tree_oid_at(tree_digest, cache, read_tree, compute_blob, 0)
+}
+
+fn project_tree_oid_at<E: From<CasError>>(
+    tree_digest: &Digest,
+    cache: &mut impl GitOidMemo,
+    read_tree: &mut impl FnMut(&Digest) -> Result<Arc<Tree>, E>,
+    compute_blob: &mut impl FnMut(&Digest, u64) -> Result<GitOid, E>,
+    depth: usize,
+) -> Result<GitOid, E> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(E::from(CasError::BadFormat("tree depth exceeds maximum")));
+    }
     if let Some(cached) = cache.get_tree(tree_digest) {
         return Ok(cached);
     }
@@ -248,11 +261,12 @@ pub fn project_tree_oid_with_io<E: From<CasError>>(
     let mut body = Vec::new();
     for entry in entries {
         let oid = match entry.kind {
-            TreeEntryKind::Dir => project_tree_oid_with_io(
+            TreeEntryKind::Dir => project_tree_oid_at(
                 &Digest::from_raw_sha256(entry.id),
                 cache,
                 read_tree,
                 compute_blob,
+                depth + 1,
             )?,
             TreeEntryKind::File | TreeEntryKind::Executable | TreeEntryKind::Symlink => {
                 let blob = Digest::from_raw_sha256(entry.id);

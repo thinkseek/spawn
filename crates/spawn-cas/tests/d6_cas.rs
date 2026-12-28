@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 use spawn_cas::{
     CHUNK_MAX, COMMIT_V2_MAGIC, CasError, CommitActor, CommitIntent, CommitObject, CommitOrigin,
     CommitV2, DEFAULT_PERSISTENT_GC_GRACE, Digest, GcFenceBinding, GitOid, GitOidCache,
-    JournalEntry, NS_BLOB, Snapshot, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation,
-    WorkBoundary, WorkChange, bind_gc_fence, empty_tree_digest, fastcdc_gear_table,
+    JournalEntry, NS_ARTIFACTS, NS_BLOB, Snapshot, Store, Tree, TreeEntry, TreeEntryKind,
+    TreeMutation, WorkBoundary, WorkChange, bind_gc_fence, empty_tree_digest, fastcdc_gear_table,
     git_blob_oid_of_bytes, next_chunk_len, project_blob_oid, project_snapshot_oid,
     project_tree_oid, sha256_of, verify_gc_fence,
 };
@@ -519,4 +519,55 @@ fn cairn_cas_gc_fence_proof_and_protocol_invariants_hold() {
         (s.lifecycle, s.violation),
         (Lifecycle::Deleted, SafetyViolation::None)
     );
+}
+
+#[test]
+fn tree_mutation_paths_and_oid_projection_enforce_max_tree_depth() {
+    let s = Scratch::new("depth");
+    let store = Store::open(s.0.join("cas")).unwrap();
+    let blob = store.put_blob(NS_BLOB, &mut &b"leaf"[..]).unwrap();
+    let mut tree = store
+        .put_tree(&Tree::from_entries(vec![TreeEntry::file("f", &blob.digest, blob.size)]).unwrap())
+        .unwrap();
+    for _ in 0..129 {
+        tree = store
+            .put_tree(&Tree::from_entries(vec![TreeEntry::dir("d", &tree)]).unwrap())
+            .unwrap();
+    }
+    assert!(matches!(
+        project_tree_oid(&store, &tree, &mut GitOidCache::new()),
+        Err(CasError::BadFormat(_))
+    ));
+    let upsert = |depth: usize| TreeMutation::Upsert {
+        path: vec![b"d".to_vec(); depth],
+        kind: TreeEntryKind::File,
+        id: [7; 32],
+        size: 1,
+    };
+    let err = store
+        .apply_tree_mutations(&empty_tree_digest(), &[upsert(129)])
+        .unwrap_err();
+    assert!(matches!(err, CasError::BadFormat(_)), "{err:?}");
+    assert!(
+        store
+            .apply_tree_mutations(&empty_tree_digest(), &[upsert(128)])
+            .is_ok()
+    );
+}
+
+#[test]
+fn gc_persistent_protects_chunk_index_of_ephemeral_namespace_blob() {
+    let s = Scratch::new("ephemeral-chunked");
+    let (store, now, live) = gc_store(&s);
+    let payload = splitmix64_bytes(CHUNK_MAX + 1, 99);
+    let blob = store
+        .put_blob(NS_ARTIFACTS, &mut payload.as_slice())
+        .unwrap();
+    assert!(blob.chunked);
+    bind_gc_fence(&store, &live).unwrap();
+    store.gc_persistent(&[], &live, 0, Duration::ZERO).unwrap();
+    *now.lock().unwrap() += Duration::from_secs(10);
+    let report = store.gc_persistent(&[], &live, 0, Duration::ZERO).unwrap();
+    assert!(report.deleted_chunk_indices.is_empty(), "{report:?}");
+    assert_eq!(store.read_blob(&blob.digest).unwrap(), payload);
 }

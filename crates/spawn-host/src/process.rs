@@ -103,8 +103,8 @@ pub(crate) fn start_time(pid: u32) -> Option<u64> {
     start_time_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-fn stat_after_comm(stat: &str) -> Option<&str> {
-    Some(&stat[stat.rfind(')')? + 1..])
+pub(crate) fn stat_after_comm(stat: &str) -> Option<&str> {
+    stat.get(stat.rfind(')')? + 1..)
 }
 
 /// Extract start time (20th field after `comm`) from a `/proc/<pid>/stat` line.

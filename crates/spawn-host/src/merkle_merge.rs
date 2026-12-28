@@ -7,11 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::ops::Range;
 
 use spawn_cas::{
-    CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest, GIT_POINTER_THRESHOLD,
-    GitOid, OnDamage, Tree, TreeEntry, TreeEntryKind, empty_tree_digest, sha256_of,
+    CasError, CommitActor, CommitIntent, CommitObject, CommitOrigin, CommitV2, Digest,
+    GIT_POINTER_THRESHOLD, GitOid, MAX_TREE_DEPTH, OnDamage, Tree, TreeEntry, TreeEntryKind,
+    empty_tree_digest, sha256_of,
 };
 
 use crate::cas_merkle::{
@@ -19,6 +21,30 @@ use crate::cas_merkle::{
 };
 use crate::tree_path::TreePath;
 use crate::workspace_rules::{CONFLICT_MARKER_SIZE, LARGE_FILE_TRAILER};
+
+const MAX_GITATTRIBUTES_BYTES: usize = 1 << 20;
+
+struct BoundedSink<'a> {
+    out: &'a mut Vec<u8>,
+    max: usize,
+}
+
+impl io::Write for BoundedSink<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.out.len().saturating_add(data.len()) > self.max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "blob exceeds size cap",
+            ));
+        }
+        self.out.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Errors produced when validating snapshot ancestry for a 3-way D6 merge.
 #[derive(Debug)]
@@ -475,30 +501,49 @@ fn parse_attr_token(tok: &str) -> (String, AttrState) {
     }
 }
 
-pub(crate) fn match_glob_segments<'a, I>(pat: &[Vec<u8>], mut path: I) -> bool
+const MAX_GLOB_PATTERN_SEGMENTS: usize = 64;
+const MAX_GLOB_PATH_SEGMENTS: usize = 256;
+
+pub(crate) fn match_glob_segments<'a, I>(pat: &[Vec<u8>], path: I) -> bool
 where
     I: Iterator<Item = &'a [u8]> + Clone,
 {
-    let Some((head, tail)) = pat.split_first() else {
-        return path.next().is_none();
-    };
-    if head.as_slice() == b"**" {
-        if tail.is_empty() {
-            return path.next().is_some();
-        }
-        loop {
-            if match_glob_segments(tail, path.clone()) {
-                return true;
-            }
-            if path.next().is_none() {
-                return false;
-            }
-        }
+    if pat.len() > MAX_GLOB_PATTERN_SEGMENTS {
+        return false;
     }
-    match path.next() {
-        Some(seg) => match_glob_segment(head, seg) && match_glob_segments(tail, path),
-        None => false,
+    let mut segments = Vec::new();
+    for segment in path {
+        if segments.len() >= MAX_GLOB_PATH_SEGMENTS {
+            return false;
+        }
+        segments.push(segment);
     }
+    let n = segments.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+    for (idx, pattern_segment) in pat.iter().enumerate() {
+        let mut next = vec![false; n + 1];
+        if pattern_segment.as_slice() == b"**" {
+            let mut any = false;
+            if idx + 1 == pat.len() {
+                for (j, slot) in next.iter_mut().enumerate().skip(1) {
+                    any |= dp[j - 1];
+                    *slot = any;
+                }
+            } else {
+                for (j, slot) in next.iter_mut().enumerate() {
+                    any |= dp[j];
+                    *slot = any;
+                }
+            }
+        } else {
+            for j in 1..=n {
+                next[j] = dp[j - 1] && match_glob_segment(pattern_segment, segments[j - 1]);
+            }
+        }
+        dp = next;
+    }
+    dp[n]
 }
 
 pub(crate) fn match_glob_segment(pat: &[u8], text: &[u8]) -> bool {
@@ -1108,7 +1153,7 @@ fn merge_three_way(
         rename_triggers: Vec::new(),
     };
     let merged_opt =
-        ctx.merge_dir_nodes(b"", Some(base_tree), Some(main_tree), Some(branch_tree))?;
+        ctx.merge_dir_nodes(b"", Some(base_tree), Some(main_tree), Some(branch_tree), 0)?;
     let mut output = ctx.output;
     let mut tree = match merged_opt {
         Some(d) => d,
@@ -1288,6 +1333,26 @@ impl MergeOutput {
         Ok(store.cas().read_blob_with(digest, self.on_damage())?)
     }
 
+    fn read_blob_bounded(
+        &self,
+        store: &CasMerkleStore,
+        digest: &Digest,
+        max: usize,
+    ) -> Result<Vec<u8>, D6StoreError> {
+        let mut out = Vec::new();
+        let mut sink = BoundedSink { out: &mut out, max };
+        match store
+            .cas()
+            .stream_blob_with(digest, &mut sink, self.on_damage())
+        {
+            Ok(_) => Ok(out),
+            Err(CasError::Io(err)) if err.kind() == io::ErrorKind::InvalidData => {
+                Err(D6StoreError::InvalidInput(err.to_string()))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn put_tree(&mut self, store: &CasMerkleStore, tree: Tree) -> Result<Digest, D6StoreError> {
         match self {
             Self::Store => store.put_tree_cached(&tree),
@@ -1407,7 +1472,14 @@ impl TreeMergeCtx<'_> {
             && matches!(entry.kind, TreeEntryKind::File | TreeEntryKind::Executable)
             && let Some(digest) = entry.digest()
         {
-            let blob = self.output.read_blob(self.store, &digest)?;
+            if entry.size > MAX_GITATTRIBUTES_BYTES as u64 {
+                return Err(D6StoreError::InvalidInput(format!(
+                    ".gitattributes exceeds {MAX_GITATTRIBUTES_BYTES} bytes"
+                )));
+            }
+            let blob =
+                self.output
+                    .read_blob_bounded(self.store, &digest, MAX_GITATTRIBUTES_BYTES)?;
             self.attrs.push_dir_bytes(rel_dir, &blob)?;
             return Ok(true);
         }
@@ -1420,7 +1492,13 @@ impl TreeMergeCtx<'_> {
         b_opt: Option<&Digest>,
         m_opt: Option<&Digest>,
         r_opt: Option<&Digest>,
+        depth: usize,
     ) -> Result<Option<Digest>, D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         if m_opt == r_opt || b_opt == r_opt {
             self.subtrees_reused += 1;
             return Ok(m_opt.cloned());
@@ -1445,7 +1523,7 @@ impl TreeMergeCtx<'_> {
                     .flatten()
                     .any(|e| e.kind == TreeEntryKind::Dir);
                 let merged = if any_dir {
-                    self.merge_dir_entry(&child_rel, min_name, b_ent, m_ent, r_ent)?
+                    self.merge_dir_entry(&child_rel, min_name, b_ent, m_ent, r_ent, depth + 1)?
                 } else {
                     self.merge_leaf(&child_rel, &min_name, b_ent, m_ent, r_ent)?
                 };
@@ -1473,7 +1551,13 @@ impl TreeMergeCtx<'_> {
         b_ent: Option<&TreeEntry>,
         m_ent: Option<&TreeEntry>,
         r_ent: Option<&TreeEntry>,
+        depth: usize,
     ) -> Result<Option<TreeEntry>, D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         let is_dir = |e: Option<&TreeEntry>| e.is_some_and(|x| x.kind == TreeEntryKind::Dir);
         if [b_ent, m_ent, r_ent]
             .into_iter()
@@ -1486,6 +1570,7 @@ impl TreeMergeCtx<'_> {
                     b_ent.and_then(TreeEntry::digest).as_ref(),
                     m_ent.and_then(TreeEntry::digest).as_ref(),
                     r_ent.and_then(TreeEntry::digest).as_ref(),
+                    depth,
                 )?
                 .map(|sub| TreeEntry::dir(min_name, &sub)));
         }
@@ -1736,7 +1821,7 @@ fn resolve_renames(
         store,
         output,
         b"",
-        [Some(base_tree), Some(main_tree), Some(branch_tree)],
+        ([Some(base_tree), Some(main_tree), Some(branch_tree)], 0),
         &mut main_diff,
         &mut branch_diff,
         &mut extra_reused,
@@ -1809,7 +1894,7 @@ fn resolve_renames(
         output.empty_tree(store)?
     } else {
         let items = flat_result.iter().map(|(k, v)| (k.as_slice(), v)).collect();
-        build_subtree_recursive(store, output, items)?
+        build_subtree_recursive(store, output, items, 0)?
     };
     Ok((tree, applied, extra_reused))
 }
@@ -1950,11 +2035,16 @@ fn walk_side_diffs(
     store: &CasMerkleStore,
     output: &MergeOutput,
     rel_dir: &[u8],
-    [b_opt, m_opt, r_opt]: [Option<&Digest>; 3],
+    ([b_opt, m_opt, r_opt], depth): ([Option<&Digest>; 3], usize),
     main_diff: &mut SideDiff,
     branch_diff: &mut SideDiff,
     reused: &mut usize,
 ) -> Result<(), D6StoreError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(D6StoreError::InvalidInput(format!(
+            "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+        )));
+    }
     if b_opt == m_opt && b_opt == r_opt {
         *reused += 1;
         return Ok(());
@@ -1996,7 +2086,7 @@ fn walk_side_diffs(
                     store,
                     output,
                     &child_rel,
-                    [bs.as_ref(), ms.as_ref(), rs.as_ref()],
+                    ([bs.as_ref(), ms.as_ref(), rs.as_ref()], depth + 1),
                     main_diff,
                     branch_diff,
                     reused,
@@ -2041,7 +2131,13 @@ fn build_subtree_recursive(
     store: &CasMerkleStore,
     output: &mut MergeOutput,
     items: Vec<(&[u8], &TreeEntry)>,
+    depth: usize,
 ) -> Result<Digest, D6StoreError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(D6StoreError::InvalidInput(format!(
+            "tree depth exceeds maximum {MAX_TREE_DEPTH}"
+        )));
+    }
     let mut groups: BTreeMap<&[u8], Vec<(&[u8], &TreeEntry)>> = BTreeMap::new();
     let mut leaves = Vec::new();
     for (rel, ent) in items {
@@ -2060,7 +2156,7 @@ fn build_subtree_recursive(
         }
     }
     for (dir_name, sub_items) in groups {
-        let sub_digest = build_subtree_recursive(store, output, sub_items)?;
+        let sub_digest = build_subtree_recursive(store, output, sub_items, depth + 1)?;
         leaves.push(TreeEntry::dir(dir_name, &sub_digest));
     }
     output.put_tree(store, Tree::from_entries(leaves)?)

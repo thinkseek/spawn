@@ -207,3 +207,71 @@ fn concurrent_attach_stream_single_ticket_reaches_open_attach_once() {
     stop.store(true, Ordering::Relaxed);
     let _ = mock.join();
 }
+
+#[test]
+fn open_attach_interactive_rechecks_observe_only_after_ticket_mint() {
+    let dir = crate::test_scratch::TestScratch::short("att-ticket-observe");
+    let sock = dir.join("herdr.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = Arc::clone(&stop);
+    let mock = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                    let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "address": "t1",
+                            "labels": {"spawn.control": "observe_only"},
+                            "state": "live",
+                        }
+                    });
+                    let _ = conn.write_all(format!("{reply}\n").as_bytes());
+                    let _ = conn.flush();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let shared = Shared {
+        web: std::env::temp_dir(),
+        token: None,
+        port: None,
+        hosts: crate::serve::server_hosts("127.0.0.1:0", 0),
+        open: Vec::new(),
+        pools: Ok(None),
+        agent_socket: Some(sock),
+        local_open: false,
+        herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+        device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
+        test_devices: None,
+        gateway_bridge: None,
+        cookie_domain: None,
+        peers: Arc::new(PeerTable::new()),
+    };
+    let err = open_attach(
+        &shared,
+        "t1",
+        DiscoveryScope::All,
+        AttachMode::Interactive,
+        80,
+        24,
+    )
+    .err()
+    .expect("observe_only terminal must reject interactive attach");
+    assert_eq!(err.0, 409, "{err:?}");
+    assert!(err.1.contains("observe_only"), "{err:?}");
+    drop(shared);
+    stop.store(true, Ordering::Relaxed);
+    let _ = mock.join();
+}

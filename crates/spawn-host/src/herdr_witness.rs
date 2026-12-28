@@ -14,7 +14,7 @@ use spawn_core::screen::{
     read_claude_screen,
 };
 
-use crate::terminal_support::proc_stat_after_comm;
+use crate::process::stat_after_comm;
 
 const INTERPRETERS: [&str; 11] = [
     "sh", "bash", "dash", "zsh", "env", "node", "nodejs", "bun", "deno", "python", "python3",
@@ -238,7 +238,7 @@ fn pick_active_leaf_command(
 
 fn read_proc_stat(pid: u32) -> Option<(char, u32)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = proc_stat_after_comm(&stat)?.split_whitespace();
+    let mut fields = stat_after_comm(&stat)?.split_whitespace();
     Some((fields.next()?.chars().next()?, fields.next()?.parse().ok()?))
 }
 
