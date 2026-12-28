@@ -634,9 +634,7 @@ fn activate_and_verify(
         units.len()
     );
     let msg = format!("activating {ver}");
-    if let Err(e) =
-        write_ph("upgrading", 0, &msg, &msg).and_then(|()| activate_release_links(rsi, ver, true))
-    {
+    if let Err(e) = write_ph("upgrading", 0, &msg, &msg) {
         for u in upgrade_stopped {
             if let Err(re) = restart_unit(&cfg.env, u) {
                 warn!(P, "restore {u}: {re}");
@@ -646,7 +644,8 @@ fn activate_and_verify(
     }
     let tmsg = format!("trial of {ver} prepared");
     let pr = &cfg.env.probe;
-    let post = write_ph("trial_prepared", 0, &tmsg, &tmsg)
+    let post = activate_release_links(rsi, ver, true)
+        .and_then(|()| write_ph("trial_prepared", 0, &tmsg, &tmsg))
         .and_then(|()| sync_cp_dropins(&cfg.env, ver, cfg.role, units.len()))
         .and_then(|()| run_init_db(cfg))
         .and_then(|()| units.iter().try_for_each(|u| restart_unit(&cfg.env, u)))

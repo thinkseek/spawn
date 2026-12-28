@@ -1158,3 +1158,209 @@ fn upgrade_refuses_directory_previous_before_stopping_worker() {
         "{actions}"
     );
 }
+
+#[test]
+fn partial_activation_failure_rolls_back_links_before_restarting_drained_worker() {
+    let tmp = TestScratch::new("ops", "partial_act_rb");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    let ctl_state = tmp.0.join("ctl-state");
+    fs::create_dir_all(&units).unwrap();
+    fs::create_dir_all(&ctl_state).unwrap();
+
+    make_release(&rsi, "v1", true);
+    let v2 = make_release(&rsi, "v2", true);
+    write_exec(&v2.join("spawn-extra"), "#!/usr/bin/env bash\necho extra\n");
+    write_sums_for_dir(&v2);
+    activate_release_links(&rsi, "v1", true).unwrap();
+    // Pre-create a directory at bin/spawn-extra so activate_release_links flips
+    // `current -> releases/v2` first and then fails creating bin/spawn-extra.
+    fs::create_dir_all(rsi.join("bin/spawn-extra")).unwrap();
+    fs::write(ctl_state.join("spawn-serve.service.state"), "active\n").unwrap();
+    fs::write(ctl_state.join("spawn-integrate.service.state"), "active\n").unwrap();
+
+    let log_file = ctl_state.join("actions.log");
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    write_exec(
+        &mock_ctl,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+sd="{}"
+lf="{}"
+rsi="{}"
+args=()
+for a in "$@"; do
+  case "$a" in --user|--job-mode=*) ;; *) args+=("$a") ;; esac
+done
+cmd="${{args[0]}}"
+unit="${{args[${{#args[@]}}-1]:-}}"
+case "$cmd" in
+  is-active) [ "$(cat "$sd/$unit.state" 2>/dev/null || echo inactive)" = "active" ] ;;
+  stop) echo "stop $unit" >> "$lf"; echo inactive > "$sd/$unit.state" ;;
+  restart) echo "restart $unit $(readlink "$rsi/current" || echo none)" >> "$lf"; echo active > "$sd/$unit.state" ;;
+  show)
+    prop=""; while [ "$#" -gt 0 ]; do if [ "$1" = "-p" ]; then prop=$2; shift 2; else shift; fi; done
+    st="$(cat "$sd/$unit.state" 2>/dev/null || echo inactive)"
+    case "$prop" in ActiveState) echo "$st";; SubState) [ "$st" = "active" ] && echo running || echo dead;; Result) echo success;; NRestarts) echo 0;; LoadState) echo loaded;; *) echo "";; esac ;;
+  daemon-reload) exit 0 ;;
+esac
+"#,
+            ctl_state.display(),
+            log_file.display(),
+            rsi.display()
+        ),
+    );
+    let mock_curl = tmp.0.join("mock-curl");
+    write_exec(&mock_curl, "#!/usr/bin/env bash\nprintf 200\n");
+
+    let s = |v: &str| v.to_string();
+    let code = run_upgrade(&[
+        s("--rsi-dir"),
+        rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"),
+        units.to_string_lossy().into_owned(),
+        s("--systemctl"),
+        mock_ctl.to_string_lossy().into_owned(),
+        s("--curl"),
+        mock_curl.to_string_lossy().into_owned(),
+        s("--probe-retries"),
+        s("1"),
+        s("--probe-interval"),
+        s("0"),
+        s("--skip-backup"),
+        s("--role"),
+        s("unified"),
+        s("--units"),
+        s("spawn-serve.service,spawn-integrate.service"),
+        s("--version"),
+        s("v2"),
+    ]);
+    assert_eq!(code, 3);
+    assert_eq!(
+        link_release_tag(&rsi.join("current")).as_deref(),
+        Some("v1")
+    );
+    assert_eq!(
+        fs::read_to_string(ctl_state.join("spawn-integrate.service.state"))
+            .unwrap()
+            .trim(),
+        "active"
+    );
+    let actions = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        actions.contains("restart spawn-integrate.service releases/v1"),
+        "{actions}"
+    );
+    assert!(!actions.contains("releases/v2"), "{actions}");
+}
+
+#[test]
+fn legacy_control_plane_rollback_succeeds_with_feature_contract_enabled() {
+    let tmp = TestScratch::new("ops", "legacy_fc_rb");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    fs::create_dir_all(&units).unwrap();
+    let tok = tmp.0.join("serve.token");
+    fs::write(&tok, "fake-test-tok\n").unwrap();
+
+    let legacy_spawn = b"#!/usr/bin/env bash\necho legacy-v0\n";
+    write_exec(
+        &rsi.join("bin/spawn"),
+        std::str::from_utf8(legacy_spawn).unwrap(),
+    );
+    fs::create_dir_all(rsi.join("web")).unwrap();
+    fs::write(rsi.join("web/index.html"), "<html>legacy</html>").unwrap();
+
+    let v2 = rsi.join("releases/v2");
+    fs::create_dir_all(v2.join("web/dist")).unwrap();
+    write_exec(
+        &v2.join("spawn"),
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"init-db\" ]; then exit 1; fi\necho v2\n",
+    );
+    write_exec(
+        &v2.join("spawn-node-gateway"),
+        "#!/usr/bin/env bash\necho gw-v2\n",
+    );
+    fs::write(v2.join("web/dist/index.html"), "<html>v2</html>").unwrap();
+    write_sums_for_dir(&v2);
+
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    let mock_curl = tmp.0.join("mock-curl");
+    write_exec(
+        &mock_ctl,
+        r#"#!/usr/bin/env bash
+cmd=""
+for a in "$@"; do
+  case "$a" in --user|--job-mode=*) ;; *) cmd=$a; break ;; esac
+done
+case "$cmd" in
+  is-active) exit 0 ;;
+  show)
+    prop=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-p" ]; then prop=$2; shift 2; else shift; fi
+    done
+    case "$prop" in
+      ActiveState) echo active ;;
+      SubState) echo running ;;
+      Result) echo success ;;
+      NRestarts) echo 0 ;;
+      LoadState) echo loaded ;;
+      *) echo "" ;;
+    esac
+    ;;
+  restart|stop|daemon-reload) exit 0 ;;
+esac
+"#,
+    );
+    write_exec(&mock_curl, "#!/usr/bin/env bash\nprintf 200\n");
+
+    let s = |v: &str| v.to_string();
+    let code = run_upgrade(&[
+        s("--rsi-dir"),
+        rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"),
+        units.to_string_lossy().into_owned(),
+        s("--serve-token-file"),
+        tok.to_string_lossy().into_owned(),
+        s("--systemctl"),
+        mock_ctl.to_string_lossy().into_owned(),
+        s("--curl"),
+        mock_curl.to_string_lossy().into_owned(),
+        s("--probe-retries"),
+        s("1"),
+        s("--probe-interval"),
+        s("0"),
+        s("--skip-backup"),
+        s("--role"),
+        s("control-plane"),
+        s("--version"),
+        s("v2"),
+    ]);
+    assert_eq!(code, 3);
+    assert_eq!(fs::read(rsi.join("bin/spawn")).unwrap(), legacy_spawn);
+    assert_eq!(
+        fs::read_to_string(rsi.join("web/index.html")).unwrap(),
+        "<html>legacy</html>"
+    );
+
+    // Non-legacy release without feature-landings.json still fails strict FC probe.
+    make_release(&rsi, "v1", true);
+    activate_release_links(&rsi, "v1", false).unwrap();
+    let mut env = OpsEnv::from_env();
+    env.rsi_dir = rsi;
+    env.systemctl = vec![mock_ctl.to_string_lossy().into_owned()];
+    env.probe.serve_token_file = Some(tok);
+    env.probe.curl_cmd = vec![mock_curl.to_string_lossy().into_owned()];
+    let err = crate::ops::systemd::probe_health(
+        &env,
+        UpgradeRole::ControlPlane,
+        &[s("spawn-serve.service")],
+        1,
+        0,
+        "v1",
+    )
+    .unwrap_err();
+    assert!(err.contains("fc: no .head v1"), "{err}");
+}
