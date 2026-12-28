@@ -1,0 +1,57 @@
+# Spawn node-gateway lease fencing and terminal isolation intent specification
+# Anchors single-owner leases, expiry fencing, terminal bridge auth isolation,
+# non-overlapping worktree/host reservations, and fail-closed gateway auth.
+
+node node-gateway-lease
+  must_hold: Each lease or dispatch fence has a single active owner and fencing epochs advance monotonically across revisions and retries
+  must_hold: Cancellation, terminal task state, or expired lease grace fences the held lease, bumps the epoch, and refuses stale heartbeats or results
+  must_hold: A leased agent execution supersedes local execution and stale boot or epoch authority loses its vouch
+  must_hold: Terminal bridge scopes, replay caps, and authorizer expiry isolate terminals and revoke stale stream access across nodes
+  must_hold: Exclusive file and directory leases reject overlapping worktree paths across concurrent tasks while shared or disjoint leases coexist
+  must_hold: Competing writers cannot acquire a duplicate remote return lock or reservation before the lease is released
+  must_hold: Gateway node and admin authentication fails closed on unknown, revoked, replayed, or mismatched tokens and stale boot ids
+  must_hold: Lease fencing margins, self-fence grace, and failover policy bounds enforce fencing safety
+  must_hold: Fenced CAS checkpoints and raw archives refuse stale epochs and unsealed plaintext
+  must_not: Permit two active owners or reuse a fenced lease epoch while a cancelled, expired, or stale holder stays authorized
+  must_not: Allow overlapping exclusive worktree leases or cross-node terminal stream spoofing
+  must_not: Accept mismatched admin or node auth, replayed sequences, revoked nodes, or plaintext archives pretending to be sealed
+  must_not: Bypass terminal scope, interactive scope restrictions, or replay capacity caps
+  must_not: Weaken lease fence margins, kill grace, or failover policy bounds below safe limits
+  positive p_single_holder oracle=test:structured_grant_negotiates_only_with_the_actual_holder: Structured grants negotiate only with the actual lease holder
+  positive p_dispatch_owner oracle=test:fence_claim_ownership_and_only_owner_can_cancel: A dispatch fence has one owner and only that owner can cancel it
+  positive p_concurrent_claim oracle=test:dispatch_fence_concurrent_claims_insert_one_row_and_converge: Concurrent fence claims insert one row and converge
+  positive p_epoch_monotonic oracle=test:fencing_epoch_advances_monotonically_across_task_revisions_and_lease_retries: Fencing epochs advance monotonically across revisions and lease retries
+  positive p_lease_supersedes oracle=test:leased_agent_supersedes_an_ended_session_and_loses_its_vouch_when_fenced: A leased agent supersedes a local session and loses its vouch when fenced
+  positive p_cancel_fences oracle=test:cancelling_task_fences_leased_agent_job_and_heartbeat_reports_not_held: Task cancellation fences the leased job and heartbeat reports not held
+  positive p_beat_fences oracle=test:beat_fences_held_lease_when_completed_or_past_grace_and_splits_grant_lost_vs_dropped: Heartbeats fence completed or past-grace leases and split grant_lost from lease_dropped
+  positive p_stale_fencing oracle=test:cross_driver_local_remote_local_transitions_and_stale_fencing: Cross-driver transitions refuse stale boot and lease epoch authority
+  positive p_sweep_fences oracle=test:sweep_fences_active_agent_jobs_of_terminal_task_or_mission: Sweeps fence active jobs of terminal tasks or missions idempotently
+  positive p_bridge_auth_expiry oracle=test:bridge_inventory_promotion_snapshot_observe_attach_and_auth_expiry_contract: Terminal bridge hides inventory and refuses snapshots after authorizer expiry
+  positive p_bridge_scope_replay oracle=test:bridge_ws_key_upgrade_replay_cap_and_scope_gating_contract: Bridge upgrades enforce scope gating, replay detection, and replay caps
+  positive p_bridge_cross_node oracle=test:bridge_cross_node_spoofing_reconnect_and_concurrent_drain_contract: Bridge RPC and attach streams reject cross-node spoofing and drain cleanly
+  positive p_lease_fence_kernel oracle=test:cairn_lease_fence_margin_grace_and_policy_invariants_hold: Lease fence margins, grace windows, and failover policy bounds hold
+  positive p_lease_fence_proof oracle=test:cairn_lease_fence_proof_sha256_matches_source_and_rust_artifact: Lease fence proof hashes match source and generated Rust artifact
+  positive p_return_lock oracle=test:remote_jobs_return_locks_checkpoints_and_recovery_chain_contract: Remote return locks reserve one writer and refuse competing writers
+  positive p_admin_isolation oracle=test:admin_bridge_artifacts_results_symlinks_and_isolation: Admin bridge requires bearer auth and keeps internal routes off the node listener
+  positive p_node_auth oracle=test:ledger_enroll_beat_grant_result_fence_and_revoke_contract: Node enrollment, grants, fencing, and revoke authenticate the ledger flow
+  positive p_lease_overlap oracle=test:conflicting_sibling_lease_overlap_matrix: Sibling lease conflict rules reject overlapping exclusive paths and allow shared pools
+  positive p_contract_lease_conflict oracle=test:coord_contracted_assign_lease_conflicts_handover_gate_and_split_bundles: Contracted assignment refuses overlapping exclusive leases and releases on cancel
+  positive p_objective_lease_collision oracle=test:contracted_objective_assignment_pg_cas_fail_closed_and_lease_collision: Objective assignment defers overlapping leases with a Postgres race fence
+  positive p_cas_checkpoint_fence oracle=test:cas_sync_chunked_merkle_checkpoint_idempotency_and_fencing: CAS checkpoints deduplicate and reject stale epochs with lease_fenced
+  positive p_raw_archive_fail_closed oracle=test:raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection: Raw session archive stores sealed segments and refuses plaintext uploads
+  positive p_cas_authz_isolation oracle=test:cas_sync_authz_isolation_staging_cap_and_scb1_batch_contract: CAS sync isolates node jobs, staging caps, and batch dedup authorization
+  counterexample c_dual_owner oracle=test:fence_claim_ownership_and_only_owner_can_cancel: A non-owner client must not cancel or take over a claimed fence
+  counterexample c_replay_revoked oracle=test:ledger_enroll_beat_grant_result_fence_and_revoke_contract: Replayed heartbeat sequences and revoked or unknown nodes must be refused
+  counterexample c_cancel_stale_epoch oracle=test:cancelling_task_fences_leased_agent_job_and_heartbeat_reports_not_held: Old lease epochs must be fenced not_held and never renewed after cancellation
+  counterexample c_past_grace_stale oracle=test:beat_fences_held_lease_when_completed_or_past_grace_and_splits_grant_lost_vs_dropped: Completed or past-grace leases must be fenced instead of reopened by late results
+  counterexample c_stale_boot_epoch oracle=test:cross_driver_local_remote_local_transitions_and_stale_fencing: Stale boot ids or lease epochs must yield lease_fenced or stale_boot refusals
+  counterexample c_terminal_auth_revoked oracle=test:bridge_inventory_promotion_snapshot_observe_attach_and_auth_expiry_contract: Revoking bridge authorization must hide terminals and refuse snapshots with 503
+  counterexample c_cross_node_spoof oracle=test:bridge_cross_node_spoofing_reconnect_and_concurrent_drain_contract: A spoofed cross-node RPC response must not bind another node's terminal
+  counterexample c_scope_replay_cap oracle=test:bridge_ws_key_upgrade_replay_cap_and_scope_gating_contract: Interactive managed-only scope, replayed sequences, and over-cap upgrades must be refused
+  counterexample c_lease_overlap oracle=test:conflicting_sibling_lease_overlap_matrix: Overlapping exclusive leases and directory ancestors must conflict while shared and disjoint leases coexist
+  counterexample c_contract_lease_collision oracle=test:coord_contracted_assign_lease_conflicts_handover_gate_and_split_bundles: A second contracted task with overlapping exclusive leases must be refused
+  counterexample c_return_lock_competing oracle=test:remote_jobs_return_locks_checkpoints_and_recovery_chain_contract: A competing remote return writer must be refused as busy
+  counterexample c_admin_token_mismatch oracle=test:admin_bridge_artifacts_results_symlinks_and_isolation: Missing or wrong admin bearer tokens and internal routes on the node listener must be refused
+  counterexample c_raw_plaintext oracle=test:raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection: Plaintext pretending to be sealed raw archive ciphertext must be refused with 400
+  counterexample c_cas_lease_fenced oracle=test:cas_sync_chunked_merkle_checkpoint_idempotency_and_fencing: A fenced lease checkpoint must be refused with 409 lease_fenced
+  counterexample c_lease_fence_policy oracle=test:cairn_lease_fence_margin_grace_and_policy_invariants_hold: Invalid failover bounds and unknown kill reasons must be refused

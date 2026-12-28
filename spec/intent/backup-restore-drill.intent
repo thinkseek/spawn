@@ -1,0 +1,56 @@
+# Spawn D6 backup and restore drill intent specification
+# Anchors manifest hash conservation, zero silent blob loss, fail-closed
+# corruption detection, and restore parity against records and live ledger heads.
+
+node backup-restore-drill
+  must_hold: Store manifests bind exact file sizes, SHA-256 hashes, generation order, and seal keys while refusing malformed or wrong-version manifests
+  must_hold: Incremental transcript segments record append offsets and deduplicate so rebuild reproduces every byte with ciphertext SHA-256 and HMAC conservation
+  must_hold: CAS snapshot and restore round-trips conserve file bytes, modes, timestamps, symlinks, rename deltas, and deterministic snapshot keys
+  must_hold: Content-addressed blobs, chunks, manifests, and fm graphs verify their digests and affected paths on every read, failing closed on tamper or loss
+  must_hold: Incremental restore applies full plus incremental bundles and Git objects to the exact recorded ref heads with fsck passing
+  must_hold: D6 backup preparation exports full and incremental bundles that restore identical ref heads and refuses missing CAS or read-only ledgers
+  must_hold: Restore drill compares restored transcripts and Git refs against record hashes, live refs, and commit maps and reports every mismatch
+  must_hold: Restore drill enforces chain key isolation, safe member extraction, scratch guards, and disk floor limits
+  must_hold: Restore drill fsck fails closed on corrupt packs with bounded diagnostics and never hides a corrupt pack
+  must_hold: Restored PostgreSQL events decode end to end and match the recorded event count and max event id
+  must_not: Silently lose blobs, chunks, transcript bytes, or manifest entries or accept tampered snapshot or manifest bytes
+  must_not: Restore across mismatched encryption keys, extract unsafe archive members, or hide corrupt Git packs from fsck
+  must_not: Report restore parity when restored refs, transcripts, or event counts differ from the record or live ledger head
+  must_not: Proceed with D6 backup when the CAS store is missing or the referenced ledger is read-only
+  positive p_store_hmac_plan oracle=test:store_hmac_plan_and_allowlist_contract: Store HMAC, append planning, ranges, and bucket allowlists hold
+  positive p_store_put_verify oracle=test:store_put_append_dedup_and_verify_contract: Store puts append incrementally, deduplicate, rebuild bytes, and verify segment objects
+  positive p_store_manifest oracle=test:store_manifest_generation_and_key_rotation_contract: Manifest generation ordering and encryption key rotation stay consistent
+  positive p_store_restore_atomic oracle=test:store_restore_partial_and_otmpfile_atomicity_contract: Store restores stay atomic and refuse partial or raced targets
+  positive p_cas_roundtrip oracle=test:cas_cross_store_determinism_and_round_trip_contract: CAS snapshots round-trip bytes, metadata, symlinks, and deterministic keys across stores
+  positive p_cas_dedup_rename oracle=test:cas_dedup_renames_delta_and_rollback_contract: CAS deduplicates blobs, records rename deltas, and restores changed paths
+  positive p_cas_integrity oracle=test:cas_integrity_tampering_security_and_fm_graph_contract: CAS verify and snapshot detect tampered chunks, blobs, and manifests
+  positive p_cas_crafted_manifest oracle=test:cas_crafted_manifest_and_fm_graph_validation_contract: CAS manifests validate hierarchy, sizes, parent keys, and index versions
+  positive p_cas_rollback oracle=test:cas_rollback_guard_and_read_only_open_contract: CAS restore rollback guards clean partial targets and read-only opens write nothing
+  positive p_d6_backup oracle=test:d6_backup_source_preparation_full_incremental_and_fail_closed_contract: D6 backup preparation exports full and incremental bundles restoring identical heads
+  positive p_drill_transcripts oracle=test:drill_transcript_prefix_and_git_ref_comparison_contract: Drill transcript records and live comparison detect every size and hash mismatch
+  positive p_drill_refs oracle=test:drill_git_ref_comparison_and_commit_map_contract: Drill Git ref comparison classifies same, newer, dropped, unknown, and mismatched commits
+  positive p_drill_chain oracle=test:drill_chain_key_isolation_and_scratch_guards_contract: Drill chains isolate seal keys and guard scratch parent paths
+  positive p_drill_extraction oracle=test:drill_selective_extraction_floor_and_plain_manifest_safety_contract: Drill extraction filters unsafe members and enforces the disk floor
+  positive p_drill_restore_repo oracle=test:drill_restore_repo_full_plus_incremental_bundle_contract: Drill restores full plus incremental bundles to the recorded ref heads with fsck clean
+  positive p_drill_fsck_ro oracle=test:drill_fsck_passes_with_read_only_pack_dir: Drill fsck passes against a read-only pack directory
+  positive p_drill_fsck_corrupt oracle=test:drill_fsck_does_not_hide_a_corrupt_pack_and_attaches_diagnostics: Drill fsck reports corrupt packs with bounded diagnostics instead of hiding them
+  positive p_verify_restored_events oracle=test:verify_restored_events_live_pg_contract: Restored PostgreSQL events decode end to end against live ledger rows
+  positive p_restore_prefix oracle=test:verify_restored_events_and_scratch_prefix_isolation_contract: Backup record readers isolate fleet and scratch prefixes
+  positive p_record_key_policy oracle=test:record_object_key_rotation_and_store_policy_contract: Backup records bind seal keys and object headers to the same key
+  positive p_keep_bucket oracle=test:keep_bucket_guard_and_encryption_key_rotation_contract: Backup writes refuse the Keep bucket and validate key names and files
+  positive p_drill_plain_tree oracle=test:drill_plain_tree_and_linux_fifo_manifest_contract: Drill plain-tree guards reject symlinks before removal
+  counterexample c_blob_loss oracle=test:store_put_append_dedup_and_verify_contract: Removing a segment object must be reported as missing rather than silently ignored
+  counterexample c_manifest_tamper oracle=test:cas_integrity_tampering_security_and_fm_graph_contract: Mutated chunk or blob bytes and injected, whitespace, or reordered manifests must fail closed
+  counterexample c_crafted_manifest oracle=test:cas_crafted_manifest_and_fm_graph_validation_contract: Hierarchy conflicts, size mismatches, invalid parent keys, and index version drift must be refused
+  counterexample c_wrong_version_manifest oracle=test:store_manifest_generation_and_key_rotation_contract: Old-schema or malformed newest manifests and cross-key reads must be refused
+  counterexample c_corrupt_pack oracle=test:drill_fsck_does_not_hide_a_corrupt_pack_and_attaches_diagnostics: A truncated pack must fail both fsck attempts with bounded diagnostics
+  counterexample c_chain_key_crossing oracle=test:drill_chain_key_isolation_and_scratch_guards_contract: A bundle chain crossing seal keys or missing a stored base must be refused
+  counterexample c_transcript_mismatch oracle=test:drill_transcript_prefix_and_git_ref_comparison_contract: Mismatched transcript bytes or missing record hashes must be reported, not passed
+  counterexample c_ref_mismatch oracle=test:drill_git_ref_comparison_and_commit_map_contract: Dropped, unknown, or mismatched live refs must fail the restore drill outcome
+  counterexample c_member_escape oracle=test:drill_selective_extraction_floor_and_plain_manifest_safety_contract: Archive members escaping selected prefixes must be rejected before extraction
+  counterexample c_d6_missing_cas oracle=test:d6_backup_source_preparation_full_incremental_and_fail_closed_contract: D6 backup preparation without a CAS store must fail closed without creating one
+  counterexample c_decode_failure oracle=test:verify_restored_events_live_pg_contract: Invalid restored spawn_events rows must fail decode instead of counting as restored
+  counterexample c_record_key_mismatch oracle=test:record_object_key_rotation_and_store_policy_contract: Records and object headers naming different seal keys must be refused
+  counterexample c_keep_bucket_refusal oracle=test:keep_bucket_guard_and_encryption_key_rotation_contract: Writes to the Keep bucket and malformed key names must be refused without leaking secrets
+  counterexample c_symlink_escape oracle=test:drill_plain_tree_and_linux_fifo_manifest_contract: Symlinks inside a drill tree must be rejected before removal touches targets
+  counterexample c_restore_partial_raced oracle=test:store_restore_partial_and_otmpfile_atomicity_contract: Partial writes and raced restore targets must be refused without overwriting another file

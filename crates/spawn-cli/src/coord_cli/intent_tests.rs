@@ -17,7 +17,7 @@ use super::revision::{Binding, ContractInput};
 const GOLDEN_CONTRACT: &[u8] =
     include_bytes!("../../../spawn-core/testdata/context-v1/task-contract.ctx");
 
-const WORKSPACE_INTENT_SPECS: [(&str, &str); 4] = [
+const WORKSPACE_INTENT_SPECS: [(&str, &str); 7] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../../spec/intent/delivery-conservation.intent"),
@@ -33,6 +33,18 @@ const WORKSPACE_INTENT_SPECS: [(&str, &str); 4] = [
     (
         "spec/intent/d6-cas-integrity.intent",
         include_str!("../../../../spec/intent/d6-cas-integrity.intent"),
+    ),
+    (
+        "spec/intent/integrate-land.intent",
+        include_str!("../../../../spec/intent/integrate-land.intent"),
+    ),
+    (
+        "spec/intent/node-gateway-lease.intent",
+        include_str!("../../../../spec/intent/node-gateway-lease.intent"),
+    ),
+    (
+        "spec/intent/backup-restore-drill.intent",
+        include_str!("../../../../spec/intent/backup-restore-drill.intent"),
     ),
 ];
 

@@ -2153,6 +2153,105 @@ mod database_tests {
     }
 
     #[test]
+    fn d6_unaccepted_or_mismatched_candidate_lands_fail_closed() {
+        let expect_main_unchanged = |f: &D6ReviewFixture, label: &str| {
+            assert_eq!(
+                latest_main_ref_snapshot(&f.harness.store, &f.project),
+                f.base_pub.snapshot.to_string(),
+                "{label}"
+            );
+        };
+
+        let f = D6ReviewFixture::new("missions_d6_unaccepted", "missions-d6-unaccepted");
+        for mode in [super::LandMode::FfOnly, super::LandMode::Squash] {
+            let err = f
+                .execute_land(mode, false)
+                .expect_err("unaccepted D6 task land must refuse");
+            assert!(err.contains("no accepted gate verdict"), "{err}");
+            expect_main_unchanged(&f, "unaccepted candidate moved D6 main");
+        }
+
+        let wrong_tree = D6ReviewFixture::new("missions_d6_wrong_tree", "missions-d6-wrong-tree");
+        let tampered = publish_tree_commit(
+            &wrong_tree.harness.cas,
+            &wrong_tree.harness.ledger,
+            &PublishSpec {
+                project: &wrong_tree.project,
+                kind: spawn_host::D6RefKind::Branch,
+                ref_name: "refs/heads/integrate-wrong-tree",
+                files: &[(b"hello.txt", b"tampered line\n")],
+                parents: &[
+                    wrong_tree.base_pub.snapshot.clone(),
+                    wrong_tree.task_pub.snapshot.clone(),
+                ],
+                at_ms: 1_700_000_300_000,
+                msg: "wrong tree integrate candidate",
+            },
+        );
+        record_task_gate_acceptance(
+            &wrong_tree.harness.store,
+            wrong_tree.task_id,
+            &wrong_tree.base_pub.git_oid.to_hex(),
+            &tampered.git_oid.to_hex(),
+            &wrong_tree.project,
+        );
+        let err = wrong_tree
+            .execute_land(super::LandMode::Squash, false)
+            .expect_err("wrong-tree D6 squash land must refuse");
+        assert!(
+            err.contains("does not match expected squashed tree"),
+            "{err}"
+        );
+        expect_main_unchanged(&wrong_tree, "wrong-tree candidate moved D6 main");
+
+        let wrong_base = D6ReviewFixture::new("missions_d6_wrong_base", "missions-d6-wrong-base");
+        let unrelated = wrong_base.harness.publish_branch(
+            &wrong_base.project,
+            "refs/heads/unrelated-root",
+            &[(b"hello.txt", b"unrelated root\n")],
+            &[],
+            1_700_000_400_000,
+            "unrelated root",
+        );
+        let off_base = publish_tree_commit(
+            &wrong_base.harness.cas,
+            &wrong_base.harness.ledger,
+            &PublishSpec {
+                project: &wrong_base.project,
+                kind: spawn_host::D6RefKind::Branch,
+                ref_name: "refs/heads/integrate-wrong-base",
+                files: &[(b"hello.txt", b"updated line\nsecond line\n")],
+                parents: std::slice::from_ref(&unrelated.snapshot),
+                at_ms: 1_700_000_500_000,
+                msg: "wrong base integrate candidate",
+            },
+        );
+        record_task_gate_acceptance(
+            &wrong_base.harness.store,
+            wrong_base.task_id,
+            &wrong_base.base_pub.git_oid.to_hex(),
+            &off_base.git_oid.to_hex(),
+            &wrong_base.project,
+        );
+        for (mode, needle) in [
+            (
+                super::LandMode::FfOnly,
+                "does not descend from current main",
+            ),
+            (
+                super::LandMode::Squash,
+                "do not descend from expected base snapshot",
+            ),
+        ] {
+            let err = wrong_base
+                .execute_land(mode, false)
+                .expect_err("wrong-base D6 candidate land must refuse");
+            assert!(err.contains(needle), "{err}");
+            expect_main_unchanged(&wrong_base, "wrong-base candidate moved D6 main");
+        }
+    }
+
+    #[test]
     fn d6_task_commits_diff_and_land_work_against_pg_and_cas() {
         let f = D6ReviewFixture::new("missions_d6_review", "missions-d6-review");
         f.assert_commits_and_diff();
