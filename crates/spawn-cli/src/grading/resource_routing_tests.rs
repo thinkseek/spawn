@@ -526,6 +526,14 @@ fn semantic_classifier_endpoint_key_strips_secrets_and_handles_edge_cases() {
         endpoint_key("user:secret@proxy.internal:8080/v1", "m"),
         endpoint_key("proxy.internal:8080/v1", "m")
     );
+    assert_eq!(
+        endpoint_key("//alice:secret@example.org/v1", "m"),
+        "example.org/v1|m"
+    );
+    assert_eq!(
+        endpoint_key("alice:secret@example.org/proxy/https://upstream", "m"),
+        "example.org/proxy/https://upstream|m"
+    );
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

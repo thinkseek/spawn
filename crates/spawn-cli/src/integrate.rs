@@ -6786,15 +6786,22 @@ pub(crate) fn record_id(store: &PostgresStore, value: &Value) -> Result<i64, Str
     store.integrator_record(&judging::named(&bound(value))).se()
 }
 
+fn gate_event_is_quality(value: &Value) -> bool {
+    matches!(
+        spawn_core::grading::AttemptFailureKind::of_gate_event_with_note(
+            value["verdict"].as_str().unwrap_or_default(),
+            value["refusal_kind"].as_str(),
+            value["reason"].as_str(),
+            value["note"].as_str(),
+        ),
+        Some(spawn_core::grading::AttemptFailureKind::AgentQuality {})
+    )
+}
+
 pub(crate) fn record_gated(store: &PostgresStore, value: &Value) -> Result<Option<Value>, String> {
     let task = value["id"].as_i64();
     let verdict = value["verdict"].as_str().unwrap_or_default();
-    let refusal_kind = value["refusal_kind"].as_str();
-    let reason = value["reason"].as_str().or_else(|| value["note"].as_str());
-    let is_quality = matches!(
-        spawn_core::grading::AttemptFailureKind::of_gate_event(verdict, refusal_kind, reason),
-        Some(spawn_core::grading::AttemptFailureKind::AgentQuality {})
-    );
+    let is_quality = gate_event_is_quality(value);
     let reroute = match task
         .filter(|_| is_quality)
         .map(|t| crate::grading::gate_reroute(store, t, verdict))

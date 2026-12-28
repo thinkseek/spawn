@@ -1187,3 +1187,15 @@ fn copy_tree_keeps_modes_and_symlinks_and_chmod_never_follows_them() {
     super::chmod_u_rwx(&src);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn gate_event_is_quality_checks_note_alongside_reason() {
+    for (reason, note, expected) in [
+        ("gate failed", "verify_chain refused: bad digest", false),
+        ("", "base does not build", false),
+        ("tests failed", "assertion mismatch in handler", true),
+    ] {
+        let ev = json!({ "verdict": "rejected", "reason": reason, "note": note });
+        assert_eq!(super::gate_event_is_quality(&ev), expected, "{ev}");
+    }
+}

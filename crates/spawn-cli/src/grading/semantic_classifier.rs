@@ -146,10 +146,19 @@ fn create_private(path: &Path, bytes: &[u8]) -> bool {
     }
 }
 
+fn is_valid_scheme(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
 pub(super) fn endpoint_key(url: &str, model: &str) -> String {
     let u = url.split(['?', '#']).next().unwrap_or(url);
     let u = u.trim_end_matches('/');
-    let (s, rest) = u.split_once("://").map_or(("", u), |p| p);
+    let (s, rest) = match u.split_once("://") {
+        Some((cand, r)) if !cand.contains('/') && is_valid_scheme(cand) => (cand, r),
+        _ => ("", u.strip_prefix("//").unwrap_or(u)),
+    };
     let (auth, path) = rest.split_once('/').unwrap_or((rest, ""));
     let host = auth.rsplit_once('@').map_or(auth, |(_, h)| h);
     let (p1, p2) = if s.is_empty() { ("", "") } else { (s, "://") };
