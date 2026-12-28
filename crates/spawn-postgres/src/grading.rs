@@ -85,7 +85,28 @@ with ev as (
                 or ((e.kind -> 'detail' -> 'record' ->> 'quality') is null
                     and e.kind -> 'detail' -> 'record' ->> 'by' = 'remote-report-refused')))
           or ((e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'
-              and coalesce(e.kind -> 'detail' -> 'record' -> 'action' ->> 'type', '') <> 'refresh_facts')))
+              and coalesce(e.kind -> 'detail' -> 'record' -> 'action' ->> 'type', '') <> 'refresh_facts'))), history as materialized (
+  select session_seq, recorded_at_ms,
+         kind -> 'detail' -> 'record' ->> 'id' as task_key,
+         kind -> 'detail' -> 'record' ->> 'type' as event_type,
+         kind -> 'detail' -> 'record' ->> 'remote_job' as remote_job
+    from spawn_events
+   where session_id = 'session_control' and event_name = 'control.recorded'
+     and (kind -> 'detail' -> 'record' ->> 'type') in ('task.gated', 'task.reported', 'task.reviewed', 'task.delivered')
+), prior as (
+  select e.session_seq,
+         max(p.recorded_at_ms) filter (where p.event_type in ('task.gated', 'task.reported')) as prev_gate_ms,
+         max(p.recorded_at_ms) filter (where p.event_type = 'task.reviewed') as prev_review_ms,
+         max(p.recorded_at_ms) filter (where p.event_type = 'task.delivered') as prev_deliver_ms,
+         -- The delivery job follows sequence order, even when timestamps are out of order.
+         (array_agg(p.remote_job order by p.session_seq desc) filter (where p.event_type = 'task.delivered'))[1] as prev_deliver_job,
+         max(p.recorded_at_ms) filter (where p.event_type in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
+    from ev e
+    join history p on p.task_key = (e.r ->> 'id')
+     and p.session_seq < e.session_seq and p.recorded_at_ms <= e.recorded_at_ms
+   where (e.r ->> 'type') in ('task.gated', 'task.reviewed') and (e.r ->> 'id') ~ '^[0-9]+$'
+   group by e.session_seq
+)
 select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
        e.recorded_at_ms as recorded_at_ms,
        e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
@@ -113,17 +134,7 @@ select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
        coalesce(k.created_at_ms >= $1 and (k.state in ('landed', 'accepted') or (k.state = 'cancelled' and k.quality_rejections > 0)), false) as judged
   from ev e
   left join mission_tasks k on k.id = (case when (e.r ->> 'id') ~ '^[0-9]+$' then (e.r ->> 'id')::bigint end)
-  left join lateral (
-    select max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.gated', 'task.reported')) as prev_gate_ms,
-           max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed') as prev_review_ms,
-           max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered') as prev_deliver_ms,
-           (array_agg(p.kind -> 'detail' -> 'record' ->> 'remote_job' order by p.session_seq desc) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') = 'task.delivered'))[1] as prev_deliver_job,
-           max(p.recorded_at_ms) filter (where (p.kind -> 'detail' -> 'record' ->> 'type') in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
-      from spawn_events p
-     where e.r ->> 'type' in ('task.gated', 'task.reviewed')
-       and p.session_id = 'session_control' and p.event_name = 'control.recorded'
-       and (p.kind -> 'detail' -> 'record' ->> 'id') = (e.r ->> 'id')
-       and p.session_seq < e.session_seq and p.recorded_at_ms <= e.recorded_at_ms) prev on true
+  left join prior prev on prev.session_seq = e.session_seq
  where (e.r ->> 'id') ~ '^[0-9]+$'
  order by e.session_seq";
 
