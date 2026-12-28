@@ -22,6 +22,7 @@ pub(super) const MAX_RETAINED_SHAPE_CURRENT: usize = 1_024;
 /// Transient 503 overload/lock-busy episodes (e.g. rolling deploy `init-db`) clear
 /// after 3 minutes of quiet instead of lingering for the full 30-minute 500 window.
 pub(super) const TRANSIENT_503_QUIET_MS: i64 = 180_000;
+pub(super) const TRANSIENT_503_MIN_COUNT: u64 = 3;
 
 pub(super) fn episode_key(service: Service, fingerprint: &str, first_at_ms: i64) -> String {
     format!("{KIND}:{}:{fingerprint}:{first_at_ms}", service.slug())
@@ -151,6 +152,10 @@ impl ServerEpisode {
         } else {
             configured_quiet_ms
         }
+    }
+
+    fn meets_fire_threshold(&self) -> bool {
+        self.status != 503 || self.count >= TRANSIENT_503_MIN_COUNT
     }
 
     fn clear_evidence(&self, now: i64, quiet_ms: i64) -> Value {
@@ -559,14 +564,23 @@ impl Monitor {
         self.known.get(key).is_some_and(|row| !row.open())
     }
 
+    fn episode_evictable(&self, key: &str) -> bool {
+        self.is_closed_alert(key)
+            || (!self.known.contains_key(key)
+                && self
+                    .server_episodes
+                    .get(key)
+                    .is_some_and(|ep| !ep.meets_fire_threshold()))
+    }
+
     fn prune_server_state(&mut self, now: i64) {
         let configured_quiet_ms = self.settings.server_error_quiet_ms;
         let aged_out: Vec<String> = self
             .server_episodes
             .iter()
             .filter(|(key, ep)| {
-                ep.sync == EpisodeSync::Synced
-                    && self.is_closed_alert(key)
+                ((ep.sync == EpisodeSync::Synced && self.is_closed_alert(key))
+                    || (!self.known.contains_key(*key) && !ep.meets_fire_threshold()))
                     && now.saturating_sub(ep.last_at_ms)
                         >= ep.quiet_threshold_ms(configured_quiet_ms)
             })
@@ -579,7 +593,7 @@ impl Monitor {
             let Some(key) = self
                 .server_episodes
                 .iter()
-                .filter(|(k, _)| self.is_closed_alert(k))
+                .filter(|(k, _)| self.episode_evictable(k))
                 .min_by_key(|(k, ep)| (ep.last_at_ms, (*k).clone()))
                 .map(|(k, _)| k.clone())
             else {
@@ -593,7 +607,7 @@ impl Monitor {
             let Some(shape) = self
                 .server_shape_current
                 .iter()
-                .filter(|(_, k)| self.is_closed_alert(k))
+                .filter(|(_, k)| self.episode_evictable(k))
                 .min_by_key(|((_, fp), k)| {
                     let last = self.server_episodes.get(*k).map_or(0, |ep| ep.last_at_ms);
                     (last, fp.clone(), (*k).clone())
@@ -603,7 +617,7 @@ impl Monitor {
                 break;
             };
             if let Some(key) = self.server_shape_current.remove(&shape)
-                && self.is_closed_alert(&key)
+                && self.episode_evictable(&key)
             {
                 self.server_episodes.remove(&key);
             }
@@ -624,13 +638,15 @@ impl Monitor {
             };
             let quiet_ms = ep.quiet_threshold_ms(configured_quiet_ms);
             let event = match self.known.get(&key) {
-                None => Some(Event::fire(
-                    key.clone(),
-                    KIND,
-                    ep.service.slug(),
-                    ep.evidence(now),
-                    ep.alert_text(),
-                )),
+                None => ep.meets_fire_threshold().then(|| {
+                    Event::fire(
+                        key.clone(),
+                        KIND,
+                        ep.service.slug(),
+                        ep.evidence(now),
+                        ep.alert_text(),
+                    )
+                }),
                 Some(row) if row.open() => {
                     if now.saturating_sub(ep.last_at_ms) >= quiet_ms {
                         Some(Event::clear(key.clone(), ep.clear_evidence(now, quiet_ms)))
