@@ -40,6 +40,7 @@ mod friction_analyst;
 mod gate;
 mod gc;
 mod grading;
+mod guardian_judge;
 mod integrate;
 mod judge_watch;
 mod main_merge;

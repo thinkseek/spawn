@@ -163,6 +163,21 @@ fn request_reply_and_endpoint_contract() {
         assert!(pos >= prev, "declaration order");
         prev = pos;
     }
+    let blocked_desc = v["questions"]["semantic_state"]["criteria"]["BLOCKED"]
+        .as_str()
+        .expect("BLOCKED criteria");
+    let instructions = v["questions"]["semantic_state"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(
+        instructions.contains("429")
+            && instructions.contains("quota usage limit")
+            && instructions.contains("Update available")
+            && instructions.contains("Syntax theme:")
+            && blocked_desc.contains("API/quota/auth error")
+            && blocked_desc.contains("CLI modal"),
+        "prompt must classify API errors and CLI modals as BLOCKED: {instructions} / {blocked_desc}"
+    );
 
     let j1 = parse_reply(ANSWER).expect("live answer");
     assert!(

@@ -902,6 +902,13 @@ impl Fleet {
             }
             laps.lap("observer");
         }
+        if self.sessions == Sessions::Open
+            && let Some(runtime) = self.host.runtime_mut()
+            && let Some(judge) = runtime.judge.clone()
+            && let Err(error) = runtime.guardian_judge.tick(open, judge.as_ref(), now)
+        {
+            Fleet::fail(errors, "guardian_judge", &error);
+        }
         lines.extend(
             self.disk
                 .check(open)

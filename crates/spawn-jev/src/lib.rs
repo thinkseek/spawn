@@ -30,7 +30,11 @@ const INSTRUCTIONS: &str = "What is the semantic state of this coding agent sess
 Deterministic rules could not decide it; `ambiguity` says why. Read \
 `screen_tail`, the agent's terminal as a person would see it, and `task`, \
 what the agent was asked to do. An agent that ended its turn with a question \
-or a request for a decision is BLOCKED, not WAITING. An agent whose task is \
+or a request for a decision is BLOCKED, not WAITING. An agent stopped by an \
+API, quota, rate-limit, or auth error (e.g. API Error, 429, 503, quota usage \
+limit, rate limit) or stuck on an interactive CLI prompt (e.g. Update \
+available / enter continue · esc skip, Syntax theme: / onboarding picker, \
+trust or permission dialog) is BLOCKED, not WAITING. An agent whose task is \
 done and that says so is COMPLETED.";
 const NEEDS_HUMAN_INSTRUCTIONS: &str = "Does this agent need a human to answer, decide, \
 approve or fix something before it can continue its task?";
@@ -38,8 +42,12 @@ approve or fix something before it can continue its task?";
 fn description(state: SemanticState) -> &'static str {
     match state {
         SemanticState::Working => "the agent is running a tool or a model turn",
-        SemanticState::Waiting => "the agent stopped and waits for the next prompt",
-        SemanticState::Blocked => "the agent waits for a permission answer from a human",
+        SemanticState::Waiting => {
+            "the agent stopped cleanly at a ready prompt and waits for the next task"
+        }
+        SemanticState::Blocked => {
+            "the agent is blocked on a permission dialog, human question, API/quota/auth error (429, 503, quota limit), or interactive CLI modal (update prompt, theme/onboarding picker)"
+        }
         SemanticState::Completed => "the task reached a terminal state",
         SemanticState::Unknown => "the evidence is not enough to decide",
     }

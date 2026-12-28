@@ -980,6 +980,7 @@ fn guardian_failover_beat_adversarial_contracts() {
         restarts: 1,
         last_error: None,
         activity: Some("Monitoring n252 health".into()),
+        screen_preview: Some(vec!["❯ ready".into()]),
         updated_at_ms: Some(1_795_600_000_000),
     });
     assert_eq!(Beat::parse(&beat.to_bytes().unwrap()).unwrap(), beat);
@@ -1004,13 +1005,44 @@ fn guardian_failover_beat_adversarial_contracts() {
         bad_pool.validate().unwrap_err(),
         Error::Body("guardian.pool")
     );
-    let mut bad_cand = base_g;
+    let mut bad_cand = base_g.clone();
     bad_cand.terminal_local = Some("guardian-n252".into());
     bad_cand.candidates = vec!["bad\ncand".into()];
     assert_eq!(
         bad_cand.validate().unwrap_err(),
         Error::Body("guardian.candidates")
     );
+    let mut bad_prev_len = base_g.clone();
+    bad_prev_len.terminal_local = Some("guardian-n252".into());
+    bad_prev_len.screen_preview = Some((0..9).map(|i| format!("l{i}")).collect());
+    assert_eq!(
+        bad_prev_len.validate().unwrap_err(),
+        Error::Body("guardian.screen_preview")
+    );
+    let mut ok_prev_96 = base_g.clone();
+    ok_prev_96.terminal_local = Some("guardian-n252".into());
+    ok_prev_96.screen_preview = Some(vec!["x".repeat(96)]);
+    assert!(ok_prev_96.validate().is_ok());
+    let mut bad_prev_chars = base_g.clone();
+    bad_prev_chars.terminal_local = Some("guardian-n252".into());
+    bad_prev_chars.screen_preview = Some(vec!["x".repeat(97)]);
+    assert_eq!(
+        bad_prev_chars.validate().unwrap_err(),
+        Error::Body("guardian.screen_preview")
+    );
+    let mut bad_prev_nul = base_g.clone();
+    bad_prev_nul.terminal_local = Some("guardian-n252".into());
+    bad_prev_nul.screen_preview = Some(vec!["ok\0bad".into()]);
+    assert_eq!(
+        bad_prev_nul.validate().unwrap_err(),
+        Error::Body("guardian.screen_preview")
+    );
+    let mut omitted = base_g;
+    omitted.terminal_local = Some("guardian-n252".into());
+    omitted.screen_preview = None;
+    let encoded = serde_json::to_string(&omitted).unwrap();
+    assert!(!encoded.contains("screen_preview"));
+    assert!(omitted.validate().is_ok());
 }
 
 #[test]
