@@ -1049,3 +1049,55 @@ test("InboxView hides InboxKeyHint on mobile/touch viewports and localizes missi
   lacksAll(en, ["门禁连续"]);
   i18n.setLocale("en");
 });
+
+test("ProjectResidentsBand humanizes canonical session_resident_rsi ids and preserves data-resident-session", async () => {
+  const { ProjectResidentsBand, humanizeResidentSession } = await import(
+    "../src/components/agents/ProjectResidentsBand.tsx"
+  );
+  assert.equal(humanizeResidentSession("session_resident_rsi", "rsi", "zh"), null);
+  assert.equal(humanizeResidentSession("  session_resident_rsi  ", "rsi", "en"), null);
+  assert.equal(humanizeResidentSession("", "rsi", "zh"), null);
+  assert.equal(humanizeResidentSession("session_rsi", "rsi", "zh"), null);
+  assert.equal(
+    humanizeResidentSession("session_resident_custom_alpha", "rsi", "zh"),
+    "专属会话 · custom alpha",
+  );
+  assert.equal(
+    humanizeResidentSession("session_resident_custom_alpha", "rsi", "en"),
+    "Session · custom alpha",
+  );
+
+  const residents = [
+    { name: "rsi", state: "approved", session_id: "session_resident_rsi" },
+    { name: "ops", state: "approved", session_id: "session_resident_ops" },
+  ];
+  const unboundHtml = renderToStaticMarkup(
+    React.createElement(ProjectResidentsBand, {
+      locale: "zh",
+      residents,
+      missions: [],
+      liveResidents: [],
+      nodes: [],
+      query: "",
+      onOpenAgent: noop,
+    }),
+  );
+  hasAll(unboundHtml, ['data-resident-session="session_resident_rsi"', "专属常驻会话 · 待绑定项目"]);
+  lacksAll(unboundHtml, [">session_resident_rsi<"]);
+
+  const boundHtml = renderToStaticMarkup(
+    React.createElement(ProjectResidentsBand, {
+      locale: "zh",
+      residents,
+      missions: [
+        { id: 7, state: "active", text: "# RSI Self-Improvement\nKeep shipping.", objectives: { resident: "rsi" } },
+      ],
+      liveResidents: [],
+      nodes: [],
+      query: "",
+      onOpenAgent: noop,
+    }),
+  );
+  hasAll(boundHtml, ['data-resident-session="session_resident_rsi"']);
+  lacksAll(boundHtml, [">session_resident_rsi<", "专属常驻会话 · 待绑定项目"]);
+});

@@ -216,7 +216,7 @@ export function ScorecardView({
       actions={
         <>
           <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
-          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 max-w-44 sm:max-w-56 pointer-coarse:h-10" />
+          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 max-w-44 sm:max-w-56 pointer-coarse:h-11" />
           <LiveStatus
             error={scorecard.error}
             label={
@@ -229,19 +229,16 @@ export function ScorecardView({
           />
         </>
       }
-      bodyClassName="flex flex-col overflow-hidden"
+      bodyClassName={!data ? "grid place-items-center px-6 text-center" : undefined}
     >
       {!data ? (
-        <div className="grid flex-1 place-items-center px-6 text-center">
-          <p className="max-w-xl text-caption text-faint-foreground">
-            {scorecard.error
-              ? `${t("评分卡加载失败：", "Could not load the scorecard: ")}${scorecard.error}`
-              : t("正在加载评分卡…", "Loading the scorecard…")}
-          </p>
-        </div>
+        <p className="max-w-xl text-caption text-faint-foreground">
+          {scorecard.error
+            ? `${t("评分卡加载失败：", "Could not load the scorecard: ")}${scorecard.error}`
+            : t("正在加载评分卡…", "Loading the scorecard…")}
+        </p>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 pb-[max(2rem,env(safe-area-inset-bottom))] sm:p-5">
             {scorecard.error && (
               <NoticeBanner tone="fail" icon={<OctagonAlert size={14} className="text-destructive" />}>
                 <div className="text-label">
@@ -298,7 +295,6 @@ export function ScorecardView({
             )}
             <FleetDecisions decisions={decisions} mission={mission} />
             {mission === null && <CoreLinesSection />}
-          </div>
         </div>
       )}
     </PageShell>
@@ -415,7 +411,7 @@ function ScopeCard(p: {
         }
       />
       <TrustHero trust={scope.trust} minN={minN} />
-      <div data-sc-kpi-grid className="grid grid-cols-2 gap-3 p-4 sm:gap-4 lg:grid-cols-3 [&>*]:min-w-0">
+      <div data-sc-kpi-grid className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 sm:gap-4 sm:p-4 lg:grid-cols-3 [&>*]:min-w-0">
         {DIMENSION_KEYS.map((key) => (
           <DimensionTile
             key={key}
@@ -509,7 +505,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
       <div
         className={cx(
           "mt-3 grid gap-2 [&>*]:min-w-0",
-          pillars.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2 lg:grid-cols-4",
+          pillars.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4",
         )}
       >
         {pillars.map((p) => (
@@ -575,8 +571,7 @@ function DimensionTile(p: {
             )}
           >
             <span aria-hidden="true">{mark.arrow}</span>
-            <span className="hidden sm:inline">{mark.label}</span>
-            <span className="sr-only sm:hidden">{mark.label}</span>
+            <span>{mark.label}</span>
           </span>
         )}
       </div>
@@ -590,11 +585,11 @@ function DimensionTile(p: {
       ) : (
         <div className="text-caption font-medium text-muted-foreground">{shown.text}</div>
       )}
-      <div className="truncate text-micro text-faint-foreground" title={unitText}>
+      <div className="text-pretty text-micro text-faint-foreground sm:truncate" title={unitText}>
         {unitText}
       </div>
       {note && (
-        <div className="truncate text-micro text-muted-foreground" title={note}>
+        <div className="text-pretty text-micro text-muted-foreground sm:truncate" title={note}>
           {note}
         </div>
       )}
