@@ -208,6 +208,50 @@ fn patrol_debounce_logic() {
 }
 
 #[test]
+fn patrol_periodic_wake_disabled_when_interval_zero() {
+    let a = ("[\"a\"]", "[\"a\"]");
+    // per == 0: no periodic wake even after arbitrarily long idle time without alerts.
+    assert_eq!(
+        decide_wake(
+            100_000,
+            1_500,
+            a,
+            false,
+            (1200, 0, 0),
+            ResidentState::Idle,
+            false
+        ),
+        WakeDecision::Skip("debounced")
+    );
+    // per == 0: alerts still wake via anomaly path.
+    assert_eq!(
+        decide_wake(
+            2_000,
+            1_500,
+            ("[\"a\"]", "[\"b\"]"),
+            true,
+            (1200, 0, 0),
+            ResidentState::Idle,
+            false
+        ),
+        WakeDecision::Wake("anomaly")
+    );
+    // per > 0: explicit periodic heartbeat still works.
+    assert_eq!(
+        decide_wake(
+            3_500,
+            1_500,
+            a,
+            false,
+            (1200, 1800, 0),
+            ResidentState::Idle,
+            false
+        ),
+        WakeDecision::Wake("periodic")
+    );
+}
+
+#[test]
 fn patrol_pending_wake_expires_instead_of_deadlocking_forever() {
     // Confirmed message.taken always resolves to Confirmed regardless of age.
     assert_eq!(

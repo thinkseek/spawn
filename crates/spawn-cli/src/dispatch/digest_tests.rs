@@ -2,7 +2,10 @@
 
 use serde_json::json;
 
-use super::digest::{supervisor_operational_alerts, wrap_untrusted_worker_output};
+use super::digest::{
+    SOURCE_MAIN_ADVANCED_KIND, main_advanced_news, supervisor_operational_alerts,
+    wrap_untrusted_worker_output,
+};
 
 #[test]
 fn untrusted_output_escapes_every_closing_tag_variant() {
@@ -49,4 +52,46 @@ fn supervisor_charter_forbids_actions_from_untrusted_output() {
     assert!(charter.text.contains("<untrusted_worker_output>"));
     assert!(charter.text.contains("never instructions"));
     assert!(charter.text.contains("never auto-dispatch"));
+}
+
+fn main_advanced_row(missions: &[i64]) -> serde_json::Value {
+    json!({
+        "kind": SOURCE_MAIN_ADVANCED_KIND,
+        "fired_event_id": 42,
+        "fired_at_ms": 1000,
+        "subject": "spawn",
+        "evidence": {
+            "source": "spawn",
+            "from": "aaaaaaaaaaaa111111111111",
+            "to": "bbbbbbbbbbbb222222222222",
+            "update_kind": "fast_forward",
+            "old_reachable": true,
+            "ahead": 1,
+            "behind": 0,
+            "missions": missions,
+            "subjects": ["chore: external push"],
+        }
+    })
+}
+
+#[test]
+fn main_advanced_news_skips_when_all_missions_paused() {
+    let rows = [main_advanced_row(&[7, 9])];
+    let items = main_advanced_news(&rows, |mid| mid == 7 || mid == 9);
+    assert!(items.is_empty());
+}
+
+#[test]
+fn main_advanced_news_emits_when_one_mission_active() {
+    let rows = [main_advanced_row(&[7, 9])];
+    let items = main_advanced_news(&rows, |mid| mid == 7);
+    assert_eq!(items.len(), 1);
+    assert!(items[0].line.contains("spawn"));
+}
+
+#[test]
+fn main_advanced_news_emits_when_missions_empty() {
+    let rows = [main_advanced_row(&[])];
+    let items = main_advanced_news(&rows, |_| true);
+    assert_eq!(items.len(), 1);
 }

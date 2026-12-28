@@ -734,6 +734,7 @@ type RecordExtractor = (&'static str, fn(&[Value]) -> Vec<Escalation>);
 
 fn record_items(
     store: &PostgresStore,
+    work: &Work,
 ) -> Result<(Vec<Escalation>, Result<stall::Stalls, String>), String> {
     let (bundle, notices, operational, stalls) = if let Ok([bundle, notices, operational, stalls]) =
         store.dispatch_alert_inputs(&digest::MAIN_NOTICE_KINDS)
@@ -790,7 +791,7 @@ fn record_items(
     for (key, f) in extractors {
         host.extend(f(record_list(&bundle, key)?));
     }
-    host.extend(digest::main_advanced_news(&notices));
+    host.extend(digest::main_advanced_news(&notices, |mid| work.paused(mid)));
     host.extend(digest::supervisor_operational_alerts(&operational, &host));
     let stalls = stalls
         .se()
@@ -841,7 +842,7 @@ fn read_plan_with_follow_ups(
     let mut lines = Vec::new();
     let now = now_ms();
     let mut host = disk(now);
-    let (records, stalls) = record_items(store)?;
+    let (records, stalls) = record_items(store, &work)?;
     host.extend(records);
     let mut due = collect_plan_timers(&work, &rows, opts.supervised, now);
     let mut soon = |at: i64| {

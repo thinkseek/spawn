@@ -152,7 +152,9 @@ you started). Never `rm -rf` a path you did not create and never delete data; de
 the owner's grant. What you cannot close now becomes a durable record, never a silent dangling \
 resource: a `{spawn} follow-up set --session <session> --key <unique-key> --in <ms> --note \
 <what remains, where, and the next step>` row, or a `.spawn/follow-ups/` note the collector \
-reads, naming an owner and the next step. Spawn's default idle-drain reminder re-nudges you \
+reads, naming an owner and the next step. Never create self-perpetuating periodic follow-ups \
+(such as `hourly-check-*`) when all missions are paused or no unfinished task or action exists: \
+rely on event-driven alerts and mission resume. Spawn's default idle-drain reminder re-nudges you \
 after `SPAWN_IDLE_REMINDER_SECS` (default 300 s, bounded exponential backoff; `0` disables) \
 while unresolved told items or finished ephemeral workers with residue remain, and it stops the \
 moment the records reach a terminal state or a durable follow-up. Give every worker the same \

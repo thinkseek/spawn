@@ -1800,7 +1800,10 @@ fn sync_external_main_inner(
     (watched.len(), cacheable.then_some(heads))
 }
 
-pub(crate) fn main_advanced_news(alert_rows: &[Value]) -> Vec<Escalation> {
+pub(crate) fn main_advanced_news(
+    alert_rows: &[Value],
+    is_paused: impl Fn(i64) -> bool,
+) -> Vec<Escalation> {
     alert_rows
         .iter()
         .filter(|row| row["kind"].as_str() == Some(SOURCE_MAIN_ADVANCED_KIND))
@@ -1814,11 +1817,14 @@ pub(crate) fn main_advanced_news(alert_rows: &[Value]) -> Vec<Escalation> {
             let old_reachable = ev["old_reachable"].as_bool().unwrap_or(true);
             let ahead = ev["ahead"].as_u64().unwrap_or(0);
             let behind = ev["behind"].as_u64().unwrap_or(0);
-            let missions: Vec<String> = arr(&ev["missions"])
+            let mission_ids: Vec<i64> = arr(&ev["missions"])
                 .iter()
                 .filter_map(Value::as_i64)
-                .map(|m| format!("#{m}"))
                 .collect();
+            if !mission_ids.is_empty() && mission_ids.iter().all(|&mid| is_paused(mid)) {
+                return None;
+            }
+            let missions: Vec<String> = mission_ids.iter().map(|m| format!("#{m}")).collect();
             let mission_phrase = if missions.is_empty() {
                 String::new()
             } else {

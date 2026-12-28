@@ -111,7 +111,9 @@ pub(super) fn decide_wake(
         ResidentState::Idle if has_alerts && (fp != lfp || (!confirmed && now - last >= cd)) => {
             WakeDecision::Wake("anomaly")
         }
-        ResidentState::Idle if !confirmed && now - last >= per => WakeDecision::Wake("periodic"),
+        ResidentState::Idle if per > 0 && !confirmed && now - last >= per => {
+            WakeDecision::Wake("periodic")
+        }
         ResidentState::Idle => WakeDecision::Skip("debounced"),
     }
 }
@@ -979,7 +981,7 @@ fn step_wake(
     let per = env_i64(
         "PERIODIC_INTERVAL_SECS",
         "SPAWN_OPS_PERIODIC_INTERVAL_SECS",
-        1800,
+        0,
     );
     let retry = state
         .get("wake_retry")
