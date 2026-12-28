@@ -14,7 +14,7 @@ doc_enums! {
     #[doc = "Machine-checkable oracle anchoring a [`Witness`]."] #[derive(Hash)] "kind" WitnessOracle { Check { name: Text<200> }, Test { name: Text<200> }, Scenario { name: Text<200> }, Conservation { metric: Text<120>, max_violation: u64 } };
     #[doc = "Falsifiable witness pinning the positive or negative boundary of an [`IntentSpec`]."] "polarity" Witness { Positive { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> }, Counterexample { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> } };
     #[doc = "Independent cross-model tightness audit kind."] #[derive(Copy)] "kind" TightnessCheckKind { AdversarialSpecGaming {}, BlindRoundTrip {} };
-    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, MissingChildIntent { parent_id: Text<120>, child_task: i64 }, ReceiptEncoding { reason: String } };
+    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, InvalidConservationMetric { node_id: Text<120>, witness_id: Text<64>, metric: Text<120> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentMustHoldUncovered { parent_id: Text<120>, must_hold: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, UnknownCoverWitness { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessClaimDrifted { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, DisconnectedNode { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, MissingChildIntent { parent_id: Text<120>, child_task: i64 }, ReceiptEncoding { reason: String } };
 }
 doc_structs! {
     #[doc = "Cross-model tightness audit record on an [`IntentSpec`]."] TightnessCheck { kind: TightnessCheckKind, author_id: Text<120>, reviewer_id: Text<120>, #[serde(default, skip_serializing_if = "Vec::is_empty")] surviving_exploits: Vec<Text<64>> };
@@ -39,13 +39,55 @@ impl Witness {
     pub fn is_positive(&self) -> bool {
         matches!(self, Self::Positive { .. })
     }
+    /// Witness falsifiable claim.
+    pub fn claim(&self) -> &Text<400> {
+        let (Self::Positive { claim, .. } | Self::Counterexample { claim, .. }) = self;
+        claim
+    }
 }
 type Nodes<'a> = Map<&'a str, &'a IntentSpec>;
 type Links<'a> = [(Sha256, &'a TaskContract)];
 type ChainRes = Result<IntentReceipt, Vec<IntentViolation>>;
 type CVs = Vec<ChainViolation>;
-fn lc(tx: &Text<400>) -> String {
-    tx.as_str().trim().to_lowercase()
+pub(super) fn norm_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+fn valid_metric(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+}
+pub(super) fn model_family(raw: &str) -> String {
+    let canonical = canonical_principal(raw);
+    let toks: Vec<&str> = canonical
+        .split(|ch: char| matches!(ch, '-' | '_' | '.' | ':' | '/') || ch.is_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let Some(&first) = toks.first() else {
+        return String::new();
+    };
+    if matches!(
+        first,
+        "claude" | "gpt" | "gemini" | "deepseek" | "seed" | "qwen" | "llama" | "o1" | "o3" | "o4"
+    ) {
+        return first.to_string();
+    }
+    let is_version = |tok: &str| {
+        let stripped = tok.strip_prefix('v').unwrap_or(tok);
+        !stripped.is_empty() && stripped.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut end = toks.len();
+    while end > 1 && is_version(toks[end - 1]) {
+        end -= 1;
+    }
+    toks[..end].join("-")
 }
 fn find_w<'a>(nd: &'a IntentSpec, pw: &Witness) -> Option<&'a Witness> {
     nd.witnesses
@@ -104,10 +146,32 @@ fn parse_witness(rest: &str, pos: bool, ln: usize) -> Result<Witness, String> {
         Ok(Witness::Counterexample { id, claim, oracle })
     }
 }
+fn quoted_words(rest: &str) -> Result<Vec<String>, ()> {
+    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    for ch in rest.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ch if ch.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            ch => cur.push(ch),
+        }
+    }
+    if quoted {
+        return Err(());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
+}
 fn parse_tightness(rest: &str, ln: usize) -> Result<TightnessCheck, String> {
     let bad = || format!("line {ln}: tightness");
-    let mut parts = rest.split_whitespace();
-    let kind = match parts.next() {
+    let words = quoted_words(rest).map_err(|()| bad())?;
+    let mut parts = words.iter();
+    let kind = match parts.next().map(String::as_str) {
         Some("adversarial_spec_gaming") => TightnessCheckKind::AdversarialSpecGaming {},
         Some("blind_round_trip") => TightnessCheckKind::BlindRoundTrip {},
         _ => return Err(bad()),
@@ -156,6 +220,24 @@ pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
                     .then_some(())
                     .ok_or_else(bad)?;
             }
+            (false, "inherit") => {
+                let pid = txt::<120>(arg, ln)?;
+                let inherited = raw
+                    .iter()
+                    .find(|n| n.0 == pid)
+                    .map(|n| n.2.clone())
+                    .ok_or_else(bad)?;
+                let nd = raw.last_mut().ok_or_else(bad)?;
+                for mn in inherited {
+                    if !nd
+                        .2
+                        .iter()
+                        .any(|e: &Text<400>| norm_text(e.as_str()) == norm_text(mn.as_str()))
+                    {
+                        nd.2.push(mn);
+                    }
+                }
+            }
             (false, _) => {
                 let nd = raw.last_mut().ok_or_else(bad)?;
                 match kw {
@@ -188,18 +270,37 @@ pub fn parse_intent_document(bytes: &[u8]) -> Result<IntentChain, String> {
 }
 /// Verify node clarity, boundary disjointness, oracle anchoring, and cross-model tightness.
 pub fn verify_intent_node(node: &IntentSpec, require_oracles: bool) -> Vec<IntentViolation> {
+    verify_node(node, require_oracles, None)
+}
+fn verify_node(
+    node: &IntentSpec,
+    require_oracles: bool,
+    producer: Option<&str>,
+) -> Vec<IntentViolation> {
     let (id, mut out, mut seen, mut ce_ids) = (&node.id, Vec::new(), Set::new(), Set::new());
     node.witnesses.iter().for_each(|wt| {
         emit!(!seen.insert(wt.id().as_str()) => out, DuplicateWitnessId { node_id: id.clone(), witness_id: wt.id().clone() });
         if !wt.is_positive() { ce_ids.insert(wt.id().as_str()); }
         emit!(require_oracles && wt.oracle().is_none() => out, UnanchoredWitness { node_id: id.clone(), witness_id: wt.id().clone() });
+        if let Some(WitnessOracle::Conservation { metric, .. }) = wt.oracle() {
+            emit!(!valid_metric(metric.as_str()) => out, InvalidConservationMetric { node_id: id.clone(), witness_id: wt.id().clone(), metric: metric.clone() });
+        }
     });
     emit!(!node.witnesses.iter().any(Witness::is_positive) => out, MissingPositiveWitness { node_id: id.clone() });
     emit!(ce_ids.is_empty() => out, MissingCounterexampleWitness { node_id: id.clone() });
-    let holds: Set<_> = node.must_hold.iter().map(lc).collect();
-    node.must_not.iter().for_each(|mn| emit!(holds.contains(&lc(mn)) => out, BoundaryOverlap { node_id: id.clone(), claim: mn.clone() }));
+    let holds: Set<_> = node
+        .must_hold
+        .iter()
+        .map(|x| norm_text(x.as_str()))
+        .collect();
+    node.must_not.iter().for_each(|mn| emit!(holds.contains(&norm_text(mn.as_str())) => out, BoundaryOverlap { node_id: id.clone(), claim: mn.clone() }));
     for tc in &node.tightness_checks {
-        emit!(canonical_principal(tc.author_id.as_str()) == canonical_principal(tc.reviewer_id.as_str()) => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.author_id.clone() });
+        let actors_same =
+            model_family(tc.author_id.as_str()) == model_family(tc.reviewer_id.as_str());
+        let producer_review =
+            producer.is_some_and(|p| model_family(tc.reviewer_id.as_str()) == model_family(p));
+        emit!(actors_same => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.author_id.clone() });
+        emit!(producer_review => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.reviewer_id.clone() });
         tc.surviving_exploits.iter().for_each(|ex| emit!(!ce_ids.contains(ex.as_str()) => out, UnclosedExploit { node_id: id.clone(), exploit_id: ex.clone() }));
     }
     out
@@ -223,6 +324,10 @@ pub fn verify_refinement_edge(edge: &RefinementEdge, nodes: &Nodes<'_>) -> Vec<I
     let Some(parent) = parent else {
         return out;
     };
+    let known: Set<_> = parent.witnesses.iter().map(|w| w.id().as_str()).collect();
+    for wid in edge.witness_map.keys() {
+        emit!(!known.contains(wid.as_str()) => out, UnknownCoverWitness { parent_id: pid.clone(), witness_id: wid.clone() });
+    }
     let mut covered = Set::new();
     for pw in parent.witnesses.iter() {
         let Some(targets) = edge.witness_map.get(pw.id()) else {
@@ -238,23 +343,43 @@ pub fn verify_refinement_edge(edge: &RefinementEdge, nodes: &Nodes<'_>) -> Vec<I
             let Some(&ch) = nodes.get(cid.as_str()) else {
                 continue;
             };
-            match find_w(ch, pw) {
-                None => {
-                    emit!(out => ChildMissingMappedWitness { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
-                }
-                Some(cw) if pw.oracle().is_some_and(|po| cw.oracle() != Some(po)) => {
-                    emit!(out => WitnessOracleDowngraded { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
-                }
-                Some(_) => {}
-            }
+            let Some(cw) = find_w(ch, pw) else {
+                emit!(out => ChildMissingMappedWitness { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
+                continue;
+            };
+            let oracle_ok = match (pw.oracle(), cw.oracle()) {
+                (
+                    Some(WitnessOracle::Conservation {
+                        metric: pm,
+                        max_violation: pv,
+                    }),
+                    Some(WitnessOracle::Conservation {
+                        metric: cm,
+                        max_violation: cv,
+                    }),
+                ) => pm == cm && cv <= pv,
+                (Some(po), co) => co == Some(po),
+                (None, _) => true,
+            };
+            emit!(!oracle_ok => out, WitnessOracleDowngraded { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
+            emit!(norm_text(cw.claim().as_str()) != norm_text(pw.claim().as_str()) => out, WitnessClaimDrifted { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
         }
     }
     let mut holds = Vec::with_capacity(res.len());
     for &ch in &res {
         emit!(!covered.contains(ch.id.as_str()) => out, OrphanChildNode { parent_id: pid.clone(), child_id: ch.id.clone() });
-        let cmn: Set<_> = ch.must_not.iter().map(lc).collect();
-        parent.must_not.iter().for_each(|mn| emit!(!cmn.contains(&lc(mn)) => out, ParentMustNotDropped { parent_id: pid.clone(), child_id: ch.id.clone(), must_not: mn.clone() }));
-        holds.push(ch.must_hold.iter().map(lc).collect::<Set<_>>());
+        let cmn: Set<_> = ch.must_not.iter().map(|x| norm_text(x.as_str())).collect();
+        parent.must_not.iter().for_each(|mn| emit!(!cmn.contains(&norm_text(mn.as_str())) => out, ParentMustNotDropped { parent_id: pid.clone(), child_id: ch.id.clone(), must_not: mn.clone() }));
+        holds.push(
+            ch.must_hold
+                .iter()
+                .map(|x| norm_text(x.as_str()))
+                .collect::<Set<_>>(),
+        );
+    }
+    let union: Set<_> = holds.iter().flatten().cloned().collect();
+    for mh in parent.must_hold.iter() {
+        emit!(!union.contains(&norm_text(mh.as_str())) => out, ParentMustHoldUncovered { parent_id: pid.clone(), must_hold: mh.clone() });
     }
     for i in 0..res.len() {
         for j in (i + 1)..res.len() {
@@ -275,6 +400,18 @@ pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes 
     for cyc in find_cycles(&adj) {
         emit!(out => RefinementCycle { node_id: cyc.clone() });
     }
+    if chain.nodes.len() > 1 && !chain.edges.is_empty() {
+        let linked: Set<_> = chain
+            .edges
+            .iter()
+            .flat_map(|ed| {
+                std::iter::once(ed.parent_id.as_str()).chain(ed.child_ids.iter().map(Text::as_str))
+            })
+            .collect();
+        for nd in chain.nodes.iter() {
+            emit!(!linked.contains(nd.id.as_str()) => out, DisconnectedNode { node_id: nd.id.clone() });
+        }
+    }
     for nd in chain.nodes.iter() {
         let leaf = leaf_oracles && !adj.contains_key(&nd.id);
         out.extend(verify_intent_node(nd, leaf));
@@ -294,17 +431,26 @@ pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes 
         }
     }
 }
-pub(super) fn verify_link_intent(index: usize, ctr: &TaskContract, out: &mut CVs) {
+pub(super) fn verify_link_intent(
+    index: usize,
+    ctr: &TaskContract,
+    producer: &Text<200>,
+    out: &mut CVs,
+) {
     use {Acceptance as A, WitnessOracle as O};
     let Some(spec) = &ctr.intent else {
         return;
     };
-    let (mut ivs, acc) = (verify_intent_node(spec, false), &ctr.acceptance);
+    let (mut ivs, acc) = (
+        verify_node(spec, true, Some(producer.as_str())),
+        &ctr.acceptance,
+    );
     for wt in spec.witnesses.iter() {
         let miss = match wt.oracle() {
             Some(O::Check { name }) => !acc.contains(&A::Check { name: name.clone() }),
             Some(O::Test { name }) => !acc.contains(&A::Test { name: name.clone() }),
             Some(O::Scenario { name }) => !acc.contains(&A::Scenario { name: name.clone() }),
+            Some(O::Conservation { .. }) => acc.iter().all(|a| matches!(a, A::Review {})),
             _ => false,
         };
         emit!(miss => ivs, WitnessAcceptanceUnmatched { node_id: spec.id.clone(), witness_id: wt.id().clone(), oracle: wt.oracle().cloned().expect("oracle") });
@@ -314,9 +460,10 @@ pub(super) fn verify_link_intent(index: usize, ctr: &TaskContract, out: &mut CVs
     }
 }
 pub(super) fn verify_split_intent(parent: Sha256, sp: &IntentSpec, res: &Links<'_>, out: &mut CVs) {
-    let (mut ivs, mut cs) = (verify_intent_node(sp, false), Vec::new());
+    let (mut ivs, mut cs) = (verify_intent_node(sp, true), Vec::new());
     for &(_, ch) in res {
         if let Some(s) = &ch.intent {
+            ivs.extend(verify_intent_node(s, true));
             cs.push(s);
         } else {
             emit!(ivs => MissingChildIntent { parent_id: sp.id.clone(), child_task: ch.task });
