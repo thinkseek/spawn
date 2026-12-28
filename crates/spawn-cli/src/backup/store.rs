@@ -285,11 +285,12 @@ pub(super) fn resolve_store_credential_path(
 }
 
 pub(crate) fn store_r2(file: &Path, bucket: Option<&str>) -> Result<super::R2, String> {
-    super::private_file(file, "the store credential")?;
-    let vars = super::parse_env_file(
-        &fs::read_to_string(file)
-            .map_err(|e| format!("the store credential {}: {e}", file.display()))?,
-    );
+    let mut opened = super::private_file(file, "the store credential")?;
+    let mut text = String::new();
+    opened
+        .read_to_string(&mut text)
+        .map_err(|e| format!("the store credential {}: {e}", file.display()))?;
+    let vars = super::parse_env_file(&text);
     let needed = |name: &str| {
         vars.get(name)
             .filter(|v| !v.trim().is_empty())

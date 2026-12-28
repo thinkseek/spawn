@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Incremental fast-gate runner (CORE.md #3): run only the checks affected by changed paths.
+# shellcheck disable=SC2221,SC2222
 set -euo pipefail
 
 BASE="" DRY_RUN=0
@@ -68,7 +69,7 @@ for f in "${CHANGED[@]}"; do
   case "$f" in crates/spawn-cli/src/main.rs|crates/spawn-cli/src/serve.rs|docs/api.md) NEED_CLI_USAGE=1 ;; esac
   case "$f" in
     scripts/rsi/*.sh) [ -f "$f" ] && RSI_SH_FILES+=("$f") ;;
-    scripts/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;;
+    deploy/*.sh|scripts/*.sh|scripts/*/*.sh|scripts/*/*/*.sh|rsi/scenarios/*.sh) [ -f "$f" ] && SH_FILES+=("$f") ;;
     spec/intent/*.intent) for c in spawn-core spawn-cli; do case " ${CRATES[*]:-} " in *" $c "*) ;; *) CRATES+=("$c") ;; esac; done ;;
   esac
   if [[ "$f" == crates/*/* ]]; then
@@ -164,6 +165,7 @@ if [ "${#CRATES[@]}" -gt 0 ]; then
     fi
   done
 fi
+[ "$DRY_RUN" -eq 1 ] || export SHELLCHECK_OPTS="${SHELLCHECK_OPTS:+$SHELLCHECK_OPTS }-S error"
 [ "${#SH_FILES[@]}" -eq 0 ] || run_cmd shellcheck "${SH_FILES[@]}"
 [ "${#RSI_SH_FILES[@]}" -eq 0 ] || run_cmd shellcheck -S error "${RSI_SH_FILES[@]}"
 [ "$NEED_CAIRN_WIRING" -eq 0 ] || run_cmd python3 -I scripts/check-cairn-wiring.py

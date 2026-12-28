@@ -302,7 +302,7 @@ pub(crate) fn stage_release_download(
     Ok(stage)
 }
 
-fn publish_staged_release(rsi: &Path, tag: &str, stage: &Path) -> Result<(), String> {
+pub(crate) fn publish_staged_release(rsi: &Path, tag: &str, stage: &Path) -> Result<(), String> {
     let rels = rsi.join("releases");
     mkdir(&rels)?;
     let dest = rels.join(tag);
@@ -324,18 +324,6 @@ fn publish_staged_release(rsi: &Path, tag: &str, stage: &Path) -> Result<(), Str
         let _ = remove_tree(bak);
     }
     Ok(())
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn download_release(
-    rsi: &Path,
-    tag: &str,
-    base_url: &str,
-    curl: &[String],
-    arch: &str,
-) -> Result<(), String> {
-    let stage = stage_release_download(rsi, tag, base_url, curl, arch)?;
-    publish_staged_release(rsi, tag, &stage)
 }
 
 fn assert_db_blind(cfg: &Cfg, units: &[String]) -> Result<(), String> {

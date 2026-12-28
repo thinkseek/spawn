@@ -23,7 +23,9 @@ RestartSec=3
 # delivered /run/keep/deepseek.api-key yet, e.g. right after a reboot);
 # 78 = the relay's own EX_CONFIG when the credential is missing,
 # unreadable, non-UTF-8 or empty. Neither must retry-loop:
-# spawn-model-relay.path starts this unit when Keep writes the delivery.
+# spawn-model-relay.path triggers spawn-model-relay-reload.service when Keep
+# writes the delivery; the reload oneshot restarts this unit so a rotated key
+# is loaded.
 RestartPreventExitStatus=243 78
 
 [Install]

@@ -2,7 +2,7 @@
 # Build from the repository root:
 #   docker build -f deploy/docker/Dockerfile -t spawn:latest .
 
-ARG RUST_IMAGE=rust:1.86-bookworm
+ARG RUST_IMAGE=rust:1.95-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 FROM ${RUST_IMAGE} AS builder
@@ -26,7 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     python3 \
     zstd \
-    && rm -rf /var/lib/apt/lists/*
+    && find /var/lib/apt/lists -mindepth 1 -delete
 
 RUN useradd -m -u 1000 -s /bin/bash spawn \
     && mkdir -p /usr/local/lib/spawn/redact /var/lib/spawn /workspace \

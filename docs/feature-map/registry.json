@@ -1959,6 +1959,7 @@
         "deploy/systemd/spawn-jev-relay.path",
         "deploy/systemd/spawn-jev-relay-reload.service",
         "deploy/systemd/spawn-jev-relay.service",
+        "deploy/systemd/spawn-model-relay-reload.service",
         "deploy/systemd/spawn-model-relay.path",
         "deploy/systemd/spawn-model-relay.service",
         "rsi/backlog/039.json",
@@ -3537,6 +3538,7 @@
       "parent": "domain-observability-ops",
       "summary": "Controller deployment, on-landing rollout, build sandboxing, systemd service/timer inventory, and hourly host maintenance.",
       "files": [
+        ".dockerignore",
         "crates/spawn-host/src/systemd.rs",
         "crates/spawn-postgres/tests/deploy.rs",
         "deploy/controller.sh",
@@ -3582,6 +3584,7 @@
         "deploy/systemd/spawn-loop.service",
         "deploy/systemd/spawn-maintenance.service",
         "deploy/systemd/spawn-maintenance.timer",
+        "deploy/systemd/spawn-model-relay-reload.service",
         "deploy/systemd/spawn-model-relay.path",
         "deploy/systemd/spawn-model-relay.service",
         "deploy/systemd/spawn-nightly-stale@.service",

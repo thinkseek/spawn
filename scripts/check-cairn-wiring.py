@@ -278,19 +278,24 @@ def main() -> int:
 
         go_sibling = meta.get("go_sibling")
         want_go = proof.get("go_sha256")
-        if has_sibling_node and go_sibling and isinstance(want_go, str):
-            go_path = sibling_node / go_sibling
-            if not go_path.is_file():
+        if has_sibling_node and go_sibling:
+            if not isinstance(want_go, str) or re.fullmatch(r"[0-9a-f]{64}", want_go) is None:
                 errors.append(
-                    f"{stem}: sibling ../spawn-node/{go_sibling} missing (sibling repo exists at {sibling_node})"
+                    f"{stem}: proof missing a 64-hex go_sha256 for sibling ../spawn-node/{go_sibling} (sibling repo exists at {sibling_node})"
                 )
             else:
-                go_hash = sha256_file(go_path)
-                go_checked += 1
-                if go_hash != want_go:
+                go_path = sibling_node / go_sibling
+                if not go_path.is_file():
                     errors.append(
-                        f"{stem}: sibling ../spawn-node/{go_sibling} sha256 {go_hash[:12]} != proof go_sha256 {want_go[:12]}"
+                        f"{stem}: sibling ../spawn-node/{go_sibling} missing (sibling repo exists at {sibling_node})"
                     )
+                else:
+                    go_hash = sha256_file(go_path)
+                    go_checked += 1
+                    if go_hash != want_go:
+                        errors.append(
+                            f"{stem}: sibling ../spawn-node/{go_sibling} sha256 {go_hash[:12]} != proof go_sha256 {want_go[:12]}"
+                        )
 
     # SQL ghost-constant anchor ratchet: keep schema.sql defaults aligned with Cairn SSOT.
     schema = (ROOT / "crates/spawn-postgres/sql/schema.sql").read_text(encoding="utf-8")

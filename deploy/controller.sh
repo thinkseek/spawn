@@ -316,7 +316,8 @@ baseline_smoke_check() {
         --exclude="./$SLOT_REL_LEGACY" --exclude="./$SLOT_REL_X86_64" --exclude="./$SLOT_REL_AARCH64" \
         --exclude=./web/node_modules -cf - . | tar -C "$target" -xf - || exit 1
     fi
-    cd "$target" && SPAWN_BIN=$bin SPAWN_GATE_SCENARIOS=$scenarios sh "$scenarios/check-features.sh"
+    cd "$target" && env -i "PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}" "HOME=${HOME:-/}" "TMPDIR=${TMPDIR:-/tmp}" \
+      SPAWN_BIN="$bin" SPAWN_GATE_SCENARIOS="$scenarios" sh "$scenarios/check-features.sh"
   ) >&2 || status=$?
   [ "$status" -eq 0 ] || die "BaselineCheckFailed: $scenarios/check-features.sh exited $status; active controller unchanged"
   say "baseline smoke passed: $scenarios/check-features.sh"
@@ -373,7 +374,8 @@ build() {
     ! path_occupied "$tmp/$item" || die "commit $commit already supplies $item in the archive"
   done
   if [ -n "$modules" ]; then
-    [ -d "$tmp/web" ] && [ ! -e "$tmp/web/node_modules" ] || die "$commit invalid web/ for node_modules"
+    [ -d "$tmp/web" ] && [ ! -L "$tmp/web" ] && [ ! -e "$tmp/web/node_modules" ] && [ ! -L "$tmp/web/node_modules" ] &&
+      [ "$(readlink -f "$tmp/web")" = "$(readlink -f "$tmp")/web" ] || die "$commit invalid web/ for node_modules"
     copy_modules "$modules" "$tmp/web/node_modules" || die "failed to copy node_modules"
   fi
   if [ -n "$gate_bin$gate_x86$gate_arm" ]; then
@@ -548,6 +550,7 @@ inherit_gate_slots() {
   for entry in "$dir/$name-"*; do
     [ -d "$entry" ] && adopt_gate_slots_from "$entry" "${entry##*/}" && return 0
   done
+  return 0
 }
 
 [ $# -ge 1 ] || usage
