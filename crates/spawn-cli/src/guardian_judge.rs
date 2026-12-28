@@ -147,7 +147,8 @@ impl GuardianJudge {
         } else {
             MAX_JUDGES_PER_TICK - 1
         };
-        let mut run_q = |q: Vec<(usize, &NodeV1, Sample)>, cap: usize, cur: &mut usize| {
+        let (mut next_due, mut next_chg) = (None, None);
+        for (is_due, q, cap) in [(true, due, due_cap), (false, changed, MAX_JUDGES_PER_TICK)] {
             let (mut ran, mut def, mut next) = (0usize, None, None);
             for (idx, node, s) in q {
                 let rem =
@@ -162,12 +163,15 @@ impl GuardianJudge {
                 let r = self.judge_sample(&node.name, s, log, judge, rem, now_ms);
                 record(&node.name, r);
             }
-            if let Some(n) = def.or(next) {
-                *cur = n;
-            }
-        };
-        run_q(due, due_cap, &mut self.due_cursor);
-        run_q(changed, MAX_JUDGES_PER_TICK - calls, &mut self.cursor);
+            let target = if is_due { &mut next_due } else { &mut next_chg };
+            *target = def.or(next);
+        }
+        if let Some(n) = next_due {
+            self.due_cursor = n;
+        }
+        if let Some(n) = next_chg {
+            self.cursor = n;
+        }
         if errs.is_empty() {
             Ok(emitted)
         } else {
@@ -344,8 +348,8 @@ fn classify_node(node: &NodeV1, now_ms: i64) -> NodeSample {
     ]
     .hash(&mut h);
     NodeSample::Judge(Sample {
-        engine: g["engine"].as_str().map(str::into),
-        last_error: err.map(str::into),
+        engine: g["engine"].as_str().map(str::to_string),
+        last_error: err.map(str::to_string),
         screen_tail: tail,
         has_preview: !prev.is_empty(),
         fingerprint: h.finish(),

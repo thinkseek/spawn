@@ -491,9 +491,6 @@ fn urgent_blocked_preempts_churn_and_prose_429_is_not_engine_error() {
 
 #[test]
 fn failing_urgent_blocked_nodes_do_not_starve_changed_nodes() {
-    let now = 1_800_000_000_000;
-    let log = MemLog::default();
-    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     struct FailUrgentJudge(Arc<Mutex<Vec<String>>>);
     impl StateJudge for FailUrgentJudge {
         fn name(&self) -> &'static str {
@@ -507,11 +504,15 @@ fn failing_urgent_blocked_nodes_do_not_starve_changed_nodes() {
                 Ok(Judgement {
                     state: SemanticState::Waiting,
                     confidence: Confidence::new(0.9).unwrap(),
-                    ..Default::default()
+                    probabilities: None,
+                    needs_human: None,
                 })
             }
         }
     }
+    let now = 1_800_000_000_000;
+    let log = MemLog::default();
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let judge = FailUrgentJudge(Arc::clone(&calls));
     let mut gj = GuardianJudge::default();
     let mut nodes = Vec::new();
@@ -532,8 +533,8 @@ fn failing_urgent_blocked_nodes_do_not_starve_changed_nodes() {
         );
         obs.fingerprint = Some(fp);
         states.push(SessionState {
-            session_id: SessionId::new(&format!("session_guardian_{name}")).unwrap(),
-            agent_id: AgentId::new(&format!("agent_guardian_{name}")).unwrap(),
+            session_id: SessionId::new(format!("session_guardian_{name}")).unwrap(),
+            agent_id: AgentId::new(format!("agent_guardian_{name}")).unwrap(),
             observation: obs,
             session_seq: SessionSeq(1),
             event_id: GlobalPosition(i + 1),
