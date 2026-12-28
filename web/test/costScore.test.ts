@@ -128,7 +128,10 @@ test("grading vocab/normalizers/money/tier grouping", () => {
       reprobe_interval_secs: 3600,
       classifier_status: { mode: "auto", effective_method: "llm-two-axis", configured_endpoints: 2, cooling_endpoints: 1, primary_model: "model_api/test" },
       loss_attribution: {
-        router_misclassification: 3, model_capability_or_speed: 1, harness_compat: 0, system_friction: 2,
+        router_misclassification: 3, router_misclassification_24h: 0,
+        model_capability_or_speed: 1, model_capability_or_speed_24h: 0,
+        harness_compat: 0, harness_compat_24h: 0,
+        system_friction: 2,
         system_friction_tasks: 1, system_friction_24h: 0, system_friction_tasks_24h: 0, window_since_ms: 1797652853305,
         primary_bottleneck: "router_misclassification",
       },
@@ -137,7 +140,7 @@ test("grading vocab/normalizers/money/tier grouping", () => {
         judged_samples: 8, clean_pass_bps: 9500, timeout_samples: 0, rework_samples: 0,
         p80_exec_secs: 60, median_exec_secs: 45, median_queue_secs: 5, median_verify_secs: 20, infra_fault_samples: 2,
         by_difficulty: { l2: { judged_samples: 8, clean_pass_bps: 9500, p80_exec_secs: 60 } },
-        evidence_sufficient: true, recommended_fit: "interactive_fast",
+        evidence_sufficient: true, canary_due: true, recommended_fit: "interactive_fast",
       }],
       model_harness_matrix: [{
         model: "ds-shared", best_harness: "claude", best_preset_id: "fast-cc", harness_count: 2,
@@ -164,8 +167,12 @@ test("grading vocab/normalizers/money/tier grouping", () => {
   });
   assert.equal(richEv.reprobe_interval_secs, 3600);
   assert.equal(richEv.evaluation?.classifier_status?.effective_method, "llm-two-axis");
+  assert.equal(richEv.evaluation?.loss_attribution?.router_misclassification_24h, 0);
+  assert.equal(richEv.evaluation?.loss_attribution?.model_capability_or_speed_24h, 0);
+  assert.equal(richEv.evaluation?.loss_attribution?.harness_compat_24h, 0);
   assert.equal(richEv.evaluation?.loss_attribution?.system_friction_tasks, 1);
   assert.equal(richEv.evaluation?.loss_attribution?.system_friction_24h, 0);
+  assert.equal(richEv.evaluation?.model_harness_leaderboard[0]?.canary_due, true);
   assert.equal(richEv.evaluation?.model_harness_leaderboard[0]?.median_exec_secs, 45);
   assert.equal(richEv.evaluation?.model_harness_leaderboard[0]?.infra_fault_samples, 2);
   assert.equal(richEv.evaluation?.model_harness_leaderboard[0]?.by_difficulty.l2?.judged_samples, 8);

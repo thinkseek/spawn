@@ -165,10 +165,10 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
             const la = ev.loss_attribution;
             const winText = formatWindowSince(la.window_since_ms, locale);
             const items = [
-              ["router_misclassification", t(`${la.router_misclassification} 任务`, `${la.router_misclassification} tasks`)],
-              ["model_capability_or_speed", t(`${la.model_capability_or_speed} 任务`, `${la.model_capability_or_speed} tasks`)],
-              ["harness_compat", t(`${la.harness_compat} 任务`, `${la.harness_compat} tasks`)],
-              ["system_friction", la.system_friction_tasks !== null ? t(`${la.system_friction_tasks} 任务 (${la.system_friction} 次)`, `${la.system_friction_tasks} tasks (${la.system_friction}×)`) : t(`${la.system_friction} 次`, `${la.system_friction}×`)],
+              ["router_misclassification", t(`${la.router_misclassification} 任务`, `${la.router_misclassification} tasks`), la.router_misclassification_24h],
+              ["model_capability_or_speed", t(`${la.model_capability_or_speed} 任务`, `${la.model_capability_or_speed} tasks`), la.model_capability_or_speed_24h],
+              ["harness_compat", t(`${la.harness_compat} 任务`, `${la.harness_compat} tasks`), la.harness_compat_24h],
+              ["system_friction", la.system_friction_tasks !== null ? t(`${la.system_friction_tasks} 任务 (${la.system_friction} 次)`, `${la.system_friction_tasks} tasks (${la.system_friction}×)`) : t(`${la.system_friction} 次`, `${la.system_friction}×`), la.system_friction_tasks_24h ?? la.system_friction_24h],
             ] as const;
             return (
               <div className="space-y-2 border-t border-surface-border pt-3">
@@ -179,13 +179,17 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                   </div>
                 )}
                 <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-                  {items.map(([key, display]) => {
+                  {items.map(([key, display, n24]) => {
                     const isPrimary = la.primary_bottleneck === key;
                     const [zh, en] = BLAME_LABELS[key];
                     return (
                       <div key={key} className={cx("flex min-w-0 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-micro", isPrimary ? "border-warning/60 bg-warning/5" : "border-surface-border bg-surface/50")}>
                         <span className="min-w-0 truncate text-muted-foreground" title={t(zh, en)}>{t(zh, en)}</span>
-                        <span className="flex shrink-0 items-center gap-1.5 font-mono font-semibold text-foreground"><span className="tnum">{display}</span>{isPrimary && <Badge tone="warning">{t("主瓶颈", "Top")}</Badge>}</span>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono font-semibold text-foreground">
+                          <span className="tnum">{display}</span>
+                          {n24 !== null && <span className="font-normal text-faint-foreground">{`24h:${n24}`}</span>}
+                          {isPrimary && <Badge tone="warning">{t("主瓶颈", "Top")}</Badge>}
+                        </span>
                       </div>
                     );
                   })}
@@ -239,6 +243,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-mono font-semibold text-foreground">{row.preset_id}</span>
                         <Badge tone="neutral">{row.harness}</Badge>
+                        {row.canary_due && <Badge tone="success">{t("Canary 就绪", "Canary due")}</Badge>}
                       </div>
                       <div className="max-w-[24rem] truncate font-mono text-micro text-muted-foreground" title={row.model}>{row.model}</div>
                       {(tiers.length > 0 || row.infra_fault_samples > 0) && (

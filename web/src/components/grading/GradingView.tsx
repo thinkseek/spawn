@@ -306,16 +306,27 @@ export function GradingView({
                                         {t(`锁定 ${p.locked_grade}`, `locked ${p.locked_grade}`)}
                                       </Badge>
                                     )}
+                                    {lb?.canary_due && (
+                                      <Badge
+                                        tone="success"
+                                        title={t(
+                                          "异步 L1/L2 Canary 已就绪，将收集实证样本",
+                                          "Async L1/L2 canary ready to collect empirical samples",
+                                        )}
+                                      >
+                                        {t("Canary 就绪", "canary due")}
+                                      </Badge>
+                                    )}
                                     {p.reprobe_due && (
                                       <Badge
                                         tone="warning"
                                         icon={<RefreshCw size={11} />}
                                         title={t(
-                                          "启用 SPAWN_GRADING_REPROBE_SECS 时将重新探测",
-                                          "Due a re-probe when SPAWN_GRADING_REPROBE_SECS is enabled",
+                                          "未锁定预设的 PV5 重新校准已到期",
+                                          "PV5 recalibration due on unlocked preset",
                                         )}
                                       >
-                                        {t("待重测", "re-probe due")}
+                                        {t("PV5 重测", "PV5 re-probe")}
                                       </Badge>
                                     )}
                                   </div>
