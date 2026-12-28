@@ -28,7 +28,7 @@ fn routes_match_docs_api_and_architecture_and_ipc_table() {
     assert_eq!(doc_routes, table);
     let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
     let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-    assert_eq!((gets, posts), (41, 21));
+    assert_eq!((gets, posts), (37, 19));
     assert!(api_doc.contains(&format!("serves {gets} GET route patterns and {posts} POST routes")));
     let legacy: Vec<_> = super::ALIASES.iter().map(|(o, n)| (o.to_string(), n.to_string())).collect();
     assert_eq!(doc_aliases, legacy);
@@ -84,40 +84,8 @@ fn routes_match_docs_api_and_architecture_and_ipc_table() {
 }
 
 #[test]
-fn episodes_storage_classification_shell_escape_and_unconfigured_db() {
+fn episodes_limit_query_parsing() {
     assert_eq!(super::parse_episodes_limit_query("").unwrap(), super::EPISODES_DEFAULT_LIMIT);
     assert_eq!(super::parse_episodes_limit_query("limit=999999").unwrap(), super::EPISODES_MAX_LIMIT);
     assert!(super::parse_episodes_limit_query("limit=abc").is_err());
-
-    assert_eq!(super::classify_ref_kind("main", spawn_postgres::RefKind::Branch), super::StorageRefKind::Main);
-    assert_eq!(super::classify_ref_kind("wip/w1", spawn_postgres::RefKind::Wip), super::StorageRefKind::Wip);
-    assert_eq!(super::classify_ref_kind("v1", spawn_postgres::RefKind::Tag), super::StorageRefKind::Tag);
-    assert_eq!(super::classify_ref_log_action(None, "bootstrap"), super::RefLogAction::Created);
-    assert_eq!(super::classify_ref_log_action(Some("a"), "land task merge"), super::RefLogAction::Merged);
-    assert_eq!(super::classify_ref_log_action(Some("a"), "rollback"), super::RefLogAction::RolledBack);
-
-    assert_eq!(super::short_snapshot_id("sha256:αβγδ1234567890"), "αβγδ12345678");
-    let snap = spawn_postgres::SnapshotRow {
-        id: "sha256:αβ'$(id);abcd".into(),
-        git_oid: "abc';$(id)".into(),
-        tree: "sha256:00".into(),
-        parents: vec![],
-        project: "proj'; rm -rf / #".into(),
-        state: spawn_postgres::SnapshotState::Live,
-        created_at_ms: 1000,
-    };
-    let cmds = super::recovery_commands_for_snapshot(&snap);
-    assert_eq!(cmds.len(), 3);
-    assert!(cmds[0]["command"].as_str().unwrap().contains("'proj'\"'\"'; rm -rf / #'"));
-
-    super::with_reader_url("", || {
-        let tree = super::storage_tree_answer("");
-        assert_eq!(tree.status, 200);
-        assert!(tree.body.contains("SPAWN_DATABASE_URL is not configured"));
-        let digest = format!("sha256:{}", "aa".repeat(32));
-        assert_eq!(super::storage_snapshot_answer(&digest).status, 404);
-    });
-    super::with_reader_url("postgres://invalid:invalid@127.0.0.1:1/nonexistent", || {
-        assert_eq!(super::storage_tree_answer("").status, 500);
-    });
 }

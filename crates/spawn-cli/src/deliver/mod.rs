@@ -65,7 +65,6 @@ pub(crate) use self::prompts::{one_line, resident_role, task_prompt_with};
 pub(crate) use self::reports::{
     collect_reports, context_store, mark_delivery, materialize_contexts, report_status,
 };
-pub(crate) use self::scoped_memory::{Owner as MemoryOwner, write_http as write_scoped_memory};
 pub(crate) use self::seal::{D6Tree, HANDOFF_USAGE, handoff_command};
 pub(crate) use self::seal_git::{RemoteRefusal, RemoteReport, feature_slice_at, remote_report};
 pub(crate) use self::state::{

@@ -170,14 +170,13 @@ fn fits(pattern: &str, path: &str) -> bool {
     }
 }
 
-const CLOCKS: [(&str, &[&str]); 17] = [
+const CLOCKS: [(&str, &[&str]); 16] = [
     ("/api/overview", &["generated_at_ms"]),
     ("/api/home", &["generated_at_ms"]),
     ("/api/fleet", &["generated_at_ms"]),
     ("/api/missions", &["generated_at_ms"]),
     ("/api/objectives", &["generated_at_ms"]),
     ("/api/approvals", &["generated_at_ms"]),
-    ("/api/context/digest", &["generated_at_ms"]),
     ("/api/attention", &["generated_at_ms"]),
     ("/api/features", &["generated_at_ms"]),
     ("/api/hardware", &["generated_at_ms"]),
@@ -392,7 +391,6 @@ pub(super) fn shared(path: &str) -> bool {
             | "/api/scorecard"
             | "/api/scorecard/fleet"
             | "/api/approvals"
-            | "/api/context/digest"
             | "/api/alerts"
             | "/api/interventions"
             | "/api/core-lines"
@@ -431,7 +429,6 @@ pub(super) fn valid_for(path: &str) -> Duration {
         | "/api/interventions"
         | "/api/verifications"
         | "/api/capabilities"
-        | "/api/context/digest"
         | "/api/attention" => Duration::from_mins(5),
         _ => Duration::ZERO,
     }

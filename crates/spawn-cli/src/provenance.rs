@@ -410,58 +410,6 @@ pub(crate) fn who(
     }))
 }
 
-pub(crate) fn who_recorded(
-    store: &PostgresStore,
-    domain: Option<&str>,
-    path: &str,
-) -> Result<Value, String> {
-    let err = |e: spawn_core::port::StoreError| e.to_string();
-    let history = if let Some(d) = domain {
-        store
-            .prov_path_history(d, path, folded(path))
-            .map_err(err)?
-    } else {
-        let mut domains: Vec<String> = store
-            .prov_changes_for_path(path)
-            .map_err(err)?
-            .into_iter()
-            .map(|c| c.domain)
-            .collect();
-        domains.sort();
-        domains.dedup();
-        let mut all = Vec::new();
-        for d in domains {
-            all.extend(
-                store
-                    .prov_path_history(&d, path, folded(path))
-                    .map_err(err)?,
-            );
-        }
-        all.sort_by_key(|(c, _)| (c.at_ms, c.id));
-        all
-    };
-    let last = history
-        .iter()
-        .rev()
-        .find(|(c, _)| matches!(c.kind, ProvChangeKind::Land | ProvChangeKind::Import));
-    let origins = changes_by_id(store, history.iter().filter_map(|(_, e)| e.origin))?;
-    let origin = last.and_then(|(_, e)| e.origin.and_then(|id| origins.get(&id)));
-    let author = origin.or(last.map(|(c, _)| c));
-    Ok(json!({
-        "path": path, "granularity": "file", "indexed": last.is_some(),
-        "change": last.map(|(c, _)| change_json(c)),
-        "entry": last.map(|(_, e)| entry_json(e, &origins)),
-        "origin": origin.map(change_json),
-        "agent_id": author.map(|c| c.agent_id.clone()),
-        "execution_id": author.and_then(|c| c.execution_id.clone()),
-        "task_id": author.and_then(|c| c.task_id),
-        "attributed": author.map(|c| c.attributed.as_str()),
-        "history": history.iter().map(|(c, e)| json!({
-            "change": change_json(c), "entry": entry_json(e, &origins),
-        })).collect::<Vec<_>>(),
-    }))
-}
-
 pub(crate) fn source_change(source: &str, task: i64) -> String {
     index::change_id(&index::domain_of(source), &index::edit_task_key(task))
 }
