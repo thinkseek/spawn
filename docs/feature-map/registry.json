@@ -4567,6 +4567,7 @@
         "web/src/homeApi.ts",
         "web/src/homeModel.ts",
         "web/test/fixtures/home-answer.json",
+        "web/test/fixtures/home-recovery-blocked.json",
         "web/src/components/home/UpgradeNotices.tsx",
         "web/src/attentionTriage.ts",
         "web/src/components/home/AttentionTriage.tsx"

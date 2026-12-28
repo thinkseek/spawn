@@ -1213,6 +1213,11 @@ for (const vp of [VIEWPORTS.mobile, VIEWPORTS.tablet]) {
         const actReq = server.find(/^\/api\/approvals\/.+\/act$/, "POST")[0];
         assert.ok(actReq.headers["idempotency-key"], "push approve must carry Idempotency-Key");
         await page.waitForText("已处理");
+        const approveDisabled = await page.evaluate(() => {
+          const btn = [...document.querySelectorAll("button")].find((b) => b.textContent?.trim() === "批准");
+          return btn ? btn.disabled : false;
+        });
+        assert.equal(approveDisabled, true, "approve button must stay disabled after verdict.ok");
         assert.deepEqual(page.errors, [], `J-UI-14 console errors on ${vp.name}`);
       });
     });

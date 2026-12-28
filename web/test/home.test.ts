@@ -12,8 +12,11 @@ import {
   normalizeHome,
   reasonTone,
   reasonWords,
+  subjectWords,
   supervisorBadge,
+  supervisorLine,
 } from "../src/homeModel.ts";
+import { handlerDisplay } from "../src/taskRecovery.ts";
 import {
   ageText,
   agentMatches,
@@ -187,4 +190,25 @@ test("graftMonitor normalizes Wave 1 staged peers, ground-truth obs, and pr-veri
   assert.equal(gm.hosts[0]?.latest.obs_drift_count, 0);
   assert.equal(gm.hosts[0]?.latest.pr_verify_ok, true);
   assert.equal(gm.hosts[0]?.latest.dp_repos_mib, 512.5);
+});
+
+test("shared home-recovery-blocked fixture aligns blocked, handler ADTs, and upgrade across clients", () => {
+  const raw = JSON.parse(readFileSync(new URL("./fixtures/home-recovery-blocked.json", import.meta.url), "utf8"));
+  const home = normalizeHome(raw);
+  assert.equal(home.supervisor.state.kind, "needs_human");
+  assert.equal(home.supervisor.state.reason_code, "blocked");
+  assert.equal(supervisorLine(home.supervisor.state, "zh", home.generated_at_ms), "API 429 on primary pool");
+  assert.equal(home.agents.queued, 1);
+  assert.equal(home.always_on.residents.length, 1);
+  assert.equal(home.missions.items[0]?.in_flight[0]?.handler?.kind, "worker");
+  assert.equal(home.missions.items[0]?.in_flight[1]?.handler?.kind, "supervisor");
+  const retry = home.action_required.items[1];
+  assert.equal(retry.subject.kind, "task_recovery");
+  assert.equal(handlerDisplay(retry.subject.handler, "zh", home.generated_at_ms).label.startsWith("自动续办 (1/3)"), true);
+  const reauth = home.action_required.items[2];
+  assert.equal(reauth.subject.kind, "task_recovery");
+  assert.equal(handlerDisplay(reauth.subject.handler, "zh", home.generated_at_ms).label, "需重新认证 · pool-a");
+  const blocked = home.action_required.items[3];
+  assert.equal(subjectWords(blocked, "zh", home.generated_at_ms).detail, "API 429 on primary pool");
+  assert.equal(home.upgrade?.last?.kind, "trial_prepared");
 });
