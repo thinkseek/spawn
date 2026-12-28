@@ -365,6 +365,30 @@ fn raw_lifecycle_exclusion_and_spoofed_identity_match_node_and_roster() {
         assert_ne!(nodes[0]["guardian"]["state"], "blocked", "{what}");
         assert_eq!(agents[0]["status"]["kind"], expected_kind, "{what}");
     }
+
+    // Non-blocked needs_owner ask (e.g. question) without BLOCKED judgement must not force node state=blocked.
+    let mut nodes = json!([
+        {
+            "name": "n402", "state": "active", "lost": false, "last_beat_ms": now,
+            "guardian": { "enabled": true, "state": "idle", "engine": "claude", "updated_at_ms": now }
+        }
+    ]);
+    let mut agents = json!([
+        {
+            "session_id": "session_guardian_n402",
+            "agent_id": "agent_guardian_n402",
+            "live": true, "watched": true, "judged_at_ms": now - 1000,
+            "status": {"kind": "needs_owner", "since_ms": now - 2000, "ask": {"what": "question", "text": "clarify?"}}
+        }
+    ]);
+    let panes = vec![live_guardian_pane(
+        "n402",
+        "guardian-n402",
+        WireAgentStatus::Idle,
+    )];
+    project_node_guardians(&mut nodes, &mut agents, &panes);
+    assert_eq!(nodes[0]["guardian"]["state"], "idle");
+    assert_eq!(agents[0]["status"]["kind"], "needs_owner");
 }
 
 #[test]
@@ -394,7 +418,9 @@ fn spoofed_identity_keeps_other_node_untouched_and_canonical() {
                 "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "blocked"}
             }
         ]);
+        let orig_b = agents[0].clone();
         let mut pane = live_guardian_pane("node_a", "guardian-a", WireAgentStatus::Idle);
+        assert!(pane.screen_preview.is_some());
         if spoof_pane {
             pane.labels
                 .insert("spawn_agent_id".into(), "agent_guardian_node_b".into());
@@ -417,10 +443,7 @@ fn spoofed_identity_keeps_other_node_untouched_and_canonical() {
             .iter()
             .find(|r| r["session_id"] == "session_guardian_node_b")
             .unwrap();
-        assert_eq!(b["agent_id"], "agent_guardian_node_b");
-        assert_eq!(b["node"], "node_b");
-        assert_eq!(b["terminal"], "node_b/guardian-b");
-        assert_eq!(b["status"]["kind"], "needs_owner");
+        assert_eq!(*b, orig_b, "spoof_pane={spoof_pane}");
         let a = rows
             .iter()
             .find(|r| r["session_id"] == "session_guardian_node_a")
@@ -446,7 +469,9 @@ fn untrusted_pane_without_node_cannot_spoof_other_guardian_roster_row() {
             "status": {"kind": "needs_owner", "since_ms": now - 2000, "ask": {"what": "blocked", "text": "b blocked"}},
         }
     ]);
+    let before = agents.clone();
     let mut pane = live_guardian_pane("node_a", "guardian-a", WireAgentStatus::Idle);
+    assert!(pane.screen_preview.is_some());
     pane.machine = None;
     pane.address = "guardian-a".into();
     pane.labels.remove("spawn_node");
@@ -454,14 +479,5 @@ fn untrusted_pane_without_node_cannot_spoof_other_guardian_roster_row() {
         .insert("spawn_agent_id".into(), "agent_guardian_node_b".into());
 
     project_node_guardians(&mut nodes, &mut agents, &[pane]);
-    let rows = agents.as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    let b = &rows[0];
-    assert_eq!(b["session_id"], "session_guardian_node_b");
-    assert_eq!(b["agent_id"], "agent_guardian_node_b");
-    assert_eq!(b["node"], "node_b");
-    assert_eq!(b["terminal"], "node_b/guardian-b");
-    assert_eq!(b["live"], false);
-    assert_eq!(b["watched"], false);
-    assert_eq!(b["status"]["kind"], "needs_owner");
+    assert_eq!(agents, before);
 }

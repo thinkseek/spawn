@@ -1340,20 +1340,6 @@ fn home_remote(row: &Value) -> Option<HomeRemote> {
     })
 }
 
-fn guardian_pane_node(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<String> {
-    pane.machine
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| pane.address.split_once('/').map(|(n, _)| n))
-        .or_else(|| {
-            pane.labels
-                .get("spawn_node")
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .map(str::to_string)
-}
-
 fn pane_local(pane: &spawn_core::tui::DiscoveredTerminal) -> &str {
     pane.address
         .split_once('/')
@@ -1645,8 +1631,8 @@ fn guardian_roster_status(
 #[path = "guardian_jev.rs"]
 mod guardian_jev;
 use guardian_jev::{
-    GuardianJevBlocked, guardian_jev_blocked_map, is_excluded_guardian_lifecycle,
-    lookup_guardian_jev_blocked,
+    GuardianJevBlocked, guardian_jev_blocked_map, guardian_pane_node, guardian_row_node,
+    is_excluded_guardian_lifecycle, is_guardian_row, lookup_guardian_jev_blocked,
 };
 
 fn surface_live_guardians_in_roster(
@@ -1773,19 +1759,40 @@ impl<'a> LiveTerminalIndex<'a> {
             if !matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. }) {
                 continue;
             }
+            let pane_node = guardian_pane_node(t);
+            if t.labels.get("spawn_role").map(String::as_str) == Some("node_guardian")
+                && pane_node.is_none()
+            {
+                continue;
+            }
             idx.address.entry(t.address.as_str()).or_insert(t);
             let local = pane_local(t);
             idx.local.entry(local).or_insert(t);
             if let spawn_core::tui::TerminalOrigin::SpawnManaged { terminal_name, .. } = &t.origin {
                 idx.terminal_name.entry(terminal_name.as_str()).or_insert(t);
             }
-            if let Some(sid) = pane_session_id(t) {
+            if let Some(sid) = pane_session_id(t)
+                && sid
+                    .strip_prefix("session_guardian_")
+                    .is_none_or(|n| pane_node.as_deref() == Some(n))
+            {
                 idx.session.entry(sid).or_insert(t);
             }
-            if let Some(aid) = t.labels.get("spawn_agent_id").map(String::as_str) {
+            if let Some(aid) = t.labels.get("spawn_agent_id").map(String::as_str)
+                && aid
+                    .strip_prefix("agent_guardian_")
+                    .is_none_or(|n| pane_node.as_deref() == Some(n))
+            {
                 idx.agent.entry(aid).or_insert(t);
             }
-            if let Some(node) = guardian_pane_node(t) {
+            if let Some(node) = pane_node {
+                if let spawn_core::tui::TerminalOrigin::SpawnManaged { terminal_name, .. } =
+                    &t.origin
+                {
+                    idx.node_local
+                        .entry((node.clone(), terminal_name.as_str()))
+                        .or_insert(t);
+                }
                 idx.node_local.entry((node, local)).or_insert(t);
             }
         }
@@ -1809,16 +1816,29 @@ impl<'a> LiveTerminalIndex<'a> {
         .or_else(|| agent_id.and_then(|a| self.agent.get(a).copied()))
     }
 
+    fn find_for_guardian(
+        &self,
+        node: &str,
+        term: Option<&str>,
+    ) -> Option<&'a spawn_core::tui::DiscoveredTerminal> {
+        let canonical_session = format!("session_guardian_{node}");
+        let canonical_agent = format!("agent_guardian_{node}");
+        term.and_then(|addr| match addr.split_once('/') {
+            Some((n, local)) if n == node => self.find_by_node_local(node, local),
+            Some(_) => None,
+            None => self.find_by_node_local(node, addr),
+        })
+        .or_else(|| self.session.get(canonical_session.as_str()).copied())
+        .or_else(|| self.agent.get(canonical_agent.as_str()).copied())
+        .filter(|t| guardian_pane_node(t).as_deref() == Some(node))
+    }
+
     fn find_by_node_local(
         &self,
         node: &str,
         local: &str,
     ) -> Option<&'a spawn_core::tui::DiscoveredTerminal> {
-        let full = format!("{node}/{local}");
-        self.address
-            .get(full.as_str())
-            .copied()
-            .or_else(|| self.node_local.get(&(node.to_string(), local)).copied())
+        self.node_local.get(&(node.to_string(), local)).copied()
     }
 }
 
@@ -1834,11 +1854,16 @@ fn attach_live_previews_to_roster(agents: &mut Value, index: &LiveTerminalIndex<
         {
             continue;
         }
-        let matched = index.find_for_roster(
-            text(row, "terminal"),
-            text(row, "session_id"),
-            text(row, "agent_id"),
-        );
+        let matched = if is_guardian_row(row) {
+            guardian_row_node(row)
+                .and_then(|node| index.find_for_guardian(node, text(row, "terminal")))
+        } else {
+            index.find_for_roster(
+                text(row, "terminal"),
+                text(row, "session_id"),
+                text(row, "agent_id"),
+            )
+        };
         if let Some(preview) = matched.and_then(pane_screen_preview) {
             row["screen_preview"] = json!(preview);
         }

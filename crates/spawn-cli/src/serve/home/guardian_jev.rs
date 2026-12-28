@@ -95,7 +95,8 @@ pub(super) fn guardian_jev_blocked_map(agents: &Value) -> BTreeMap<String, Guard
         if !sid.starts_with("session_guardian_") && !aid.starts_with("agent_guardian_") {
             continue;
         }
-        let blocked = text(&row["status"], "kind") == Some("needs_owner")
+        let blocked = (text(&row["status"], "kind") == Some("needs_owner")
+            && text(&row["status"]["ask"], "what") == Some("blocked"))
             || text(&row["judgement"], "state") == Some("BLOCKED");
         if !blocked {
             continue;
@@ -106,15 +107,14 @@ pub(super) fn guardian_jev_blocked_map(agents: &Value) -> BTreeMap<String, Guard
                 text(&row["judgement"], "attention_reason")
                     .filter(|s| !matches!(*s, "blocked" | "needs_human"))
             })
-            .filter(|s| !s.trim().is_empty())
+            .and_then(crate::serve::agent_status::sanitize_activity_line)
             .unwrap_or_else(|| {
                 if text(&row["judgement"], "ambiguity") == Some("engine_error") {
-                    "API or engine error — needs attention"
+                    "API or engine error — needs attention".to_string()
                 } else {
-                    "Blocked — needs attention"
+                    "Blocked — needs attention".to_string()
                 }
-            })
-            .to_string();
+            });
         let judged_at_ms = int(row, "judged_at_ms");
         if !sid.is_empty() {
             map.insert(
@@ -136,4 +136,44 @@ pub(super) fn guardian_jev_blocked_map(agents: &Value) -> BTreeMap<String, Guard
         }
     }
     map
+}
+
+pub(super) fn guardian_pane_node(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<String> {
+    pane.machine
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            pane.address
+                .split_once('/')
+                .map(|(n, _)| n)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            pane.labels
+                .get("spawn_node")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+}
+
+pub(super) fn is_guardian_row(row: &Value) -> bool {
+    text(row, "role") == Some("node_guardian")
+        || text(row, "session_id").is_some_and(|s| s.starts_with("session_guardian_"))
+        || text(row, "agent_id").is_some_and(|a| a.starts_with("agent_guardian_"))
+}
+
+pub(super) fn guardian_row_node(row: &Value) -> Option<&str> {
+    text(row, "node")
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            text(row, "session_id").and_then(|s| {
+                s.strip_prefix("session_guardian_")
+                    .filter(|n| !n.is_empty())
+            })
+        })
+        .or_else(|| {
+            text(row, "agent_id")
+                .and_then(|a| a.strip_prefix("agent_guardian_").filter(|n| !n.is_empty()))
+        })
 }
