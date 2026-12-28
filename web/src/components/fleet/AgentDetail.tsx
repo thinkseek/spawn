@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
-import { getServeToken, postKey, postTaskMove, type SessionDetail } from "../../api";
+import { postKey, postTaskMove, type SessionDetail } from "../../api";
 import { useSessionContextPoll } from "../../sessionContext";
 import { useStorePoll } from "../../storePoll";
 import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
@@ -23,7 +23,7 @@ import { parseT3Projection } from "../../agent-runtime/validators.ts";
 import { peekGlobalAgents, postAgentRespondRequest } from "../../globalAgents";
 import { useToggleSet } from "../../hooks/useCommon";
 import { hashFor } from "../../navigation";
-import { classifyTokenRole } from "../../token";
+import { resolveSessionRole, type SessionRole } from "../../token";
 import * as consoleHelpers from "../agents/agentConsoleHelpers";
 import type { TerminalInputMode } from "../agents/agentConsoleHelpers";
 import { QuickKeyBar } from "../agents/QuickKeyBar";
@@ -62,6 +62,8 @@ interface AgentDetailProps {
   agent: FleetAgent;
   name?: string | null;
   held?: HeldTask | null;
+  readOnly?: boolean;
+  role?: SessionRole;
   onClose: () => void;
   onOpenTimeline: (sessionId: string) => void;
 }
@@ -70,7 +72,9 @@ const TOOL_ROWS = 8;
 type ScreenView = "live" | "judged";
 
 export function AgentDetail(p: AgentDetailProps) {
-  const { agent, name = null, held = null, onClose, onOpenTimeline } = p;
+  const { agent, name = null, held = null, readOnly, role, onClose, onOpenTimeline } = p;
+  const tokenRole = resolveSessionRole(role, readOnly);
+  const operatorCanMutate = tokenRole.kind === "operator";
   const sessionId = agent.session_id;
   const shownName = name ?? (agent.agent_id || sessionId);
   const { judgements, commands, tail } = useSessionContextPoll(sessionId);
@@ -176,7 +180,7 @@ export function AgentDetail(p: AgentDetailProps) {
     >
       <div className="min-h-0 flex-1 overflow-y-auto bg-app-shell">
         <AgentSummary agent={agent} held={held} commands={commands.data} />
-        {agent.role === "worker" && (
+        {agent.role === "worker" && operatorCanMutate && (
           <WorkerMoves
             sessionId={sessionId}
             to={shownName}
@@ -226,6 +230,7 @@ export function AgentDetail(p: AgentDetailProps) {
             <AgentScreen
               sessionId={sessionId}
               agent={agent}
+              role={tokenRole}
               keysTo={closed === null ? shownName : null}
               view={screenView}
               onView={setScreenView}
@@ -859,6 +864,7 @@ export function applyScopedAttachUpdate(
 function AgentScreen(p: {
   sessionId: string;
   agent: FleetAgent;
+  role: SessionRole;
   keysTo: string | null;
   view: ScreenView;
   onView: (v: ScreenView) => void;
@@ -866,7 +872,7 @@ function AgentScreen(p: {
   focusTerminal: boolean;
   onInputMode: (mode: TerminalInputMode) => void;
 }) {
-  const { sessionId, agent, keysTo, view, onView, judged, focusTerminal, onInputMode } = p;
+  const { sessionId, agent, role, keysTo, view, onView, judged, focusTerminal, onInputMode } = p;
   const { locale, t } = useLocale();
   const terminalControllerRef = useRef<TerminalInputWriter | null>(null);
   const [intervalMs, setIntervalMs] = useState(3_000);
@@ -885,8 +891,7 @@ function AgentScreen(p: {
     : null;
   const liveAddress = matchedTerminal?.state.state === "live" ? matchedTerminal.address : null;
   const isT3Terminal = consoleHelpers.isT3CodeTerminal(matchedTerminal);
-  const tokenRole = classifyTokenRole(getServeToken());
-  const operatorCanMutate = tokenRole.kind !== "viewer";
+  const operatorCanMutate = role.kind === "operator";
   const interactiveAttach =
     liveAddress !== null &&
     matchedTerminal !== null &&
@@ -900,7 +905,7 @@ function AgentScreen(p: {
   const [t3RefreshSeq, setT3RefreshSeq] = useState(0);
   const t3Snap = useTerminalSnapshot({
     address: view === "live" && isT3Terminal ? liveAddress : null,
-    role: tokenRole,
+    role,
     serverReadOnlyRefused: false,
     pollMs: consoleHelpers.SNAPSHOT_POLL_MS,
     refreshSeq: t3RefreshSeq,
@@ -1196,6 +1201,7 @@ function AgentScreen(p: {
             address={liveAddress}
             attachState={attachState}
             interactive={interactiveAttach}
+            readOnly={!operatorCanMutate}
             controllerRef={terminalControllerRef}
             onStateChange={(next) => updateStreamAttachFor(activeAttachmentId, scopeKey, next)}
             onTerminalExited={() =>
@@ -1209,7 +1215,7 @@ function AgentScreen(p: {
         ) : undefined
       }
       footer={
-        streamLive && interactiveAttach ? (
+        streamLive && interactiveAttach && operatorCanMutate ? (
           <QuickKeyBar locale={locale} live={streamLive} controllerRef={terminalControllerRef} />
         ) : undefined
       }

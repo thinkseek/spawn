@@ -117,6 +117,7 @@ interface FeatureMapViewProps {
   onCoverageChange: (open: boolean) => void;
   /** Optional active project id carried from Projects (`#/features?mission=<id>`). */
   initialMissionId?: number | null;
+  readOnly?: boolean;
 }
 
 /** The Feature map: a mission's capabilities, planned, implemented,
@@ -129,6 +130,7 @@ export function FeatureMapView({
   coverage,
   onCoverageChange,
   initialMissionId = null,
+  readOnly = true,
 }: FeatureMapViewProps) {
   const { locale } = useLocale();
   // The map paints at once from the page's last read, then reads again; a
@@ -691,7 +693,7 @@ export function FeatureMapView({
       {coverage ? (
         <RouteErrorBoundary resetKey="features-coverage" compact>
           <Suspense fallback={<div className="min-h-0 flex-1" />}>
-            <CoveragePage />
+            <CoveragePage readOnly={readOnly} />
           </Suspense>
         </RouteErrorBoundary>
       ) : !data ? (

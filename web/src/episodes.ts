@@ -1,3 +1,4 @@
+import { reportUnauthorizedStatus } from "./api.ts";
 import { strictReader, type StrictReader } from "./wire.ts";
 
 export const EPISODE_OUTCOMES = [
@@ -176,6 +177,10 @@ export async function fetchOptionalEpisodes(
   }
   const etag = res.headers.get("ETag") ?? options.etag ?? null;
   if (res.status === 304) return { ok: true, notModified: true, etag };
+  if (res.status === 401) {
+    if (!options.signal?.aborted) reportUnauthorizedStatus(401);
+    // 401 still falls through to the normal error result below.
+  }
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     try {

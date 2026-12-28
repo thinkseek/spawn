@@ -14,11 +14,9 @@ import {
 import { postGlobalAgentAttachTicket } from "../../agentRuntimeApi.ts";
 import { peekGlobalAgents } from "../../globalAgents.ts";
 import { copyText } from "../../clipboard.ts";
-import { getServeToken } from "../../api.ts";
 import { useLatestRef } from "../../hooks/useCommon.ts";
 import { isHoverOnlyMouseReport, TerminalInputWriter } from "../../terminalInput.ts";
 import { createTerminalLinkProvider, type TerminalLinkRow } from "../../terminalLinks.ts";
-import { classifyTokenRole } from "../../token.ts";
 import { FOCUS_RING, cx, useLocale } from "../ui";
 import {
   FIT_FONT_MAX_PX,
@@ -38,6 +36,7 @@ import {
   observePassiveKey,
   planInteractiveReady,
   resolveInteractiveSizeFont,
+  resolveObserveInteractive,
   type InteractiveGrid,
 } from "./agentConsoleHelpers";
 import {
@@ -74,6 +73,7 @@ export interface AgentObserveViewportProps {
   onStateChange: (state: AttachConnectionState) => void;
   onTerminalExited?: () => void;
   interactive?: boolean;
+  readOnly?: boolean;
   controllerRef?: { current: TerminalInputWriter | null };
   /** The polled snapshot's pane size for `address`, while one is held. An
    *  interactive terminal that a multiplexer keeps smaller than this viewport
@@ -159,14 +159,14 @@ const observeCapable = (): boolean =>
   typeof ResizeObserver !== "undefined" &&
   typeof requestAnimationFrame === "function";
 
-function resolveAutoInteractive(address: string): boolean {
+function resolveAutoInteractive(address: string, readOnly: boolean): boolean {
   try {
-    if (classifyTokenRole(getServeToken()).kind === "viewer") return false;
-    return !isObserveOnlyTerminal(
-      peekGlobalAgents()?.agents.find((a) => a.address === address) ?? null,
+    return resolveObserveInteractive(
+      readOnly,
+      isObserveOnlyTerminal(peekGlobalAgents()?.agents.find((a) => a.address === address) ?? null),
     );
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -209,6 +209,7 @@ export function AgentObserveViewport({
   onStateChange,
   onTerminalExited,
   interactive: interactiveProp,
+  readOnly = true,
   controllerRef,
   paneSize = null,
 }: AgentObserveViewportProps) {
@@ -226,7 +227,7 @@ export function AgentObserveViewport({
   const charRatioRef = useRef(MONO_CHAR_ADVANCE_RATIO);
   const onStateChangeRef = useLatestRef(onStateChange);
   const onTerminalExitedRef = useLatestRef(onTerminalExited);
-  const interactive = interactiveProp ?? resolveAutoInteractive(address);
+  const interactive = interactiveProp ?? resolveAutoInteractive(address, readOnly);
   paneSizeRef.current = paneSize;
   const paneCols = paneSize?.cols,
     paneRows = paneSize?.rows;

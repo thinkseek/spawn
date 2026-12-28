@@ -609,6 +609,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                     address={activeAddress}
                     attachState={attachState}
                     interactive={interactiveCapable}
+                    readOnly={isReadOnly}
                     controllerRef={attachControllerRef}
                     onStateChange={setAttachState}
                     onTerminalExited={() => setRefreshSeq((s) => s + 1)}

@@ -1,15 +1,18 @@
 import { Archive, PanelRight, PanelRightClose } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 
 import type { Freshness, Observation, OverviewSession, RsiSummary, SessionTail } from "../api";
 import { inputTarget } from "../commands";
 import { relativeTime } from "../format";
 import { DetailsRail, ExecutionSummary, RailContent } from "./DetailsRail";
+import { retryableLazy } from "./RouteErrorBoundary";
 import { SessionPicker } from "./SessionPicker";
 import { Timeline } from "./Timeline";
 import { Button, Drawer, EmptyState, FOCUS_RING, LiveStatus, PageHeader, cx, useLocale } from "./ui";
 
-const RawArchiveView = lazy(() => import("./RawArchiveView").then((m) => ({ default: m.RawArchiveView })));
+const RawArchiveView = retryableLazy(() =>
+  import("./RawArchiveView").then((m) => ({ default: m.RawArchiveView })),
+);
 
 const isArchiveHash = () =>
   typeof window !== "undefined" && new URLSearchParams(window.location.hash.split("?")[1] ?? "").get("tab") === "archive";
@@ -28,13 +31,14 @@ export interface SessionsViewProps {
   selectedId: string | null;
   pollNames: Map<string, string>;
   railOpen: boolean;
+  readOnly?: boolean;
   onSelectSession: (sessionId: string) => void;
   onSetRailOpen: (open: boolean) => void;
 }
 
 export function SessionsView(p: SessionsViewProps) {
   const { sessions, detail, sessionError, freshness, error, agentId, sessionId, sessionName } = p;
-  const { rsi, observation, selectedId, pollNames, railOpen, onSelectSession, onSetRailOpen } = p;
+  const { rsi, observation, selectedId, pollNames, railOpen, readOnly = true, onSelectSession, onSetRailOpen } = p;
   const { locale, t } = useLocale();
   const [archiveMode, setArchiveMode] = useState(isArchiveHash);
   useEffect(() => {
@@ -150,6 +154,7 @@ export function SessionsView(p: SessionsViewProps) {
             to={inputTarget(detail.session_id, pollNames.get(detail.session_id) ?? null, detail.agent_id)}
             reassignedTo={detail.reassigned_to}
             reassignedFrom={detail.reassigned_from}
+            readOnly={readOnly}
             onOpenSession={onSelectSession}
             sidePanelOpen={railOpen}
             onSpanOpen={closeRail}

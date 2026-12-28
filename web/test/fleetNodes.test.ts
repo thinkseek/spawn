@@ -74,6 +74,13 @@ test("nodes: normalization, rollout and version badges", () => {
 test("hardware windows vocabulary and strict validation", () => {
   assert.deepEqual([...H.HARDWARE_WINDOWS], ["1h", "6h", "24h", "7d"]);
   assert.throws(() => H.normalizeHardware({}), /not a valid hardware telemetry payload/);
+  const all = { window: "24h", selected_node: null };
+  assert.equal(H.hardwareScopeMatches(all, "24h", null), true);
+  assert.equal(H.hardwareScopeMatches(all, "24h", "all"), true);
+  assert.equal(H.hardwareScopeMatches(all, "6h", null), false);
+  assert.equal(H.hardwareScopeMatches(all, "24h", "n1"), false);
+  assert.equal(H.hardwareScopeMatches({ window: "24h", selected_node: "n1" }, "24h", " n1 "), true);
+  assert.equal(H.hardwareScopeMatches({ window: "1h", selected_node: "n1" }, "24h", "n1"), false);
 });
 
 test("fleet decisions and link health tracking", () => {

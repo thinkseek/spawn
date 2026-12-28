@@ -125,6 +125,20 @@ export function hardwareUrl(window: HardwareWindow = "24h", node: string | null 
     : `/api/hardware?window=${encodeURIComponent(w)}&node=${encodeURIComponent(trimmed)}`;
 }
 
+const hardwareNodeScope = (node: string | null): string | null => {
+  const trimmed = node?.trim() ?? "";
+  return !trimmed || trimmed === "all" ? null : trimmed;
+};
+
+export function hardwareScopeMatches(
+  data: Pick<HardwareResponse, "window" | "selected_node">,
+  window: HardwareWindow,
+  selectedNode: string | null,
+): boolean {
+  const w = HARDWARE_WINDOWS.includes(window) ? window : "24h";
+  return data.window === w && (data.selected_node ?? null) === hardwareNodeScope(selectedNode);
+}
+
 const readHardwareNodeFields = wObj({
   kind: wEnum(NODE_KINDS, "node-v1"),
   state: (v) => txt(v) ?? "live",

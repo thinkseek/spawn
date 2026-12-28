@@ -8,6 +8,7 @@ import { formatMasterContextChip, type MasterContext } from "../masterContext";
 import { messageLine } from "../messages";
 import { useStorePoll } from "../storePoll";
 import { readObject, readOptionalText } from "../wire";
+import type { SessionRole } from "../token";
 import { MasterComposer } from "./fleet/MasterComposer";
 import { CloseBtn, Drawer, cx, tr, useLocale, type Locale } from "./ui";
 
@@ -20,6 +21,8 @@ export interface MasterDrawerProps {
   context?: MasterContext;
   onClearContext?: () => void;
   authSession?: AuthSessionInfo | null;
+  readOnly?: boolean;
+  role?: SessionRole;
 }
 
 interface FeedItem {
@@ -80,7 +83,7 @@ function supervisorReplyItem(text: string | null, at: number): FeedItem | null {
 }
 
 export function MasterDrawer(p: MasterDrawerProps) {
-  const { onClose, context, onClearContext, authSession = null } = p;
+  const { onClose, context, onClearContext, authSession = null, readOnly, role } = p;
   const { locale, t } = useLocale();
   const commands = useStorePoll<CommandRecord[]>(
     "master:commands",
@@ -267,7 +270,7 @@ export function MasterDrawer(p: MasterDrawerProps) {
             )}
           </div>
         )}
-        <MasterComposer autoFocus context={context} authSession={authSession} />
+        <MasterComposer autoFocus context={context} authSession={authSession} readOnly={readOnly} role={role} />
       </div>
     </Drawer>
   );

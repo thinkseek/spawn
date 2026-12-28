@@ -896,9 +896,11 @@ function DashboardShellBody(p: {
   const canListDevices = Boolean(authSession?.can_mutate);
   useEffect(() => {
     registerDataWarmers({
-      devices: canListDevices ? () => LOADERS.devices().then((m) => m.warmDevices()) : undefined,
+      devices: canListDevices
+        ? () => LOADERS.devices().then((m) => m.warmDevices(authSession))
+        : undefined,
     });
-  }, [canListDevices]);
+  }, [authSession, canListDevices]);
 
   const navigateHash = useCallback((nextHash: string, replace = false) => {
     const nextRoute = routeFromHash(nextHash);
@@ -1059,7 +1061,11 @@ function DashboardShellBody(p: {
 
   if (view === "push") return (
     <div className="h-dvh w-full overflow-auto bg-page-canvas text-foreground">
-      <RouteErrorBoundary resetKey="push"><Suspense fallback={null}><PushCardView /></Suspense></RouteErrorBoundary>
+      <RouteErrorBoundary resetKey="push">
+        <Suspense fallback={null}>
+          <PushCardView readOnly={isReadOnly} />
+        </Suspense>
+      </RouteErrorBoundary>
     </div>
   );
 
@@ -1197,25 +1203,28 @@ function DashboardShellBody(p: {
           />
         )}
         {view === "fleet" ? (
-          <Suspense fallback={<PageFrame title={navLabel("fleet", locale)} />}>
-            <FleetView
-              home={home}
-              fleet={fleet}
-              context={context}
-              readOnly={isReadOnly}
-              onShowMissions={showMissions}
-              onOpenMission={selectMissionInProjects}
-              onOpenTask={selectTaskInProjects}
-              onOpenNewTask={isReadOnly ? undefined : openNewChat}
-              onOpenInbox={openInbox}
-              onShowAgents={showAgents}
-              onOpenMaster={isReadOnly ? undefined : openMaster}
-              onShowHardware={showHardware}
-              selectedId={route.detail}
-              onSelect={selectFleetAgent}
-              onOpenTimeline={selectSession}
-            />
-          </Suspense>
+          <RouteErrorBoundary resetKey={`fleet:${route.detail ?? ""}`}>
+            <Suspense fallback={<PageFrame title={navLabel("fleet", locale)} />}>
+              <FleetView
+                home={home}
+                fleet={fleet}
+                context={context}
+                readOnly={isReadOnly}
+                role={tokenRole}
+                onShowMissions={showMissions}
+                onOpenMission={selectMissionInProjects}
+                onOpenTask={selectTaskInProjects}
+                onOpenNewTask={isReadOnly ? undefined : openNewChat}
+                onOpenInbox={openInbox}
+                onShowAgents={showAgents}
+                onOpenMaster={isReadOnly ? undefined : openMaster}
+                onShowHardware={showHardware}
+                selectedId={route.detail}
+                onSelect={selectFleetAgent}
+                onOpenTimeline={selectSession}
+              />
+            </Suspense>
+          </RouteErrorBoundary>
         ) : (
           <RouteErrorBoundary resetKey={view === "features" ? view : `${view}:${route.detail ?? ""}`}>
             <Suspense fallback={<PageFrame title={navLabel(view, locale)} />}>
@@ -1287,6 +1296,7 @@ function DashboardShellBody(p: {
                   coverage={route.detail === "coverage"}
                   onCoverageChange={setCoverage}
                   initialMissionId={routeContext.missionId ?? activeProjectId}
+                  readOnly={isReadOnly}
                 />
               ) : view === "scorecard" ? (
                 <ScorecardView
@@ -1317,6 +1327,7 @@ function DashboardShellBody(p: {
                   selectedId={selectedId}
                   pollNames={pollNames}
                   railOpen={railOpen}
+                  readOnly={isReadOnly}
                   onSelectSession={selectSession}
                   onSetRailOpen={setRailOpen}
                 />
@@ -1348,6 +1359,8 @@ function DashboardShellBody(p: {
             context={masterContext}
             onClearContext={() => setMasterContext(undefined)}
             authSession={authSession}
+            readOnly={isReadOnly}
+            role={tokenRole}
           />
         </LazyDrawer>
       )}

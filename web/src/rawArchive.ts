@@ -1,5 +1,5 @@
-import { apiError, apiHeaders, readApi } from "./api";
-import { readList, readNumber, readObject, readOptionalTextAny, readText } from "./wire";
+import { apiError, apiHeaders, getAuthEpoch, readApi, reportUnauthorizedStatus } from "./api.ts";
+import { readList, readNumber, readObject, readOptionalTextAny, readText } from "./wire.ts";
 
 export const fetchRecentSources = (signal: AbortSignal) =>
   readApi("/api/raw-sessions?recent=1", signal, (raw) =>
@@ -152,9 +152,41 @@ export const fetchRawSessionSegments = (node: string, sessionKey: string, genera
     normalizeSegments,
   );
 
+const SEGMENT_CIPHERTEXT_PATH_PREFIX = "/api/raw-sessions/segments/";
+
+export function resolveSegmentCiphertextUrl(url: string): string {
+  const origin =
+    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost";
+  let parsed: URL;
+  try {
+    parsed = new URL(url, origin);
+  } catch {
+    throw new Error("invalid archive segment URL");
+  }
+  if (
+    parsed.origin !== origin ||
+    !parsed.pathname.startsWith(SEGMENT_CIPHERTEXT_PATH_PREFIX) ||
+    parsed.pathname.length <= SEGMENT_CIPHERTEXT_PATH_PREFIX.length
+  ) {
+    throw new Error("archive segment URL must stay same-origin under /api/raw-sessions/segments/");
+  }
+  return `${parsed.pathname}${parsed.search}`;
+}
+
 export async function fetchSegmentCiphertext(url: string, signal: AbortSignal): Promise<Uint8Array> {
-  const resp = await fetch(url, { credentials: "same-origin", headers: { ...apiHeaders(), Accept: "application/octet-stream" }, signal });
-  if (!resp.ok) throw apiError(resp.status, await resp.text().catch(() => ""), "read");
+  const safeUrl = resolveSegmentCiphertextUrl(url);
+  const epoch = getAuthEpoch();
+  const resp = await fetch(safeUrl, {
+    credentials: "same-origin",
+    headers: { ...apiHeaders(), Accept: "application/octet-stream" },
+    signal,
+  });
+  if (!resp.ok) {
+    if (!signal.aborted && getAuthEpoch() === epoch) reportUnauthorizedStatus(resp.status);
+    throw apiError(resp.status, await resp.text().catch(() => ""), "read");
+  }
   return new Uint8Array(await resp.arrayBuffer());
 }
 
