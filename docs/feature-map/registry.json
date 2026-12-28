@@ -2032,6 +2032,7 @@
         "crates/spawn-cli/src/coord_cli/bundle_tests.rs",
         "crates/spawn-cli/src/coord_cli/decide.rs",
         "crates/spawn-cli/src/coord_cli/export_chain.rs",
+        "crates/spawn-cli/src/coord_cli/export_chain_boundary_tests.rs",
         "crates/spawn-cli/src/coord_cli/guard_tests.rs",
         "crates/spawn-cli/src/coord_cli/intent_cmd.rs",
         "crates/spawn-cli/src/coord_cli/intent_tests.rs",

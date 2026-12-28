@@ -9,7 +9,9 @@ use spawn_core::coord::{DriftAction, DriftCause, RepoPath};
 use spawn_core::id::Principal;
 use spawn_postgres::{PendingDrift, PostgresStore};
 
-use super::{Escalation, Facts, Order, Why, submit, worker};
+use super::{Escalation, Facts, Order, Sent, Why, submit, worker};
+
+const NOTE_RETRIES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Answer<'a> {
@@ -124,27 +126,33 @@ pub(super) fn react(
             Answer::Rebase(_) => rebase(store, root, drift, lines),
             Answer::Refresh(_) => {
                 let key = note_key(drift);
-                if facts
-                    .sent(&key)
-                    .is_some_and(|s| worker::reached_with(s.succeeded, s.error.as_deref()))
-                {
-                    continue;
-                }
+                let outbound = match note_plan(&key, &facts.dispatched, super::now_ms()) {
+                    NotePlan::Done | NotePlan::Wait => continue,
+                    NotePlan::Exhausted { attempts, last } => {
+                        lines.push(format!(
+                            "dispatch: {key}: refresh note not delivered after {attempts} attempts \
+                             ({:?}); not retried again",
+                            last.error.as_deref().unwrap_or("no error")
+                        ));
+                        continue;
+                    }
+                    NotePlan::Send(next) => next,
+                };
                 let line = note(store, root, drift).and_then(|text| {
                     let order = Order::to(
                         facts,
-                        key.clone(),
+                        outbound.clone(),
                         CommandAction::Input {
                             text,
                             tags: Vec::new(),
                         },
                     );
                     submit(store, principal, order, None)
-                        .map(|_| format!("dispatch: {key} -> {}", drift.session_id))
+                        .map(|submitted| note_line(&outbound, &drift.session_id, submitted))
                 });
-                lines.push(
-                    line.unwrap_or_else(|e| format!("dispatch: {key}: {e}; tried again next pass")),
-                );
+                lines.push(line.unwrap_or_else(|e| {
+                    format!("dispatch: {outbound}: {e}; tried again next pass")
+                }));
             }
             Answer::Replan(_) => {}
         }
@@ -153,6 +161,50 @@ pub(super) fn react(
 
 pub(super) fn note_key(drift: &PendingDrift) -> String {
     format!("drift-note-{}-{}", drift.task, drift.event)
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum NotePlan<'a> {
+    Done,
+    Wait,
+    Send(String),
+    Exhausted { attempts: usize, last: &'a Sent },
+}
+
+pub(super) fn note_plan<'a>(key: &str, dispatched: &'a [Sent], now_ms: i64) -> NotePlan<'a> {
+    let retry = format!("{key}-retry-");
+    let attempts: Vec<&'a Sent> = dispatched
+        .iter()
+        .filter(|s| s.key == key || s.key.starts_with(&retry))
+        .collect();
+    if attempts
+        .iter()
+        .any(|s| worker::reached_with(s.succeeded, s.error.as_deref()))
+    {
+        return NotePlan::Done;
+    }
+    let Some(last) = attempts.last().copied() else {
+        return NotePlan::Send(key.to_string());
+    };
+    let finished = last.finished_at_ms.unwrap_or(last.created_at_ms);
+    if now_ms < finished.saturating_add(crate::deliver::retry_wait_ms(attempts.len())) {
+        return NotePlan::Wait;
+    }
+    if attempts.len() > NOTE_RETRIES {
+        return NotePlan::Exhausted {
+            attempts: attempts.len(),
+            last,
+        };
+    }
+    NotePlan::Send(format!("{retry}{}", attempts.len()))
+}
+
+fn note_line(key: &str, session_id: &str, submitted: bool) -> String {
+    if submitted {
+        format!("dispatch: {key} -> {session_id}")
+    } else {
+        format!("dispatch: {key}: not submitted (command already recorded or session busy)")
+    }
 }
 
 fn rebase(store: &Arc<PostgresStore>, root: &Path, drift: &PendingDrift, lines: &mut Vec<String>) {

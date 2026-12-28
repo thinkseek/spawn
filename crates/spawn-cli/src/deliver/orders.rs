@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use spawn_core::command::{Claimed, CommandAction};
-use spawn_core::coord::{Blocker, Failure, FileLockLease, Outcome, Sha256, leases_conflict};
+use spawn_core::coord::{Blocker, Failure, FileLockLease, Outcome, Sha256, leases_overlap};
 use spawn_core::id::CommandId;
 use spawn_core::mission::TaskState;
 use spawn_core::observation::Ambiguity;
@@ -205,11 +205,6 @@ pub(crate) fn next_up(work: &Work) -> BTreeSet<i64> {
     eligible
 }
 
-fn leases_overlap(left: &[FileLockLease], right: &[FileLockLease]) -> bool {
-    left.iter()
-        .any(|l| right.iter().any(|r| leases_conflict(l, r)))
-}
-
 #[derive(Default)]
 struct SourceWave {
     active: Vec<Vec<FileLockLease>>,
@@ -336,7 +331,7 @@ pub(crate) fn orders(work: &Work, rows: &[Facts], now_ms: i64) -> Vec<Order> {
     }
     let ordered: BTreeSet<String> = orders.iter().map(|o| o.session_id.clone()).collect();
     orders.extend(
-        pause_orders(work, &facts)
+        pause_orders(work, &facts, now_ms)
             .into_iter()
             .filter(|o| !ordered.contains(&o.session_id)),
     );

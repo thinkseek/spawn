@@ -30,13 +30,18 @@ impl ProtectedList {
 
     /// Whether the list protects `path`: it starts with a prefix and with no
     pub fn protects(&self, path: &str) -> bool {
-        !self
-            .excepted
-            .iter()
-            .any(|excepted| path.starts_with(excepted.as_str()))
-            && self
-                .prefixes
-                .iter()
-                .any(|prefix| path.starts_with(prefix.as_str()))
+        !self.excepted.iter().any(|rule| covers(rule, path))
+            && self.prefixes.iter().any(|rule| covers(rule, path))
+    }
+}
+
+fn covers(rule: &str, path: &str) -> bool {
+    if rule.ends_with('/') {
+        path.starts_with(rule)
+    } else {
+        path == rule
+            || path
+                .strip_prefix(rule)
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 }

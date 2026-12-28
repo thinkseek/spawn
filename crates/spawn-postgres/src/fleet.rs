@@ -321,6 +321,8 @@ from (
                                             length(split_part(substr(c.idempotency_key, 6),
                                                               '-retry-', 1)) + 1)))
              or starts_with(c.idempotency_key, 'drift-')
+             or starts_with(c.idempotency_key, 'unpause-')
+             or starts_with(c.idempotency_key, 'dispatch-idle-reminder-')
              or c.idempotency_key = 'dispatch-resume-' || coalesce(s.execution_id, 'none')
              or c.idempotency_key = 'dispatch-nudge-' || s.session_id || '-' || coalesce(ep.id, 0)
              or starts_with(c.idempotency_key,

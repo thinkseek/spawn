@@ -9,9 +9,9 @@ use crate::coord::{
     Acceptance, Artifact, AttestationKind, AttestationStatement, BaseRef, Blocker, Canonical,
     ChainAttestation, ChainBundle, ChainLink, ChainReceipt, ChainViolation, ContextRef,
     FileLockLease, FileMode, HandoffPacket, Invariant, LeaseMode, LeasePath, MergeCandidateBinding,
-    MerkleFileChange, NonEmpty, Outcome, PrincipalRole, ProductionSource, ProofInputs, RepoPath,
-    ResultMerge, ReviewAttestationStatement, Sha256, TaskContract, Text, TrustPolicy,
-    attestation_statement_bytes, compute_proof_digest, find_test_env_in_production,
+    MerkleFileChange, NonEmpty, Outcome, PrincipalRole, ProductionSource, ProofInputs,
+    ProtectedList, RepoPath, ResultMerge, ReviewAttestationStatement, Sha256, TaskContract, Text,
+    TrustPolicy, attestation_statement_bytes, compute_proof_digest, find_test_env_in_production,
     is_documentation_path, merkle_changes_digest, review_attestation_statement_bytes, verify_chain,
 };
 use crate::id::CommitId;
@@ -1785,4 +1785,26 @@ fn baseline_input_digest_round_trips_and_is_signature_bound() {
     let verify = |k: &[u8; 32], m: &[u8], _s: &[u8]| k == &[1u8; 32] && m == modern_bytes;
     assert!(modern.verify_trusted(&sig, &trust, verify));
     assert!(!mk(Some(d2)).verify_trusted(&sig, &trust, verify));
+}
+
+#[test]
+fn protected_list_enforces_path_component_boundaries() {
+    let list = ProtectedList::parse(
+        b"scripts/rsi/gate.sh\nrsi/scenarios/protected\nweb/\n!web/index.html\n!docs/\n",
+    )
+    .unwrap();
+    assert!(list.protects("scripts/rsi/gate.sh"));
+    assert!(!list.protects("scripts/rsi/gate.sh.bak"));
+    assert!(!list.protects("scripts/rsi/gate.shell"));
+    assert!(list.protects("rsi/scenarios/protected"));
+    assert!(list.protects("rsi/scenarios/protected/child"));
+    assert!(!list.protects("rsi/scenarios/protectedness/child"));
+    assert!(!list.protects("web/index.html"));
+    assert!(
+        list.protects("web/index.html.bak"),
+        "exception is exact path"
+    );
+    assert!(list.protects("web/other.html"));
+    assert!(!list.protects("docs/guide.md"));
+    assert!(!list.protects("docs/guide.md.bak"));
 }

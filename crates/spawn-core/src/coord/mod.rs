@@ -53,7 +53,7 @@ pub use intent::{
     parse_intent_document, parse_intent_dsl, render_adversarial_brief, render_worker_intent_brief,
     same_model_family, verify_intent_chain, verify_intent_node, verify_refinement_edge,
 };
-pub use lease::{FileLockLease, LeaseMode, LeasePath, leases_conflict};
+pub use lease::{FileLockLease, LeaseMode, LeasePath, leases_conflict, leases_overlap};
 pub use path::{REPO_PATH_CAP, RepoPath};
 pub use protected::ProtectedList;
 pub use text::{NonEmpty, Text};

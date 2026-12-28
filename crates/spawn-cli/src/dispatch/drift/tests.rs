@@ -6,8 +6,9 @@ use spawn_core::coord::{DriftAction, DriftCause, NonEmpty, Replan, RepoPath, Sha
 use spawn_core::id::CommitId;
 use spawn_postgres::PendingDrift;
 
-use super::{Answer, answers, escalations, note_key};
-use crate::dispatch::Why;
+use super::{Answer, NotePlan, answers, escalations, note_key, note_line, note_plan};
+use crate::deliver::retry_wait_ms;
+use crate::dispatch::{Sent, Why};
 
 fn paths(list: &[&str]) -> NonEmpty<std::collections::BTreeSet<RepoPath>> {
     NonEmpty::new(list.iter().map(|p| RepoPath::new(*p).unwrap()).collect()).unwrap()
@@ -78,5 +79,95 @@ fn drift_answer_priority_escalation_and_merge_superseding_contract() {
     assert_eq!(
         answers(&both),
         vec![Answer::Refresh(&both[0]), Answer::Replan(&both[1])]
+    );
+}
+
+fn sent(id: i64, key: &str, finished: i64, succeeded: Option<bool>, error: Option<&str>) -> Sent {
+    Sent {
+        id: Some(id),
+        key: key.into(),
+        created_at_ms: finished - 1,
+        finished_at_ms: Some(finished),
+        succeeded,
+        error: error.map(str::to_string),
+    }
+}
+
+#[test]
+fn refresh_note_retries_failed_attempts_with_backoff_and_skips_reached() {
+    let key = "drift-note-3-31";
+    assert_eq!(note_plan(key, &[], 0), NotePlan::Send(key.to_string()));
+
+    let failed = sent(1, key, 1_000, Some(false), Some("pane refused"));
+    assert_eq!(
+        note_plan(key, std::slice::from_ref(&failed), 1_000),
+        NotePlan::Wait
+    );
+    let due = 1_000 + retry_wait_ms(1);
+    assert_eq!(
+        note_plan(key, std::slice::from_ref(&failed), due - 1),
+        NotePlan::Wait
+    );
+    assert_eq!(
+        note_plan(key, std::slice::from_ref(&failed), due),
+        NotePlan::Send(format!("{key}-retry-1"))
+    );
+
+    let retry1 = sent(
+        2,
+        &format!("{key}-retry-1"),
+        2_000,
+        Some(false),
+        Some("still refused"),
+    );
+    let attempts = [failed.clone(), retry1.clone()];
+    assert_eq!(note_plan(key, &attempts, 2_000), NotePlan::Wait);
+    let due2 = 2_000 + retry_wait_ms(2);
+    assert_eq!(
+        note_plan(key, &attempts, due2),
+        NotePlan::Send(format!("{key}-retry-2"))
+    );
+
+    let retry2 = sent(
+        3,
+        &format!("{key}-retry-2"),
+        3_000,
+        Some(false),
+        Some("last"),
+    );
+    let exhausted = [failed, retry1, retry2];
+    let plan = note_plan(key, &exhausted, 3_000 + retry_wait_ms(3));
+    assert!(
+        matches!(plan, NotePlan::Exhausted { attempts: 3, last } if last.key == format!("{key}-retry-2"))
+    );
+
+    for reached in [
+        sent(4, key, 1_000, Some(true), None),
+        sent(5, key, 1_000, None, None),
+        sent(
+            6,
+            key,
+            1_000,
+            Some(false),
+            Some(spawn_core::bridge::MAY_HAVE_TYPED),
+        ),
+    ] {
+        assert!(
+            matches!(
+                note_plan(key, std::slice::from_ref(&reached), 10_000_000),
+                NotePlan::Done
+            ),
+            "reached attempt must stop retrying: {reached:?}"
+        );
+    }
+
+    assert_eq!(
+        note_line(key, "session_worker_3", true),
+        format!("dispatch: {key} -> session_worker_3")
+    );
+    let unsent = note_line(key, "session_worker_3", false);
+    assert!(
+        !unsent.contains("->") && unsent.contains("not submitted"),
+        "{unsent}"
     );
 }

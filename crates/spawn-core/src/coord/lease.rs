@@ -60,3 +60,9 @@ impl LeasePath {
 pub fn leases_conflict(a: &FileLockLease, b: &FileLockLease) -> bool {
     a.path.overlaps(&b.path) && (a.mode == LeaseMode::Exclusive || b.mode == LeaseMode::Exclusive)
 }
+
+/// Whether any lease in `left` conflicts with any lease in `right`.
+pub fn leases_overlap(left: &[FileLockLease], right: &[FileLockLease]) -> bool {
+    left.iter()
+        .any(|l| right.iter().any(|r| leases_conflict(l, r)))
+}

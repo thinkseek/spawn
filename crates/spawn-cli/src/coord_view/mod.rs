@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use spawn_core::coord::{
     Blocker, FileLockLease, LeaseMode, LeasePath, Outcome, RepoPath, Sha256, WAKE_CAP,
-    leases_conflict,
+    leases_overlap,
 };
 use spawn_postgres::PostgresStore;
 
@@ -64,11 +64,6 @@ fn parse_view_lease(l: &ViewLease) -> Option<FileLockLease> {
         _ => return None,
     };
     Some(FileLockLease { path, mode })
-}
-
-fn leases_overlap(left: &[FileLockLease], right: &[FileLockLease]) -> bool {
-    left.iter()
-        .any(|l| right.iter().any(|r| leases_conflict(l, r)))
 }
 
 fn longest_path_for(
