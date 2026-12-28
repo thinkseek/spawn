@@ -1216,9 +1216,16 @@ pub(super) fn land_d6_squash(
     let cand_tree_oid = cas
         .project_tree_oid(&cand_snap.tree)
         .map_err(|e| format!("project candidate tree {cand_digest}: {e}"))?;
-    if cand_snap.parents.as_slice() != [base_snapshot.clone()] {
+    let based_on_base = cand_snap.parents.first() == Some(base_snapshot)
+        || d6.is_ancestor(base_snapshot, &cand_digest).map_err(|e| {
+            format!(
+                "cannot land task #{} in D6 ledger (--squash): check candidate ancestry: {e}",
+                ctx.task_id
+            )
+        })?;
+    if !based_on_base {
         return Err(format!(
-            "cannot land task #{} in D6 ledger (--squash): candidate {cand_oid} parents {:?} do not match expected base snapshot {base_snapshot}",
+            "cannot land task #{} in D6 ledger (--squash): candidate {cand_oid} parents {:?} do not descend from expected base snapshot {base_snapshot}",
             ctx.task_id, cand_snap.parents
         ));
     }
@@ -1256,14 +1263,114 @@ pub(super) fn verify_contracted_task_land(
     })?;
     let cas_dir = resolve_d6_cas_dir(ctx, cas_dir_override)
         .or_else(|_| crate::coord_store::cas::ContextCas::locate(None))?;
+    let expected = ctx.candidate.as_deref().unwrap_or(head_sha);
     let (bundle, receipt) = crate::coord_cli::verify_task_chain(
         store,
         Some(&cas_dir),
         ctx.task_id,
-        Some(head_sha),
+        Some(expected),
         &trust,
     )?;
     crate::coord_cli::persist_verified_chain_bundle(store, ctx.task_id, &bundle, &receipt)
+}
+
+fn d6_ff_candidate(
+    store: &Arc<PostgresStore>,
+    ctx: &TaskRepoContext,
+    resolved: &ResolvedTaskRefs,
+    cas_dir_override: Option<&Path>,
+) -> Result<Option<(String, spawn_cas::Digest)>, String> {
+    let (Some(cand_oid), Some(project), Some(base_snapshot)) = (
+        ctx.candidate.as_deref(),
+        resolved.d6_project.as_deref(),
+        resolved.base_snapshot.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let (cas, d6) = open_d6_workspace_for_land(store, ctx, project, cas_dir_override)?;
+    let digest = lookup_snapshot_digest_by_oid(store, cand_oid)?.ok_or_else(|| {
+        format!(
+            "cannot land task #{} in D6 ledger: candidate commit {cand_oid} has no D6 snapshot",
+            ctx.task_id
+        )
+    })?;
+    let snap = cas
+        .cas()
+        .read_merkle_snapshot(&digest)
+        .map_err(|e| format!("read D6 candidate snapshot {digest}: {e}"))?;
+    let ff_ok = snap.parents.contains(base_snapshot)
+        || d6.is_ancestor(base_snapshot, &digest).map_err(|e| {
+            format!(
+                "cannot land task #{} in D6 ledger: check candidate ancestry: {e}",
+                ctx.task_id
+            )
+        })?;
+    if !ff_ok {
+        return Err(format!(
+            "cannot fast-forward refs/heads/main ({}) to candidate {cand_oid}: candidate does not descend from current main; use --squash",
+            short_sha_prefix(&resolved.base_sha)
+        ));
+    }
+    Ok(Some((cand_oid.to_string(), digest)))
+}
+
+fn land_ff_only(
+    store: &Arc<PostgresStore>,
+    ctx: &TaskRepoContext,
+    resolved: &ResolvedTaskRefs,
+    args: &TaskLandArgs,
+    (review_dir, cas_dir_override): (&Path, Option<&Path>),
+) -> Result<Option<String>, String> {
+    let (base_sha, resolved_ref, head_sha) = (
+        resolved.base_sha.as_str(),
+        resolved.resolved_ref.as_str(),
+        resolved.head_sha.as_str(),
+    );
+    let d6_candidate = d6_ff_candidate(store, ctx, resolved, cas_dir_override)?;
+    if d6_candidate.is_none() && !is_ancestor(review_dir, base_sha, head_sha)? {
+        return Err(format!(
+            "cannot fast-forward refs/heads/main ({}) to {resolved_ref} ({}): branch has diverged; use --squash",
+            short_sha_prefix(base_sha),
+            short_sha_prefix(head_sha)
+        ));
+    }
+    if args.dry_run {
+        return Ok(Some(
+            d6_candidate
+                .as_ref()
+                .map_or_else(|| head_sha.to_string(), |(sha, _)| sha.clone()),
+        ));
+    }
+    let landed = match bound_land_target(store, ctx, resolved)? {
+        LandTarget::LocalGit(git_dir) => {
+            run_git_raw(
+                git_dir,
+                &["update-ref", "refs/heads/main", head_sha, base_sha],
+                "update-ref refs/heads/main",
+            )?;
+            head_sha.to_string()
+        }
+        LandTarget::D6Ledger {
+            project,
+            base_snapshot,
+            head_snapshot,
+        } => {
+            let (_, d6) = open_d6_workspace_for_land(store, ctx, &project, cas_dir_override)?;
+            let (target_sha, target_snapshot) = match &d6_candidate {
+                Some((sha, digest)) => (sha.clone(), digest.clone()),
+                None => (head_sha.to_string(), head_snapshot),
+            };
+            d6.land_main_snapshot(
+                Some(&base_snapshot),
+                &target_snapshot,
+                Some(ctx.task_id),
+                &format!("task #{} land (ff-only)", ctx.task_id),
+            )
+            .map_err(|e| format!("cannot land task #{} in D6 ledger: {e}", ctx.task_id))?;
+            target_sha
+        }
+    };
+    Ok(Some(landed))
 }
 
 pub(super) fn execute_task_land(
@@ -1297,47 +1404,13 @@ pub(super) fn execute_task_land(
     let commits = list_commits_ahead(&review_dir, base_sha, head_sha)?;
     verify_contracted_task_land(store, &ctx, cas_dir_override, head_sha)?;
     let new_main_sha: Option<String> = match args.mode {
-        LandMode::FfOnly => {
-            if !is_ancestor(&review_dir, base_sha, head_sha)? {
-                return Err(format!(
-                    "cannot fast-forward refs/heads/main ({}) to {resolved_ref} ({}): branch has diverged; use --squash",
-                    short_sha_prefix(base_sha),
-                    short_sha_prefix(head_sha)
-                ));
-            }
-            if args.dry_run {
-                Some(head_sha.to_string())
-            } else {
-                match bound_land_target(store, &ctx, &resolved)? {
-                    LandTarget::LocalGit(git_dir) => {
-                        run_git_raw(
-                            git_dir,
-                            &["update-ref", "refs/heads/main", head_sha, base_sha],
-                            "update-ref refs/heads/main",
-                        )?;
-                        Some(head_sha.to_string())
-                    }
-                    LandTarget::D6Ledger {
-                        project,
-                        base_snapshot,
-                        head_snapshot,
-                    } => {
-                        let (_, d6) =
-                            open_d6_workspace_for_land(store, &ctx, &project, cas_dir_override)?;
-                        d6.land_main_snapshot(
-                            Some(&base_snapshot),
-                            &head_snapshot,
-                            Some(ctx.task_id),
-                            &format!("task #{} land (ff-only)", ctx.task_id),
-                        )
-                        .map_err(|e| {
-                            format!("cannot land task #{} in D6 ledger: {e}", ctx.task_id)
-                        })?;
-                        Some(head_sha.to_string())
-                    }
-                }
-            }
-        }
+        LandMode::FfOnly => land_ff_only(
+            store,
+            &ctx,
+            &resolved,
+            args,
+            (&review_dir, cas_dir_override),
+        )?,
         LandMode::Squash => {
             let (_squash_guard, work, tree_oid) =
                 prepare_squash_worktree(&review_dir, base_sha, head_sha, ctx.task_id)?;
