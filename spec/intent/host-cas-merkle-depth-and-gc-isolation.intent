@@ -1,0 +1,17 @@
+node host-cas-merkle-depth-and-gc-isolation
+  must_hold: The large-file trailer check scans bytes without panicking on UTF-8, Merkle walkers and git imports bound tree depth at 128 and git object bodies at CHUNK_MAX, and glob matching uses iterative DP with bounded ignore files
+  must_hold: Persistent GC protects the chunk index of blobs stored in the ephemeral artifacts namespace so cross-namespace sweeps never delete live chunk indices
+  must_not: Panic on UTF-8 trailer prefixes, bypass depth 128 or object size bounds, backtrack exponentially on glob stars, read unbounded ignore files, or garbage-collect a live ephemeral-namespace chunk index
+  positive p_utf8_trailer oracle=test:utf8_large_trailer_prefix_does_not_panic: UTF-8 trailer checks never panic on multibyte prefixes and still reject the large trait tombstone
+  positive p_merkle_depth_bound oracle=test:merkle_walkers_reject_depth_over_128: Merkle flatten, projection, diff, materialize, and missing-object walkers reject trees deeper than 128
+  positive p_tree_mutation_depth oracle=test:tree_mutation_paths_and_oid_projection_enforce_max_tree_depth: CAS mutation paths and OID projection enforce MAX_TREE_DEPTH 128 while allowing depth 128
+  positive p_git_import_bounds oracle=test:git_import_rejects_depth_and_oversized_commit: Git border import rejects trees deeper than 128 and commits larger than CHUNK_MAX
+  positive p_git_object_size_bound oracle=test:read_git_commit_rejects_body_over_max_object_bytes: Reading a git commit rejects object bodies over MAX_GIT_OBJECT_BYTES before allocation
+  positive p_glob_dp_and_ignore_bounds oracle=test:glob_dp_is_fast_and_ignore_reads_are_bounded: Iterative DP glob matching is fast, ignore files over 1 MiB are rejected, and oversized gitattributes refuse merge
+  positive p_ephemeral_gc_protection oracle=test:gc_persistent_protects_chunk_index_of_ephemeral_namespace_blob: Persistent GC protects chunk indices of blobs in NS_ARTIFACTS across sweeps
+  positive p_behavioral_oracle oracle=test:phase6_intent_spec_net_contract_oracle: Source contracts keep the UTF-8-safe trailer scan, MAX_TREE_DEPTH 128 walkers, bounded git objects and ignore files, glob DP, and ephemeral chunk-index GC protection
+  counterexample c_utf8_trailer_panic oracle=test:utf8_large_trailer_prefix_does_not_panic: Multibyte trailer prefixes must not panic or bypass the tombstone rejection
+  counterexample c_merkle_depth_bypass oracle=test:merkle_walkers_reject_depth_over_128: Trees nested beyond depth 128 must be rejected by every walker
+  counterexample c_oversized_git_object oracle=test:read_git_commit_rejects_body_over_max_object_bytes: Oversized git commit bodies must never be read or imported
+  counterexample c_glob_backtracking oracle=test:glob_dp_is_fast_and_ignore_reads_are_bounded: Nested glob stars must not backtrack exponentially or accept unbounded ignore files
+  counterexample c_ephemeral_chunk_gc oracle=test:gc_persistent_protects_chunk_index_of_ephemeral_namespace_blob: Persistent GC must never delete the chunk index of a live NS_ARTIFACTS blob
