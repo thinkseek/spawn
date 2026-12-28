@@ -3,7 +3,7 @@
 
 Links (L0..L4, each binds prev_hash == previous output_hash; fail-closed) + L5 sealed verdict:
   L0 spec_intent_anchor        L1 cairn_formal_wiring (Rust + 4 Go siblings + SQL anchors)
-  L2 feature_map_graph_purity  L3 cross_repo_contract_parity (18 fixtures + 17 ADT/INV-2 + matrix)
+  L2 feature_map_graph_purity  L3 cross_repo_contract_parity (18 fixtures + 25 ADT/INV-2 + matrix)
   L4 dual_client_automated_e2e (Android receipt + mandatory --apk + web-e2e.sh + real-serve iOS smoke)
 """
 from __future__ import annotations
@@ -46,15 +46,22 @@ try { for (const vp of [{ name: "iphone", width: 390, height: 844, scale: 2, mob
   await new Promise((r) => setTimeout(r, 900));
   const fleetOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   await page.screenshot(outDir + "/ios-pwa-" + vp.name + "-home.png");
-  const routes = [{ h: "#/features", s: "features", t: "导图" }, { h: "#/scorecard", s: "scorecard", t: "系统交付综合分" }];
+  const routes = [
+    { h: "#/inbox", s: "inbox", t: '[aria-label="待处理队列"]' },
+    { h: "#/features", s: "features", t: "导图" },
+    { h: "#/grading", s: "grading", t: "模型评估与路由" },
+    { h: "#/scorecard", s: "scorecard", t: "系统交付综合分" },
+    { h: "#/hardware", s: "hardware", t: "硬件监控" },
+  ];
   const routeOverflows = {};
   let activeTabClipped = false;
   for (const rt of routes) {
     await page.evaluate((h) => { location.hash = h; }, rt.h);
-    await page.waitFor((want) => document.querySelector("main") !== null && document.body.innerText.includes(want), { what: vp.name + " " + rt.s }, rt.t);
+    await page.waitFor((w) => document.querySelector("main") !== null && (w.startsWith("[") ? document.querySelector(w) !== null : document.body.innerText.includes(w)), { what: vp.name + " " + rt.s }, rt.t);
     await new Promise((r) => setTimeout(r, 700));
     routeOverflows[rt.s] = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    if (rt.s === "scorecard") activeTabClipped = await page.evaluate(() => { const a = document.querySelector('nav a[aria-current="page"]'), n = a?.closest("nav"); if (!a || !n) return true; const ar = a.getBoundingClientRect(), nr = n.getBoundingClientRect(); return ar.left < nr.left - 1 || ar.right > nr.right + 1; });
+    const clipped = await page.evaluate(() => { const a = document.querySelector('nav a[aria-current="page"]'), n = a?.closest("nav"); if (!a || !n) return true; const ar = a.getBoundingClientRect(), nr = n.getBoundingClientRect(); return ar.left < nr.left - 1 || ar.right > nr.right + 1; });
+    if (clipped) activeTabClipped = true;
     await page.screenshot(outDir + "/ios-pwa-" + vp.name + "-" + rt.s + ".png");
   }
   checks.push({ vp: vp.name, meta, fleetOverflow, routeOverflows, activeTabClipped, errors: page.errors }); await page.close();
@@ -229,12 +236,19 @@ def link_l3(prev_hash: str, spawn_repo: Path, node_repo: Path, android_repo: Pat
     kt_norm, kt_models = rd(android_repo / "app/src/main/java/dev/spawn/android/data/network/HomeNormalizer.kt"), rd(android_repo / "app/src/main/java/dev/spawn/android/data/model/HomeModels.kt")
     kt_fleet = rd(android_repo / "app/src/main/java/dev/spawn/android/data/model/FleetModels.kt")
     kt_score, kt_feat = rd(android_repo / "app/src/main/java/dev/spawn/android/data/model/DeliveryScorecardModels.kt"), rd(android_repo / "app/src/main/java/dev/spawn/android/data/model/FeatureMapModels.kt")
+    kt_feat_ui = rd(android_repo / "app/src/main/java/dev/spawn/android/ui/features/FeatureMapScreen.kt")
+    kt_node = rd(android_repo / "app/src/main/java/dev/spawn/android/data/model/NodeModels.kt")
     kt_gov, kt_api = rd(android_repo / "app/src/main/java/dev/spawn/android/data/model/RuntimeGovernanceModels.kt"), rd(android_repo / "app/src/main/java/dev/spawn/android/data/network/SpawnApiClient.kt")
     ts_ep, ts_gr = rd(spawn_repo / "web/src/episodes.ts"), rd(spawn_repo / "web/src/grading.ts")
-    _kt_enum = lambda name: set(re.findall(r'[A-Z_]+\("([a-z_]+)"\)', kt_models.split(f"enum class {name}", 1)[1].split("}", 1)[0]))
+    ts_nd, ts_ft = rd(spawn_repo / "web/src/nodes.ts"), rd(spawn_repo / "web/src/features.ts")
+    rs_gr = rd(spawn_repo / "crates/spawn-core/src/grading.rs")
+    _kt_enum = lambda name: set(re.findall(r'[A-Z_]+\("([a-z_]+)"', kt_models.split(f"enum class {name}", 1)[1].split("}", 1)[0]))
+    _kt_file_enum = lambda src, name: set(re.findall(r'[A-Z_]+\("([a-z_]+)"', src.split(f"enum class {name}", 1)[1].split("}", 1)[0]))
     ts_r, kt_r, ts_s, kt_s = _ts_tags(ts_home, "REASON_KINDS"), _kt_tags(kt_norm, "private fun reason("), _ts_tags(ts_home, "SUBJECT_KINDS"), _kt_tags(kt_norm, "private fun actionSubject(")
     ts_b, kt_b = _ts_tags(ts_home, "BUCKETS"), _kt_enum("AgentLiveBucket")
     ts_a, kt_a, ts_tn, kt_tn, ts_ch, kt_ch = _ts_tags(ts_home, "ASKS"), _kt_enum("AskCode"), _ts_tags(ts_home, "TONES"), _kt_enum("SystemHealthTone"), _ts_tags(ts_home, "CHOICE_ACTIONS"), _kt_enum("ChoiceAction")
+    ts_oh, kt_oh, ts_dc, kt_dc = _ts_tags(ts_home, "OPS_HANDLERS"), _kt_enum("OpsHandler"), _ts_tags(ts_home, "DOWN_CAUSES"), _kt_enum("SupervisorDownCause")
+    ts_sr, kt_sr, ts_hns, kt_hns, ts_at, kt_at = _ts_tags(ts_home, "SOURCES"), _kt_enum("HomeSource"), _ts_tags(ts_home, "NODE_STATES"), _kt_enum("HomeNodeState"), _ts_tags(ts_home, "ACTION_TONES"), _kt_enum("ActionTone")
     ts_fa_m = re.search(r"export type Ask\s*=([\s\S]*?);\s*(?:\n\n|\nexport |\Z)", ts_as)
     ts_fa = set(re.findall(r'what:\s*"([a-z_]+)"', ts_fa_m.group(1))) if ts_fa_m else set()
     kt_fa = set(re.findall(r'"([a-z_]+)"\s*->', kt_fleet.split("private fun normalizeAsk(", 1)[1].split("private fun normalizeEnd(", 1)[0]))
@@ -245,16 +259,26 @@ def link_l3(prev_hash: str, spawn_repo: Path, node_repo: Path, android_repo: Pat
     kt_fe = set(re.findall(r'"([a-z_]+)"\s*->', kt_fleet.split("private fun normalizeEnd(", 1)[1].split("private fun normalizeHealth(", 1)[0]))
     ts_eo = _ts_tags(ts_ep, "EPISODE_OUTCOMES")
     kt_eo = set(re.findall(r'[A-Z_]+\("([a-z_]+)"', kt_gov.split("enum class EpisodeOutcome", 1)[1].split("companion object", 1)[0])) - {"unknown"}
-    ts_ps_m = re.search(r"export type PresetState\s*=([^\n;]+);", ts_gr)
+    rs_ps_m = re.search(r"pub const ALL:\s*\[Self;\s*\d+\]\s*=\s*\[(.*?)\];", rs_gr.split("impl PresetState", 1)[1].split("impl_str_enum!", 1)[0], flags=re.S)
+    rs_ps = {x.lower() for x in re.findall(r"Self::([A-Za-z]+)", rs_ps_m.group(1))} if rs_ps_m else set()
+    ts_ps_m = re.search(r"export type PresetState\s*=([\s\S]*?);", ts_gr)
     ts_ps = (set(re.findall(r'"([a-z_]+)"', ts_ps_m.group(1))) - {"unknown"}) if ts_ps_m else set()
     kt_ps = set(re.findall(r'"([a-z_]+)"', kt_gov.split("fun stateLabel()", 1)[1].split("}", 1)[0]))
+    ts_ns_m = re.search(r"export type NodeState\s*=([\s\S]*?);", ts_nd)
+    ts_ns = set(re.findall(r'"([a-z_]+)"', ts_ns_m.group(1))) if ts_ns_m else set()
+    kt_ns = _kt_file_enum(kt_node, "NodeState")
+    ts_ft, kt_ft = _ts_tags(ts_ft, "STATES"), _kt_file_enum(kt_feat, "FeatureState")
     ts_h, kt_h, ts_hr, kt_hr = _ts_union_tags(ts_rec, "HandlerKind"), _kt_tags(kt_norm, "private fun taskHandlerKind("), _ts_union_tags(ts_rec, "HumanDecisionReason"), _kt_tags(kt_norm, "private fun humanDecisionReason(")
     inv2_bad = [m for m in re.findall(r"\bfun\s+([A-Za-z0-9_]+)\s*\(", kt_api) if any(tok in m.lower() for tok in ("input", "sendkey", "key", "act", "approval", "restart", "reassign", "resume"))]
     a_ids = {c["id"] for c in json.loads(rd(android_repo / "docs/feature-map/registry.json")).get("capabilities", [])}
     adt = {"home_reason_kinds": bool(ts_r) and ts_r == kt_r, "home_subject_kinds": bool(ts_s) and ts_s == kt_s, "home_agent_buckets": bool(ts_b) and ts_b == kt_b,
            "home_ask_codes": bool(ts_a) and ts_a == kt_a, "fleet_agent_asks": bool(ts_fa) and ts_fa == kt_fa,
            "fleet_agent_statuses": bool(ts_fs) and ts_fs == kt_fs, "fleet_agent_ends": bool(ts_fe) and ts_fe == kt_fe,
-           "episode_outcomes": bool(ts_eo) and ts_eo == kt_eo, "grading_preset_states": bool(ts_ps) and ts_ps <= kt_ps,
+           "episode_outcomes": bool(ts_eo) and ts_eo == kt_eo, "grading_preset_states": bool(rs_ps) and rs_ps == ts_ps and ts_ps <= kt_ps,
+           "node_states": bool(ts_ns) and ts_ns == kt_ns, "feature_states": bool(ts_ft) and ts_ft == kt_ft,
+           "feature_cairn_proof_parity": all(k in kt_feat for k in ("cairn_proof", "verified_ok", "unit_names")) and "Cairn 已验证" in kt_feat_ui,
+           "home_ops_handlers": bool(ts_oh) and ts_oh == kt_oh, "home_down_causes": bool(ts_dc) and ts_dc == kt_dc,
+           "home_sources": bool(ts_sr) and ts_sr == kt_sr, "home_node_states": bool(ts_hns) and ts_hns == kt_hns, "home_action_tones": bool(ts_at) and ts_at == kt_at,
            "home_health_tones": bool(ts_tn) and ts_tn == kt_tn, "home_choice_actions": bool(ts_ch) and ts_ch == kt_ch,
            "home_upgrade_and_residents": all(k in kt_norm for k in ("private fun upgrade(", "private fun residentState(", "private fun attentionBucket(")),
            "home_handler_kind_object_parity": bool(ts_h) and ts_h == kt_h and bool(ts_hr) and ts_hr == kt_hr and 'string(raw["handler"]' not in kt_norm and 'optString(task["handler"]' not in kt_norm,
@@ -316,11 +340,11 @@ def run_real_serve_ios_pwa_smoke(spawn_repo: Path, spawn_bin: Path, pg_bin: Path
         js = SMOKE_JS.replace("__CDP__", json.dumps(str(spawn_repo / "web/e2e/cdp.mjs"))).replace("__ORIGIN__", json.dumps(base_url)).replace("__OUT__", json.dumps(str(artifacts)))
         smoke_js.write_text(js, encoding="utf-8"); os.chmod(smoke_js, 0o600)
         # Pass ephemeral loopback token via env only (never persisted into artifacts or script).
-        r_js = run_cmd([shutil.which("node") or "/home/tiger/.local/bin/node", str(smoke_js)], cwd=spawn_repo / "web", env={**os.environ, "SPAWN_SMOKE_TOKEN": token}, timeout=90)
+        r_js = run_cmd([shutil.which("node") or "/home/tiger/.local/bin/node", str(smoke_js)], cwd=spawn_repo / "web", env={**os.environ, "SPAWN_SMOKE_TOKEN": token}, timeout=120)
         b_checks = json.loads(r_js.stdout) if r_js.returncode == 0 else []
         b_ok = r_js.returncode == 0 and len(b_checks) == 2 and all(
             c["meta"]["capable"] == "yes" and "viewport-fit=cover" in (c["meta"]["viewport"] or "")
-            and c["meta"]["overflow"] <= 1 and c["fleetOverflow"] <= 1 and set(c["routeOverflows"]) == {"features", "scorecard"} and all(v <= 1 for v in c["routeOverflows"].values()) and c.get("activeTabClipped") is False and not c["errors"] for c in b_checks)
+            and c["meta"]["overflow"] <= 1 and c["fleetOverflow"] <= 1 and set(c["routeOverflows"]) == {"inbox", "features", "grading", "scorecard", "hardware"} and all(v <= 1 for v in c["routeOverflows"].values()) and c.get("activeTabClipped") is False and not c["errors"] for c in b_checks)
         ok = c_m == 200 and manifest.get("display") == "standalone" and c_sw == 200 and sw_ver and sw_no_api and c_h == 200 and "system_status" in json.loads(h_body) and c_d == 200 and d_json.get("window_mode") == "cohort_created" and b_ok
         return {"ok": ok, "web_dist_sha256": sha256_dir(web_dist), "manifest_standalone": manifest.get("display") == "standalone",
                 "sw_etag_versioned": sw_ver, "sw_excludes_api_and_auth": sw_no_api, "api_home_status": c_h, "api_scorecard_status": c_d,
