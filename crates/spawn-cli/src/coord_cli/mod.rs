@@ -163,6 +163,7 @@ pub(crate) fn task_contract_command(rest: &[String]) -> Result<i32, String> {
         .filter(|task| *task > 0)
         .ok_or_else(|| format!("spawn task contract: <id> is a task id, not {word}"))?;
     let flags = crate::Flags::parse(tail)?;
+    flags.reject_unknown(&["contract-file", "cas-dir"])?;
     let file = ContractFile::from_flags(&flags)?;
     let store = crate::open_store()?;
     let cas = revision::open_cas(&flags)?;

@@ -21,6 +21,7 @@ use spawn_postgres::provenance::{
 };
 
 use crate::Flags;
+use crate::config::print_pretty;
 
 pub(crate) const USAGE: &str = "usage: spawn prov index --source <source> [--repo <git dir>] \
      [--root <workspace root>]\n       \
@@ -51,13 +52,6 @@ pub(crate) const USAGE: &str = "usage: spawn prov index --source <source> [--rep
      never routes)";
 
 const BLAST_DEPTH: u16 = 64;
-
-fn print_pretty(value: &Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-    );
-}
 
 fn positional(rest: &[String]) -> Result<(String, Flags), String> {
     match rest.split_first() {

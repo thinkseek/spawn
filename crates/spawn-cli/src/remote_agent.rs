@@ -187,8 +187,16 @@ pub(crate) fn node_v1_to_candidate(node: &NodeV1, engine: &str) -> Option<NodeCa
 }
 
 fn next_job_id(prefix: &str) -> String {
+    use ring::rand::{SecureRandom as _, SystemRandom};
     let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{}-{:02x}", now_ms(), seq % 256)
+    let mut bytes = [0u8; 8];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    format!(
+        "{prefix}-{}-{}-{seq:02x}-{:016x}",
+        now_ms(),
+        std::process::id(),
+        u64::from_be_bytes(bytes)
+    )
 }
 
 fn take_flag_value(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, String> {
@@ -1531,3 +1539,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "remote_agent_tests.rs"]
+mod audit_tests;

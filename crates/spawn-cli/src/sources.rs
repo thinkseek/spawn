@@ -162,9 +162,7 @@ pub(crate) fn git_command_checked(
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-pub(crate) fn is_lower_hex(text: &str, len: usize) -> bool {
-    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+pub(crate) use spawn_core::node_proto::codec::is_lower_hex;
 
 pub(crate) fn is_full_hash(text: &str) -> bool {
     is_lower_hex(text, 40) || is_lower_hex(text, 64)

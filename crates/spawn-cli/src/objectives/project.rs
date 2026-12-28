@@ -55,6 +55,9 @@ pub(crate) fn command(
     };
     if verb == "plan" {
         let flags = crate::Flags::parse_with_switches(tail, &["dry-run"])?;
+        flags
+            .reject_unknown(&["mission", "dry-run"])
+            .map_err(|e| format!("{e}\n{USAGE}"))?;
         let mission = flags
             .get("mission")
             .and_then(|t| t.parse().ok())
@@ -72,17 +75,18 @@ pub(crate) fn command(
         return Err(format!("unknown verb {verb}\n{USAGE}"));
     }
     let flags = crate::Flags::parse(tail)?;
+    flags
+        .reject_unknown(&["source", "gate", "placement", "root"])
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     let source = flags
         .get("source")
         .ok_or_else(|| format!("--source is required\n{USAGE}"))?;
     check_source(&source)?;
     let placement = PlacementFlag::parse(flags.get("placement").as_deref())?;
-    let gate = flags.get("gate");
-    if let Some(g) = &gate
-        && !Path::new(g).is_absolute()
-    {
-        return Err(format!("--gate is an absolute directory, not {g}"));
-    }
+    let gate = match flags.get("gate") {
+        Some(g) => Some(crate::missions::absolute_directory("gate", &g)?),
+        None => None,
+    };
     let root = crate::config::workspace_root(&flags)
         .map(PathBuf::from)
         .ok_or_else(|| {

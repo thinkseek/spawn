@@ -3,9 +3,11 @@
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use rustix::fs::{FlockOperation, Mode, OFlags};
 use serde_json::{Value, json};
 
 pub(crate) const OWNER_FILE: &str = ".spawn-owner";
+const LOCK_FILE: &str = ".spawn-owner.lock";
 const HOUR_MS: i64 = 3_600_000;
 const LEASE_HOURS: i64 = 24;
 const MOST_HOURS: i64 = 168;
@@ -292,6 +294,7 @@ fn claim(dir: &Path, flags: &Parsed, now: i64) -> Result<Claim, String> {
             build.push(path.to_string());
         }
     }
+    let _lock = lock(dir)?;
     if let Some(running) = owner_now(dir)?.filter(|c| c.lease_until_ms > now) {
         return Err(format!(
             "{} is claimed by {} for {} until {}: renew or release it",
@@ -310,6 +313,28 @@ fn claim(dir: &Path, flags: &Parsed, now: i64) -> Result<Claim, String> {
     };
     write(dir, &claim)?;
     Ok(claim)
+}
+
+struct OwnerLock(std::fs::File);
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+fn lock(dir: &Path) -> Result<OwnerLock, String> {
+    let path = dir.join(LOCK_FILE);
+    let fd = rustix::fs::open(
+        &path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::File::from(fd);
+    rustix::fs::flock(&file, FlockOperation::LockExclusive)
+        .map_err(|e| format!("flock {}: {e}", path.display()))?;
+    Ok(OwnerLock(file))
 }
 
 pub(crate) fn gone(dir: &Path) -> bool {
@@ -339,6 +364,7 @@ fn change(dir: &Path, apply: impl FnOnce(&mut Claim)) -> Result<Claim, String> {
     if let Some(why) = folder_refused(dir) {
         return Err(why);
     }
+    let _lock = lock(dir)?;
     let mut claim = owner_now(dir)?.ok_or_else(|| format!("{} holds no claim", dir.display()))?;
     apply(&mut claim);
     write(dir, &claim)?;

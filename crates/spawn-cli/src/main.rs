@@ -221,7 +221,9 @@ const COMMANDS: &[Command] = &[
         &[remote_agent::USAGE],
         remote_agent::command,
     ),
-    cmd("fleet", &[inspect::FLEET_USAGE], |_| inspect::fleet()),
+    cmd("fleet", &[inspect::FLEET_USAGE], |r| {
+        inspect::fleet(&Flags::parse(r)?)
+    }),
     cmd("alerts", &[alerts::USAGE], alerts::command),
     cmd("alert", &[alerts::JUDGE_USAGE], alerts::alert),
     cmd(
