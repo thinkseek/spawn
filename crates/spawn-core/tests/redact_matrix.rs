@@ -177,6 +177,34 @@ const TABLE: &[(&str, &str)] = &[
         r#"mysql -uroot -p"[redacted]" db"#,
     ),
     (r#"PASSWORD="a\"b" next"#, r#"PASSWORD="[redacted]" next"#),
+    (
+        r#"{"cmd": "app --password hunter2", "ok": true}"#,
+        r#"{"cmd": "app --password [redacted]", "ok": true}"#,
+    ),
+    (
+        r#"{"cmd": "curl -u alice:secret", "ok": true}"#,
+        r#"{"cmd": "curl -u alice:[redacted]", "ok": true}"#,
+    ),
+    (
+        r#"CommandFinished { error: Some("app --password hunter2"), succeeded: false }"#,
+        r#"CommandFinished { error: Some("app --password [redacted]"), succeeded: false }"#,
+    ),
+    (
+        "error running 'app --password hunter2', retrying",
+        "error running 'app --password [redacted]', retrying",
+    ),
+    (
+        "error running 'mysql -uroot -psecret', retrying",
+        "error running 'mysql -uroot -p[redacted]', retrying",
+    ),
+    (
+        "postgres://user:secret@cookie:5432",
+        "postgres://user:[redacted]@cookie:5432",
+    ),
+    (
+        "https://u:p@x-api-key:8443",
+        "https://u:[redacted]@x-api-key:8443",
+    ),
     ("", ""),
 ];
 
