@@ -6,13 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use spawn_core::shell::shell_quote;
 use spawn_postgres::PostgresStore;
 
 use crate::open_store;
 use crate::sources::StrErr as _;
 use crate::sources::{d6_project_candidates, load_d6_project_refs};
 
-use super::{is_commit, print, rev_parse_commit_at, shell_quote};
+use super::{is_commit, print, rev_parse_commit_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LandMode {
@@ -115,12 +116,46 @@ pub(crate) struct TempDirGuard {
 
 impl TempDirGuard {
     pub(crate) fn create(prefix: &str) -> Result<Self, String> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path)
-            .map_err(|e| format!("create temporary directory {}: {e}", path.display()))?;
-        Ok(Self { path })
+        use ring::rand::{SecureRandom as _, SystemRandom};
+        let rng = SystemRandom::new();
+        let mut name = |_attempt: usize| -> Result<String, String> {
+            let mut bytes = [0u8; 8];
+            rng.fill(&mut bytes)
+                .map_err(|_| "system randomness unavailable".to_string())?;
+            Ok(format!(
+                "{prefix}-{}-{:016x}",
+                std::process::id(),
+                u64::from_be_bytes(bytes)
+            ))
+        };
+        Self::create_in(&std::env::temp_dir(), prefix, &mut name)
+    }
+
+    fn create_in(
+        base: &Path,
+        prefix: &str,
+        name: &mut impl FnMut(usize) -> Result<String, String>,
+    ) -> Result<Self, String> {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        for attempt in 0..32 {
+            let path = base.join(name(attempt)?);
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("temp dir {}: {e}", path.display())),
+            }
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("temp dir {}: {e}", path.display()))?;
+            if !meta.file_type().is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+                let _ = std::fs::remove_dir(&path);
+                return Err(format!("{} is not private to this user", path.display()));
+            }
+            return Ok(Self { path });
+        }
+        Err(format!(
+            "no fresh temp dir for {prefix} in {}",
+            base.display()
+        ))
     }
 }
 
@@ -1334,6 +1369,7 @@ fn land_ff_only(
             short_sha_prefix(head_sha)
         ));
     }
+    let target = bound_land_target(store, ctx, resolved)?;
     if args.dry_run {
         return Ok(Some(
             d6_candidate
@@ -1341,7 +1377,7 @@ fn land_ff_only(
                 .map_or_else(|| head_sha.to_string(), |(sha, _)| sha.clone()),
         ));
     }
-    let landed = match bound_land_target(store, ctx, resolved)? {
+    let landed = match target {
         LandTarget::LocalGit(git_dir) => {
             run_git_raw(
                 git_dir,
@@ -1412,12 +1448,13 @@ pub(super) fn execute_task_land(
             (&review_dir, cas_dir_override),
         )?,
         LandMode::Squash => {
+            let target = bound_land_target(store, &ctx, &resolved)?;
             let (_squash_guard, work, tree_oid) =
                 prepare_squash_worktree(&review_dir, base_sha, head_sha, ctx.task_id)?;
             if args.dry_run {
                 None
             } else {
-                match bound_land_target(store, &ctx, &resolved)? {
+                match target {
                     LandTarget::LocalGit(git_dir) => Some(commit_squash_and_update_main(
                         &ctx, git_dir, base_sha, head_sha, &commits, &work, &tree_oid,
                     )?),
@@ -1496,3 +1533,7 @@ pub(super) fn task_land_cmd(rest: &[String]) -> Result<i32, String> {
     execute_task_land(&store, &args, None)?;
     Ok(0)
 }
+
+#[cfg(test)]
+#[path = "task_land_tests.rs"]
+mod tests;

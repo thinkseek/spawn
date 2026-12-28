@@ -17,7 +17,11 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
     if verb != "load" || file.starts_with("--") {
         return Err(USAGE.to_string());
     }
-    let source = Flags::parse(&rest[2..])?.required("source")?;
+    let flags = Flags::parse(&rest[2..])?;
+    flags
+        .reject_unknown(&["source"])
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
+    let source = flags.required("source")?;
     let text =
         std::fs::read_to_string(file).map_err(|e| format!("read the commit map {file}: {e}"))?;
     let pairs = read(&text).map_err(|e| format!("the commit map {file}: {e}"))?;

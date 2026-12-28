@@ -79,7 +79,7 @@ pub(super) fn task_remote_cmd(rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-pub(super) fn absolute_directory(name: &str, text: &str) -> Result<String, String> {
+pub(crate) fn absolute_directory(name: &str, text: &str) -> Result<String, String> {
     let path = std::path::absolute(text).map_err(|e| format!("--{name}: {e}"))?;
     if !path.is_dir() {
         return Err(format!("--{name} {} is not a directory", path.display()));

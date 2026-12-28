@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use spawn_core::id::SessionId;
 
 use crate::Flags;
-use crate::config::open_store;
+use crate::config::{open_store, print_pretty};
 
 pub(crate) const STATUS_USAGE: &str = "usage: spawn status [--json] [--all]\n      \
                                        (single-command overview of active fleet sessions, open tasks, and\n       \
@@ -28,13 +28,6 @@ pub(crate) const TRACE_USAGE: &str = "usage: spawn trace --task <id> [--json]\n 
 const MAX_TASK_TITLE_CHARS: usize = 120;
 const MAX_ALERT_TEXT_CHARS: usize = 200;
 
-fn print_pretty(value: &Value, fallback: &str) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_else(|_| fallback.to_string())
-    );
-}
-
 pub(crate) fn status(flags: &Flags) -> Result<i32, String> {
     if let Some(unknown) = flags.names().next() {
         return Err(format!("unknown flag --{unknown}\n{STATUS_USAGE}"));
@@ -46,24 +39,30 @@ pub(crate) fn status(flags: &Flags) -> Result<i32, String> {
     let now = store.now_ms().map_err(|e| e.to_string())?;
     let report = build_status_report(&fleet, &missions, &alerts, now, flags.switch("all"));
     if flags.switch("json") {
-        print_pretty(&report, "{}");
+        print_pretty(&report);
     } else {
         print!("{}", format_status_table(&report));
     }
     Ok(0)
 }
 
-pub(crate) fn fleet() -> Result<i32, String> {
+pub(crate) fn fleet(flags: &Flags) -> Result<i32, String> {
+    flags
+        .reject_unknown(&[])
+        .map_err(|e| format!("{e}\n{FLEET_USAGE}"))?;
     let store = open_store()?;
     let mut fleet = store.fleet_json().map_err(|e| e.to_string())?;
     let host_env = store.host_envelope().unwrap_or(Value::Null);
     let open_waits = store.admission_open_waits().unwrap_or_else(|_| json!([]));
     crate::envelope::enrich_fleet(&mut fleet, &host_env, &open_waits);
-    print_pretty(&fleet, "[]");
+    print_pretty(&fleet);
     Ok(0)
 }
 
 pub(crate) fn tail(flags: &Flags) -> Result<i32, String> {
+    flags
+        .reject_unknown(&["session", "events"])
+        .map_err(|e| format!("{e}\n{TAIL_USAGE}"))?;
     let store = open_store()?;
     let session = SessionId::new(flags.required("session")?).map_err(|e| e.to_string())?;
     let events = flags
@@ -74,7 +73,7 @@ pub(crate) fn tail(flags: &Flags) -> Result<i32, String> {
     let tail = store
         .tail_json(&session, events)
         .map_err(|e| e.to_string())?;
-    print_pretty(&tail, "{}");
+    print_pretty(&tail);
     Ok(0)
 }
 
@@ -114,7 +113,7 @@ pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
             .map_err(|e| e.to_string())?;
         let report = build_failure_summary(&evidence, since_ms, until_ms);
         if flags.switch("json") {
-            print_pretty(&report, "{}");
+            print_pretty(&report);
         } else {
             print!("{}", format_failure_summary(&report));
         }
@@ -130,7 +129,7 @@ pub(crate) fn trace(flags: &Flags) -> Result<i32, String> {
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("task {task_id} not found"))?;
     if flags.switch("json") {
-        print_pretty(&report, "{}");
+        print_pretty(&report);
     } else {
         print!("{}", format_trace_table(&report));
     }

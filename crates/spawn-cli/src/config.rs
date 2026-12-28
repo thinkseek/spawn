@@ -1106,6 +1106,14 @@ impl Flags {
         Ok(flags)
     }
 
+    pub(crate) fn reject_unknown(&self, allowed: &[&str]) -> Result<(), String> {
+        for name in self.values.keys().chain(&self.switches) {
+            if !allowed.contains(&name.as_str()) {
+                return Err(format!("unknown flag --{name}"));
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn switch(&self, name: &str) -> bool {
         self.switches.contains(name)
     }
@@ -1119,6 +1127,13 @@ impl Flags {
         self.get(name)
             .ok_or_else(|| format!("--{name} is required"))
     }
+}
+
+pub(crate) fn print_pretty(value: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+    );
 }
 
 fn check_terminal_backend(value: Option<&str>) -> Result<(), String> {

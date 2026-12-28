@@ -7,8 +7,10 @@ use serde_json::{Value, json};
 use spawn_core::event::ModelProfile;
 use spawn_core::mission::WorkspaceKind;
 use spawn_core::port::StoreError;
+use spawn_core::shell::shell_quote;
 use spawn_postgres::PostgresStore;
 
+use crate::config::print_pretty as print;
 use crate::sources::StrErr as _;
 use crate::{Flags, open_store};
 
@@ -201,10 +203,6 @@ fn hold(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
         .se()?;
     drop(lock);
     Ok(held)
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn stage_view(stage: &Value) -> Value {
@@ -468,13 +466,6 @@ fn show(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     Ok(view)
 }
 
-fn print(value: &Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
-    );
-}
-
 fn id(flags: &Flags, name: &str) -> Result<i64, String> {
     let text = text(flags, name)?;
     text.parse()
@@ -603,6 +594,7 @@ pub(crate) use assignment::{
     CatalogRoute, ReworkReroute, assign, assign_placing, assign_with_reader, continuation_route,
     quality_reroute, reject, route_notes, route_unflagged,
 };
+pub(crate) use configure::absolute_directory;
 use configure::{
     Settings, change, directory, format_mission_board_table, list_objectives, parse_setting_i64,
     split_mission, split_with, task_remote_cmd,
@@ -616,8 +608,61 @@ use task_land::{
     run_git_raw,
 };
 use task_land::{task_commits_cmd, task_diff_cmd, task_land_cmd};
+#[cfg(test)]
+#[path = "missions_tests.rs"]
+mod audit_tests;
+fn mission_flags(verb: &str) -> Vec<&'static str> {
+    let list = match verb {
+        "add" => {
+            "text kind source gate accept minutes tool-calls daily-usd backlog resident workers features model placement node-labels"
+        }
+        "configure" => {
+            "id gate accept minutes tool-calls daily-usd backlog resident workers features model placement node-labels no-gate no-budget no-minutes no-tool-calls no-daily-usd no-objectives no-workers no-features no-model no-placement no-node-labels"
+        }
+        "objectives" => "mission",
+        "pause" => "id reason",
+        "resume" => "id",
+        "resync-d6" => "id source root",
+        "push" => "source commit repo wait reason gated urgent withdraw",
+        "pushes" => "source commit limit",
+        "moved" => "source from to",
+        "landing" => "source deployed",
+        "deployed" => "head ok by reason",
+        "hold" => "source reason",
+        "release" => "source",
+        "episodes" => "mission strict verify-parity json",
+        "show" => "id root json",
+        "list" => "limit json table",
+        "close" => "id state summary",
+        _ => "",
+    };
+    list.split_whitespace().collect()
+}
+
+fn task_flags(verb: &str) -> Vec<&'static str> {
+    let list = match verb {
+        "assign" => {
+            "mission kind worker brief brief-file model engine model-label again pin difficulty preset policy urgency contract-file feature registry cas-dir placement"
+        }
+        "accept" => "id revision by signing-key cas-dir",
+        "reject" => "id revision note",
+        "cancel" | "stages" => "id",
+        "abort-landing" => "id reason",
+        "release" => "id reason by",
+        "restart" => "id reason root",
+        "reassign" => "id reason reason-file cas-dir",
+        "steal" => "id to reason",
+        "media" => "mission id task file kind title caption rel-path",
+        _ => "",
+    };
+    list.split_whitespace().collect()
+}
+
 pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
     let (verb, flags) = split_mission(rest)?;
+    flags
+        .reject_unknown(&mission_flags(verb))
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     let store = Arc::new(open_store()?);
     match verb {
         "add" => print(&json!({ "mission": add(&store, &flags)? })),
@@ -885,13 +930,26 @@ fn refuse_source_with_unresolved_head(source: &str) -> Result<(), String> {
 fn moved(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let source = text(flags, "source")?;
     crate::sources::MissionSource::parse(&source)?;
-    let read = |name: &str| -> Result<String, String> {
-        let recorded = text(flags, name)?;
-        crate::commit_now::commit_now(store, Path::new(&source), &recorded)
-            .se()?
-            .id_or_why(&format!("--{name}"), &recorded)
+    let recorded = |name: &str| -> Result<String, String> {
+        let commit = text(flags, name)?;
+        if is_commit(&commit) {
+            Ok(commit)
+        } else {
+            Err(format!("--{name} is a full commit id, not '{commit}'"))
+        }
     };
-    let (from, to) = (read("from")?, read("to")?);
+    let (from_recorded, to_recorded) = (recorded("from")?, recorded("to")?);
+    let resolve = |name: &str, commit: String| -> Result<String, String> {
+        let resolved = crate::commit_now::commit_now(store, Path::new(&source), &commit)
+            .se()?
+            .id_or_why(&format!("--{name}"), &commit)?;
+        if is_commit(&resolved) {
+            Ok(resolved)
+        } else {
+            Err(format!("--{name} resolved to a non-commit id '{resolved}'"))
+        }
+    };
+    let (from, to) = (resolve("from", from_recorded)?, resolve("to", to_recorded)?);
     let forward = crate::sources::controller_git()
         .args([
             "--git-dir",
@@ -950,6 +1008,23 @@ fn pushes(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     store.source_pushes(&source, commit.as_deref(), limit).se()
 }
 
+const PUSH_WAIT_MAX_SECS: u64 = 86_400;
+
+fn push_deadline(flags: &Flags) -> Result<Option<std::time::Instant>, String> {
+    let Some(text) = flags.get("wait") else {
+        return Ok(None);
+    };
+    let seconds = text
+        .parse::<u64>()
+        .ok()
+        .filter(|&s| s <= PUSH_WAIT_MAX_SECS)
+        .ok_or_else(|| format!("--wait is 0 to {PUSH_WAIT_MAX_SECS} seconds, not {text}"))?;
+    std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(seconds))
+        .map(Some)
+        .ok_or_else(|| format!("--wait {seconds} is too far ahead"))
+}
+
 fn push(store: &PostgresStore, flags: &Flags) -> Result<i32, String> {
     if let Some(request) = withdrawn(flags)? {
         let outcome = crate::integrate::owner::withdraw(store, request)?;
@@ -965,13 +1040,7 @@ fn push(store: &PostgresStore, flags: &Flags) -> Result<i32, String> {
         ));
     }
     let wanted = text(flags, "commit")?;
-    let wait = flags
-        .get("wait")
-        .map(|text| {
-            text.parse::<u64>()
-                .map_err(|_| format!("--wait must be a number of seconds, not {text}"))
-        })
-        .transpose()?;
+    let deadline = push_deadline(flags)?;
     let repo = match directory(flags, "repo")? {
         Some(repo) => repo,
         None => std::env::current_dir()
@@ -984,16 +1053,22 @@ fn push(store: &PostgresStore, flags: &Flags) -> Result<i32, String> {
         urgent: flags.switch("urgent"),
         reason: flags.get("reason").filter(|r| !r.trim().is_empty()),
     };
-    let (commit, reference) = put_in_source(&source, &repo, &wanted)?;
+    let (commit, in_repo) = resolve_push_commit(&source, &repo, &wanted)?;
+    let reference = crate::integrate::owner::owner_ref(&commit);
     let request = store
         .source_push_request(&source, &commit, &reference, &how)
         .se()?;
+    if let Err(why) = materialize_in_source(&source, &repo, &commit, &reference, in_repo) {
+        return Err(match crate::integrate::owner::withdraw(store, request) {
+            Ok(_) => format!("{why}; pending request {request} withdrawn"),
+            Err(rollback) => format!("{why}; withdrawing pending request {request}: {rollback}"),
+        });
+    }
     let mut answer = json!({ "request": request, "source": source, "commit": commit });
-    let Some(seconds) = wait else {
+    let Some(deadline) = deadline else {
         print(&answer);
         return Ok(0);
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
     let outcome = loop {
         let outcome = store.source_push_outcome(request).se()?;
         if outcome.is_some() || std::time::Instant::now() >= deadline {
@@ -1060,20 +1135,41 @@ fn rev_parse_commit_at(place: &[&str], rev: &str) -> Result<Option<String>, Stri
     Ok(is_commit(&sha).then_some(sha))
 }
 
-fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, String), String> {
-    use crate::integrate::owner::owner_ref;
-
+fn resolve_push_commit(source: &str, repo: &str, wanted: &str) -> Result<(String, bool), String> {
     if let Some(commit) = rev_parse_commit_at(&["-C", repo], wanted).ok().flatten() {
-        let reference = owner_ref(&commit);
+        return Ok((commit, true));
+    }
+    match rev_parse_commit_at(&["--git-dir", source], wanted)
+        .ok()
+        .flatten()
+    {
+        Some(commit) => Ok((commit, false)),
+        None => Err(format!(
+            "{wanted} is not a commit in {repo} nor in the source {source}"
+        )),
+    }
+}
+
+fn materialize_in_source(
+    source: &str,
+    repo: &str,
+    commit: &str,
+    reference: &str,
+    in_repo: bool,
+) -> Result<(), String> {
+    if in_repo {
+        let refspec = format!("{commit}:{reference}");
         let pushed = crate::sources::controller_git()
             .args([
+                "-c",
+                "core.hooksPath=/dev/null",
                 "-C",
                 repo,
                 "push",
                 "--quiet",
                 "--",
                 source,
-                &format!("{commit}:{reference}"),
+                &refspec,
             ])
             .output()
             .map_err(|e| format!("run git push: {e}"))?;
@@ -1083,19 +1179,19 @@ fn put_in_source(source: &str, repo: &str, wanted: &str) -> Result<(String, Stri
                 String::from_utf8_lossy(&pushed.stderr).trim()
             ));
         }
-        return Ok((commit, reference));
+        return Ok(());
     }
-    let Some(commit) = rev_parse_commit_at(&["--git-dir", source], wanted)
-        .ok()
-        .flatten()
-    else {
-        return Err(format!(
-            "{wanted} is not a commit in {repo} nor in the source {source}"
-        ));
-    };
-    let reference = owner_ref(&commit);
-    crate::sources::git(&["--git-dir", source, "update-ref", &reference, &commit]).se()?;
-    Ok((commit, reference))
+    crate::sources::git(&[
+        "-c",
+        "core.hooksPath=/dev/null",
+        "--git-dir",
+        source,
+        "update-ref",
+        reference,
+        commit,
+    ])
+    .se()?;
+    Ok(())
 }
 
 fn abort_landing(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
@@ -1112,24 +1208,76 @@ fn abort_landing(store: &PostgresStore, flags: &Flags) -> Result<Value, String> 
 
 fn task_restart(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
     let task = id(flags, "id")?;
-    let answer = store
-        .task_restart(task, flags.get("reason").as_deref())
-        .se()?;
-    if answer
+    let root = crate::config::workspace_root(flags).map(PathBuf::from);
+    task_restart_with_root(store, task, flags.get("reason").as_deref(), root)
+}
+
+fn task_restart_with_root(
+    store: &PostgresStore,
+    task: i64,
+    reason: Option<&str>,
+    root: Option<PathBuf>,
+) -> Result<Value, String> {
+    if root.is_none() {
+        ensure_redispatch_root(store, task)?;
+    }
+    let answer = store.task_restart(task, reason).se()?;
+    if !answer
         .get("redispatch")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        let root = crate::config::workspace_root(flags)
-            .map(PathBuf::from)
-            .ok_or_else(|| {
-                "--root or SPAWN_WORKSPACE_ROOT is required to re-dispatch the dead remote task"
-                    .to_string()
-            })?;
-        crate::agent_jobs::redispatch_dead_restart(store, &root, &answer, &crate::config::env_value)
-    } else {
-        Ok(answer)
+        return Ok(answer);
     }
+    let Some(root) = root else {
+        return Ok(with_redispatch_error(
+            answer,
+            "--root or SPAWN_WORKSPACE_ROOT is required to re-dispatch the dead remote task",
+        ));
+    };
+    match crate::agent_jobs::redispatch_dead_restart(
+        store,
+        &root,
+        &answer,
+        &crate::config::env_value,
+    ) {
+        Ok(dispatched) => Ok(dispatched),
+        Err(why) => Ok(with_redispatch_error(answer, &why)),
+    }
+}
+
+fn ensure_redispatch_root(store: &PostgresStore, task: i64) -> Result<(), String> {
+    use spawn_postgres::RemoteJobKind;
+    use spawn_postgres::RemoteJobState::{Cancelled, Completed, DeadLetter, FallbackLocal};
+    let Some(facts) = store.task_remote_facts(task).se()? else {
+        return Ok(());
+    };
+    let Some(job_id) = facts["remote_job"]
+        .as_str()
+        .filter(|_| facts["state"] == "delivered")
+    else {
+        return Ok(());
+    };
+    let Some(job) = store.remote_job(job_id).se()? else {
+        return Ok(());
+    };
+    if job.kind == RemoteJobKind::Agent
+        && matches!(
+            job.state(),
+            DeadLetter | Completed | Cancelled | FallbackLocal
+        )
+    {
+        return Err(
+            "--root or SPAWN_WORKSPACE_ROOT is required to re-dispatch the dead remote task"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn with_redispatch_error(mut answer: Value, why: &str) -> Value {
+    answer["redispatch_error"] = json!(why);
+    answer
 }
 
 /// `spawn task reassign`: the successor is created with the predecessor's
@@ -1235,6 +1383,9 @@ pub(crate) fn task(rest: &[String]) -> Result<i32, String> {
             &[]
         }
     })?;
+    flags
+        .reject_unknown(&task_flags(verb))
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     let store = open_store()?;
     match verb {
         "assign" => {
@@ -1339,6 +1490,14 @@ fn refusal(error: &StoreError) -> String {
 
 pub(crate) fn resident(rest: &[String]) -> Result<i32, String> {
     let (verb, flags) = split_with(rest, |_| &[])?;
+    let allowed: &[&str] = match verb {
+        "propose" => &["name", "charter", "pool"],
+        "approve" | "retire" => &["name"],
+        _ => &[],
+    };
+    flags
+        .reject_unknown(allowed)
+        .map_err(|e| format!("{e}\n{USAGE}"))?;
     let store = open_store()?;
     let name = text(&flags, "name")?;
     match verb {
@@ -2164,10 +2323,12 @@ mod database_tests {
 
         let f = D6ReviewFixture::new("missions_d6_unaccepted", "missions-d6-unaccepted");
         for mode in [super::LandMode::FfOnly, super::LandMode::Squash] {
-            let err = f
-                .execute_land(mode, false)
-                .expect_err("unaccepted D6 task land must refuse");
-            assert!(err.contains("no accepted gate verdict"), "{err}");
+            for dry_run in [false, true] {
+                let err = f
+                    .execute_land(mode, dry_run)
+                    .expect_err("unaccepted D6 task land must refuse");
+                assert!(err.contains("no accepted gate verdict"), "{err}");
+            }
             expect_main_unchanged(&f, "unaccepted candidate moved D6 main");
         }
 

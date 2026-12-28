@@ -1820,7 +1820,9 @@
         "crates/spawn-cli/src/set_aside.rs",
         "crates/spawn-cli/src/sources.rs",
         "crates/spawn-host/src/workspace.rs",
-        "docs/storage.md"
+        "docs/storage.md",
+        "crates/spawn-cli/src/missions_tests.rs",
+        "crates/spawn-cli/src/missions/task_land_tests.rs"
       ],
       "relations": [
         {
@@ -2244,7 +2246,9 @@
         "crates/spawn-cli/src/deliver/tests/sealing.rs",
         "crates/spawn-cli/src/deliver/state.rs",
         "crates/spawn-cli/tests/common/pg_ledger.rs",
-        "crates/spawn-core/src/stage_progress.rs"
+        "crates/spawn-core/src/stage_progress.rs",
+        "crates/spawn-cli/src/missions_tests.rs",
+        "crates/spawn-cli/src/missions/task_land_tests.rs"
       ],
       "relations": [
         {
@@ -2678,7 +2682,9 @@
         "evals/practical/l2-cairn-fence/spec.md",
         "evals/routing/adversarial_60.json",
         "crates/spawn-core/src/stage_progress.rs",
-        "crates/spawn-core/tests/redteam_6a_grading.rs"
+        "crates/spawn-core/tests/redteam_6a_grading.rs",
+        "crates/spawn-cli/src/missions_tests.rs",
+        "crates/spawn-cli/src/missions/task_land_tests.rs"
       ],
       "relations": [
         {
@@ -2861,7 +2867,9 @@
         "web/test/fixtures/spawn-e2e-v2/reject.json",
         "web/test/fixtures/spawn-e2e-v2/vectors.json",
         "crates/spawn-node-proto/src/grant_tests.rs",
-        "crates/spawn-node-proto/src/heartbeat_tests.rs"
+        "crates/spawn-node-proto/src/heartbeat_tests.rs",
+        "crates/spawn-cli/src/remote_agent/handoff_tests.rs",
+        "crates/spawn-cli/src/remote_agent_tests.rs"
       ],
       "relations": [
         {
@@ -5716,7 +5724,9 @@
         "crates/spawn-cli/src/agent_jobs.rs",
         "crates/spawn-cli/src/integrate.rs",
         "crates/spawn-cli/src/integrate/remote.rs",
-        "crates/spawn-cli/src/integrate/owner.rs"
+        "crates/spawn-cli/src/integrate/owner.rs",
+        "crates/spawn-cli/src/missions_tests.rs",
+        "crates/spawn-cli/src/missions/task_land_tests.rs"
       ],
       "relations": [
         {

@@ -88,6 +88,16 @@ pub(super) fn select_recoverable_checkpoint(
     }))
 }
 
+fn handoff_goal(inputs: &Value, summary: Option<&str>) -> String {
+    inputs["initial_prompt"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| inputs["prompt"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| summary.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("Continue verified task from confirmed workspace checkpoint")
+        .to_string()
+}
+
 pub(super) fn build_and_validate_handoff(
     old_job: &RemoteJob,
     ckpt: &RemoteCheckpointRow,
@@ -102,12 +112,7 @@ pub(super) fn build_and_validate_handoff(
         .as_str()
         .unwrap_or("default")
         .to_string();
-    let goal = inputs["prompt"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| ckpt.summary.as_deref().filter(|s| !s.trim().is_empty()))
-        .unwrap_or("Continue verified task from confirmed workspace checkpoint")
-        .to_string();
+    let goal = handoff_goal(inputs, ckpt.summary.as_deref());
     let required_labels = json_string_array(old_job.requires.get("labels"));
     let mut constraints: Vec<String> = required_labels
         .iter()
@@ -264,3 +269,7 @@ pub(super) fn attach_checkpoint_and_handoff(
         });
     }
 }
+
+#[cfg(test)]
+#[path = "handoff_tests.rs"]
+mod tests;

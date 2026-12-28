@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use super::{Claim, OWNER_FILE, Parsed, build_path_ok, change, claim, claim_in};
+use super::{Claim, LOCK_FILE, OWNER_FILE, Parsed, build_path_ok, change, claim, claim_in};
 
 const HOUR_MS: i64 = 3_600_000;
 
@@ -183,14 +183,13 @@ fn claim_refusal_lease_lifecycle_symlink_safety_and_gone_contract() {
     let unclaimed = sc.0.join("bare");
     std::fs::create_dir_all(&unclaimed).unwrap();
     assert!(change(&unclaimed, |_| {}).unwrap_err().contains("no claim"));
-    assert_eq!(
-        std::fs::read_dir(&a)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect::<Vec<_>>(),
-        [OWNER_FILE]
-    );
+    let mut names: Vec<String> = std::fs::read_dir(&a)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [OWNER_FILE, LOCK_FILE]);
 }
 
 #[test]
@@ -234,4 +233,48 @@ fn owner_temp_symlink_safety_and_gone_detection_contract() {
     ] {
         assert!(!super::gone(&not_gone), "{}", not_gone.display());
     }
+}
+
+#[test]
+fn concurrent_claims_are_serialized_by_the_exclusive_lock() {
+    use std::sync::{Arc, Barrier};
+    let sc = scratch("concurrent");
+    let dir = sc.0.join("shared");
+    std::fs::create_dir(&dir).unwrap();
+    let count = 8;
+    let barrier = Arc::new(Barrier::new(count));
+    let handles: Vec<_> = (0..count)
+        .map(|idx| {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let agent = format!("agent_{idx}");
+                let words = vec![
+                    "--agent".to_string(),
+                    agent,
+                    "--objective".to_string(),
+                    "4/140".to_string(),
+                ];
+                let parsed = Parsed::of(&words).unwrap();
+                barrier.wait();
+                claim(&dir, &parsed, 1_000)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let winners: Vec<&Claim> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one concurrent claim may win: {results:?}"
+    );
+    for err in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert!(err.contains("is claimed by"), "{err}");
+    }
+    let owner = claim_in(&dir).expect("owner file");
+    assert_eq!(owner.agent, winners[0].agent);
+    assert_eq!(owner.objective, "4/140");
 }
