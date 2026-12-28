@@ -17,8 +17,8 @@ use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use spawn_cas::{
-    CommitObject, Digest, GIT_POINTER_THRESHOLD, GitOid, JournalEntry, NS_BLOB, Snapshot, Store,
-    Tree, TreeEntry, TreeEntryKind, git_pointer_bytes,
+    CommitObject, Digest, GIT_POINTER_THRESHOLD, GitOid, JournalEntry, MAX_TREE_DEPTH, NS_BLOB,
+    Snapshot, Store, Tree, TreeEntry, TreeEntryKind, git_pointer_bytes,
 };
 
 use crate::cas_merkle::{
@@ -30,6 +30,7 @@ use crate::tree_path::TreePath;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_IMPORT_ATTEMPTS: usize = 3;
+const MAX_GIT_OBJECT_BYTES: u64 = spawn_cas::CHUNK_MAX as u64;
 
 type ImportedCommitMap = HashMap<GitOid, (Digest, Digest, Vec<Digest>, i64)>;
 type MirrorClassification = (HashSet<Digest>, HashMap<Digest, LedgerSnapshot>);
@@ -825,6 +826,20 @@ impl GitBorderAdapter {
         repo: &Path,
         commit_oid: GitOid,
     ) -> Result<ParsedGitCommit, D6StoreError> {
+        let size_out = self
+            .git_bare(repo)
+            .args(["cat-file", "-s", &commit_oid.to_hex()])
+            .output()?;
+        ensure_git_ok("cat-file -s", &size_out)?;
+        let size: u64 = String::from_utf8_lossy(&size_out.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| D6StoreError::InvalidInput("invalid cat-file -s size".to_string()))?;
+        if size > MAX_GIT_OBJECT_BYTES {
+            return Err(D6StoreError::InvalidInput(format!(
+                "git commit {commit_oid} exceeds {MAX_GIT_OBJECT_BYTES} bytes"
+            )));
+        }
         let out = self
             .git_bare(repo)
             .args(["cat-file", "commit", &commit_oid.to_hex()])
@@ -850,6 +865,7 @@ impl GitBorderAdapter {
             tolerate_missing_large,
             blob_cache,
             tree_cache,
+            0,
         )
     }
 
@@ -860,7 +876,13 @@ impl GitBorderAdapter {
         tolerate_missing_large: bool,
         blob_cache: &mut ImportBlobCache,
         tree_cache: &mut ImportTreeCache,
+        depth: usize,
     ) -> Result<(Digest, Vec<LargeTreeEntry>), D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "git tree depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         if let Some(cached) = tree_cache.get(&tree_oid) {
             return Ok(cached.clone());
         }
@@ -877,6 +899,7 @@ impl GitBorderAdapter {
                         tolerate_missing_large,
                         blob_cache,
                         tree_cache,
+                        depth + 1,
                     )?;
                     for (sub_path, digest, size) in sub_missing {
                         let mut full =
@@ -1439,6 +1462,7 @@ impl ImportCtx<'_> {
             false,
             &mut caches.blobs,
             &mut caches.trees,
+            0,
         )?;
         check_oid(
             "tree",
@@ -1539,6 +1563,7 @@ impl ImportCtx<'_> {
             false,
             &mut caches.blobs,
             &mut caches.trees,
+            0,
         )?;
         match self
             .store
@@ -2207,6 +2232,11 @@ impl GitCatFileBatch {
     }
 
     fn read_exact_body(&mut self, size: u64) -> Result<Vec<u8>, D6StoreError> {
+        if size > MAX_GIT_OBJECT_BYTES {
+            return Err(D6StoreError::InvalidInput(format!(
+                "cat-file body too large: {size} > {MAX_GIT_OBJECT_BYTES}"
+            )));
+        }
         let len = usize::try_from(size)
             .map_err(|_| D6StoreError::InvalidInput("cat-file body too large".to_string()))?;
         let mut body = vec![0_u8; len];
@@ -2346,3 +2376,7 @@ mod tests {
         assert!(!dir.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "git_border_tests.rs"]
+mod git_border_tests;

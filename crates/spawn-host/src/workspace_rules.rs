@@ -230,12 +230,21 @@ pub(crate) fn set_aside_kept_message(branch: &str) -> String {
 }
 
 pub(crate) fn lock_file(lock_path: &Path) -> Result<std::fs::File, WorkspaceError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
             WorkspaceError::Unavailable(format!("create {}: {e}", parent.display()))
         })?;
     }
-    let lock = std::fs::File::create(lock_path)
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
         .map_err(|e| WorkspaceError::Unavailable(format!("create {}: {e}", lock_path.display())))?;
     lock.lock()
         .map_err(|e| WorkspaceError::Unavailable(format!("lock {}: {e}", lock_path.display())))?;
@@ -311,10 +320,4 @@ pub fn candidate_task_refs(task_id: i64, agent_id: &str) -> Vec<String> {
         refs.push(spawn_branch_ref(agent_id));
     }
     refs
-}
-
-/// Whether `ref_name` is a protected per-task durable ref (`refs/spawn/tasks/<id>/*`).
-#[must_use]
-pub fn is_protected_task_ref(ref_name: &str) -> bool {
-    ref_name.starts_with(TASK_HEAD_REF_PREFIX)
 }

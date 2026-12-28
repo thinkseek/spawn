@@ -445,7 +445,7 @@ impl Store {
 
         let protected_by_retained_index = self.sweep_chunk_indices(
             &closure,
-            &pinned,
+            (&pinned, &ephemeral),
             &prev_state,
             &mut next_state,
             clock,
@@ -511,7 +511,7 @@ impl Store {
     fn sweep_chunk_indices(
         &self,
         closure: &ReachableClosure,
-        pinned: &BTreeSet<Digest>,
+        (pinned, ephemeral): (&BTreeSet<Digest>, &BTreeSet<Digest>),
         prev_state: &UnreachState,
         next_state: &mut UnreachState,
         clock: UnreachClock,
@@ -526,8 +526,13 @@ impl Store {
                 &idx.path,
                 CHUNK_MAX as u64,
             )?)?;
+            let ephemeral_hit = ephemeral.contains(&idx.digest)
+                || decoded
+                    .chunks
+                    .iter()
+                    .any(|chunk| ephemeral.contains(&chunk.id));
             let chunks = decoded.chunks.into_iter().map(|c| c.id);
-            let protection = if pinned.contains(&idx.digest) {
+            let protection = if pinned.contains(&idx.digest) || ephemeral_hit {
                 ObjectProtection::Pinned
             } else {
                 ObjectProtection::Unprotected

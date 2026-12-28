@@ -584,10 +584,10 @@ fn classify_excluded_path(
 ) -> Option<CheckpointExclusionReason> {
     if is_credential_path(rel) {
         Some(CheckpointExclusionReason::CredentialPath {})
-    } else if ENGINE_RUNTIME_FILES
-        .iter()
-        .any(|p| rel == *p || rel.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
-    {
+    } else if ENGINE_RUNTIME_FILES.iter().any(|p| {
+        let p = p.strip_suffix('/').unwrap_or(p);
+        rel == p || rel.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
+    }) {
         Some(CheckpointExclusionReason::EngineRuntime {})
     } else if disk_dir.is_some_and(is_cachedir_tagged) {
         Some(CheckpointExclusionReason::BuildCache {})
@@ -1232,13 +1232,57 @@ pub fn select_valid_checkpoint(
             });
             continue;
         };
-        let opt_d = |s: &Option<String>| s.as_deref().and_then(|d| Digest::parse(d).ok());
+        let mut malformed: Option<(&str, String)> = None;
+        let tree_digest = if let Ok(d) = Digest::parse(&cand.tree_digest) {
+            Some(d)
+        } else {
+            malformed = Some(("invalid tree digest syntax", cand.tree_digest.clone()));
+            None
+        };
+        let parse_opt = |field: &Option<String>, reason: &'static str| match field {
+            Some(raw) => match Digest::parse(raw) {
+                Ok(d) => Ok(Some(d)),
+                Err(_) => Err((reason, raw.clone())),
+            },
+            None => Ok(None),
+        };
+        let (context_bundle_digest, transcript_tail_digest) = if malformed.is_none() {
+            let ctx = parse_opt(
+                &cand.context_bundle_digest,
+                "invalid context_bundle_digest syntax",
+            );
+            let tail = parse_opt(
+                &cand.transcript_tail_digest,
+                "invalid transcript_tail_digest syntax",
+            );
+            match (ctx, tail) {
+                (Ok(ctx), Ok(tail)) => (ctx, tail),
+                (Err(bad), _) | (_, Err(bad)) => {
+                    malformed = Some(bad);
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+        if let Some((reason, raw)) = malformed {
+            skipped_damaged.push(DamagedCheckpoint {
+                snapshot_digest: cand.snapshot_digest.clone(),
+                turn_seq: cand.turn_seq,
+                integrity: CheckpointIntegrity::Unrecoverable {
+                    reason: reason.to_string(),
+                    missing_digests: Vec::new(),
+                    corrupted_digests: vec![raw],
+                },
+            });
+            continue;
+        }
         let verification = verify_checkpoint_migration_ready(
             cas,
             &snap_digest,
-            Digest::parse(&cand.tree_digest).ok().as_ref(),
-            opt_d(&cand.context_bundle_digest).as_ref(),
-            opt_d(&cand.transcript_tail_digest).as_ref(),
+            tree_digest.as_ref(),
+            context_bundle_digest.as_ref(),
+            transcript_tail_digest.as_ref(),
         );
         if verification.is_migration_allowed() {
             return if idx == 0 && skipped_damaged.is_empty() {

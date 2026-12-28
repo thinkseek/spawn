@@ -52,13 +52,14 @@ pub use git_oid::{
 pub use journal::{JournalEntry, RefJournal};
 pub use manifest::{KEEP_SNAPSHOTS, KeepReport, Manifest, ManifestEntry, PROV_PIN_OWNER};
 pub use merkle::{
-    Snapshot, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest, is_valid_entry_name,
+    MAX_TREE_DEPTH, Snapshot, Tree, TreeEntry, TreeEntryKind, TreeMutation, empty_tree_digest,
+    is_valid_entry_name,
 };
 pub use store::{
     CAS_MARKER, Clock, GcLock, GcSharedLock, ObjectEntry, OnDamage, Publish, REFS_JOURNAL_LOCK,
     RefsJournalLock, Store, WriteBarrier, is_valid_name, system_clock,
 };
-pub use tree::{TREE_SKIP_REGISTRY, registry_sha256, scenarios_sha256, tree_sha256_v1};
+pub use tree::{scenarios_sha256, tree_sha256_v1};
 
 /// What a store operation refused, or the I/O error that stopped it.
 #[derive(Debug, thiserror::Error)]

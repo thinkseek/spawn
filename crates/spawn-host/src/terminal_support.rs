@@ -119,10 +119,6 @@ pub(crate) fn private(path: &Path) -> Result<(), TerminalError> {
     }
 }
 
-pub(crate) fn proc_stat_after_comm(stat: &str) -> Option<&str> {
-    stat.get(stat.rfind(')')? + 1..)
-}
-
 #[cfg(target_os = "linux")]
 pub(crate) fn boot_time_seconds() -> Option<i64> {
     static BOOT_TIME_SECS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
@@ -311,7 +307,9 @@ fn scan_proc_pids(mut pred: impl FnMut(u32) -> bool) -> Vec<u32> {
 
 fn read_proc_state_session(pid: u32) -> Option<(char, u32, u64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<&str> = proc_stat_after_comm(&stat)?.split_whitespace().collect();
+    let fields: Vec<&str> = crate::process::stat_after_comm(&stat)?
+        .split_whitespace()
+        .collect();
     Some((
         fields.first()?.chars().next()?,
         fields.get(3)?.parse().ok()?,
@@ -889,7 +887,7 @@ mod tests {
     fn session_members_verify_uid_and_leader_start() {
         let me = std::process::id();
         let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
-        let session: u32 = proc_stat_after_comm(&stat)
+        let session: u32 = crate::process::stat_after_comm(&stat)
             .unwrap()
             .split_whitespace()
             .nth(3)
