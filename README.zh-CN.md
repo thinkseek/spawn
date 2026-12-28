@@ -245,7 +245,7 @@ spawn say agent_demo "please also add a test"                  # 向运行中的
 | 与 agent 交互 | `submit`、`say`、`ack`、`agent`（Herdr 终端：`ls`、`snapshot`、`events`、`send`、`keys`、`interrupt`、`wait`、`queue`） |
 | 查看 | `status`、`fleet`、`tail`、`alerts`、`alert`、`scorecard` |
 | Mission 与上下文 | `mission`、`task`（含 `commits`、`diff`、`land`、`contract`、`remote`）、`resident`、`project`（`project up`）、`objective`、`verify`、`follow-up`、`decide`、`context`（`show`、`export-chain`、`verify-chain`、`plan-waves`、`verify-dag`、`preflight`） |
-| 分级与代码图 | `grade`、`features`（含 `graph`、`plan-waves`、`verify`）、`prov` |
+| 分级与代码图 | `grade`、`features`（含 `check`、`priority`、`verify`）、`prov` |
 | 节点与存储 | `node`（含 `enroll-token`、`release`、`drain`、`revoke`）、`remote-agent`（`enqueue`、`status`、`recover`）、`storage`（含 `disks`、`reconcile`、`gc`、`verify-bundle`）、`gc`（`--host`、`--all`）、`backup`、`store`、`source`、`scratch`、`commit-map`、`mask`、`mask-hook` |
 
 节点发布：`spawn node release <tag>` / `spawn node release off` 经心跳协议阶段化推进逐台舰队自动升级（`#464`）；`scripts/fleet-build-manifest.sh` 打包 `spawn-node`（或完整 Spawn）构建并写出带 checksum 的 `release.manifest`；`scripts/fleet-sync-node.sh --manifest <file|url>` 把它拉到节点上：校验 checksum、替换二进制、重启 unit，健康检查失败时回滚。`spawn node list` 显示每个节点上报的版本与构建 SHA（`--json`：`node_version`、`build_sha`）。

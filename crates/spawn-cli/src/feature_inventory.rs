@@ -1,8 +1,7 @@
 //! IO adapter, CLI subcommand (`spawn features`), HTTP payload builders for
 //! feature-map coverage/unassociated-file scanning, and read-only code graph.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -11,14 +10,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{Value, json};
 use spawn_core::feature_coverage::{
-    AssociationUpdate, BoundaryPolicy, CompiledBoundary, FeatureKind, FeatureNode,
-    FeatureProvenance, FeatureRegistry, FeatureRelation, InventoryEntry, RelationKind,
-    SCHEMA_VERSION, ScanReport, associate_file, looks_like_repo_path, match_exclusion,
-    normalize_repo_path, scan_coverage, validate_registry,
+    AssociationUpdate, BoundaryPolicy, CompiledBoundary, FeatureKind, FeatureProvenance,
+    FeatureRegistry, FeatureRelation, InventoryEntry, SCHEMA_VERSION, ScanReport, associate_file,
+    scan_coverage,
 };
 use spawn_core::feature_deps::{
-    self, CodeGraph, Diagnostic, DiagnosticCode, FeatureEdge, FeatureIndex, FileEdge, Finding,
-    PurityReport, Scope, TruthCounts, TruthPolicy,
+    self, CodeGraph, Diagnostic, DiagnosticCode, FileEdge, Finding, PurityReport, TruthPolicy,
 };
 use spawn_core::server_error::now_ms;
 
@@ -57,23 +54,13 @@ pub const DEFAULT_REGISTRY_REL: &str = "docs/feature-map/registry.json";
 pub(crate) const PRECOMPUTED_SNAPSHOT_READ_ONLY_REASON: &str = "precomputed feature coverage \
     snapshot is read-only (control plane without local source checkout)";
 const MAX_COVERAGE_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
-const CATCHALL_WORDS: &str = "misc miscellaneous other others catchall unclassified uncategorized unsorted leftover leftovers everything grabbag";
-const COMPANION_DIRS: &str =
-    "docs doc tests test rsi deploy scripts evals examples benches fixtures .github";
-const GRAPH_USAGE: &str = "usage: spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]";
-const PLAN_WAVES_USAGE: &str =
-    "usage: spawn features plan-waves [--root <dir>] [--registry <file>] [--json]";
 
 pub(crate) const USAGE: &str = "\
 usage: spawn features scan|check [--root <dir>] [--registry <file>] [--json]
        scan options: [--snapshot] [--out <file>]
        check options: [--deps report|enforce] [--purity report|enforce] [--policy <file>] [--gate <dir>]
        spawn features associate --path <file> --feature <id> [--feature <id>]... [--root <dir>] [--registry <file>] [--json]
-       spawn features graph [--root <dir>] [--registry <file>] [--level file|unit|feature] [--from <id|path>] [--to <id|path>] [--feature <id>] [--json]
-       spawn features plan-waves [--root <dir>] [--registry <file>] [--json]
        additional subcommands:
-         generate [--root <dir>] [--registry <file>] [--apply] [--force] [--json]
-         sync [--root <dir>] [--registry <file>] [--apply] [--policy <file>] [--json]
          landings [--root <dir>] [--registry <file>] [--out <file>]   (each card's first-parent commits of HEAD, for a release)
          truth [--root <dir>] [--registry <file>] [--out <file>] [--json]  (the /api/features/truth payload plus snapshot_head and registry_sha256, for feature-truth.json)
          verify --commit <sha> [--repo <path>] [--mission <id>] [--only <id>]... [--signer <id>] [--key <path>] [--dry-run]  (run, sign and store the registry's verification checks)
@@ -692,10 +679,6 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "scan" => cmd_scan(rest),
         "check" => cmd_check(rest),
         "associate" => cmd_associate(rest),
-        "graph" => cmd_graph(rest),
-        "plan-waves" => cmd_plan_waves(rest),
-        "generate" => cmd_generate(rest),
-        "sync" => cmd_sync(rest),
         "landings" => cmd_landings(rest),
         "truth" => cmd_truth(rest),
         "priority" => crate::feature_priority::cmd_priority(rest),
@@ -703,7 +686,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         "observe" => crate::feature_observe::cmd_observe(rest),
         "probe" => crate::feature_observe::cmd_probe(rest),
         other => Err(format!(
-            "unknown features subcommand {other:?}; expected scan, check, associate, graph, plan-waves, generate, sync, landings, or truth"
+            "unknown features subcommand {other:?}; expected scan, check, associate, landings, truth, priority, verify, observe, or probe"
         )),
     }
 }
@@ -866,34 +849,19 @@ fn print_purity_summary(purity: &PurityReport, mode: GateMode) {
     }
 }
 
-fn print_truth_summary(label: &str, truth: &Value, enforced: Option<usize>) {
+fn print_truth_summary(label: &str, truth: &Value, enforced: usize) {
     let bc = &truth["counts"]["by_code"];
-    if let Some(n) = enforced {
-        println!(
-            "dependency truth ({label}) — under_declared={} implied={} test_only={} ghost={} inverted={} unverifiable={} cycles={} waived={} enforced_violations={n}",
-            count(bc, "under_declared"),
-            count(bc, "implied_only"),
-            count(bc, "test_only_undeclared"),
-            count(bc, "ghost"),
-            count(bc, "inverted"),
-            count(bc, "unverifiable"),
-            count(bc, "static_cycle"),
-            count(&truth["counts"], "waived"),
-        );
-    } else {
-        println!(
-            "dependency truth ({label}) — under_declared={} implied={} test_only={} ghost={} inverted={} unverifiable={} cycles={} roles={} waived={}",
-            count(bc, "under_declared"),
-            count(bc, "implied_only"),
-            count(bc, "test_only_undeclared"),
-            count(bc, "ghost"),
-            count(bc, "inverted"),
-            count(bc, "unverifiable"),
-            count(bc, "static_cycle"),
-            count(bc, "kernel_leak") + count(bc, "entrypoint_imported"),
-            count(&truth["counts"], "waived"),
-        );
-    }
+    println!(
+        "dependency truth ({label}) — under_declared={} implied={} test_only={} ghost={} inverted={} unverifiable={} cycles={} waived={} enforced_violations={enforced}",
+        count(bc, "under_declared"),
+        count(bc, "implied_only"),
+        count(bc, "test_only_undeclared"),
+        count(bc, "ghost"),
+        count(bc, "inverted"),
+        count(bc, "unverifiable"),
+        count(bc, "static_cycle"),
+        count(&truth["counts"], "waived"),
+    );
     print_findings(truth, &|v| serde_json::from_value(v.clone()).ok());
 }
 
@@ -977,7 +945,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     } else {
         print_human_report(&report);
         if let Some(tr) = &truth {
-            print_truth_summary(deps.as_str(), &json!(tr), Some(enforced.len()));
+            print_truth_summary(deps.as_str(), &json!(tr), enforced.len());
         }
         if let Some(pr) = &purity {
             print_purity_summary(pr, purity_mode);
@@ -1097,61 +1065,6 @@ fn print_human_report(report: &ScanReport) {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GraphLevel {
-    File,
-    Unit,
-    Feature,
-}
-impl GraphLevel {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Unit => "unit",
-            Self::Feature => "feature",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct GraphOpts {
-    root: PathBuf,
-    registry: PathBuf,
-    level: GraphLevel,
-    from: Option<String>,
-    to: Option<String>,
-    feature: Option<String>,
-    json: bool,
-}
-
-fn parse_graph_opts(args: &[String]) -> Result<GraphOpts, String> {
-    let (flags, root, registry) = parse_sub_flags(
-        args,
-        &["json"],
-        &["root", "registry", "level", "from", "to", "feature"],
-        Some(GRAPH_USAGE),
-    )?;
-    let level = match flags.get("level").as_deref() {
-        None | Some("feature") => GraphLevel::Feature,
-        Some("file") => GraphLevel::File,
-        Some("unit") => GraphLevel::Unit,
-        Some(o) => {
-            return Err(format!(
-                "--level {o:?} is not file, unit or feature\n{GRAPH_USAGE}"
-            ));
-        }
-    };
-    Ok(GraphOpts {
-        root,
-        registry,
-        level,
-        from: flags.get("from"),
-        to: flags.get("to"),
-        feature: flags.get("feature"),
-        json: flags.switch("json"),
-    })
 }
 
 fn utc_today() -> String {
@@ -1293,77 +1206,6 @@ fn read_source_with_parents(
     String::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())
 }
 
-fn graph_summary(graph: &CodeGraph) -> Value {
-    let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut by_scope: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut by_prec: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut langs: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for info in graph.files.values() {
-        langs.entry(info.language.as_str()).or_default().0 += 1;
-    }
-    for e in &graph.edges {
-        *by_kind.entry(e.kind.as_str()).or_default() += 1;
-        *by_scope.entry(e.scope.as_str()).or_default() += 1;
-        *by_prec.entry(e.precision.as_str()).or_default() += 1;
-        if let Some(info) = graph.files.get(&e.from) {
-            langs.entry(info.language.as_str()).or_default().1 += 1;
-        }
-    }
-    let mut diag_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for d in &graph.diagnostics {
-        let code = serde_json::to_value(d.code)
-            .ok()
-            .and_then(|c| c.as_str().map(str::to_string))
-            .unwrap_or_default();
-        *diag_counts.entry(code).or_default() += 1;
-    }
-    let structural = graph
-        .edges
-        .iter()
-        .filter(|e| e.kind.is_structural())
-        .count();
-    let dg = |k| diag_counts.get(k).copied().unwrap_or(0);
-    json!({
-        "files_analyzed": graph.files.len(),
-        "files_parsed": graph.files.values().filter(|i| i.parsed).count(),
-        "edges": graph.edges.len(),
-        "structural_edges": structural,
-        "dependency_edges": graph.edges.len() - structural,
-        "external_imports": graph.external_imports,
-        "unresolved": dg("unresolved"),
-        "unresolved_items": dg("unresolved_item"),
-        "reexport_too_deep": dg("reexport_too_deep"),
-        "macro_guesses": by_prec.get("macro").copied().unwrap_or(0),
-        "by_kind": by_kind,
-        "by_scope": by_scope,
-        "by_precision": by_prec,
-        "languages": langs.iter().map(|(l, (f, e))| (*l, json!({ "files": f, "edges": e }))).collect::<BTreeMap<_, _>>(),
-        "units": graph.units,
-        "diagnostic_counts": diag_counts,
-        "diagnostics": graph.diagnostics,
-        "limits": spawn_codegraph::LIMITS,
-    })
-}
-
-fn end_matches(
-    spec: Option<&str>,
-    owners: &BTreeSet<String>,
-    path: &str,
-    index: Option<&FeatureIndex>,
-) -> bool {
-    let Some(spec) = spec else {
-        return true;
-    };
-    if let Some(idx) = index
-        && idx.contains(spec)
-    {
-        let sub = idx.subtree(spec);
-        return owners.iter().any(|o| sub.contains(o));
-    }
-    let s = spec.trim_end_matches('/');
-    path == s || path.starts_with(&format!("{s}/"))
-}
-
 fn edge_line(e: &FileEdge) -> String {
     let via = e
         .via
@@ -1379,232 +1221,6 @@ fn edge_line(e: &FileEdge) -> String {
     )
 }
 
-fn unit_edges(graph: &CodeGraph) -> Vec<Value> {
-    let decl: BTreeMap<&str, &Vec<String>> = graph
-        .units
-        .iter()
-        .map(|u| (u.id.as_str(), &u.declared_units))
-        .collect();
-    let unit_of = |p: &str| graph.files.get(p).and_then(|i| i.unit.as_deref());
-    let mut counts: BTreeMap<(&str, &str), (usize, usize)> = BTreeMap::new();
-    for e in graph.edges.iter().filter(|e| !e.kind.is_structural()) {
-        if let (Some(f), Some(t)) = (unit_of(&e.from), unit_of(&e.to))
-            && f != t
-        {
-            let c = counts.entry((f, t)).or_default();
-            c.0 += 1;
-            if e.scope == Scope::Prod {
-                c.1 += 1;
-            }
-        }
-    }
-    counts
-        .into_iter()
-        .map(|((from, to), (edges, prod_edges))| {
-            json!({
-                "from": from, "to": to, "edges": edges, "prod_edges": prod_edges,
-                "declared": decl.get(from).is_some_and(|u| u.iter().any(|x| x == to)),
-            })
-        })
-        .collect()
-}
-
-fn generic_boundary(root: &Path) -> BoundaryPolicy {
-    let name = fs::canonicalize(root)
-        .ok()
-        .and_then(|r| r.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "project".to_string());
-    BoundaryPolicy::default_generic_boundary(&name)
-}
-
-fn graph_payload(opts: &GraphOpts) -> Result<(Value, u128), String> {
-    let registry = if opts.level == GraphLevel::Feature || opts.registry.exists() {
-        Some(load_registry(&opts.registry)?)
-    } else {
-        None
-    };
-    if let Some(f) = &opts.feature {
-        let Some(reg) = &registry else {
-            return Err(format!(
-                "--feature {f} needs a registry; {} does not exist",
-                opts.registry.display()
-            ));
-        };
-        if !FeatureIndex::new(reg).contains(f) {
-            return Err(format!(
-                "--feature {f:?} names no feature of {}",
-                opts.registry.display()
-            ));
-        }
-    }
-    let boundary = registry
-        .as_ref()
-        .map_or_else(|| generic_boundary(&opts.root), |r| r.boundary.clone());
-    let (graph, build_ms) = build_code_graph(&opts.root, &boundary)?;
-    let mut payload = json!({
-        "schema_version": 1,
-        "root": opts.root.display().to_string(),
-        "registry_path": registry.as_ref().map(|_| opts.registry.display().to_string()),
-        "level": opts.level.as_str(),
-        "feature": opts.feature,
-        "graph": graph_summary(&graph),
-    });
-    let Some(obj) = payload.as_object_mut() else {
-        return Ok((payload, build_ms));
-    };
-    match opts.level {
-        GraphLevel::File => {
-            let idx = registry.as_ref().map(FeatureIndex::new);
-            let ow = |p: &str| idx.as_ref().map(|i| i.owners(p)).unwrap_or_default();
-            let edges: Vec<&FileEdge> = graph
-                .edges
-                .iter()
-                .filter(|e| {
-                    end_matches(opts.from.as_deref(), &ow(&e.from), &e.from, idx.as_ref())
-                        && end_matches(opts.to.as_deref(), &ow(&e.to), &e.to, idx.as_ref())
-                })
-                .collect();
-            obj.insert("edges".to_string(), json!(edges));
-        }
-        GraphLevel::Unit => {
-            obj.insert("unit_edges".to_string(), json!(unit_edges(&graph)));
-        }
-        GraphLevel::Feature => {
-            let reg = registry.ok_or_else(|| "the feature level needs a registry".to_string())?;
-            let index = FeatureIndex::new(&reg);
-            let projected = feature_deps::project(&graph, &reg);
-            let mut truth =
-                feature_deps::truth(&graph, &reg, &TruthPolicy::default(), &utc_today());
-            let focus = opts.feature.as_ref().map(|id| index.subtree(id));
-            let touches = |ids: &[&Vec<String>]| {
-                focus
-                    .as_ref()
-                    .is_none_or(|fc| ids.iter().any(|s| s.iter().any(|id| fc.contains(id))))
-            };
-            let mut edges: Vec<FeatureEdge> = Vec::new();
-            for mut e in projected.edges {
-                if !touches(&[&e.from_any_of, &e.to_any_of]) {
-                    continue;
-                }
-                let (fo, to): (BTreeSet<String>, BTreeSet<String>) = (
-                    e.from_any_of.iter().cloned().collect(),
-                    e.to_any_of.iter().cloned().collect(),
-                );
-                e.evidence.retain(|fe| {
-                    end_matches(opts.from.as_deref(), &fo, &fe.from, Some(&index))
-                        && end_matches(opts.to.as_deref(), &to, &fe.to, Some(&index))
-                });
-                if !e.evidence.is_empty() {
-                    edges.push(e);
-                }
-            }
-            truth
-                .findings
-                .retain(|f| touches(&[&f.from_any_of, &f.to_any_of, &f.features]));
-            truth.counts = TruthCounts::of(&truth.findings);
-            obj.insert("projection".to_string(), json!(projected.summary));
-            obj.insert(
-                "feature_edges".to_string(),
-                json!(edges.iter().map(|e| json!({
-                "from_any_of": e.from_any_of, "to_any_of": e.to_any_of, "status": e.status,
-                "prod_edges": e.prod_edges, "other_edges": e.other_edges,
-                "evidence_total": e.evidence.len(), "evidence": e.evidence,
-            })).collect::<Vec<_>>()),
-            );
-            obj.insert("truth".to_string(), json!(truth));
-            obj.insert("mode".to_string(), json!("report"));
-        }
-    }
-    Ok((payload, build_ms))
-}
-
-fn cmd_graph(args: &[String]) -> Result<i32, String> {
-    let opts = parse_graph_opts(args)?;
-    let (payload, build_ms) = graph_payload(&opts)?;
-    if opts.json {
-        emit_json("graph", &payload, None, true, "")?;
-    } else {
-        print_graph_human(&opts, &payload, build_ms);
-    }
-    Ok(0)
-}
-
-fn dag_metrics_for_production_tree(
-    registry: &FeatureRegistry,
-    tree: &feature_deps::ProductionDependencyTree,
-) -> (Option<usize>, Option<usize>) {
-    const MAX_DAG_FANOUT: usize = 64;
-    const MAX_DAG_NODES: usize = 256;
-    let n = registry.features.len();
-    if !tree.cycle_nodes.is_empty() || n == 0 {
-        return (None, None);
-    }
-    let (overhead, total) = if n <= MAX_DAG_FANOUT {
-        (1, 1 + n)
-    } else {
-        (2, 1 + n.div_ceil(MAX_DAG_FANOUT) + n)
-    };
-    if total > MAX_DAG_NODES {
-        return (None, None);
-    }
-    let mut deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for e in &tree.edges {
-        deps.entry(e.from.as_str()).or_default().push(e.to.as_str());
-    }
-    let mut depth: BTreeMap<&str, usize> = BTreeMap::new();
-    for wave in &tree.waves {
-        for id in wave {
-            let prior = deps
-                .get(id.as_str())
-                .into_iter()
-                .flatten()
-                .filter_map(|d| depth.get(d).copied())
-                .max()
-                .unwrap_or(0);
-            depth.insert(id.as_str(), prior + 1);
-        }
-    }
-    let span = overhead + depth.into_values().max().unwrap_or(0);
-    (Some(span), Some(span))
-}
-
-fn cmd_plan_waves(args: &[String]) -> Result<i32, String> {
-    let (flags, root, registry_path) = parse_sub_flags(
-        args,
-        &["json"],
-        &["root", "registry"],
-        Some(PLAN_WAVES_USAGE),
-    )?;
-    let registry = load_registry(&registry_path)?;
-    let (code_graph, _) = build_code_graph(&root, &registry.boundary)?;
-    let tree = feature_deps::production_dependency_tree(&code_graph, &registry);
-    let (dag_waves, dag_cp) = dag_metrics_for_production_tree(&registry, &tree);
-    let payload = json!({
-        "schema_version": 1, "project": registry.boundary.project_name,
-        "root": root.display().to_string(), "registry_path": registry_path.display().to_string(),
-        "feature_count": registry.features.len(), "excluded_test_edges": tree.excluded_test_edges,
-        "production_edges": tree.edges, "waves": tree.waves, "cycle_nodes": tree.cycle_nodes,
-        "dag_wave_count": dag_waves, "dag_critical_path_len": dag_cp,
-    });
-    if flags.switch("json") {
-        emit_json("plan-waves", &payload, None, true, "")?;
-    } else {
-        println!(
-            "production feature waves ({}) — features={} prod_edges={} excluded_test_edges={} waves={} cycles={}",
-            registry.boundary.project_name,
-            registry.features.len(),
-            tree.edges.len(),
-            tree.excluded_test_edges,
-            tree.waves.len(),
-            tree.cycle_nodes.len(),
-        );
-        for (i, w) in tree.waves.iter().enumerate() {
-            println!("  wave {i}: {}", w.join(", "));
-        }
-    }
-    Ok(0)
-}
-
 fn count(v: &Value, k: &str) -> u64 {
     v[k].as_u64().unwrap_or(0)
 }
@@ -1616,101 +1232,6 @@ fn id_list(v: &Value) -> String {
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
         .join("|")
-}
-
-fn print_graph_human(opts: &GraphOpts, payload: &Value, build_ms: u128) {
-    let g = &payload["graph"];
-    println!(
-        "code graph ({}) — files={} parsed={} edges={} dependency={} structural={} units={} external_imports={} unresolved={} unresolved_items={} macro_guesses={} diagnostics={} build_ms={build_ms}",
-        opts.level.as_str(),
-        count(g, "files_analyzed"),
-        count(g, "files_parsed"),
-        count(g, "edges"),
-        count(g, "dependency_edges"),
-        count(g, "structural_edges"),
-        g["units"].as_array().map_or(0, Vec::len),
-        count(g, "external_imports"),
-        count(g, "unresolved"),
-        count(g, "unresolved_items"),
-        count(g, "macro_guesses"),
-        g["diagnostics"].as_array().map_or(0, Vec::len),
-    );
-    let focused = opts.from.is_some() || opts.to.is_some() || opts.feature.is_some();
-    let parse_edge = |v: &Value| serde_json::from_value::<FileEdge>(v.clone()).ok();
-    match opts.level {
-        GraphLevel::File => {
-            for e in payload["edges"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(parse_edge)
-            {
-                println!("  {}", edge_line(&e));
-            }
-        }
-        GraphLevel::Unit => {
-            for e in payload["unit_edges"].as_array().into_iter().flatten() {
-                println!(
-                    "  {} -> {} edges={} prod={} [{}]",
-                    e["from"].as_str().unwrap_or(""),
-                    e["to"].as_str().unwrap_or(""),
-                    count(e, "edges"),
-                    count(e, "prod_edges"),
-                    if e["declared"].as_bool() == Some(true) {
-                        "declared"
-                    } else {
-                        "undeclared"
-                    },
-                );
-            }
-        }
-        GraphLevel::Feature => {
-            let p = &payload["projection"];
-            println!(
-                "projection — internal={} hierarchy={} unowned={} declared={} implied={} undeclared={}",
-                count(p, "internal"),
-                count(p, "hierarchy"),
-                count(p, "unowned"),
-                count(p, "declared"),
-                count(p, "implied"),
-                count(p, "undeclared"),
-            );
-            let edges = payload["feature_edges"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            println!("feature edges ({}):", edges.len());
-            for e in &edges {
-                println!(
-                    "  {} -> {} [{}] prod={} other={}",
-                    id_list(&e["from_any_of"]),
-                    id_list(&e["to_any_of"]),
-                    e["status"].as_str().unwrap_or(""),
-                    count(e, "prod_edges"),
-                    count(e, "other_edges"),
-                );
-                let ev: Vec<FileEdge> = e["evidence"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(&parse_edge)
-                    .collect();
-                let shown = if focused { ev.len() } else { 3 };
-                for fe in ev.iter().take(shown) {
-                    println!("      {}", edge_line(fe));
-                }
-                if ev.len() > shown {
-                    println!(
-                        "      ... {} more: spawn features graph --from {} --to {}",
-                        ev.len() - shown,
-                        e["from_any_of"][0].as_str().unwrap_or(""),
-                        e["to_any_of"][0].as_str().unwrap_or("")
-                    );
-                }
-            }
-            print_truth_summary("report", &payload["truth"], None);
-        }
-    }
 }
 
 fn print_findings(truth: &Value, parse_edge: &impl Fn(&Value) -> Option<FileEdge>) {
@@ -1743,747 +1264,6 @@ fn print_findings(truth: &Value, parse_edge: &impl Fn(&Value) -> Option<FileEdge
             count(f, "evidence_total"),
         );
     }
-}
-
-fn slugify_safe_token(raw: &str, fallback: &str) -> String {
-    let parts: Vec<String> = raw
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|p| {
-            let lo = p.to_ascii_lowercase();
-            if CATCHALL_WORDS.split_whitespace().any(|w| w == lo) {
-                "component".to_string()
-            } else {
-                lo
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        fallback.to_string()
-    } else {
-        parts.join("-")
-    }
-}
-
-fn dir_of(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(p, _)| p)
-}
-
-fn in_scope_paths(inventory: &[InventoryEntry], boundary: &BoundaryPolicy) -> BTreeSet<String> {
-    inventory
-        .iter()
-        .filter(|e| !e.path.ends_with('/') && match_exclusion(boundary, &e.path).is_none())
-        .filter_map(|e| normalize_repo_path(&e.path).ok())
-        .collect()
-}
-
-struct GenCluster {
-    id_seed: String,
-    title: String,
-    summary: String,
-    files: BTreeSet<String>,
-}
-
-fn unit_id_seed_and_title(unit_id: &str) -> (String, String) {
-    let raw = ["cargo:", "npm:", "py:", "go:"]
-        .iter()
-        .find_map(|p| unit_id.strip_prefix(p))
-        .unwrap_or(unit_id);
-    let clean = raw.trim_start_matches('@').replace('/', "-");
-    (
-        slugify_safe_token(&clean, "unit"),
-        format!("{clean} component"),
-    )
-}
-
-fn insert_cluster(
-    clusters: &mut BTreeMap<String, GenCluster>,
-    key: String,
-    seed: String,
-    title: String,
-    summary: String,
-    path: String,
-) {
-    clusters
-        .entry(key)
-        .or_insert_with(|| GenCluster {
-            id_seed: seed,
-            title,
-            summary,
-            files: BTreeSet::new(),
-        })
-        .files
-        .insert(path);
-}
-
-fn cluster_remaining_paths(
-    remaining: Vec<String>,
-    src_subdirs: &BTreeSet<String>,
-    root_key: Option<&str>,
-    clusters: &mut BTreeMap<String, GenCluster>,
-) {
-    for path in remaining {
-        if let Some(rest) = path.strip_prefix("src/")
-            && src_subdirs.len() >= 2
-            && let Some((sub, _)) = rest.split_once('/')
-        {
-            insert_cluster(
-                clusters,
-                format!("src:{sub}"),
-                slugify_safe_token(sub, "module"),
-                format!("{sub} module"),
-                format!("Module capabilities under src/{sub}/."),
-                path,
-            );
-        } else if !path.contains('/') {
-            if src_subdirs.len() < 2
-                && let Some(rk) = root_key
-                && let Some(c) = clusters.get_mut(rk)
-            {
-                c.files.insert(path);
-            } else {
-                insert_cluster(
-                    clusters,
-                    "root:workspace".to_string(),
-                    "workspace-config".to_string(),
-                    "Workspace configuration".to_string(),
-                    "Repository root manifests, build configuration, and top-level docs."
-                        .to_string(),
-                    path,
-                );
-            }
-        } else {
-            let (top, tail) = path.split_once('/').expect("contains /");
-            let container = matches!(
-                top,
-                "crates" | "packages" | "apps" | "services" | "libs" | "modules" | "scripts"
-            );
-            if container && let Some((sub, _)) = tail.split_once('/') {
-                insert_cluster(
-                    clusters,
-                    format!("dir:{top}/{sub}"),
-                    slugify_safe_token(&format!("{top}-{sub}"), "module"),
-                    format!("{top}/{sub} module"),
-                    format!("Files and automation under {top}/{sub}/."),
-                    path,
-                );
-            } else {
-                let label = if top == "docs" { "documentation" } else { top };
-                insert_cluster(
-                    clusters,
-                    format!("dir:{top}"),
-                    slugify_safe_token(label, "module"),
-                    format!("{top} module"),
-                    format!("Cohesive files under {top}/."),
-                    path,
-                );
-            }
-        }
-    }
-}
-
-fn attach_by_affinity(
-    unassigned: Vec<String>,
-    graph: &CodeGraph,
-    clusters: &mut BTreeMap<String, GenCluster>,
-    file_to_cluster: &mut BTreeMap<String, String>,
-) -> Vec<String> {
-    let mut remaining = Vec::new();
-    for path in unassigned {
-        let mut aff: BTreeMap<String, usize> = BTreeMap::new();
-        for e in &graph.edges {
-            let nb = if e.from == path {
-                &e.to
-            } else if e.to == path {
-                &e.from
-            } else {
-                continue;
-            };
-            if let Some(k) = file_to_cluster.get(nb) {
-                *aff.entry(k.clone()).or_default() += if e.scope == Scope::Prod { 3 } else { 1 };
-            }
-        }
-        let top = path.split_once('/').map(|(t, _)| t);
-        let companion = top.is_none_or(|d| COMPANION_DIRS.split_whitespace().any(|w| w == d));
-        let chosen = aff
-            .into_iter()
-            .filter(|(k, _)| {
-                companion
-                    || clusters.get(k).is_some_and(|c| {
-                        let tops: BTreeSet<&str> = c
-                            .files
-                            .iter()
-                            .filter_map(|f| f.split_once('/').map(|(t, _)| t))
-                            .collect();
-                        top.is_none_or(|t| tops.contains(t) || tops.len() < 2)
-                    })
-            })
-            .max_by(|(k1, s1), (k2, s2)| s1.cmp(s2).then_with(|| k2.cmp(k1)))
-            .map(|(k, _)| k);
-        if let Some(k) = chosen
-            && let Some(c) = clusters.get_mut(&k)
-        {
-            c.files.insert(path.clone());
-            file_to_cluster.insert(path, k);
-        } else {
-            remaining.push(path);
-        }
-    }
-    remaining
-}
-
-fn cluster_files_for_generate(in_scope: &BTreeSet<String>, graph: &CodeGraph) -> Vec<GenCluster> {
-    let mut clusters: BTreeMap<String, GenCluster> = BTreeMap::new();
-    let mut non_root: Vec<&spawn_core::feature_deps::Unit> =
-        graph.units.iter().filter(|u| !u.root.is_empty()).collect();
-    non_root.sort_by(|a, b| {
-        Reverse(a.root.len())
-            .cmp(&Reverse(b.root.len()))
-            .then_with(|| a.root.cmp(&b.root))
-    });
-    let root_unit = graph.units.iter().find(|u| u.root.is_empty());
-    let src_subdirs: BTreeSet<String> = in_scope
-        .iter()
-        .filter_map(|p| {
-            p.strip_prefix("src/")?
-                .split_once('/')
-                .map(|(s, _)| s.to_string())
-        })
-        .collect();
-    let root_key = root_unit.map(|u| format!("unit:{}", u.id));
-    if let (Some(ru), Some(k)) = (root_unit, root_key.as_deref()) {
-        let (seed, title) = unit_id_seed_and_title(&ru.id);
-        clusters.insert(
-            k.to_string(),
-            GenCluster {
-                id_seed: seed,
-                title,
-                summary: format!("Code unit {}.", ru.id),
-                files: BTreeSet::new(),
-            },
-        );
-    }
-    let (mut file_to_cluster, mut unassigned) = (BTreeMap::new(), Vec::new());
-    for path in in_scope {
-        if let Some(u) = non_root
-            .iter()
-            .find(|u| path == &u.root || path.starts_with(&format!("{}/", u.root)))
-        {
-            let key = format!("unit:{}", u.id);
-            let (seed, title) = unit_id_seed_and_title(&u.id);
-            insert_cluster(
-                &mut clusters,
-                key.clone(),
-                seed,
-                title,
-                format!("Code unit {} ({}/).", u.id, u.root),
-                path.clone(),
-            );
-            file_to_cluster.insert(path.clone(), key);
-        } else if graph.files.get(path).and_then(|i| i.unit.as_deref())
-            == root_unit.map(|u| u.id.as_str())
-            && !(path.starts_with("src/") && src_subdirs.len() >= 2)
-            && let Some(k) = root_key.as_deref()
-        {
-            clusters
-                .get_mut(k)
-                .expect("root unit")
-                .files
-                .insert(path.clone());
-            file_to_cluster.insert(path.clone(), k.to_string());
-        } else {
-            unassigned.push(path.clone());
-        }
-    }
-    let remaining = attach_by_affinity(unassigned, graph, &mut clusters, &mut file_to_cluster);
-    cluster_remaining_paths(remaining, &src_subdirs, root_key.as_deref(), &mut clusters);
-    clusters
-        .into_values()
-        .filter(|c| !c.files.is_empty())
-        .collect()
-}
-
-fn reaches_in_adj(start: &str, goal: &str, adj: &BTreeMap<String, BTreeSet<String>>) -> bool {
-    let (mut seen, mut q) = (BTreeSet::new(), VecDeque::from([start]));
-    while let Some(cur) = q.pop_front() {
-        if cur == goal {
-            return true;
-        }
-        for next in adj.get(cur).into_iter().flatten() {
-            if seen.insert(next.as_str()) {
-                q.push_back(next.as_str());
-            }
-        }
-    }
-    false
-}
-
-fn infer_acyclic_depends(graph: &CodeGraph, registry: &mut FeatureRegistry) {
-    let mut cands: Vec<(usize, String, String)> = feature_deps::project(graph, registry)
-        .edges
-        .into_iter()
-        .filter_map(
-            |e| match (e.from_any_of.as_slice(), e.to_any_of.as_slice()) {
-                ([from], [to]) if e.prod_edges > 0 && from != to => {
-                    Some((e.prod_edges, from.clone(), to.clone()))
-                }
-                _ => None,
-            },
-        )
-        .collect();
-    cands.sort_by(|a, b| {
-        Reverse(a.0)
-            .cmp(&Reverse(b.0))
-            .then_with(|| (&a.1, &a.2).cmp(&(&b.1, &b.2)))
-    });
-    let (mut adj, mut deps_for): (
-        BTreeMap<String, BTreeSet<String>>,
-        BTreeMap<String, BTreeSet<String>>,
-    ) = Default::default();
-    for (_, from, to) in cands {
-        if !reaches_in_adj(&to, &from, &adj) {
-            adj.entry(from.clone()).or_default().insert(to.clone());
-            deps_for.entry(from).or_default().insert(to);
-        }
-    }
-    for n in &mut registry.features {
-        if let Some(tgts) = deps_for.get(&n.id) {
-            n.relations = tgts
-                .iter()
-                .map(|t| FeatureRelation {
-                    kind: RelationKind::DependsOn,
-                    target: t.clone(),
-                    note: None,
-                })
-                .collect();
-        }
-    }
-}
-
-fn build_generated_registry(
-    root: &Path,
-    registry_path: &Path,
-    include_registry_file: bool,
-) -> Result<(FeatureRegistry, CodeGraph), String> {
-    let boundary = generic_boundary(root);
-    let initiative_id = slugify_safe_token(&boundary.project_name, "project");
-    let canonical_root = fs::canonicalize(root)
-        .map_err(|e| format!("resolve project root {}: {e}", root.display()))?;
-    let inv = collect_inventory(root, &boundary)?;
-    let (graph, _) = build_code_graph_from_inventory(root, &boundary, &inv)?;
-    let mut in_scope = in_scope_paths(&inv, &boundary);
-    if include_registry_file
-        && let Ok(rel) = real_registry_path(registry_path).strip_prefix(&canonical_root)
-        && let Ok(norm) = normalize_repo_path(&rel.to_string_lossy().replace('\\', "/"))
-        && match_exclusion(&boundary, &norm).is_none()
-    {
-        in_scope.insert(norm);
-    }
-    let domain_id = format!("domain-{initiative_id}");
-    let mut used = BTreeSet::from([domain_id.clone()]);
-    let mut features = vec![FeatureNode {
-        id: domain_id.clone(),
-        title: format!("{} domain", boundary.project_name),
-        kind: FeatureKind::Domain,
-        parent: None,
-        summary: format!(
-            "Top-level domain organizing {} capabilities.",
-            boundary.project_name
-        ),
-        status_note: None,
-        files: Vec::new(),
-        relations: Vec::new(),
-        provenance: FeatureProvenance::default(),
-    }];
-    let mut caps: Vec<FeatureNode> = cluster_files_for_generate(&in_scope, &graph)
-        .into_iter()
-        .map(|c| {
-            let base = format!("cap-{}", c.id_seed);
-            let (mut id, mut n) = (base.clone(), 2usize);
-            while !used.insert(id.clone()) {
-                id = format!("{base}-{n}");
-                n += 1;
-            }
-            FeatureNode {
-                id,
-                title: c.title,
-                kind: FeatureKind::Capability,
-                parent: Some(domain_id.clone()),
-                summary: c.summary,
-                status_note: None,
-                files: c.files.into_iter().collect(),
-                relations: Vec::new(),
-                provenance: FeatureProvenance::default(),
-            }
-        })
-        .collect();
-    caps.sort_by(|a, b| a.id.cmp(&b.id));
-    features.extend(caps);
-    let mut registry = FeatureRegistry {
-        schema_version: SCHEMA_VERSION,
-        initiative_id,
-        boundary,
-        features,
-        intent: Vec::new(),
-    };
-    infer_acyclic_depends(&graph, &mut registry);
-    let consistency = validate_registry(&registry);
-    if !consistency.is_clean() {
-        return Err(format!(
-            "generated registry failed validation: {consistency:?}"
-        ));
-    }
-    Ok((registry, graph))
-}
-
-fn cmd_generate(args: &[String]) -> Result<i32, String> {
-    let (flags, root, registry_path) = parse_sub_flags(
-        args,
-        &["apply", "force", "json"],
-        &["root", "registry"],
-        None,
-    )?;
-    let (apply, force, json_out) = (
-        flags.switch("apply"),
-        flags.switch("force"),
-        flags.switch("json"),
-    );
-    if apply && registry_path.exists() && !force {
-        return Err(format!(
-            "registry {} already exists; re-run with --force to overwrite",
-            registry_path.display()
-        ));
-    }
-    let (registry, graph) = build_generated_registry(&root, &registry_path, apply)?;
-    let truth = feature_deps::truth(&graph, &registry, &TruthPolicy::default(), &utc_today());
-    let purity = feature_deps::check_purity(&registry, Some(&graph));
-    let total_files: usize = registry.features.iter().map(|f| f.files.len()).sum();
-    if apply {
-        save_registry_atomic(&registry_path, &registry)?;
-    }
-    if json_out || !apply {
-        emit_json(
-            "generate output",
-            &json!({
-                "schema_version": 1, "applied": apply, "dry_run": !apply,
-                "root": root.display().to_string(), "registry_path": registry_path.display().to_string(),
-                "feature_count": registry.features.len(), "covered_files": total_files,
-                "truth_counts": truth.counts, "purity": purity, "registry": registry,
-            }),
-            None,
-            true,
-            "",
-        )?;
-    } else {
-        println!(
-            "generated {} feature(s) covering {} file(s) at {} (purity errors: {}, truth errors: {})",
-            registry.features.len(),
-            total_files,
-            registry_path.display(),
-            purity.counts.error,
-            truth.counts.error,
-        );
-    }
-    Ok(0)
-}
-
-fn path_tokens(path: &str) -> BTreeSet<String> {
-    path.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| t.len() >= 2)
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-fn dir_cohesion_key(wild: &str, feature: &FeatureNode) -> (bool, usize, usize, usize, usize, bool) {
-    let wild_dir = dir_of(wild);
-    let wsegs: Vec<&str> = wild_dir.split('/').filter(|s| !s.is_empty()).collect();
-    let (mut same, mut max_seg, mut max_hits) = (0usize, 0usize, 0usize);
-    for ex in &feature.files {
-        let ed = dir_of(ex);
-        if ed == wild_dir {
-            same += 1;
-        }
-        let sh = ed
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .zip(wsegs.iter().copied())
-            .take_while(|(a, b)| a == b)
-            .count();
-        if sh > max_seg {
-            max_seg = sh;
-            max_hits = 1;
-        } else if sh == max_seg && sh > 0 {
-            max_hits += 1;
-        }
-    }
-    let wt = path_tokens(wild);
-    let mut ft = path_tokens(&feature.id);
-    ft.extend(path_tokens(&feature.title));
-    (
-        same > 0,
-        max_seg,
-        wt.intersection(&ft).count(),
-        same,
-        max_hits,
-        !feature.kind.may_be_root(),
-    )
-}
-
-fn best_affinity_for_wild(
-    wild: &str,
-    eligible: &[usize],
-    features: &[FeatureNode],
-    file_to_features: &BTreeMap<String, BTreeSet<usize>>,
-    graph: &CodeGraph,
-) -> Option<(usize, usize, Vec<String>)> {
-    let mut scores: BTreeMap<usize, (usize, Vec<String>)> = BTreeMap::new();
-    for e in &graph.edges {
-        let nb = if e.from == wild {
-            &e.to
-        } else if e.to == wild {
-            &e.from
-        } else {
-            continue;
-        };
-        let Some(owners) = file_to_features.get(nb) else {
-            continue;
-        };
-        let base = if e.scope == Scope::Prod && !e.kind.is_structural() {
-            30
-        } else if e.kind.is_structural() {
-            20
-        } else {
-            10
-        };
-        let w = ((base * 10) / owners.len().max(1)).max(1);
-        let desc = format!("{}:{} -> {}", e.from, e.line, e.to);
-        for &oi in owners {
-            let ent = scores.entry(oi).or_insert_with(|| (0, Vec::new()));
-            ent.0 += w;
-            if ent.1.len() < feature_deps::EVIDENCE_LIMIT {
-                ent.1.push(desc.clone());
-            }
-        }
-    }
-    eligible
-        .iter()
-        .filter_map(|&idx| scores.remove(&idx).map(|(s, ev)| (idx, s, ev)))
-        .max_by(|(i1, s1, _), (i2, s2, _)| {
-            s1.cmp(s2)
-                .then_with(|| {
-                    dir_cohesion_key(wild, &features[*i1])
-                        .cmp(&dir_cohesion_key(wild, &features[*i2]))
-                })
-                .then_with(|| features[*i2].id.cmp(&features[*i1].id))
-        })
-}
-
-fn assign_wild_files_sync(
-    registry: &mut FeatureRegistry,
-    wild_paths: &[String],
-    graph: &CodeGraph,
-) -> Result<Vec<Value>, String> {
-    if wild_paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let eligible: Vec<usize> = registry
-        .features
-        .iter()
-        .enumerate()
-        .filter_map(|(i, f)| (f.kind != FeatureKind::Domain).then_some(i))
-        .collect();
-    if eligible.is_empty() {
-        return Err("registry has no non-domain feature node to receive wild files".to_string());
-    }
-    let mut f2f: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    for &i in &eligible {
-        for p in &registry.features[i].files {
-            if let Ok(norm) = normalize_repo_path(p) {
-                f2f.entry(norm).or_default().insert(i);
-            }
-        }
-    }
-    let (mut remaining, mut touched, mut assigned) =
-        (wild_paths.to_vec(), BTreeSet::new(), Vec::new());
-    loop {
-        let mut best: Option<(usize, usize, usize, Vec<String>)> = None;
-        for (pos, wild) in remaining.iter().enumerate() {
-            if let Some((fi, sc, ev)) =
-                best_affinity_for_wild(wild, &eligible, &registry.features, &f2f, graph)
-            {
-                let ck = (sc, dir_cohesion_key(wild, &registry.features[fi]));
-                let better = best.as_ref().is_none_or(|(pp, pf, ps, _)| {
-                    let pk = (
-                        *ps,
-                        dir_cohesion_key(&remaining[*pp], &registry.features[*pf]),
-                    );
-                    ck > pk || (ck == pk && wild < &remaining[*pp])
-                });
-                if better {
-                    best = Some((pos, fi, sc, ev));
-                }
-            }
-        }
-        let Some((pos, fi, score, evidence)) = best else {
-            break;
-        };
-        let path = remaining.remove(pos);
-        registry.features[fi].files.push(path.clone());
-        f2f.entry(path.clone()).or_default().insert(fi);
-        touched.insert(fi);
-        assigned.push(json!({ "path": path, "feature_id": registry.features[fi].id, "strategy": "code_graph_affinity", "score": score, "evidence": evidence }));
-    }
-    for path in remaining {
-        let fi = *eligible
-            .iter()
-            .max_by(|&&a, &&b| {
-                dir_cohesion_key(&path, &registry.features[a])
-                    .cmp(&dir_cohesion_key(&path, &registry.features[b]))
-                    .then_with(|| registry.features[b].id.cmp(&registry.features[a].id))
-            })
-            .expect("eligible non-empty");
-        let coh = dir_cohesion_key(&path, &registry.features[fi]);
-        registry.features[fi].files.push(path.clone());
-        touched.insert(fi);
-        assigned.push(json!({
-            "path": path, "feature_id": registry.features[fi].id,
-            "strategy": if coh.1 > 0 || coh.2 > 0 { "directory_cohesion" } else { "fallback_cohesion" },
-            "shared_dir_segments": coh.1, "token_hits": coh.2,
-        }));
-    }
-    for i in touched {
-        registry.features[i].files.sort();
-        registry.features[i].files.dedup();
-    }
-    Ok(assigned)
-}
-
-fn finding_key(f: &Finding) -> (&'static str, bool, &[String], &[String], &[String]) {
-    (
-        f.code.as_str(),
-        f.waived,
-        f.from_any_of.as_slice(),
-        f.to_any_of.as_slice(),
-        f.features.as_slice(),
-    )
-}
-
-fn prune_stale_refs(
-    updated: &mut FeatureRegistry,
-    in_scope: &BTreeSet<String>,
-) -> (Vec<Value>, Vec<Value>) {
-    let (mut stale_files, mut stale_prov) = (Vec::new(), Vec::new());
-    for n in &mut updated.features {
-        n.files.retain(|raw| {
-            let keep = normalize_repo_path(raw)
-                .ok()
-                .is_some_and(|norm| in_scope.contains(&norm));
-            if !keep {
-                stale_files.push(json!({ "feature_id": n.id, "path": raw }));
-            }
-            keep
-        });
-        for (field, list) in [
-            ("tests", &mut n.provenance.tests),
-            ("artifacts", &mut n.provenance.artifacts),
-        ] {
-            list.retain(|raw| {
-                let keep = !looks_like_repo_path(raw)
-                    || normalize_repo_path(raw)
-                        .ok()
-                        .is_some_and(|norm| in_scope.contains(&norm));
-                if !keep {
-                    stale_prov.push(json!({ "feature_id": n.id, "field": field, "path": raw }));
-                }
-                keep
-            });
-        }
-    }
-    (stale_files, stale_prov)
-}
-
-fn cmd_sync(args: &[String]) -> Result<i32, String> {
-    let (flags, root, registry_path) = parse_sub_flags(
-        args,
-        &["apply", "json"],
-        &["root", "registry", "policy"],
-        None,
-    )?;
-    let (apply, json_out) = (flags.switch("apply"), flags.switch("json"));
-    let registry = load_registry(&registry_path)?;
-    let policy = load_optional_truth_policy(flags.get("policy").map(PathBuf::from).as_deref())?;
-    let inv = collect_inventory(&root, &registry.boundary)?;
-    let (graph, _) = build_code_graph_from_inventory(&root, &registry.boundary, &inv)?;
-    let today = utc_today();
-    let before_scan = scan_coverage(&registry, &inv, now_ms());
-    let before_truth = feature_deps::truth(&graph, &registry, &policy, &today);
-    let mut updated = registry.clone();
-    let (stale_files, stale_prov) =
-        prune_stale_refs(&mut updated, &in_scope_paths(&inv, &registry.boundary));
-    let wilds: Vec<String> = before_scan
-        .unassociated_files
-        .iter()
-        .map(|w| w.path.clone())
-        .collect();
-    let wild_assigned = assign_wild_files_sync(&mut updated, &wilds, &graph)?;
-    let consistency = validate_registry(&updated);
-    ensure!(
-        consistency.is_clean(),
-        "synced registry failed validation: {consistency:?}"
-    );
-    let after_scan = scan_coverage(&updated, &inv, now_ms());
-    let after_truth = feature_deps::truth(&graph, &updated, &policy, &today);
-    let purity = feature_deps::check_purity(&updated, Some(&graph));
-    let bkeys: BTreeSet<_> = before_truth.findings.iter().map(finding_key).collect();
-    let akeys: BTreeSet<_> = after_truth.findings.iter().map(finding_key).collect();
-    let added: Vec<&Finding> = after_truth
-        .findings
-        .iter()
-        .filter(|f| !bkeys.contains(&finding_key(f)))
-        .collect();
-    let resolved: Vec<&Finding> = before_truth
-        .findings
-        .iter()
-        .filter(|f| !akeys.contains(&finding_key(f)))
-        .collect();
-    let truth_deltas = json!({
-        "before_counts": before_truth.counts, "after_counts": after_truth.counts,
-        "added_count": added.len(), "resolved_count": resolved.len(),
-        "added_findings": added, "resolved_findings": resolved,
-    });
-    let changed = updated != registry;
-    if apply && changed {
-        save_registry_atomic(&registry_path, &updated)?;
-    }
-    if json_out {
-        emit_json(
-            "sync report",
-            &json!({
-                "schema_version": 1, "applied": apply && changed, "dry_run": !apply, "changed": changed,
-                "root": root.display().to_string(), "registry_path": registry_path.display().to_string(),
-                "counts_before": before_scan.counts, "counts_after": after_scan.counts,
-                "stale_removed": stale_files, "stale_provenance_removed": stale_prov,
-                "wild_assigned": wild_assigned, "truth_deltas": truth_deltas, "purity": purity,
-            }),
-            None,
-            true,
-            "",
-        )?;
-    } else {
-        println!(
-            "features sync ({}) — changed={} stale_removed={} wild_assigned={} after_wild={} after_stale={} truth_added={} truth_resolved={} purity_errors={}",
-            if apply { "apply" } else { "dry-run" },
-            changed,
-            stale_files.len() + stale_prov.len(),
-            wild_assigned.len(),
-            after_scan.counts.unassociated_wild,
-            after_scan.counts.stale_references,
-            added.len(),
-            resolved.len(),
-            purity.counts.error,
-        );
-    }
-    Ok(0)
 }
 
 #[cfg(test)]
@@ -2708,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_deps_purity_go_and_cli_check_contracts() {
+    fn code_graph_deps_purity_go_and_cli_check_contracts() {
         use std::os::unix::fs::symlink;
 
         let p = Project::new("graph", GRAPH_PROJECT);
@@ -2721,38 +1501,7 @@ mod tests {
         ]);
         save_registry_atomic(&reg_path, &reg).unwrap();
 
-        let (payload, _) = graph_payload(
-            &parse_graph_opts(&gargs(&p, &["--from", "cap-app", "--to", "cap-core"])).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(payload["feature_edges"][0]["status"], json!("undeclared"));
-        assert_eq!(
-            payload["truth"]["findings"][0]["code"],
-            json!("under_declared")
-        );
-        let (unit_p, _) =
-            graph_payload(&parse_graph_opts(&gargs(&p, &["--level", "unit", "--json"])).unwrap())
-                .unwrap();
-        assert_eq!(unit_p["unit_edges"][0]["declared"], json!(true));
-        assert!(parse_graph_opts(&gargs(&p, &["--level", "crate"])).is_err());
-        assert!(
-            graph_payload(&parse_graph_opts(&gargs(&p, &["--feature", "nope"])).unwrap()).is_err()
-        );
-
-        // Byte-identical & clock-free + symlink/oversize skipped.
-        let s1 = serde_json::to_string_pretty(
-            &graph_payload(&parse_graph_opts(&gargs(&p, &["--json"])).unwrap())
-                .unwrap()
-                .0,
-        )
-        .unwrap();
-        let s2 = serde_json::to_string_pretty(
-            &graph_payload(&parse_graph_opts(&gargs(&p, &["--json"])).unwrap())
-                .unwrap()
-                .0,
-        )
-        .unwrap();
-        assert!(s1 == s2 && !s1.contains("_ms"));
+        // Symlink escaping to excluded/secret file is never followed by build_code_graph.
         fs::create_dir_all(p.0.join("core/secrets")).unwrap();
         fs::write(
             p.0.join("core/secrets/k.rs"),
@@ -2760,13 +1509,16 @@ mod tests {
         )
         .unwrap();
         symlink("../secrets/k.rs", p.0.join("core/src/link.rs")).unwrap();
-        let (fp, _) =
-            graph_payload(&parse_graph_opts(&gargs(&p, &["--level", "file"])).unwrap()).unwrap();
-        assert!(!fp.to_string().contains("leaked_secret"));
+        let (cg, _) = build_code_graph(&p.0, &reg.boundary).unwrap();
+        assert!(
+            !serde_json::to_string(&cg)
+                .unwrap()
+                .contains("leaked_secret")
+        );
         let _ = fs::remove_file(p.0.join("core/src/link.rs"));
         let _ = fs::remove_dir_all(p.0.join("core/secrets"));
 
-        // CLI check: deps report/enforce, purity enforce, bogus mode, usage sync.
+        // CLI check: deps report/enforce, purity enforce, bogus mode.
         let run = |extra: &[&str]| {
             command(
                 &std::iter::once("check".into())
@@ -2778,11 +1530,6 @@ mod tests {
         assert_eq!(run(&["--deps", "enforce"]), Ok(1));
         assert_eq!(run(&["--purity", "enforce"]), Ok(0));
         assert!(run(&["--deps", "bogus"]).is_err());
-        assert!(
-            USAGE
-                .lines()
-                .any(|l| l.trim_start() == GRAPH_USAGE.strip_prefix("usage: ").unwrap())
-        );
 
         // Go module support.
         let gp = Project::new(
@@ -2796,11 +1543,9 @@ mod tests {
                 ("front/edge.go", "package front\n"),
             ],
         );
-        let (gen_reg, gen_g) =
-            build_generated_registry(&gp.0, &gp.0.join("docs/feature-map/registry.json"), false)
-                .unwrap();
-        assert_eq!(gen_g.units[0].id, "go:github.com/acme/node");
-        assert!(feature_deps::check_purity(&gen_reg, Some(&gen_g)).is_clean());
+        let (go_graph, _) =
+            build_code_graph(&gp.0, &BoundaryPolicy::default_generic_boundary("node")).unwrap();
+        assert_eq!(go_graph.units[0].id, "go:github.com/acme/node");
     }
 
     #[test]

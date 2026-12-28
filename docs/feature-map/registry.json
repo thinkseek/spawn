@@ -5370,7 +5370,6 @@
         "Cargo.toml",
         "crates/spawn-cli/src/feature_inventory.rs",
         "crates/spawn-cli/src/feature_observe.rs",
-        "crates/spawn-cli/tests/features_graph.rs",
         "crates/spawn-cli/tests/features_sync.rs",
         "crates/spawn-codegraph/Cargo.toml",
         "crates/spawn-codegraph/src/ecma.rs",
@@ -5419,7 +5418,6 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-cli/tests/features_graph.rs",
           "crates/spawn-cli/tests/features_sync.rs",
           "crates/spawn-codegraph/tests/rust_graph.rs",
           "rsi/scenarios/check-features.sh"
@@ -5433,7 +5431,7 @@
       "verification": {
         "check": {
           "kind": "test",
-          "command": "cargo test -p spawn-cli --test features_sync --test features_graph"
+          "command": "cargo test -p spawn-cli --test features_sync"
         },
         "invariants": [
           "leases_respected",
