@@ -119,6 +119,48 @@ pub enum SecretRef {
     FromFile { from_file: PathBuf },
 }
 
+/// Maximum size of a `SecretRef::FromFile` secret file.
+const SECRET_FILE_MAX_BYTES: u64 = 4096;
+
+/// Read a private secret file: O_NOFOLLOW, regular file, mode 0400/0600, bounded size.
+pub(crate) fn read_private_secret_file(
+    label: &str,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let shown = path.display();
+    let fail = |e: std::io::Error| format!("{label} {shown}: {e}");
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+        .bits()
+        .cast_signed();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(fail)?;
+    let meta = file.metadata().map_err(fail)?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} {shown} must be a regular file"));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode != 0o400 && mode != 0o600 {
+        return Err(format!(
+            "{label} {shown} has mode {mode:o}: must be 0400 or 0600"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(fail)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{label} {shown} is over {max_bytes} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{label} {shown} is not UTF-8"))
+}
+
 impl SecretRef {
     #[must_use]
     pub const fn origin(&self) -> ConfigOrigin {
@@ -148,12 +190,17 @@ impl SecretRef {
                     "secret file path must be absolute: {}",
                     from_file.display()
                 );
-                let raw = fs::read_to_string(from_file)
-                    .map_err(|e| format!("read secret file {}: {e}", from_file.display()))?;
+                let raw =
+                    read_private_secret_file("secret file", from_file, SECRET_FILE_MAX_BYTES)?;
                 let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
                 ensure!(
                     !trimmed.is_empty(),
                     "secret file {} is empty",
+                    from_file.display()
+                );
+                ensure!(
+                    !trimmed.contains('\0'),
+                    "secret file {} contains a NUL byte",
                     from_file.display()
                 );
                 Ok(SecretString::new(trimmed))
@@ -1551,15 +1598,22 @@ fn collect_config_warnings(cfg: &SpawnConfig, warnings: &mut Vec<String>) {
     .flatten()
     {
         if let SecretRef::FromFile { from_file } = sec
-            && let Ok(meta) = fs::metadata(from_file)
+            && let Ok(meta) = fs::symlink_metadata(from_file)
         {
-            let mode = meta.permissions().mode();
-            if (mode & 0o077) != 0 {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 warnings.push(format!(
-                    "secret file {} has permissions {:04o}; consider restricting to 0600",
-                    from_file.display(),
-                    mode & 0o777
+                    "secret file {} must be a regular file (not a symlink)",
+                    from_file.display()
                 ));
+            } else {
+                let mode = meta.permissions().mode() & 0o7777;
+                if mode != 0o400 && mode != 0o600 {
+                    warnings.push(format!(
+                        "secret file {} has permissions {:04o}; must be 0400 or 0600",
+                        from_file.display(),
+                        mode
+                    ));
+                }
             }
         }
     }
@@ -1816,17 +1870,35 @@ fn cmd_config_init(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Res
     let toml_text = render_init_toml(&name, &data_dir, p.switches.contains("from-host"), env);
     SpawnConfig::from_toml_str_with(&toml_text, env)?;
     if let Some(output) = p.values.get("output") {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
         let out = Path::new(output);
-        if out.exists() {
-            return Err(format!(
-                "refusing to overwrite existing config file {}",
-                out.display()
-            ));
-        }
         if let Some(par) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(par).map_err(|e| format!("create parent {}: {e}", par.display()))?;
         }
-        fs::write(out, &toml_text).map_err(|e| format!("write {}: {e}", out.display()))?;
+        let flags = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(out)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || fs::symlink_metadata(out).is_ok()
+                {
+                    return Err(format!(
+                        "refusing to overwrite existing config file {}",
+                        out.display()
+                    ));
+                }
+                return Err(format!("write {}: {e}", out.display()));
+            }
+        };
+        file.write_all(toml_text.as_bytes())
+            .map_err(|e| format!("write {}: {e}", out.display()))?;
         println!("wrote {}", out.display());
     } else {
         print!("{toml_text}");
@@ -2894,5 +2966,98 @@ mod tests {
                 && u["model_relay"]["status"] == "unreachable"
                 && !format!("{u}{uw:?}").contains("RelayPass55")
         );
+    }
+
+    #[test]
+    fn secret_ref_from_file_enforces_private_regular_file_policy() {
+        use super::{SECRET_FILE_MAX_BYTES, SecretRef, read_private_secret_file};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("spawn-secret-ref-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.secret");
+        std::fs::write(&good, "s3cr3t-value\r\n").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let sec = SecretRef::FromFile {
+            from_file: good.clone(),
+        };
+        assert_eq!(
+            sec.resolve_secret_with(&|_| None).unwrap().expose_secret(),
+            "s3cr3t-value"
+        );
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(sec.resolve_secret_with(&|_| None).is_ok());
+
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = sec.resolve_secret_with(&|_| None).unwrap_err();
+        assert!(err.contains("must be 0400 or 0600"), "{err}");
+
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link.secret");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let down = SecretRef::FromFile { from_file: link };
+        let err = down.resolve_secret_with(&|_| None).unwrap_err();
+        assert!(err.contains("secret file"), "{err}");
+
+        let huge = dir.join("huge.secret");
+        std::fs::write(
+            &huge,
+            vec![b'x'; usize::try_from(SECRET_FILE_MAX_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        std::fs::set_permissions(&huge, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err =
+            read_private_secret_file("secret file", &huge, SECRET_FILE_MAX_BYTES).unwrap_err();
+        assert!(err.contains("over 4096 bytes"), "{err}");
+
+        let rel = SecretRef::FromFile {
+            from_file: std::path::PathBuf::from("relative.secret"),
+        };
+        assert!(rel.resolve_secret_with(&|_| None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_init_refuses_symlink_output_without_touching_target() {
+        use super::cmd_config_init;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("spawn-config-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = |k: &str| (k == "HOME").then(|| "/home/tester".to_string());
+        let data = dir.join("data");
+        let target = dir.join("target.toml");
+        std::fs::write(&target, "KEEP\n").unwrap();
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let args = [
+            "--data-dir".to_string(),
+            data.display().to_string(),
+            "--output".to_string(),
+            link.display().to_string(),
+        ];
+        let err = cmd_config_init(&args, &env).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "KEEP\n");
+
+        let fresh = dir.join("fresh.toml");
+        let args = [
+            "--data-dir".to_string(),
+            data.display().to_string(),
+            "--output".to_string(),
+            fresh.display().to_string(),
+        ];
+        assert_eq!(cmd_config_init(&args, &env).unwrap(), 0);
+        let meta = std::fs::symlink_metadata(&fresh).unwrap();
+        assert!(meta.is_file() && (meta.permissions().mode() & 0o777) == 0o600);
+        assert!(
+            std::fs::read_to_string(&fresh)
+                .unwrap()
+                .contains("schema_version = 1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -208,11 +208,6 @@ def scan_rust(src: str) -> RustScan:
     return RustScan(src, "".join(out), tuple(spans))
 
 
-def rust_mask(src: str) -> str:
-    """Blank comments/strings while preserving line structure (stable helper entry)."""
-    return scan_rust(src).masked
-
-
 def rust_suppressions(masked: str) -> dict[str, int]:
     """Count #[allow|expect(..)] / #![..] attributes per bloat signal in already-masked Rust source."""
     counts = dict.fromkeys(RUST_SIGNALS, 0)

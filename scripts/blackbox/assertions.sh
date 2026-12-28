@@ -87,34 +87,6 @@ terminal() {
     fi
 }
 
-supervisor_turn_dump() {
-    {
-        echo "-- gave up waiting for: $1"
-        echo "-- spawn_commands, newest 10:"
-        sql "select concat_ws(' | ', id, principal, idempotency_key, session_id, state, 'attempt ' || lease_attempt,
-                              'succeeded ' || coalesce(succeeded::text, '-'), 'created ' || created_at_ms,
-                              'finished ' || coalesce(finished_at_ms::text, '-'), 'error ' || coalesce(left(error, 200), '-'),
-                              coalesce(action ->> 'type', '-'), left(coalesce(action ->> 'text', ''), 160))
-               from spawn_commands order by id desc limit 10" 2>&1
-        echo "-- spawn_events, newest 40, oldest first:"
-        sql "select concat_ws(' | ', e.id, e.recorded_at_ms, e.session_id, e.event_name, left(e.kind::text, 300))
-               from (select * from spawn_events order by id desc limit 40) e order by e.id" 2>&1
-        hs_dump_sock=${HERDR_UPSTREAM_SOCKET:-${HC_SOCKET-}}
-        hs_dump_bin=${SPAWN_HERDR_REAL_CORE_PROGRAM:-${SPAWN_HERDR_CORE_PROGRAM-}}
-        if [ -z "${WORK-}" ] || [ -z "$hs_dump_sock" ] || [ -z "$hs_dump_bin" ]; then
-            echo "-- panes skipped: no scenario herdr-core socket under \$WORK or \$HERDR_SHORT_RUNTIME"
-        elif [ -S "$hs_dump_sock" ]; then
-            hs_dump_sess=${HERDR_UPSTREAM_SESSION:-${HC_SESSION-}}
-            for addr in $(HC_SOCKET=$hs_dump_sock HC_SESSION=$hs_dump_sess "$hs_dump_bin" ls --json 2>/dev/null | jq -r '(.terminals // [])[] | .address // empty'); do
-                echo "-- pane $addr, last 30 lines:"
-                HC_SOCKET=$hs_dump_sock HC_SESSION=$hs_dump_sess "$hs_dump_bin" read --lines 30 "$addr" 2>&1 | tail -n 30
-            done
-        else
-            echo "-- panes skipped: herdr-core socket not running ($hs_dump_sock)"
-        fi
-    } 2>&1 | sed -E 's#(://)[^@[:space:]]*@#\1***@#g' >&2 || true
-}
-
 bb_engine() {
     IFS= read -r bb_engine_first || fail "bb_engine: no engine on standard input"
     case $bb_engine_first in '#!'*bash*) ;; *) fail "bb_engine: the engine's first line is not a bash #! line: $bb_engine_first" ;; esac
@@ -177,7 +149,6 @@ bb_poll_http() {
 }
 
 bb_must_spawn() { capture "$SPAWN_BIN" "$@"; [ "$status" -eq 0 ] || harness "spawn $*: $(err)"; }
-bb_task_state() { q "select state from mission_tasks where id = $1"; }
 bb_record_id_agg() {
     q "select $1(e.id) from spawn_events e where e.session_id = 'session_control'
          and e.kind -> 'detail' -> 'record' ->> 'type' = '$2'

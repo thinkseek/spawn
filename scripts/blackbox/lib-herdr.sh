@@ -69,19 +69,6 @@ herdr_setup() { # <work_dir> [session_prefix]
         HERDR_UPSTREAM_SOCKET HERDR_UPSTREAM_NAME HERDR_PROXY_PIDFILE
 }
 
-herdr_use_slow_wrapper() { # <work_dir> <flag_file> [sleep_secs]
-    hs_w=$1 hs_flag=$2 hs_secs=${3:-3.5}
-    herdr_resolve_bin
-    hs_wrap="$hs_w/hc-slow"
-    cat >"$hs_wrap" <<EOF
-#!/bin/sh
-if [ "\${1-}" = server ] && [ "\${2-}" = start ] && [ -e '$hs_flag' ]; then sleep '$hs_secs'; fi
-exec '$SPAWN_HERDR_REAL_CORE_PROGRAM' "\$@"
-EOF
-    chmod 755 "$hs_wrap"
-    SPAWN_HERDR_CORE_PROGRAM=$hs_wrap; export SPAWN_HERDR_CORE_PROGRAM
-}
-
 herdr_use_fault_proxy() { # <work_dir> [proxy CLI args...]
     hs_w=$1; shift
     herdr_resolve_bin
@@ -124,45 +111,18 @@ herdr_run_real() {
     herdr_real_session
     hs_sess=$hs_real_sess
     [ -n "$hs_sock" ] && [ -S "$hs_sock" ] || return 1
-    ( HC_SOCKET=$hs_sock HC_SESSION=$hs_sess; export HC_SOCKET HC_SESSION; exec "$SPAWN_HERDR_REAL_CORE_PROGRAM" "$@" )
+    env HC_SOCKET="$hs_sock" HC_SESSION="$hs_sess" "$SPAWN_HERDR_REAL_CORE_PROGRAM" "$@"
 }
 
 herdr_server_status_json() { herdr_run_real server status --json 2>/dev/null; }
-
-herdr_server_alive() {
-    herdr_status=$(herdr_server_status_json) || return 1
-    [ -n "$herdr_status" ] || return 1
-    hs_pid=$(printf '%s' "$herdr_status" | jq -r '.pid // empty' 2>/dev/null || true)
-    [ -n "$hs_pid" ] && kill -0 "$hs_pid" 2>/dev/null
-}
 
 herdr_server_pid() {
     herdr_status=$(herdr_server_status_json) || return 0
     printf '%s' "$herdr_status" | jq -r '.pid // empty' 2>/dev/null || true
 }
 
-herdr_server_start_ms() {
-    hs_pid=$(herdr_server_pid)
-    [ -n "$hs_pid" ] || return 1
-    python3 -I - "$hs_pid" <<'PY'
-import os, sys
-after = open(f"/proc/{int(sys.argv[1])}/stat").read().rsplit(") ", 1)[1].split()
-clk = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
-btime = next((int(l.split()[1]) for l in open("/proc/stat") if l.startswith("btime ")), 0)
-print(int((btime + int(after[19]) / clk) * 1000))
-PY
-}
-
 herdr_ls_json() { herdr_run_real ls --json 2>/dev/null || printf '{"terminals":[]}\n'; }
-herdr_terminal_count() { herdr_ls_json | jq -r '(.terminals // []) | length' 2>/dev/null || echo 0; }
 herdr_first_terminal() { herdr_ls_json | jq -r '(.terminals // [])[0] | (.address // empty)' 2>/dev/null || true; }
-
-herdr_pane_pids() {
-    for hs_a in $(herdr_ls_json | jq -r '(.terminals // [])[] | .address // empty' 2>/dev/null || true); do
-        [ -n "$hs_a" ] || continue
-        herdr_run_real get "$hs_a" --json 2>/dev/null | jq -r '.pid // empty' || true
-    done
-}
 
 herdr_pane_text() {
     [ -n "${1-}" ] || return 1

@@ -12,9 +12,9 @@ use serde_json::Value;
 use crate::config;
 
 use super::upgrade_state::{
-    OpsEnv, ProbeCfg, UpgradeRole, UpgradeState, activate_release_links, atomic_symlink,
-    atomic_write, err, exists, is_dir, is_exec, is_hex40, is_reg, link_release_tag, now_epoch,
-    parse_sums, prepare_web, record_event, run_cmd, run_sh, sanitize, tmp_id, valid_tag,
+    OpsEnv, PrivateTmp, ProbeCfg, UpgradeRole, UpgradeState, activate_release_links,
+    atomic_symlink, atomic_write, err, exists, is_dir, is_exec, is_hex40, is_reg, link_release_tag,
+    now_epoch, parse_sums, prepare_web, record_event, run_cmd, run_sh, sanitize, valid_tag,
     validate_tarball,
 };
 
@@ -182,11 +182,17 @@ pub(crate) fn unit_healthy(env: &OpsEnv, unit: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn load_token(tf: Option<&Path>) -> Option<String> {
-    if let Some(tok) = config::env_value("SPAWN_SERVE_TOKEN") {
-        return Some(tok);
-    }
-    let raw = fs::read_to_string(tf.filter(|p| is_reg(p))?).ok()?;
+const MAX_TOKEN_LEN: usize = 4096;
+const MAX_TOKEN_FILE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn valid_serve_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && tok.len() <= MAX_TOKEN_LEN
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+}
+pub(crate) fn parse_token_env_file(raw: &str) -> Option<String> {
     let mut found = None;
     for line in raw.lines().map(str::trim) {
         let ln = line.strip_prefix("export ").map_or(line, str::trim_start);
@@ -196,7 +202,41 @@ fn load_token(tf: Option<&Path>) -> Option<String> {
         }
     }
     let tok = found.unwrap_or_else(|| raw.replace(['\r', '\n'], ""));
-    (!tok.is_empty()).then_some(tok)
+    valid_serve_token(&tok).then_some(tok)
+}
+pub(crate) fn read_token_file_checked(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+        .bits()
+        .cast_signed();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode != 0o400 && mode != 0o600 {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(MAX_TOKEN_FILE_BYTES as u64 + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_TOKEN_FILE_BYTES {
+        return None;
+    }
+    parse_token_env_file(&raw)
+}
+pub(crate) fn load_token(tf: Option<&Path>) -> Option<String> {
+    if let Some(tok) = config::env_value("SPAWN_SERVE_TOKEN") {
+        return valid_serve_token(&tok).then_some(tok);
+    }
+    read_token_file_checked(tf?)
 }
 fn curl_status(cfg: &ProbeCfg, url: &str, out: &Path, auth: bool) -> Result<String, String> {
     let (prog, base) = cfg.curl_cmd.split_first().ok_or("empty curl")?;
@@ -252,9 +292,14 @@ fn fetch_json(cfg: &ProbeCfg, url: &str, label: &str, tmp: &Path) -> Result<Valu
 fn probe_fc(cfg: &ProbeCfg, want: &str) -> Result<(), String> {
     ensure!(is_hex40(want), "fc: bad head");
     let base = cfg.serve_url.trim_end_matches('/');
-    let tmp = std::env::temp_dir().join(format!("spawn-fc-{}.json", tmp_id()));
-    let res = (|| -> Result<(), String> {
-        let feat = fetch_json(cfg, &format!("{base}/api/features"), "/api/features", &tmp)?;
+    let tmp = PrivateTmp::create("fc")?;
+    (|| -> Result<(), String> {
+        let feat = fetch_json(
+            cfg,
+            &format!("{base}/api/features"),
+            "/api/features",
+            tmp.path(),
+        )?;
         let hd = feat["server_build_head"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -275,7 +320,7 @@ fn probe_fc(cfg: &ProbeCfg, want: &str) -> Result<(), String> {
             ensure!(ok, "fc: single_truth_counts");
         }
         let url = format!("{base}/api/features/truth");
-        let tr = fetch_json(cfg, &url, "/api/features/truth", &tmp)?;
+        let tr = fetch_json(cfg, &url, "/api/features/truth", tmp.path())?;
         let ok = tr["snapshot_head"] == want && tr["purity"]["clean"] == true;
         ensure!(ok, "fc: truth mismatch");
         say!(
@@ -284,9 +329,7 @@ fn probe_fc(cfg: &ProbeCfg, want: &str) -> Result<(), String> {
             &want[..12]
         );
         Ok(())
-    })();
-    let _ = fs::remove_file(&tmp);
-    res
+    })()
 }
 pub(crate) fn probe_health(
     env: &OpsEnv,
@@ -340,9 +383,8 @@ fn probe_once(
             )?;
         }
         if !pr.truth_url.is_empty() {
-            let tmp = std::env::temp_dir().join(format!("spawn-tr-{}.json", tmp_id()));
-            let code = curl_status(pr, &pr.truth_url, &tmp, true);
-            let _ = fs::remove_file(&tmp);
+            let tmp = PrivateTmp::create("tr").map_err(|_| "truth probe failed")?;
+            let code = curl_status(pr, &pr.truth_url, tmp.path(), true);
             ensure!(
                 code.map_err(|_| "truth probe failed")? == "200",
                 "truth probe != 200"

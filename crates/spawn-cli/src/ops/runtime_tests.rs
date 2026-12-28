@@ -1085,3 +1085,132 @@ fn patrol_cross_repo_effect_probe_filter_and_registry_loader() {
     assert_eq!(reg.features.len(), 1);
     assert!(reg.features[0].effect_probe().is_some());
 }
+
+#[test]
+fn maintenance_psql_command_never_exposes_password_in_args() {
+    use super::maintenance::psql_command;
+
+    let cmd = psql_command(
+        "postgres://alice:SuperSecretPw@db.internal:6543/spawn_test",
+        "select 1",
+    )
+    .unwrap();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let joined = args.join(" ");
+    assert!(!joined.contains("SuperSecretPw"), "{joined}");
+    assert!(!joined.contains("postgres://"), "{joined}");
+    assert!(args.contains(&"-c".to_string()) && args.iter().any(|a| a == "select 1"));
+    let envs: BTreeMap<String, String> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    assert_eq!(envs.get("PGHOST").map(String::as_str), Some("db.internal"));
+    assert_eq!(envs.get("PGPORT").map(String::as_str), Some("6543"));
+    assert_eq!(envs.get("PGUSER").map(String::as_str), Some("alice"));
+    assert_eq!(
+        envs.get("PGPASSWORD").map(String::as_str),
+        Some("SuperSecretPw")
+    );
+    assert_eq!(
+        envs.get("PGDATABASE").map(String::as_str),
+        Some("spawn_test")
+    );
+
+    let cmd = psql_command(
+        "postgresql://bob@127.0.0.1:5432/spawn_q?password=p%40ssword",
+        "vacuum",
+    )
+    .unwrap();
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(!args.join(" ").contains("p%40ssword"));
+    let envs: BTreeMap<String, String> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| {
+            Some((
+                k.to_string_lossy().into_owned(),
+                v?.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect();
+    assert_eq!(envs.get("PGPASSWORD").map(String::as_str), Some("p@ssword"));
+    assert!(psql_command("not-a-url", "select 1").is_err());
+}
+
+#[test]
+fn systemd_token_file_and_private_tmp_policy() {
+    use super::systemd::{parse_token_env_file, read_token_file_checked, valid_serve_token};
+    use super::upgrade_state::{PrivateTmp, create_private_file};
+
+    assert!(valid_serve_token("Token_ABC-123"));
+    assert!(!valid_serve_token(""));
+    assert!(!valid_serve_token("bad\"quote"));
+    assert!(!valid_serve_token("line\nbreak"));
+    assert!(!valid_serve_token("line\rbreak"));
+    assert!(!valid_serve_token(&"x".repeat(4097)));
+    assert!(valid_serve_token(&"x".repeat(4096)));
+    assert_eq!(
+        parse_token_env_file("export SPAWN_SERVE_TOKEN=Tok_ABC123\n"),
+        Some("Tok_ABC123".into())
+    );
+    assert_eq!(
+        parse_token_env_file("SPAWN_SERVE_TOKEN=raw-token\nOTHER=1\n"),
+        Some("raw-token".into())
+    );
+    assert_eq!(parse_token_env_file("bad\"token\n"), None);
+    assert_eq!(parse_token_env_file("SPAWN_SERVE_TOKEN=bad\"token\n"), None);
+
+    let sc = TestScratch::new("ops", "tokens");
+    let file = sc.0.join("spawn.env");
+    fs::write(
+        &file,
+        "SPAWN_DATABASE_URL=postgres://u:p@h/d\nSPAWN_SERVE_TOKEN=Tok_ABC123\n",
+    )
+    .unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read_token_file_checked(&file), Some("Tok_ABC123".into()));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(read_token_file_checked(&file), Some("Tok_ABC123".into()));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(read_token_file_checked(&file), None);
+    let link = sc.0.join("link.env");
+    symlink(&file, &link).unwrap();
+    assert_eq!(read_token_file_checked(&link), None);
+
+    let a = PrivateTmp::create("fc").unwrap();
+    let b = PrivateTmp::create("tr").unwrap();
+    assert_ne!(a.path(), b.path());
+    let fm = fs::symlink_metadata(a.path()).unwrap();
+    assert!(fm.file_type().is_file() && (fm.permissions().mode() & 0o777) == 0o600);
+    let dm = fs::symlink_metadata(a.path().parent().unwrap()).unwrap();
+    assert!(dm.file_type().is_dir() && (dm.permissions().mode() & 0o777) == 0o700);
+    let path = a.path().to_path_buf();
+    let dir = path.parent().unwrap().to_path_buf();
+    drop(a);
+    assert!(!path.exists() && !dir.exists());
+
+    let target = sc.0.join("target");
+    fs::write(&target, "keep").unwrap();
+    let link = sc.0.join("planted-link");
+    symlink(&target, &link).unwrap();
+    assert!(create_private_file(&link).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    let fresh = sc.0.join("fresh");
+    create_private_file(&fresh).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&fresh).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(create_private_file(&fresh).is_err());
+    assert!(PrivateTmp::create("../bad").is_err());
+}

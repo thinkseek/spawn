@@ -145,6 +145,37 @@ fn pg_port_db(url: &str) -> Option<(&str, &str)> {
     (!db.is_empty()).then_some((port, db))
 }
 
+pub(super) fn psql_command(url: &str, sql: &str) -> Result<Command, String> {
+    let pg = crate::backup::parse_pg_url(url).map_err(|_| "invalid postgres URL".to_string())?;
+    let mut cmd = Command::new("psql");
+    cmd.args(["-X", "-qtA", "-v", "ON_ERROR_STOP=1", "-c", sql]);
+    cmd.env("PGOPTIONS", "-c lock_timeout=60s");
+    cmd.env("PGCONNECT_TIMEOUT", "20");
+    cmd.env(
+        "PGPORT",
+        if pg.port.is_empty() {
+            "5432"
+        } else {
+            pg.port.as_str()
+        },
+    );
+    if !pg.host.is_empty() {
+        cmd.env("PGHOST", &pg.host);
+    }
+    if !pg.user.is_empty() {
+        cmd.env("PGUSER", &pg.user);
+    }
+    if pg.password.is_empty() {
+        cmd.env_remove("PGPASSWORD");
+    } else {
+        cmd.env("PGPASSWORD", &pg.password);
+    }
+    if !pg.database.is_empty() {
+        cmd.env("PGDATABASE", &pg.database);
+    }
+    Ok(cmd)
+}
+
 fn vacuum_catalogs(dry: bool, fail: &mut bool) {
     if env_value("SPAWN_MAINTENANCE_CATALOGS").as_deref() == Some("0") {
         return;
@@ -162,9 +193,7 @@ fn vacuum_catalogs(dry: bool, fail: &mut bool) {
             continue;
         }
         let q = |sql: &str| {
-            let mut cmd = Command::new("psql");
-            cmd.args(["-X", "-qtA", "-v", "ON_ERROR_STOP=1", "-c", sql, &url]);
-            cmd.env("PGOPTIONS", "-c lock_timeout=60s").output()
+            psql_command(&url, sql).and_then(|mut c| c.output().map_err(|e| e.to_string()))
         };
         let vac = format!("VACUUM (ANALYZE) {CATALOGS}");
         match q(OTHERS_SQL) {

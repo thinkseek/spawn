@@ -319,6 +319,7 @@ fn spawn_config_env_projection_and_redaction() {
     fs::write(&pw, "S3cr3tPgPass!\r\n").unwrap();
     fs::set_permissions(&pw, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&tok, "Tok3nValueXYZ\n").unwrap();
+    fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
     fs::create_dir_all(&bin).unwrap();
     fs::write(bin.join("spawn-hc"), "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(bin.join("spawn-hc"), fs::Permissions::from_mode(0o755)).unwrap();

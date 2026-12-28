@@ -1,10 +1,10 @@
 //! Shared state, locking, redaction, fs/verify helpers, audit logging, and release pruning.
 
 use std::collections::BTreeSet;
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +77,73 @@ pub(crate) fn tmp_id() -> String {
         std::process::id(),
         TMP_SEQ.fetch_add(1, Ordering::Relaxed)
     )
+}
+pub(crate) fn create_private_file(path: &Path) -> Result<(), String> {
+    let flags = OFlags::NOFOLLOW.bits().cast_signed();
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(err("open private file"))?;
+    drop(file);
+    chmod(path, 0o600)
+}
+pub(crate) struct PrivateTmp {
+    dir: PathBuf,
+    file: PathBuf,
+}
+impl PrivateTmp {
+    pub(crate) fn create(tag: &str) -> Result<Self, String> {
+        ensure!(
+            !tag.is_empty()
+                && tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid private temp tag"
+        );
+        let base = std::env::temp_dir();
+        for _ in 0..8 {
+            let mut raw = [0u8; 12];
+            SystemRandom::new()
+                .fill(&mut raw)
+                .map_err(|_| "random suffix".to_string())?;
+            let mut hex = String::with_capacity(raw.len() * 2);
+            for b in raw {
+                let _ = write!(hex, "{b:02x}");
+            }
+            let dir = base.join(format!(".spawn-{tag}-{hex}"));
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    let meta = fs::symlink_metadata(&dir).map_err(err("stat tmp dir"))?;
+                    if !meta.file_type().is_dir() || (meta.permissions().mode() & 0o077) != 0 {
+                        let _ = fs::remove_dir(&dir);
+                        return Err(format!("insecure temp dir {}", dir.display()));
+                    }
+                    let file = dir.join("body");
+                    if let Err(e) = create_private_file(&file) {
+                        let _ = fs::remove_file(&file);
+                        let _ = fs::remove_dir(&dir);
+                        return Err(e);
+                    }
+                    return Ok(Self { dir, file });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("create temp dir: {e}")),
+            }
+        }
+        Err("could not create private temp dir".into())
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.file
+    }
+}
+impl Drop for PrivateTmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+        let _ = fs::remove_dir(&self.dir);
+    }
 }
 pub(crate) fn sanitize(raw: &str) -> String {
     redact_line(raw).chars().take(300).collect()
