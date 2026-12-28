@@ -843,6 +843,116 @@ fn drift_guard_disjoint_windows_mix_shift_live_downweight_and_harness_matrix() {
 }
 
 #[test]
+fn detect_preset_drift_ignores_episodes_before_window_start_ms() {
+    use super::super::drift_matrix::{DAY_MS, detect_preset_drift};
+
+    let now = 40 * DAY_MS;
+    let mut preset = test_preset("reset-cc", "claude", "model-x", SkillGrade::L2);
+    preset.window_start_ms = now - 8 * DAY_MS;
+    let catalog = vec![preset];
+    let mut eps = Vec::new();
+    for i in 0..5 {
+        eps.push(timed_episode(
+            i + 1,
+            "reset-cc",
+            "l2",
+            "landed",
+            60,
+            now - 12 * DAY_MS + i * 1_000,
+        ));
+    }
+    for i in 0..5 {
+        eps.push(timed_episode(
+            i + 10,
+            "reset-cc",
+            "l2",
+            "over_budget",
+            300,
+            now - 2 * DAY_MS + i * 1_000,
+        ));
+    }
+
+    let (drift, drifted_ids) = detect_preset_drift(&catalog, &eps, now);
+    assert!(!drifted_ids.contains("reset-cc"));
+    let row = drift.iter().find(|r| r["preset_id"] == "reset-cc").unwrap();
+    assert_eq!(row["baseline_samples"], 0);
+    assert_eq!(row["recent_samples"], 5);
+    assert_eq!(row["drift_status"], "insufficient_data");
+}
+
+#[test]
+fn model_harness_matrix_deduplicates_same_harness_presets() {
+    use super::super::drift_matrix::{
+        DAY_MS, append_drift_and_harness_diagnostics, build_model_harness_matrix,
+    };
+    use super::super::evaluator_report::api_evaluation;
+    use spawn_core::grading::FrictionSummary;
+
+    let now = 40 * DAY_MS;
+    let catalog = vec![
+        test_preset(
+            "agy-helium-xhigh",
+            "agy",
+            "gemini-helium-xhigh",
+            SkillGrade::L3,
+        ),
+        test_preset(
+            "agy-helium-xhigh-acc2",
+            "agy",
+            "gemini-helium-xhigh",
+            SkillGrade::L2,
+        ),
+    ];
+    let mut eps = Vec::new();
+    for i in 0..5 {
+        eps.push(timed_episode(
+            i + 1,
+            "agy-helium-xhigh",
+            "l3",
+            "landed",
+            120,
+            now - 2 * DAY_MS + i * 1_000,
+        ));
+        let mut slow = timed_episode(
+            i + 10,
+            "agy-helium-xhigh-acc2",
+            "l2",
+            "landed",
+            300,
+            now - 2 * DAY_MS + i * 1_000,
+        );
+        slow.quality_rejections = 2;
+        eps.push(slow);
+    }
+
+    let report = api_evaluation(
+        &catalog,
+        &[],
+        &eps,
+        &Prices::built_in(),
+        &FrictionSummary::default(),
+        now,
+    );
+    let mh = build_model_harness_matrix(report["model_harness_leaderboard"].as_array().unwrap());
+    let entry = mh
+        .iter()
+        .find(|m| m["model"] == "gemini-helium-xhigh")
+        .unwrap();
+    assert_eq!(entry["harness_count"], 1);
+    assert_eq!(entry["harnesses"].as_array().unwrap().len(), 1);
+    assert_eq!(entry["best_preset_id"], "agy-helium-xhigh");
+    assert_eq!(entry["comparison_note"], "");
+
+    let mut diags = Vec::new();
+    append_drift_and_harness_diagnostics(&mut diags, &[], &mh);
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d["id"] == "harness-gap:gemini-helium-xhigh")
+    );
+}
+
+#[test]
 fn production_audit_fixes_scenario_evidence_recovery_diag_and_llm_missing_fail_closed() {
     use super::super::drift_matrix::DAY_MS;
     use super::super::eval_router::build_gate_report;

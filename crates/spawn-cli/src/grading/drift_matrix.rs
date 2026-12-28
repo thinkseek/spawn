@@ -8,7 +8,9 @@ use spawn_core::grading::resource_router::{PeerTaskObservation, aggregate_peer_e
 use spawn_core::grading::{GradedPreset, PresetState, TaskDifficulty};
 
 use super::evaluator_report::push_diag;
-use super::resource_routing::observation_from_episode;
+use super::resource_routing::{
+    episode_in_preset_window, observation_from_episode, preset_window_starts,
+};
 
 pub(crate) const DAY_MS: i64 = 86_400_000;
 pub(crate) const RECENT_DAYS: i64 = 7;
@@ -28,10 +30,11 @@ pub(crate) fn detect_preset_drift(
     now_ms: i64,
 ) -> (Vec<Value>, BTreeSet<String>) {
     let (r_ts, b_ts) = (now_ms - RECENT_DAYS * DAY_MS, now_ms - 30 * DAY_MS);
+    let windows = preset_window_starts(catalog);
     let mut by_p: BTreeMap<String, Win> = BTreeMap::new();
     for ep in episodes {
         let ts = ep.closed_at_ms.unwrap_or(ep.updated_at_ms);
-        if ts < b_ts || ts > now_ms {
+        if ts < b_ts || ts > now_ms || !episode_in_preset_window(ep, &windows) {
             continue;
         }
         let Some(mut o) = observation_from_episode(ep) else {
@@ -102,6 +105,8 @@ pub(crate) fn build_model_harness_matrix(board: &[Value]) -> Vec<Value> {
                 s(r, "harness"),
             )
         });
+        let mut seen = BTreeSet::new();
+        rows.retain(|r| seen.insert(s(r, "harness")));
         let emp: Vec<&&Value> = rows
             .iter()
             .filter(|r| r["evidence_sufficient"] == true)
