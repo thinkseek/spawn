@@ -41,16 +41,6 @@ pub enum AgentQueueError {
     Store(StoreError),
 }
 
-impl AgentQueueError {
-    /// Returns the wrapped [`StoreError`] when this is a storage/privilege error.
-    pub const fn store_error(&self) -> Option<&StoreError> {
-        match self {
-            Self::Store(err) => Some(err),
-            Self::InvalidInput(_) | Self::NotFound(_) | Self::Conflict(_) => None,
-        }
-    }
-}
-
 impl fmt::Display for AgentQueueError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

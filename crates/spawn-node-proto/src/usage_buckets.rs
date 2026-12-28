@@ -3,8 +3,6 @@
 use serde::{Deserialize, Serialize};
 use spawn_core::node_proto::{Error, Limit, json};
 
-/// Signed node route for hourly usage bucket uploads.
-pub const NODE_USAGE_PATH: &str = "/node/v1/usage";
 /// Maximum hourly buckets carried in one upload.
 pub const MAX_USAGE_BUCKETS: usize = 256;
 /// One UTC hour in milliseconds.

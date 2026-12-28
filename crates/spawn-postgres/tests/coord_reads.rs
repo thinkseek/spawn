@@ -204,7 +204,10 @@ fn assert_followup_lease_and_bundle(store: &spawn_postgres::PostgresStore, m: i6
         .unwrap()
         .task;
     let c2 = store.task_contract_held(t2).unwrap().unwrap();
-    assert!(store.get_contract_by_digest(&c2.digest).unwrap().is_some());
+    assert!(matches!(
+        store.context_record(&c2.digest).unwrap(),
+        Some(ContextRecord::Contract(_))
+    ));
 
     // Chain bundle + evidence digest + fold_bundle + task_merge checkpoint baseline.
     let bundle = json!({"task": t2, "chain": [t1, t2]});
@@ -212,8 +215,20 @@ fn assert_followup_lease_and_bundle(store: &spawn_postgres::PostgresStore, m: i6
         .unwrap()
         .to_string();
     store.save_chain_bundle(t2, &ev_dig, &bundle).unwrap();
-    assert_eq!(store.get_chain_bundle(t2).unwrap().unwrap().1, bundle);
-    let (fp_dig, fp_sha) = store.get_chain_bundle_fingerprint(t2).unwrap().unwrap();
+    assert_eq!(
+        store
+            .get_chain_bundles(&[t2])
+            .unwrap()
+            .get(&t2)
+            .map(|(_, b)| b),
+        Some(&bundle)
+    );
+    let (fp_dig, fp_sha) = store
+        .get_chain_bundle_fingerprints(&[t2])
+        .unwrap()
+        .get(&t2)
+        .cloned()
+        .unwrap();
     assert_eq!(fp_dig, ev_dig);
     assert_eq!(fp_sha.len(), 64);
     assert_eq!(
@@ -222,7 +237,12 @@ fn assert_followup_lease_and_bundle(store: &spawn_postgres::PostgresStore, m: i6
     );
     let mutated = json!({"task": t2, "chain": [t1, t2], "tampered": true});
     store.save_chain_bundle(t2, &ev_dig, &mutated).unwrap();
-    let (_, fp_sha2) = store.get_chain_bundle_fingerprint(t2).unwrap().unwrap();
+    let (_, fp_sha2) = store
+        .get_chain_bundle_fingerprints(&[t2])
+        .unwrap()
+        .get(&t2)
+        .cloned()
+        .unwrap();
     assert_ne!(fp_sha, fp_sha2);
     store.save_chain_bundle(t2, &ev_dig, &bundle).unwrap();
     store.fold_bundle(m, t2, |_src| Ok(())).unwrap();

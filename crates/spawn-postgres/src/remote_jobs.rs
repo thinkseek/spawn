@@ -2216,16 +2216,6 @@ impl PostgresStore {
         Ok(outcome.get("ok").and_then(Value::as_bool).unwrap_or(false))
     }
 
-    /// Deliver `task` to a remote agent atomically.
-    pub fn task_delivered_remote(
-        &self,
-        task: i64,
-        fence: &DeliveryFence<'_>,
-        job: &RemoteJobSpec,
-    ) -> Result<bool, StoreError> {
-        self.task_delivered_remote_fenced(task, fence, job, None)
-    }
-
     /// Deliver `task` to a remote agent fenced on `returned_gen`.
     pub fn task_delivered_remote_fenced(
         &self,

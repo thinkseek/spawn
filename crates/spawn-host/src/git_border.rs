@@ -216,13 +216,6 @@ impl GitBorderAdapter {
         }
     }
 
-    /// Construct a border adapter invoking a custom `git` executable path.
-    pub fn with_program(program: impl Into<OsString>) -> Self {
-        Self {
-            git_program: program.into(),
-        }
-    }
-
     pub(crate) fn git_bare(&self, bare_dir: &Path) -> Command {
         let mut cmd = git_command(&self.git_program);
         cmd.arg("--git-dir")

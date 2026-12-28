@@ -259,7 +259,12 @@ fn live_feature_map_rows_backlog_attestations_and_runtime_probes() {
 }
 
 fn assert_multi_signer_attestations(store: &PostgresStore, commit: &str) {
-    assert_eq!(store.feature_attestation_get(9, commit).unwrap(), None);
+    assert_eq!(
+        store
+            .feature_attestation_get_for_signer(9, commit, "")
+            .unwrap(),
+        None
+    );
     assert!(
         store
             .feature_attestations_list(9, commit)
@@ -268,14 +273,17 @@ fn assert_multi_signer_attestations(store: &PostgresStore, commit: &str) {
     );
     assert_eq!(
         store
-            .feature_attestation_upsert(9, commit, "s1", "sig1")
+            .feature_attestation_upsert_for_signer(9, commit, "", "s1", "sig1")
             .unwrap(),
         1
     );
     store
-        .feature_attestation_upsert(9, commit, "s2", "sig2")
+        .feature_attestation_upsert_for_signer(9, commit, "", "s2", "sig2")
         .unwrap();
-    let att = store.feature_attestation_get(9, commit).unwrap().unwrap();
+    let att = store
+        .feature_attestation_get_for_signer(9, commit, "")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         (
             att["statement"].as_str(),
@@ -284,7 +292,12 @@ fn assert_multi_signer_attestations(store: &PostgresStore, commit: &str) {
         ),
         (Some("s2"), Some("sig2"), Some(""))
     );
-    assert_eq!(store.feature_attestation_get(10, commit).unwrap(), None);
+    assert_eq!(
+        store
+            .feature_attestation_get_for_signer(10, commit, "")
+            .unwrap(),
+        None
+    );
 
     assert_eq!(
         store

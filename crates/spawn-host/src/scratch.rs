@@ -40,26 +40,6 @@ impl Scratch {
         Self { path }
     }
 
-    /// Create an exclusive mode-`0700` scratch under `parent` without pre-removing collisions.
-    ///
-    /// # Panics
-    /// Panics if no unique directory can be created within 32 attempts.
-    pub fn new_exclusive_in(parent: &Path, prefix: &str) -> Self {
-        use std::os::unix::fs::DirBuilderExt as _;
-        for _ in 0..32 {
-            let path = next_path(parent, prefix);
-            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Self { path },
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => panic!("create the exclusive scratch {}: {e}", path.display()),
-            }
-        }
-        panic!(
-            "could not allocate a unique exclusive scratch under {}",
-            parent.display()
-        )
-    }
-
     /// Scratch directory path.
     pub fn path(&self) -> &Path {
         &self.path

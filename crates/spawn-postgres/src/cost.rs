@@ -844,32 +844,12 @@ impl PostgresStore {
         )?))
     }
 
-    /// Cost breakdown for `[since_ms, until_ms)`.
-    pub fn cost_window(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
-        self.cost_window_for_mission(since_ms, until_ms, None)
-    }
-
     /// Cost summary (`total`, `landed`, `usd_per_landing`) for `[since_ms, until_ms)`.
     pub fn cost_summary(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
         self.cost_summary_for_mission(since_ms, until_ms, None)
     }
 
-    /// Per-execution usage coverage for `[since_ms, until_ms)`.
-    pub fn cost_coverage(&self, since_ms: i64, until_ms: i64) -> Result<Value, StoreError> {
-        self.cost_coverage_for_mission(since_ms, until_ms, None)
-    }
-
-    /// Cost trend in `step_ms` buckets over `[since_ms, until_ms)`.
-    pub fn cost_trend(
-        &self,
-        since_ms: i64,
-        until_ms: i64,
-        step_ms: i64,
-    ) -> Result<Value, StoreError> {
-        self.cost_trend_for_mission(since_ms, until_ms, step_ms, None)
-    }
-
-    /// [`Self::cost_trend`] optionally filtered to `mission_id`.
+    /// Cost trend in `step_ms` buckets over `[since_ms, until_ms)`, optionally filtered to `mission_id`.
     pub fn cost_trend_for_mission(
         &self,
         since_ms: i64,
@@ -917,19 +897,6 @@ impl PostgresStore {
             counted: count("counted"),
             unplaced: count("unplaced"),
         })
-    }
-
-    /// Archive files already counted for `agent`, ordered by path.
-    pub fn cost_archive_files(&self, agent: &str) -> Result<Vec<ArchiveFile>, StoreError> {
-        self.query_map(
-            "select file, length, modified_ms from spawn_cost_archive_files where agent_id = $1 order by file",
-            &[&agent],
-            |row| ArchiveFile {
-                file: row.get(0),
-                length: row.get(1),
-                modified_ms: row.get(2),
-            },
-        )
     }
 
     /// Archive marks and execution presence for `agents` in two statements.
@@ -985,24 +952,6 @@ impl PostgresStore {
                      counted_at_ms = excluded.counted_at_ms",
             &[&agent, &files],
         )
-    }
-
-    /// Capture the current `(event_id, as_of_ms)` cost reconciliation watermark.
-    pub fn cost_watermark(&self) -> Result<CostWatermark, StoreError> {
-        let row = self.query_one(
-            "select coalesce((select max(id) from spawn_events), 0)::bigint,
-                    greatest(
-                      coalesce((select max(recorded_at_ms) from spawn_cost_messages), 0),
-                      coalesce((select max(ingested_at_ms) from spawn_cost_bills), 0),
-                      coalesce((select max(ingested_at_ms) from spawn_cost_fx_rates), 0),
-                      (extract(epoch from clock_timestamp()) * 1000)::bigint
-                    )::bigint",
-            &[],
-        )?;
-        Ok(CostWatermark {
-            event_id: row.get(0),
-            as_of_ms: row.get(1),
-        })
     }
 
     /// Read-only `REPEATABLE READ` bill-reconciliation and attestation view over `[since_ms, until_ms)`.

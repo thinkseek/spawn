@@ -1,16 +1,12 @@
 //! Read-only zero-knowledge HTTP handlers for `/api/raw-sessions` and
 //! `/api/raw-sessions/segments/<id>/ciphertext` (metadata + verbatim `SRW1` ciphertext only).
 
-use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
-use spawn_node_proto::codec::{EMPTY_SHA256, sha256_hex};
+use spawn_node_proto::codec::sha256_hex;
 use spawn_node_proto::raw_archive::{ArchiveSecretKey, SRW1_MAGIC, SRW1_SECKEY_PREFIX, open};
-use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use spawn_postgres::{
     RawSessionFilter, RawSessionSegmentRow, RawSessionSummaryFilter, RawSessionTotals,
 };
@@ -443,49 +439,19 @@ impl S3ReadConfig {
                 .map_err(|_| "failed to read S3 credentials")?,
         );
         let (ak, sk) = parse_s3_credentials(&text)?;
-        let raw_path = format!("/{}/{}", self.bucket, key);
-        let url = format!("{}{}", self.endpoint, uri_encode(&raw_path, false));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let headers = SigV4 {
-            host: &self.host,
-            region: &self.region,
-            service: "s3",
-            access_key_id: &ak,
-            secret_access_key: &sk,
-        }
-        .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
-        let mut cfg = Zeroizing::new(format!(
-            "silent\nshow-error\nfail\nconnect-timeout = 10\nmax-time = 120\nurl = \"{}\"\nheader = \"Host: {}\"\n",
-            url.replace('"', "\\\""),
-            self.host
-        ));
-        for (k, v) in headers {
-            let _ = writeln!(cfg, "header = \"{k}: {v}\"");
-        }
-        let mut child = Command::new("curl")
-            .args(["--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn curl: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(cfg.as_bytes())
-                .map_err(|e| format!("curl stdin: {e}"))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("wait curl: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "object storage fetch failed (exit {:?})",
-                out.status.code()
-            ));
-        }
-        Ok(out.stdout)
+        crate::config::s3_get_object(
+            &crate::config::S3Get {
+                endpoint: &self.endpoint,
+                host: &self.host,
+                bucket: &self.bucket,
+                region: &self.region,
+                access_key: ak.as_str(),
+                secret_key: sk.as_str(),
+            },
+            key,
+            10,
+            120,
+        )
     }
 }
 

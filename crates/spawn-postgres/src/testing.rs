@@ -154,7 +154,6 @@ pub mod common {
 
 /// Coordination-record builders for database integration tests.
 pub mod coord {
-    use postgres::Client;
     use spawn_core::coord::{
         Canonical, FileLockLease, HandoffPacket, LeaseMode, LeasePath, RepoPath, TaskContract, Text,
     };
@@ -224,16 +223,6 @@ pub mod coord {
     #[must_use]
     pub fn text<R: Canonical>(record: &R) -> String {
         String::from_utf8(record.encode().expect("encodes")).expect("UTF-8")
-    }
-
-    /// Invoke `spawn_task_contract` directly on `client`.
-    pub fn contract_on(
-        client: &mut Client,
-        contract: &TaskContract,
-    ) -> Result<i64, postgres::Error> {
-        client
-            .query_one("select spawn_task_contract($1)", &[&text(contract)])
-            .map(|row| row.get(0))
     }
 
     /// Extract `(SQLSTATE, message)` from a PostgreSQL refusal error.
@@ -316,14 +305,6 @@ impl TestSchema {
         )
         .unwrap_or_else(|error| panic!("connect and migrate in {}: {error}", self.name))
     }
-}
-
-/// Migrate `store` taking the server migration lock in `maintenance_db`.
-pub fn migrate_with_maintenance_db(
-    store: &PostgresStore,
-    maintenance_db: &str,
-) -> Result<(), spawn_core::port::StoreError> {
-    store.migrate_in(maintenance_db)
 }
 
 /// Default test [`ConnectOptions`] resolving libpq passfiles from the test environment.
@@ -632,12 +613,10 @@ fn percent_encode_userinfo(value: &str) -> String {
 
 /// `fleet_health` SQL statement exposed for query-plan tests.
 pub const FLEET_HEALTH: &str = crate::fleet::FLEET_HEALTH;
-/// `alert_messages_since` SQL statement exposed for query-plan tests.
-pub const ALERT_MESSAGES_SINCE: &str = crate::alerts::MESSAGES_SINCE;
 /// `nodes` SQL statement exposed for query-plan tests.
 pub const NODES: &str = crate::nodes::NODES;
-/// `node_members` SQL statement exposed for query-plan tests.
-pub const NODE_MEMBERS: &str = crate::nodes::MEMBERS;
+/// `scorecard_facts` incremental SQL statement exposed for query-plan tests.
+pub const SCORECARD_FACTS_SINCE: &str = crate::scorecard::FACTS_SINCE;
 
 #[cfg(test)]
 mod tests {

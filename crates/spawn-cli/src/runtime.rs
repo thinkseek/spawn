@@ -17,6 +17,7 @@ use crate::Flags;
 use crate::config::{
     WorkspaceSettings, env_or, env_value, open_store, required_env, spawn_program, workspace_root,
 };
+use crate::config_file::clean_abs_dir;
 use crate::{context, sources, supervise};
 
 pub(crate) struct Runtime {
@@ -943,18 +944,6 @@ pub(crate) enum ClaudeConfigResolution {
     DefaultManaged(String),
     InheritedEnv(String),
     InheritHost,
-}
-
-fn clean_abs_dir(raw: &str) -> Option<String> {
-    let t = raw.trim();
-    t.starts_with('/').then(|| {
-        let c = t.trim_end_matches('/');
-        if c.is_empty() {
-            "/".to_string()
-        } else {
-            c.to_string()
-        }
-    })
 }
 
 pub(crate) fn resolve_claude_config(

@@ -466,7 +466,12 @@ fn contracted_land_enforces_verify_chain_before_advancing_main() {
         super::Landing::Landed
     );
     assert_eq!(h.source_main(), good_cand);
-    assert!(h.store.get_chain_bundle(good_task.id).unwrap().is_some());
+    assert!(
+        h.store
+            .get_chain_bundles(&[good_task.id])
+            .unwrap()
+            .contains_key(&good_task.id)
+    );
 }
 
 #[test]
@@ -676,7 +681,12 @@ fn gate_accepted_blocked_report_on_unleased_paths_lands_instead_of_looping() {
         cand_sha,
         "main advances to the accepted candidate"
     );
-    assert!(h.store.get_chain_bundle(task.id).unwrap().is_some());
+    assert!(
+        h.store
+            .get_chain_bundles(&[task.id])
+            .unwrap()
+            .contains_key(&task.id)
+    );
 
     // The landing event folded the task out of `landing`. The gated projection
     // the integrator polls must show no landing head and no task still in

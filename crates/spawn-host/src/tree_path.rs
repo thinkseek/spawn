@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fmt;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// A `/`-separated tree-relative byte path.
@@ -36,13 +36,6 @@ impl TreePath {
     /// UTF-8 view when valid.
     pub fn as_str(&self) -> Option<&str> {
         std::str::from_utf8(&self.0).ok()
-    }
-
-    /// Build a `:(<magic>)<bytes>` git pathspec.
-    pub fn pathspec(&self, magic: &str) -> OsString {
-        let mut spec = format!(":({magic})").into_bytes();
-        spec.extend_from_slice(&self.0);
-        OsString::from_vec(spec)
     }
 
     /// Path components split on `/`.

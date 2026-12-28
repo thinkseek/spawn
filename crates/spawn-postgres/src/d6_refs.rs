@@ -493,16 +493,6 @@ impl PostgresStore {
         Ok(extra)
     }
 
-    /// List `spawn_ref_log` entries strictly after `after_seq`.
-    pub fn list_ref_log_after(&self, after_seq: i64) -> Result<Vec<RefLogRow>, StoreError> {
-        self.query_vec(
-            "select seq, project, name, kind, old_snapshot, new_snapshot, reason, at_ms \
-               from spawn_ref_log where seq > $1 order by seq",
-            &[&after_seq],
-            ref_log_row,
-        )
-    }
-
     /// List up to `limit` newest `spawn_ref_log` entries for one `project`, newest first.
     pub fn list_ref_log_for_project(
         &self,
@@ -533,14 +523,6 @@ impl PostgresStore {
             self.query_scalar("select coalesce(max(seq), 0) from spawn_ref_log", &[])?;
         u64::try_from(latest)
             .map_err(|_| StoreError::Backend(format!("negative spawn_ref_log seq: {latest}")))
-    }
-
-    /// Mark unreferenced `live` snapshots as `collected`.
-    pub fn mark_snapshots_collected(&self, ids: &[String]) -> Result<i32, StoreError> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        self.query_scalar("select spawn_snapshot_mark_collected($1)", &[&ids])
     }
 
     /// Live PostgreSQL cluster, database OID, and active schema identity for GC fencing.

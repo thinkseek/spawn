@@ -230,12 +230,14 @@ fn assert_d6_reachability_gc_and_retire(
         2
     );
     assert_eq!(store.list_d6_projects().unwrap(), vec!["proj-a"]);
-    assert_eq!(
-        store
-            .mark_snapshots_collected(&[s2.clone(), s3.clone()])
-            .unwrap(),
-        1
-    );
+    let marked: i32 = admin(schema)
+        .query_one(
+            "select spawn_snapshot_mark_collected($1)",
+            &[&vec![s2.clone(), s3.clone()]],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(marked, 1);
     assert_eq!(
         (
             store.get_snapshot(&s2).unwrap().unwrap().state,
@@ -247,12 +249,7 @@ fn assert_d6_reachability_gc_and_retire(
     let seq0 = store.latest_ref_log_seq().unwrap();
     assert_eq!(store.retire_project_refs("proj-a", "rollback").unwrap(), 2);
     assert!(store.list_refs(Some("proj-a")).unwrap().is_empty());
-    assert!(
-        !store
-            .list_ref_log_after(i64::try_from(seq0).unwrap())
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store.latest_ref_log_seq().unwrap() > seq0);
     assert!(store.database_identity().unwrap().db_oid > 0);
     assert!(
         as_login(schema, "spawn_reader")

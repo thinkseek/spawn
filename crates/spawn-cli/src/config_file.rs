@@ -2630,7 +2630,8 @@ fn probe_single_endpoint(
     )
 }
 
-fn clean_abs_dir(raw: &str) -> Option<String> {
+/// Trimmed absolute directory path without trailing slashes, or `None` when relative.
+pub(crate) fn clean_abs_dir(raw: &str) -> Option<String> {
     let t = raw.trim();
     t.starts_with('/').then(|| {
         let c = t.trim_end_matches('/');

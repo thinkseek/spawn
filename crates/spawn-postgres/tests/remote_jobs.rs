@@ -5,7 +5,6 @@
 //! reboot regression contracts.
 
 mod common;
-
 use std::collections::BTreeMap;
 
 use common::{admin, store};
@@ -435,7 +434,9 @@ fn remote_jobs_return_locks_checkpoints_and_recovery_chain_contract() {
         agent_id: &w_agent,
         session_id: &w_sess,
     };
-    assert!(store.task_delivered_remote(task, &fence, &job).unwrap());
+    let built = spawn_postgres::RemoteDeliveryFence::default();
+    let ok = store.task_delivered_remote_as_built(task, &fence, &job, &built);
+    assert!(ok.unwrap());
     assert_eq!(idle_grants(&store, &n1, 1), [("agent-rec-01".into(), 1)]);
 
     assert_checkpoint_validation_and_idempotency(&store, &n1);

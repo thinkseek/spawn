@@ -300,14 +300,6 @@ fn assert_roundtrip_and_atomicity(store: &PostgresStore) {
         .map(|c| c.id)
         .collect();
     assert_eq!(by_path, [id, rev2]);
-    assert_eq!(store.prov_changes_for_agent("agent_a").unwrap().len(), 2);
-    assert_eq!(
-        store
-            .prov_changes_for_execution("exec-agent_a")
-            .unwrap()
-            .len(),
-        2
-    );
 
     let mut bad_orig = entry("src/d.rs", "bd");
     bad_orig.origin = Some(id + 999);

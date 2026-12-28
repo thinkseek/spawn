@@ -52,7 +52,13 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
     let bytes = stmt.encode().unwrap();
     let sig = key.sign_b64u(&bytes);
     store
-        .feature_attestation_upsert(mission_id, head, &String::from_utf8(bytes).unwrap(), &sig)
+        .feature_attestation_upsert_for_signer(
+            mission_id,
+            head,
+            "",
+            &String::from_utf8(bytes).unwrap(),
+            &sig,
+        )
         .unwrap();
 
     let mission_v = json!({"id": mission_id, "baseline": null, "tasks": []});
@@ -91,7 +97,7 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
     );
 
     store
-        .feature_attestation_upsert(mission_id, head, "{}", "bad-sig")
+        .feature_attestation_upsert_for_signer(mission_id, head, "", "{}", "bad-sig")
         .unwrap();
     let ctx_bad = verify_mission_tasks_crypto(&store, &mission_v, None, Some(&anchor), &env);
     let mut bad_rows = vec![

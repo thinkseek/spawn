@@ -592,12 +592,6 @@ impl PostgresStore {
         self.query_json(DISPATCH_FACTS, &[&spawn_core::bridge::MAY_HAVE_TYPED])
     }
 
-    /// The plan the dispatcher's facts read, as `EXPLAIN (FORMAT JSON)` gives
-    pub fn dispatch_facts_plan(&self) -> Result<Value, StoreError> {
-        let sql = format!("explain (format json, costs off) {DISPATCH_FACTS}");
-        self.query_json(&sql, &[&spawn_core::bridge::MAY_HAVE_TYPED])
-    }
-
     /// Every session with its judgement, task and activity, supervisor first.
     pub fn fleet_board(&self) -> Result<Value, StoreError> {
         self.query_json(FLEET_BOARD, &[])

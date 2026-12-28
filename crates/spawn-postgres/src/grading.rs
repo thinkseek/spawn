@@ -232,10 +232,6 @@ impl PostgresStore {
         pub fn grading_record(&self, record: &Value) -> Result<i64, StoreError> {
             query_scalar("select spawn_grading_record($1)", &crate::control_mask::masked(record))
         }
-        /// Rebuild `grading_presets` from its log (`spawn_grading_refold`).
-        pub fn grading_refold(&self) -> Result<(), StoreError> {
-            exec_void("select spawn_grading_refold()")
-        }
         /// Set or clear a preset cooldown (`spawn_grading_cool`).
         pub fn grading_cool(&self, preset: &str, until_ms: Option<i64>, reason: &str) -> Result<i64, StoreError> {
             query_scalar("select spawn_grading_cool($1, $2, $3)", &preset, &until_ms, &crate::missions::masked(reason))

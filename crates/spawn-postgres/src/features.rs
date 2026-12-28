@@ -145,15 +145,6 @@ impl PostgresStore {
                 &mission, &commit
             )
         }
-        /// Fetch `mission`'s signed baseline at `commit` (legacy single-row helper).
-        pub fn feature_attestation_get(&self, mission: i64, commit: &str) -> Result<Option<Value>, StoreError> {
-            query_opt_json(
-                "select jsonb_build_object('statement', statement, 'signature', signature, 'at_ms', at_ms, 'signer', signer) \
-                   from mission_feature_attestations where mission_id = $1 and commit = $2 \
-                  order by signer asc, at_ms desc limit 1",
-                &mission, &commit
-            )
-        }
         /// Commits with baseline attestations across `missions`.
         pub fn feature_attestation_commits(&self, missions: &[i64]) -> Result<BTreeSet<String>, StoreError> {
             query_decoded(
@@ -220,17 +211,6 @@ impl PostgresStore {
                 &mission, &commit, &task, &attempts
             )
         }
-    }
-
-    /// Upsert `mission`'s signed baseline `statement` at `commit` under the legacy `""` signer.
-    pub fn feature_attestation_upsert(
-        &self,
-        mission: i64,
-        commit: &str,
-        statement: &str,
-        signature: &str,
-    ) -> Result<u64, StoreError> {
-        self.feature_attestation_upsert_for_signer(mission, commit, "", statement, signature)
     }
 
     /// Store one mission's feature-map snapshot (`FEATURE_MAP_UPSERT`).

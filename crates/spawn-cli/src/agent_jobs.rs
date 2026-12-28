@@ -2435,23 +2435,13 @@ fn check_remote_branch(
             if matches!(error, crate::push::Unanswered::TimedOut(_)) {
                 return Err(unread());
             }
-            let listed = crate::push::git_bounded(
-                &[
-                    "--git-dir",
-                    &path,
-                    "ls-remote",
-                    "--heads",
-                    "--",
-                    source.as_str(),
-                    &branch,
-                ],
+            let found = crate::sources::remote_branch_listed(
+                &path,
+                source.as_str(),
+                &branch,
                 left().map_err(|why| format!("{}; {why}", unread()))?,
             )
             .map_err(|listing| format!("{}; {listing}", unread()))?;
-            let found = listed
-                .lines()
-                .filter_map(|l| l.split_once('\t'))
-                .any(|(_, n)| n.trim_end() == branch);
             return if found {
                 Err(unread())
             } else {

@@ -1170,8 +1170,10 @@ fn warm_proof_cache_invalidates_on_pg_bundle_tampering() {
 
     let (c1_dig, c1_orig) = fix
         .store
-        .get_chain_bundle(fix.c1)
+        .get_chain_bundles(&[fix.c1])
         .expect("get c1")
+        .get(&fix.c1)
+        .cloned()
         .expect("c1 bundle");
     let mut c1_tampered = c1_orig.clone();
     c1_tampered["links"][0]["attestation"]["signature"] = json!("A".repeat(86));
@@ -1312,7 +1314,7 @@ fn a_signed_baseline_reanchors_the_landed_chain_past_older_gaps() {
     let text = String::from_utf8(statement.encode().expect("encode")).expect("utf8");
     let signature = crate::coord_cli::test_ed25519_sign_b64u(&[35; 32], text.as_bytes());
     fix.store
-        .feature_attestation_upsert(fix.mission_id, &m0, &text, &signature)
+        .feature_attestation_upsert_for_signer(fix.mission_id, &m0, "", &text, &signature)
         .expect("store baseline");
 
     let t0 = json!({"id": 9_001, "state": "landed", "landed_seq": 1,
@@ -1402,7 +1404,7 @@ fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_u
         let text = String::from_utf8(stmt.encode().expect("encode")).expect("utf8");
         let sig = crate::coord_cli::test_ed25519_sign_b64u(&[36; 32], text.as_bytes());
         fix.store
-            .feature_attestation_upsert(fix.mission_id, commit, &text, &sig)
+            .feature_attestation_upsert_for_signer(fix.mission_id, commit, "", &text, &sig)
             .expect("store baseline");
     };
     store_bl(&m0, &["leaf-a", "leaf-b", "leaf-c"]);
