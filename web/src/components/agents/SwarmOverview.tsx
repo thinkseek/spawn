@@ -694,9 +694,11 @@ export function deriveActiveSwarm(
     const external = t.origin.kind === "external";
     const source = t.labels?.["spawn.source"];
     const engine = formatEngineLabel(t.agent) || tr(locale, "设备代理", "Host agent");
-    const displayName = external
+    const rawDisplayName = external
       ? t.title?.trim() || engine
       : labelAgentId ? shortAgentId(labelAgentId) : row.title;
+    const displayName =
+      source === "t3_code" ? rawDisplayName.replace(/^T3 Code\s*·\s*/i, "").trim() || rawDisplayName : rawDisplayName;
     const activity = t.current_activity?.trim() || t.telemetry?.active_command?.trim() ||
       (external ? "" : t.title?.trim()) || "";
     const screenPreview = pickPreviewLines(t.screen_preview);

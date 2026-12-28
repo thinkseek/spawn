@@ -34,8 +34,10 @@ or a request for a decision is BLOCKED, not WAITING. An agent stopped by an \
 API, quota, rate-limit, or auth error (e.g. API Error, 429, 503, quota usage \
 limit, rate limit) or stuck on an interactive CLI prompt (e.g. Update \
 available / enter continue · esc skip, Syntax theme: / onboarding picker, \
-trust or permission dialog) is BLOCKED, not WAITING. An agent whose task is \
-done and that says so is COMPLETED.";
+trust or permission dialog) is BLOCKED, not WAITING. Passive non-blocking \
+status toasts above an idle ready prompt (e.g. 'Update installed · restart to \
+apply') are NOT blocking modals and must NOT be classified as BLOCKED. An \
+agent whose task is done and that says so is COMPLETED.";
 const NEEDS_HUMAN_INSTRUCTIONS: &str = "Does this agent need a human to answer, decide, \
 approve or fix something before it can continue its task?";
 
@@ -46,7 +48,7 @@ fn description(state: SemanticState) -> &'static str {
             "the agent stopped cleanly at a ready prompt and waits for the next task"
         }
         SemanticState::Blocked => {
-            "the agent is blocked on a permission dialog, human question, API/quota/auth error (429, 503, quota limit), or interactive CLI modal (update prompt, theme/onboarding picker)"
+            "the agent is blocked on a permission dialog, human question, API/quota/auth error (429, 503, quota limit), or interactive CLI modal (update prompt, theme/onboarding picker); excludes passive 'Update installed · restart to apply' toasts"
         }
         SemanticState::Completed => "the task reached a terminal state",
         SemanticState::Unknown => "the evidence is not enough to decide",
@@ -895,5 +897,34 @@ fn probe_http_over_stream<S: Read + Write>(
             Some(format!("endpoint returned HTTP {c}")),
         )),
         None => Err("endpoint closed or returned an invalid HTTP status line".into()),
+    }
+}
+
+#[cfg(test)]
+mod passive_toast_tests {
+    use super::{INSTRUCTIONS, build_request, description};
+    use spawn_core::observation::SemanticState;
+    use spawn_core::observe::{ExecutionPhase, JudgeInput};
+    use spawn_core::screen::ScreenState;
+
+    #[test]
+    fn prompt_excludes_passive_update_installed_toast_from_blocked() {
+        assert!(INSTRUCTIONS.contains("Update installed"));
+        assert!(description(SemanticState::Blocked).contains("Update installed"));
+        let input = JudgeInput {
+            session_id: "session_resident_ops".into(),
+            ambiguity: Some(spawn_core::observation::Ambiguity::TurnStoppedIdle),
+            screen: Some(ScreenState::Ready),
+            turn: Some(spawn_core::observe::TurnFact::Stopped),
+            phase: ExecutionPhase::Running,
+            quiet_ms: Some(1000),
+            progress_ms: Some(1000),
+            engine: Some("claude".into()),
+            perpetual: true,
+            ..JudgeInput::default()
+        };
+        let req = build_request(&input);
+        assert!(req.contains("\"perpetual\":true"));
+        assert!(req.contains("NOT blocking modals"));
     }
 }

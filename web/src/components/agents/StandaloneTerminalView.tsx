@@ -14,7 +14,7 @@ import {
   terminalMachine,
   type AttachConnectionState,
 } from "../../agentAttach.ts";
-import { parseT3Projection } from "../../agent-runtime/validators.ts";
+import { deriveT3StatusState, parseT3Projection } from "../../agent-runtime/validators.ts";
 import {
   validateTerminalAddress,
   visibleAgentsForRole,
@@ -55,7 +55,7 @@ import {
   terminalStatusPill,
 } from "./agentConsoleHelpers";
 import { QuickKeyBar } from "./QuickKeyBar";
-import { T3PendingRequestsBar, T3TimelineView } from "./T3ThreadPanel";
+import { T3PendingRequestsBar, T3TimelineView, isOptimisticPending, localizeT3Mode } from "./T3ThreadPanel";
 import {
   AgentObserveViewportLayer,
   INITIAL_CONNECTING_STATE,
@@ -80,7 +80,7 @@ const STREAM_LABELS: Record<AttachConnectionState["kind"], [string, string]> = {
 
 const CHAT_BTN = cx(
   "inline-flex h-7 items-center gap-1.5 rounded-md border border-surface-border bg-surface px-2",
-  "text-caption leading-none whitespace-nowrap text-foreground transition-colors hover:bg-surface-hover pointer-coarse:h-10",
+  "text-caption leading-none whitespace-nowrap text-foreground transition-colors hover:bg-surface-hover max-sm:h-11 max-sm:min-w-[44px] max-sm:justify-center pointer-coarse:h-11",
   FOCUS_RING,
 );
 
@@ -99,7 +99,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const [composerText, setComposerText] = useState("");
   const [composerBusy, setComposerBusy] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
-  const [optimisticMessage, setOptimisticMessage] = useState<string | null>(null);
+  const [optimisticMessage, setOptimisticMessage] = useState<{ text: string; sentAtMs: number } | null>(null);
   const [showRawT3, setShowRawT3] = useState(false);
 
   const activeAddress = useMemo(
@@ -112,11 +112,18 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const containerWidthPx = useElementWidth(viewportContainerRef, 28);
 
+  const selectedSummary = useMemo(
+    () => terminals.find((e) => e.address === activeAddress) ?? null,
+    [terminals, activeAddress],
+  );
+  const isT3Summary = isT3CodeTerminal(selectedSummary);
+  const [t3PollMs, setT3PollMs] = useState(SNAPSHOT_POLL_MS);
+
   const snap = useTerminalSnapshot({
     address: activeAddress,
     role,
     serverReadOnlyRefused: false,
-    pollMs: attachState.kind === "live" ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS,
+    pollMs: isT3Summary && !showRawT3 ? t3PollMs : attachState.kind === "live" ? SNAPSHOT_POLL_LIVE_MS : SNAPSHOT_POLL_MS,
     refreshSeq,
     selectionEpochRef,
   });
@@ -157,10 +164,6 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   );
 
   const { activeSnapshot: snapshot, parsedStyledLines: styledLines, capabilities } = snap;
-  const selectedSummary = useMemo(
-    () => terminals.find((e) => e.address === activeAddress) ?? null,
-    [terminals, activeAddress],
-  );
   const machine = activeAddress
     ? (selectedSummary?.machine?.trim() || terminalMachine(activeAddress) || "orb")
     : null;
@@ -187,8 +190,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     }
     return stripTerminalMachine(activeAddress, machine);
   }, [activeAddress, selectedSummary, machine, locale, t]);
-  const statusPill = selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
-  const isT3Carrier = isT3CodeTerminal(selectedSummary) || Boolean(snapshot?.t3_json);
+  const isT3Carrier = isT3Summary || Boolean(snapshot?.t3_json);
   const observeOnlyCarrier =
     isObserveOnlyTerminal(selectedSummary) ||
     (!isT3Carrier && /(^|\/)proc-/.test(activeAddress ?? ""));
@@ -197,6 +199,25 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     () => (isT3Carrier ? parseT3Projection(snapshot?.t3_json) : null),
     [isT3Carrier, snapshot?.t3_json],
   );
+  const t3State = useMemo(
+    () => (isT3Carrier ? deriveT3StatusState(t3Projection, selectedSummary?.agent_status, snapshot?.agent_status) : null),
+    [isT3Carrier, t3Projection, selectedSummary?.agent_status, snapshot?.agent_status],
+  );
+  const statusPill = useMemo(() => {
+    if (isT3Carrier && t3State && !capabilities.terminalExited) {
+      if (t3State.kind === "waiting_input") {
+        return { label: t("等待输入", "Needs input"), tone: "warning" as const, live: false, detail: null };
+      }
+      if (t3State.kind === "working") {
+        return { label: t("运行中", "Working"), tone: "info" as const, live: true, detail: null };
+      }
+      if (t3State.kind === "failed") {
+        return { label: t("执行失败", "Failed"), tone: "danger" as const, live: false, detail: null };
+      }
+      return { label: t("空闲", "Idle"), tone: "success" as const, live: false, detail: null };
+    }
+    return selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
+  }, [isT3Carrier, t3State, capabilities.terminalExited, selectedSummary, locale, t]);
   const showStructuredT3 = isT3Carrier && t3Projection !== null && !showRawT3;
   const t3ChatMode =
     isT3Carrier &&
@@ -207,9 +228,13 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   useXtermPreload(!t3ChatMode);
 
   useEffect(() => {
+    const nextPoll = t3State?.kind === "working" ? 1_200 : 3_000;
+    setT3PollMs((prev) => (prev === nextPoll ? prev : nextPoll));
+  }, [t3State?.kind]);
+
+  useEffect(() => {
     if (!optimisticMessage || !t3Projection) return;
-    const target = optimisticMessage.trim();
-    if (t3Projection.messages.some((m) => m.role === "user" && m.text.trim() === target)) {
+    if (isOptimisticPending(optimisticMessage, t3Projection.messages) === null) {
       setOptimisticMessage(null);
     }
   }, [optimisticMessage, t3Projection]);
@@ -232,11 +257,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     attachState.kind === "live" &&
     attachState.mode !== "observe";
   const effectiveTitle = t3Projection?.title || titleLabel;
-  const t3Running =
-    t3Projection?.status === "working" ||
-    t3Projection?.status === "running" ||
-    Boolean(t3Projection?.messages.some((m) => m.streaming)) ||
-    selectedSummary?.agent_status === "working";
+  const t3Running = t3State?.kind === "working";
   const showStopButton = t3Running && !composerText.trim();
   const handleT3Respond = useCallback(
     async (payload: {
@@ -261,7 +282,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     if (!activeAddress || !text || composerBusy) return;
     setComposerBusy(true);
     setComposerError(null);
-    setOptimisticMessage(text);
+    setOptimisticMessage({ text, sentAtMs: Date.now() });
     setComposerText("");
     const res = await postAgentSendText(activeAddress, text).catch((err) => ({
       ok: false as const,
@@ -326,13 +347,13 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     (attachState.kind !== "fallback" || attachState.canRetry);
 
   const headerBtnClass = t3ChatMode ? CHAT_BTN : DARK_BTN;
-  const modeChip = t3Projection?.interaction_mode || t3Projection?.runtime_mode;
+  const modeChip = localizeT3Mode(t3Projection?.interaction_mode || t3Projection?.runtime_mode, locale);
 
   const content = (
     <>
       <header
         className={cx(
-          "flex h-11 shrink-0 items-center gap-2 border-b px-3 sm:px-4",
+          "flex min-h-11 shrink-0 items-center gap-2 border-b px-3 sm:px-4",
           t3ChatMode ? "border-surface-border bg-surface/90" : "border-white/10 bg-black/25",
         )}
       >
@@ -548,6 +569,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                 projection={t3Projection}
                 locale={locale}
                 optimisticMessage={optimisticMessage}
+                showMetaBar={false}
               />
             ) : t3ChatMode && snapshot === null ? (
               <div className="absolute inset-0 overflow-y-auto px-3 py-6 sm:px-6">
@@ -632,12 +654,12 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                     rows={1}
                     disabled={composerBusy}
                     placeholder={t(
-                      "向 T3 Code 发送消息…（Enter 发送，Shift+Enter 换行）",
-                      "Message T3 Code… (Enter to send, Shift+Enter for newline)",
+                      "向 T3 Code 发送消息…",
+                      "Message T3 Code…",
                     )}
                     aria-label={t("发送给 T3 Code 线程", "Message T3 Code thread")}
                     className={cx(
-                      "max-h-40 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1 text-label text-foreground placeholder:text-faint-foreground focus:outline-none",
+                      "max-h-40 min-h-9 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent py-1.5 text-label leading-6 text-foreground placeholder:truncate placeholder:text-faint-foreground focus:outline-none",
                     )}
                   />
                   {showStopButton ? (
@@ -649,7 +671,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                       title={t("停止当前运行", "Stop running turn")}
                       aria-label={t("停止", "Stop")}
                       className={cx(
-                        "inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-destructive/40 bg-fail-tint text-destructive transition-opacity hover:opacity-90 disabled:opacity-40 pointer-coarse:size-10",
+                        "inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-destructive/40 bg-fail-tint text-destructive transition-opacity hover:opacity-90 disabled:opacity-40 max-sm:size-11 pointer-coarse:size-11",
                         FOCUS_RING,
                       )}
                     >
@@ -663,7 +685,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                       title={t("发送消息", "Send message")}
                       aria-label={t("发送", "Send")}
                       className={cx(
-                        "inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-35 pointer-coarse:size-10",
+                        "inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-35 max-sm:size-11 pointer-coarse:size-11",
                         FOCUS_RING,
                       )}
                     >

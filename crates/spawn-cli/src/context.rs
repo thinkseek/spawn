@@ -28,6 +28,12 @@ impl HostContext {
     }
 }
 
+pub(crate) fn is_perpetual_session(session: &str) -> bool {
+    session == crate::supervise::SUPERVISOR_SESSION
+        || session.starts_with("session_resident_")
+        || session.starts_with("session_guardian_")
+}
+
 impl ObservationContext for HostContext {
     fn shown(&self, session: &SessionId) -> Result<Shown, StoreError> {
         let latest = self.store.session_latest(session)?;
@@ -65,7 +71,7 @@ impl ObservationContext for HostContext {
     }
 
     fn perpetual(&self, session: &SessionId) -> bool {
-        session.as_str() == crate::supervise::SUPERVISOR_SESSION
+        is_perpetual_session(session.as_str())
     }
 }
 
@@ -220,5 +226,18 @@ mod tests {
         assert_eq!(observer.tick().unwrap(), 1);
         assert_eq!(*judge.0.lock().unwrap(), vec![Some("the task".to_string())]);
         assert_eq!(written(), 1);
+    }
+
+    #[test]
+    fn perpetual_covers_supervisor_residents_and_guardians() {
+        for s in [
+            "session_supervisor",
+            "session_resident_ops",
+            "session_resident_acme_core",
+            "session_guardian_desktop",
+        ] {
+            assert!(super::is_perpetual_session(s), "{s} should be perpetual");
+        }
+        assert!(!super::is_perpetual_session("session_worker_42"));
     }
 }

@@ -15,8 +15,8 @@ use crate::message::markers;
 use crate::redact::redact;
 use crate::screen::{
     AGY_TRUST_KEYS, ScreenReading, ScreenState, agy_unknown_model, claude_trust_answer,
-    drop_agy_account_lines, holds_email, is_agy_trust_dialog, read_agy_screen, read_claude_screen,
-    strip_ansi, tail_lines,
+    drop_agy_account_lines, drop_claude_passive_toasts, holds_email, is_agy_trust_dialog,
+    read_agy_screen, read_claude_screen, strip_ansi, tail_lines,
 };
 
 /// The engine a record or a command that names none runs, and the one an
@@ -963,7 +963,7 @@ pub const CLAUDE_SPEC: DriverSpec = DriverSpec {
         startup_dialog: Some(StartupDialogRule {
             answer: claude_trust_answer,
         }),
-        excerpt_mask: None,
+        excerpt_mask: Some(drop_claude_passive_toasts),
         start_refusal: StartRefusalRule::None,
         dialog_rules: CLAUDE_DIALOG_RULES,
         hard_block_rules: &[],
