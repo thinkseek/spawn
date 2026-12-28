@@ -554,3 +554,98 @@ fn failing_urgent_blocked_nodes_do_not_starve_changed_nodes() {
     assert!(seen.contains(&"session_guardian_c1".into()));
     assert!(seen.contains(&"session_guardian_u3".into()));
 }
+
+#[test]
+fn slow_timeout_urgent_blocked_node_does_not_starve_changed_nodes() {
+    struct SlowUrgentJudge(Arc<Mutex<Vec<(String, Duration)>>>);
+    impl StateJudge for SlowUrgentJudge {
+        fn name(&self) -> &'static str {
+            "jev"
+        }
+        fn judge(&self, _input: &JudgeInput) -> Result<Judgement, JudgeError> {
+            Err(JudgeError::Unavailable("timeout".into()))
+        }
+        fn judge_within(
+            &self,
+            input: &JudgeInput,
+            timeout: Duration,
+        ) -> Result<Judgement, JudgeError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((input.session_id.clone(), timeout));
+            if input.session_id == "session_guardian_u0" {
+                std::thread::sleep(timeout);
+                Err(JudgeError::Unavailable("timeout".into()))
+            } else {
+                Ok(Judgement {
+                    state: SemanticState::Waiting,
+                    confidence: Confidence::new(0.9).unwrap(),
+                    probabilities: None,
+                    needs_human: None,
+                })
+            }
+        }
+    }
+
+    let now = 1_800_000_000_000;
+    let budget = Duration::from_millis(200);
+    let log = MemLog::default();
+    let calls: Arc<Mutex<Vec<(String, Duration)>>> = Arc::default();
+    let judge = SlowUrgentJudge(Arc::clone(&calls));
+    let mut gj = GuardianJudge::default();
+
+    let u0 = node_preview("u0", now, "idle", Some(&["API Error: 429"]));
+    let fp = match classify_node(&u0, now) {
+        NodeSample::Judge(s) => format!("{:016x}", s.fingerprint),
+        _ => panic!("expected Judge"),
+    };
+    let mut obs = Observation::basic(
+        SemanticState::Blocked,
+        None,
+        SessionSeq(1),
+        Confidence::new(0.9).unwrap(),
+        "jev",
+    );
+    obs.fingerprint = Some(fp);
+    gj.hydrate_states(&[SessionState {
+        session_id: SessionId::new("session_guardian_u0").unwrap(),
+        agent_id: AgentId::new("agent_guardian_u0").unwrap(),
+        observation: obs,
+        session_seq: SessionSeq(1),
+        event_id: GlobalPosition(1),
+        recorded_at: Timestamp(now - 4 * 60_000),
+    }]);
+
+    let nodes_t1 = vec![
+        u0.clone(),
+        node_preview("c0", now, "idle", Some(&["fresh 0"])),
+    ];
+    assert_eq!(
+        gj.tick_nodes_with_budget(&nodes_t1, &log, &judge, now, budget)
+            .unwrap(),
+        1
+    );
+    let t1 = calls.lock().unwrap().clone();
+    assert_eq!(t1[0].0, "session_guardian_u0");
+    assert!(t1[0].1 <= budget / 2);
+    assert_eq!(t1[1].0, "session_guardian_c0");
+    assert!(t1[1].1 > Duration::ZERO);
+
+    calls.lock().unwrap().clear();
+    let nodes_t2 = vec![
+        node_preview("u0", now + 60_000, "idle", Some(&["API Error: 429"])),
+        node_preview("c0", now + 60_000, "idle", Some(&["fresh 0"])),
+        node_preview("c1", now + 60_000, "idle", Some(&["fresh 1"])),
+    ];
+    assert_eq!(
+        gj.tick_nodes_with_budget(&nodes_t2, &log, &judge, now + 60_000, budget)
+            .unwrap(),
+        1
+    );
+    let t2 = calls.lock().unwrap().clone();
+    assert_eq!(t2[0].0, "session_guardian_u0");
+    assert!(t2[0].1 <= budget / 2);
+    assert_eq!(t2[1].0, "session_guardian_c1");
+    assert!(t2[1].1 > Duration::ZERO);
+}

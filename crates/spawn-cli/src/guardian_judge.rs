@@ -102,6 +102,23 @@ impl GuardianJudge {
         judge: &dyn StateJudge,
         now_ms: i64,
     ) -> Result<usize, String> {
+        self.tick_nodes_with_budget(
+            nodes,
+            log,
+            judge,
+            now_ms,
+            Duration::from_millis(MAX_TICK_BUDGET_MS),
+        )
+    }
+
+    pub(crate) fn tick_nodes_with_budget(
+        &mut self,
+        nodes: &[NodeV1],
+        log: &dyn EventLog,
+        judge: &dyn StateJudge,
+        now_ms: i64,
+        budget: Duration,
+    ) -> Result<usize, String> {
         self.last_run_ms = now_ms;
         if nodes.is_empty() {
             return Ok(0);
@@ -142,17 +159,19 @@ impl GuardianJudge {
         };
         rotate(&mut due, self.due_cursor);
         rotate(&mut changed, self.cursor);
-        let due_cap = if changed.is_empty() {
-            MAX_JUDGES_PER_TICK
+        let (due_cap, due_budget) = if changed.is_empty() {
+            (MAX_JUDGES_PER_TICK, budget)
         } else {
-            MAX_JUDGES_PER_TICK - 1
+            (MAX_JUDGES_PER_TICK - 1, budget / 2)
         };
         let (mut next_due, mut next_chg) = (None, None);
-        for (is_due, q, cap) in [(true, due, due_cap), (false, changed, MAX_JUDGES_PER_TICK)] {
+        for (is_due, q, cap, limit) in [
+            (true, due, due_cap, due_budget),
+            (false, changed, MAX_JUDGES_PER_TICK, budget),
+        ] {
             let (mut ran, mut def, mut next) = (0usize, None, None);
             for (idx, node, s) in q {
-                let rem =
-                    Duration::from_millis(MAX_TICK_BUDGET_MS).saturating_sub(started.elapsed());
+                let rem = limit.saturating_sub(started.elapsed());
                 if ran >= cap || calls >= MAX_JUDGES_PER_TICK || rem.is_zero() {
                     def.get_or_insert(idx);
                     continue;
