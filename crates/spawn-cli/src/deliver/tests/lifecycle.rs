@@ -1056,3 +1056,96 @@ fn start_hook_recovery_revival_and_input_fencing_e2e() {
         .unwrap();
     assert!(!ws_noop.join(CONTRACT_FILE).exists());
 }
+
+#[test]
+fn unpause_failed_resume_retries_with_backoff_and_stops_when_reached() {
+    let base_key = "unpause-1-60-session_resident_core";
+    let paused_work = || Work {
+        tasks: vec![task(4, TaskState::Delivered, "resident")],
+        pauses: vec![PausedMission {
+            id: 1,
+            pause_event: None,
+            unpause_event: Some(60),
+            unpause_at_ms: Some(2_000),
+            sessions: vec![PausedWorker {
+                agent_id: "agent_resident_core".into(),
+                session_id: "session_resident_core".into(),
+                started_at_ms: Some(1_000),
+                ended_final: true,
+                resumed: false,
+            }],
+        }],
+        ..Work::default()
+    };
+    let attempt = |id, key: &str, finished, succeeded, error: Option<&str>| Sent {
+        id: Some(id),
+        key: key.into(),
+        created_at_ms: finished - 1,
+        finished_at_ms: Some(finished),
+        succeeded,
+        error: error.map(str::to_string),
+    };
+    let keys = |facts: &Facts, now: i64| -> Vec<String> {
+        crate::deliver::orders(&paused_work(), std::slice::from_ref(facts), now)
+            .into_iter()
+            .map(|o| o.key)
+            .collect()
+    };
+    let retry = |n: usize| crate::deliver::retry_wait_ms(n);
+
+    assert_eq!(
+        keys(&worker(false, false), 8_000),
+        vec![base_key.to_string()]
+    );
+
+    let mut facts = worker(false, false);
+    facts.dispatched = vec![attempt(
+        1,
+        base_key,
+        5_000,
+        Some(false),
+        Some("pane refused"),
+    )];
+    assert!(keys(&facts, 5_000 + retry(1) - 1).is_empty());
+    assert_eq!(
+        keys(&facts, 5_000 + retry(1)),
+        vec![format!("{base_key}-retry-1")]
+    );
+
+    let retry1 = format!("{base_key}-retry-1");
+    facts
+        .dispatched
+        .push(attempt(2, &retry1, 200_000, Some(false), Some("again")));
+    assert!(keys(&facts, 200_000 + retry(2) - 1).is_empty());
+    assert_eq!(
+        keys(&facts, 200_000 + retry(2)),
+        vec![format!("{base_key}-retry-2")]
+    );
+
+    let reached = [
+        attempt(3, base_key, 5_000, Some(true), None),
+        attempt(
+            4,
+            base_key,
+            5_000,
+            Some(false),
+            Some(spawn_core::bridge::MAY_HAVE_TYPED),
+        ),
+        attempt(5, base_key, 5_000, None, None),
+    ];
+    for reached in reached {
+        let mut facts = worker(false, false);
+        facts.dispatched = vec![reached];
+        assert!(keys(&facts, 10_000_000).is_empty());
+    }
+
+    let mut resumed_work = paused_work();
+    resumed_work.pauses[0].sessions[0].resumed = true;
+    let mut facts = worker(false, false);
+    facts.dispatched = vec![attempt(6, base_key, 5_000, Some(false), Some("failed"))];
+    assert!(
+        crate::deliver::orders(&resumed_work, &[facts], 10_000_000)
+            .iter()
+            .all(|o| o.session_id != "session_resident_core")
+    );
+}

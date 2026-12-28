@@ -263,7 +263,8 @@ select coalesce(jsonb_agg(jsonb_build_object(
                       select 1 from spawn_commands c
                        where c.principal = 'spawn-dispatch' and c.session_id = w.session_id
                          and c.idempotency_key = format('unpause-%s-%s-%s', p.id, p.unpause_event,
-                                                        w.session_id)))
+                                                        w.session_id)
+                         and c.succeeded is true))
                   order by w.session_id)
              from workers w
              left join lateral (

@@ -1046,7 +1046,7 @@ fn idle_reminder_text(signals: &[DrainSignal], bucket: u32, spawn: &str) -> Stri
     text
 }
 
-fn idle_drain_with(
+pub(super) fn idle_drain_with(
     supervisor: &Facts,
     signals: &[DrainSignal],
     base_ms: i64,
@@ -1067,13 +1067,12 @@ fn idle_drain_with(
         .iter()
         .filter_map(|s| {
             let rest = s.key.strip_prefix(IDLE_REMINDER_KEY_PREFIX)?;
-            let _bucket = rest.rsplit_once('-')?.1.parse::<u32>().ok()?;
+            let _count = rest.rsplit_once('-')?.1.parse::<u32>().ok()?;
             (s.created_at_ms >= anchor_ms).then_some(s.created_at_ms)
         })
         .collect();
-    let bucket = u32::try_from(history.len())
-        .unwrap_or(u32::MAX)
-        .min(IDLE_REMINDER_MAX_BUCKET);
+    let attempt = u32::try_from(history.len()).unwrap_or(u32::MAX);
+    let bucket = attempt.min(IDLE_REMINDER_MAX_BUCKET);
     let due_ms = match history.last() {
         None => anchor_ms.saturating_add(idle_reminder_delay_ms(base_ms, 0)),
         Some(&last) => last.saturating_add(idle_reminder_delay_ms(base_ms, bucket)),
@@ -1084,7 +1083,7 @@ fn idle_drain_with(
     IdleDrainReminder::Due {
         bucket,
         key: format!(
-            "{IDLE_REMINDER_KEY_PREFIX}{}-{bucket}",
+            "{IDLE_REMINDER_KEY_PREFIX}{}-{bucket}-{attempt}",
             supervisor.observation_event_id.unwrap_or(0)
         ),
         text: idle_reminder_text(signals, bucket, spawn),

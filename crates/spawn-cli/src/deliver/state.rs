@@ -983,7 +983,7 @@ pub(crate) fn unpause_key(mission: i64, unpause: i64, session: &str) -> String {
     format!("unpause-{mission}-{unpause}-{session}")
 }
 
-pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<Order> {
+pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>, now_ms: i64) -> Vec<Order> {
     let mut orders = Vec::new();
     let retired: BTreeSet<&str> = work.retired.iter().map(|(_, s)| s.as_str()).collect();
     for pause in &work.pauses {
@@ -1012,6 +1012,12 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
                 continue;
             };
             let key = unpause_key(pause.id, unpause, &worker.session_id);
+            let retry = format!("{key}-retry-");
+            let attempts: Vec<&Sent> = facts
+                .dispatched
+                .iter()
+                .filter(|s| s.key == key || s.key.starts_with(&retry))
+                .collect();
             let stopped_by_pause =
                 worker.ended_final && worker.started_at_ms.is_some_and(|s| s < unpaused_at);
             if facts.live
@@ -1019,11 +1025,23 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
                 || facts.execution_id.is_none()
                 || !stopped_by_pause
                 || worker.resumed
-                || facts.sent(&key).is_some()
                 || retired.contains(worker.session_id.as_str())
+                || attempts
+                    .iter()
+                    .any(|s| crate::dispatch::reached_with(s.succeeded, s.error.as_deref()))
             {
                 continue;
             }
+            let next_key = match attempts.last() {
+                None => key,
+                Some(last) => {
+                    let finished = last.finished_at_ms.unwrap_or(last.created_at_ms);
+                    if now_ms < finished.saturating_add(work.waits.retry_wait_ms(attempts.len())) {
+                        continue;
+                    }
+                    format!("{retry}{}", attempts.len())
+                }
+            };
             let task = work.tasks.iter().find(|t| {
                 t.session_id == worker.session_id
                     && t.state == TaskState::Delivered
@@ -1032,7 +1050,7 @@ pub(super) fn pause_orders(work: &Work, facts: &BTreeMap<&str, &Facts>) -> Vec<O
             orders.push(Order {
                 agent_id: worker.agent_id.clone(),
                 session_id: worker.session_id.clone(),
-                key,
+                key: next_key,
                 action: CommandAction::Resume {
                     prompt: Some(unpause_prompt(pause.id, task)),
                     model: task.map(|t| t.model),

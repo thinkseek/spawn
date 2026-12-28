@@ -396,6 +396,16 @@ fn cross_bind_link(
             ),
         ));
     }
+    if link.producer_model.as_ref().map(Text::as_str) != evidence.producer_model.as_deref() {
+        return Err(crypto_refuse(
+            task_id,
+            format!(
+                "persisted producer_model {:?} does not match PG {:?}",
+                link.producer_model.as_ref().map(Text::as_str),
+                evidence.producer_model.as_deref()
+            ),
+        ));
+    }
     if link.attestation != attestation_for(evidence).map_err(|e| crypto_refuse(task_id, e))? {
         return Err(crypto_refuse(
             task_id,
@@ -778,6 +788,8 @@ mod tests {
 
     use super::*;
     use crate::coord_store::keys::verify_ed25519_raw;
+
+    include!("export_chain_boundary_tests.rs");
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_seed(&[seed; 32]).expect("key")

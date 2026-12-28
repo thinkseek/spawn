@@ -1323,3 +1323,89 @@ fn legacy_empty_claim_token_row_rejects_blank_and_arbitrary_tokens() {
     assert_eq!(replay["state"], json!("admitted"));
     assert!(replay["claim_token"].is_null(), "replay={replay}");
 }
+
+#[test]
+fn mission_pause_resumed_requires_succeeded_and_fleet_retains_retry_keys() {
+    let (store, schema) = store("pause_retry_retention");
+    let mut db = admin(&schema);
+    let m: i64 = db
+        .query_one(
+            "insert into mission_missions (text, origin, state, objectives, pause_event, pause_at_ms, \
+                    pause_reason, unpause_event, unpause_at_ms, created_at_ms, updated_at_ms) \
+             values ('Paused', 'human', 'open', $1, 10, 1000, 'wait', 20, 2000, 1000, 2000) returning id",
+            &[&json!({"resident": "res1"})],
+        )
+        .unwrap()
+        .get(0);
+    db.batch_execute(
+        "insert into mission_residents (name, agent_id, session_id, charter, state, proposed_by, \
+                 approved_by, created_at_ms, updated_at_ms) \
+         values ('res1', 'agent_resident_r1', 'session_resident_r1', 'c', 'approved', 'human', \
+                 'human', 1000, 1000);
+         insert into spawn_session_state (session_id, agent_id, last_session_seq, last_event_id, \
+                 last_event_at_ms, event_count) \
+         values ('session_resident_r1', 'agent_resident_r1', 1, 1, 1000, 1), \
+                ('session_supervisor', 'agent_supervisor', 1, 1, 1000, 1);",
+    )
+    .unwrap();
+    let base_key = format!("unpause-{m}-20-session_resident_r1");
+    db.execute(
+        "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action, \
+             state, succeeded, created_at_ms, finished_at_ms) \
+         values ('spawn-dispatch', $1, 'agent_resident_r1', 'session_resident_r1', \
+                 '{\"type\":\"resume\"}'::jsonb, 'failed', false, 3000, 3500)",
+        &[&base_key],
+    )
+    .unwrap();
+    let resumed = |store: &PostgresStore| -> bool {
+        store.mission_pauses().unwrap()[0]["sessions"][0]["resumed"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!resumed(&store), "failed unpause must not mark resumed");
+    db.execute(
+        "update spawn_commands set succeeded = null where idempotency_key = $1",
+        &[&base_key],
+    )
+    .unwrap();
+    assert!(!resumed(&store), "pending unpause must not mark resumed");
+    db.execute(
+        "update spawn_commands set succeeded = true where idempotency_key = $1",
+        &[&base_key],
+    )
+    .unwrap();
+    assert!(resumed(&store), "succeeded unpause marks resumed");
+
+    let now: i64 = db.query_one("select spawn_now_ms()", &[]).unwrap().get(0);
+    let old = now - 2 * 86_400_000;
+    let retry_key = format!("{base_key}-retry-1");
+    let reminder_key = "dispatch-idle-reminder-77-6-7";
+    db.execute(
+        "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action, \
+             state, succeeded, created_at_ms, finished_at_ms) values \
+         ('spawn-dispatch', $1, 'agent_resident_r1', 'session_resident_r1', \
+          '{\"type\":\"resume\"}'::jsonb, 'failed', false, $2, $2), \
+         ('spawn-dispatch', $3, 'agent_supervisor', 'session_supervisor', \
+          '{\"type\":\"input\",\"text\":\"nudge\"}'::jsonb, 'failed', false, $2, $2)",
+        &[&retry_key, &old, &reminder_key],
+    )
+    .unwrap();
+    let facts = store.dispatch_facts().unwrap();
+    let dispatched = |session: &str| -> Vec<String> {
+        facts
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == session)
+            .unwrap()["dispatched"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["key"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let resident = dispatched("session_resident_r1");
+    assert!(resident.contains(&base_key), "{resident:?}");
+    assert!(resident.contains(&retry_key), "{resident:?}");
+    assert!(dispatched("session_supervisor").contains(&reminder_key.to_string()));
+}
