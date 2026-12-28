@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use spawn_core::coord::{
-    Acceptance, BaseRef, Canonical, ContextRef, ContractSplitRef, FileLockLease, Invariant,
-    LeaseMode, LeasePath, NonEmpty, RECORD_CAP, RepoPath, Sha256, TaskContract, Text,
+    Acceptance, BaseRef, Canonical, ContextRef, ContractSplitRef, FileLockLease, IntentSpec,
+    Invariant, LeaseMode, LeasePath, NonEmpty, RECORD_CAP, RepoPath, Sha256, TaskContract, Text,
 };
 use spawn_core::feature_coverage::{FeatureCheck, FeatureRegistry, FeatureVerificationSpec};
 use spawn_core::id::CommitId;
@@ -45,6 +45,8 @@ pub(crate) struct ContractInput {
     pub(crate) acceptance: Vec<Acceptance>,
     #[serde(default)]
     pub(crate) split_from: Option<ContractSplitRef>,
+    #[serde(default)]
+    pub(crate) intent: Option<IntentSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +124,9 @@ impl ContractInput {
         binding: Binding,
         invariants: BTreeSet<Invariant>,
     ) -> Result<TaskContract, String> {
+        if let Some(spec) = &self.intent {
+            super::intent_cmd::validate_intent_spec(spec)?;
+        }
         let acceptance = if self.acceptance.is_empty() {
             vec![Acceptance::Review {}]
         } else {
@@ -140,7 +145,7 @@ impl ContractInput {
             acceptance: NonEmpty::new(acceptance).map_err(|error| error.to_string())?,
             context: binding.context,
             split_from: self.split_from.clone(),
-            intent: None,
+            intent: self.intent.clone(),
         })
     }
 }
@@ -716,6 +721,7 @@ impl ContractFile {
                 protected: None,
                 acceptance: spec.acceptance.into_inner(),
                 split_from: None,
+                intent: None,
             },
             dir,
             feature: Some(trimmed.to_string()),
@@ -771,6 +777,9 @@ pub(crate) fn plan(
     prior: Option<&TaskContract>,
 ) -> Result<Plan, String> {
     let input = &file.input;
+    if let Some(spec) = &input.intent {
+        super::intent_cmd::validate_intent_spec(spec)?;
+    }
     let protected = input.protected_bytes(&file.dir)?;
     let mission_source = store
         .mission_source(mission)

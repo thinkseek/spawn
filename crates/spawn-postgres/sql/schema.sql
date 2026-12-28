@@ -4325,6 +4325,57 @@ begin
     return v;
 end $$;
 
+-- Canonical JSON for an optional `IntentSpec` on `TaskContract`.
+create or replace function spawn_coord_intent(p jsonb) returns text language plpgsql immutable as $$
+declare
+    v_f text[] := array['id', 'must_hold', 'must_not', 'witnesses'];
+    v_mh text; v_mn text; v_ws text := ''; v_tc text := '';
+    w jsonb; o jsonb; t jsonb; ok text; ob text; wp text; tk text; ex text;
+begin
+    if p ? 'tightness_checks' then v_f := array_append(v_f, 'tightness_checks'); end if;
+    perform spawn_coord_fields(p, 'an intent', v_f);
+    perform spawn_coord_list(p -> 'must_hold', 'an intent''s must_hold', true);
+    perform spawn_coord_list(p -> 'must_not', 'an intent''s must_not', true);
+    perform spawn_coord_list(p -> 'witnesses', 'an intent''s witnesses', true);
+    select string_agg(spawn_coord_text(e, 'an intent''s must_hold', 400), ',' order by n) into v_mh from jsonb_array_elements(p -> 'must_hold') with ordinality as x(e, n);
+    select string_agg(spawn_coord_text(e, 'an intent''s must_not', 400), ',' order by n) into v_mn from jsonb_array_elements(p -> 'must_not') with ordinality as x(e, n);
+    for w in select e from jsonb_array_elements(p -> 'witnesses') with ordinality as x(e, n) order by n loop
+        wp := w ->> 'polarity';
+        if wp not in ('positive', 'counterexample') then perform spawn_coord_refuse('a witness', 'polarity must be positive or counterexample'); end if;
+        perform spawn_coord_fields(w, 'a witness', case when w ? 'oracle' then array['polarity', 'id', 'claim', 'oracle'] else array['polarity', 'id', 'claim'] end);
+        ob := '';
+        if w ? 'oracle' then
+            o := w -> 'oracle'; ok := o ->> 'kind';
+            if ok in ('check', 'test', 'scenario') then
+                perform spawn_coord_fields(o, 'a witness oracle', array['kind', 'name']);
+                ob := format(',"oracle":{"kind":"%s","name":%s}', ok, spawn_coord_text(o -> 'name', 'a witness oracle', 200));
+            elsif ok = 'conservation' then
+                perform spawn_coord_fields(o, 'a witness oracle', array['kind', 'metric', 'max_violation']);
+                ob := format(',"oracle":{"kind":"conservation","metric":%s,"max_violation":%s}', spawn_coord_text(o -> 'metric', 'a witness oracle', 120), spawn_coord_int(o -> 'max_violation', 'a witness oracle', 0, 18446744073709551615));
+            else perform spawn_coord_refuse('a witness oracle', 'unknown oracle kind'); end if;
+        end if;
+        v_ws := v_ws || case when v_ws = '' then '' else ',' end || format('{"polarity":"%s","id":%s,"claim":%s%s}', wp, spawn_coord_text(w -> 'id', 'a witness id', 64), spawn_coord_text(w -> 'claim', 'a witness claim', 400), ob);
+    end loop;
+    if p ? 'tightness_checks' then
+        perform spawn_coord_list(p -> 'tightness_checks', 'an intent''s tightness_checks', false);
+        for t in select e from jsonb_array_elements(p -> 'tightness_checks') with ordinality as x(e, n) order by n loop
+            perform spawn_coord_fields(t, 'a tightness check', case when t ? 'surviving_exploits' then array['kind', 'author_id', 'reviewer_id', 'surviving_exploits'] else array['kind', 'author_id', 'reviewer_id'] end);
+            perform spawn_coord_fields(t -> 'kind', 'a tightness check kind', array['kind']);
+            tk := t -> 'kind' ->> 'kind';
+            if tk not in ('adversarial_spec_gaming', 'blind_round_trip') then perform spawn_coord_refuse('a tightness check', 'unknown kind'); end if;
+            ex := '';
+            if t ? 'surviving_exploits' then
+                perform spawn_coord_list(t -> 'surviving_exploits', 'surviving_exploits', false);
+                select string_agg(spawn_coord_text(e, 'a surviving exploit', 64), ',' order by n) into ex from jsonb_array_elements(t -> 'surviving_exploits') with ordinality as x(e, n);
+                if ex is not null then ex := ',"surviving_exploits":[' || ex || ']'; else ex := ''; end if;
+            end if;
+            v_tc := v_tc || case when v_tc = '' then '' else ',' end || format('{"kind":{"kind":"%s"},"author_id":%s,"reviewer_id":%s%s}', tk, spawn_coord_text(t -> 'author_id', 'author_id', 120), spawn_coord_text(t -> 'reviewer_id', 'reviewer_id', 120), ex);
+        end loop;
+        if v_tc <> '' then v_tc := ',"tightness_checks":[' || v_tc || ']'; end if;
+    end if;
+    return format('{"id":%s,"must_hold":[%s],"must_not":[%s],"witnesses":[%s]%s}', spawn_coord_text(p -> 'id', 'an intent''s id', 120), v_mh, v_mn, v_ws, v_tc);
+end $$;
+
 -- The canonical text of the contract `p` (`TaskContract`).
 create or replace function spawn_coord_canonical_contract(p jsonb) returns text language plpgsql immutable as $$
 declare
@@ -4332,12 +4383,12 @@ declare
     v_leases text;
     v_invariants text;
     v_acceptance text;
+    v_fields text[] := array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases', 'invariants', 'acceptance', 'context'];
     v_split_from text := '';
+    v_intent text := '';
 begin
     if p ? 'split_from' then
-        perform spawn_coord_fields(p, 'a contract',
-            array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases',
-                  'invariants', 'acceptance', 'context', 'split_from']);
+        v_fields := array_append(v_fields, 'split_from');
         perform spawn_coord_fields(p -> 'split_from', 'a contract''s split_from',
             array['parent_contract', 'parent_depth', 'parent_budget', 'allocated_budget']);
         v_split_from := format(
@@ -4346,11 +4397,12 @@ begin
             spawn_coord_int(p -> 'split_from' -> 'parent_depth', 'a contract''s split_from parent_depth', 0, 255),
             spawn_coord_int(p -> 'split_from' -> 'parent_budget', 'a contract''s split_from parent_budget', 0, 18446744073709551615),
             spawn_coord_int(p -> 'split_from' -> 'allocated_budget', 'a contract''s split_from allocated_budget', 0, 18446744073709551615));
-    else
-        perform spawn_coord_fields(p, 'a contract',
-            array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases',
-                  'invariants', 'acceptance', 'context']);
     end if;
+    if p ? 'intent' then
+        v_fields := array_append(v_fields, 'intent');
+        v_intent := ',"intent":' || spawn_coord_intent(p -> 'intent');
+    end if;
+    perform spawn_coord_fields(p, 'a contract', v_fields);
     perform spawn_coord_fields(p -> 'base', 'a contract''s base', array['commit', 'snapshot']);
     perform spawn_coord_fields(p -> 'context', 'a contract''s context', array['bundle', 'through_event']);
     perform spawn_coord_list(p -> 'non_goals', 'a contract''s non-goals', false);
@@ -4371,14 +4423,14 @@ begin
       into v_acceptance from jsonb_array_elements(p -> 'acceptance') with ordinality as x(e, n);
     return spawn_coord_record(format('{"task":%s,"revision":%s,"mission":%s,"source":%s,"base":{"commit":%s,"snapshot":%s},'
         '"goal":%s,"non_goals":[%s],"leases":[%s],"invariants":[%s],"acceptance":[%s],'
-        '"context":{"bundle":%s,"through_event":%s}%s}', spawn_coord_i64(p -> 'task', 'a contract''s task'),
+        '"context":{"bundle":%s,"through_event":%s}%s%s}', spawn_coord_i64(p -> 'task', 'a contract''s task'),
         spawn_coord_int(p -> 'revision', 'a contract''s revision', 0, 4294967295),
         spawn_coord_i64(p -> 'mission', 'a contract''s mission'), spawn_coord_text(p -> 'source', 'a contract''s source', 200),
         spawn_coord_commit(p -> 'base' -> 'commit', 'a contract''s base commit'),
         spawn_coord_sha(p -> 'base' -> 'snapshot', 'a contract''s base snapshot'),
         spawn_coord_text(p -> 'goal', 'a contract''s goal', 4096), v_non_goals, v_leases, v_invariants, v_acceptance,
         spawn_coord_sha(p -> 'context' -> 'bundle', 'a contract''s bundle'),
-        spawn_coord_i64(p -> 'context' -> 'through_event', 'a contract''s through_event'), v_split_from));
+        spawn_coord_i64(p -> 'context' -> 'through_event', 'a contract''s through_event'), v_split_from, v_intent));
 end $$;
 
 -- The canonical text of the decision `p` (`DecisionRecord`).
@@ -4541,7 +4593,7 @@ revoke execute on function spawn_coord_refuse(text, text), spawn_coord_fields(js
     spawn_coord_i64(jsonb, text), spawn_coord_bool(jsonb, text), spawn_coord_sha(jsonb, text),
     spawn_coord_commit(jsonb, text), spawn_coord_path(jsonb, text),
     spawn_coord_paths(jsonb, text, boolean), spawn_coord_lease(jsonb),
-    spawn_coord_invariant(jsonb), spawn_coord_acceptance(jsonb), spawn_coord_record(text),
+    spawn_coord_invariant(jsonb), spawn_coord_acceptance(jsonb), spawn_coord_intent(jsonb), spawn_coord_record(text),
     spawn_coord_canonical_contract(jsonb), spawn_coord_canonical_decision(jsonb),
     spawn_coord_blocker(jsonb), spawn_coord_blockers(jsonb, text, boolean),
     spawn_coord_outcome(jsonb), spawn_coord_fact(jsonb), spawn_coord_artifact(jsonb),
