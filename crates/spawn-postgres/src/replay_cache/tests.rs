@@ -119,3 +119,58 @@ fn in_memory_replay_matches_full_replay_cold_warm_advanced_and_reset() {
         "an empty tail saves no checkpoint"
     );
 }
+
+#[test]
+fn batched_log_stripped_replay_matches_full_stream_replay() {
+    let (store, _schema) = crate::testing::common::store("replay_batched_log");
+    let m = store
+        .mission_add("Batched", &json!(["/tmp/b.git"]), "human")
+        .unwrap();
+    let t1 = store
+        .task_assign(m, "ephemeral", "w1", "task-1", "default")
+        .unwrap();
+    let t2 = store
+        .task_assign(m, "ephemeral", "w2", "task-2", "default")
+        .unwrap();
+    let huge_log = "x".repeat(65_536);
+    let gated = json!({
+        "type": "task.gated",
+        "id": t1,
+        "verdict": "accepted",
+        "revision": 0,
+        "base": "a".repeat(40),
+        "candidate": "b".repeat(40),
+        "log": huge_log,
+    });
+    store
+        .query_scalar::<i64>("select spawn_control_record($1)", &[&gated])
+        .unwrap();
+    store.task_delivered(t2, 1).unwrap();
+    store.task_cancel(t2).unwrap();
+
+    let (records, full_meta) = store.control_record_stream(false).unwrap();
+    let expected = crate::missions::episodes_summary(
+        spawn_core::control::replay_task_episodes(&records),
+        None,
+        &full_meta,
+    );
+
+    let mut batched_state = spawn_core::control::ReplayState::default();
+    let (parsed, batched_meta) = store
+        .fold_control_record_stream_batched(false, None, 2, &mut batched_state)
+        .unwrap();
+    assert_eq!(parsed, records.len());
+    assert_eq!(batched_meta, full_meta);
+    let batched =
+        crate::missions::episodes_summary(batched_state.into_episodes(), None, &batched_meta);
+    assert_eq!(batched, expected);
+
+    assert_eq!(store.replay_episodes(None, false).unwrap(), expected);
+    let cache = super::MemoryReplayCache::new();
+    assert_eq!(
+        store
+            .replay_episodes_in_memory(None, false, &cache)
+            .unwrap(),
+        expected
+    );
+}

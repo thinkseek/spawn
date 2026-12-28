@@ -390,6 +390,7 @@ pub(super) fn shared(path: &str) -> bool {
             | "/api/features"
             | "/api/features/coverage/projects"
             | "/api/scorecard"
+            | "/api/scorecard/fleet"
             | "/api/approvals"
             | "/api/context/digest"
             | "/api/alerts"
@@ -416,7 +417,9 @@ pub(super) fn valid_for(path: &str) -> Duration {
     match path {
         "/api/home" => Duration::from_secs(15),
         "/api/fleet" | "/api/nodes" => Duration::from_secs(10),
-        "/api/cost" | "/api/scorecard" | "/api/core-lines" => Duration::from_secs(30),
+        "/api/cost" | "/api/scorecard" | "/api/scorecard/fleet" | "/api/core-lines" => {
+            Duration::from_secs(30)
+        }
         "/api/features"
         | "/api/features/coverage/projects"
         | "/api/objectives"
@@ -451,7 +454,9 @@ pub(super) fn stamp(
         ],
         "/api/objectives" => [control, mark.feature_maps_max_ms, 0, 0, 0],
         "/api/grading" => [control, anchors_ns, 0, 0, 0],
-        "/api/cost" | "/api/scorecard" | "/api/core-lines" => [control, now_ms / 30_000, 0, 0, 0],
+        "/api/cost" | "/api/scorecard" | "/api/scorecard/fleet" | "/api/core-lines" => {
+            [control, now_ms / 30_000, 0, 0, 0]
+        }
         "/api/nodes" => [control, mark.node_state_max_ms / 5_000, 0, 0, 0],
         "/api/overview" | "/api/approvals" => [control, sessions, 0, 0, 0],
         "/api/attention" => [control, sessions, mark.triage_max_ms, 0, 0],
@@ -1058,6 +1063,8 @@ mod tests {
         assert_eq!(accepted_age(None), Duration::ZERO);
         assert!(shared("/api/fleet"));
         assert!(shared("/api/home"));
+        assert!(shared("/api/scorecard/fleet"));
+        assert_eq!(valid_for("/api/scorecard/fleet"), Duration::from_secs(30));
         assert!(!shared("/api/sessions/s1/commands"));
         assert!(valid_for("/api/home") > Duration::ZERO);
         assert!(file_cache_control("assets/app-12345678.js").contains("immutable"));

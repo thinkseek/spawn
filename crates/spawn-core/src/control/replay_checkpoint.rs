@@ -67,12 +67,8 @@ impl ReplayState {
         (self.through_seq, bytes)
     }
 
-    /// The state `bytes` saved from `stream`, with `tail` folded on top of
-    pub fn resume(
-        stream: &str,
-        bytes: &[u8],
-        tail: &[(i64, i64, ControlRecord)],
-    ) -> Result<Self, ReplayCheckpointError> {
+    /// Decode and verify checkpoint `bytes` for `stream` without reading a tail.
+    pub fn load_checkpoint(stream: &str, bytes: &[u8]) -> Result<Self, ReplayCheckpointError> {
         let loaded = Self::decode(bytes)?;
         if loaded.stream != stream {
             return Err(ReplayCheckpointError::WrongStream {
@@ -80,7 +76,16 @@ impl ReplayState {
                 actual: loaded.stream,
             });
         }
-        let mut state = loaded.state;
+        Ok(loaded.state)
+    }
+
+    /// The state `bytes` saved from `stream`, with `tail` folded on top of
+    pub fn resume(
+        stream: &str,
+        bytes: &[u8],
+        tail: &[(i64, i64, ControlRecord)],
+    ) -> Result<Self, ReplayCheckpointError> {
+        let mut state = Self::load_checkpoint(stream, bytes)?;
         if let Some((seq, _, _)) = tail.iter().find(|(seq, _, _)| *seq <= state.through_seq) {
             return Err(ReplayCheckpointError::TailOverlaps {
                 through_seq: state.through_seq,
