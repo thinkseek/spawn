@@ -16,9 +16,10 @@ use spawn_core::grading::{TaskDifficulty, TaskUrgency, classify_difficulty, clas
 
 use crate::config::{env_value, read_token_file};
 
-const DEFAULT_MODEL: &str = "model_api/seed-serving-dev-test-20261128";
-const DEFAULT_SETTINGS_PATH: &str =
-    "/data01/spawn-node/engine-homes/claude/seed-home/settings.json";
+const ARK_MODEL: &str = "deepseek-v4.1-flash-1214";
+const ARK_SETTINGS_PATH: &str = "/data01/spawn-node/engine-homes/claude/ark-plan/settings.json";
+const SEED_MODEL: &str = "model_api/seed-serving-dev-test-20261128";
+const SEED_SETTINGS_PATH: &str = "/data01/spawn-node/engine-homes/claude/seed-home/settings.json";
 const CONNECT_TIMEOUT_SECS: u64 = 3;
 const ATTEMPT_TIMEOUT_SECS: u64 = 6;
 const TOTAL_BUDGET: Duration = Duration::from_secs(8);
@@ -159,28 +160,41 @@ pub(super) fn endpoint_key(url: &str, model: &str) -> String {
 }
 
 fn load_endpoints(force_llm: bool) -> Vec<EndpointConfig> {
-    let model = env_value("SPAWN_AXIS_CLASSIFIER_MODEL").unwrap_or_else(|| DEFAULT_MODEL.into());
-    let has_primary = env_value("SPAWN_AXIS_CLASSIFIER_BASE_URL").is_some();
+    load_endpoints_from(force_llm, env_value, ARK_SETTINGS_PATH, SEED_SETTINGS_PATH)
+}
+
+fn load_endpoints_from<F>(
+    force_llm: bool,
+    env: F,
+    ark_settings: &str,
+    seed_settings: &str,
+) -> Vec<EndpointConfig>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let model = env("SPAWN_AXIS_CLASSIFIER_MODEL").unwrap_or_else(|| ARK_MODEL.into());
+    let has_primary = env("SPAWN_AXIS_CLASSIFIER_BASE_URL").is_some();
     let mut cands: Vec<EndpointConfig> = std::iter::once(String::new())
         .chain((1..=MAX_FALLBACK_ENDPOINTS).map(|i| format!("FALLBACK_{i}_")))
         .filter_map(|pfx| {
             let k = |s: &str| format!("SPAWN_AXIS_CLASSIFIER_{pfx}{s}");
-            let base = env_value(&k("BASE_URL"))?;
-            let token = resolve_endpoint_token(
-                env_value(&k("TOKEN")),
-                env_value(&k("TOKEN_FILE")).as_deref(),
-            )?;
+            let base = env(&k("BASE_URL"))?;
+            let token = resolve_endpoint_token(env(&k("TOKEN")), env(&k("TOKEN_FILE")).as_deref())?;
             Some(EndpointConfig {
                 base_url: base.trim_end_matches('/').into(),
-                model: env_value(&k("MODEL")).unwrap_or_else(|| model.clone()),
+                model: env(&k("MODEL")).unwrap_or_else(|| model.clone()),
                 token,
             })
         })
         .collect();
-    let settings = env_value("SPAWN_AXIS_CLASSIFIER_SETTINGS").or_else(|| {
-        (cands.is_empty() && !has_primary && force_llm).then(|| DEFAULT_SETTINGS_PATH.into())
-    });
-    cands.extend(settings.and_then(|p| load_settings_ep(&p, &model)));
+    if let Some(path) = env("SPAWN_AXIS_CLASSIFIER_SETTINGS") {
+        cands.extend(load_settings_ep(&path, &model));
+    } else if cands.is_empty() && !has_primary && force_llm {
+        cands.extend(load_settings_ep(ark_settings, &model));
+        if Path::new(seed_settings).is_file() {
+            cands.extend(load_settings_ep(seed_settings, SEED_MODEL));
+        }
+    }
     let mut out: Vec<EndpointConfig> = Vec::new();
     for ep in cands {
         let key = endpoint_key(&ep.base_url, &ep.model);
@@ -607,4 +621,116 @@ pub(crate) fn classify_task_axes(brief: &str, force_llm: bool) -> AxisClassifica
             source: ClassifierSource::LlmTwoAxis { model },
         },
     )
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "spawn-classifier-test-{tag}-{}-{}",
+                std::process::id(),
+                now_dur().as_nanos()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn settings(&self, name: &str, url: &str) -> String {
+            let path = self.0.join(name);
+            let body = json!({"env": {
+                "ANTHROPIC_BASE_URL": url,
+                "ANTHROPIC_AUTH_TOKEN": "test-token"
+            }});
+            fs::write(&path, body.to_string()).expect("write settings");
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn default_force_llm_prefers_ark_then_seed_fallback() {
+        let tmp = TempDir::new("order");
+        let ark = tmp.settings("ark.json", "http://ark.local/");
+        let seed = tmp.settings("seed.json", "https://seed.local");
+        assert!(load_endpoints_from(false, no_env, &ark, &seed).is_empty());
+        let eps = load_endpoints_from(true, no_env, &ark, &seed);
+        let models: Vec<_> = eps.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, [ARK_MODEL, SEED_MODEL]);
+        assert_eq!(eps[0].base_url, "http://ark.local");
+        assert_eq!(eps[1].base_url, "https://seed.local");
+        assert_eq!(eps[0].token.as_str(), "test-token");
+    }
+
+    #[test]
+    fn missing_settings_files_are_skipped() {
+        let tmp = TempDir::new("missing");
+        let missing_ark = tmp
+            .0
+            .join("missing-ark.json")
+            .to_string_lossy()
+            .into_owned();
+        let missing_seed = tmp
+            .0
+            .join("missing-seed.json")
+            .to_string_lossy()
+            .into_owned();
+        assert!(load_endpoints_from(true, no_env, &missing_ark, &missing_seed).is_empty());
+        let seed = tmp.settings("seed.json", "https://seed.local");
+        let only_seed = load_endpoints_from(true, no_env, &missing_ark, &seed);
+        let models: Vec<_> = only_seed.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, [SEED_MODEL]);
+        let ark = tmp.settings("ark.json", "http://ark.local");
+        let only_ark = load_endpoints_from(true, no_env, &ark, &missing_seed);
+        let models: Vec<_> = only_ark.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, [ARK_MODEL]);
+    }
+
+    #[test]
+    fn explicit_env_overrides_default_settings() {
+        let tmp = TempDir::new("override");
+        let ark = tmp.settings("ark.json", "http://ark.local");
+        let seed = tmp.settings("seed.json", "https://seed.local");
+        let mut vars = HashMap::new();
+        vars.insert(
+            "SPAWN_AXIS_CLASSIFIER_BASE_URL".to_string(),
+            "http://override.local/".to_string(),
+        );
+        vars.insert(
+            "SPAWN_AXIS_CLASSIFIER_TOKEN".to_string(),
+            "override-token".to_string(),
+        );
+        vars.insert(
+            "SPAWN_AXIS_CLASSIFIER_MODEL".to_string(),
+            "custom-model".to_string(),
+        );
+        let env = |k: &str| vars.get(k).cloned();
+        let eps = load_endpoints_from(true, env, &ark, &seed);
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].base_url, "http://override.local");
+        assert_eq!(eps[0].model, "custom-model");
+        assert_eq!(eps[0].token.as_str(), "override-token");
+
+        let mut vars = HashMap::new();
+        vars.insert("SPAWN_AXIS_CLASSIFIER_SETTINGS".to_string(), ark);
+        let env = |k: &str| vars.get(k).cloned();
+        let eps = load_endpoints_from(true, env, "http://unused-ark.invalid", &seed);
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].model, ARK_MODEL);
+        assert_eq!(eps[0].base_url, "http://ark.local");
+    }
 }
