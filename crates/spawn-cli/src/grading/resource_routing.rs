@@ -9,16 +9,16 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use spawn_core::control::{ControlRecordKind, EpisodeOutcome, TaskEpisode};
 use spawn_core::grading::resource_replay::{
-    ObservedTaskOutcome, ReplayEvaluationReport, ReplayVerdict, SanitizedReplayRecord,
-    evaluate_replay,
+    ObservedTaskOutcome, ReplayEvaluationReport, ReplayEvaluator, ReplayStepInput, ReplayVerdict,
+    SanitizedReplayRecord,
 };
 use spawn_core::grading::resource_router::{
     BillingSpec, BudgetConstraint, BusyNodePolicy, DataScope, ModelCapabilities, NodeHealthState,
-    NodeIsolation, NodeResourceSnapshot, PaidMode, PeerOutcome, PeerTaskObservation, PeerTaskStats,
-    PermissionState, QuotaGuard, QuotaSnapshotInput, ResourceCandidate, ResourceLock,
-    ResourceRoutingRequest, ResourceSelectionDecision, RoutingPolicy, SandboxRequirement,
-    SharedQuotaPool, WarmBaseState, aggregate_peer_evidence, format_bps, format_usd,
-    select_resource,
+    NodeIsolation, NodeResourceSnapshot, PaidMode, PeerEvidenceAccumulator, PeerOutcome,
+    PeerTaskObservation, PeerTaskStats, PermissionState, QuotaGuard, QuotaSnapshotInput,
+    ResourceCandidate, ResourceLock, ResourceRoutingRequest, ResourceSelectionDecision,
+    RoutingPolicy, SandboxRequirement, SharedQuotaPool, WarmBaseState, aggregate_peer_evidence,
+    format_bps, format_usd, select_resource,
 };
 use spawn_core::grading::{
     AttemptFailureKind, FrictionBucket, GradedPreset, PresetActivity, RoutingDecision,
@@ -100,15 +100,15 @@ pub(crate) fn replay_command(rest: &[String]) -> Result<(), String> {
     let flags = Flags::parse_with_switches(rest, &["json"])?;
     super::only(&flags, REPLAY_FLAGS)?;
     let policy = parse_policy_flag(&flags)?;
-    let records = if let Some(path) = flags.get("input") {
+    let report = if let Some(path) = flags.get("input") {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
-        serde_json::from_str::<Vec<SanitizedReplayRecord>>(&text)
-            .map_err(|e| format!("parse sanitized replay {path}: {e}"))?
+        let records: Vec<SanitizedReplayRecord> = serde_json::from_str(&text)
+            .map_err(|e| format!("parse sanitized replay {path}: {e}"))?;
+        spawn_core::grading::resource_replay::evaluate_replay(&records, policy)
     } else {
-        let live = load_live_routing_inputs(&open_store()?, true)?;
-        build_sanitized_replay(&live.catalog, &live.nodes, &live.episodes, &live.prices)
+        let lv = load_live_routing_inputs(&open_store()?, true)?;
+        evaluate_live_replays(&lv.catalog, &lv.nodes, &lv.episodes, &lv.prices, &[policy]).remove(0)
     };
-    let report = evaluate_replay(&records, policy);
     if flags.switch("json") {
         super::print(&json!(report));
     } else {
@@ -398,11 +398,11 @@ pub(crate) fn api_resource_routing(
             .collect();
         by_difficulty.insert(difficulty.as_str().to_string(), Value::Object(by_policy));
     }
-    let records = build_sanitized_replay(catalog, nodes, episodes, prices);
-    let replay_by_policy: serde_json::Map<String, Value> = RoutingPolicy::ALL
-        .iter()
-        .map(|&p| (p.as_str().to_string(), json!(evaluate_replay(&records, p))))
-        .collect();
+    let replay_by_policy: serde_json::Map<String, Value> =
+        evaluate_live_replays(catalog, nodes, episodes, prices, &RoutingPolicy::ALL)
+            .into_iter()
+            .map(|report| (report.policy.as_str().to_string(), json!(report)))
+            .collect();
     json!({
         "policies": RoutingPolicy::ALL.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
         "decisions": Value::Object(by_difficulty),
@@ -515,52 +515,105 @@ fn append_node_local_quota_pools(
     ids
 }
 
+fn for_each_live_replay_step(
+    catalog: &[GradedPreset],
+    nodes: &[NodeV1],
+    episodes: &[TaskEpisode],
+    prices: &Prices,
+    mut visit: impl FnMut(usize, &ReplayStepInput<'_>),
+) {
+    let mut closed: Vec<&TaskEpisode> = episodes
+        .iter()
+        .filter(|ep| ep.first_preset_id.is_some() && ep.outcome != EpisodeOutcome::InFlight)
+        .collect();
+    closed.sort_by_key(|ep| (ep.assigned_at_ms, ep.task_id));
+    let pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
+    let preset_pools: BTreeMap<String, String> = json_env("SPAWN_PRESET_POOLS");
+    let mut candidates = assemble_candidates(
+        catalog,
+        nodes,
+        &BTreeMap::new(),
+        (&preset_pools, &BTreeSet::new()),
+        prices,
+        TaskDifficulty::default(),
+        (0, false),
+    );
+    let mut peer_acc = PeerEvidenceAccumulator::default();
+    let stride = nodes.len().max(1);
+    for (idx, ep) in closed.into_iter().enumerate() {
+        let difficulty =
+            TaskDifficulty::from_rank(i64::from(ep.difficulty.rank())).unwrap_or_default();
+        let node_healths: Vec<_> = nodes
+            .iter()
+            .map(|n| node_health_at(n, ep.assigned_at_ms))
+            .collect();
+        let preset_ev: Vec<_> = catalog
+            .iter()
+            .map(|p| resolve_evidence(|d| peer_acc.stats(&p.preset_id, d), difficulty))
+            .collect();
+        for (i, c) in candidates.iter_mut().enumerate() {
+            if !nodes.is_empty() {
+                c.node.health = node_healths[i % stride];
+            }
+            c.peer_evidence = preset_ev[i / stride];
+        }
+        let request = ResourceRoutingRequest {
+            difficulty,
+            urgency: spawn_core::grading::classify_urgency(&ep.brief),
+            ..ResourceRoutingRequest::default()
+        };
+        let input = ReplayStepInput {
+            dispatched_at_ms: ep.assigned_at_ms,
+            baseline_preset_id: ep.first_preset_id.as_deref().unwrap_or(""),
+            baseline_node_name: None,
+            observed: observed_outcome_from_episode(ep, catalog, prices),
+            request: &request,
+            candidates: &candidates,
+            pools: &pools,
+        };
+        visit(idx, &input);
+        if let Some(obs) = observation_from_episode(ep) {
+            peer_acc.push(&obs);
+        }
+    }
+}
+
+/// Stream live replay evaluation over a single reused candidate buffer across `policies`.
+pub(crate) fn evaluate_live_replays(
+    catalog: &[GradedPreset],
+    nodes: &[NodeV1],
+    episodes: &[TaskEpisode],
+    prices: &Prices,
+    policies: &[RoutingPolicy],
+) -> Vec<ReplayEvaluationReport> {
+    let mut evals: Vec<_> = policies.iter().copied().map(ReplayEvaluator::new).collect();
+    for_each_live_replay_step(catalog, nodes, episodes, prices, |_, input| {
+        for eval in &mut evals {
+            eval.step_borrowed(input);
+        }
+    });
+    evals.into_iter().map(ReplayEvaluator::finish).collect()
+}
+
 pub(crate) fn build_sanitized_replay(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
     episodes: &[TaskEpisode],
     prices: &Prices,
 ) -> Vec<SanitizedReplayRecord> {
-    let mut closed: Vec<&TaskEpisode> = episodes
-        .iter()
-        .filter(|ep| ep.first_preset_id.is_some() && ep.outcome != EpisodeOutcome::InFlight)
-        .collect();
-    closed.sort_by_key(|ep| (ep.assigned_at_ms, ep.task_id));
-    let (mut prior_obs, mut records) = (Vec::new(), Vec::with_capacity(closed.len()));
-    let pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
-    let preset_pools: BTreeMap<String, String> = json_env("SPAWN_PRESET_POOLS");
-    let no_local_pools = BTreeSet::new();
-    for (idx, ep) in closed.iter().enumerate() {
-        let difficulty =
-            TaskDifficulty::from_rank(i64::from(ep.difficulty.rank())).unwrap_or_default();
-        let peer_map = aggregate_peer_evidence(&prior_obs);
-        let candidates = assemble_candidates(
-            catalog,
-            nodes,
-            &peer_map,
-            (&preset_pools, &no_local_pools),
-            prices,
-            difficulty,
-            (ep.assigned_at_ms, false),
-        );
+    let mut records = Vec::new();
+    for_each_live_replay_step(catalog, nodes, episodes, prices, |idx, input| {
         records.push(SanitizedReplayRecord {
             task_key: format!("task-{:04}", idx + 1),
-            dispatched_at_ms: ep.assigned_at_ms,
-            baseline_preset_id: ep.first_preset_id.clone().unwrap_or_default(),
+            dispatched_at_ms: input.dispatched_at_ms,
+            baseline_preset_id: input.baseline_preset_id.to_string(),
             baseline_node_name: None,
-            observed: observed_outcome_from_episode(ep, catalog, prices),
-            request: ResourceRoutingRequest {
-                difficulty,
-                urgency: spawn_core::grading::classify_urgency(&ep.brief),
-                ..ResourceRoutingRequest::default()
-            },
-            candidates,
-            pools: pools.clone(),
+            observed: input.observed,
+            request: input.request.clone(),
+            candidates: input.candidates.to_vec(),
+            pools: input.pools.to_vec(),
         });
-        if let Some(obs) = observation_from_episode(ep) {
-            prior_obs.push(obs);
-        }
-    }
+    });
     records
 }
 
@@ -621,7 +674,7 @@ fn assemble_candidates(
                 allowed_data_scopes: vec![DataScope::Public, DataScope::Internal],
                 billing,
                 node,
-                peer_evidence: peer_evidence.clone(),
+                peer_evidence,
             });
         }
     }
@@ -764,12 +817,12 @@ fn local_node_snapshot() -> NodeResourceSnapshot {
     }
 }
 
-fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
+fn node_health_at(node: &NodeV1, now_ms: i64) -> NodeHealthState {
     let lost = node.status == NodeStatus::Active
         && node
             .last_beat_ms
             .is_none_or(|b| now_ms.saturating_sub(b) > DEFAULT_NODE_LOST_MS);
-    let health = if node.status != NodeStatus::Active || lost {
+    if node.status != NodeStatus::Active || lost {
         NodeHealthState::Offline {}
     } else if node.drained {
         NodeHealthState::Drained {}
@@ -777,7 +830,11 @@ fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
         NodeHealthState::Degraded {}
     } else {
         NodeHealthState::Ready {}
-    };
+    }
+}
+
+fn snapshot_from_v1(node: &NodeV1, now_ms: i64) -> NodeResourceSnapshot {
+    let health = node_health_at(node, now_ms);
     let spec = node.spec.as_ref();
     let labels: Vec<String> = spec
         .and_then(|s| s.get("labels"))
@@ -925,28 +982,30 @@ fn per_pass_micro_usd(prices: &Prices, model_label: &str) -> Option<u64> {
     Some((usd * 1_000_000.0).round() as u64)
 }
 
-pub(super) fn resolve_peer_evidence(
-    peer_map: &BTreeMap<(String, TaskDifficulty), PeerTaskStats>,
-    preset_id: &str,
+fn resolve_evidence(
+    lookup: impl Fn(TaskDifficulty) -> Option<PeerTaskStats>,
     difficulty: TaskDifficulty,
 ) -> PeerTaskStats {
-    let exact = peer_map
-        .get(&(preset_id.to_string(), difficulty))
-        .cloned()
-        .unwrap_or_default();
+    let exact = lookup(difficulty).unwrap_or_default();
     if exact.is_sufficient() {
         return exact;
     }
     TaskDifficulty::ALL
         .into_iter()
         .filter(|d| d.rank() > difficulty.rank())
-        .find_map(|d| {
-            peer_map
-                .get(&(preset_id.to_string(), d))
-                .filter(|s| s.is_sufficient())
-                .cloned()
-        })
+        .find_map(|d| lookup(d).filter(PeerTaskStats::is_sufficient))
         .unwrap_or(exact)
+}
+
+pub(super) fn resolve_peer_evidence(
+    peer_map: &BTreeMap<(String, TaskDifficulty), PeerTaskStats>,
+    preset_id: &str,
+    difficulty: TaskDifficulty,
+) -> PeerTaskStats {
+    resolve_evidence(
+        |d| peer_map.get(&(preset_id.to_string(), d)).copied(),
+        difficulty,
+    )
 }
 
 pub(super) fn billing_for_preset(

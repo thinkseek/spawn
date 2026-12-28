@@ -1790,3 +1790,69 @@ fn evaluator_and_candidates_respect_preset_window_and_quality_step_up() {
         json!(0)
     );
 }
+
+#[test]
+fn evaluate_live_replays_matches_sanitized_replay_across_policies_and_nodes() {
+    use spawn_core::control::EpisodeOutcome;
+    use spawn_core::grading::resource_replay::evaluate_replay;
+
+    let day = 86_400_000i64;
+    let base_ts = 100 * day;
+    let catalog = vec![
+        test_preset("p-l1", "claude", "m-l1", SkillGrade::L1),
+        test_preset("p-l2", "agy", "m-l2", SkillGrade::L2),
+        test_preset("p-l3", "codex", "m-l3", SkillGrade::L3),
+    ];
+
+    let mut n_active_then_lost = test_node("n-flaky", "claude", &json!(["m-l1"]));
+    n_active_then_lost.last_beat_ms = Some(base_ts + 2 * day);
+    let mut n_ready = test_node("n-ready", "agy", &json!(["m-l2"]));
+    n_ready.last_beat_ms = Some(base_ts + 30 * day);
+    let mut n_drained = test_node("n-drained", "codex", &json!(["m-l3"]));
+    n_drained.last_beat_ms = Some(base_ts + 30 * day);
+    n_drained.drained = true;
+    let mut n_degraded = test_node("n-degraded", "claude", &json!(["m-l1"]));
+    n_degraded.last_beat_ms = Some(base_ts + 30 * day);
+    n_degraded.degraded = true;
+    let nodes = [n_active_then_lost, n_ready, n_drained, n_degraded];
+
+    let mut episodes = Vec::new();
+    for id in 1..=6 {
+        episodes.push(test_ep(
+            id,
+            "p-l2",
+            TaskDifficulty::L2,
+            base_ts + id * 60_000,
+        ));
+    }
+    let mut rework = test_ep(7, "p-l1", TaskDifficulty::L1, base_ts + 3 * day);
+    rework.quality_rejections = 2;
+    rework.rework = 2;
+    episodes.push(rework);
+    let mut timeout = test_ep(8, "p-l2", TaskDifficulty::L1, base_ts + 4 * day);
+    timeout.outcome = EpisodeOutcome::OverBudget;
+    episodes.push(timeout);
+    let mut infra = test_ep(9, "p-l3", TaskDifficulty::L3, base_ts + 5 * day);
+    infra.outcome = EpisodeOutcome::Aborted;
+    episodes.push(infra);
+    let mut late = test_ep(10, "p-l1", TaskDifficulty::L1, base_ts + 10 * day);
+    late.outcome = EpisodeOutcome::Landed;
+    episodes.push(late);
+
+    let prices = Prices::built_in();
+    for node_slice in [&nodes[..], &[][..]] {
+        let records = build_sanitized_replay(&catalog, node_slice, &episodes, &prices);
+        let streamed = evaluate_live_replays(
+            &catalog,
+            node_slice,
+            &episodes,
+            &prices,
+            &RoutingPolicy::ALL,
+        );
+        assert_eq!(streamed.len(), RoutingPolicy::ALL.len());
+        for (policy, got) in RoutingPolicy::ALL.iter().zip(streamed) {
+            let expected = evaluate_replay(&records, *policy);
+            assert_eq!(got, expected, "policy={policy} nodes={}", node_slice.len());
+        }
+    }
+}

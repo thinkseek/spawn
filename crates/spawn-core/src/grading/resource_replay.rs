@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::FrictionBucket;
 use super::resource_router::{
     CandidateEvidenceSource, ResourceCandidate, ResourceRoutingRequest, RoutingPolicy,
-    SharedQuotaPool, rounded_bps, rounded_div, select_resource,
+    SharedQuotaPool, rounded_bps, rounded_div, select_resource_winner,
 };
 
 /// Observed terminal verdict on one sanitized historical task record.
@@ -220,64 +220,120 @@ struct ReplayAccum {
     cf_opp_sum: u64,
 }
 
+/// Borrowed per-episode input for streaming replay via [`ReplayEvaluator::step_borrowed`].
+pub struct ReplayStepInput<'a> {
+    /// Dispatch timestamp in Unix epoch milliseconds.
+    pub dispatched_at_ms: i64,
+    /// Preset originally selected by the baseline router.
+    pub baseline_preset_id: &'a str,
+    /// Node originally selected by the baseline router, if recorded.
+    pub baseline_node_name: Option<&'a str>,
+    /// Observed production outcome under the baseline router.
+    pub observed: ObservedTaskOutcome,
+    /// Request constraints active at dispatch time (`policy` is overridden by the evaluator).
+    pub request: &'a ResourceRoutingRequest,
+    /// Candidate set available at dispatch time.
+    pub candidates: &'a [ResourceCandidate],
+    /// Shared quota pool snapshot available at dispatch time.
+    pub pools: &'a [SharedQuotaPool],
+}
+
+/// Streaming evaluator accumulating a [`ReplayEvaluationReport`] without retaining records.
+pub struct ReplayEvaluator {
+    policy: RoutingPolicy,
+    total_records: u64,
+    acc: ReplayAccum,
+}
+
+impl ReplayEvaluator {
+    /// Create a streaming evaluator for `policy`.
+    pub fn new(policy: RoutingPolicy) -> Self {
+        Self {
+            policy,
+            total_records: 0,
+            acc: ReplayAccum::default(),
+        }
+    }
+
+    /// Fold one borrowed replay step into the evaluator.
+    pub fn step_borrowed(&mut self, input: &ReplayStepInput<'_>) {
+        self.total_records = self.total_records.saturating_add(1);
+        step_replay(&mut self.acc, input, self.policy);
+    }
+
+    /// Finalize accumulated metrics into a [`ReplayEvaluationReport`].
+    pub fn finish(self) -> ReplayEvaluationReport {
+        let total_records = self.total_records;
+        let acc = self.acc;
+        ReplayEvaluationReport {
+            policy: self.policy,
+            sample_coverage: ReplaySampleCoverage {
+                total_records,
+                judged_records: acc.judged_records,
+                infra_fault_excluded: acc.infra_fault_excluded,
+                evaluable_records: acc.evaluable_records,
+                zero_candidate_records: acc.zero_candidate_records,
+                same_choice_records: acc.same_choice_records,
+                switched_choice_records: acc.switched_choice_records,
+                delivery_time_measured: acc.delivery_time_measured,
+                incremental_spend_measured: acc.incremental_spend_measured,
+                coverage_bps: rounded_bps(acc.evaluable_records, total_records).unwrap_or(0),
+            },
+            baseline_observed: summarize_observed(&acc.baseline_obs),
+            router_matched_observed: summarize_observed(&acc.matched_obs),
+            counterfactual_estimates: CounterfactualEstimateSection {
+                disclaimer: "Counterfactual model estimates for tasks where the new router chose a different resource than baseline; never observed production outcomes.".to_string(),
+                switched_count: acc.switched_choice_records,
+                baseline_on_switched_observed: summarize_observed(&acc.switched_baseline_obs),
+                estimated_switched_first_pass_bps: (acc.cf_fp_count > 0).then(|| {
+                    u32::try_from(rounded_div(acc.cf_fp_sum_bps, acc.cf_fp_count).min(10_000))
+                        .unwrap_or(10_000)
+                }),
+                prior_backed_switched_count: acc.cf_prior_count,
+                empirical_switched_first_pass_bps: (acc.cf_emp_fp_count > 0).then(|| {
+                    u32::try_from(rounded_div(acc.cf_emp_fp_sum_bps, acc.cf_emp_fp_count).min(10_000))
+                        .unwrap_or(10_000)
+                }),
+                empirical_switched_count: acc.cf_emp_fp_count,
+                baseline_on_empirical_switched_observed: (!acc.emp_switched_base.is_empty())
+                    .then(|| summarize_observed(&acc.emp_switched_base)),
+                empirical_switched_delivery_quantiles: compute_time_quantiles(&acc.emp_durations),
+                estimated_switched_delivery_quantiles: compute_time_quantiles(&acc.cf_durations),
+                estimated_switched_incremental_cash_micro_usd: acc.cf_cash_sum,
+                estimated_switched_opportunity_micro_usd: acc.cf_opp_sum,
+                counterfactual_share_bps: rounded_bps(
+                    acc.switched_choice_records,
+                    acc.evaluable_records,
+                )
+                .unwrap_or(0),
+            },
+        }
+    }
+}
+
 /// Replay a batch of sanitized historical records under `policy` and compare
 pub fn evaluate_replay(
     records: &[SanitizedReplayRecord],
     policy: RoutingPolicy,
 ) -> ReplayEvaluationReport {
-    let mut acc = ReplayAccum::default();
-    for record in records {
-        step_replay(&mut acc, record, policy);
+    let mut eval = ReplayEvaluator::new(policy);
+    for r in records {
+        eval.step_borrowed(&ReplayStepInput {
+            dispatched_at_ms: r.dispatched_at_ms,
+            baseline_preset_id: &r.baseline_preset_id,
+            baseline_node_name: r.baseline_node_name.as_deref(),
+            observed: r.observed,
+            request: &r.request,
+            candidates: &r.candidates,
+            pools: &r.pools,
+        });
     }
-    let total_records = u64::try_from(records.len()).unwrap_or(u64::MAX);
-    ReplayEvaluationReport {
-        policy,
-        sample_coverage: ReplaySampleCoverage {
-            total_records,
-            judged_records: acc.judged_records,
-            infra_fault_excluded: acc.infra_fault_excluded,
-            evaluable_records: acc.evaluable_records,
-            zero_candidate_records: acc.zero_candidate_records,
-            same_choice_records: acc.same_choice_records,
-            switched_choice_records: acc.switched_choice_records,
-            delivery_time_measured: acc.delivery_time_measured,
-            incremental_spend_measured: acc.incremental_spend_measured,
-            coverage_bps: rounded_bps(acc.evaluable_records, total_records).unwrap_or(0),
-        },
-        baseline_observed: summarize_observed(&acc.baseline_obs),
-        router_matched_observed: summarize_observed(&acc.matched_obs),
-        counterfactual_estimates: CounterfactualEstimateSection {
-            disclaimer: "Counterfactual model estimates for tasks where the new router chose a different resource than baseline; never observed production outcomes.".to_string(),
-            switched_count: acc.switched_choice_records,
-            baseline_on_switched_observed: summarize_observed(&acc.switched_baseline_obs),
-            estimated_switched_first_pass_bps: (acc.cf_fp_count > 0).then(|| {
-                u32::try_from(rounded_div(acc.cf_fp_sum_bps, acc.cf_fp_count).min(10_000))
-                    .unwrap_or(10_000)
-            }),
-            prior_backed_switched_count: acc.cf_prior_count,
-            empirical_switched_first_pass_bps: (acc.cf_emp_fp_count > 0).then(|| {
-                u32::try_from(rounded_div(acc.cf_emp_fp_sum_bps, acc.cf_emp_fp_count).min(10_000))
-                    .unwrap_or(10_000)
-            }),
-            empirical_switched_count: acc.cf_emp_fp_count,
-            baseline_on_empirical_switched_observed: (!acc.emp_switched_base.is_empty())
-                .then(|| summarize_observed(&acc.emp_switched_base)),
-            empirical_switched_delivery_quantiles: compute_time_quantiles(&acc.emp_durations),
-            estimated_switched_delivery_quantiles: compute_time_quantiles(&acc.cf_durations),
-            estimated_switched_incremental_cash_micro_usd: acc.cf_cash_sum,
-            estimated_switched_opportunity_micro_usd: acc.cf_opp_sum,
-            counterfactual_share_bps: rounded_bps(
-                acc.switched_choice_records,
-                acc.evaluable_records,
-            )
-            .unwrap_or(0),
-        },
-    }
+    eval.finish()
 }
 
-fn step_replay(acc: &mut ReplayAccum, record: &SanitizedReplayRecord, policy: RoutingPolicy) {
-    acc.baseline_obs.push(record.observed);
-    match record.observed.verdict {
+fn step_replay(acc: &mut ReplayAccum, input: &ReplayStepInput<'_>, policy: RoutingPolicy) {
+    acc.baseline_obs.push(input.observed);
+    match input.observed.verdict {
         ReplayVerdict::FirstPass {}
         | ReplayVerdict::QualityRework { .. }
         | ReplayVerdict::Timeout {} => {
@@ -288,65 +344,56 @@ fn step_replay(acc: &mut ReplayAccum, record: &SanitizedReplayRecord, policy: Ro
         }
         ReplayVerdict::Unjudged {} => {}
     }
-    if record.observed.delivery_secs.is_some() {
+    if input.observed.delivery_secs.is_some() {
         acc.delivery_time_measured = acc.delivery_time_measured.saturating_add(1);
     }
-    if record.observed.incremental_cash_micro_usd.is_some() {
+    if input.observed.incremental_cash_micro_usd.is_some() {
         acc.incremental_spend_measured = acc.incremental_spend_measured.saturating_add(1);
     }
 
-    let mut req = record.request.clone();
+    let mut req = input.request.clone();
     req.policy = policy;
-    let decision = select_resource(
-        &req,
-        &record.candidates,
-        &record.pools,
-        record.dispatched_at_ms,
-    );
-    let Some(selected) = decision.selected else {
+    let Some(selected) =
+        select_resource_winner(&req, input.candidates, input.pools, input.dispatched_at_ms)
+    else {
         acc.zero_candidate_records = acc.zero_candidate_records.saturating_add(1);
         return;
     };
     acc.evaluable_records = acc.evaluable_records.saturating_add(1);
 
-    let same_preset = selected.summary.preset_id == record.baseline_preset_id;
-    let same_node = record
+    let same_preset = selected.preset_id == input.baseline_preset_id;
+    let same_node = input
         .baseline_node_name
-        .as_deref()
-        .is_none_or(|node| node == selected.summary.node_name);
+        .is_none_or(|node| node == selected.node_name);
     if same_preset && same_node {
         acc.same_choice_records = acc.same_choice_records.saturating_add(1);
-        acc.matched_obs.push(record.observed);
+        acc.matched_obs.push(input.observed);
     } else {
         acc.switched_choice_records = acc.switched_choice_records.saturating_add(1);
-        acc.switched_baseline_obs.push(record.observed);
-        let est_bps = selected.summary.estimate.clean_pass_bps;
+        acc.switched_baseline_obs.push(input.observed);
+        let est_bps = selected.estimate.clean_pass_bps;
         acc.cf_fp_sum_bps = acc.cf_fp_sum_bps.saturating_add(u64::from(est_bps));
         acc.cf_fp_count = acc.cf_fp_count.saturating_add(1);
-        match selected.summary.estimate.evidence {
+        match selected.estimate.evidence {
             CandidateEvidenceSource::PeerEmpirical { .. } => {
                 acc.cf_emp_fp_sum_bps = acc.cf_emp_fp_sum_bps.saturating_add(u64::from(est_bps));
                 acc.cf_emp_fp_count = acc.cf_emp_fp_count.saturating_add(1);
-                acc.emp_switched_base.push(record.observed);
+                acc.emp_switched_base.push(input.observed);
                 acc.emp_durations
-                    .push(selected.summary.estimate.time.total_expected_secs);
+                    .push(selected.estimate.time.total_expected_secs);
             }
             CandidateEvidenceSource::TrustedGradingPrior { .. } => {
                 acc.cf_prior_count = acc.cf_prior_count.saturating_add(1);
             }
         }
         acc.cf_durations
-            .push(selected.summary.estimate.time.total_expected_secs);
+            .push(selected.estimate.time.total_expected_secs);
         acc.cf_cash_sum = acc
             .cf_cash_sum
-            .saturating_add(selected.summary.estimate.cost.incremental_cash_micro_usd);
-        acc.cf_opp_sum = acc.cf_opp_sum.saturating_add(
-            selected
-                .summary
-                .estimate
-                .cost
-                .subscription_opportunity_micro_usd,
-        );
+            .saturating_add(selected.estimate.cost.incremental_cash_micro_usd);
+        acc.cf_opp_sum = acc
+            .cf_opp_sum
+            .saturating_add(selected.estimate.cost.subscription_opportunity_micro_usd);
     }
 }
 
