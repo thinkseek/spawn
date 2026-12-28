@@ -276,8 +276,8 @@ bash scripts/keep/credential-health.sh --audit-keep-migration --json | jq .
 bash scripts/keep/credential-health.sh --validate-manifest /path/to/staged.manifest
 ```
 
-Current tree baseline (pinned in `scripts/keep/test-credential-health.sh`): `total=29 keep_managed=3 no_secrets=4
-pending_migration=22 go_units_pg_isolation=ok` and `core_daemon_units=2/6(restart_guard_ready=6)`.
+Current tree baseline (pinned in `scripts/keep/test-credential-health.sh`): `total=31 keep_managed=3 no_secrets=5
+pending_migration=23 go_units_pg_isolation=ok` and `core_daemon_units=2/6(restart_guard_ready=6)`.
 
 ### Wave K1 Cutover Procedure (Model Relay -> Keep)
 
