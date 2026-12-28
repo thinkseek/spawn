@@ -186,8 +186,12 @@ fn env_of(vars: &[(&str, PathBuf)]) -> impl Fn(&str) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn alive(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(')')
-            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+        stat.rsplit_once(')').is_some_and(|(_, rest)| {
+            !matches!(
+                rest.trim_start().as_bytes().first(),
+                Some(b'Z' | b'X' | b'x')
+            )
+        })
     })
 }
 

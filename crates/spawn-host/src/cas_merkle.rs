@@ -1637,7 +1637,7 @@ impl CasMerkleStore {
                 reason: req.reason,
                 landing_task_id: req.landing_task_id,
             },
-            snapshot_id,
+            &snapshot_id,
             git_oid,
         )
     }
@@ -1683,7 +1683,7 @@ impl CasMerkleStore {
                 reason: req.reason,
                 landing_task_id: req.landing_task_id,
             },
-            commit_id,
+            &commit_id,
             git_oid,
         )
     }
@@ -1692,13 +1692,13 @@ impl CasMerkleStore {
         &self,
         ledger: &dyn RefLedger,
         meta: &RefAdvanceMeta<'_>,
-        snapshot_id: Digest,
+        snapshot_id: &Digest,
         git_oid: GitOid,
     ) -> Result<PublishedSnapshot, D6StoreError> {
         let tree_git_oid = self.project_tree_oid(meta.tree)?;
         self.cas.sync_store()?;
         let canonical = ledger.record_snapshot(
-            &snapshot_id,
+            snapshot_id,
             &git_oid,
             meta.tree,
             meta.parents,
@@ -1730,12 +1730,12 @@ impl CasMerkleStore {
             name: meta.ref_name.to_string(),
             kind: meta.kind.as_str().to_string(),
             old_snapshot: meta.expected_ref.cloned(),
-            new_snapshot: canonical,
+            new_snapshot: canonical.clone(),
             git_oid,
             at_ms: meta.created_at_ms,
         })?;
         Ok(PublishedSnapshot {
-            snapshot: snapshot_id,
+            snapshot: canonical,
             tree: meta.tree.clone(),
             git_oid,
             tree_git_oid,
@@ -2586,13 +2586,14 @@ pub fn reconcile_refs_journal<L: RefLedger + ?Sized>(
         .map(|r| ((r.project, r.name), r.snapshot))
         .collect();
     let mut oid_cache = HashMap::new();
+    let mut remapped: HashMap<Digest, Digest> = HashMap::new();
     let mut last_ledger_seq = pg_latest_ref_seq;
     let (mut entries_replayed, mut already_applied) = (0_usize, 0_usize);
 
     for entry in &suffix {
         let kind = parse_ledger_ref_kind(&entry.kind)?;
         let commit = store.cas().get_commit_object(&entry.new_snapshot)?;
-        let expected_oid = ensure_snapshot_recorded_in_ledger(
+        let (canonical_snapshot, expected_oid) = ensure_snapshot_recorded_in_ledger(
             store,
             ledger,
             &entry.project,
@@ -2608,20 +2609,33 @@ pub fn reconcile_refs_journal<L: RefLedger + ?Sized>(
                 actual: expected_oid.to_hex(),
             });
         }
+        if canonical_snapshot != entry.new_snapshot {
+            remapped.insert(entry.new_snapshot.clone(), canonical_snapshot.clone());
+        }
+        let prior_snapshot =
+            canonical_prior_snapshot(ledger, &remapped, entry.old_snapshot.as_ref());
         let key = (entry.project.clone(), entry.name.clone());
         let existing = current_refs.get(&key).cloned();
-        if existing.as_ref() == Some(&entry.new_snapshot) {
+        if existing.as_ref() == Some(&canonical_snapshot) {
             already_applied += 1;
             continue;
         }
-        if existing != entry.old_snapshot {
+        if existing != prior_snapshot {
             return Err(D6StoreError::Ledger(format!(
                 "non-fast-forward refs.journal replay on ({}, {}) seq {}: expected old={:?}, found={:?}",
-                entry.project, entry.name, entry.seq, entry.old_snapshot, existing
+                entry.project, entry.name, entry.seq, prior_snapshot, existing
             )));
         }
-        let applied_seq = replay_reconcile_entry(ledger, entry, kind, &commit, reason_prefix)?;
-        current_refs.insert(key, entry.new_snapshot.clone());
+        let applied_seq = replay_reconcile_entry(
+            ledger,
+            entry,
+            prior_snapshot.as_ref(),
+            &canonical_snapshot,
+            kind,
+            &commit,
+            reason_prefix,
+        )?;
+        current_refs.insert(key, canonical_snapshot);
         last_ledger_seq = last_ledger_seq.max(applied_seq);
         entries_replayed += 1;
     }
@@ -2634,9 +2648,25 @@ pub fn reconcile_refs_journal<L: RefLedger + ?Sized>(
     })
 }
 
+fn canonical_prior_snapshot<L: RefLedger + ?Sized>(
+    ledger: &L,
+    remapped: &HashMap<Digest, Digest>,
+    old: Option<&Digest>,
+) -> Option<Digest> {
+    old.map(|id| {
+        remapped
+            .get(id)
+            .cloned()
+            .or_else(|| ledger.get_snapshot(id).ok().flatten().map(|row| row.id))
+            .unwrap_or_else(|| id.clone())
+    })
+}
+
 fn replay_reconcile_entry<L: RefLedger + ?Sized>(
     ledger: &L,
     entry: &JournalEntry,
+    old_snapshot: Option<&Digest>,
+    new_snapshot: &Digest,
     kind: D6RefKind,
     commit: &CommitObject,
     reason_prefix: &str,
@@ -2644,7 +2674,7 @@ fn replay_reconcile_entry<L: RefLedger + ?Sized>(
     let reason = format!("{reason_prefix}:seq={}", entry.seq);
     match kind {
         D6RefKind::Main => {
-            let task_id = if entry.old_snapshot.is_some() {
+            let task_id = if old_snapshot.is_some() {
                 Some(match commit {
                     CommitObject::V2(v2) => v2.intent.task_id.ok_or_else(|| {
                         D6StoreError::InvalidInput(format!(
@@ -2666,8 +2696,8 @@ fn replay_reconcile_entry<L: RefLedger + ?Sized>(
             ledger.land_main_ref(
                 &entry.project,
                 &entry.name,
-                entry.old_snapshot.as_ref(),
-                &entry.new_snapshot,
+                old_snapshot,
+                new_snapshot,
                 task_id,
                 &reason,
             )
@@ -2676,8 +2706,8 @@ fn replay_reconcile_entry<L: RefLedger + ?Sized>(
             &entry.project,
             &entry.name,
             kind,
-            entry.old_snapshot.as_ref(),
-            &entry.new_snapshot,
+            old_snapshot,
+            new_snapshot,
             &reason,
         ),
     }
@@ -2757,12 +2787,13 @@ fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
     override_at_ms: Option<i64>,
     journal_ts: &HashMap<Digest, i64>,
     oid_cache: &mut HashMap<Digest, GitOid>,
-) -> Result<GitOid, D6StoreError> {
+) -> Result<(Digest, GitOid), D6StoreError> {
     if let Some(row) = ledger.get_snapshot(snapshot_id)? {
         oid_cache.insert(snapshot_id.clone(), row.git_oid);
-        return Ok(row.git_oid);
+        return Ok((row.id, row.git_oid));
     }
     let mut recorded: HashMap<Digest, GitOid> = HashMap::new();
+    let mut canonical_root: Option<Digest> = None;
     walk_ancestry(
         store,
         snapshot_id,
@@ -2770,6 +2801,7 @@ fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
         true,
         |cur| Ok(ledger.get_snapshot(cur)?.map(|row| row.git_oid)),
         |cur, commit, commit_oid| {
+            let mut canonical = cur.clone();
             if let Some(commit) = commit {
                 let at_ms = (cur == snapshot_id)
                     .then_some(override_at_ms)
@@ -2777,7 +2809,7 @@ fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
                     .or_else(|| journal_ts.get(cur).copied())
                     .or_else(|| commit.created_at_ms())
                     .unwrap_or(0);
-                let _ = ledger.record_snapshot(
+                canonical = ledger.record_snapshot(
                     cur,
                     &commit_oid,
                     commit.tree(),
@@ -2786,14 +2818,21 @@ fn ensure_snapshot_recorded_in_ledger<L: RefLedger + ?Sized>(
                     at_ms,
                 )?;
             }
+            if cur == snapshot_id {
+                canonical_root = Some(canonical);
+            }
             oid_cache.insert(cur.clone(), commit_oid);
             Ok(())
         },
         "missing recorded parent snapshot",
     )?;
-    recorded.get(snapshot_id).copied().ok_or_else(|| {
+    let git_oid = recorded.get(snapshot_id).copied().ok_or_else(|| {
         D6StoreError::InvalidInput(format!("failed to record snapshot {snapshot_id} in ledger"))
-    })
+    })?;
+    Ok((
+        canonical_root.unwrap_or_else(|| snapshot_id.clone()),
+        git_oid,
+    ))
 }
 
 fn parse_ledger_ref_kind(raw: &str) -> Result<D6RefKind, D6StoreError> {
@@ -3071,6 +3110,77 @@ pub fn run_persistent_gc_for_ledger<L: RefLedger + ?Sized>(
 mod tests {
     use super::*;
     use crate::Scratch;
+    use spawn_cas::{CommitOrigin, WorkBoundary, WorkChange};
+
+    #[test]
+    fn publish_commit_v2_returns_canonical_snapshot_on_projected_git_oid_collision() {
+        let scratch = Scratch::new("cas-merkle-canonical-collision");
+        let store = CasMerkleStore::open(scratch.join("cas")).expect("open cas");
+        let empty_tree = store.cas().put_empty_tree().expect("put empty tree");
+        let ledger = InMemoryRefLedger::new();
+        let actor = CommitActor::System {
+            id: "canonical-test".to_string(),
+        };
+        let publish = |ref_name: &str, at_ms: i64, task_id: i64| {
+            let intent = CommitIntent {
+                origin: CommitOrigin::Work {
+                    change: WorkChange::Edit {},
+                    boundary: WorkBoundary::Checkpoint {},
+                },
+                task_id: Some(task_id),
+                transcript_ref: None,
+                message: "same message".to_string(),
+            };
+            store
+                .publish_commit_v2(
+                    &ledger,
+                    &PublishCommitV2Request {
+                        project: "canonical-project",
+                        ref_name,
+                        kind: D6RefKind::Branch,
+                        expected_ref: None,
+                        tree: &empty_tree,
+                        parents: &[],
+                        actor: &actor,
+                        intent: &intent,
+                        git_compat_body: None,
+                        created_at_ms: at_ms,
+                        reason: "canonical.test",
+                        landing_task_id: None,
+                    },
+                )
+                .expect("publish commit v2")
+        };
+
+        let first = publish("branch-a", 1_000_000, 1);
+        let second = publish("branch-b", 1_000_500, 2);
+        assert_eq!(first.git_oid, second.git_oid);
+        assert_eq!(first.snapshot, second.snapshot);
+
+        let canonical_row = ledger
+            .get_snapshot_by_oid(&second.git_oid)
+            .expect("get snapshot by oid")
+            .expect("canonical row exists");
+        assert_eq!(second.snapshot, canonical_row.id);
+        assert!(
+            ledger
+                .get_snapshot(&second.snapshot)
+                .expect("get snapshot")
+                .is_some()
+        );
+        assert!(
+            ledger
+                .cas_ref(
+                    "canonical-project",
+                    "branch-c",
+                    D6RefKind::Branch,
+                    None,
+                    &second.snapshot,
+                    "canonical.test",
+                )
+                .is_ok()
+        );
+    }
 
     #[test]
     fn iterative_snapshot_oid_and_ledger_recording_handle_deep_chain_on_2mib_stack() {
@@ -3116,7 +3226,7 @@ mod tests {
                 let mut journal_ts = HashMap::new();
                 journal_ts.insert(chain[0].clone(), 1_700_000_000_123);
                 let mut oid_cache = HashMap::new();
-                let recorded_tip = ensure_snapshot_recorded_in_ledger(
+                let (_, recorded_tip) = ensure_snapshot_recorded_in_ledger(
                     &store,
                     &ledger,
                     "deep-test",
