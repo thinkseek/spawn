@@ -345,6 +345,9 @@ pub struct ChainLink {
     pub result_merge: ResultMerge,
     /// Producer identity (worker/agent/thread) that generated the candidate.
     pub producer: Text<200>,
+    /// Producer's model label when known (e.g. `claude-sonnet-4-5`), used to guard self-review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_model: Option<Text<200>>,
     /// Independent signed verification attestation.
     pub attestation: ChainAttestation,
     /// Canonical `spawn-context-v1` digest computed by [`compute_proof_digest`].
@@ -679,6 +682,8 @@ pub struct ProofInputs<'a> {
     pub result_merge: &'a ResultMerge,
     /// Producer identity (`ChainLink::producer`).
     pub producer: &'a Text<200>,
+    /// Producer model label (`ChainLink::producer_model`), when known.
+    pub producer_model: Option<&'a Text<200>>,
     /// Independent attestation (`ChainLink::attestation`).
     pub attestation: &'a ChainAttestation,
     /// Merkle tree diff (`ChainLink::merkle_changes`).
@@ -700,6 +705,8 @@ struct ProofPreimage<'a> {
     result: &'a BaseRef,
     result_merge: &'a ResultMerge,
     producer: &'a Text<200>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    producer_model: Option<&'a Text<200>>,
     attestation: &'a ChainAttestation,
     merkle_changes_digest: Sha256,
     sources: &'a [SourceDigest<'a>],
@@ -730,6 +737,7 @@ fn compute_proof_digest_precomputed(
         result: &link.result,
         result_merge: &link.result_merge,
         producer: &link.producer,
+        producer_model: link.producer_model.as_ref(),
         attestation: &link.attestation,
         merkle_changes_digest: merkle_digest,
         sources,
@@ -752,6 +760,7 @@ pub fn compute_proof_digest(input: &ProofInputs<'_>) -> Result<Sha256, CoordErro
         result: input.result,
         result_merge: input.result_merge,
         producer: input.producer,
+        producer_model: input.producer_model,
         attestation: input.attestation,
         merkle_changes_digest: merkle_changes_digest(input.merkle_changes),
         sources: &sources,
@@ -937,7 +946,13 @@ fn verify_link<F>(
         },
         violations,
     );
-    verify_link_intent(index, &link.contract, &link.producer, violations);
+    verify_link_intent(
+        index,
+        &link.contract,
+        &link.producer,
+        link.producer_model.as_ref(),
+        violations,
+    );
 }
 
 fn verify_link_continuity(

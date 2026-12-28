@@ -28,7 +28,7 @@ pub(super) fn violation_parts(v: &IntentViolation) -> ViolationTuple {
     (code.into(), node, format!("{code}: {val}"))
 }
 
-pub(super) fn validate_intent_spec(spec: &IntentSpec, acc: &[Acceptance]) -> Result<(), String> {
+pub(crate) fn validate_intent_spec(spec: &IntentSpec, acc: &[Acceptance]) -> Result<(), String> {
     let vs = spawn_core::coord::contract_intent_violations(spec, acc, None);
     if vs.is_empty() {
         return Ok(());

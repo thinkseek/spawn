@@ -1494,3 +1494,112 @@ fn backlog_task_parses_files_list() {
     assert!(with_intent.intent.is_some());
     assert!(brief(&with_intent, None, &[], &[], None).contains("Intent obj-9 | must_hold:"));
 }
+
+#[test]
+fn objective_backlog_intent_validated_before_contract_creation() {
+    let f = ObjectiveFixture::new("obj_intent_validation", &sample_feature_registry());
+    let none = BTreeSet::new();
+
+    // Missing witness oracle is refused before any task or contract exists.
+    f.write_objective(
+        "001.json",
+        &json!({
+            "id": 1,
+            "title": "No oracle",
+            "prompt": "p",
+            "feature": "cap-defined",
+            "intent": {
+                "id": "obj-1",
+                "must_hold": ["deliver the feature"],
+                "must_not": ["skip checks"],
+                "witnesses": [
+                    {"polarity": "positive", "id": "p1", "claim": "ok"},
+                    {"polarity": "counterexample", "id": "c1", "claim": "bad",
+                     "oracle": {"kind": "check", "name": "clippy"}}
+                ]
+            }
+        }),
+    );
+    let err = super::assign_next(&f.store, Some(&f.ws_root), &f.mission_snapshot(), &none)
+        .expect_err("unanchored objective intent must be refused");
+    assert!(
+        err.contains("contract intent refused") && err.contains("unanchored_witness"),
+        "{err}"
+    );
+    assert_eq!(f.task_count(), 0);
+
+    // A witness oracle outside the derived contract acceptance is refused too.
+    let _ = std::fs::remove_file(f.repo.join("rsi/backlog/001.json"));
+    f.write_objective(
+        "002.json",
+        &json!({
+            "id": 2,
+            "title": "Unmatched oracle",
+            "prompt": "p",
+            "feature": "cap-defined",
+            "intent": {
+                "id": "obj-2",
+                "must_hold": ["deliver the feature"],
+                "must_not": ["skip checks"],
+                "witnesses": [
+                    {"polarity": "positive", "id": "p1", "claim": "ok",
+                     "oracle": {"kind": "check", "name": "other-check"}},
+                    {"polarity": "counterexample", "id": "c1", "claim": "bad",
+                     "oracle": {"kind": "check", "name": "other-check"}}
+                ]
+            }
+        }),
+    );
+    let err = super::assign_next(&f.store, Some(&f.ws_root), &f.mission_snapshot(), &none)
+        .expect_err("unmatched objective intent oracle must be refused");
+    assert!(
+        err.contains("contract intent refused") && err.contains("witness_acceptance_unmatched"),
+        "{err}"
+    );
+    assert_eq!(f.task_count(), 0);
+
+    let mut client = postgres::Client::connect(f.schema.url(), postgres::NoTls).unwrap();
+    client
+        .batch_execute(&format!("set search_path to {}", f.schema.name()))
+        .unwrap();
+    let contracts: i64 = client
+        .query_one("select count(*) from coord_contracts", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(contracts, 0, "refused intents record no contract");
+
+    // A valid intent matching the derived acceptance is still assigned and stored.
+    let _ = std::fs::remove_file(f.repo.join("rsi/backlog/002.json"));
+    f.write_objective(
+        "003.json",
+        &json!({
+            "id": 3,
+            "title": "Valid intent",
+            "prompt": "p",
+            "feature": "cap-defined",
+            "intent": {
+                "id": "obj-3",
+                "must_hold": ["deliver the feature"],
+                "must_not": ["skip checks"],
+                "witnesses": [
+                    {"polarity": "positive", "id": "p1", "claim": "ok",
+                     "oracle": {"kind": "check", "name": "clippy"}},
+                    {"polarity": "counterexample", "id": "c1", "claim": "bad",
+                     "oracle": {"kind": "check", "name": "clippy"}}
+                ]
+            }
+        }),
+    );
+    let assigned = super::assign_next(&f.store, Some(&f.ws_root), &f.mission_snapshot(), &none)
+        .expect("valid objective intent assigns");
+    assert_eq!(assigned.len(), 1);
+    let held = f
+        .store
+        .task_contract_held(assigned[0])
+        .unwrap()
+        .expect("contract");
+    assert_eq!(
+        held.contract.intent.as_ref().map(|i| i.id.as_str()),
+        Some("obj-3")
+    );
+}

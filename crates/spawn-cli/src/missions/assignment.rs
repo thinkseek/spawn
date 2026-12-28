@@ -607,10 +607,11 @@ pub(super) fn accept(store: &PostgresStore, flags: &Flags) -> Result<Value, Stri
 #[rustfmt::skip]
 fn verify_review_intent(ctx: &spawn_postgres::TaskSigningContext, task: i64, reviewer: &str) -> Result<(), String> {
     let Some(spec) = &ctx.held.contract.intent else { return Ok(()); };
-    if spawn_core::coord::same_model_family(reviewer, &ctx.producer) {
-        return Err(format!("self-review refused: reviewer {reviewer:?} shares model family with task {task} producer {:?}", ctx.producer));
+    let producer_label = ctx.producer_model.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(ctx.producer.as_str());
+    if spawn_core::coord::same_model_family(reviewer, producer_label) {
+        return Err(format!("self-review refused: reviewer {reviewer:?} shares model family with task {task} producer {producer_label:?}"));
     }
-    let ivs = spawn_core::coord::contract_intent_violations(spec, &ctx.held.contract.acceptance, Some(&ctx.producer));
+    let ivs = spawn_core::coord::contract_intent_violations(spec, &ctx.held.contract.acceptance, Some(producer_label));
     if ivs.is_empty() { return Ok(()); }
     let detail: Vec<_> = ivs.iter().map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}"))).collect();
     Err(format!("task {task} intent verification failed before review attestation: {}", detail.join("; ")))
@@ -892,7 +893,11 @@ mod tests {
         }
     }
 
-    fn signing_ctx(producer: &str, intent: Option<IntentSpec>) -> TaskSigningContext {
+    fn signing_ctx(
+        producer: &str,
+        producer_model: Option<&str>,
+        intent: Option<IntentSpec>,
+    ) -> TaskSigningContext {
         let base_commit = CommitId::new("a".repeat(40)).expect("commit");
         let snap = Sha256::of(b"snap");
         let digest = Sha256::of(b"contract");
@@ -945,6 +950,7 @@ mod tests {
             },
             base_tree: "t0".into(),
             producer: producer.into(),
+            producer_model: producer_model.map(str::to_string),
             handoff_base: base,
             handoff_base_tree: "t0".into(),
             handoff_digest: Sha256::of(b"handoff"),
@@ -958,17 +964,23 @@ mod tests {
     #[test]
     fn verify_review_intent_blocks_same_family_reviewer_and_bad_tightness() {
         let clean = signing_ctx(
-            "claude-sonnet-4",
+            "agent_worker_objective_7",
+            Some("claude-sonnet-4-5"),
             Some(sample_intent(vec![TightnessCheck {
                 kind: TightnessCheckKind::AdversarialSpecGaming {},
                 author_id: Text::new("claude-sonnet-4").expect("a"),
-                reviewer_id: Text::new("gemini-3-pro").expect("r"),
+                reviewer_id: Text::new("google/gemini-4-neon").expect("r"),
                 surviving_exploits: Vec::new(),
             }])),
         );
-        verify_review_intent(&clean, 7, "gemini-3-pro").expect("cross-family reviewer passes");
+        verify_review_intent(&clean, 7, "google/gemini-4-neon")
+            .expect("cross-family reviewer passes");
 
-        for same in ["claude-opus-4", "Claude Opus 5.5"] {
+        for same in [
+            "claude-opus-4-5",
+            "anthropic/claude-opus-4-5",
+            "Claude Opus 5.5",
+        ] {
             let err = verify_review_intent(&clean, 7, same).expect_err("same-family rejected");
             assert!(
                 err.contains("self-review refused") && err.contains("model family"),
@@ -977,7 +989,8 @@ mod tests {
         }
 
         let bad_author_reviewer = signing_ctx(
-            "claude-sonnet-4",
+            "agent_worker_objective_7",
+            Some("claude-sonnet-4-5"),
             Some(sample_intent(vec![TightnessCheck {
                 kind: TightnessCheckKind::BlindRoundTrip {},
                 author_id: Text::new("gpt-5").expect("a"),
@@ -985,12 +998,13 @@ mod tests {
                 surviving_exploits: Vec::new(),
             }])),
         );
-        let err = verify_review_intent(&bad_author_reviewer, 7, "gemini-3-pro")
+        let err = verify_review_intent(&bad_author_reviewer, 7, "google/gemini-4-neon")
             .expect_err("same-family tightness check rejected");
         assert!(err.contains("self_reviewed_tightness"), "{err}");
 
         let bad_producer_tightness = signing_ctx(
-            "claude-sonnet-4",
+            "agent_worker_objective_7",
+            Some("claude-sonnet-4-5"),
             Some(sample_intent(vec![TightnessCheck {
                 kind: TightnessCheckKind::AdversarialSpecGaming {},
                 author_id: Text::new("deepseek-v3").expect("a"),
@@ -998,11 +1012,11 @@ mod tests {
                 surviving_exploits: Vec::new(),
             }])),
         );
-        let err = verify_review_intent(&bad_producer_tightness, 7, "gemini-3-pro")
+        let err = verify_review_intent(&bad_producer_tightness, 7, "google/gemini-4-neon")
             .expect_err("producer-family tightness reviewer rejected");
         assert!(err.contains("self_reviewed_tightness"), "{err}");
 
-        let no_intent = signing_ctx("claude-sonnet-4", None);
+        let no_intent = signing_ctx("agent_worker_objective_7", Some("claude-sonnet-4-5"), None);
         verify_review_intent(&no_intent, 7, "claude-opus-4")
             .expect("non-intent contracts leave exact-name check to sign_review_attestation");
     }

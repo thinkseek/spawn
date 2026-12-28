@@ -5419,6 +5419,7 @@ declare
     v_agent text;
     v_session text;
     v_label text;
+    v_contract jsonb;
 begin
     perform spawn_lock_migrate_shared();
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
@@ -5458,9 +5459,31 @@ begin
         'kind', v_old.kind, 'agent_id', v_agent, 'session_id', v_session,
         'brief', v_old.brief, 'model', v_old.model, 'created_by', v_old.created_by,
         'objective', v_old.objective, 'scenario', v_old.scenario, 'reissue_of', p_task,
+        'continues', v_old.continues, 'engine', v_old.engine, 'model_label', v_old.model_label,
+        'pinned', case when v_old.pinned then true end,
         'difficulty', case when v_old.difficulty <> 2 then 'l' || v_old.difficulty end, 'preset_id', v_old.preset_id,
         'first_preset_id', nullif(v_old.first_preset_id, v_old.preset_id),
         'quality_rejections', nullif(v_old.quality_rejections, 0), 'placement', v_old.placement)));
+    -- Carry the predecessor's sealed contract onto the re-issued successor as its own
+    -- revision-1 record (RSI task #1823), exactly as a reassign does: the cancellation
+    -- fold just released the predecessor's leases, so the copied leases cannot collide.
+    -- The write shares this transaction: if the contract cannot be copied (a missing
+    -- source mount, a conflict, a corrupt record), the re-issue rolls back rather than
+    -- leaving a contract-less successor that can accept an empty delivery. `split_from`
+    -- describes a fission edge, not a re-issue.
+    select c.contract into v_contract
+      from coord_contracts c
+     where c.task = p_task
+     order by c.revision desc
+     limit 1;
+    if found then
+        v_contract := jsonb_set(v_contract, '{task}', to_jsonb(v_id));
+        v_contract := jsonb_set(v_contract, '{revision}', to_jsonb(1));
+        v_contract := v_contract - 'split_from';
+        -- jsonb text keeps storage key order; the contract write requires the
+        -- canonical spawn-context-v1 text, so canonicalize before recording.
+        perform spawn_task_contract_as(spawn_coord_canonical_contract(v_contract));
+    end if;
     return v_id;
 end $$;
 
@@ -5579,6 +5602,7 @@ begin
         'kind', 'ephemeral', 'agent_id', v_agent, 'session_id', v_session,
         'brief', v_old.brief, 'model', v_old.model, 'created_by', v_old.created_by,
         'objective', v_old.objective, 'scenario', v_old.scenario, 'reassign_of', p_task,
+        'engine', v_old.engine, 'model_label', v_old.model_label, 'continues', v_old.continues,
         'difficulty', case when v_old.difficulty <> 2 then 'l' || v_old.difficulty end, 'preset_id', v_old.preset_id,
         'first_preset_id', nullif(v_old.first_preset_id, v_old.preset_id),
         'quality_rejections', nullif(v_old.quality_rejections, 0), 'placement', v_old.placement)));

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::coord::{
-    BaseRef, Canonical, ContextRef, FileLockLease, IntentSpec, Sibling, TaskContract, Text,
-    leases_conflict,
+    Acceptance, BaseRef, Canonical, ContextRef, FileLockLease, IntentSpec, Sibling, TaskContract,
+    Text, leases_conflict,
 };
 use spawn_core::event::ModelProfile;
 use spawn_core::feature_coverage::FeatureRegistry;
@@ -1608,6 +1608,16 @@ pub(crate) fn conflicting_sibling_lease(
     None
 }
 
+fn validate_objective_intent(
+    objective: i32,
+    feature_id: &str,
+    intent: &IntentSpec,
+    acceptance: &[Acceptance],
+) -> Result<(), String> {
+    crate::coord_cli::intent_cmd::validate_intent_spec(intent, acceptance)
+        .map_err(|e| format!("objective {objective} feature `{feature_id}`: {e}"))
+}
+
 fn assign_contracted_objective(
     p: &ObjectiveContractParams<'_>,
     feature_id: &str,
@@ -1632,6 +1642,9 @@ fn assign_contracted_objective(
     let registry: FeatureRegistry = serde_json::from_slice(&bytes)
         .map_err(|e| format!("parse feature registry {label}: {e}"))?;
     let spec = derive_feature_contract_spec(feature_id, &registry, &label, p.extra_files)?;
+    if let Some(intent) = p.intent {
+        validate_objective_intent(p.assignment.objective, feature_id, intent, &spec.acceptance)?;
+    }
     let cas = resolve_objective_cas(p.root)?;
     let base = resolve_objective_base(p.store, cas.as_ref().map(ContextCas::root), &src_str)?;
     let folded = crate::coord_store::bundle::fold(

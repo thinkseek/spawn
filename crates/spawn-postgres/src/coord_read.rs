@@ -321,6 +321,8 @@ pub struct TaskChainEvidence {
     pub judged_base_tree: String,
     /// Producer agent identity.
     pub producer: String,
+    /// Producer model label from task/preset/runtime metadata, when known.
+    pub producer_model: Option<String>,
     /// Verified handoff digest.
     pub handoff_digest: Sha256,
     /// Latest sealed handoff packet.
@@ -350,6 +352,8 @@ pub struct TaskSigningContext {
     pub base_tree: String,
     /// Producer agent identity.
     pub producer: String,
+    /// Producer model label from task/preset/runtime metadata, when known.
+    pub producer_model: Option<String>,
     /// Effective handoff baseline.
     pub handoff_base: BaseRef,
     /// D6 root tree digest for `handoff_base`.
@@ -602,6 +606,7 @@ impl PostgresStore {
                 held: base.held,
                 base_tree: base.base_tree,
                 producer: base.producer,
+                producer_model: base.producer_model,
                 handoff_base: base.handoff_base,
                 handoff_base_tree: base.handoff_base_tree,
                 handoff_digest: base.handoff_digest,
@@ -666,6 +671,7 @@ struct TaskBaseTx {
     handoff_base: BaseRef,
     handoff_base_tree: String,
     producer: String,
+    producer_model: Option<String>,
     reported_seq: i64,
     handoff_digest: Sha256,
     handoff: HandoffPacket,
@@ -769,14 +775,31 @@ fn read_task_base_tx(
     };
     let task_row = tx
         .query_opt(
-            "select k.agent_id, k.revisions, (m.gate is not null)
-               from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = $1",
+            "select k.agent_id, k.revisions, (m.gate is not null), \
+                    coalesce(nullif(btrim(k.model_label), ''), nullif(btrim(gp.model_label), ''), \
+                             (select nullif(btrim(e.kind -> 'detail' -> 'launch' ->> 'model'), '') \
+                                from spawn_events e \
+                               where e.session_id = k.session_id and e.event_name = 'execution.started' \
+                               order by e.session_seq desc limit 1)) \
+               from mission_tasks k \
+               join mission_missions m on m.id = k.mission_id \
+               left join grading_presets gp on gp.preset_id = k.preset_id \
+              where k.id = $1",
             &[&task],
         )
         .map_err(|error| crate::backend(&error))?
         .ok_or_else(|| StoreError::Backend(format!("task {task} has no row in mission_tasks")))?;
-    let (producer, revisions, has_mission_gate): (String, i32, bool) =
-        (task_row.get(0), task_row.get(1), task_row.get(2));
+    let (producer, revisions, has_mission_gate, producer_model): (
+        String,
+        i32,
+        bool,
+        Option<String>,
+    ) = (
+        task_row.get(0),
+        task_row.get(1),
+        task_row.get(2),
+        task_row.get(3),
+    );
     let (task_text, held_digest_text) = (task.to_string(), held.digest.to_string());
     let Some(reported_row) = tx
         .query_opt(TASK_CHAIN_HANDOFF, &[&task_text, &held_digest_text])
@@ -814,6 +837,7 @@ fn read_task_base_tx(
         handoff_base,
         handoff_base_tree,
         producer,
+        producer_model,
         reported_seq,
         handoff_digest,
         handoff,
@@ -988,6 +1012,7 @@ fn read_task_evidence_tx(
         judged_base,
         judged_base_tree,
         producer: base.producer,
+        producer_model: base.producer_model,
         handoff_digest: base.handoff_digest,
         handoff: base.handoff,
         handoff_snapshot,

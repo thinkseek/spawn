@@ -1227,3 +1227,56 @@ fn delivery_outcome_keeps_omitted_quality_and_by_review_in_quality() {
     assert_wall_conserved(&f["wall_clock_ms"]);
     assert_events_conserved(&f["events"]);
 }
+
+#[test]
+fn delivery_outcome_mission_scoped_conservation_ignores_other_mission_activity() {
+    let (store, schema) = store("delivery_outcome_mission_scope");
+    let mut client = admin(&schema);
+    let t0 = 1_797_300_000_000_i64;
+    let (since_ms, until_ms) = (t0, t0 + 7 * 86_400_000);
+    let m_a = store.mission_add("Mission A", &json!([]), "owner").unwrap();
+    let m_b = store.mission_add("Mission B", &json!([]), "owner").unwrap();
+    let t_b = assign_task(&store, &mut client, m_b, "mission B aborted", Some(1));
+    set_task_created(&mut client, t_b, t0 + 1_000);
+    record_control_at(
+        &mut client,
+        &json!({"type": "task.aborted", "id": t_b, "reason": "mission B abort"}),
+        t0 + 2_000,
+    );
+
+    let reader = login_store(&schema, "spawn_reader");
+    let a = reader
+        .delivery_outcome_report(since_ms, until_ms, Some(m_a))
+        .unwrap();
+    assert_eq!(a["mission_id"], m_a);
+    assert_eq!(a["overall"]["events"]["unclassified"], json!({}));
+    assert_eq!(a["overall"]["unclassified_events"], 0);
+    // The activity window remains fleet-wide and independent of the mission scope.
+    assert_eq!(
+        a["activity_window"]["events"]["unclassified"]["task.aborted"],
+        1
+    );
+    let metrics = spawn_core::coord::delivery_conservation_metrics(&a);
+    assert_eq!(metrics.get("unclassified_events").copied(), Some(0));
+    let drifts = spawn_core::coord::evaluate_conservation_witnesses(
+        &spawn_core::coord::default_delivery_conservation_chain(),
+        &metrics,
+    );
+    assert!(
+        drifts
+            .iter()
+            .all(|d| d.metric.as_str() != "unclassified_events"),
+        "mission A must not drift on mission B's unclassified event: {drifts:?}"
+    );
+
+    let fleet = reader
+        .delivery_outcome_report(since_ms, until_ms, None)
+        .unwrap();
+    assert!(fleet["mission_id"].is_null());
+    assert_eq!(
+        spawn_core::coord::delivery_conservation_metrics(&fleet)
+            .get("unclassified_events")
+            .copied(),
+        Some(1)
+    );
+}

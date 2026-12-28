@@ -180,6 +180,17 @@ fn contract_with_intent(
 }
 
 fn seal_link(contract: TaskContract, result: BaseRef, rel: &str, tag: &str) -> ChainLink {
+    seal_link_with_producer(contract, result, rel, tag, WORKER, None)
+}
+
+fn seal_link_with_producer(
+    contract: TaskContract,
+    result: BaseRef,
+    rel: &str,
+    tag: &str,
+    producer_id: &str,
+    producer_model: Option<&str>,
+) -> ChainLink {
     let code = "pub fn intent_ok() -> bool { true }\n";
     let contract_digest = contract.digest().expect("contract digest");
     let merkle_changes = vec![MerkleFileChange::Modified {
@@ -206,10 +217,11 @@ fn seal_link(contract: TaskContract, result: BaseRef, rel: &str, tag: &str) -> C
         sha(&format!("verifier:{tag}")),
         sha(&format!("evidence:{tag}")),
     );
+    let producer = text(producer_id);
     let stmt = AttestationStatement {
         contract: contract_digest,
         handoff: handoff_digest,
-        producer: text(WORKER),
+        producer: producer.clone(),
         result: result.clone(),
         result_merge: ResultMerge::Direct {},
         acceptance: contract.acceptance.clone(),
@@ -230,7 +242,7 @@ fn seal_link(contract: TaskContract, result: BaseRef, rel: &str, tag: &str) -> C
         evidence_digest,
         signature: sign_statement(GATE, &stmt),
     };
-    let producer = text(WORKER);
+    let producer_model = producer_model.map(t200);
     let result_merge = ResultMerge::Direct {};
     let proof = compute_proof_digest(&ProofInputs {
         contract: &contract_digest,
@@ -238,6 +250,7 @@ fn seal_link(contract: TaskContract, result: BaseRef, rel: &str, tag: &str) -> C
         result: &result,
         result_merge: &result_merge,
         producer: &producer,
+        producer_model: producer_model.as_ref(),
         attestation: &attestation,
         merkle_changes: &merkle_changes,
         sources: &sources,
@@ -247,6 +260,7 @@ fn seal_link(contract: TaskContract, result: BaseRef, rel: &str, tag: &str) -> C
         contract,
         handoff,
         producer,
+        producer_model,
         result,
         result_merge,
         merkle_changes,
@@ -1218,6 +1232,174 @@ fn tightness_blocks_same_model_family_and_producer_family_self_review() {
             actor_id: t120("worker-intent-v2"),
         },
     }));
+}
+
+#[test]
+fn model_family_normalizes_provider_prefixes_and_effort_suffixes() {
+    assert_eq!(
+        crate::coord::intent::model_family("anthropic/claude-sonnet-4-5"),
+        "claude"
+    );
+    assert_eq!(
+        crate::coord::intent::model_family("google/gemini-4-high"),
+        "gemini"
+    );
+    assert_eq!(crate::coord::intent::model_family("openai/gpt-5"), "gpt");
+    assert_eq!(
+        crate::coord::intent::model_family("acme/model-a-v2-high"),
+        "model-a"
+    );
+    assert!(crate::coord::same_model_family(
+        "anthropic/claude-opus-4-5",
+        "claude-sonnet-4-5"
+    ));
+    assert!(!crate::coord::same_model_family(
+        "google/gemini-4-neon",
+        "anthropic/claude-opus-4-5"
+    ));
+}
+
+#[test]
+fn delivery_conservation_metrics_scopes_unclassified_events_by_mission() {
+    // Fleet-wide reports still fold activity_window; mission-scoped reports stay
+    // strictly on that mission's own event accounting.
+    let fleet_unclassified = crate::coord::delivery_conservation_metrics(&serde_json::json!({
+        "mission_id": null,
+        "overall": { "events": { "unclassified": {} } },
+        "activity_window": { "events": { "unclassified": { "other.task": 3 } } }
+    }));
+    assert_eq!(
+        fleet_unclassified.get("unclassified_events").copied(),
+        Some(3)
+    );
+    let mission_unclassified = crate::coord::delivery_conservation_metrics(&serde_json::json!({
+        "mission_id": 7,
+        "overall": { "events": { "unclassified": {} } },
+        "activity_window": { "events": { "unclassified": { "other.task": 3 } } }
+    }));
+    assert_eq!(
+        mission_unclassified.get("unclassified_events").copied(),
+        Some(0)
+    );
+    let own_unclassified = crate::coord::delivery_conservation_metrics(&serde_json::json!({
+        "mission_id": 7,
+        "overall": { "events": { "unclassified": { "task.own": 2 } } },
+        "activity_window": { "events": { "unclassified": { "other.task": 3 } } }
+    }));
+    assert_eq!(
+        own_unclassified.get("unclassified_events").copied(),
+        Some(2)
+    );
+}
+
+#[test]
+fn producer_model_guards_chain_tightness_review_with_production_agent_ids() {
+    let anchor = base_ref(1, "s0");
+    let r1 = base_ref(2, "s1");
+    let rel = "crates/spawn-core/src/coord/intent.rs";
+    let tightness = |reviewer: &str| {
+        vec![TightnessCheck {
+            kind: TightnessCheckKind::BlindRoundTrip {},
+            author_id: t120("deepseek-v3"),
+            reviewer_id: t120(reviewer),
+            surviving_exploits: vec![],
+        }]
+    };
+    let witnesses = || {
+        vec![
+            pos("p1", "ok", Some(check_oracle("fmt"))),
+            ce("c1", "bad", Some(check_oracle("fmt"))),
+        ]
+    };
+    let cross_intent = spec(
+        "producer-model-cross",
+        &["goal"],
+        &["no leak"],
+        witnesses(),
+        tightness("google/gemini-4-neon"),
+    );
+    let cross_contract = contract_with_intent(
+        50,
+        anchor.clone(),
+        rel,
+        vec![Acceptance::Check { name: text("fmt") }],
+        Some(cross_intent),
+    );
+    let cross_bundle = bundle_of(
+        anchor.clone(),
+        vec![seal_link_with_producer(
+            cross_contract,
+            r1.clone(),
+            rel,
+            "t1",
+            "agent_worker_objective_7",
+            Some("claude-sonnet-4-5"),
+        )],
+    );
+    verify_chain(&cross_bundle, &trust_policy(), test_verify_sig)
+        .expect("cross-family reviewer passes against the producer model label");
+
+    for same in ["claude-opus-4-5", "anthropic/claude-opus-4-5"] {
+        let same_intent = spec(
+            "producer-model-same",
+            &["goal"],
+            &["no leak"],
+            witnesses(),
+            tightness(same),
+        );
+        let same_contract = contract_with_intent(
+            51,
+            anchor.clone(),
+            rel,
+            vec![Acceptance::Check { name: text("fmt") }],
+            Some(same_intent),
+        );
+        let same_bundle = bundle_of(
+            anchor.clone(),
+            vec![seal_link_with_producer(
+                same_contract,
+                r1.clone(),
+                rel,
+                "t1",
+                "agent_worker_objective_7",
+                Some("claude-sonnet-4-5"),
+            )],
+        );
+        let errs = verify_chain(&same_bundle, &trust_policy(), test_verify_sig)
+            .expect_err("same-family reviewer must be refused by producer model label");
+        assert!(
+            errs.contains(&ChainViolation::IntentViolation {
+                index: 0,
+                violation: IntentViolation::SelfReviewedTightness {
+                    node_id: t120("producer-model-same"),
+                    actor_id: t120(same),
+                },
+            }),
+            "got {errs:?}"
+        );
+    }
+
+    // Older links without `producer_model` still deserialize and serialize byte-clean.
+    let old_link = seal_link(
+        cross_contract_without_intent(52, anchor.clone(), rel),
+        r1,
+        rel,
+        "t1",
+    );
+    let old_json = serde_json::to_value(&old_link).expect("json");
+    assert!(old_json.get("producer_model").is_none());
+    let decoded: ChainLink = serde_json::from_value(old_json).expect("old link decodes");
+    assert!(decoded.producer_model.is_none());
+}
+
+fn cross_contract_without_intent(task: i64, base: BaseRef, rel: &str) -> TaskContract {
+    contract_with_intent(
+        task,
+        base,
+        rel,
+        vec![Acceptance::Check { name: text("fmt") }],
+        None,
+    )
 }
 
 #[test]

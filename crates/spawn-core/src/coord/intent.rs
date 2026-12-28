@@ -65,27 +65,80 @@ fn valid_metric(raw: &str) -> bool {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
         })
 }
+fn is_model_family(tok: &str) -> bool {
+    matches!(
+        tok,
+        "claude" | "gpt" | "gemini" | "deepseek" | "seed" | "qwen" | "llama" | "o1" | "o3" | "o4"
+    )
+}
+fn is_model_provider(tok: &str) -> bool {
+    matches!(
+        tok,
+        "anthropic"
+            | "openai"
+            | "google"
+            | "meta"
+            | "xai"
+            | "mistral"
+            | "mistralai"
+            | "cohere"
+            | "alibaba"
+            | "moonshot"
+            | "bytedance"
+            | "zhipu"
+            | "azure"
+            | "bedrock"
+            | "vertex"
+            | "openrouter"
+    )
+}
 pub(super) fn model_family(raw: &str) -> String {
     let canonical = canonical_principal(raw);
-    let toks: Vec<&str> = canonical
+    // Provider prefixes (`anthropic/claude-sonnet-4-5`, `google/gemini-4-high`) name
+    // how a model is served, not its family: compare only the model identifier.
+    let model_part = canonical
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(&canonical);
+    let mut toks: Vec<&str> = model_part
         .split(|ch: char| matches!(ch, '-' | '_' | '.' | ':' | '/') || ch.is_whitespace())
         .filter(|tok| !tok.is_empty())
         .collect();
+    while toks.len() > 1
+        && !is_model_family(toks[0])
+        && is_model_provider(toks[0])
+        && toks[1..].iter().any(|tok| is_model_family(tok))
+    {
+        toks.remove(0);
+    }
     let Some(&first) = toks.first() else {
         return String::new();
     };
-    if matches!(
-        first,
-        "claude" | "gpt" | "gemini" | "deepseek" | "seed" | "qwen" | "llama" | "o1" | "o3" | "o4"
-    ) {
+    if is_model_family(first) {
         return first.to_string();
     }
     let is_version = |tok: &str| {
         let stripped = tok.strip_prefix('v').unwrap_or(tok);
         !stripped.is_empty() && stripped.bytes().all(|b| b.is_ascii_digit())
     };
+    let is_effort = |tok: &str| {
+        matches!(
+            tok,
+            "minimal"
+                | "low"
+                | "medium"
+                | "high"
+                | "max"
+                | "xhigh"
+                | "none"
+                | "thinking"
+                | "reasoning"
+                | "reason"
+                | "extended"
+        )
+    };
     let mut end = toks.len();
-    while end > 1 && is_version(toks[end - 1]) {
+    while end > 1 && (is_version(toks[end - 1]) || is_effort(toks[end - 1])) {
         end -= 1;
     }
     toks[..end].join("-")
@@ -530,9 +583,14 @@ const BENIGN_FAILURES: &str = "manual_cancel mission_dropped already_solved_on_b
 pub fn delivery_conservation_metrics(report: &serde_json::Value) -> Map<String, u64> {
     let sum = |v: &serde_json::Value| -> u64 { v.as_object().into_iter().flatten().map(|(_, n)| n.as_u64().unwrap_or(0)).sum() };
     let ov = &report["overall"];
+    let unclassified = if report["mission_id"].is_null() {
+        sum(&ov["events"]["unclassified"]).max(sum(&report["activity_window"]["events"]["unclassified"]))
+    } else {
+        sum(&ov["events"]["unclassified"])
+    };
     let mut m = Map::from([
         ("wall_gap_ms".into(), ov["wall_gap_ms"].as_i64().and_then(|g| u64::try_from(g).ok()).unwrap_or(0)),
-        ("unclassified_events".into(), sum(&ov["events"]["unclassified"]).max(sum(&report["activity_window"]["events"]["unclassified"]))),
+        ("unclassified_events".into(), unclassified),
         ("ambiguous_actors".into(), ov["actors"]["ambiguous"].as_u64().unwrap_or(0)),
     ]);
     for (k, v) in ov["failure_reasons"].as_object().into_iter().flatten() {
@@ -593,12 +651,14 @@ pub(super) fn verify_link_intent(
     index: usize,
     ctr: &TaskContract,
     producer: &Text<200>,
+    producer_model: Option<&Text<200>>,
     out: &mut CVs,
 ) {
     let Some(spec) = &ctr.intent else {
         return;
     };
-    for violation in contract_intent_violations(spec, &ctr.acceptance, Some(producer.as_str())) {
+    let label = producer_model.map_or(producer.as_str(), Text::as_str);
+    for violation in contract_intent_violations(spec, &ctr.acceptance, Some(label)) {
         out.push(ChainViolation::IntentViolation { index, violation });
     }
 }
