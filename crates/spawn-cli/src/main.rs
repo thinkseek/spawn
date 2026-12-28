@@ -7,7 +7,6 @@ mod admission;
 mod agent_cmd;
 mod agent_jobs;
 mod alerts;
-mod auth;
 mod automations;
 mod automations_cli;
 mod backup;
@@ -36,7 +35,6 @@ mod feature_sync;
 mod feature_verify;
 mod follow_up_cli;
 mod follow_up_files;
-mod friction_analyst;
 mod gate;
 mod gc;
 mod grading;
@@ -44,7 +42,6 @@ mod guardian_judge;
 mod integrate;
 mod judge_watch;
 mod main_merge;
-mod managed_sources;
 mod mask;
 mod memory;
 mod missions;
@@ -145,9 +142,7 @@ const MORE_USAGE: &str = concat!(
      spawn cost (price set <model> (--price <input,output,cache_write,cache_read> | --price-like <model> | --price-free) | bill import (--csv <path> | --json <path>) | bill rollback <source> <document_id> | fx set <currency> <rate_to_usd> [--effective-ms <ms>] [--source <name>] | attest --receipt <path> --key-file <path> | usage-ingest --node <slug> --stdin)\n       \
      spawn policy show|set|grant|revoke|account|dispatch|reconcile|audit ...   (dispatch policy, relaxation grants and atomic budget caps: spawn policy --help for each verb's flags)\n       \
      spawn grade register|list|exam|onboard|lock-grade|unlock-grade|enable|disable|calibrate|upkeep|init-topdown|status|route|replay|diagnose|eval-router ...   (the grading catalog: spawn grade --help for each verb's flags)\n       \
-     spawn friction analyze [--window-hours N] [--sink spawn|github] [--scope <label>] [--repo owner/name] [--apply] [--wake-supervisor] [--json]\n       \
      spawn prov index|who|show|blast|revert|split|compose|snapshot|refs|rollback|durability ...   (file provenance: spawn prov --help for each verb's flags)\n       \
-     spawn source init|list|show|sync|export ...   (internal source and metadata store: spawn source --help for each verb's flags)\n       \
      spawn config check [--config <path>] [--json]\n       \
      spawn config effective [--config <path>] [--json]\n       \
      spawn config init --data-dir <dir> [--name <name>] [--output <file>] [--from-host]\n       \
@@ -157,10 +152,6 @@ const MORE_USAGE: &str = concat!(
      spawn trace --task <id> [--json]\n       spawn trace --summary [--since <90s|30m|2h|1d|ms>] [--json]\n       \
      spawn dataset export --out <dir>   (private redacted SWE trajectory JSONL + summary; spawn dataset export --help for flags)\n       \
      spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]\n       \
-     spawn auth list [--config <path>] [--json]\n       \
-     spawn auth add-relay <name> --url <url> (--key-env <VAR> | --key-file <PATH>) [--engines claude,codex] [--tiers L1,L2,L3] [--config <path>] [--json]\n       \
-     spawn auth login <agy|claude|codex> [--profile <name>] [--config <path>]\n       \
-     spawn auth check [--config <path>] [--json]\n       \
      spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]\n       \
      spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]\n       \
      spawn follow-up set --session <session_id> --key <key> (--in <ms> | --at <epoch_ms>) --note <note> [--json]\n       \
@@ -286,17 +277,7 @@ const COMMANDS: &[Command] = &[
     cmd("cost", &[cost::USAGE], cost::command),
     cmd("policy", &[admission::USAGE], admission::command),
     cmd("grade", &[grading::USAGE], grading::command),
-    cmd(
-        "friction",
-        &[friction_analyst::USAGE],
-        friction_analyst::command,
-    ),
     cmd("prov", &[provenance::USAGE], provenance::command),
-    cmd(
-        "source",
-        &[managed_sources::USAGE],
-        managed_sources::command,
-    ),
     cmd("scratch", &[scratch_owner::USAGE], scratch_owner::command),
     cmd("tail", &[inspect::TAIL_USAGE], |r| {
         inspect::tail(&Flags::parse(r)?)
@@ -312,7 +293,6 @@ const COMMANDS: &[Command] = &[
     cmd("doctor", &[config_file::DOCTOR_USAGE], |r| {
         config_file::doctor_command(None, r, &config::process_env_for_config)
     }),
-    cmd("auth", &[auth::USAGE], auth::command),
     cmd("gc", &[gc::USAGE], gc::command),
     cmd("ops", &[ops::USAGE], ops::command),
     Command {
@@ -556,7 +536,6 @@ pub(crate) fn dispatch() -> Result<i32, String> {
                 &config::process_env_for_config,
             );
         }
-        "auth" => return auth::command_with_config(cli_config.as_deref(), &rest),
         _ => {}
     }
     let stateless_ctx = row.name == "context"
@@ -655,10 +634,6 @@ mod tests {
             "spawn agent interrupt <addr> [--timeout <duration>] [--socket <path>] [--json]",
             "spawn agent wait <addr> [--timeout <duration>] [--after-turn <n>] [--output <text>] [--socket <path>] [--json]",
             "spawn agent queue <list|get|add|edit|reorder|promote|requeue|cancel|drain> <addr> [...] [--socket <path>] [--json]",
-            "spawn auth list [--config <path>] [--json]",
-            "spawn auth add-relay <name> --url <url>",
-            "spawn auth login <agy|claude|codex>",
-            "spawn auth check [--config <path>] [--json]",
             "spawn status [--json]",
             "spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]",
         ] {
@@ -697,7 +672,6 @@ mod tests {
             "storage",
             "gc",
             "agent",
-            "auth",
             "status",
             "say",
         ] {
@@ -716,7 +690,10 @@ mod tests {
         uniq.sort_unstable();
         uniq.dedup();
         assert_eq!(uniq.len(), words.len());
-        for removed in ["dispatch", "charter", "hook", "corpus", "judge", "secret"] {
+        for removed in [
+            "dispatch", "charter", "hook", "corpus", "judge", "secret", "auth", "source",
+            "friction",
+        ] {
             assert!(!words.contains(&removed) && find(removed).is_none());
         }
         for core in [
@@ -791,7 +768,7 @@ mod tests {
         let n = all_words.len();
         all_words.sort_unstable();
         all_words.dedup();
-        assert_eq!((all_words.len(), COMMANDS.len()), (n, 52));
+        assert_eq!((all_words.len(), COMMANDS.len()), (n, 49));
 
         for command in COMMANDS {
             assert!(!own_entries(command).is_empty(), "{}", command.name);

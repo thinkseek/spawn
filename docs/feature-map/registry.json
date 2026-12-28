@@ -897,7 +897,6 @@
         "Cargo.toml",
         "crates/spawn-cli/Cargo.toml",
         "crates/spawn-cli/src/agent_cmd.rs",
-        "crates/spawn-cli/src/auth.rs",
         "crates/spawn-cli/src/commands/inspect.rs",
         "crates/spawn-cli/src/commands/inspect_tests.rs",
         "crates/spawn-cli/src/commands/loops.rs",
@@ -1386,7 +1385,6 @@
         "crates/spawn-cli/src/disk/monitor.rs",
         "crates/spawn-cli/src/disk/tests/mod.rs",
         "crates/spawn-cli/src/dispatch.rs",
-        "crates/spawn-cli/src/managed_sources.rs",
         "crates/spawn-cli/src/push.rs",
         "crates/spawn-cli/src/recover/prompts.rs",
         "crates/spawn-cli/src/rewrite_guard.rs",
@@ -2585,7 +2583,6 @@
       "files": [
         "web/src/components/grading/UiEvalPanel.tsx",
         "crates/spawn-cli/src/deliver/state.rs",
-        "crates/spawn-cli/src/friction_analyst.rs",
         "crates/spawn-cli/src/grading.rs",
         "crates/spawn-cli/src/grading/drift_matrix.rs",
         "crates/spawn-cli/src/grading/eval_router.rs",

@@ -146,26 +146,6 @@ pub(crate) fn git_exit_bool(dir: &Path, args: &[&str], label: &str) -> Result<bo
     }
 }
 
-/// Run `git <flag> <dir> <args>` (e.g. `--git-dir` or `-C`), returning trimmed stdout.
-pub(crate) fn git_with_flag(flag: &str, dir: &Path, args: &[&str]) -> Result<String, String> {
-    let shown = dir.display().to_string();
-    let mut full = Vec::with_capacity(args.len() + 2);
-    full.extend([flag, shown.as_str()]);
-    full.extend_from_slice(args);
-    let out = controller_git()
-        .args(&full)
-        .output()
-        .map_err(|e| format!("run git {}: {e}", args.first().copied().unwrap_or("")))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            full.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 /// Run a prepared git [`std::process::Command`], requiring success, returning trimmed stdout.
 pub(crate) fn git_command_checked(
     mut command: std::process::Command,
