@@ -30,7 +30,11 @@ const INSTRUCTIONS: &str = "What is the semantic state of this coding agent sess
 Deterministic rules could not decide it; `ambiguity` says why. Read \
 `screen_tail`, the agent's terminal as a person would see it, and `task`, \
 what the agent was asked to do. An agent that ended its turn with a question \
-or a request for a decision is BLOCKED, not WAITING. An agent whose task is \
+or a request for a decision is BLOCKED, not WAITING. An agent stopped by an \
+API, quota, rate-limit, or auth error (e.g. API Error, 429, 503, quota usage \
+limit, rate limit) or stuck on an interactive CLI prompt (e.g. Update \
+available / enter continue · esc skip, Syntax theme: / onboarding picker, \
+trust or permission dialog) is BLOCKED, not WAITING. An agent whose task is \
 done and that says so is COMPLETED.";
 const NEEDS_HUMAN_INSTRUCTIONS: &str = "Does this agent need a human to answer, decide, \
 approve or fix something before it can continue its task?";
@@ -38,8 +42,12 @@ approve or fix something before it can continue its task?";
 fn description(state: SemanticState) -> &'static str {
     match state {
         SemanticState::Working => "the agent is running a tool or a model turn",
-        SemanticState::Waiting => "the agent stopped and waits for the next prompt",
-        SemanticState::Blocked => "the agent waits for a permission answer from a human",
+        SemanticState::Waiting => {
+            "the agent stopped cleanly at a ready prompt and waits for the next task"
+        }
+        SemanticState::Blocked => {
+            "the agent is blocked on a permission dialog, human question, API/quota/auth error (429, 503, quota limit), or interactive CLI modal (update prompt, theme/onboarding picker)"
+        }
         SemanticState::Completed => "the task reached a terminal state",
         SemanticState::Unknown => "the evidence is not enough to decide",
     }
@@ -199,10 +207,19 @@ impl StateJudge for JevJudge {
     }
 
     fn judge(&self, input: &JudgeInput) -> Result<Judgement, JudgeError> {
+        self.judge_within(input, self.config.timeout)
+    }
+
+    fn judge_within(&self, input: &JudgeInput, timeout: Duration) -> Result<Judgement, JudgeError> {
+        let effective = self.config.timeout.min(timeout);
+        if effective.is_zero() {
+            return Err(JudgeError::Unavailable("judge deadline exhausted".into()));
+        }
+        let deadline = Instant::now() + effective;
         let body = build_request_for(input, &self.config.model);
         let text = match &self.config.out_sock {
-            Some(path) => post_json_unix(path, &body, self.config.timeout),
-            None => post_json(&endpoint(&self.config.base_url), &body, self.config.timeout),
+            Some(path) => post_json_unix(path, &body, deadline),
+            None => post_json(&endpoint(&self.config.base_url), &body, deadline),
         }
         .map_err(JudgeError::Unavailable)?;
         parse_reply(&text)
@@ -282,37 +299,105 @@ fn dechunk(body: &str) -> Result<String, String> {
     }
 }
 
-fn post_json(url: &str, body: &str, timeout: Duration) -> Result<String, String> {
+fn rem(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "judge deadline exhausted".into())
+}
+
+fn resolve_addr(address: &str, deadline: Instant) -> Result<std::net::SocketAddr, String> {
+    if let Ok(sa) = address.parse() {
+        return Ok(sa);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let owned = address.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(owned.to_socket_addrs().map(|mut it| it.next()));
+    });
+    match rx.recv_timeout(rem(deadline)?) {
+        Ok(Ok(Some(sa))) => Ok(sa),
+        Ok(Ok(None)) => Err(format!("resolve {address}: no address")),
+        Ok(Err(e)) => Err(format!("resolve {address}: {e}")),
+        Err(_) => Err("judge deadline exhausted".into()),
+    }
+}
+
+fn post_json(url: &str, body: &str, deadline: Instant) -> Result<String, String> {
     let (host, port, path) = split_url(url)?;
     let address = format!("{host}:{port}");
-    let socket = address
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {address}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("resolve {address}: no address"))?;
-    let stream = TcpStream::connect_timeout(&socket, timeout)
+    let socket = resolve_addr(&address, deadline)?;
+    let stream = TcpStream::connect_timeout(&socket, rem(deadline)?)
         .map_err(|e| format!("connect {address}: {e}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
-        .map_err(|e| format!("set timeout: {e}"))?;
-    post_json_over_stream(stream, &host, &path, body)
+    post_json_over_stream(stream, &host, &path, body, deadline, |s, t| {
+        s.set_read_timeout(Some(t))
+            .and_then(|()| s.set_write_timeout(Some(t)))
+    })
 }
 
 #[cfg(unix)]
-fn post_json_unix(path: &Path, body: &str, timeout: Duration) -> Result<String, String> {
-    validate_out_sock(path)?;
-    let stream = UnixStream::connect(path)
-        .map_err(|e| format!("connect out.sock {}: {e}", path.display()))?;
+fn connect_unix_deadline(path: &Path, deadline: Instant) -> Result<UnixStream, String> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, connect, socket, sockopt};
+    let label = path.display();
+    let addr = SocketAddrUnix::new(path).map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    let fd = socket(AddressFamily::UNIX, SocketType::STREAM, None)
+        .map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    fcntl_setfd(&fd, FdFlags::CLOEXEC)
+        .and_then(|()| ioctl_fionbio(&fd, true))
+        .map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    loop {
+        let wait = rem(deadline)?;
+        match connect(&fd, &addr) {
+            Ok(()) => break,
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => std::thread::sleep(wait.min(Duration::from_millis(10))),
+            Err(Errno::INPROGRESS) => {
+                loop {
+                    let ts = Timespec::try_from(rem(deadline)?).map_err(|_| "timeout overflow")?;
+                    let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                    match poll(&mut fds, Some(&ts)) {
+                        Ok(0) => return Err("judge deadline exhausted".into()),
+                        Ok(_) => break,
+                        Err(Errno::INTR) => {}
+                        Err(e) => return Err(format!("connect out.sock {label}: {e}")),
+                    }
+                }
+                match sockopt::socket_error(&fd) {
+                    Ok(Ok(())) => break,
+                    Ok(Err(e)) | Err(e) => return Err(format!("connect out.sock {label}: {e}")),
+                }
+            }
+            Err(e) => return Err(format!("connect out.sock {label}: {e}")),
+        }
+    }
+    let stream = UnixStream::from(fd);
     stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
-        .map_err(|e| format!("set timeout: {e}"))?;
-    post_json_over_stream(stream, "spawn-out", OUT_JEV_CALL_PATH, body)
+        .set_nonblocking(false)
+        .map_err(|e| format!("connect out.sock {label}: {e}"))?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+fn post_json_unix(path: &Path, body: &str, deadline: Instant) -> Result<String, String> {
+    validate_out_sock(path)?;
+    let stream = connect_unix_deadline(path, deadline)?;
+    post_json_over_stream(
+        stream,
+        "spawn-out",
+        OUT_JEV_CALL_PATH,
+        body,
+        deadline,
+        |s, t| {
+            s.set_read_timeout(Some(t))
+                .and_then(|()| s.set_write_timeout(Some(t)))
+        },
+    )
 }
 
 #[cfg(not(unix))]
-fn post_json_unix(_path: &Path, _body: &str, _timeout: Duration) -> Result<String, String> {
+fn post_json_unix(_path: &Path, _body: &str, _deadline: Instant) -> Result<String, String> {
     Err("out.sock UDS transport requires Unix".into())
 }
 
@@ -321,23 +406,40 @@ fn post_json_over_stream<S: Read + Write>(
     host: &str,
     path: &str,
     body: &str,
+    deadline: Instant,
+    set_timeout: impl Fn(&S, Duration) -> std::io::Result<()>,
 ) -> Result<String, String> {
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("write request: {e}"))?;
+    let (bytes, mut written) = (request.as_bytes(), 0);
+    while written < bytes.len() {
+        set_timeout(&stream, rem(deadline)?).map_err(|e| format!("set timeout: {e}"))?;
+        let n = stream
+            .write(&bytes[written..])
+            .map_err(|e| format!("write request: {e}"))?;
+        if n == 0 {
+            return Err("write request: eof".into());
+        }
+        written += n;
+    }
+    stream.flush().map_err(|e| format!("write request: {e}"))?;
 
-    let mut raw = Vec::new();
-    (&mut stream)
-        .take(MAX_RESPONSE_BYTES)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response: {e}"))?;
-    if raw.len() as u64 == MAX_RESPONSE_BYTES {
-        return Err("response exceeded maximum size".into());
+    let max = usize::try_from(MAX_RESPONSE_BYTES).unwrap_or(usize::MAX);
+    let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        set_timeout(&stream, rem(deadline)?).map_err(|e| format!("set timeout: {e}"))?;
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| format!("read response: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n.min(max - raw.len())]);
+        if raw.len() == max {
+            return Err("response exceeded maximum size".into());
+        }
     }
     let text = String::from_utf8_lossy(&raw);
     let (head, payload) = text
