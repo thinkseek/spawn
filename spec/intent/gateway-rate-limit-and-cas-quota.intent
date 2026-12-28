@@ -1,0 +1,44 @@
+# Spawn node-gateway pre/post-auth rate limiting and CAS sync quota intent specification
+# Anchors PR #1165 hardening: spoofed requests never debit victim node buckets,
+# snapshot parents are bounded and deduplicated, parent_snapshot must be a valid
+# snapshot/commit envelope, batch-put pre-validates chunk indexes with partial
+# accounting, and cas/have deduplicates probes.
+
+node gateway-rate-limit-and-cas-quota
+  must_hold: Pre-auth rate limits debit only the source address so unauthenticated or invalid-signature requests never debit a victim node bucket
+  must_hold: Post-auth node rate limits apply only after signature verification and isolate distinct node buckets
+  must_hold: Snapshot encoding and decoding reject duplicate or excess parent digests before any lineage or ancestor read
+  must_hold: CAS checkpoint parent_snapshot must decode as a valid snapshot or commit envelope so blobs and trees never poison GC roots
+  must_hold: batch-put pre-validates framing, digests, and ChunkIndex chunks before writing any entry or reserving upload slots
+  must_hold: Mid-batch failure commits accounting only for already-written digests and never leaves uncharged stored objects
+  must_hold: cas/have deduplicates digest probes while preserving request ordering and duplicate results in the response
+  must_hold: TreeWalker memoizes shared chunked blob expansion once while keeping the exact authorized graph
+  must_hold: CAS staging caps reject oversized batches without mutation and SCB1 batch endpoints enforce pre-auth framing bounds
+  must_hold: Fenced CAS checkpoints reject stale lease epochs and cross-job CAS reads stay isolated
+  must_not: Debit a victim node rate bucket from an unauthenticated or spoofed node_id request before signature verification
+  must_not: Accept duplicate, oversized, blob, or tree parent references that poison checkpoint lineage or GC roots
+  must_not: Write or leave uncharged CAS objects after batch-put prevalidation or mid-batch failure
+  must_not: Issue duplicate cas/have probes or re-expand a shared chunked blob into a divergent graph
+  must_not: Accept stale lease epochs, malformed SCB1 frames, or over-cap batches on CAS sync routes
+  positive p_pre_auth_source_limit oracle=test:spoofed_invalid_signature_requests_do_not_drain_victim_node_bucket: Spoofed invalid-signature requests fail 401 without draining the victim node bucket
+  positive p_limiter_buckets oracle=test:fixtures_rejects_prefix_artifacts_rate_limits_and_pkcs8: Source and node limiter buckets refill independently and are consumed separately
+  positive p_snapshot_parent_bounds oracle=test:snapshot_decode_rejects_duplicate_and_excess_parents: Snapshot encode and decode reject duplicate and more-than-1024 parents while accepting exactly 1024
+  positive p_checkpoint_bad_lineage oracle=test:cas_sync_checkpoint_rejects_malformed_snapshot_lineage: Checkpoints reject duplicate and excess parent digests before ancestry reads
+  positive p_checkpoint_blob_parent oracle=test:cas_sync_checkpoint_rejects_blob_parent_snapshot: Checkpoint rejects a blob digest presented as parent_snapshot
+  positive p_batch_prevalidate oracle=test:cas_sync_batch_put_prevalidates_chunk_indexes: batch-put rejects a missing ChunkIndex chunk before writing earlier entries and accepts in-batch chunks
+  positive p_batch_accounting oracle=test:cas_sync_authz_isolation_staging_cap_and_scb1_batch_contract: Batch-put dedupes repeats, caps staged bytes, and isolates jobs and fenced leases
+  positive p_have_dedupe oracle=test:cas_sync_have_dedupes_duplicate_digests: cas/have preserves duplicate ordering while probing each unique digest once
+  positive p_have_probe_once oracle=test:cas_have_probes_each_unique_digest_once_and_preserves_duplicates: Have partitioning probes each unique digest once and preserves duplicates
+  positive p_tree_walker_memo oracle=test:tree_walker_expands_shared_chunked_blob_once_and_keeps_exact_graph: TreeWalker expands a shared chunked blob once and keeps the exact graph
+  positive p_scb1_pre_auth oracle=test:scb1_pre_auth_validation_and_core_module_contracts: SCB1 batch-get and batch-put framing, caps, and digests fail closed before DB access
+  positive p_cas_fence oracle=test:cas_sync_chunked_merkle_checkpoint_idempotency_and_fencing: Chunked Merkle checkpoints deduplicate and reject stale epochs with lease_fenced
+  counterexample c_spoof_bucket_drain oracle=test:spoofed_invalid_signature_requests_do_not_drain_victim_node_bucket: Invalid signatures with spoofed node ids must not consume the victim node bucket
+  counterexample c_duplicate_parents oracle=test:snapshot_decode_rejects_duplicate_and_excess_parents: Duplicate or more-than-1024 snapshot parents must fail decode and encode with bad format
+  counterexample c_blob_parent_snapshot oracle=test:cas_sync_checkpoint_rejects_blob_parent_snapshot: A blob digest cannot be accepted as parent_snapshot lineage
+  counterexample c_malformed_lineage oracle=test:cas_sync_checkpoint_rejects_malformed_snapshot_lineage: Duplicate and excess checkpoint parent digests must be refused with bad_request
+  counterexample c_batch_prevalidate_mutation oracle=test:cas_sync_batch_put_prevalidates_chunk_indexes: An invalid ChunkIndex entry must leave earlier batch entries unwritten and uncharged
+  counterexample c_staging_overcap oracle=test:cas_sync_authz_isolation_staging_cap_and_scb1_batch_contract: A batch over the staging cap must return 413 without mutating or charging state
+  counterexample c_have_duplicate_probes oracle=test:cas_sync_have_dedupes_duplicate_digests: Duplicate cas/have probes must be deduplicated yet keep duplicates in the reply
+  counterexample c_tree_walker_reexpand oracle=test:tree_walker_expands_shared_chunked_blob_once_and_keeps_exact_graph: A second tree sharing a chunked blob must reuse the memoized expansion
+  counterexample c_scb1_bad_frame oracle=test:scb1_pre_auth_validation_and_core_module_contracts: Malformed SCB1 batch frames, oversize bodies, and hash mismatches must be refused
+  counterexample c_stale_epoch_checkpoint oracle=test:cas_sync_chunked_merkle_checkpoint_idempotency_and_fencing: A checkpoint with a fenced stale lease epoch must fail with lease_fenced

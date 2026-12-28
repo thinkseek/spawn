@@ -1,0 +1,54 @@
+# Spawn serve auth, attach-ticket isolation, and read-only settings intent specification
+# Anchors fail-closed request guards, viewer read-only enforcement, single-use
+# time-bounded attach tickets, the #/agents two-screen terminal boundary, and
+# zero-mutation settings and subscriptions surfaces.
+
+node serve-auth-and-attach-isolation
+  must_hold: Unauthorized, expired, tampered, or cross-origin requests fail closed before any write or side effect
+  must_hold: Viewer tokens are read-only and cannot escalate to interactive PTY input or mutation endpoints
+  must_hold: Attach tickets are terminal-bound, single-use under concurrent redemption, and bounded by capacity and expiry
+  must_hold: Observe-mode attach rejects client input and never relays input frames while interactive sessions relay input, resize, and close
+  must_hold: Two-screen #/agents keeps Screen 1 semantic swarm status separate from the standalone Screen 2 terminal surface
+  must_hold: Read-only settings and subscriptions surfaces expose zero write mutations and leak no credentials
+  must_hold: Device cookies bind origin, CSRF, and revocation boundaries with strict same-origin checks
+  must_hold: Master and agent queue writes enforce principal, target-session, and replay guards while viewer requests are refused
+  must_not: Allow unauthorized, expired, or cross-origin requests to mutate state or escalate a viewer token to interactive input
+  must_not: Accept a replayed, cross-terminal, or expired attach ticket or relay observe-mode input to a PTY
+  must_not: Expose write mutation routes, raw credentials, or mixed terminal UI on read-only settings and agents surfaces
+  positive p_auth_fail_closed oracle=test:auth_proc_open_networks_and_token_guards_matrix: Peer credential checks, open-network validation, and token guards fail closed
+  positive p_write_guards oracle=test:http_write_guards_validation_and_backlog_prompt: Write routes enforce auth, origin, content type, body limits, and schema validation
+  positive p_human_input_idempotent oracle=test:human_input_key_and_master_message_reach_test_schema_once: Human input keys and master messages reach the schema idempotently once
+  positive p_viewer_token_mint oracle=test:viewer_token_ttl_mint_verify_and_auth_contracts: Viewer TTL parsing and minting enforce bounds and derive a subkey
+  positive p_viewer_token_verify oracle=test:viewer_token_verify_and_bearer_auth_contracts: Viewer token verification and bearer auth reject tampered, expired, and wrong-secret tokens
+  positive p_device_principal_deadlines oracle=test:device_token_principal_deadlines_and_constant_time_eq_contracts: Device token principals, stream deadlines, and constant-time comparison hold
+  positive p_viewer_rbac oracle=test:viewer_token_rbac_and_sse_concurrency_under_reads_one: Viewer tokens are read-only on mutations while SSE reads stay concurrent
+  positive p_viewer_token_cli oracle=test:viewer_token_cli_emits_tokens_enforces_cred_mode_rejects_bad_flags_and_prints_help: Viewer token CLI enforces credential mode and rejects bad flags
+  positive p_ticket_authz_assistant oracle=test:ticket_authorization_matrix_viewer_403_observe_only_409_operator_200: Ticket auth returns 403 for viewers, 409 for observe-only, and 200 for operators
+  positive p_ticket_map oracle=test:ticket_map_slots_drain_and_checkpoint_matrix: Ticket map caps, expiry, slot caps, and checkpoint deadlines hold
+  positive p_attach_protocol oracle=test:attach_protocol_parsing_and_policy_matrix: Attach protocol parsing, origin canonicalization, modes, and client controls fail closed
+  positive p_ws_decoder oracle=test:ws_decoder_and_outbound_queue_contract: WebSocket decoding and outbound queue contracts enforce framing limits
+  positive p_observe_rejects_input oracle=test:observe_rejects_input_and_interactive_session_relays_input_resize_and_close: Observe attach rejects input without relaying while interactive relays input, resize, and close
+  positive p_ticket_replay_race oracle=test:http_admission_and_attach_ticket_binding_replay_race_contracts: Attach ticket binding and concurrent redemption yield one upgrade and reject replays
+  positive p_ticket_wire_guards oracle=test:ticket_wire_framing_guards_and_busy_refusal_contract: Attach ticket framing guards and busy refusals release resources in order
+  positive p_structured_queue_no_screen oracle=test:structured_queue_uses_inventory_without_a_screen_or_preemptive_interrupt: Structured queue uses inventory without a raw screen or preemptive interrupt
+  positive p_agent_queue_guard oracle=test:agent_queue_and_master_auth_target_guard_and_overnight_replay: Agent queue and master writes enforce principal, target-session, and replay guards
+  positive p_agent_http_rbac oracle=test:agent_http_rbac_snapshot_action_and_error_status_matrix: Agent HTTP routes enforce RBAC, snapshot, action, and error status boundaries
+  positive p_gateway_bridge_scope oracle=test:gateway_bridge_scope_attach_relay_and_observed_events: Gateway bridge scope gates snapshots and relays observed terminal events cleanly
+  positive p_subscriptions_read_only oracle=test:the_subscription_routes_answer_and_hold_no_credential: Subscription routes report read_only and refuse POST mutations with 405 or 404
+  positive p_subscriptions_no_cred oracle=test:the_answer_holds_no_credential_shaped_field: Subscription answers contain no credential-shaped fields
+  positive p_mask_account oracle=test:a_masked_account_keeps_no_raw_identifier: Masked account identifiers keep no raw identifier
+  positive p_extra_quotas_surface oracle=test:extra_quotas_and_split_reset_fields_surface_on_subscriptions_view: Extra quotas and split reset fields surface on the read-only subscriptions view
+  positive p_device_auth_origin oracle=test:device_auth_origin_forwarded_https_cookie_and_cache_race_matrix: Device auth origin, forwarded HTTPS, cookie, and cache race checks hold
+  positive p_device_cookie_bind oracle=test:precomputed_snapshot_device_cookie_and_server_error_hooks: Device cookies bind CSRF and revoke while precomputed snapshots stay read-only
+  counterexample c_unauth_mutation oracle=test:http_write_guards_validation_and_backlog_prompt: Missing tokens, wrong origins, wrong content types, and oversize bodies must be refused
+  counterexample c_expired_token oracle=test:viewer_token_verify_and_bearer_auth_contracts: Expired, tampered, empty-secret, and malformed viewer tokens must authenticate as None
+  counterexample c_origin_guard oracle=test:auth_proc_open_networks_and_token_guards_matrix: Bad CIDR ranges, remote non-open peers, and loopback mismatches must fail closed
+  counterexample c_viewer_escalation oracle=test:ticket_authorization_matrix_viewer_403_observe_only_409_operator_200: A viewer token must be refused interactive attach with 403 read-only
+  counterexample c_observe_input_relay oracle=test:observe_rejects_input_and_interactive_session_relays_input_resize_and_close: Observe mode must reject input and never send WIRE_DATA upstream
+  counterexample c_ticket_replay oracle=test:http_admission_and_attach_ticket_binding_replay_race_contracts: A reused or terminal-mismatched attach ticket must be refused
+  counterexample c_ticket_capacity_expiry oracle=test:ticket_map_slots_drain_and_checkpoint_matrix: Expired tickets, over-capacity tickets, and exhausted peer slots must be refused
+  counterexample c_queue_raw_screen oracle=test:structured_queue_uses_inventory_without_a_screen_or_preemptive_interrupt: A structured driver queue must not fall back to raw screen guards or preemptive interrupts
+  counterexample c_settings_write_route oracle=test:the_subscription_routes_answer_and_hold_no_credential: POST to subscriptions and removed mutation routes must return 405 or 404
+  counterexample c_credential_leak oracle=test:the_answer_holds_no_credential_shaped_field: Subscription views must not emit credential, token, or secret shaped fields
+  counterexample c_cookie_csrf_revoke oracle=test:precomputed_snapshot_device_cookie_and_server_error_hooks: Device cookie binding, CSRF, and revocation must reject cross-boundary use
+  counterexample c_queue_guard_refusal oracle=test:agent_queue_and_master_auth_target_guard_and_overnight_replay: Wrong principal, viewer, and target-session drift must be refused without mutation
