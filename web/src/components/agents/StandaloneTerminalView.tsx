@@ -107,6 +107,13 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     [address],
   );
   const selectionEpochRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const viewportContainerRef = useRef<HTMLDivElement | null>(null);
   const attachControllerRef = useRef<TerminalInputWriter | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -139,6 +146,9 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     snap.resetAll();
     setTerminals([]);
     setOptimisticMessage(null);
+    setComposerText("");
+    setComposerBusy(false);
+    setComposerError(null);
   });
 
   const prevAddressRef = useRef(activeAddress);
@@ -148,6 +158,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     resetAttach();
     snap.selectAddress(activeAddress);
     setOptimisticMessage(null);
+    setComposerText("");
+    setComposerBusy(false);
     setComposerError(null);
   }
 
@@ -267,10 +279,13 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
       answers?: Record<string, string>;
     }): Promise<string | null> => {
       if (!activeAddress) return t("无效终端地址", "Invalid terminal address");
-      const res = await postAgentRespondRequest(activeAddress, payload).catch((err) => ({
+      const epoch = selectionEpochRef.current;
+      const targetAddress = activeAddress;
+      const res = await postAgentRespondRequest(targetAddress, payload).catch((err) => ({
         ok: false as const,
         error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
       }));
+      if (!mountedRef.current || selectionEpochRef.current !== epoch) return null;
       if (!res.ok) return res.error.message;
       setRefreshSeq((s) => s + 1);
       return null;
@@ -280,14 +295,17 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const handleT3Send = useCallback(async () => {
     const text = composerText.trim();
     if (!activeAddress || !text || composerBusy) return;
+    const epoch = selectionEpochRef.current;
+    const targetAddress = activeAddress;
     setComposerBusy(true);
     setComposerError(null);
     setOptimisticMessage({ text, sentAtMs: Date.now() });
     setComposerText("");
-    const res = await postAgentSendText(activeAddress, text).catch((err) => ({
+    const res = await postAgentSendText(targetAddress, text).catch((err) => ({
       ok: false as const,
       error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
     }));
+    if (!mountedRef.current || selectionEpochRef.current !== epoch) return;
     setComposerBusy(false);
     if (!res.ok) {
       setOptimisticMessage(null);
@@ -299,12 +317,15 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   }, [activeAddress, composerBusy, composerText]);
   const handleT3Interrupt = useCallback(async () => {
     if (!activeAddress || composerBusy) return;
+    const epoch = selectionEpochRef.current;
+    const targetAddress = activeAddress;
     setComposerBusy(true);
     setComposerError(null);
-    const res = await postAgentInterrupt(activeAddress).catch((err) => ({
+    const res = await postAgentInterrupt(targetAddress).catch((err) => ({
       ok: false as const,
       error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
     }));
+    if (!mountedRef.current || selectionEpochRef.current !== epoch) return;
     setComposerBusy(false);
     if (!res.ok) {
       setComposerError(res.error.message);

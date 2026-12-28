@@ -15,12 +15,13 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeDecision,
+    GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeCtx, WakeDecision,
     build_graft_peer_alert, classify_gate_degradation, decide_wake,
     enrich_graft_peer_alert_with_log, evaluate_graft_alert_transition, evaluate_graft_responses,
     evaluate_pending_wake, format_friction_rsi_wake, format_grading_rsi_wake, is_patrol_wake_alert,
     parse_peer_reconcile_errors, plan_grading_rsi_wakes, read_graft_log_tail, read_host_load,
-    resolve_graft_log_path, sync_graft_alerts, sync_graft_alerts_with_log, unhealthy_peer_names,
+    resolve_graft_log_path, step_wake_with, sync_graft_alerts, sync_graft_alerts_with_log,
+    unhealthy_peer_names,
 };
 use super::relay::RelayKind;
 
@@ -277,6 +278,112 @@ fn patrol_pending_wake_expires_instead_of_deadlocking_forever() {
     assert_eq!(
         evaluate_pending_wake(100_000, 1_000, None, 0),
         PendingWakeOutcome::StillPending {}
+    );
+}
+
+#[test]
+fn ops_patrol_escalates_expired_wake_to_supervisor_once_across_two_ttls() {
+    let snap = PathBuf::from("/tmp/ops-health-snapshot.txt");
+    let alerts = vec!["disk:full".to_string()];
+    let mut state = serde_json::Map::new();
+    let mut sent: Vec<(String, String, i64)> = Vec::new();
+    let mut next_id = 100u64;
+
+    let wake_ctx = |now| WakeCtx {
+        ops: ("agent_resident_ops", "session_resident_ops"),
+        sup: ("agent_supervisor", "session_supervisor"),
+        timing: (900, 1200, 0),
+        snap: &snap,
+        now,
+    };
+
+    // Resident stays Idle and never emits message.taken across 7 ticks (1000..=2800, ttl=900).
+    for now in [1000, 1300, 1600, 1900, 2200, 2500, 2800] {
+        let ctx = wake_ctx(now);
+        let (msg, failed) = step_wake_with(
+            &mut state,
+            &alerts,
+            ResidentState::Idle,
+            &ctx,
+            |_| None,
+            |(_, sess), key, _| {
+                next_id += 1;
+                sent.push((sess.to_string(), key.to_string(), now));
+                Ok(next_id)
+            },
+        );
+        assert!(!failed, "unexpected failure at t={now}: {msg}");
+    }
+
+    assert_eq!(
+        sent,
+        vec![
+            (
+                "session_resident_ops".into(),
+                "ops-patrol-1000".into(),
+                1000
+            ),
+            (
+                "session_supervisor".into(),
+                "ops-patrol-escalate-101-1".into(),
+                1900
+            ),
+        ]
+    );
+
+    // Clearing alerts resets supervisor escalation so a future incident starts fresh.
+    let clear_ctx = wake_ctx(3100);
+    let (_, failed) = step_wake_with(
+        &mut state,
+        &[],
+        ResidentState::Idle,
+        &clear_ctx,
+        |_| None,
+        |_, _, _| panic!("no wake expected when alerts are empty"),
+    );
+    assert!(!failed);
+    assert!(!state.contains_key("supervisor_escalation"));
+
+    // Bounded retries: transient supervisor submit failures retry up to 3 attempts total and stop.
+    let mut retry_state = serde_json::Map::new();
+    retry_state.insert(
+        "wake".into(),
+        serde_json::json!({"command": 7, "fp": "[\"disk:full\"]", "submitted_at": 1000}),
+    );
+    let mut attempts = Vec::new();
+    let mut failed_ticks = Vec::new();
+    for now in [1900, 2200, 2500, 2800] {
+        let ctx = wake_ctx(now);
+        let (_, failed) = step_wake_with(
+            &mut retry_state,
+            &alerts,
+            ResidentState::Idle,
+            &ctx,
+            |_| None,
+            |(_, sess), key, _| {
+                attempts.push((sess.to_string(), key.to_string()));
+                Err("transient db error".into())
+            },
+        );
+        failed_ticks.push(failed);
+    }
+    assert_eq!(failed_ticks, vec![true, true, true, true]);
+    assert_eq!(
+        attempts,
+        vec![
+            (
+                "session_supervisor".into(),
+                "ops-patrol-escalate-7-1".into()
+            ),
+            (
+                "session_supervisor".into(),
+                "ops-patrol-escalate-7-2".into()
+            ),
+            (
+                "session_supervisor".into(),
+                "ops-patrol-escalate-7-3".into()
+            ),
+        ]
     );
 }
 

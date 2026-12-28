@@ -296,6 +296,16 @@ pub(crate) fn probe_health(
     interval: u64,
     fb: &str,
 ) -> Result<(), String> {
+    probe_health_opt(env, role, units, (retries, interval), fb, false)
+}
+fn probe_health_opt(
+    env: &OpsEnv,
+    role: UpgradeRole,
+    units: &[String],
+    (retries, interval): (u32, u64),
+    fb: &str,
+    skip_legacy_fc: bool,
+) -> Result<(), String> {
     if units.is_empty() {
         return Ok(());
     }
@@ -303,7 +313,7 @@ pub(crate) fn probe_health(
     let gw = role.has_cp() && units.iter().any(|u| u == "spawn-node-gateway.service");
     let mut last = String::from("health probe failed");
     for n in 1..=retries.max(1) {
-        match probe_once(env, role, units, serve, gw, fb) {
+        match probe_once(env, role, units, (serve, gw, skip_legacy_fc), fb) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last = e;
@@ -319,8 +329,7 @@ fn probe_once(
     env: &OpsEnv,
     role: UpgradeRole,
     units: &[String],
-    serve: bool,
-    gw: bool,
+    (serve, gw, skip_legacy_fc): (bool, bool, bool),
     fb: &str,
 ) -> Result<(), String> {
     for unit in units {
@@ -348,7 +357,7 @@ fn probe_once(
                 "truth probe != 200"
             );
         }
-        if pr.fc_on() {
+        if pr.fc_on() && !skip_legacy_fc {
             let tag = link_release_tag(&env.rsi_dir.join("current")).unwrap_or_else(|| fb.into());
             let head =
                 landings_head(&env.rsi_dir, &tag).ok_or_else(|| format!("fc: no .head {tag}"))?;
@@ -371,8 +380,9 @@ pub(crate) fn perform_rollback(
     tags: (&str, &str),
     role: UpgradeRole,
     reason: &str,
-    units: &[String],
+    unit_sets: (&[String], &[String]),
 ) -> Result<(), String> {
+    let (units, force_restore) = unit_sets;
     let (from, prev) = tags;
     let (sep, rsi) = (now_epoch(), &env.rsi_dir);
     let rec = |status: &str, cur: &str, msg: &str| {
@@ -399,11 +409,27 @@ pub(crate) fn perform_rollback(
         return Err(msg);
     }
     let mut rbu = units.to_vec();
-    rbu.retain(|u| !unit_clean_stop(env, u));
+    rbu.retain(|u| force_restore.iter().any(|f| f == u) || !unit_clean_stop(env, u));
     let pr = &env.probe;
+    let skip_legacy_fc = prev.starts_with("pre-upgrade-") && landings_head(rsi, prev).is_none();
+    if skip_legacy_fc && pr.fc_on() {
+        warn!(
+            actor,
+            "skipping feature-contract probe for legacy snapshot {prev}: missing feature-landings.json"
+        );
+    }
     let recovered = sync_cp_dropins(env, prev, role, rbu.len())
         .and_then(|()| rb_restart(env, actor, prev, &rbu))
-        .and_then(|()| probe_health(env, role, &rbu, pr.retries, pr.interval_secs, prev));
+        .and_then(|()| {
+            probe_health_opt(
+                env,
+                role,
+                &rbu,
+                (pr.retries, pr.interval_secs),
+                prev,
+                skip_legacy_fc,
+            )
+        });
     if let Err(e) = recovered {
         let full = format!("{reason}; rollback recovery failed: {e}");
         warn!(actor, "{full}");
