@@ -43,6 +43,7 @@ use spawn_node_proto::terminal_bridge::{
 
 use super::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use super::device_auth::{self, DeviceLookup};
+use super::ipc::reason_phrase;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EnsureGuardianOutcome {
@@ -606,21 +607,6 @@ fn respond_json_error(request: Request, status: u16, message: &str) -> Result<()
         .map_err(|e| e.to_string())
 }
 
-fn http_reason_phrase(status: u16) -> &'static str {
-    match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        411 => "Length Required",
-        413 => "Payload Too Large",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "Error",
-    }
-}
-
 fn route_terminal_json(
     request: Request,
     client: Option<&super::transport::Client>,
@@ -639,7 +625,7 @@ fn route_terminal_json(
             &client.abort,
             &super::TerminalReply {
                 status,
-                reason: http_reason_phrase(status),
+                reason: reason_phrase(status),
                 body: &body,
                 content_type: "application/json; charset=utf-8",
                 extra_headers,
@@ -2316,7 +2302,7 @@ fn handle_ticket(
                 request,
                 &transport_client.abort,
                 status,
-                http_reason_phrase(status),
+                reason_phrase(status),
                 msg,
                 TICKET_BODY_REFUSE_DEADLINE,
             );

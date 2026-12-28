@@ -10,9 +10,6 @@ use crate::tui::TerminalAddress;
 use super::json as proto_json;
 use super::{Error, Limit, VERSION};
 
-/// Canonical node-protocol path for pushing locally fused `agent.observed` batches.
-pub const AGENT_EVENTS_PATH: &str = "/node/v1/agent-events";
-
 /// Maximum `agent.observed` entries per node ingest request (matches SQL cap).
 pub const MAX_NODE_AGENT_EVENTS_BATCH: usize = 200;
 
@@ -78,6 +75,48 @@ pub struct NodeAgentEventsAnswer {
 
 pub(super) fn valid_bounded_key(text: &str) -> bool {
     !text.is_empty() && text.len() <= MAX_EVENT_KEY_BYTES && !text.chars().any(char::is_control)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Usage {
+    message_id: String,
+    model: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_write_tokens: u64,
+    cache_read_tokens: u64,
+}
+
+/// The [`EventKind::ModelUsage`] an `agent.observed` entry of event kind
+fn model_usage(kind: &EventKind) -> Result<Option<EventKind>, Error> {
+    let EventKind::AgentObserved {
+        event_kind,
+        observed_at_ms,
+        metadata,
+        ..
+    } = kind
+    else {
+        return Ok(None);
+    };
+    if event_kind != "model_usage" {
+        return Ok(None);
+    }
+    let usage: Usage =
+        serde_json::from_value(metadata.clone()).map_err(|_| Error::Body("model_usage"))?;
+    let at_ms = observed_at_ms.ok_or(Error::Body("model_usage observed_at_ms"))?;
+    if !valid_bounded_key(&usage.message_id) || !valid_bounded_key(&usage.model) {
+        return Err(Error::Body("model_usage"));
+    }
+    Ok(Some(EventKind::ModelUsage {
+        message_id: usage.message_id,
+        model: usage.model,
+        at_ms,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+    }))
 }
 
 /// Validates a single-segment node-local terminal identifier (`"t7"`, never `"n252/t7"`),
@@ -160,7 +199,7 @@ pub fn ledger_payload(events: &[NodeAgentEventEntry]) -> Result<Value, Error> {
     let mut items = Vec::with_capacity(events.len());
     let mut usage = Vec::new();
     for entry in events {
-        let raw_usage = super::agent::model_usage(&entry.kind)?;
+        let raw_usage = model_usage(&entry.kind)?;
         let key = entry_key(&entry.source_event_id, raw_usage.as_ref());
         if let Some(mut model_usage) = raw_usage {
             redact_event(&mut model_usage);

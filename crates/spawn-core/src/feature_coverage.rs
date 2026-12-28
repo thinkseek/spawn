@@ -480,48 +480,14 @@ impl FeatureNode {
         self.provenance.verification.as_ref()
     }
 
-    /// Attach or replace this feature node's atomic verification specification.
-    #[must_use]
-    pub fn with_verification(
-        mut self,
-        verification: impl Into<Option<FeatureVerificationSpec>>,
-    ) -> Self {
-        self.provenance.verification = verification.into();
-        self
-    }
-
-    /// Set or clear this feature node's atomic verification specification.
-    pub fn set_verification(&mut self, verification: Option<FeatureVerificationSpec>) {
-        self.provenance.verification = verification;
-    }
-
     /// Root intent clause ids this feature derives from (Rule ①).
     pub fn derives_from(&self) -> &[String] {
         &self.provenance.derives_from
     }
 
-    /// Attach or replace the root intent clause ids this feature derives from.
-    #[must_use]
-    pub fn with_derives_from(mut self, ids: Vec<String>) -> Self {
-        self.provenance.derives_from = ids;
-        self
-    }
-
     /// Optional production-effect probe declared on this feature node.
     pub const fn effect_probe(&self) -> Option<&EffectProbe> {
         self.provenance.effect_probe.as_ref()
-    }
-
-    /// Attach or replace this feature node's production-effect probe.
-    #[must_use]
-    pub fn with_effect_probe(mut self, probe: impl Into<Option<EffectProbe>>) -> Self {
-        self.provenance.effect_probe = probe.into();
-        self
-    }
-
-    /// Set or clear this feature node's production-effect probe.
-    pub fn set_effect_probe(&mut self, probe: Option<EffectProbe>) {
-        self.provenance.effect_probe = probe;
     }
 }
 

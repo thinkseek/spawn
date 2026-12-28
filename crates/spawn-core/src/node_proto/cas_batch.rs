@@ -339,11 +339,6 @@ impl BatchGetEncoder {
         self.push(&record.digest, record.status, &record.payload);
     }
 
-    /// Records pushed so far.
-    pub fn records_written(&self) -> usize {
-        self.written
-    }
-
     /// Bytes encoded so far, header included.
     pub fn encoded_len(&self) -> usize {
         self.out.len()
@@ -357,16 +352,6 @@ impl BatchGetEncoder {
         );
         self.out
     }
-}
-
-/// Encodes the `batch-get` response: magic + `u32 BE count` + one record
-pub fn encode_batch_get_response(records: &[CasBatchGetRecord]) -> Vec<u8> {
-    let payload_bytes = records.iter().map(|record| record.payload.len()).sum();
-    let mut encoder = BatchGetEncoder::with_payload_capacity(records.len(), payload_bytes);
-    for record in records {
-        encoder.push_record(record);
-    }
-    encoder.finish()
 }
 
 /// Decodes a `batch-get` response (client parity and tests), validating the

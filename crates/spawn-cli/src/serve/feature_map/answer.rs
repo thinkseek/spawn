@@ -21,7 +21,7 @@ use crate::serve::{
 use super::ControlPlaneFallback;
 use super::chain_proof::{
     LivePromotionPolicy, SingleTruthContext, VerifyClock, VerifyEnv, attach_single_truth,
-    merge_single_truth_into_graph, mission_release_evidence, trust_policy_digest,
+    merge_single_truth_into_graph, mission_release_evidence, short_commit, trust_policy_digest,
     verify_mission_tasks_crypto,
 };
 use super::graph::graph_summary;
@@ -49,13 +49,6 @@ pub(super) fn first_line(text: &str) -> String {
         .chars()
         .take(200)
         .collect()
-}
-
-fn short_commit(commit: &Value) -> String {
-    commit
-        .as_str()
-        .map(|s| s.chars().take(12).collect())
-        .unwrap_or_default()
 }
 
 fn mission_items<'a>(mission: &'a Value, key: &str) -> &'a [Value] {
@@ -502,7 +495,12 @@ fn resolve_native(
             let row = index.deploys.get(event).copied();
             (
                 row.is_some(),
-                row.map(|d| format!("deploys {}", short_commit(&d["head"]))),
+                row.map(|d| {
+                    format!(
+                        "deploys {}",
+                        d["head"].as_str().map(short_commit).unwrap_or_default()
+                    )
+                }),
             )
         }
     }

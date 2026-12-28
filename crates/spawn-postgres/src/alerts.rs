@@ -13,13 +13,6 @@ pub(crate) const MISSION_GATES: &str = "select coalesce(jsonb_agg(jsonb_build_ob
     'mission', id, 'gate', gate, 'source', sources ->> 0) order by id), '[]'::jsonb) \
     from mission_missions where state in ('open', 'active')";
 
-pub(crate) const GATE_JOBS: &str = "select coalesce(jsonb_agg(jsonb_build_object( \
-    'task', j.task_id, 'job', j.job_id, 'state', j.state, 'node_id', j.node_id, \
-    'enqueued_at_ms', j.enqueued_at_ms, 'leased_at_ms', j.leased_at_ms, 'lease_expires_ms', j.lease_expires_ms, \
-    'timeout_ms', case when jsonb_typeof(j.spec -> 'timeout_s') = 'number' then (j.spec ->> 'timeout_s')::bigint * 1000 end) \
-    order by j.task_id, j.enqueued_at_ms), '[]'::jsonb) from spawn_remote_jobs j \
-    where j.kind in ('gate', 'gate_shadow') and j.task_id is not null and j.enqueued_at_ms >= $1";
-
 pub(crate) const SELF_HEAL_CONTEXT: &str = "select jsonb_build_object( \
     'latest_gated', coalesce((select jsonb_agg(row_to_json(g) order by g.event_id desc) from ( \
         select pick.mission, pick.task, e.id as event_id, \
@@ -341,7 +334,6 @@ pub(crate) const ARCHIVES: &str = concat!(
        wm.wm_raced from wm, pos"
 );
 
-pub(crate) const HISTORY: &str = history_query!("");
 pub(crate) const HISTORY_PAGE: &str =
     history_query!("and (e.commit_xid::text::numeric, e.id) > ($4::text::numeric, $5::bigint)");
 
@@ -673,14 +665,14 @@ impl PostgresStore {
         Ok((row.get(0), row.get(1)))
     }
 
-    /// Periodic mission, gate, red-source, host-fault streak, and task activity readings.
-    pub fn alert_periodic(&self, since_ms: i64, activity: bool) -> Result<[Value; 5], StoreError> {
+    /// Periodic mission, red-source, host-fault streak, and task activity readings.
+    pub fn alert_periodic(&self, activity: bool) -> Result<[Value; 4], StoreError> {
         use crate::activity::TASK_ACTIVITY;
         let sql = format!(
-            "select ({MISSION_SOURCES}), ({GATE_JOBS}), ({SOURCE_REDS}), ({HOST_FAULT_STREAKS}), \
-             case when $2 then ({TASK_ACTIVITY}) else '{{}}'::jsonb end"
+            "select ({MISSION_SOURCES}), ({SOURCE_REDS}), ({HOST_FAULT_STREAKS}), \
+             case when $1 then ({TASK_ACTIVITY}) else '{{}}'::jsonb end"
         );
-        let row = self.query_one(&sql, &[&since_ms, &activity])?;
+        let row = self.query_one(&sql, &[&activity])?;
         Ok(std::array::from_fn(|index| row.get(index)))
     }
 
@@ -713,10 +705,6 @@ impl PostgresStore {
         pub fn alert_rows(&self) -> Result<Value, StoreError> { query_json(ROWS) }
         /// Open alert rows and the newest transition's event id across all alerts.
         pub fn open_alert_rows(&self) -> Result<Value, StoreError> { query_json(OPEN_ROWS) }
-        /// Alert-family records since `since_ms`, optionally restricted to `snapshot`.
-        pub fn alert_history_in_snapshot(&self, since_ms: i64, limit: i64, snapshot: Option<&str>) -> Result<Value, StoreError> {
-            query_json(HISTORY, &since_ms, &limit, &snapshot)
-        }
         /// One page of alert-family history strictly after `(cursor_commit, cursor_event)`.
         pub fn alert_history_page(&self, since_ms: i64, limit: i64, snapshot: Option<&str>, cursor_commit: &str, cursor_event: i64) -> Result<Value, StoreError> {
             query_json(HISTORY_PAGE, &since_ms, &limit, &snapshot, &cursor_commit, &cursor_event)
@@ -756,8 +744,6 @@ impl PostgresStore {
         pub fn alerts(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(ALERTS, &since_ms) }
         /// Active (non-cleared) alerts visible in the window since `since_ms`.
         pub fn active_alerts(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(ACTIVE_ALERTS, &since_ms) }
-        /// Remote gate jobs enqueued since `since_ms`.
-        pub fn alert_gate_jobs(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(GATE_JOBS, &since_ms) }
         /// Needs fired/judged/right counts since `since_ms`.
         pub fn needs_judged(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(NEEDS_JUDGED, &since_ms) }
         /// Alert transitions recorded after `since`.

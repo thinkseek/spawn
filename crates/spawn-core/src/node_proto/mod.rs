@@ -189,3 +189,35 @@ impl Error {
         }
     }
 }
+
+/// Splits `meta_line\ntail`, enforcing the metadata and tail size caps.
+pub(super) fn split_body_with<'a>(
+    body: &'a [u8],
+    meta: Limit,
+    tail_max: usize,
+    tail_limit: Limit,
+    missing_meta: &'static str,
+) -> Result<(&'a [u8], &'a [u8]), Error> {
+    let cap = meta.bytes();
+    let Some(newline) = body[..body.len().min(cap + 1)]
+        .iter()
+        .position(|&b| b == b'\n')
+    else {
+        return Err(if body.len() > cap {
+            Error::TooLarge {
+                limit: meta,
+                size: body.len(),
+            }
+        } else {
+            Error::Body(missing_meta)
+        });
+    };
+    let (meta_line, tail) = (&body[..newline], &body[newline + 1..]);
+    if tail.len() > tail_max {
+        return Err(Error::TooLarge {
+            limit: tail_limit,
+            size: tail.len(),
+        });
+    }
+    Ok((meta_line, tail))
+}

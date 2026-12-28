@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use crate::mission::TaskState;
 
 use super::kind::ControlRecordKind;
-use super::task_assigned::TaskOrigin;
 use super::vocab::{GateVerdict, GateVerdictClass};
 
 /// Terminal or active attribution outcome of a replayed [`TaskEpisode`](super::TaskEpisode).
@@ -103,17 +102,6 @@ impl EpisodePredecessor {
     pub const fn of(self) -> i64 {
         match self {
             Self::Reissue { of } | Self::Reassign { of } | Self::Continuation { of } => of,
-        }
-    }
-
-    /// Map a parsed [`TaskOrigin`] to its episode predecessor (`New` and
-    #[must_use]
-    pub const fn from_task_origin(origin: TaskOrigin) -> Option<Self> {
-        match origin {
-            TaskOrigin::New | TaskOrigin::Duplicate { .. } => None,
-            TaskOrigin::Reissue { of } => Some(Self::Reissue { of }),
-            TaskOrigin::Reassign { of } => Some(Self::Reassign { of }),
-            TaskOrigin::Continuation { of } => Some(Self::Continuation { of }),
         }
     }
 }

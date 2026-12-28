@@ -36,6 +36,17 @@ pub fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// True when `text` is `[a-z0-9][a-z0-9_-]{0,}` with at most `max_len` bytes.
+pub(crate) fn is_bounded_id(text: &str, max_len: usize) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= max_len
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
 /// Fewest hex digits of a heartbeat's `build_sha` (an abbreviated commit).
 pub const MIN_BUILD_SHA_LEN: usize = 7;
 /// Most hex digits of a heartbeat's `build_sha` (a SHA-256 object name).

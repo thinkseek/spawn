@@ -25,9 +25,6 @@ pub const ENV_LOG_PATH: &str = "SPAWN_SERVER_ERRORS_LOG";
 /// Environment variable carrying the build SHA. At compile time the leaf
 pub const ENV_BUILD_SHA: &str = "SPAWN_BUILD_SHA";
 
-/// Environment variable carrying the release build version (for example
-pub const ENV_BUILD_VERSION: &str = "SPAWN_BUILD_VERSION";
-
 /// File name of the spool inside the default per-user state directory.
 pub const DEFAULT_FILE_NAME: &str = "server-errors.jsonl";
 
@@ -811,14 +808,6 @@ impl Spool {
         }
     }
 
-    /// Construct a spool with an explicit rotation threshold (used by
-    pub fn with_max_bytes(path: impl Into<PathBuf>, max_bytes: u64) -> Self {
-        Self {
-            path: path.into(),
-            max_bytes: max_bytes.max(1),
-        }
-    }
-
     /// The spool file path.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -955,25 +944,16 @@ enum WriterMsg {
 pub struct SpoolWriter {
     tx: SyncSender<WriterMsg>,
     dropped: Arc<AtomicU64>,
-    write_errors: Arc<AtomicU64>,
 }
 
 impl SpoolWriter {
     fn start(spool: Spool) -> Arc<Self> {
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(SINK_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
-        let write_errors = Arc::new(AtomicU64::new(0));
         let _ = thread::Builder::new()
             .name("spawn-server-error-spool".to_owned())
-            .spawn({
-                let write_errors = Arc::clone(&write_errors);
-                move || writer_loop(&spool, &rx, &write_errors)
-            });
-        Arc::new(Self {
-            tx,
-            dropped,
-            write_errors,
-        })
+            .spawn(move || writer_loop(&spool, &rx));
+        Arc::new(Self { tx, dropped })
     }
 
     fn try_write_record(&self, record: &ServerErrorRecord) {
@@ -996,12 +976,6 @@ impl SpoolWriter {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Number of line appends that failed on the writer thread.
-    #[must_use]
-    pub fn write_error_count(&self) -> u64 {
-        self.write_errors.load(Ordering::Relaxed)
-    }
-
     fn flush(&self) {
         let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
         if self.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
@@ -1010,13 +984,11 @@ impl SpoolWriter {
     }
 }
 
-fn writer_loop(spool: &Spool, rx: &mpsc::Receiver<WriterMsg>, write_errors: &AtomicU64) {
+fn writer_loop(spool: &Spool, rx: &mpsc::Receiver<WriterMsg>) {
     while let Ok(message) = rx.recv() {
         match message {
             WriterMsg::Line(line) => {
-                if spool.append_line_bytes(&line).is_err() {
-                    write_errors.fetch_add(1, Ordering::Relaxed);
-                }
+                let _ = spool.append_line_bytes(&line);
             }
             WriterMsg::Flush(ack) => {
                 let _ = ack.send(());
@@ -1049,12 +1021,6 @@ pub fn flush_sink() {
     if let Some(writer) = writer {
         writer.flush();
     }
-}
-
-/// Number of records dropped by the installed sink's bounded queue.
-#[must_use]
-pub fn sink_dropped_count() -> u64 {
-    lock_sink().as_ref().map_or(0, |w| w.dropped_count())
 }
 
 /// Resolve the spool path from the environment.
@@ -1117,12 +1083,6 @@ impl Drop for RequestScope {
             *cell.borrow_mut() = None;
         });
     }
-}
-
-/// Whether the current thread is inside a request boundary scope.
-#[must_use]
-pub fn in_captured_request() -> bool {
-    IN_CAPTURED_REQUEST.with(Cell::get)
 }
 
 static PANIC_HOOK_INSTALLED: Once = Once::new();

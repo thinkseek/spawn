@@ -5,16 +5,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::config::FeatureCoverageSource;
-use crate::serve::{BAD_REQUEST, objective_missions, open_store, percent_decode_strict};
-
-fn query_param_presence<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    query
-        .split('&')
-        .find_map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (key == name).then_some(value),
-            None => (pair == name).then_some(""),
-        })
-}
+use crate::serve::{
+    BAD_REQUEST, objective_missions, open_store, percent_decode_strict, query_param,
+};
 
 #[cfg(test)]
 std::thread_local! {
@@ -53,10 +46,10 @@ fn default_project_paths() -> (PathBuf, PathBuf) {
 }
 
 pub(super) fn resolve_truth_target(query: &str) -> Result<(PathBuf, PathBuf), (u16, Value)> {
-    if query_param_presence(query, "mission").is_some() {
+    if query_param(query, "mission").is_some() {
         return mission_truth_target(crate::serve::feature_coverage_source_for_query(query)?);
     }
-    if let Some(raw_project) = query_param_presence(query, "project") {
+    if let Some(raw_project) = query_param(query, "project") {
         let decoded = percent_decode_strict(raw_project).unwrap_or_default();
         let trimmed = decoded.trim();
         if trimmed.is_empty() {
@@ -71,10 +64,10 @@ pub(super) fn resolve_truth_target(query: &str) -> Result<(PathBuf, PathBuf), (u
 }
 
 pub(super) fn resolve_truth_source(query: &str) -> Result<FeatureCoverageSource, (u16, Value)> {
-    if query_param_presence(query, "mission").is_some() {
+    if query_param(query, "mission").is_some() {
         return crate::serve::feature_coverage_source_for_query(query);
     }
-    if query_param_presence(query, "project").is_some() {
+    if query_param(query, "project").is_some() {
         let (root, registry) = resolve_truth_target(query)?;
         return Ok(FeatureCoverageSource::LiveRepo { root, registry });
     }

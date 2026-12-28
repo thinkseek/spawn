@@ -3,6 +3,7 @@
 mod admit;
 mod events;
 mod http;
+pub(super) use http::reason_phrase;
 mod node;
 mod routes;
 #[cfg(test)]

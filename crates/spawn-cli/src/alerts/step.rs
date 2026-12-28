@@ -97,7 +97,7 @@ impl Monitor {
         }
         self.read_archives(store, now, moved, &mut lines);
         let periodic = reading_due
-            .then(|| store.alert_periodic(now, false).ok())
+            .then(|| store.alert_periodic(false).ok())
             .flatten();
         if reading_due {
             self.next_reading_ms = now.saturating_add(self.settings.check_ms);
@@ -113,7 +113,7 @@ impl Monitor {
             self.read_defect_gates(store, now, &mut events, &mut lines);
             self.read_budgets(store, now, &mut events, &mut lines);
             self.read_unverified(store, now, &mut events, &mut lines);
-            if let Some([_, _, reds, streaks, _]) = &periodic {
+            if let Some([_, reds, streaks, _]) = &periodic {
                 self.source_reds(now, reds, &mut events);
                 self.host_fault_streaks(now, streaks, &mut events);
             } else {

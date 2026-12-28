@@ -544,7 +544,8 @@ fn prefixed_keys(text: &str, trace: Option<&mut Trace>) -> String {
     })
 }
 
-fn elided_sk_key_len(bytes: &[u8]) -> Option<usize> {
+/// Length of an elided `sk-...<tail>` key at the start of `bytes`, if any.
+pub fn elided_sk_key_len(bytes: &[u8]) -> Option<usize> {
     let rest = bytes.strip_prefix(b"sk-")?;
     let head = skip_while(rest, 0, word_byte);
     if head != 0 && rest[head - 1] != b'-' {

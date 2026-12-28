@@ -243,24 +243,12 @@ pub const SCRATCH_MB: &str = "scratch_mb";
 
 /// `^[a-z0-9][a-z0-9_-]{0,31}$` (Go `proto.ValidEngine`).
 pub fn is_engine(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 32
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    super::codec::is_bounded_id(name, 32)
 }
 
 /// `^[a-z0-9][a-z0-9_-]{0,63}$` for optional per-node `execution_profile`.
 pub fn is_execution_profile(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    super::codec::is_bounded_id(name, 64)
 }
 
 impl AgentInputs {

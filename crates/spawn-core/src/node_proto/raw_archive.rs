@@ -268,26 +268,13 @@ pub fn build_body(meta_line: &[u8], ciphertext: &[u8]) -> Vec<u8> {
 
 /// Splits `meta_line\nciphertext`, enforcing metadata and ciphertext size caps.
 pub fn split_body(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
-    let meta_cap = Limit::RawSessionMeta.bytes();
-    let window = &body[..body.len().min(meta_cap + 1)];
-    let Some(newline) = window.iter().position(|&b| b == b'\n') else {
-        return Err(if body.len() > meta_cap {
-            Error::TooLarge {
-                limit: Limit::RawSessionMeta,
-                size: body.len(),
-            }
-        } else {
-            Error::Body("raw session segment missing metadata line")
-        });
-    };
-    let (meta, ciphertext) = (&body[..newline], &body[newline + 1..]);
-    if ciphertext.len() > Limit::RawSessionCiphertext.bytes() {
-        return Err(Error::TooLarge {
-            limit: Limit::RawSessionCiphertext,
-            size: ciphertext.len(),
-        });
-    }
-    Ok((meta, ciphertext))
+    super::split_body_with(
+        body,
+        Limit::RawSessionMeta,
+        Limit::RawSessionCiphertext.bytes(),
+        Limit::RawSessionCiphertext,
+        "raw session segment missing metadata line",
+    )
 }
 
 /// Validates an encoded `SRW1` public key string (`srw1pub_<43 base64url chars>`).

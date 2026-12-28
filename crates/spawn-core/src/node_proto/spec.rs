@@ -121,47 +121,9 @@ impl NodeSpec {
         Ok(())
     }
 
-    /// The holds placement actually enforces: the explicit [`NodeSpec::holds`]
-    pub fn effective_holds(&self) -> Holds {
-        let mut holds = self.holds.clone();
-        if holds.os.is_none() {
-            holds.os = platform_os_from_labels(&self.labels);
-        }
-        if holds.arch.is_none() {
-            holds.arch = platform_arch_from_labels(&self.labels);
-        }
-        holds
-    }
-
     /// The bytes a node sends.
     pub fn to_bytes(&self) -> Vec<u8> {
         json::to_vec(self)
-    }
-}
-
-fn platform_os_from_labels(labels: &[String]) -> Option<String> {
-    let linux = labels.iter().any(|label| label == "linux");
-    let macos = labels
-        .iter()
-        .any(|label| label == "darwin" || label == "macos");
-    match (linux, macos) {
-        (true, false) => Some("linux".to_string()),
-        (false, true) => Some("macos".to_string()),
-        _ => None,
-    }
-}
-
-fn platform_arch_from_labels(labels: &[String]) -> Option<String> {
-    let x86_64 = labels
-        .iter()
-        .any(|label| label == "x86_64" || label == "amd64");
-    let aarch64 = labels
-        .iter()
-        .any(|label| label == "aarch64" || label == "arm64");
-    match (x86_64, aarch64) {
-        (true, false) => Some("x86_64".to_string()),
-        (false, true) => Some("aarch64".to_string()),
-        _ => None,
     }
 }
 
