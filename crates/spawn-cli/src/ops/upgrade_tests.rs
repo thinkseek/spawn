@@ -9,13 +9,13 @@ use std::process::Command;
 use serde_json::Value;
 
 use crate::ops::controller::{
-    gc_controller, list_controllers, sync_spawn, update_controller, verify_controller,
+    gc_controller, is_gen, list_controllers, sync_spawn, update_controller, verify_controller,
 };
 use crate::ops::upgrade::{publish_staged_release, run as run_upgrade, stage_release_download};
 use crate::ops::upgrade_state::{
-    OpsEnv, ProbeCfg, UpgradeRole, UpgradeState, activate_release_links, link_release_tag,
-    now_epoch, prune_old_releases, read_upgrade_state, remove_tree, sha256_file, verify_release,
-    verify_release_dir, write_upgrade_state,
+    OpsEnv, ProbeCfg, UpgradeRole, UpgradeState, activate_release_links, atomic_write,
+    link_release_tag, now_epoch, prune_old_releases, read_upgrade_state, redact_line, remove_tree,
+    sha256_file, verify_release, verify_release_dir, write_upgrade_state,
 };
 use crate::ops::watchdog::{WatchdogConfig, deployment_is_superseded, run_tick};
 use crate::test_scratch::TestScratch;
@@ -1453,4 +1453,67 @@ fn same_version_retry_without_previous_refuses_bin_dir_before_drain_and_recovers
             .unwrap()
             .contains("restart spawn-integrate.service")
     );
+}
+
+#[test]
+fn audit60_redact_line_handles_unicode_prefix_without_panic() {
+    assert_eq!(redact_line("éhttp://example.com"), "é<url>");
+    assert_eq!(redact_line("ok éhttps://u:p@host/x tail"), "ok é<url> tail");
+}
+
+#[test]
+fn audit60_atomic_write_is_nofollow_atomic_and_synced() {
+    let sc = TestScratch::new("ops", "audit60-atomic");
+    let dest = sc.path().join("state.json");
+    atomic_write(&dest, "one").unwrap();
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "one");
+    assert_eq!(
+        fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let victim = sc.path().join("victim");
+    fs::write(&victim, "keep").unwrap();
+    let link = sc.path().join("link.json");
+    symlink(&victim, &link).unwrap();
+    atomic_write(&link, "two").unwrap();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    assert!(
+        !fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&link).unwrap(), "two");
+}
+
+#[test]
+fn audit60_is_gen_rejects_utf8_boundary_without_panic() {
+    let hex = "0123456789abcdef0123456789abcdef01234567";
+    let mut rest = "a".repeat(39);
+    rest.push('é');
+    rest.push_str(&"z".repeat(8));
+    assert!(!is_gen("spawn", &format!("spawn-{rest}")));
+    assert!(is_gen("spawn", &format!("spawn-{hex}-{rest}")));
+}
+
+#[test]
+fn audit60_bearer_token_rejects_curl_config_escapes() {
+    use crate::ops::credential_health::bearer_token;
+    assert_eq!(
+        bearer_token(Some("  Token_ABC-123\n")),
+        Some("Token_ABC-123")
+    );
+    for bad in [
+        "",
+        "bad\\tok",
+        "bad\"tok",
+        "line\nbreak",
+        "snowman\u{2603}",
+        "nul\0x",
+    ] {
+        assert!(
+            bearer_token(Some(bad)).is_none(),
+            "expected rejection: {bad:?}"
+        );
+    }
 }

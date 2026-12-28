@@ -30,6 +30,17 @@ use super::report::ArtifactGcOutcome;
 use super::trash::{GC_TRASH_PREFIX, detach_verified_dir, sweep_stale_trash_roots};
 
 const NO_SUCH_PID: u32 = 4_194_305;
+
+#[test]
+fn audit60_collect_digests_handles_non_ascii_at_64_byte_boundary() {
+    let mut out = BTreeSet::new();
+    let boundary = format!("sha256:{}é trailing", "a".repeat(63));
+    super::releases::collect_digests_from_text(&boundary, &mut out);
+    assert!(out.is_empty());
+    let hex = "b".repeat(64);
+    super::releases::collect_digests_from_text(&format!("x blake3:{hex} y"), &mut out);
+    assert_eq!(out, BTreeSet::from([format!("blake3:{hex}")]));
+}
 const RAM_OLD_SECS: u64 = 7_200;
 const TMP_OLD_SECS: u64 = 172_800;
 const TARGET_OLD_SECS: u64 = 8 * 86_400;

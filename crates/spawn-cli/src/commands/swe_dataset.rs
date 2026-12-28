@@ -7,8 +7,7 @@ use spawn_postgres::swe_redact::{Counts, redact_value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 pub(crate) const USAGE: &str = "usage: spawn dataset export --out <dir>\n      (redacted JSONL per finished task: goal, steps, commits, gates, rework, outcome, tokens/cost, model; writes swe-trajectories.jsonl + summary; flags: --since-ms N --until-ms N --limit N --max-steps N --max-text N --include-open)";
 const STEP_EVENTS: &str = "command.accepted,command.finished,command.step,tool.started,tool.completed,tool.failed,turn.stopped,execution.started,execution.ended,artifact.committed,model.usage";
@@ -394,16 +393,44 @@ fn commits(steps: &[Value]) -> Vec<Value> {
     out
 }
 fn private_file(path: &Path, content: &[u8]) -> Result<(), String> {
-    let mut f = fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    #[cfg(unix)]
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC)
+        .bits()
+        .cast_signed();
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
     f.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod {}: {e}", path.display()))?;
     f.write_all(content)
-        .map_err(|e| format!("write {}: {e}", path.display()))
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("sync {}: {e}", path.display()))
 }
 fn write_dataset(dir: &Path, records: &[Value], summary: &Value) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    #[cfg(unix)]
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!("refuse non-directory or symlink {}", dir.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("create {}: {e}", dir.display()))?;
+            let meta =
+                fs::symlink_metadata(dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("refuse non-directory or symlink {}", dir.display()));
+            }
+        }
+        Err(e) => return Err(format!("stat {}: {e}", dir.display())),
+    }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod {}: {e}", dir.display()))?;
     let mut jsonl = String::new();
@@ -415,3 +442,6 @@ fn write_dataset(dir: &Path, records: &[Value], summary: &Value) -> Result<(), S
     let summary_json = serde_json::to_string_pretty(summary).map_err(err)?;
     private_file(&dir.join("swe-summary.json"), summary_json.as_bytes())
 }
+#[cfg(test)]
+#[path = "swe_dataset_tests.rs"]
+mod tests;
