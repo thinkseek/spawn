@@ -1050,3 +1050,35 @@ fn scoped_memory_is_path_bound_read_only_global_and_absent_from_proofs() {
     assert_eq!(handoff.digest().unwrap(), handoff_digest);
     assert_eq!(compute_proof_digest(&proof_inputs()).unwrap(), proof_before);
 }
+
+#[test]
+fn scoped_memory_note_reads_reject_symlink_fifo_and_oversized_files() {
+    use super::super::scoped_memory::ScopedMemory;
+
+    let s = Scratch::new("scoped-memory-files");
+    let root = s.0.join("memory");
+    let note = root.join("task/902/pitfalls.md");
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    let secret = s.0.join("secret.txt");
+    std::fs::write(&secret, "owner only").unwrap();
+    std::os::unix::fs::symlink(&secret, &note).unwrap();
+    assert!(ScopedMemory::load(&root, 902, None).is_err());
+    std::fs::remove_file(&note).unwrap();
+
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&note)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let started = std::time::Instant::now();
+    assert!(ScopedMemory::load(&root, 902, None).is_err());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    std::fs::remove_file(&note).unwrap();
+
+    std::fs::write(&note, vec![b'x'; spawn_core::coord::RECORD_CAP + 1]).unwrap();
+    assert!(ScopedMemory::load(&root, 902, None).is_err());
+    std::fs::write(&note, "small note").unwrap();
+    assert!(ScopedMemory::load(&root, 902, None).is_ok());
+}

@@ -3,6 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use spawn_core::coord::RECORD_CAP;
+use spawn_host::agent_files::read_regular;
+use spawn_host::tree_path::TreePath;
 
 use super::context_pack::Record;
 
@@ -63,11 +66,21 @@ impl MemoryNote {
 
 fn read_note(root: &Path, scope: MemoryScope, note: MemoryNote) -> Result<String, String> {
     let path = scope.path(root, note)?;
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(format!("read {}: {error}", path.display())),
+    let relative = format!("{}/{}/{}", scope.owner.dir(), scope.id, note.file());
+    let limit = u64::try_from(RECORD_CAP).unwrap_or(u64::MAX);
+    let (bytes, _, truncated) = match read_regular(root, &TreePath::from(relative.as_str()), limit)
+    {
+        Ok(Some(note)) => note,
+        Ok(None) => return Ok(String::new()),
+        Err(error) => return Err(format!("read {}: {error}", path.display())),
+    };
+    if truncated {
+        return Err(format!(
+            "read {}: note exceeds {RECORD_CAP} bytes",
+            path.display()
+        ));
     }
+    String::from_utf8(bytes).map_err(|error| format!("read {}: {error}", path.display()))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

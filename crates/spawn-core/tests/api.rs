@@ -10,7 +10,7 @@ use spawn_core::bridge::{
     Bridge, BridgeConfig, TickReport, claude_arguments, claude_session_id, claude_settings,
     transcript_path,
 };
-use spawn_core::command::{CommandAction, Outcome};
+use spawn_core::command::{CommandAction, NamedKey, Outcome};
 use spawn_core::contract;
 use spawn_core::driver::NativeSession;
 use spawn_core::event::{
@@ -1791,4 +1791,48 @@ fn of_gate_event_with_note_and_of_review_by_semantics() {
         AttemptFailureKind::of_review_by(false, Some(true), None, Some("remote-report-refused"),),
         quality
     );
+}
+
+#[test]
+fn input_and_key_fail_closed_while_the_execution_is_ending() {
+    let store = store();
+    ready_panes(&store, 1);
+    let mut bridge = bridge(&store);
+    submit_start(&store, "work");
+    tick(&mut bridge, &store);
+    let execution = ExecutionId::for_command(CommandId(1));
+    store.fail_commits(true);
+    store.append_file(
+        &format!("{}/.spawn/exit-{execution}", any_workspace().path()),
+        "0",
+    );
+    let report = tick(&mut bridge, &store);
+    assert!(ended(&store).is_empty(), "{:?}", report.warnings);
+
+    let submitted = store.submitted_held().len();
+    submit(
+        &store,
+        "ending_input",
+        CommandAction::Input {
+            text: "late".to_string(),
+            tags: Vec::new(),
+        },
+    );
+    let report = tick(&mut bridge, &store);
+    let failure = last_command_failure_error(&store).expect("input must fail closed");
+    assert!(failure.contains("is ending"), "{failure}");
+    assert_eq!(store.submitted_held().len(), submitted);
+    assert!(report.commands > 0);
+
+    submit(
+        &store,
+        "ending_key",
+        CommandAction::Key {
+            key: NamedKey::Escape,
+        },
+    );
+    let _ = tick(&mut bridge, &store);
+    let failure = last_command_failure_error(&store).expect("key must fail closed");
+    assert!(failure.contains("is ending"), "{failure}");
+    assert!(store.key_chord_batches().is_empty());
 }

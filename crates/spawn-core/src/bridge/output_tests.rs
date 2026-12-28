@@ -139,3 +139,107 @@ fn checkpoint_retry_restores_cursor_before_failed_turn_line() {
         EventKind::ToolCompleted { tool_use_id, .. } if tool_use_id == "t1"
     )));
 }
+
+fn follow_replacement_keeps_line_cursor(engine: &str, lines: [&str; 2]) {
+    let store = Arc::new(MemoryStore::new("test", Arc::new(SystemClock)));
+    let branch = BranchName::new("main").expect("branch");
+    store.ensure_branch(&branch, None).expect("branch");
+    let workspace = store.mount(&branch).expect("mount");
+    let bridge = Bridge::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        BridgeConfig::new("tester"),
+    );
+    let mut active = Active {
+        execution_id: ExecutionId::new("exec_1").expect("exec"),
+        workspace,
+        driver: driver_or_default(engine),
+        checkpoint: None,
+        reported_end: None,
+        unmounting: false,
+        follow: super::super::follow::Follow::default(),
+        started_at: 0,
+        preexisting_natives: HashSet::new(),
+    };
+    active.follow.cursor.native = "native-1".to_string();
+    let agent_id = AgentId::new("agent_1").expect("agent");
+    let session = SessionId::new("session_1").expect("session");
+    let path = bridge.transcript_of(
+        active.driver,
+        &active.workspace,
+        Some(agent_id.as_str()),
+        "native-1",
+    );
+    let follow = |active: &mut Active| {
+        let mut newly_seen = Vec::new();
+        let prefetch = FollowPrefetch {
+            read: None,
+            parsed: None,
+            precommitted: None,
+            newly_seen: &mut newly_seen,
+        };
+        let mut report = TickReport::default();
+        bridge
+            .follow_output(
+                &agent_id,
+                &session,
+                Some("native-1"),
+                active,
+                prefetch,
+                &mut report,
+            )
+            .expect("follow");
+        report
+    };
+    let received = || {
+        store
+            .read_global(crate::event::GlobalPosition(0), 100)
+            .expect("events")
+            .iter()
+            .filter(|record| matches!(record.event.kind, EventKind::MessageReceived {}))
+            .count()
+    };
+    store.replace_file(&path, format!("{}\n{}\n", lines[0], lines[1]).as_bytes());
+    let report = follow(&mut active);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(active.follow.cursor.lines, 2);
+    assert_eq!(received(), 2);
+
+    store.replace_file(&path, format!("{}\n", lines[0]).as_bytes());
+    let report = follow(&mut active);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("reading it again from the start")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(active.follow.cursor.lines, 1);
+    assert_eq!(active.follow.cursor.native, "native-1");
+    assert_eq!(received(), 2, "re-read must keep {engine} line source ids");
+}
+
+#[test]
+fn codex_transcript_replacement_resets_line_cursor() {
+    follow_replacement_keeps_line_cursor(
+        "codex",
+        [
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"one"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"two"}}"#,
+        ],
+    );
+}
+
+#[test]
+fn gemini_transcript_replacement_resets_line_cursor() {
+    follow_replacement_keeps_line_cursor(
+        "gemini",
+        [
+            r#"{"type":"user","content":"one"}"#,
+            r#"{"type":"user","content":"two"}"#,
+        ],
+    );
+}

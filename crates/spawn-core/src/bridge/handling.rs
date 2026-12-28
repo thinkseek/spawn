@@ -145,11 +145,21 @@ impl Bridge {
         let Some(mut active) = self.open(claimed, tick)? else {
             return Ok(None);
         };
-        if active.execution_id == ExecutionId::for_command(claimed.command_id)
-            || active.reported_end.is_some()
-            || active.unmounting
-        {
+        if active.execution_id == ExecutionId::for_command(claimed.command_id) {
             return Ok(None);
+        }
+        if active.reported_end.is_some() || active.unmounting {
+            return Ok(Some(Settled::Ending(format!(
+                "{}'s execution {} is ending \
+                 ({}); input and keys cannot reach it",
+                claimed.session_id,
+                active.execution_id,
+                if active.unmounting {
+                    "unmounting"
+                } else {
+                    "reported end"
+                }
+            ))));
         }
         let mut report = TickReport::default();
         let Ok(Some((cause, exit_code, signal))) =

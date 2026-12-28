@@ -524,3 +524,30 @@ fn unfinished_note_retry_dedup_and_credential_masking_contract() {
     }
     let _ = std::fs::remove_dir_all(&mroot);
 }
+
+#[test]
+fn moved_and_retry_delivery_marks_use_the_base_key() {
+    let (root, ws, order) = marked_workspace("moved-mark");
+    let base = ws.join(delivery_mark("deliver-4-0").as_path());
+    for key in [
+        "deliver-4-0-moved-90",
+        "deliver-4-0-retry-2-moved-91",
+        "deliver-4-0-moved-90-retry-3",
+    ] {
+        let _ = std::fs::remove_file(&base);
+        mark_delivery(
+            &bare(&root),
+            &Order {
+                key: key.into(),
+                ..order.clone()
+            },
+        )
+        .unwrap();
+        assert!(base.is_file(), "{key} must create the base mark");
+        assert!(
+            !ws.join(delivery_mark(key).as_path()).exists(),
+            "{key} must not create a suffixed mark"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

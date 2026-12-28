@@ -73,7 +73,17 @@ impl Drop for Bridge {
         for pending in mounting.values() {
             pending.cancel.store(true, Ordering::SeqCst);
         }
+        let drain = self.config.mount_drain;
+        let deadline = std::time::Instant::now() + drain;
+        let mut left = 0;
         for (command_id, pending) in mounting {
+            while !pending.handle.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !pending.handle.is_finished() {
+                left += 1;
+                continue;
+            }
             if let Ok(Ok(workspace)) = pending.handle.join() {
                 let caught_up = self.catch_up().is_ok();
                 self.release_abandoned_mount(
@@ -84,6 +94,12 @@ impl Drop for Bridge {
                     caught_up,
                 );
             }
+        }
+        if left > 0 {
+            eprintln!(
+                "bridge: {left} mount(s) still waiting after {} ms; left detached",
+                drain.as_millis()
+            );
         }
         for mut abandoned in std::mem::take(&mut self.abandoned_mounts) {
             if abandoned.unmounted {

@@ -128,6 +128,8 @@ pub struct BridgeConfig {
     pub input_wait_max_attempts: u32,
     /// Maximum age since submission before an unready waiting input expires (#109).
     pub input_wait_ttl: Duration,
+    /// How long a dropping Bridge waits for in-flight mount workers before detaching them.
+    pub mount_drain: Duration,
 }
 
 /// The prefix of the reason a start of an engine this host cannot run
@@ -217,6 +219,7 @@ impl BridgeConfig {
             input_wait_max_retry: Duration::from_mins(1),
             input_wait_max_attempts: 30,
             input_wait_ttl: Duration::from_mins(15),
+            mount_drain: Duration::from_secs(10),
         }
     }
 

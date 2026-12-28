@@ -305,6 +305,10 @@ impl Bridge {
         ));
         active.follow.offset = 0;
         active.follow.tail.clear();
+        active.follow.cursor = LineCursor {
+            native: active.follow.cursor.native.clone(),
+            ..LineCursor::default()
+        };
         Ok(self
             .terminals
             .read_from(&active.workspace, path, 0)?
