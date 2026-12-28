@@ -1,0 +1,31 @@
+# Spec 20: Web security, PTY bounds, auth retry, URL allowlist, automations normalization, and ETag scope
+# Anchors PR #1187: transient auth session retry/refresh, 2x2 PTY clamp and 80x24 defaults,
+# reconnect input buffering, http(s)-only FeatureInspector URLs, fail-safe automations board,
+# and same-address snapshot ETag bypass scoping.
+
+node web-security-and-pty-bounds
+  must_hold: Auth session refresh retries only transient failures (network, 408, 425, 429, 5xx, invalid_payload) with bounded 500ms to 8000ms exponential backoff capped at five retries, keeps 401 unauthorized-gated, and exposes pending state plus online and visibility refresh listeners
+  must_hold: Terminal geometry clamps PTY grids to at least 2x2 columns and rows with maximum 500x200, computeInteractiveGrid returns safe 80x24 defaults for zero or non-positive dimensions, and AgentObserveViewport initializes from those constants
+  must_hold: TerminalInputWriter buffers input while the transport is unavailable up to the 64 KiB attach input cap with UTF-8 boundary truncation, flushes buffered chunks once interactive attach is live, aborts cleared input on non-interactive transitions, and closes an open paste before sending Ctrl-C
+  must_hold: FeatureInspector renders external source links only after isSafeHttpUrl accepts absolute http or https URLs with a host and no whitespace or control bytes, using rel=noopener noreferrer
+  must_hold: normalizeAutomationsBoard decodes every automation, timeline, deliverable, decision, trigger, state, auth, target, and outbound state item fail-safely with readMapped dropping malformed entries and defaulting unknown enums instead of trusting raw casts
+  must_hold: useTerminalSnapshot bypasses the snapshot ETag cache only when snapshotRefreshBypass sees the same address with an incremented refreshSeq, so switching terminals starts fresh without an unneeded bypass
+  must_not: Retry 401 or permanent auth session failures, spin unbounded retries, hide the auth pending state, or stop refreshing on online and visibility events
+  must_not: Return unbounded or zero-sized interactive grids, skip the 2x2 clamp, or initialize the observe viewport from mismatched 80x24 literals
+  must_not: Drop buffered input during reconnects, exceed the attach input byte cap, split UTF-8 sequences when truncating, flush input on non-interactive sessions, or emit input before a pending paste close
+  must_not: Render javascript, data, protocol-relative, relative, or whitespace-containing feature source URLs as external links, or open them without noopener noreferrer
+  must_not: Cast raw automations payload lists directly, throw on null or malformed automations board entries, or preserve unknown enum tags instead of defaulting
+  must_not: Bypass the snapshot ETag on any refreshSeq above zero regardless of address, or trigger bypass on terminal switches or repeated refreshes of the same sequence
+  positive p_auth_session_retry oracle=test:web_auth_session_retry_and_refresh_contract: Auth session refresh retries bounded transient failures and keeps 401 gated with pending state and refresh listeners
+  positive p_pty_grid_clamp oracle=test:web_pty_grid_clamp_and_safe_defaults_contract: PTY grids clamp to 2x2 through 500x200 and zero-dimension viewports fall back to 80x24 defaults
+  positive p_input_buffer oracle=test:web_pty_reconnect_input_buffering_contract: TerminalInputWriter caps buffered reconnect input at 64 KiB and flushes on live interactive attach
+  positive p_safe_http_url oracle=test:web_feature_inspector_http_url_allowlist_contract: FeatureInspector renders only absolute http or https source links with noopener noreferrer
+  positive p_automations_normalizer oracle=test:web_normalize_automations_board_fail_safe_contract: normalizeAutomationsBoard drops or defaults malformed items without throwing
+  positive p_etag_bypass_scope oracle=test:web_snapshot_etag_bypass_scope_contract: Snapshot ETag bypass is scoped to refreshSeq increments on the same address
+  positive p_behavioral_oracle oracle=test:phase7_intent_spec_net_contract_oracle: Source contracts keep auth retry, PTY clamps, reconnect buffering, URL allowlist, fail-safe automations, and scoped ETag bypass
+  counterexample c_auth_retry_401 oracle=test:web_auth_session_retry_and_refresh_contract: 401, forbidden, or permanent auth failures must never retry and retries must stop after five backoffs
+  counterexample c_pty_zero_grid oracle=test:web_pty_grid_clamp_and_safe_defaults_contract: Non-positive viewport dimensions or out-of-range sizes must never yield unclamped or zero PTY grids
+  counterexample c_input_cap_overflow oracle=test:web_pty_reconnect_input_buffering_contract: Reconnect input must never exceed the 64 KiB cap, split UTF-8, flush while non-interactive, or send before paste close
+  counterexample c_unsafe_url_link oracle=test:web_feature_inspector_http_url_allowlist_contract: javascript, data, relative, protocol-relative, whitespace, or hostless URLs must never render as external links
+  counterexample c_automations_cast_throw oracle=test:web_normalize_automations_board_fail_safe_contract: Null, malformed, or missing-id automations board entries must never throw or bypass fail-safe defaults
+  counterexample c_etag_cross_address oracle=test:web_snapshot_etag_bypass_scope_contract: Switching terminals or repeating the same refreshSeq must never bypass the ETag cache
