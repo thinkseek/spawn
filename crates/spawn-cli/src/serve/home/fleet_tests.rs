@@ -551,7 +551,11 @@ fn missing_node_conflict_address_and_cross_suffix_board_row_cannot_spoof() {
     project_node_guardians(&mut nodes, &mut agents, &[]);
     assert_eq!(nodes[0]["guardian"]["state"], "idle");
     assert!(nodes[0]["guardian"]["last_error"].is_null());
+}
 
+#[test]
+fn orb_resident_ops_fallback_ignores_foreign_panes_and_raw_terms() {
+    let now = 1_000_000;
     // 3. Orb resident_ops fallback must ignore foreign-node and leading-slash panes.
     let mut nodes = json!([
         { "name": "orb", "state": "active", "lost": false, "last_beat_ms": now }
@@ -582,8 +586,40 @@ fn missing_node_conflict_address_and_cross_suffix_board_row_cannot_spoof() {
         terminal_name: "ops".into(),
         workspace: None,
     };
-    project_node_guardians(&mut nodes, &mut agents, &[foreign_pane, slash_pane]);
+    project_node_guardians(&mut nodes, &mut agents, &[foreign_pane.clone(), slash_pane]);
     assert_eq!(nodes[0]["guardian"]["source"], "resident_ops");
     assert_eq!(nodes[0]["guardian"]["terminal"], "orb/ops");
     assert!(nodes[0]["guardian"]["screen_preview"].is_null());
+
+    // 4. Unmatched Orb fallback must fail closed on foreign or leading-slash board terminal strings.
+    for raw_term in ["node_a/ops", "/ops"] {
+        for panes in [vec![foreign_pane.clone()], Vec::new()] {
+            let mut nodes = json!([
+                { "name": "orb", "state": "active", "lost": false, "last_beat_ms": now }
+            ]);
+            let mut agents = json!([
+                {
+                    "live": true,
+                    "agent_id": "agent_resident_ops",
+                    "session_id": "session_resident_ops",
+                    "terminal": raw_term,
+                    "status": {"kind": "idle", "since_ms": now}
+                }
+            ]);
+            project_node_guardians(&mut nodes, &mut agents, &panes);
+            assert_eq!(nodes[0]["guardian"]["source"], "resident_ops");
+            assert!(
+                nodes[0]["guardian"]["terminal"].is_null(),
+                "raw_term={raw_term}"
+            );
+            assert!(
+                nodes[0]["guardian"]["terminal_local"].is_null(),
+                "raw_term={raw_term}"
+            );
+            assert!(
+                nodes[0]["guardian"]["screen_preview"].is_null(),
+                "raw_term={raw_term}"
+            );
+        }
+    }
 }

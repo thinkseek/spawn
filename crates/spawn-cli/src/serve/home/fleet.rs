@@ -1408,17 +1408,24 @@ fn orb_resident_ops_guardian(
                 }))
     });
     let terminal = matched_pane
-        .map(|p| {
-            let node = guardian_pane_node(p).unwrap_or_else(|| "orb".to_string());
-            format!("{node}/{}", pane_local(p))
+        .and_then(|p| {
+            let local = pane_local(p);
+            (!local.is_empty()).then(|| {
+                let node = guardian_pane_node(p).unwrap_or_else(|| "orb".to_string());
+                format!("{node}/{local}")
+            })
         })
         .or_else(|| {
-            raw_term.map(|rt| {
-                if rt.contains('/') {
-                    rt.to_string()
-                } else {
-                    format!("orb/{rt}")
+            raw_term.and_then(|rt| match rt.split_once('/') {
+                Some((n, local))
+                    if (n == "orb" || n == CONTROL_PLANE)
+                        && !local.is_empty()
+                        && !local.contains('/') =>
+                {
+                    Some(format!("{n}/{local}"))
                 }
+                Some(_) => None,
+                None => Some(format!("orb/{rt}")),
             })
         });
     let terminal_local = terminal
@@ -1516,13 +1523,16 @@ fn merged_guardian_json(
     } else {
         beat_state.unwrap_or("stopped")
     };
-    let terminal_local = pane.map(|p| pane_local(p).to_string()).or_else(|| {
-        beat_g.and_then(|g| {
-            text(g, "terminal_local")
+    let terminal_local = pane
+        .map(pane_local)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            beat_g
+                .and_then(|g| text(g, "terminal_local"))
+                .map(|s| s.rsplit_once('/').map_or(s, |(_, l)| l))
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
         })
-    });
+        .map(str::to_string);
     let terminal = terminal_local.as_ref().map(|l| format!("{node_name}/{l}"));
     let agent_id = pane
         .and_then(|p| p.labels.get("spawn_agent_id").map(String::as_str))
