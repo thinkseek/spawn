@@ -2590,6 +2590,7 @@
         "crates/spawn-cli/src/grading/drift_matrix.rs",
         "crates/spawn-cli/src/grading/eval_router.rs",
         "crates/spawn-cli/src/grading/evaluator_report.rs",
+        "crates/spawn-cli/src/grading/observability_tests.rs",
         "crates/spawn-cli/src/grading/resource_routing.rs",
         "crates/spawn-cli/src/grading/resource_routing_tests.rs",
         "crates/spawn-cli/src/grading/semantic_classifier.rs",

@@ -4937,22 +4937,11 @@ fn grading() -> Result<Value, String> {
     let catalog = store.grading_catalog().map_err(err)?;
     let activity = store.grading_activity().map_err(err)?;
     let samples = store.grading_pv5_samples().map_err(err)?;
-    let friction = crate::grading::system_friction(&store, &catalog).map_err(err)?;
     let now = now_ms();
-    let since_all = crate::grading::friction_since_ms(&catalog);
-    let since_30d = since_all.map(|s| s.max(now.saturating_sub(30 * 86_400_000)));
-    let eval_friction = if since_30d == since_all {
-        friction.clone()
-    } else {
-        crate::grading::system_friction_30d(&store, &catalog, now).map_err(err)?
-    };
-    let mut payload = crate::grading::api_catalog_with_samples(
-        &catalog,
-        &activity,
-        &samples,
-        &friction,
-        now,
-        crate::grading::reprobe_interval_ms(),
+    let reprobe_ms = crate::grading::reprobe_interval_ms();
+    let friction = crate::grading::system_friction_view_30d(&store, &catalog, now).map_err(err)?;
+    let mut payload = crate::grading::api_catalog_with_friction_view(
+        &catalog, &activity, &samples, &friction, now, reprobe_ms,
     );
     let nodes = store.nodes_v1().unwrap_or_default();
     let episodes = store
@@ -4963,13 +4952,10 @@ fn grading() -> Result<Value, String> {
         payload["resource_routing"] = crate::grading::resource_routing::api_resource_routing(
             &catalog, &nodes, &episodes, &prices, now,
         );
-        payload["evaluation"] = crate::grading::evaluator_report::api_evaluation(
-            &catalog,
-            &nodes,
-            &episodes,
-            &prices,
-            &eval_friction,
-            now,
+        let ctx =
+            crate::grading::evaluator_report::LiveEvalContext::live(&friction, now, reprobe_ms);
+        payload["evaluation"] = crate::grading::evaluator_report::api_evaluation_live(
+            &catalog, &nodes, &episodes, &prices, &ctx,
         );
     }
     payload["ui_eval"] = ui_eval::snapshot_json();

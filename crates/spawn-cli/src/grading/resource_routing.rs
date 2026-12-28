@@ -522,9 +522,14 @@ fn for_each_live_replay_step(
     prices: &Prices,
     mut visit: impl FnMut(usize, &ReplayStepInput<'_>),
 ) {
+    let windows = preset_window_starts(catalog);
     let mut closed: Vec<&TaskEpisode> = episodes
         .iter()
-        .filter(|ep| ep.first_preset_id.is_some() && ep.outcome != EpisodeOutcome::InFlight)
+        .filter(|ep| {
+            ep.first_preset_id.is_some()
+                && ep.outcome != EpisodeOutcome::InFlight
+                && episode_in_preset_window(ep, &windows)
+        })
         .collect();
     closed.sort_by_key(|ep| (ep.assigned_at_ms, ep.task_id));
     let pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");

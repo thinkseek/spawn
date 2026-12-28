@@ -7,7 +7,7 @@ use spawn_core::control::TaskEpisode;
 use spawn_core::grading::resource_router::{PeerTaskObservation, aggregate_peer_evidence};
 use spawn_core::grading::{GradedPreset, PresetState, TaskDifficulty};
 
-use super::evaluator_report::push_diag;
+use super::evaluator_report::{push_diag, push_diag_with_action};
 use super::resource_routing::{
     episode_in_preset_window, observation_from_episode, preset_window_starts,
 };
@@ -146,16 +146,42 @@ pub(crate) fn append_drift_and_harness_diagnostics(
 ) {
     for d in drift.iter().filter(|d| d["drift_status"] == "degraded") {
         let id = s(d, "preset_id");
-        let did = format!("model-drift:{id}");
-        let cmd = format!("spawn grade disable {id}");
-        let dp = u(d, "clean_pass_drop_bps") / 100;
-        let rt = u(d, "p80_ratio_bps") / 100;
-        let f = format!("{id} 7d vs 30d drift: -{dp}pp CleanPass, p80 {rt}% of baseline");
-        push_diag(
+        let (did, bc, rc) = (
+            format!("model-drift:{id}"),
+            u(d, "baseline_clean_pass_bps"),
+            u(d, "recent_clean_pass_bps"),
+        );
+        let f = format!(
+            "{id} 7d vs 30d drift: CleanPass {}.{}%->{}.{}% (n={}->{}), p80 {}s->{}s ({}%)",
+            bc / 100,
+            (bc % 100) / 10,
+            rc / 100,
+            (rc % 100) / 10,
+            u(d, "baseline_samples"),
+            u(d, "recent_samples"),
+            u(d, "baseline_p80_secs"),
+            u(d, "recent_p80_secs"),
+            u(d, "p80_ratio_bps") / 100
+        );
+        let (sev, act, cmd) = if d["quality_drift"] == true {
+            (
+                "high",
+                "Restrict to async-only, switch harness, or disable preset",
+                format!("spawn grade disable {id}"),
+            )
+        } else {
+            (
+                "medium",
+                "Inspect latency/queue or keep restricted to async-only (do not blindly disable)",
+                "spawn grade diagnose --json".into(),
+            )
+        };
+        push_diag_with_action(
             out,
-            [&did, "high", "model_capability_or_speed", id],
+            [&did, sev, "model_capability_or_speed", id],
             10,
             &f,
+            act,
             &cmd,
         );
     }

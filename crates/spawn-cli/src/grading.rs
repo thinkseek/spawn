@@ -21,6 +21,8 @@ use crate::{Flags, open_store};
 pub(crate) mod drift_matrix;
 pub(crate) mod eval_router;
 pub(crate) mod evaluator_report;
+#[cfg(test)]
+mod observability_tests;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
 
@@ -287,8 +289,8 @@ pub(crate) fn status(
     let catalog = store.grading_catalog().map_err(err_str)?;
     let activity = store.grading_activity().map_err(err_str)?;
     let samples = store.grading_pv5_samples().map_err(err_str)?;
-    let friction = system_friction(store, &catalog)?;
-    Ok(api_catalog_with_samples(
+    let friction = system_friction_view_30d(store, &catalog, now_ms)?;
+    Ok(api_catalog_with_friction_view(
         &catalog,
         &activity,
         &samples,
@@ -296,6 +298,80 @@ pub(crate) fn status(
         now_ms,
         interval_ms,
     ))
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FrictionRecency {
+    pub(crate) incidents_24h: u64,
+    pub(crate) incidents_7d: u64,
+    pub(crate) affected_tasks_24h: u64,
+    pub(crate) wasted_secs_24h: u64,
+    pub(crate) last_incident_at_ms: Option<i64>,
+    pub(crate) by_bucket: std::collections::BTreeMap<
+        spawn_core::grading::FrictionBucket,
+        (u64, Option<i64>, Option<String>),
+    >,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SystemFrictionView {
+    pub(crate) summary: FrictionSummary,
+    pub(crate) since_ms: Option<i64>,
+    pub(crate) recency: Option<FrictionRecency>,
+}
+
+impl SystemFrictionView {
+    pub(crate) fn from_rows(
+        rows: &[spawn_postgres::TaskFriction],
+        judged: u64,
+        since_ms: i64,
+        now_ms: i64,
+    ) -> Self {
+        let summary = FrictionSummary::from_incidents(
+            rows.iter().map(|r| (r.task_id, r.incident, r.judged)),
+            judged,
+            FRICTION_TOP_N,
+        );
+        let (cut_24h, cut_7d) = (
+            now_ms.saturating_sub(drift_matrix::DAY_MS),
+            now_ms.saturating_sub(7 * drift_matrix::DAY_MS),
+        );
+        let (mut rec, mut tasks_24h) = (
+            FrictionRecency::default(),
+            std::collections::BTreeSet::new(),
+        );
+        for r in rows {
+            let (ts, d) = (r.recorded_at_ms, r.recorded_at_ms >= cut_24h);
+            rec.last_incident_at_ms = Some(rec.last_incident_at_ms.map_or(ts, |c| c.max(ts)));
+            if d {
+                rec.incidents_24h += 1;
+                tasks_24h.insert(r.task_id);
+                rec.wasted_secs_24h = rec.wasted_secs_24h.saturating_add(r.incident.wasted_secs);
+            }
+            rec.incidents_7d += u64::from(ts >= cut_7d);
+            let b = rec.by_bucket.entry(r.incident.bucket).or_default();
+            b.0 += u64::from(d);
+            if b.1.is_none_or(|c| ts >= c) {
+                b.1 = Some(ts);
+                let s = r.sample.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                if s.is_some() {
+                    b.2 = s.map(str::to_string);
+                }
+            }
+        }
+        rec.affected_tasks_24h = tasks_24h.len() as u64;
+        Self {
+            summary,
+            since_ms: Some(since_ms),
+            recency: Some(rec),
+        }
+    }
+}
+
+pub(crate) fn reprobe_interval_secs_opt(ms: i64) -> Option<u64> {
+    u64::try_from(ms / 1000)
+        .ok()
+        .filter(|&s| ms < i64::MAX && s > 0)
 }
 
 pub(crate) fn friction_since_ms(catalog: &[GradedPreset]) -> Option<i64> {
@@ -306,40 +382,19 @@ pub(crate) fn friction_since_ms(catalog: &[GradedPreset]) -> Option<i64> {
         .min()
 }
 
-pub(crate) fn system_friction_since(
-    store: &PostgresStore,
-    since: i64,
-) -> Result<FrictionSummary, String> {
-    let frictions = store.grading_frictions(since).map_err(err_str)?;
-    let judged = store.grading_judged_tasks(since).map_err(err_str)?;
-    Ok(FrictionSummary::from_incidents(
-        frictions.iter().map(|r| (r.task_id, r.incident, r.judged)),
-        judged,
-        FRICTION_TOP_N,
-    ))
-}
-
-pub(crate) fn system_friction(
-    store: &PostgresStore,
-    catalog: &[GradedPreset],
-) -> Result<FrictionSummary, String> {
-    match friction_since_ms(catalog) {
-        Some(since) => system_friction_since(store, since),
-        None => Ok(FrictionSummary::default()),
-    }
-}
-
-pub(crate) fn system_friction_30d(
+pub(crate) fn system_friction_view_30d(
     store: &PostgresStore,
     catalog: &[GradedPreset],
     now_ms: i64,
-) -> Result<FrictionSummary, String> {
+) -> Result<SystemFrictionView, String> {
     match friction_since_ms(catalog) {
-        Some(since) => system_friction_since(
-            store,
-            since.max(now_ms.saturating_sub(30 * drift_matrix::DAY_MS)),
-        ),
-        None => Ok(FrictionSummary::default()),
+        Some(raw_since) => {
+            let since = raw_since.max(now_ms.saturating_sub(30 * drift_matrix::DAY_MS));
+            let rows = store.grading_frictions(since).map_err(err_str)?;
+            let judged = store.grading_judged_tasks(since).map_err(err_str)?;
+            Ok(SystemFrictionView::from_rows(&rows, judged, since, now_ms))
+        }
+        None => Ok(SystemFrictionView::default()),
     }
 }
 
@@ -921,21 +976,15 @@ pub(crate) fn api_catalog(
     now_ms: i64,
     interval_ms: i64,
 ) -> Value {
-    api_catalog_with_samples(
-        catalog,
-        activity,
-        &[],
-        &FrictionSummary::default(),
-        now_ms,
-        interval_ms,
-    )
+    let view = SystemFrictionView::default();
+    api_catalog_with_friction_view(catalog, activity, &[], &view, now_ms, interval_ms)
 }
 
-pub(crate) fn api_catalog_with_samples(
+pub(crate) fn api_catalog_with_friction_view(
     catalog: &[GradedPreset],
     activity: &[PresetActivity],
     samples: &[Pv5SampleSummary],
-    friction: &FrictionSummary,
+    friction: &SystemFrictionView,
     now_ms: i64,
     interval_ms: i64,
 ) -> Value {
@@ -963,28 +1012,36 @@ pub(crate) fn api_catalog_with_samples(
     json!({
         "presets": presets,
         "profiles": profiles,
+        "reprobe_interval_secs": reprobe_interval_secs_opt(interval_ms),
         "calibration_window": evaluate_pv5_window(catalog, samples, now_ms),
-        "system_friction": friction_json(friction, friction_since_ms(catalog)),
+        "system_friction": friction_view_json(friction),
     })
 }
 
-fn friction_json(f: &FrictionSummary, since_ms: Option<i64>) -> Value {
-    let top: Vec<_> = f
-        .top
-        .iter()
-        .map(|t| json!({"bucket": t.bucket.as_str(), "incidents": t.incidents, "affected_tasks": t.affected_tasks, "wasted_secs": t.wasted_secs}))
-        .collect();
-    let mut obj = json!({
-        "incidents": f.incidents,
-        "affected_tasks": f.affected_tasks,
-        "judged_affected_tasks": f.judged_affected_tasks,
-        "wasted_secs": f.wasted_secs,
-        "judged_tasks": f.judged_tasks,
-        "tax": f.tax_milli().map_or(Value::Null, |m| json!(f64::from(i32::try_from(m).unwrap_or(0)) / 1000.0)),
-        "top": top,
-    });
-    if let Some(since) = since_ms {
-        obj["since_ms"] = json!(since);
+fn friction_view_json(view: &SystemFrictionView) -> Value {
+    let f = &view.summary;
+    let top: Vec<_> = f.top.iter().map(|t| {
+        let mut r = json!({"bucket": t.bucket.as_str(), "incidents": t.incidents, "affected_tasks": t.affected_tasks, "wasted_secs": t.wasted_secs});
+        if let Some(rec) = &view.recency {
+            let b = rec.by_bucket.get(&t.bucket);
+            (r["incidents_24h"], r["last_incident_at_ms"], r["latest_sample"]) = (json!(b.map_or(0, |x| x.0)), json!(b.and_then(|x| x.1)), json!(b.and_then(|x| x.2.as_deref())));
+        }
+        r
+    }).collect();
+    let mut obj = json!({"incidents": f.incidents, "affected_tasks": f.affected_tasks, "judged_affected_tasks": f.judged_affected_tasks, "wasted_secs": f.wasted_secs, "judged_tasks": f.judged_tasks, "tax": f.tax_milli().map_or(Value::Null, |m| json!(f64::from(i32::try_from(m).unwrap_or(0)) / 1000.0)), "top": top});
+    if let Some(s) = view.since_ms {
+        obj["since_ms"] = json!(s);
+    }
+    if let Some(r) = &view.recency {
+        for (k, v) in [
+            ("incidents_24h", json!(r.incidents_24h)),
+            ("incidents_7d", json!(r.incidents_7d)),
+            ("affected_tasks_24h", json!(r.affected_tasks_24h)),
+            ("wasted_secs_24h", json!(r.wasted_secs_24h)),
+            ("last_incident_at_ms", json!(r.last_incident_at_ms)),
+        ] {
+            obj[k] = v;
+        }
     }
     obj
 }
@@ -1337,11 +1394,16 @@ mod tests {
             earliest_at_ms: Some(100),
             latest_at_ms: Some(200),
         }];
-        let api = api_catalog_with_samples(
+        let view = SystemFrictionView {
+            summary: friction,
+            since_ms: friction_since_ms(&[l2.clone(), oc.clone()]),
+            recency: None,
+        };
+        let api = api_catalog_with_friction_view(
             &[l2.clone(), oc],
             &[],
             &samples,
-            &friction,
+            &view,
             29 * spawn_core::grading::PV5_DAY_MS,
             1_000,
         );

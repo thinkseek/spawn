@@ -1218,4 +1218,5 @@ fn grading_frictions_capture_note_infra_and_omitted_quality_remote_refusal() {
     assert_eq!(buckets(t_rev), vec![FrictionBucket::HandoffSchemaReject {}]);
     assert_eq!(buckets(t_gate), vec![FrictionBucket::LeaseOrPatchCap {}]);
     assert!(buckets(t_human).is_empty(), "human review is AgentQuality");
+    assert!(frictions.iter().all(|f| f.recorded_at_ms > 0));
 }

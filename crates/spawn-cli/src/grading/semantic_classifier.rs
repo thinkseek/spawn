@@ -556,6 +556,41 @@ pub(crate) fn classify_for_dispatch(brief: &str) -> AxisClassification {
     }
 }
 
+/// Zero-secret status snapshot of `SemanticAxisClassifier` for `/api/grading` & `diagnose`.
+pub(crate) fn status_snapshot() -> Value {
+    let raw = env_value("SPAWN_AXIS_CLASSIFIER_MODE").map(|s| s.trim().to_ascii_lowercase());
+    let mode = raw.as_deref().filter(|s| !s.is_empty()).unwrap_or("auto");
+    let eps = if mode == "rules" {
+        vec![]
+    } else {
+        load_endpoints(mode == "llm")
+    };
+    let keys: Vec<_> = eps
+        .iter()
+        .map(|e| endpoint_key(&e.base_url, &e.model))
+        .collect();
+    let cooling = if eps.is_empty() {
+        0
+    } else {
+        global_cooldowns().lock().map_or(0, |mut t| {
+            if t.cooldown_secs == 0 {
+                return 0;
+            }
+            t.reload();
+            let now = now_dur().as_secs();
+            keys.iter()
+                .filter(|k| t.degraded.get(k.as_str()).is_some_and(|&u| now < u))
+                .count()
+        })
+    };
+    let eff = match (eps.len(), cooling) {
+        (0, _) => "rule-two-axis",
+        (n, c) if c >= n => "degraded_to_rules",
+        _ => "llm-two-axis",
+    };
+    json!({"mode": mode, "effective_method": eff, "configured_endpoints": eps.len(), "cooling_endpoints": cooling, "primary_model": eps.first().map(|e| e.model.as_str())})
+}
+
 /// Classify a task brief into `(difficulty, urgency)` across ordered endpoints with
 /// 1-hour persistent cooldown and deterministic fail-open fallback to `rule-two-axis`.
 pub(crate) fn classify_task_axes(brief: &str, force_llm: bool) -> AxisClassification {
