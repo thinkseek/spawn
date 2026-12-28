@@ -41,36 +41,10 @@ pub(crate) fn masked_strings(value: &Value) -> Value {
     }
 }
 
-pub(crate) fn masked_within(text: &str, limit: usize, chars: bool) -> String {
-    let size = |text: &str| {
-        if chars {
-            text.chars().count()
-        } else {
-            text.len()
-        }
-    };
-    let mut out = masked(text);
-    if size(text) > limit || size(&out) <= limit {
-        return out;
-    }
-    let end = if chars {
-        out.char_indices()
-            .nth(limit)
-            .map_or(out.len(), |(at, _)| at)
-    } else {
-        let mut end = limit;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        end
-    };
-    out.truncate(end);
-    out
-}
+pub(crate) use crate::control_mask::{RESTART_REASON_BYTES, masked_reason};
 
 const REASON_CHARS: usize = 500;
 const PUSH_REASON_CHARS: usize = 2000;
-const RESTART_REASON_BYTES: usize = 2000;
 
 macro_rules! delivery_tasks_body {
     () => {
@@ -1881,10 +1855,6 @@ impl Drop for LandingHold<'_> {
     }
 }
 
-fn masked_reason(reason: Option<&str>, limit: usize, chars: bool) -> Option<String> {
-    reason.map(|r| masked_within(r, limit, chars))
-}
-
 impl PostgresStore {
     pg_methods! {
         /// Add a mission; returns its id.
@@ -2739,7 +2709,8 @@ mod tests {
 
     #[test]
     fn text_for_a_control_record_is_masked_within_its_limit() {
-        use super::{masked, masked_strings, masked_within};
+        use super::{masked, masked_strings};
+        use crate::control_mask::masked_within;
         let token = "ghp_171madeup0123456789abcdefghijklmnopq";
         let said = masked(&format!("curl -H 'Authorization: Bearer {token}'"));
         assert!(

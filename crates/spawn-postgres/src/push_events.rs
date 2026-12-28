@@ -97,7 +97,7 @@ impl PostgresStore {
                 "select coalesce(round(coalesce(sum(usd), 0) * 1000000), 0)::bigint
                    from spawn_cost_messages
                   where ($1::bigint is not null and task_id = $1)
-                     or ($2::bigint is not null and mission_id = $2)",
+                     or ($1::bigint is null and $2::bigint is not null and mission_id = $2)",
                 &[&task_id, &mission_id],
             )
             .map_err(|error| crate::backend(&error))?

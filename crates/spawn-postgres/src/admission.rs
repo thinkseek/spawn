@@ -519,35 +519,29 @@ impl PostgresStore {
         model: Option<&str>,
         entry: DispatchEntry,
     ) -> Result<Option<RelaxationGrant>, StoreError> {
+        let entry_name = entry.as_str();
         let grants: Vec<RelaxationGrant> = self.query_vec(
             concat!(
                 grant_select_sql!(),
                 "where revoked_at_ms is null and expires_at_ms > spawn_now_ms() \
-                 and uses_consumed < max_uses order by created_at_ms desc limit 64"
+                 and uses_consumed < max_uses \
+                 and (scope ->> 'mission_id' is null or ($1::bigint is not null and (scope ->> 'mission_id')::bigint = $1::bigint)) \
+                 and (scope ->> 'task_id' is null or ($2::bigint is not null and (scope ->> 'task_id')::bigint = $2::bigint)) \
+                 and (scope ->> 'account_id' is null or ($3::text is not null and scope ->> 'account_id' = $3::text)) \
+                 and (scope ->> 'model' is null or ($4::text is not null and scope ->> 'model' = $4::text)) \
+                 and (scope ->> 'entry_points' is null or (scope -> 'entry_points') ? $5::text) \
+                 order by created_at_ms desc limit 64"
             ),
-            &[],
+            &[
+                &mission_id as &(dyn postgres::types::ToSql + Sync),
+                &task_id,
+                &account_id,
+                &model,
+                &entry_name,
+            ],
             |row| decode_json(row.get(0), "active grant"),
         )?;
-        let entry_name = entry.as_str();
-        Ok(grants.into_iter().find(|grant| {
-            grant.scope.mission_id.is_none_or(|m| mission_id == Some(m))
-                && grant.scope.task_id.is_none_or(|t| task_id == Some(t))
-                && grant
-                    .scope
-                    .account_id
-                    .as_deref()
-                    .is_none_or(|a| account_id == Some(a))
-                && grant
-                    .scope
-                    .model
-                    .as_deref()
-                    .is_none_or(|md| model == Some(md))
-                && grant
-                    .scope
-                    .entry_points
-                    .as_ref()
-                    .is_none_or(|entries| entries.contains(entry_name))
-        }))
+        Ok(grants.into_iter().next())
     }
 
     /// Upsert a budget/subscription account row and return its live summary.

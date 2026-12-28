@@ -3,6 +3,42 @@
 use serde_json::Value;
 use spawn_core::redact::redact;
 
+/// Byte limit for human/CLI task restart and reassign reasons.
+pub(crate) const RESTART_REASON_BYTES: usize = 2000;
+
+#[must_use]
+pub(crate) fn masked_within(text: &str, limit: usize, chars: bool) -> String {
+    let size = |text: &str| {
+        if chars {
+            text.chars().count()
+        } else {
+            text.len()
+        }
+    };
+    let mut out = redact(text);
+    if size(text) > limit || size(&out) <= limit {
+        return out;
+    }
+    let end = if chars {
+        out.char_indices()
+            .nth(limit)
+            .map_or(out.len(), |(at, _)| at)
+    } else {
+        let mut end = limit;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    };
+    out.truncate(end);
+    out
+}
+
+#[must_use]
+pub(crate) fn masked_reason(reason: Option<&str>, limit: usize, chars: bool) -> Option<String> {
+    reason.map(|r| masked_within(r, limit, chars))
+}
+
 const VERBATIM: &[&str] = &[
     "type",
     "id",

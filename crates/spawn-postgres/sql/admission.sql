@@ -441,6 +441,28 @@ begin
                 'reason', format('grant %s does not exist', p_grant_id)
             );
         end if;
+        -- A concurrent same-key retry may have committed while this call waited
+        -- for the grant row; replay it before reporting the grant exhausted.
+        select * into v_existing
+          from spawn_budget_reservations
+         where idempotency_key = v_key;
+        if found then
+            if v_existing.account_id is distinct from p_account_id
+               or coalesce(v_existing.grant_id, '') is distinct from coalesce(p_grant_id, '') then
+                return jsonb_build_object(
+                    'admitted', false,
+                    'code', 'idempotency_key_conflict',
+                    'reason', format('idempotency key %s is already bound to another account or grant', v_key),
+                    'accounting', spawn_budget_account_summary(p_account_id)
+                );
+            end if;
+            return jsonb_build_object(
+                'admitted', true,
+                'idempotent', true,
+                'reservation_id', v_existing.reservation_id,
+                'accounting', spawn_budget_account_summary(v_existing.account_id)
+            );
+        end if;
         if v_grant.revoked_at_ms is not null then
             return jsonb_build_object(
                 'admitted', false,
@@ -1192,12 +1214,14 @@ create or replace function spawn_budget_reconcile()
 returns jsonb language plpgsql as $$
 declare
     v_now bigint;
-    v_res record;
+    v_cand record;
+    v_res spawn_budget_reservations%rowtype;
     v_settled integer := 0;
     v_timed_out integer := 0;
     v_terminal boolean;
     v_priced_count bigint;
     v_actual_micro bigint;
+    v_next_created bigint;
     v_out jsonb;
 begin
     perform spawn_lock_migrate_shared();
@@ -1208,12 +1232,21 @@ begin
         return jsonb_build_object('settled', 0, 'timed_out', 0);
     end if;
     v_now := spawn_now_ms();
-    for v_res in
-        select reservation_id, execution_id, task_id, state, created_at_ms, expires_at_ms
+    for v_cand in
+        select reservation_id, account_id
           from spawn_budget_reservations
          where state in ('reserved', 'timed_out_unconfirmed')
-         order by created_at_ms asc
+         order by created_at_ms asc, reservation_id asc
     loop
+        perform 1 from spawn_budget_accounts where account_id = v_cand.account_id for update;
+        select * into v_res
+          from spawn_budget_reservations
+         where reservation_id = v_cand.reservation_id
+           and state in ('reserved', 'timed_out_unconfirmed')
+         for update skip locked;
+        if not found then
+            continue;
+        end if;
         v_terminal := false;
         v_priced_count := 0;
         v_actual_micro := 0;
@@ -1221,7 +1254,8 @@ begin
         if v_res.execution_id is not null then
             select exists (
                        select 1 from spawn_remote_jobs j
-                        where ('exec_' || j.job_id) = v_res.execution_id
+                        where v_res.execution_id like 'exec_%'
+                          and j.job_id = substr(v_res.execution_id, 6)
                           and j.state in ('completed', 'dead_letter', 'cancelled', 'fallback_local')
                    )
                    or exists (
@@ -1260,12 +1294,18 @@ begin
                    )
               into v_terminal;
             if v_terminal then
+                select min(r.created_at_ms) into v_next_created
+                  from spawn_budget_reservations r
+                 where r.task_id = v_res.task_id
+                   and r.execution_id is null
+                   and (r.created_at_ms, r.reservation_id) > (v_res.created_at_ms, v_res.reservation_id);
                 select count(*) filter (where usd is not null),
                        coalesce(round(sum(coalesce(usd, 0)) * 1000000), 0)::bigint
                   into v_priced_count, v_actual_micro
                   from spawn_cost_messages
                  where task_id = v_res.task_id
-                   and at_ms >= v_res.created_at_ms;
+                   and at_ms >= v_res.created_at_ms
+                   and (v_next_created is null or at_ms < v_next_created);
                 if v_priced_count > 0 then
                     v_out := spawn_budget_settle(
                         v_res.reservation_id,

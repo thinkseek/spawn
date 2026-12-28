@@ -239,7 +239,7 @@ impl PostgresStore {
                     &limit,
                 ],
             )
-            .map_err(|e| StoreError::Backend(format!("list_raw_session_segments: {e}")))?;
+            .map_err(|e| crate::backend(&e))?;
         Ok(rows.iter().map(row_to_segment).collect())
     }
 
@@ -252,7 +252,7 @@ impl PostgresStore {
         let row = self
             .lock()
             .query_opt(&sql, &[&id])
-            .map_err(|e| StoreError::Backend(format!("get_raw_session_segment: {e}")))?;
+            .map_err(|e| crate::backend(&e))?;
         Ok(row.as_ref().map(row_to_segment))
     }
 
@@ -269,7 +269,7 @@ impl PostgresStore {
                 &[&now_ms.saturating_sub(600_000), &now_ms],
             )
             .map(|rows| rows.iter().map(|r| r.get(0)).collect())
-            .map_err(|e| StoreError::Backend(format!("recent_raw_sources: {e}")))
+            .map_err(|e| crate::backend(&e))
     }
 
     /// Returns fleet-wide totals and node/source breakdowns over `spawn_raw_session_segments`.
@@ -284,7 +284,7 @@ impl PostgresStore {
                    from spawn_raw_session_segments",
                 &[],
             )
-            .map_err(|e| StoreError::Backend(format!("raw_session_totals: {e}")))?;
+            .map_err(|e| crate::backend(&e))?;
         let by_node = client
             .query(
                 "select node_name, count(distinct (node_name, session_key, generation)), \
@@ -292,7 +292,7 @@ impl PostgresStore {
                    from spawn_raw_session_segments group by node_name order by 4 desc, 1 asc",
                 &[],
             )
-            .map_err(|e| StoreError::Backend(format!("raw_session_totals by_node: {e}")))?;
+            .map_err(|e| crate::backend(&e))?;
         let by_source = client
             .query(
                 "select source_kind, count(distinct (node_name, session_key, generation)), \
@@ -300,7 +300,7 @@ impl PostgresStore {
                    from spawn_raw_session_segments group by source_kind order by 4 desc, 1 asc",
                 &[],
             )
-            .map_err(|e| StoreError::Backend(format!("raw_session_totals by_source: {e}")))?;
+            .map_err(|e| crate::backend(&e))?;
         Ok(RawSessionTotals {
             sessions: top.get(0),
             segments: top.get(1),
@@ -344,7 +344,7 @@ impl PostgresStore {
                     &limit,
                 ],
             )
-            .map_err(|e| StoreError::Backend(format!("list_raw_session_summaries: {e}")))?;
+            .map_err(|e| crate::backend(&e))?;
         Ok(rows
             .into_iter()
             .map(|r| RawSessionSummaryRow {

@@ -139,15 +139,6 @@ pub struct HandoffAuthFacts {
     pub target_node: Option<HandoffTargetNodeFacts>,
 }
 
-/// Lightweight per-task sync summary embedded on `/api/missions` tasks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskSyncBoardEntry {
-    /// Task identifier.
-    pub task_id: i64,
-    /// Computed sync freshness, unsynced risk, and recoverable scope.
-    pub sync: TaskSyncAssessment,
-}
-
 fn decode_checkpoint_entry(row: &postgres::Row) -> TaskCheckpointEntry {
     TaskCheckpointEntry {
         job_id: row.get(0),

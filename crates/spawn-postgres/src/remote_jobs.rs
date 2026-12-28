@@ -2216,25 +2216,6 @@ impl PostgresStore {
         Ok(outcome.get("ok").and_then(Value::as_bool).unwrap_or(false))
     }
 
-    /// Deliver `task` to a remote agent fenced on `returned_gen`.
-    pub fn task_delivered_remote_fenced(
-        &self,
-        task: i64,
-        fence: &DeliveryFence<'_>,
-        job: &RemoteJobSpec,
-        returned_gen: Option<i64>,
-    ) -> Result<bool, StoreError> {
-        self.task_delivered_remote_as_built(
-            task,
-            fence,
-            job,
-            &RemoteDeliveryFence {
-                returned_gen,
-                ..RemoteDeliveryFence::default()
-            },
-        )
-    }
-
     /// Deliver `task` to a remote agent fenced on full [`RemoteDeliveryFence`].
     pub fn task_delivered_remote_as_built(
         &self,

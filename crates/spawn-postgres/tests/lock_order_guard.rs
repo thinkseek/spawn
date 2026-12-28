@@ -46,6 +46,9 @@ const LOCK_D6_REFS: &str = "1399957360";
 /// for it, one at a time (AR-5C). Taken after L0 and after the control
 /// lock, before L3.
 const LOCK_NODE_NAME: &str = "1399957403";
+/// Bridge command shard topology (`(1399957405, hashtext(current_schema()))`):
+/// insert paths take shared, topology init/retag takes exclusive.
+const LOCK_TOPOLOGY_SHARD: &str = "1399957405";
 /// A session's admission (`(1399957404, hashtext(<schema>/<session>))`):
 /// a delivery to a node from the session, a local delivery's command into
 /// it, and any other command into it, one at a time (AR-5C). Taken after
@@ -67,6 +70,7 @@ enum AdvisoryLockTier {
     L2D6Ref,
     L2SessionAdmission,
     L2NodeName,
+    L2TopologyShard,
     L3Session,
 }
 
@@ -79,7 +83,8 @@ impl AdvisoryLockTier {
             | Self::L2CostFold
             | Self::L2D6Ref
             | Self::L2SessionAdmission
-            | Self::L2NodeName => 3,
+            | Self::L2NodeName
+            | Self::L2TopologyShard => 3,
             Self::L3Session => 4,
         }
     }
@@ -92,6 +97,7 @@ impl AdvisoryLockTier {
                 | Self::L2D6Ref
                 | Self::L2SessionAdmission
                 | Self::L2NodeName
+                | Self::L2TopologyShard
                 | Self::L3Session
         )
     }
@@ -105,12 +111,18 @@ impl AdvisoryLockTier {
             LOCK_D6_REFS => Some(Self::L2D6Ref),
             LOCK_SESSION_ADMISSION => Some(Self::L2SessionAdmission),
             LOCK_NODE_NAME => Some(Self::L2NodeName),
+            LOCK_TOPOLOGY_SHARD => Some(Self::L2TopologyShard),
             LOCK_L3_SESSION => Some(Self::L3Session),
             _ => None,
         }
     }
 
     fn compatible_next(self, next: Self) -> bool {
+        // A node checkpoint pins D6 refs while already holding the control
+        // session L3 lock (and never takes L3 after D6 refs).
+        if self == Self::L3Session && next == Self::L2D6Ref {
+            return true;
+        }
         if next.rank() < self.rank() {
             return false;
         }
@@ -127,6 +139,7 @@ impl AdvisoryLockTier {
             Self::L2CostFold => next == Self::L2CostFold,
             Self::L2D6Ref => next == Self::L2D6Ref,
             Self::L2NodeName => matches!(next, Self::L2NodeName | Self::L3Session),
+            Self::L2TopologyShard => matches!(next, Self::L2TopologyShard | Self::L3Session),
             Self::L3Session => next == Self::L3Session,
         }
     }
@@ -142,6 +155,7 @@ impl fmt::Display for AdvisoryLockTier {
             Self::L2D6Ref => write!(f, "D6RefLeaf({LOCK_D6_REFS})"),
             Self::L2SessionAdmission => write!(f, "SessionAdmission({LOCK_SESSION_ADMISSION})"),
             Self::L2NodeName => write!(f, "NodeName({LOCK_NODE_NAME})"),
+            Self::L2TopologyShard => write!(f, "TopologyShard({LOCK_TOPOLOGY_SHARD})"),
             Self::L3Session => write!(f, "L3({LOCK_L3_SESSION})"),
         }
     }
@@ -3383,4 +3397,81 @@ fn mutation_rejects_session_level_and_shared_l3_locks_for_spawn_events() {
             "{name}: expected SpawnEventsInsertWithoutL3Lock, got {errs:?}"
         );
     }
+}
+
+fn body_of(name: &str) -> &'static str {
+    SCHEMA_SQL
+        .split("create or replace function ")
+        .skip(1)
+        .find_map(|function| {
+            function
+                .split('(')
+                .next()
+                .filter(|candidate| *candidate == name)
+                .map(|_| function.split("$$;").next().unwrap_or(""))
+        })
+        .unwrap_or_else(|| panic!("function {name} must exist in schema.sql"))
+}
+
+/// The shard topology gate uses one schema-scoped advisory lock: insert paths
+/// (submit and the tagging trigger) take it shared; topology initialization and
+/// retagging take it exclusive.
+#[test]
+fn bridge_shard_topology_lock_is_shared_on_insert_and_exclusive_on_retag() {
+    for name in ["spawn_submit", "spawn_commands_tag_shard_fn"] {
+        assert!(
+            body_of(name)
+                .contains("pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()))"),
+            "{name} must take the shared shard topology lock"
+        );
+    }
+    for name in ["spawn_claim_core", "spawn_register_bridge_shard"] {
+        assert!(
+            body_of(name).contains("pg_advisory_xact_lock(1399957405, hashtext(current_schema()))"),
+            "{name} must take the exclusive shard topology lock"
+        );
+    }
+}
+
+/// Node gateway, recovery, and source-move writers acquire `session_control`
+/// L3 before touching remote-job/node rows, D6 refs, or mission baseline lists.
+#[test]
+fn session_control_l3_precedes_node_rows_d6_refs_and_source_move_lists() {
+    let l3 = "perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));";
+    for name in [
+        "spawn_node_gw_enroll",
+        "spawn_node_gw_beat",
+        "spawn_node_gw_result",
+        "spawn_node_gw_checkpoint",
+        "spawn_node_admin",
+        "spawn_node_sweep",
+        "spawn_remote_job_recover",
+        "spawn_node_gw_runtime",
+        "spawn_source_moved",
+        "spawn_integrator_record",
+    ] {
+        let body = body_of(name);
+        let at = body
+            .find(l3)
+            .unwrap_or_else(|| panic!("{name} must acquire session_control L3"));
+        for marker in [
+            "for update",
+            "for share",
+            "pg_advisory_xact_lock(1399957360)",
+            "from mission_missions",
+        ] {
+            if let Some(pos) = body.find(marker) {
+                assert!(
+                    at < pos,
+                    "{name}: L3 (offset {at}) must precede `{marker}` (offset {pos})"
+                );
+            }
+        }
+    }
+    let runtime = body_of("spawn_node_gw_runtime");
+    let mission_l2 = runtime
+        .find("pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_mission))")
+        .expect("runtime locks the mission L2");
+    let runtime_l3 = runtime.find(l3).expect("runtime locks session_control L3");
+    assert!(mission_l2 < runtime_l3, "runtime must order L2 before L3");
 }

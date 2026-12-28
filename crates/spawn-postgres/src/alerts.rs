@@ -585,7 +585,7 @@ pub(crate) const TRANSITIONS: &str = "select coalesce(jsonb_agg(jsonb_build_obje
     from (select 'fired' as transition, a.key, a.kind, a.subject, a.fired_event_id as event_id, a.fired_at_ms as at_ms, a.evidence, a.notice \
             from spawn_alerts a where a.fired_event_id > $1 union all \
           select 'cleared', a.key, a.kind, a.subject, a.cleared_event_id, a.cleared_at_ms, coalesce(a.cleared_evidence, '{}'::jsonb), a.notice \
-            from spawn_alerts a where a.cleared_event_id > $1) t limit $2";
+            from spawn_alerts a where a.cleared_event_id > $1 order by event_id, transition limit $2) t";
 
 pub(crate) const INTEGRATOR: &str = "select jsonb_build_object('now_ms', spawn_now_ms(), \
     'locked', exists (select 1 from pg_locks l where l.locktype = 'advisory' and l.granted \

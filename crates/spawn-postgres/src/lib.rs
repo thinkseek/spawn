@@ -188,7 +188,7 @@ pub use automations::{
 };
 pub use checkpoints::{
     HandoffAuthFacts, HandoffTargetNodeFacts, TaskActiveRemoteJob, TaskCheckpointEntry,
-    TaskCheckpointView, TaskSyncBoardEntry,
+    TaskCheckpointView,
 };
 pub use control_mask::stored_text as control_stored_text;
 pub use coord::credential_free;
@@ -208,9 +208,7 @@ pub use d6_refs::{
 pub use deliverables::{
     DeliverableMediaBlob, DeliverableMediaInput, DeliverableMediaMeta, MAX_DELIVERABLE_MEDIA_BYTES,
 };
-pub use delivery_outcome::{
-    DELIVERY_COVERAGE_TARGET, SIGNAL_LIMITATIONS, summarize_delivery_outcomes,
-};
+pub use delivery_outcome::{DELIVERY_COVERAGE_TARGET, SIGNAL_LIMITATIONS};
 pub use device_tokens::{
     CreateDeviceTokenParams, DeviceTokenError, DeviceTokenRecord, DeviceTokenRole,
     MAX_DEVICE_LABEL_CHARS, MAX_DEVICE_UA_CHARS, sanitize_user_agent, validate_device_id,

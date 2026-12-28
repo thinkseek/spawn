@@ -342,9 +342,14 @@ impl PostgresStore {
         reason: Option<&str>,
         key: &IdempotencyKey,
     ) -> Result<HumanTask, StoreError> {
+        let masked = crate::control_mask::masked_reason(
+            reason,
+            crate::control_mask::RESTART_REASON_BYTES,
+            false,
+        );
         match self.lock().query_one(
             HUMAN_TASK,
-            &[&session.as_str(), &action, &reason, &key.as_str()],
+            &[&session.as_str(), &action, &masked, &key.as_str()],
         ) {
             Ok(row) => Ok(HumanTask::Moved(row.get(0))),
             Err(error) => match db_err_parts(&error) {

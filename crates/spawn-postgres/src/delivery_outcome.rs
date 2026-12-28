@@ -347,17 +347,6 @@ fn summarize(
     })
 }
 
-/// Fold per-task delivery facts into the structured delivery outcome report JSON.
-#[must_use]
-pub fn summarize_delivery_outcomes(
-    since_ms: i64,
-    until_ms: i64,
-    mission_id: Option<i64>,
-    facts: &[Value],
-) -> Value {
-    summarize(since_ms, until_ms, mission_id, facts, None)
-}
-
 impl PostgresStore {
     /// Read per-task delivery outcome facts in `[since_ms, until_ms)` inside a read-only tx.
     pub fn delivery_outcome_tasks(

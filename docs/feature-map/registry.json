@@ -1114,6 +1114,7 @@
         "crates/spawn-postgres/tests/first-shapes.sql",
         "crates/spawn-postgres/tests/gc.rs",
         "crates/spawn-postgres/tests/lock_order_guard.rs",
+        "crates/spawn-postgres/tests/postgres_deep2_hardening.rs",
         "crates/spawn-postgres/tests/roles.rs",
         "crates/spawn-postgres/tests/schema_guard.rs",
         "crates/spawn-postgres/tests/sql_part_order.rs",
@@ -1174,6 +1175,7 @@
         "tests": [
           "crates/spawn-postgres/tests/api.rs",
           "crates/spawn-postgres/tests/lock_order_guard.rs",
+          "crates/spawn-postgres/tests/postgres_deep2_hardening.rs",
           "crates/spawn-postgres/tests/roles.rs"
         ],
         "deploys": [],

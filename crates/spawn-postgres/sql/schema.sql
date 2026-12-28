@@ -538,6 +538,7 @@ declare
     v_id bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     -- The id is taken under the session's L3 lock (1399957401, hashtext(p_session)), held to commit.
     if not pg_try_advisory_xact_lock(1399957401, hashtext(p_session)) then
         select c.id into v_id
@@ -571,6 +572,7 @@ create or replace function spawn_claim_dead_letter(p_max_attempts integer, p_sha
                                                    p_shard_index integer default null) returns integer language plpgsql as $$
 declare
     v_cmd record;
+    v_row record;
     v_n   integer := 0;
     v_reason text;
 begin
@@ -579,7 +581,7 @@ begin
         return 0;
     end if;
     for v_cmd in
-        select c.id, c.lease_attempt, c.agent_id, c.session_id, c.principal
+        select c.id, c.session_id
           from spawn_commands c
          where c.state not in ('finished', 'failed', 'cancelled') and c.lease_attempt >= p_max_attempts
            and (c.lease_until_ms is null or c.lease_until_ms <= spawn_now_ms()) and (p_shard_total is null
@@ -587,15 +589,22 @@ begin
                select 1 from spawn_events w
                 where w.session_id = c.session_id and w.source = 'bridge' and w.source_event_id = 'cmd_' || c.id || ':waiting')
          order by c.id
-         for update skip locked
     loop
+        perform pg_advisory_xact_lock(1399957401, hashtext(v_cmd.session_id));
+        select c.id, c.lease_attempt, c.agent_id, c.session_id, c.principal into v_row
+          from spawn_commands c
+         where c.id = v_cmd.id and c.state not in ('finished', 'failed', 'cancelled')
+           and c.lease_attempt >= p_max_attempts
+           and (c.lease_until_ms is null or c.lease_until_ms <= spawn_now_ms())
+           for update skip locked;
+        if not found then continue; end if;
         v_reason := format('claim max attempts (%s) exceeded: re-claimed %s time(s) without finishing; dead-lettered',
-            p_max_attempts, v_cmd.lease_attempt);
-        update spawn_commands c set state = case when v_cmd.principal = 'human' then 'finished' else 'failed' end,
+            p_max_attempts, v_row.lease_attempt);
+        update spawn_commands c set state = case when v_row.principal = 'human' then 'finished' else 'failed' end,
                succeeded = false, error = v_reason, finished_at_ms = spawn_now_ms()
-         where c.id = v_cmd.id;
-        perform spawn_append(v_cmd.agent_id, v_cmd.session_id, null, 'gateway', 'cmd_' || v_cmd.id || ':finished',
-            jsonb_build_object('name', 'command.finished', 'detail', jsonb_build_object('command_id', v_cmd.id,
+         where c.id = v_row.id;
+        perform spawn_append(v_row.agent_id, v_row.session_id, null, 'gateway', 'cmd_' || v_row.id || ':finished',
+            jsonb_build_object('name', 'command.finished', 'detail', jsonb_build_object('command_id', v_row.id,
                                    'succeeded', false, 'error', v_reason)));
         v_n := v_n + 1;
     end loop;
@@ -612,6 +621,7 @@ declare
     v_inserted     integer;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957405, hashtext(current_schema()));
     -- #381: bound poison-command re-claims before leasing the next one.
     perform spawn_claim_dead_letter(p_max_attempts, p_shard_total, p_shard_index);
     select t.shard_total into v_active_total from spawn_shard_topology t where t.singleton;
@@ -718,6 +728,7 @@ create or replace function spawn_commands_tag_shard_fn() returns trigger languag
 declare
     v_total integer;
 begin
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select t.shard_total into v_total
     from spawn_shard_topology t
     where t.singleton;
@@ -760,6 +771,7 @@ begin
        or p_shard_index >= p_shard_total then
         raise exception 'invalid shard partition %/%', p_shard_index, p_shard_total using errcode = '22023';
     end if;
+    perform pg_advisory_xact_lock(1399957405, hashtext(current_schema()));
     v_now := spawn_now_ms();
     -- Acquire topology row lock via singleton PK before touching spawn_bridge_shards so concurrent registrations/claims never invert row.
     insert into spawn_shard_topology (singleton, shard_total, updated_at_ms) values (true, p_shard_total, v_now)
@@ -2643,7 +2655,8 @@ begin
                                                           else scenario_names end
          where sources ->> 0 = p_record ->> 'source'
            -- Both read through the commit map (objective 173): a baseline recorded before a history rewrite is the commit it is now.
-           and spawn_commit_now(baseline) = spawn_commit_now(p_record ->> 'from') and (p_record -> 'missions' is null
+           and spawn_commit_now(baseline) = spawn_commit_now(p_record ->> 'from') and halted is null
+           and (p_record -> 'missions' is null
                 or id in (select m::bigint
                             from jsonb_array_elements_text(p_record -> 'missions') m));
         -- The `clear` list: missions whose only halt was the integrator's reading of this very move.
@@ -2653,7 +2666,7 @@ begin
         -- An owner's landing also names the missions on the source with no baseline yet (new, or resumed), not halted.
         update mission_missions set baseline = p_record ->> 'to', updated_at_ms = p_at,
                                     scenario_floor = 0, scenario_names = null
-         where sources ->> 0 = p_record ->> 'source' and baseline is null
+         where sources ->> 0 = p_record ->> 'source' and baseline is null and halted is null
            and jsonb_typeof(p_record -> 'without_baseline') = 'array' and id in (select m::bigint
                         from jsonb_array_elements_text(p_record -> 'without_baseline') m);
         -- When a source's main moves to a new commit (`to`), any red-main ledger entry recorded against an older main commit is stale.
@@ -6487,6 +6500,7 @@ declare
 begin
     perform spawn_lock_migrate_shared();
     perform pg_advisory_xact_lock(1399957402, 0);
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner moves a source outside the gate' using errcode = '42501';
     end if;
@@ -6598,6 +6612,7 @@ begin
     else
         perform pg_advisory_xact_lock(1399957402, 0);
     end if;
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record landings', session_user using errcode = '42501';
     end if;
@@ -8262,6 +8277,7 @@ begin
         return spawn_node_gw_err('bad_request', v_now);
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select * into v_n from spawn_node_state where enroll_token_sha256 = p_token_sha256 for update;
     if not found or v_n.status = 'revoked' or coalesce(v_n.enroll_expires_ms, 0) < v_now then
         return spawn_node_gw_err('bad_token', v_now);
@@ -8929,6 +8945,7 @@ declare
     v_tc_offer jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000) into v_ttl_ms, v_grace_ms
       from (values (1)) as d(id)
       left join spawn_node_failover_policy p on p.id = d.id;
@@ -9450,6 +9467,7 @@ begin
         return false;
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select n.name, n.boot_id into v_name, v_boot from spawn_node_state n
      where n.node_id = p_node_id and n.status = 'active'
        for share;
@@ -9730,6 +9748,7 @@ declare
     v_existing_state text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select * into v_auth
       from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, false, true,
                coalesce(p_job_id, '') = '' or p_lease_epoch is null or p_lease_epoch <= 0);
@@ -10042,6 +10061,7 @@ begin
         raise exception 'only the owner sweeps the nodes; % may not', session_user using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select coalesce(p.lost_ms, 30000), coalesce(p.grace_ms, 30000) into v_lost_ms, v_grace_ms
       from (values (1)) as d(id)
       left join spawn_node_failover_policy p on p.id = d.id;
@@ -10400,6 +10420,7 @@ begin
     perform spawn_lock_migrate_shared();
     -- The name, held: an attended job queued for it (spawn_remote_job_enqueue) commits wholly before or after this.
     perform pg_advisory_xact_lock(1399957403, hashtext(current_schema() || '/' || p_name));
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select * into v_n from spawn_node_state where name = p_name for update;
     if not found then
         raise exception 'no node is named %', p_name using errcode = 'P0002';
@@ -11015,6 +11036,7 @@ begin
         raise exception 'only the owner recovers remote jobs; % may not', session_user using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     -- R2-1: the successor id uses the runtime-2 job-id grammar (the same predicate `spawn_remote_agent_job_problem` applies to `job_id`).
     if coalesce(p_new_job_id, '') !~ '^[a-z0-9][a-z0-9_-]{7,63}$'
        or (p_recovery_spec is not null and jsonb_typeof(p_recovery_spec) is distinct from 'object') then
@@ -11330,8 +11352,20 @@ declare
     cur bigint;
     entry record;
     size integer := 0;
+    v_mission bigint;
 begin
     perform spawn_lock_migrate_shared();
+    select j.mission_id into v_mission
+      from spawn_remote_jobs j join mission_tasks t on t.id=j.task_id
+     where j.kind='agent' and j.node_id=p_node and j.boot_id=p_boot and j.state='leased'
+       and j.lease_expires_ms > spawn_now_ms() and t.state='delivered'
+       and case when op='bind' then j.job_id=p_frame->>'job_id'
+            and j.runtime_phase is not null and j.lease_epoch::text=p_frame->>'epoch'
+           else t.session_id=sid and j.runtime_phase <> 'starting' end
+     limit 1;
+    if not found then raise exception 'unbound runtime session'; end if;
+    perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_mission));
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     perform 1 from spawn_node_state where node_id=p_node and boot_id=p_boot and status='active' and not lost_recorded for share;
     if not found then raise exception 'stale runtime node'; end if;
     select j.* into job from spawn_remote_jobs j join mission_tasks t on t.id=j.task_id
@@ -11409,7 +11443,6 @@ begin
                or exists(select from spawn_notification_mailbox where child_task=task.id)
                or (select count(*) from spawn_notification_mailbox where parent_task=task.id)>=8 then
                 raise exception 'delegation outside task boundary'; end if;
-            perform pg_advisory_xact_lock(1399957402,spawn_mission_lock_key(task.mission_id));
             if not exists(select from mission_missions where id=task.mission_id and state in ('open','active')
                 and halted is null and pause_event is null and sources->>0 is not null) then
                 raise exception 'mission unavailable'; end if;
@@ -13114,9 +13147,15 @@ begin
         if jsonb_typeof(v_row) is distinct from 'object' then v_skipped := v_skipped + 1; continue; end if;
         v_source := v_row ->> 'source';
         v_model := btrim(coalesce(v_row ->> 'model', ''));
-        if v_source not in ('claude', 'codex', 'agy', 't3', 'astergate')
+        if v_source is null or v_source not in ('claude', 'codex', 'agy', 't3', 'astergate')
            or v_model = '' or char_length(v_model) > 160 or v_model ~ '[\x01-\x1f\x7f-\x9f]'
-           or coalesce(v_row ->> 'bucket_ms', '') !~ '^[0-9]{1,18}$' then
+           or coalesce(v_row ->> 'bucket_ms', '') !~ '^[0-9]{1,18}$'
+           or (coalesce(v_row ->> 'messages', '') <> '' and (v_row ->> 'messages') !~ '^-?[0-9]{1,18}$')
+           or (coalesce(v_row ->> 'input_tokens', '') <> '' and (v_row ->> 'input_tokens') !~ '^-?[0-9]{1,18}$')
+           or (coalesce(v_row ->> 'output_tokens', '') <> '' and (v_row ->> 'output_tokens') !~ '^-?[0-9]{1,18}$')
+           or (coalesce(v_row ->> 'cache_write_tokens', '') <> '' and (v_row ->> 'cache_write_tokens') !~ '^-?[0-9]{1,18}$')
+           or (coalesce(v_row ->> 'cache_read_tokens', '') <> '' and (v_row ->> 'cache_read_tokens') !~ '^-?[0-9]{1,18}$')
+           or (coalesce(v_row ->> 'observed_at_ms', '') <> '' and (v_row ->> 'observed_at_ms') !~ '^-?[0-9]{1,18}$') then
             v_skipped := v_skipped + 1; continue;
         end if;
         v_bucket := (v_row ->> 'bucket_ms')::bigint;
