@@ -1,0 +1,294 @@
+{
+  "generated_at_ms": 1799999999000,
+  "freshness": {
+    "generated_at_ms": 1799999999000,
+    "stale_after_ms": 180000,
+    "frozen_after_ms": 600000,
+    "incomplete": []
+  },
+  "system_status": {
+    "tone": "attention",
+    "reasons": [
+      {
+        "kind": "ops_alert",
+        "alerts": [
+          {
+            "key": "ops:n252:graft",
+            "kind": "graft_unhealthy",
+            "subject": "n252"
+          }
+        ]
+      }
+    ],
+    "ops_handling": [],
+    "host_resources": {
+      "memory": null,
+      "disk": null
+    }
+  },
+  "cluster": {
+    "topology": {
+      "kind": "single_host"
+    },
+    "nodes": [
+      {
+        "name": "control-plane",
+        "kind": "control_plane",
+        "state": "live",
+        "last_seen_ms": 1799999998000,
+        "always_on": true
+      }
+    ]
+  },
+  "supervisor": {
+    "state": {
+      "kind": "needs_human",
+      "session_id": "sup-1",
+      "agent_id": "supervisor",
+      "host": "control-plane",
+      "last_seen_ms": 1799999998000,
+      "since_ms": 1799999900000,
+      "reason_code": "blocked",
+      "question": "API 429 on primary pool",
+      "summary": null
+    },
+    "latest_notes": [],
+    "all_notes": [],
+    "all_notes_count": 0
+  },
+  "always_on": {
+    "running": 1,
+    "expected": 1,
+    "restarts_24h": 0,
+    "missing": [],
+    "residents": [
+      {
+        "name": "sup",
+        "remote": false,
+        "state": {
+          "kind": "idle"
+        }
+      }
+    ]
+  },
+  "agents": {
+    "running": 1,
+    "idle": 0,
+    "waiting_human": 1,
+    "queued": 1,
+    "unreachable": 0,
+    "total": 3,
+    "items": [
+      {
+        "session_id": "s-worker-1",
+        "agent_id": "worker-1",
+        "role": {
+          "kind": "worker"
+        },
+        "bucket": "running",
+        "since_ms": 1799999950000,
+        "task": null,
+        "doing": {
+          "kind": "status"
+        },
+        "label": "w1",
+        "remote": {
+          "job_id": "j-10",
+          "node": "n252",
+          "engine": "claude",
+          "model": "opus",
+          "task_id": 10,
+          "mission_id": 1,
+          "resident_name": null,
+          "since_ms": 1799999950000,
+          "state": "leased"
+        }
+      }
+    ]
+  },
+  "missions": {
+    "active": 1,
+    "halted": 0,
+    "paused": 0,
+    "idle": 0,
+    "completed": 0,
+    "total": 1,
+    "tasks": {
+      "total": 2,
+      "completed": 0,
+      "in_flight": 2,
+      "blocked": 0,
+      "landed_today": 0,
+      "completion_pct": 0
+    },
+    "items": [
+      {
+        "id": 1,
+        "name": "Spawn",
+        "status": {
+          "kind": "active"
+        },
+        "total_tasks": 2,
+        "completed_tasks": 0,
+        "in_flight_tasks": 2,
+        "blocked_tasks": 0,
+        "completion_pct": 0,
+        "landed_today": 0,
+        "in_flight": [
+          {
+            "task_id": 10,
+            "title": "t10",
+            "state_label": "running",
+            "since_ms": 1799999950000,
+            "conflicts": 0,
+            "earlier_conflicts": 0,
+            "handler": {
+              "kind": "worker",
+              "node": "n252",
+              "engine": "claude",
+              "model": "opus"
+            }
+          },
+          {
+            "task_id": 11,
+            "title": "t11",
+            "state_label": "review",
+            "since_ms": 1799999960000,
+            "conflicts": 0,
+            "earlier_conflicts": 0,
+            "handler": {
+              "kind": "supervisor"
+            }
+          }
+        ],
+        "last_rejection": null
+      }
+    ]
+  },
+  "action_required": {
+    "act_count": 3,
+    "know_count": 1,
+    "items": [
+      {
+        "key": "stall:42",
+        "tone": "act",
+        "since_ms": 1799999900000,
+        "session_id": null,
+        "agent_id": null,
+        "attention": {
+          "kind": "snoozed",
+          "wake_at_ms": 1800000500000
+        },
+        "subject": {
+          "kind": "task_stall",
+          "task": 42,
+          "task_state": "delivered",
+          "job": "j42",
+          "job_state": "dead_letter",
+          "reason": "host lost",
+          "node": "n199"
+        },
+        "capability": {
+          "kind": "read_only",
+          "command": "spawn trace --task 42"
+        }
+      },
+      {
+        "key": "rec:7",
+        "tone": "know",
+        "since_ms": 1799999910000,
+        "session_id": null,
+        "agent_id": null,
+        "attention": {
+          "kind": "settled",
+          "settled_at_ms": 1799999990000
+        },
+        "subject": {
+          "kind": "task_recovery",
+          "handler": {
+            "kind": "auto_retry",
+            "next_retry_at_ms": 1800000050000,
+            "attempt": 1,
+            "max_attempts": 3
+          },
+          "task_id": 7,
+          "mission_name": "Spawn",
+          "phase_kind": "retry",
+          "reason": "transient 429",
+          "next_retry_at_ms": 1800000050000,
+          "bill_count": 2,
+          "total_usd": "0.12"
+        },
+        "capability": {
+          "kind": "info_only"
+        }
+      },
+      {
+        "key": "rec:8",
+        "tone": "act",
+        "since_ms": 1799999920000,
+        "session_id": null,
+        "agent_id": null,
+        "attention": {
+          "kind": "active"
+        },
+        "subject": {
+          "kind": "task_recovery",
+          "handler": {
+            "kind": "human",
+            "reason": {
+              "kind": "reauth_required",
+              "pool_id": "pool-a"
+            }
+          },
+          "task_id": 8,
+          "mission_name": "Spawn",
+          "phase_kind": "reauth_required",
+          "reason": "401 revoked"
+        },
+        "capability": {
+          "kind": "info_only"
+        }
+      },
+      {
+        "key": "wait:blocked:1",
+        "tone": "act",
+        "since_ms": 1799999930000,
+        "session_id": "s-blocked-1",
+        "agent_id": "agent-blocked-1",
+        "attention": {
+          "kind": "active"
+        },
+        "subject": {
+          "kind": "agent_waiting",
+          "ask": "blocked",
+          "text": "API 429 on primary pool",
+          "label": "Blocked"
+        },
+        "capability": {
+          "kind": "info_only"
+        }
+      }
+    ]
+  },
+  "upgrade": {
+    "server_build_sha": "abcdef123456",
+    "nodes": [
+      {
+        "name": "control-plane",
+        "build_sha": "abcdef123456",
+        "node_version": "v0.1.1906",
+        "rollout": {
+          "state": "current",
+          "tag": "v0.1.1906"
+        }
+      }
+    ],
+    "last": {
+      "kind": "trial_prepared",
+      "update_id": "u1",
+      "from_version": "v0.1.1905",
+      "to_version": "v0.1.1906"
+    }
+  }
+}
