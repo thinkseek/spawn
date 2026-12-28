@@ -64,6 +64,7 @@ impl ReplayState {
             ep.deliveries += 1;
             ep.last_command_id = r.command_id;
             ep.last_remote_job.clone_from(&r.remote_job);
+            ep.first_delivered_at_ms.get_or_insert(at_ms);
             ep.delivered_at_ms = Some(at_ms);
         });
     }
@@ -103,7 +104,10 @@ impl ReplayState {
             ep.state = TaskState::Revise;
             ep.review_note.clone_from(&r.note);
             ep.rework += 1;
-            if r.quality != Some(false) {
+            if !crate::grading::AttemptFailureKind::is_non_quality_review(
+                r.quality,
+                r.by.as_deref(),
+            ) {
                 ep.quality_rejections += 1;
             }
         }
@@ -164,7 +168,7 @@ impl ReplayState {
         }
         ep.last_gate_verdict = Some(outcome.verdict());
         ep.updated_at_ms = at_ms;
-        apply_gate_verdict(ep, outcome, accept_mode, r.refusal_kind.as_deref());
+        apply_gate_verdict(ep, outcome, accept_mode, r);
     }
 
     pub(super) fn on_task_landed(&mut self, seq: i64, at_ms: i64, task_id: i64) {
@@ -214,7 +218,7 @@ fn apply_gate_verdict(
     ep: &mut TaskEpisode,
     outcome: GateOutcome<'_>,
     accept_mode: AcceptMode,
-    refusal_kind: Option<&str>,
+    record: &TaskGatedRecord,
 ) {
     match outcome {
         GateOutcome::Accepted { candidate, metric } => {
@@ -232,7 +236,11 @@ fn apply_gate_verdict(
             ep.review_note = note.map(str::to_string);
             ep.rework += 1;
             if matches!(outcome, GateOutcome::Rejected { .. })
-                && refusal_kind != Some("landing_infra")
+                && !crate::grading::AttemptFailureKind::is_gate_infra_refusal(
+                    record.refusal_kind.as_deref(),
+                    record.reason.as_deref(),
+                    record.note.as_deref(),
+                )
             {
                 ep.quality_rejections += 1;
             }

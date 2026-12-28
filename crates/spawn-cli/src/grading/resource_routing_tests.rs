@@ -1668,3 +1668,39 @@ fn async_canary_respects_all_guardrails_and_hard_eligibility() {
     assert_eq!(chosen.preset_id, "locked-l2-old");
     assert!(chosen.reprobe);
 }
+
+#[test]
+fn multi_delivery_phase_timings_use_first_delivery() {
+    let ep: TaskEpisode = serde_json::from_value(json!({
+        "task_id": 9001, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": "s9001", "brief": "multi", "model": "default",
+        "difficulty": "l2", "preset_id": "p1", "first_preset_id": "p1",
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": 1, "quality_rejections": 0, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 2, "reports": 2,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": 1, "assigned_at_ms": 50_000,
+        "first_delivered_at_ms": 100_000, "delivered_at_ms": 900_000,
+        "closed_at_ms": 1_200_000, "updated_at_ms": 1_200_000,
+        "stages": [
+            {"event_seq": 2, "at_ms": 100_000, "kind": "TaskDelivered"},
+            {"event_seq": 3, "at_ms": 700_000, "kind": "TaskReported"},
+            {"event_seq": 4, "at_ms": 750_000, "kind": "TaskReviewed"},
+            {"event_seq": 5, "at_ms": 900_000, "kind": "TaskDelivered"},
+            {"event_seq": 6, "at_ms": 1_200_000, "kind": "TaskLanded"}
+        ]
+    }))
+    .expect("valid multi-delivery episode");
+    let (queue_secs, exec_secs, verify_secs, rework_secs) = phase_timings_secs(&ep);
+    assert_eq!(
+        (queue_secs, exec_secs, verify_secs, rework_secs),
+        (50, 600, 50, 0)
+    );
+    let mut legacy = serde_json::to_value(&ep).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("first_delivered_at_ms");
+    let legacy_ep: TaskEpisode = serde_json::from_value(legacy).unwrap();
+    assert_eq!(phase_timings_secs(&legacy_ep).1, 600);
+}

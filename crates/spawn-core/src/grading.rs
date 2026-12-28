@@ -808,6 +808,33 @@ impl AttemptFailureKind {
         }
     }
 
+    /// Whether a `task.gated` `rejected` verdict is a landing, verifier, or
+    /// broken-base infrastructure refusal rather than an agent code-quality defect.
+    #[must_use]
+    pub fn is_gate_infra_refusal(
+        refusal_kind: Option<&str>,
+        reason: Option<&str>,
+        note: Option<&str>,
+    ) -> bool {
+        if refusal_kind == Some("landing_infra") {
+            return true;
+        }
+        [reason, note].into_iter().flatten().any(|text| {
+            let r = text.trim_start();
+            r.starts_with("verify_chain refused")
+                || r.starts_with("verify_chain:")
+                || r.starts_with("graft quarantine rejected")
+                || r.starts_with("base does not build")
+        })
+    }
+
+    /// Whether a rejected `task.reviewed` record is a non-quality protocol/handoff
+    /// refusal (`quality: false`, or `remote-report-refused` with `quality` omitted/null).
+    #[must_use]
+    pub fn is_non_quality_review(quality: Option<bool>, by: Option<&str>) -> bool {
+        quality == Some(false) || (quality.is_none() && by == Some("remote-report-refused"))
+    }
+
     /// What a `task.gated` event attributes the run to, separating landing-infra refusals from quality.
     pub fn of_gate_event(
         verdict: &str,
@@ -816,12 +843,7 @@ impl AttemptFailureKind {
     ) -> Option<Self> {
         let parsed = GateVerdict::parse(verdict)?;
         if parsed == GateVerdict::Rejected
-            && (refusal_kind == Some("landing_infra")
-                || reason.is_some_and(|r| {
-                    let r = r.trim_start();
-                    r.starts_with("verify_chain refused")
-                        || r.starts_with("graft quarantine rejected")
-                }))
+            && Self::is_gate_infra_refusal(refusal_kind, reason, None)
         {
             return Some(Self::SystemFriction {
                 bucket: FrictionBucket::LeaseOrPatchCap {},

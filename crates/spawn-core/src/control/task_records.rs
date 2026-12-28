@@ -98,6 +98,7 @@ record_struct! {
         opt note: String,
         opt revision: u32,
         opt quality: bool,
+        opt by: String,
     }
 }
 

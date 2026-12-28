@@ -161,6 +161,21 @@ impl TaskEpisode {
         }
     }
 
+    /// First delivery timestamp in Unix epoch milliseconds, falling back to
+    /// the earliest `TaskDelivered` stage or `delivered_at_ms` (e.g. legacy rows
+    /// or checkpoints serialized before `first_delivered_at_ms` existed).
+    #[must_use]
+    pub fn first_delivered_at_ms(&self) -> Option<i64> {
+        self.first_delivered_at_ms
+            .or_else(|| {
+                self.stages
+                    .iter()
+                    .find(|s| s.kind == ControlRecordKind::TaskDelivered)
+                    .map(|s| s.at_ms)
+            })
+            .or(self.delivered_at_ms)
+    }
+
     /// Read the episode's delivery state.
     pub fn delivery(&self) -> Result<EpisodeDelivery, ControlRecordError> {
         match (self.deliveries, self.last_command_id, self.delivered_at_ms) {

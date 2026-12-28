@@ -948,22 +948,8 @@ fn landing_infra_stale_drift_and_mission_resumed_semantics() {
     ] {
         rec(&mut client, &ev);
     }
-    assert_eq!(
-        store
-            .routed_task(t_infra)
-            .unwrap()
-            .unwrap()
-            .quality_rejections,
-        0
-    );
-    assert_eq!(
-        store
-            .routed_task(t_qual)
-            .unwrap()
-            .unwrap()
-            .quality_rejections,
-        1
-    );
+    let qr = |id| store.routed_task(id).unwrap().unwrap().quality_rejections;
+    assert_eq!((qr(t_infra), qr(t_legacy), qr(t_qual)), (0, 0, 1));
 
     // task.drifted maps to DriftAndStall with wasted_secs = 0 even with a finished agent job.
     let now_ms: i64 = client
@@ -1065,4 +1051,60 @@ fn assert_resume_and_facts_projection(
         ctrl.iter()
             .any(|r| r["type"] == "mission.resumed" && r["id"] == m && r["by"] == "owner")
     );
+}
+
+#[test]
+fn episode_replay_sql_parity_for_non_quality_refusals_and_multi_delivery() {
+    let (store, schema) = store("grading_replay_parity");
+    let mut client = admin(&schema);
+    register(&store, "p", "claude", "m2", "default", 1);
+    onboard(&store, "p", "unexamined", "l2");
+    let m = store.mission_add("Parity", &json!([]), "human").unwrap();
+    let t_remote = reported(&store, m, "remote", "default", TaskDifficulty::L2, "p", 1);
+    let t_human = reported(&store, m, "human", "default", TaskDifficulty::L2, "p", 2);
+    let t_base = reported(&store, m, "base", "default", TaskDifficulty::L2, "p", 3);
+    let t_vc = reported(&store, m, "vc", "default", TaskDifficulty::L2, "p", 4);
+    let rec = |c: &mut Client, v: &Value| {
+        c.query_one("select spawn_control_record($1)", &[v])
+            .unwrap();
+    };
+    rec(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_remote, "accepted": false, "revision": 0, "by": "remote-report-refused", "note": "handoff refused"}),
+    );
+    rec(
+        &mut client,
+        &json!({"type": "task.delivered", "id": t_remote, "command_id": 11}),
+    );
+    rec(
+        &mut client,
+        &json!({"type": "task.reviewed", "id": t_human, "accepted": false, "revision": 0, "by": "owner", "note": "fix logic"}),
+    );
+    rec(
+        &mut client,
+        &json!({"type": "task.gated", "id": t_base, "revision": 0, "verdict": "rejected", "reason": "base does not build"}),
+    );
+    rec(
+        &mut client,
+        &json!({"type": "task.gated", "id": t_vc, "revision": 0, "verdict": "rejected", "note": "verify_chain: untrusted_verifier_digest"}),
+    );
+
+    client
+        .batch_execute("select spawn_control_refold()")
+        .unwrap();
+    let (eps, _, ok, drifts) = store.episode_parity_report(Some(m), false).unwrap();
+    assert!(ok, "drifts: {drifts:?}");
+    let qr = |id| {
+        eps.iter()
+            .find(|e| e.task_id == id)
+            .unwrap()
+            .quality_rejections
+    };
+    assert_eq!(
+        (qr(t_remote), qr(t_human), qr(t_base), qr(t_vc)),
+        (0, 1, 0, 0)
+    );
+    let ep_remote = eps.iter().find(|e| e.task_id == t_remote).unwrap();
+    assert_eq!(ep_remote.deliveries, 2);
+    assert!(ep_remote.first_delivered_at_ms.unwrap() <= ep_remote.delivered_at_ms.unwrap());
 }

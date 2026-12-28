@@ -2748,8 +2748,18 @@ begin
                review_note = case when v_verdict in ('rejected', 'conflict', 'incompatible') then p_record ->> 'note'
                                   else review_note end,
                revisions = revisions + case when v_verdict in ('rejected', 'conflict', 'incompatible') then 1 else 0 end,
-               -- Agent grading: only a quality rejection, never a conflict, incompatible head, or landing_infra refusal.
-               quality_rejections = quality_rejections + case when v_verdict = 'rejected' and coalesce(p_record ->> 'refusal_kind', '') <> 'landing_infra' then 1 else 0 end,
+               -- Agent grading: only a quality rejection, never a conflict, incompatible head, or landing/verifier/base-build infra refusal.
+               quality_rejections = quality_rejections + case when v_verdict = 'rejected'
+                   and coalesce(p_record ->> 'refusal_kind', '') <> 'landing_infra'
+                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'verify_chain refused%'
+                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'verify_chain:%'
+                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'graft quarantine rejected%'
+                   and ltrim(coalesce(p_record ->> 'reason', '')) not like 'base does not build%'
+                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'verify_chain refused%'
+                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'verify_chain:%'
+                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'graft quarantine rejected%'
+                   and ltrim(coalesce(p_record ->> 'note', '')) not like 'base does not build%'
+                   then 1 else 0 end,
                -- The load-sensitive bound.
                gate_load_sensitive_pushed = case
                    when v_verdict in ('no_room', 'stale') then gate_load_sensitive_pushed
@@ -2926,7 +2936,11 @@ begin
         update mission_tasks set state = case when v_accepted then 'accepted' else 'revise' end,
                review_note = case when v_accepted then review_note else p_record ->> 'note' end,
                revisions = revisions + case when v_accepted then 0 else 1 end, quality_rejections = quality_rejections
-                                    + case when v_accepted or (p_record ->> 'quality')::boolean is false then 0 else 1 end,
+                                    + case when v_accepted
+                                             or (p_record ->> 'quality')::boolean is false
+                                             or ((p_record ->> 'quality') is null
+                                                 and p_record ->> 'by' = 'remote-report-refused')
+                                           then 0 else 1 end,
                updated_at_ms = p_at
          where id = v_id and (p_record ->> 'revision' is null or revisions = (p_record ->> 'revision')::integer);
         -- Accepted with no gate to land it, the task is closed: its leases go.
