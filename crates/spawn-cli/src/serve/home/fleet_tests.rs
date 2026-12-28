@@ -309,3 +309,62 @@ fn roster_fallback_to_last_beat_ms_rejects_undated_blocked() {
     assert_eq!(roster_nodes[0]["guardian"]["state"], "idle");
     assert_eq!(roster_agents[0]["status"]["kind"], "idle");
 }
+
+#[test]
+fn raw_lifecycle_exclusion_and_spoofed_identity_match_node_and_roster() {
+    let now = 1_000_000;
+    for raw_state in ["standby", "disabled", "stopped"] {
+        let mut nodes = json!([
+            {
+                "name": "n400", "state": "active", "lost": false, "last_beat_ms": now,
+                "guardian": { "enabled": true, "state": raw_state, "engine": "claude", "updated_at_ms": now }
+            }
+        ]);
+        let mut agents = json!([
+            {
+                "session_id": "session_guardian_n400",
+                "agent_id": "agent_guardian_n400",
+                "live": true, "watched": true, "judged_at_ms": now - 1000,
+                "status": {"kind": "idle", "since_ms": now - 2000},
+                "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "blocked"}
+            }
+        ]);
+        let panes = vec![live_guardian_pane(
+            "n400",
+            "guardian-n400",
+            WireAgentStatus::Idle,
+        )];
+        project_node_guardians(&mut nodes, &mut agents, &panes);
+        assert_ne!(nodes[0]["guardian"]["state"], "blocked", "{raw_state}");
+        assert_eq!(agents[0]["status"]["kind"], "idle", "{raw_state}");
+    }
+
+    // Node A spoofing Node B's session_id/agent_id must NOT inherit Node B's BLOCKED judgement.
+    let mut nodes = json!([
+        {
+            "name": "node_a", "state": "active", "lost": false, "last_beat_ms": now,
+            "guardian": {
+                "enabled": true, "state": "idle", "live": true, "engine": "claude",
+                "session_id": "session_guardian_node_b", "agent_id": "agent_guardian_node_b",
+                "updated_at_ms": now
+            }
+        }
+    ]);
+    let mut agents = json!([
+        {
+            "session_id": "session_guardian_node_b",
+            "agent_id": "agent_guardian_node_b",
+            "live": true, "watched": true, "judged_at_ms": now - 1000,
+            "status": {"kind": "idle", "since_ms": now - 2000},
+            "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "blocked"}
+        }
+    ]);
+    let panes = vec![live_guardian_pane(
+        "node_a",
+        "guardian-a",
+        WireAgentStatus::Idle,
+    )];
+    project_node_guardians(&mut nodes, &mut agents, &panes);
+    assert_eq!(nodes[0]["guardian"]["state"], "idle");
+    assert_eq!(agents[0]["status"]["kind"], "idle");
+}

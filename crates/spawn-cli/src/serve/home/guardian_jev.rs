@@ -23,6 +23,56 @@ impl GuardianJevBlocked {
     }
 }
 
+pub(super) fn lookup_guardian_jev_blocked<'a>(
+    node_name: &str,
+    beat_g: Option<&Value>,
+    merged_state: Option<&str>,
+    reported_session: Option<&str>,
+    reported_agent: Option<&str>,
+    updated_at_ms: Option<i64>,
+    jev_blocked: &'a BTreeMap<String, GuardianJevBlocked>,
+) -> Option<&'a GuardianJevBlocked> {
+    if beat_g.is_some_and(|g| g["enabled"] == false) {
+        return None;
+    }
+    let excluded = |s: Option<&str>| {
+        matches!(
+            s,
+            Some(
+                "working"
+                    | "degraded"
+                    | "restarting"
+                    | "offline"
+                    | "standby"
+                    | "disabled"
+                    | "stopped"
+            )
+        )
+    };
+    if excluded(beat_g.and_then(|g| text(g, "state"))) || excluded(merged_state) {
+        return None;
+    }
+    let canonical_session = format!("session_guardian_{node_name}");
+    let canonical_agent = format!("agent_guardian_{node_name}");
+    let mismatch = |val: Option<&str>, canon: &str| {
+        val.map(str::trim)
+            .is_some_and(|s| !s.is_empty() && s != canon)
+    };
+    if mismatch(
+        beat_g.and_then(|g| text(g, "session_id")),
+        &canonical_session,
+    ) || mismatch(beat_g.and_then(|g| text(g, "agent_id")), &canonical_agent)
+        || mismatch(reported_session, &canonical_session)
+        || mismatch(reported_agent, &canonical_agent)
+    {
+        return None;
+    }
+    jev_blocked
+        .get(&canonical_session)
+        .or_else(|| jev_blocked.get(&canonical_agent))
+        .filter(|b| b.is_fresh(updated_at_ms))
+}
+
 pub(super) fn guardian_jev_blocked_map(agents: &Value) -> BTreeMap<String, GuardianJevBlocked> {
     let mut map = BTreeMap::new();
     for row in agents.as_array().into_iter().flatten() {
