@@ -518,6 +518,38 @@ fn mirror_backlog_and_problems_matrix() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn backlog_problems_report_objective_intent_mismatch_with_feature_acceptance() {
+    let dir = crate::test_scratch::TestScratch::new("objectives", "backlog-intent");
+    let reg: super::FeatureRegistry = serde_json::from_value(sample_feature_registry()).unwrap();
+    let core = dir.join(super::FEATURE_BACKLOGS).join("core");
+    std::fs::create_dir_all(&core).unwrap();
+    std::fs::create_dir_all(dir.join("crates/demo/src")).unwrap();
+    std::fs::write(dir.join("crates/demo/src/a.rs"), "pub fn a() {}\n").unwrap();
+    let bad_intent = r#"{"id":1,"title":"bad","prompt":"p","feature":"cap-defined","intent":{
+        "id":"obj-1","must_hold":["deliver the feature"],"must_not":["skip checks"],
+        "witnesses":[
+            {"polarity":"positive","id":"p1","claim":"ok","oracle":{"kind":"check","name":"other-check"}},
+            {"polarity":"counterexample","id":"c1","claim":"bad","oracle":{"kind":"check","name":"other-check"}}
+        ]}}"#;
+    let good_intent = r#"{"id":2,"title":"good","prompt":"p","feature":"cap-defined","intent":{
+        "id":"obj-2","must_hold":["deliver the feature"],"must_not":["skip checks"],
+        "witnesses":[
+            {"polarity":"positive","id":"p1","claim":"ok","oracle":{"kind":"check","name":"clippy"}},
+            {"polarity":"counterexample","id":"c1","claim":"bad","oracle":{"kind":"check","name":"clippy"}}
+        ]}}"#;
+    std::fs::write(core.join("001.json"), bad_intent).unwrap();
+    std::fs::write(core.join("002.json"), good_intent).unwrap();
+    let probs = super::backlog_problems(&dir, &reg, None).join("\n");
+    assert!(
+        probs.contains("objective 1")
+            && probs.contains("contract intent refused")
+            && probs.contains("witness_acceptance_unmatched"),
+        "{probs}"
+    );
+    assert!(!probs.contains("objective 2"), "{probs}");
+}
+
 pub(super) struct ObjectiveFixture {
     pub(super) store: super::PostgresStore,
     pub(super) schema: spawn_postgres::testing::TestSchema,

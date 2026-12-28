@@ -11,8 +11,8 @@ use spawn_node_proto::SigningKey;
 use crate::missions::TempDirGuard;
 
 use super::{
-    SCENARIO_ENV_STRIP, cmd_verify, judge, merge, resolve_gate, resolve_web_node_modules, run,
-    scenario_env, select, verifier_digest, web_deps_lock_sha,
+    SCENARIO_ENV_ALLOW, cmd_verify, judge, merge, resolve_gate, resolve_web_node_modules, run,
+    scenario_env, scenario_env_with, select, verifier_digest, web_deps_lock_sha,
 };
 
 fn scratch(tag: &str) -> TempDirGuard {
@@ -208,8 +208,8 @@ fn judge_run_env_and_selection_contract() {
 
 #[test]
 fn scenario_env_and_selection_contract() {
-    use std::ffi::OsStr;
-    // Scenario env drops leaked vars and defaults SPAWN_BIN.
+    use std::ffi::{OsStr, OsString};
+    // Scenario env starts from a clear environment and restores only the allowlist.
     let envs = |bin: Option<&str>| {
         let mut cmd = std::process::Command::new("true");
         scenario_env(&mut cmd, bin.map(str::to_string));
@@ -221,15 +221,19 @@ fn scenario_env_and_selection_contract() {
     let real = std::fs::canonicalize(&exe).unwrap_or(exe).into_os_string();
     for bin in [None, Some(""), Some(" \t")] {
         let set = envs(bin);
-        for k in SCENARIO_ENV_STRIP {
-            assert_eq!(set.get(OsStr::new(k)), Some(&None), "must strip {k}");
+        for k in set.keys() {
+            let k = k.to_str().unwrap();
+            assert!(
+                SCENARIO_ENV_ALLOW.contains(&k),
+                "unexpected env var passed: {k}"
+            );
         }
-        assert_eq!(set.get(OsStr::new("SPAWN_DATABASE_URL")), Some(&None));
+        assert_eq!(set.get(OsStr::new("SPAWN_DATABASE_URL")), None);
         assert_eq!(set.get(OsStr::new("SPAWN_BIN")), Some(&Some(real.clone())));
     }
     assert_eq!(
         envs(Some("/opt/spawn/bin/spawn")).get(OsStr::new("SPAWN_BIN")),
-        None
+        Some(&Some(OsString::from("/opt/spawn/bin/spawn")))
     );
 
     // Selection takes runnable checks and refuses non-runnable/missing IDs.
@@ -248,6 +252,60 @@ fn scenario_env_and_selection_contract() {
     for bad in ["cap-r", "cap-none", "cap-missing"] {
         assert!(select(&registry(), &[bad.into()]).is_err());
     }
+}
+
+#[test]
+fn scenario_env_allowlist_strips_controller_secrets_from_commands() {
+    let allowed = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/tester"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
+        ("TMPDIR", "/tmp"),
+        ("CARGO_HOME", "/home/tester/.cargo"),
+        ("RUSTUP_HOME", "/home/tester/.rustup"),
+        ("SPAWN_TEST_DATABASE_URL", "postgres://test@db/test"),
+        ("SPAWN_GATE_JOBS", "2"),
+    ];
+    let secrets = [
+        ("SPAWN_SERVE_TOKEN", "serve-token-secret"),
+        ("SPAWN_GATE_SIGNING_KEY_FILE", "/keys/gate.key"),
+        ("SPAWN_REVIEW_SIGNING_KEY_FILE", "/keys/review.key"),
+        ("PGPASSWORD", "pg-password-secret"),
+        ("ANTHROPIC_API_KEY", "anthropic-secret"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+        ("CREDENTIALS_DIRECTORY", "/run/credentials/spawn"),
+        ("SPAWN_BACKUP_SEAL_KEY", "backup-key-secret"),
+        (
+            "SPAWN_DATABASE_URL",
+            "postgres://owner:owner-secret@db/spawn",
+        ),
+    ];
+    let lookup = |name: &str| {
+        allowed
+            .iter()
+            .chain(secrets.iter())
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| std::ffi::OsString::from(*value))
+    };
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "env"]);
+    scenario_env_with(&mut cmd, None, lookup);
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for (name, value) in secrets {
+        assert!(
+            !text.contains(name) && !text.contains(value),
+            "{name} leaked into the scenario environment:\n{text}"
+        );
+    }
+    for (name, value) in allowed {
+        assert!(
+            text.lines().any(|line| line == format!("{name}={value}")),
+            "{name} missing from the scenario environment:\n{text}"
+        );
+    }
+    assert!(text.lines().any(|line| line.starts_with("SPAWN_BIN=")));
 }
 
 #[test]

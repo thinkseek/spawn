@@ -948,3 +948,31 @@ fn store_restore_partial_and_otmpfile_atomicity_contract() {
             && !elsewhere.join("t2").exists()
     );
 }
+
+#[test]
+fn store_name_key_requires_private_regular_file_without_following_links() {
+    use super::name_key_of;
+    let cd = scratch("name-key");
+    let key = cd.join("backup.key.k1");
+    let material = b"secret-key-material-for-store";
+    fs::write(&key, material).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let want: [u8; 32] = Sha256::new()
+        .chain_update(b"spawn store: segment names\0")
+        .chain_update(material)
+        .finalize()
+        .into();
+    assert_eq!(name_key_of(&key).unwrap(), want);
+    for mode in [0o500, 0o700] {
+        fs::set_permissions(&key, fs::Permissions::from_mode(mode)).unwrap();
+        let err = name_key_of(&key).unwrap_err();
+        assert!(
+            err.contains("must be 600") && !err.contains("secret-key-material"),
+            "{err}"
+        );
+    }
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = cd.join("backup.key.link");
+    std::os::unix::fs::symlink(&key, &link).unwrap();
+    assert!(name_key_of(&link).is_err());
+}

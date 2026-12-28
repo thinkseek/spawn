@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -17,18 +17,38 @@ pub(crate) use spawn_host::WorkspaceBackend;
 
 pub(crate) const CREDENTIAL_EXIT_CODE: i32 = 78;
 
-pub(crate) fn load_credential_file(
+pub(crate) fn open_credential_file(
     cred_dir: Option<&Path>,
     id: &str,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<(PathBuf, fs::File)>, String> {
     let Some(dir) = cred_dir else { return Ok(None) };
     let path = dir.join(id);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
+    #[cfg(unix)]
+    let file = match rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(format!("credential {id} must be a regular file"));
+        }
+        Err(e) => return Err(format!("credential {id}: {e}")),
+    };
+    #[cfg(not(unix))]
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("credential {id}: {e}")),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("credential {id}: {e}"))?;
+    if !meta.file_type().is_file() {
         return Err(format!("credential {id} must be a regular file"));
     }
     if meta.len() == 0 {
@@ -38,23 +58,32 @@ pub(crate) fn load_credential_file(
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
+        if !matches!(mode, 0o400 | 0o600) {
             return Err(format!(
                 "credential {id} has mode {mode:o}: must be 0400 or 0600"
             ));
         }
     }
-    Ok(Some(path))
+    Ok(Some((path, file)))
+}
+
+pub(crate) fn load_credential_file(
+    cred_dir: Option<&Path>,
+    id: &str,
+) -> Result<Option<PathBuf>, String> {
+    Ok(open_credential_file(cred_dir, id)?.map(|(path, _)| path))
 }
 
 pub(crate) fn load_credential_secret(
     cred_dir: Option<&Path>,
     id: &str,
 ) -> Result<Option<SecretString>, String> {
-    let Some(path) = load_credential_file(cred_dir, id)? else {
+    let Some((_, mut file)) = open_credential_file(cred_dir, id)? else {
         return Ok(None);
     };
-    let bytes = fs::read(&path).map_err(|e| format!("credential {id}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("credential {id}: {e}"))?;
     let raw =
         String::from_utf8(bytes).map_err(|_| format!("credential {id} is not valid UTF-8"))?;
     let trimmed = raw
@@ -1677,3 +1706,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "config_audit_tests.rs"]
+mod audit_tests;

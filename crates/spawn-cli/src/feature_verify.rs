@@ -229,32 +229,42 @@ fn run(tree: &Path, argv: &[String], base: Option<&Path>) -> Result<(i32, Vec<u8
     Ok((out.status.code().unwrap_or(-1), out.stdout))
 }
 
-pub(super) const SCENARIO_ENV_STRIP: &[&str] = &[
-    "SPAWN_DATABASE_URL",
-    "SPAWN_BASELINE_TREE",
-    "SPAWN_SERVE_LOCAL_OPEN",
-    "SPAWN_SERVE_OPEN_NETWORKS",
-    "SPAWN_WORKSPACE_BACKEND",
-    "SPAWN_D6_TMPFS_ROOT",
-    "SPAWN_DEFAULT_ENGINE",
-    "SPAWN_ENGINES",
-    "SPAWN_DEFAULT_MODEL_LABEL",
-    "SPAWN_AGY_MODEL",
-    "SPAWN_CLAUDE_MODEL",
-    "SPAWN_ENGINE",
-    "SPAWN_MODEL",
-    "SPAWN_GATEWAY_SESSIONS",
-    "SPAWN_GATE_PG_BIN",
-    "SPAWN_GATE_PG_IMAGE",
+pub(super) const SCENARIO_ENV_ALLOW: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "SPAWN_BIN",
+    "SPAWN_TEST_DATABASE_URL",
+    "SPAWN_GATE_MIN_FREE_GB",
+    "SPAWN_GATE_JOBS",
+    "SPAWN_GATE_HOST_JOBS",
+    "SPAWN_GATE_BUILD_JOBS",
+    "SPAWN_GATE_BIN",
+    "SUPPLY_PA_DEPS",
 ];
 
 fn scenario_env(command: &mut Command, spawn_bin: Option<String>) {
-    for k in SCENARIO_ENV_STRIP {
-        command.env_remove(k);
+    scenario_env_with(command, spawn_bin, crate::config::process_var_os);
+}
+
+fn scenario_env_with(
+    command: &mut Command,
+    spawn_bin: Option<String>,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    command.env_clear();
+    for key in SCENARIO_ENV_ALLOW {
+        if let Some(value) = lookup(key).filter(|v| !v.is_empty()) {
+            command.env(key, value);
+        }
     }
-    if spawn_bin.is_none_or(|b| b.trim().is_empty())
-        && let Ok(exe) = std::env::current_exe()
-    {
+    if let Some(bin) = spawn_bin.filter(|b| !b.trim().is_empty()) {
+        command.env("SPAWN_BIN", bin);
+    } else if let Ok(exe) = std::env::current_exe() {
         command.env("SPAWN_BIN", std::fs::canonicalize(&exe).unwrap_or(exe));
     }
 }
