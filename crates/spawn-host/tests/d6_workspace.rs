@@ -401,3 +401,78 @@ fn d6_workspace_live_pg_ledger_smoke() {
         spawn_host::DEFAULT_MAX_FILE_BYTES,
     );
 }
+
+#[test]
+fn merge_and_set_aside_sweep_write_temps() {
+    let scratch = Scratch::new("d6-temps");
+    let store = seed_store(&scratch.join("root"), "proj-temps");
+    let b = branch("agent-temps");
+    store.ensure_branch(&b, None).unwrap();
+    let ws = store.mount(&b).unwrap();
+    let view = PathBuf::from(ws.path());
+    fs::write(view.join("README"), "branch\n").unwrap();
+    fs::create_dir_all(view.join("src")).unwrap();
+    fs::write(view.join("src/new.rs"), "new\n").unwrap();
+    store.commit(&ws, "branch work").unwrap();
+    let d6 = store.d6_workspace();
+    let main_snap = d6.main_snapshot().unwrap().unwrap();
+    let (mb, ms) = d6.store().put_bytes_blob(b"main\n").unwrap();
+    let new_main_tree = d6
+        .store()
+        .cas()
+        .apply_tree_mutations(
+            &main_snap.tree,
+            &[
+                spawn_cas::TreeMutation::Upsert {
+                    path: vec![b"main_only.txt".to_vec()],
+                    kind: spawn_cas::TreeEntryKind::File,
+                    id: mb.as_bytes(),
+                    size: ms,
+                },
+                spawn_cas::TreeMutation::Upsert {
+                    path: vec![b"src".to_vec(), b"main.rs".to_vec()],
+                    kind: spawn_cas::TreeEntryKind::File,
+                    id: mb.as_bytes(),
+                    size: ms,
+                },
+            ],
+        )
+        .unwrap();
+    d6.store()
+        .publish_snapshot(
+            d6.ledger(),
+            &PublishRequest {
+                project: "proj-temps",
+                ref_name: "main",
+                kind: D6RefKind::Main,
+                expected_ref: Some(&main_snap.id),
+                tree: &new_main_tree,
+                parents: std::slice::from_ref(&main_snap.id),
+                commit_body: &format_commit_body(
+                    "t <t@l> 2000 +0000",
+                    "t <t@l> 2000 +0000",
+                    "advance\n",
+                ),
+                created_at_ms: 2_000_000,
+                reason: "advance",
+                landing_task_id: Some(1),
+            },
+        )
+        .unwrap();
+    fs::write(view.join(".spawn-d6-tmp-stale-0"), b"old").unwrap();
+    fs::write(view.join("src/.spawn-d6-tmp-stale-1"), b"old").unwrap();
+    assert!(matches!(
+        store.merge_base(&ws).unwrap(),
+        BaseMerge::Merged { .. }
+    ));
+    assert!(!view.join(".spawn-d6-tmp-stale-0").exists());
+    assert!(!view.join("src/.spawn-d6-tmp-stale-1").exists());
+    fs::write(view.join(".spawn-d6-tmp-stale-2"), b"old").unwrap();
+    fs::write(view.join("src/.spawn-d6-tmp-stale-3"), b"old").unwrap();
+    assert!(matches!(
+        store.set_aside(&b, None, "set aside").unwrap(),
+        SetAside::Created { .. }
+    ));
+    assert!(!view.join(".spawn-d6-tmp-stale-2").exists());
+    assert!(!view.join("src/.spawn-d6-tmp-stale-3").exists());
+}

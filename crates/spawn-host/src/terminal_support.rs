@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use spawn_core::id::{TerminalName, WorkspaceId};
 use spawn_core::port::{LIST_DIRS_LIMIT, Launch, READ_LIMIT, TerminalError, TerminalServer};
 
+use crate::process::ProcessId;
+
 /// Environment inputs for terminal hosts ([`crate::HerdrCoreHost`],
 /// [`crate::HerdrPool`]), injected at startup from the host configuration boundary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -175,17 +177,46 @@ pub(crate) fn peer_server(_stream: &std::os::unix::net::UnixStream) -> Option<Te
     None
 }
 
-pub(crate) fn signal_sessions(leaders: &[u32], signal: rustix::process::Signal) {
-    for pid in session_members(leaders) {
-        if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
-            let _ = rustix::process::kill_process(pid, signal);
-        }
+pub(crate) fn signal_sessions(leaders: &[ProcessId], signal: rustix::process::Signal) {
+    let uid = crate::process::current_uid();
+    for member in session_members(leaders) {
+        signal_session_member(member, uid, signal);
+    }
+}
+
+fn proc_owned_by(pid: u32, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|meta| meta.uid() == uid)
+}
+
+#[cfg(target_os = "linux")]
+fn signal_session_member(member: ProcessId, uid: u32, signal: rustix::process::Signal) {
+    let Some(raw) = rustix::process::Pid::from_raw(member.pid.cast_signed()) else {
+        return;
+    };
+    let Ok(pidfd) = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty()) else {
+        return;
+    };
+    if proc_owned_by(member.pid, uid)
+        && crate::process::start_time(member.pid) == Some(member.start)
+    {
+        let _ = rustix::process::pidfd_send_signal(&pidfd, signal);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_session_member(member: ProcessId, uid: u32, signal: rustix::process::Signal) {
+    if let Some(pid) = rustix::process::Pid::from_raw(member.pid.cast_signed())
+        && proc_owned_by(member.pid, uid)
+        && crate::process::start_time(member.pid) == Some(member.start)
+    {
+        let _ = rustix::process::kill_process(pid, signal);
     }
 }
 
 pub(crate) fn wait_sessions_gone(
     terminal: &TerminalName,
-    leaders: &[u32],
+    leaders: &[ProcessId],
     waits: (Duration, Duration),
     closed_by: &str,
 ) -> Result<(), TerminalError> {
@@ -278,12 +309,14 @@ fn scan_proc_pids(mut pred: impl FnMut(u32) -> bool) -> Vec<u32> {
     found
 }
 
-fn read_proc_state_session(pid: u32) -> Option<(char, u32)> {
+fn read_proc_state_session(pid: u32) -> Option<(char, u32, u64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = proc_stat_after_comm(&stat)?.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let session = fields.nth(2)?.parse().ok()?;
-    Some((state, session))
+    let fields: Vec<&str> = proc_stat_after_comm(&stat)?.split_whitespace().collect();
+    Some((
+        fields.first()?.chars().next()?,
+        fields.get(3)?.parse().ok()?,
+        fields.get(19)?.parse().ok()?,
+    ))
 }
 
 fn stragglers_beneath(directory: &Path) -> Vec<u32> {
@@ -293,7 +326,7 @@ fn stragglers_beneath(directory: &Path) -> Vec<u32> {
     scan_proc_pids(|pid| {
         pid != own
             && std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == uid)
-            && read_proc_state_session(pid).is_some_and(|(state, _)| state != 'Z')
+            && read_proc_state_session(pid).is_some_and(|(state, _, _)| state != 'Z')
             && cwd_beneath(pid, directory)
     })
 }
@@ -319,7 +352,7 @@ fn signal_beneath(pid: u32, directory: &Path, signal: rustix::process::Signal) {
 #[cfg(not(target_os = "linux"))]
 fn signal_beneath(_pid: u32, _directory: &Path, _signal: rustix::process::Signal) {}
 
-fn until_gone(leaders: &[u32], limit: Duration) -> Vec<u32> {
+fn until_gone(leaders: &[ProcessId], limit: Duration) -> Vec<ProcessId> {
     let deadline = Instant::now() + limit;
     loop {
         let left = session_members(leaders);
@@ -330,13 +363,27 @@ fn until_gone(leaders: &[u32], limit: Duration) -> Vec<u32> {
     }
 }
 
-fn session_members(leaders: &[u32]) -> Vec<u32> {
+fn session_members(leaders: &[ProcessId]) -> Vec<ProcessId> {
     if leaders.is_empty() {
         return Vec::new();
     }
+    let uid = crate::process::current_uid();
+    let mut found = Vec::new();
     scan_proc_pids(|pid| {
-        read_proc_state_session(pid).is_some_and(|(s, sess)| s != 'Z' && leaders.contains(&sess))
-    })
+        let Some((state, sess, start)) = read_proc_state_session(pid) else {
+            return false;
+        };
+        let keep = state != 'Z'
+            && proc_owned_by(pid, uid)
+            && leaders
+                .iter()
+                .any(|leader| leader.pid == sess && leader.start != 0 && start >= leader.start);
+        if keep {
+            found.push(ProcessId { pid, start });
+        }
+        keep
+    });
+    found
 }
 
 pub(crate) fn environment_text(environment: &[(String, String)]) -> Result<String, TerminalError> {
@@ -577,32 +624,48 @@ fn write_durable_temp(
     parent: &Path,
     name: &std::ffi::OsStr,
     tag: &str,
-    perms: Option<std::fs::Permissions>,
+    perms: Option<&std::fs::Permissions>,
     bytes: &[u8],
 ) -> std::io::Result<PathBuf> {
-    let temp = parent.join(format!(
-        ".{}.spawn-{tag}-{}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&temp);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    if let Some(p) = &perms {
-        opts.mode(p.mode() & 0o7777);
-    }
-    let res = opts.open(&temp).and_then(|mut f| {
-        f.write_all(bytes)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut last_exists = None;
+    for _ in 0..16 {
+        let temp = parent.join(format!(
+            ".{}.spawn-{tag}-{}-{}",
+            name.to_string_lossy(),
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         if let Some(p) = perms {
-            f.set_permissions(p)?;
+            opts.mode(p.mode() & 0o7777);
         }
-        f.sync_all()
-    });
-    if let Err(err) = res {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err);
+        match opts.open(&temp) {
+            Ok(mut file) => {
+                let res = (|| {
+                    file.write_all(bytes)?;
+                    if let Some(p) = perms {
+                        file.set_permissions(p.clone())?;
+                    }
+                    file.sync_all()
+                })();
+                if let Err(err) = res {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err(err);
+                }
+                return Ok(temp);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_exists = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
     }
-    Ok(temp)
+    Err(last_exists.unwrap_or_else(|| std::io::Error::other("temporary name exhausted")))
 }
 
 fn replace_local(path: &str, bytes: &[u8], current: &[u8]) -> Result<bool, TerminalError> {
@@ -629,8 +692,14 @@ fn replace_local(path: &str, bytes: &[u8], current: &[u8]) -> Result<bool, Termi
     let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(TerminalError(format!("{path} names no file")));
     };
-    let temp = write_durable_temp(parent, name, "replace", Some(metadata.permissions()), bytes)
-        .map_err(|err| failed("replace", err))?;
+    let temp = write_durable_temp(
+        parent,
+        name,
+        "replace",
+        Some(&metadata.permissions()),
+        bytes,
+    )
+    .map_err(|err| failed("replace", err))?;
     match std::fs::rename(&temp, target).and_then(|()| std::fs::File::open(parent)?.sync_all()) {
         Ok(()) => Ok(true),
         Err(err) => {
@@ -814,5 +883,40 @@ mod tests {
         assert_eq!(got_gemini, b"gemini-raw\n");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_members_verify_uid_and_leader_start() {
+        let me = std::process::id();
+        let stat = std::fs::read_to_string(format!("/proc/{me}/stat")).unwrap();
+        let session: u32 = proc_stat_after_comm(&stat)
+            .unwrap()
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!proc_owned_by(
+            me,
+            crate::process::current_uid().wrapping_add(1)
+        ));
+        assert!(proc_owned_by(me, crate::process::current_uid()));
+        let zero = ProcessId {
+            pid: session,
+            start: 0,
+        };
+        assert!(session_members(&[zero]).is_empty());
+        let future = ProcessId {
+            pid: session,
+            start: u64::MAX,
+        };
+        assert!(session_members(&[future]).is_empty());
+        let current = ProcessId {
+            pid: session,
+            start: 1,
+        };
+        let members = session_members(&[current]);
+        assert!(members.iter().any(|member| member.pid == me));
+        assert!(members.iter().all(|member| member.start >= 1));
     }
 }

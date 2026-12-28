@@ -136,3 +136,115 @@ fn host_utilities_env_file_watch_transcripts_root_and_systemd_contract() {
     assert!(spawn_host::open_lock_nofollow(&sym_lock).is_err());
     assert!(spawn_host::open_lock_nofollow(&real_lock).is_ok());
 }
+
+mod herdr_global_observe_only {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use spawn_core::tui::{KeyChord, KeyChordSequence, SendPolicy, TuiAction};
+    use spawn_host::Scratch;
+    use spawn_host::herdr_global::{GlobalErrorKind, HerdrGlobalClient};
+
+    type MockSocket = (
+        PathBuf,
+        Arc<Mutex<Vec<String>>>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    );
+
+    fn socket_scratch() -> Scratch {
+        let base = std::env::temp_dir();
+        let probe = base.join("ho-1234567-0/hc.sock");
+        if probe.to_string_lossy().len() <= 100 {
+            Scratch::new_in(&base, "ho")
+        } else {
+            Scratch::new_in(Path::new("/tmp"), "ho")
+        }
+    }
+
+    fn mock_observe_only_socket(dir: &Path) -> MockSocket {
+        let sock = dir.join("hc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (m, s) = (methods.clone(), stop.clone());
+        let handle = std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        let req: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                        let method = req["method"].as_str().unwrap_or_default().to_string();
+                        m.lock().unwrap().push(method.clone());
+                        let resp = if method == "terminal.get" {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "address": "t1",
+                                    "labels": {"spawn.control": "observe_only"}
+                                }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "error": {"message": "unexpected", "data": {"kind": "internal"}}
+                            })
+                        };
+                        let mut out = stream;
+                        let _ = writeln!(out, "{resp}");
+                        let _ = out.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (sock, methods, stop, handle)
+    }
+
+    #[test]
+    fn execute_rejects_mutating_actions_on_observe_only_terminal() {
+        let scratch = socket_scratch();
+        let (sock, methods, stop, handle) = mock_observe_only_socket(scratch.path());
+        let client = HerdrGlobalClient::at_socket(sock);
+        let keys = KeyChordSequence::single(KeyChord::parse("enter").unwrap());
+        let actions = [
+            TuiAction::SendText {
+                text: "hi".into(),
+                policy: SendPolicy::default(),
+                wait_timeout_ms: None,
+            },
+            TuiAction::SendKeys {
+                keys,
+                expected_guard: None,
+            },
+            TuiAction::Interrupt { timeout_ms: None },
+        ];
+        for action in actions {
+            let err = client
+                .execute("t1", &action)
+                .expect_err("must reject mutation");
+            assert_eq!(err.kind, GlobalErrorKind::StateConflict);
+            assert!(err.message.contains("observe_only"));
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+        assert_eq!(
+            *methods.lock().unwrap(),
+            vec!["terminal.get", "terminal.get", "terminal.get"]
+        );
+    }
+}

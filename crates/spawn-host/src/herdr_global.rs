@@ -783,6 +783,12 @@ impl HerdrGlobalClient {
         action: &TuiAction,
     ) -> Result<TuiActionOutcome, GlobalHerdrError> {
         parse_address(address)?;
+        if matches!(
+            action,
+            TuiAction::SendText { .. } | TuiAction::SendKeys { .. } | TuiAction::Interrupt { .. }
+        ) {
+            self.check_interactive_allowed(address, DiscoveryScope::All)?;
+        }
         match action {
             TuiAction::SendText {
                 text,

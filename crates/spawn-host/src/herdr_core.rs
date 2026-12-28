@@ -1104,10 +1104,10 @@ impl TerminalHost for HerdrCoreHost {
             }
             return Ok(());
         };
-        let leaders: Vec<u32> = record
+        let leaders: Vec<ProcessId> = record
             .leader
             .leads_its_session()
-            .then_some(record.leader.pid)
+            .then_some(record.leader)
             .into_iter()
             .collect();
         let mut killed_by_server = false;

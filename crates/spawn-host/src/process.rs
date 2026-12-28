@@ -94,13 +94,7 @@ impl ProcessId {
 
     #[must_use]
     pub(crate) fn leads_its_session(&self) -> bool {
-        if self.pid <= 1 {
-            return false;
-        }
-        match start_time(self.pid) {
-            None => true,
-            Some(now) => self.start != 0 && now == self.start,
-        }
+        self.pid > 1 && self.alive()
     }
 }
 
@@ -145,24 +139,92 @@ pub(crate) fn write_private(
     name: &str,
     text: &str,
 ) -> std::io::Result<()> {
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(directory)?;
     let path = directory.join(name);
-    let temporary = directory.join(format!(".{name}.{}", std::process::id()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .and_then(|()| std::fs::rename(&temporary, &path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let mut last_exists = None;
+    for _ in 0..16 {
+        let temporary = directory.join(format!(
+            ".{name}.{}.{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary);
+        match opened {
+            Ok(mut file) => {
+                let written = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| std::fs::rename(&temporary, &path));
+                if written.is_err() {
+                    let _ = std::fs::remove_file(&temporary);
+                }
+                return written;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last_exists = Some(err),
+            Err(err) => return Err(err),
+        }
     }
-    written
+    Err(last_exists.unwrap_or_else(|| io::Error::other("temporary name exhausted")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leads_its_session_requires_live_matching_nonzero_start() {
+        assert!(
+            !ProcessId {
+                pid: u32::MAX,
+                start: 123,
+            }
+            .leads_its_session()
+        );
+        let me = ProcessId::of(std::process::id());
+        assert_ne!(me.start, 0);
+        assert!(me.leads_its_session());
+        assert!(!ProcessId { start: 0, ..me }.leads_its_session());
+        assert!(
+            !ProcessId {
+                start: me.start.wrapping_add(1),
+                ..me
+            }
+            .leads_its_session()
+        );
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_id = ProcessId::of(child.id());
+        assert!(child_id.leads_its_session());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!child_id.leads_its_session());
+        let mut zombie = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let zombie_id = ProcessId::of(zombie.id());
+        for _ in 0..100 {
+            if std::fs::read_to_string(format!("/proc/{}/stat", zombie_id.pid))
+                .is_ok_and(|stat| state_of(&stat) == Some('Z'))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!zombie_id.leads_its_session());
+        let _ = zombie.wait();
+    }
 }

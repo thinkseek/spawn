@@ -274,17 +274,31 @@ pub fn discover_session_in_roots(
 /// Read up to the last `max_bytes` (capped at [`MAX_SESSION_READ_BYTES`]) complete UTF-8
 /// lines from a regular session file without following symlinks.
 pub fn read_session_tail_lines(path: &Path, max_bytes: usize) -> Result<Vec<String>, String> {
-    let meta = fs::symlink_metadata(path)
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                format!(
+                    "refusing non-regular or symlink session file {}: {err}",
+                    path.display()
+                )
+            } else {
+                format!("open session file {}: {err}", path.display())
+            }
+        })?;
+    let meta = file
+        .metadata()
         .map_err(|err| format!("stat session file {}: {err}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.is_file() {
         return Err(format!(
             "refusing non-regular or symlink session file {}",
             path.display()
         ));
     }
     let cap = max_bytes.clamp(1, MAX_SESSION_READ_BYTES) as u64;
-    let mut file =
-        File::open(path).map_err(|err| format!("open session file {}: {err}", path.display()))?;
     let len = meta.len();
     let truncated = len > cap;
     if truncated {
