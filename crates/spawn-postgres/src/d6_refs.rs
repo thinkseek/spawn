@@ -508,15 +508,6 @@ impl PostgresStore {
         )
     }
 
-    /// List distinct projects that have any row in `spawn_ref_log`.
-    pub fn list_ref_log_projects(&self) -> Result<Vec<String>, StoreError> {
-        self.query_map(
-            "select distinct project from spawn_ref_log order by project",
-            &[],
-            |row| row.get(0),
-        )
-    }
-
     /// Highest committed `spawn_ref_log.seq`, or `0` when empty.
     pub fn latest_ref_log_seq(&self) -> Result<u64, StoreError> {
         let latest: i64 =

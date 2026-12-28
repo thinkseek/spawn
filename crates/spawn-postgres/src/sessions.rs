@@ -56,27 +56,21 @@ pub(crate) const LOG_AFTER: &str = concat!(
              order by commit_xid, id limit $2) e on true"
 );
 
-pub(crate) const FIRST_FROM: &str = concat!(
+pub(crate) const POSITION_BEFORE: &str = concat!(
     "with ",
     commit_watermark_cte!(),
-    " select wm.wm_raced, e.id, e.recorded_at_ms from wm left join lateral ( \
-        select id, recorded_at_ms from spawn_events \
-         where id >= $1 and commit_xid < wm.safe_xid order by id limit 1) e on true"
-);
-
-pub(crate) const LAST_POSITION: &str = concat!(
-    "with ",
-    commit_watermark_cte!(),
-    " select coalesce((select id from spawn_events where commit_xid < (select safe_xid from wm) \
-                        order by commit_xid desc, id desc limit 1), 0) as id, \
-             (select wm_raced from wm) as wm_raced"
-);
-
-const LAST_COMMITTED_ID: &str = concat!(
-    "with ",
-    commit_watermark_cte!(),
-    " select coalesce(max(id), 0) as id, (select wm_raced from wm) as wm_raced \
-        from spawn_events where commit_xid < (select safe_xid from wm)"
+    ", visible as ( \
+         select e.id, e.commit_xid, e.recorded_at_ms \
+           from spawn_events e, wm \
+          where e.commit_xid < wm.safe_xid \
+     ), boundary as ( \
+         select commit_xid, id from visible \
+          where recorded_at_ms >= $1 order by commit_xid, id limit 1 \
+     ) \
+     select (select wm_raced from wm) as wm_raced, \
+            coalesce((select v.id from visible v left join boundary b on true \
+                       where b.commit_xid is null or (v.commit_xid, v.id) < (b.commit_xid, b.id) \
+                       order by v.commit_xid desc, v.id desc limit 1), 0) as id"
 );
 
 pub(crate) const LIVENESS_FACTS: &str = concat!(
@@ -417,21 +411,9 @@ impl PostgresStore {
 
     /// Position immediately before the first committed event recorded at or after `at`.
     pub fn position_before(&self, at: Timestamp) -> Result<GlobalPosition, StoreError> {
-        if at.0 == i64::MAX {
-            let last: i64 = self.query_wm_one(LAST_POSITION, &[])?.get("id");
-            return Ok(GlobalPosition(u64::try_from(last.max(0)).unwrap_or(0)));
-        }
-        let last: i64 = self.query_wm_one(LAST_COMMITTED_ID, &[])?.get("id");
-        let (mut low, mut high) = (0_i64, last.saturating_add(1));
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let row = self.query_wm_one(FIRST_FROM, &[&middle])?;
-            match row.get::<_, Option<i64>>("id") {
-                Some(id) if id < high && row.get::<_, i64>("recorded_at_ms") < at.0 => low = id + 1,
-                _ => high = middle,
-            }
-        }
-        Ok(GlobalPosition((low - 1).max(0).unsigned_abs()))
+        let row = self.query_wm_one(POSITION_BEFORE, &[&at.0])?;
+        let id: i64 = row.get("id");
+        Ok(GlobalPosition(u64::try_from(id.max(0)).unwrap_or(0)))
     }
 
     /// Supervisor liveness facts for `session`.

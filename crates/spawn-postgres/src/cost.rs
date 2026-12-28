@@ -978,7 +978,7 @@ impl PostgresStore {
                         &query.mission_id,
                     ],
                 )
-                .map_err(|error| StoreError::Backend(error.to_string()))?;
+                .map_err(|error| crate::backend(&error))?;
             Ok(row.get(0))
         })
     }
