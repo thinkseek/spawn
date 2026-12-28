@@ -566,6 +566,22 @@ pub(crate) fn holds_email(line: &str) -> bool {
         })
 }
 
+/// The pane without Claude Code's passive auto-updater toast lines
+/// (e.g. `✔ Update installed · restart to apply`) which are informational
+/// and sit above the ready prompt without blocking input.
+pub fn drop_claude_passive_toasts(pane: &str) -> String {
+    let mut kept = String::with_capacity(pane.len());
+    for line in pane.lines() {
+        let lower = strip_ansi(line).to_lowercase();
+        if lower.contains("update installed") && lower.contains("restart to apply") {
+            continue;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    kept
+}
+
 /// The pane without agy's account lines: every line that holds an e-mail
 pub fn drop_agy_account_lines(pane: &str) -> String {
     let mut kept = String::with_capacity(pane.len());
@@ -1391,5 +1407,16 @@ mod tests {
             "abcd"
         );
         assert_eq!(strip_ansi("tail\x1b"), "tail");
+
+        let cleaned = crate::screen::drop_claude_passive_toasts(
+            "● 结论：健康\n\x1b[32m✔ Update installed · restart to apply\x1b[0m\n❯ \n",
+        );
+        assert!(cleaned.contains("结论：健康"));
+        assert!(cleaned.contains("❯"));
+        assert!(!cleaned.contains("Update installed"));
+        let kept_modal = crate::screen::drop_claude_passive_toasts(
+            "Update available\nenter continue · esc skip\n",
+        );
+        assert!(kept_modal.contains("Update available"));
     }
 }

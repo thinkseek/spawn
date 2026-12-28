@@ -926,6 +926,7 @@ impl GatewayBridgeClient {
 
     pub(crate) fn raw_snapshot_to_tui(node: &str, raw: RemoteRawSnapshot) -> TuiSnapshot {
         let canonical = format!("{node}/{}", raw.local);
+        let is_t3 = raw.how.as_deref() == Some("t3_code") || raw.t3_json.is_some();
         let osc_json = raw
             .osc_status
             .as_ref()
@@ -943,6 +944,15 @@ impl GatewayBridgeClient {
                     raw_vt: vt,
                 },
                 |plain_lines| {
+                    if is_t3 {
+                        return spawn_core::tui::SnapshotObservation {
+                            agent: raw.agent.clone().filter(|s| !s.is_empty()),
+                            agent_status: raw.agent_status,
+                            rule: Some("t3_code".to_string()),
+                            blocker_visible: raw.agent_status
+                                == spawn_core::port::AgentStatus::Blocked,
+                        };
+                    }
                     resolve_remote_snapshot_observation(
                         &plain_lines.join("\n"),
                         osc_json.as_ref(),
@@ -954,12 +964,22 @@ impl GatewayBridgeClient {
             .with_t3_json(raw.t3_json);
         }
         let plain_text = raw.raw_text.as_deref().unwrap_or("");
-        let obs = resolve_remote_snapshot_observation(
-            plain_text,
-            osc_json.as_ref(),
-            raw.agent.as_deref(),
-            raw.agent_status,
-        );
+        let (agent, agent_status, rule, blocker_visible) = if is_t3 {
+            (
+                raw.agent.filter(|s| !s.is_empty()),
+                raw.agent_status,
+                Some("t3_code".to_string()),
+                raw.agent_status == spawn_core::port::AgentStatus::Blocked,
+            )
+        } else {
+            let obs = resolve_remote_snapshot_observation(
+                plain_text,
+                osc_json.as_ref(),
+                raw.agent.as_deref(),
+                raw.agent_status,
+            );
+            (obs.agent, obs.agent_status, obs.rule, obs.blocker_visible)
+        };
         TuiSnapshot::from_plain_text(RawPlainSnapshot {
             address: &canonical,
             cols: raw.cols,
@@ -970,10 +990,10 @@ impl GatewayBridgeClient {
             why: raw.why.as_deref(),
             title: raw.title.as_deref(),
             raw_text: plain_text,
-            agent: obs.agent.as_deref(),
-            agent_status: obs.agent_status,
-            rule: obs.rule.as_deref(),
-            blocker_visible: obs.blocker_visible,
+            agent: agent.as_deref(),
+            agent_status,
+            rule: rule.as_deref(),
+            blocker_visible,
         })
         .with_t3_json(raw.t3_json)
     }
@@ -5019,5 +5039,30 @@ mod tests {
             pane_json_payload(true, Some("n252/t60"), &lines, true)["source"],
             "observed"
         );
+    }
+
+    #[test]
+    fn t3_snapshot_preserves_authoritative_status_over_chat_prose() {
+        let raw = RemoteRawSnapshot {
+            local: "proc-t3-1".into(),
+            origin: TerminalOrigin::External {},
+            state: TerminalLiveState::Live { pid: Some(42) },
+            cols: 120,
+            rows: 40,
+            title: Some("T3 Code · Debug".into()),
+            raw_vt: None,
+            raw_text: Some("❯\nAPI error: 429\nallow once (y/n)\n".into()),
+            how: Some("t3_code".into()),
+            complete: true,
+            why: None,
+            osc_status: None,
+            agent: Some("agy".into()),
+            agent_status: spawn_core::port::AgentStatus::Working,
+            turn: 0,
+            t3_json: Some(r#"{"messages":[]}"#.into()),
+        };
+        let snap = GatewayBridgeClient::raw_snapshot_to_tui("n252", raw);
+        assert_eq!(snap.agent_status(), spawn_core::port::AgentStatus::Working);
+        assert!(!snap.blocker_visible());
     }
 }

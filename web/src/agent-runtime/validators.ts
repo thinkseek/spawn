@@ -233,8 +233,10 @@ export interface T3PendingRequest {
   options: T3ApprovalOption[]; questions: T3UserInputQuestion[];
 }
 interface T3Attachment { name: string; kind?: string; mime_type?: string }
+export type T3MessageKind = "notification" | "delegated_completion" | "scheduled" | "system_trigger";
 export interface T3ProjectionMessage {
-  id?: string; run_id?: string; role: "user" | "assistant" | "system"; text: string;
+  id?: string; run_id?: string; role: "user" | "assistant" | "system";
+  kind?: T3MessageKind; title?: string; text: string;
   streaming?: boolean; created_at?: string; updated_at?: string; attachments?: T3Attachment[];
 }
 export interface T3WorkItem {
@@ -250,7 +252,9 @@ export interface T3Plan {
 interface T3TurnDiffFile { path: string; additions?: number; deletions?: number }
 export interface T3TurnDiff { run_id: string; files_count: number; additions: number; deletions: number; files?: T3TurnDiffFile[] }
 export interface T3ThreadProjection {
-  schema_version?: number; title?: string; status?: string; model?: string; error?: string;
+  schema_version?: number; title?: string; status?: string; active_run_id?: string;
+  running_subagent_count?: number; pending_background_tasks?: number;
+  model?: string; error?: string;
   branch?: string; worktree_path?: string; runtime_mode?: string; interaction_mode?: string;
   live_activity?: string; active_run_started_at?: string; omitted_messages?: number;
   messages: T3ProjectionMessage[]; pending_requests: T3PendingRequest[];
@@ -262,6 +266,10 @@ const optNum = (v: unknown): number | undefined => (typeof v === "number" && Num
 const mapRecs = <T>(raw: unknown, fn: (o: JsonObj) => T | null): T[] =>
   Array.isArray(raw) ? raw.flatMap((x) => { const v = isRecord(x) ? fn(x) : null; return v !== null ? [v] : []; }) : [];
 const optList = <T>(xs: T[]): T[] | undefined => (xs.length > 0 ? xs : undefined);
+
+const T3_MESSAGE_KINDS = new Set<T3MessageKind>(["notification", "delegated_completion", "scheduled", "system_trigger"]);
+const parseT3MessageKind = (v: unknown): T3MessageKind | undefined =>
+  typeof v === "string" && T3_MESSAGE_KINDS.has(v as T3MessageKind) ? (v as T3MessageKind) : undefined;
 
 export function parseT3Projection(raw: string | null | undefined): T3ThreadProjection | null {
   if (!raw) return null;
@@ -276,8 +284,10 @@ export function parseT3Projection(raw: string | null | undefined): T3ThreadProje
     const attachments = optList(mapRecs<T3Attachment>(m.attachments, (a) =>
       s(a.name) ? { name: String(a.name), kind: s(a.kind), mime_type: s(a.mime_type) } : null));
     if (!text.trim() && !attachments) return null;
+    const kind = parseT3MessageKind(m.kind);
     return {
       id: s(m.id), run_id: s(m.run_id), role: m.role === "user" || m.role === "system" ? m.role : "assistant",
+      ...(kind ? { kind } : {}), ...(s(m.title) ? { title: s(m.title) } : {}),
       text, streaming: m.streaming === true || undefined, created_at: s(m.created_at), updated_at: s(m.updated_at),
       ...(attachments ? { attachments } : {}),
     };
@@ -330,11 +340,120 @@ export function parseT3Projection(raw: string | null | undefined): T3ThreadProje
   }));
 
   return {
-    schema_version: n(p.schema_version), title: s(p.title), status: s(p.status), model: s(p.model), error: s(p.error),
+    schema_version: n(p.schema_version), title: s(p.title), status: s(p.status),
+    active_run_id: s(p.active_run_id),
+    running_subagent_count: n(p.running_subagent_count),
+    pending_background_tasks: n(p.pending_background_tasks),
+    model: s(p.model), error: s(p.error),
     branch: s(p.branch), worktree_path: s(p.worktree_path), runtime_mode: s(p.runtime_mode), interaction_mode: s(p.interaction_mode),
     live_activity: s(p.live_activity), active_run_started_at: s(p.active_run_started_at), omitted_messages: n(p.omitted_messages),
     messages, pending_requests, ...(work_items ? { work_items } : {}), ...(plans ? { plans } : {}), ...(turn_diffs ? { turn_diffs } : {}),
   };
+}
+
+const ACTIVE_T3_STATUSES = new Set(["preparing", "queued", "starting", "running", "working", "in_progress"]);
+const parseT3Ms = (iso?: string): number | null => { const ms = iso ? Date.parse(iso) : NaN; return Number.isFinite(ms) ? ms : null; };
+const t3RunOrd = (runId?: string): number | null => {
+  const i = runId ? runId.lastIndexOf(":ordinal:") : -1;
+  const n = i >= 0 ? Number.parseInt(runId!.slice(i + 9), 10) : NaN;
+  return Number.isFinite(n) ? n : null;
+};
+const pushMap = <T>(m: Map<string, T[]>, k: string, v: T) => { const l = m.get(k); if (l) l.push(v); else m.set(k, [v]); };
+const isWorkActive = (w: T3WorkItem) => w.status === "running" || w.status === "in_progress";
+
+export interface T3StatusState {
+  kind: "working" | "waiting_input" | "failed" | "idle";
+  activeRun: boolean; subagents: number; backgroundTasks: number;
+}
+
+export function deriveT3StatusState(
+  projection: T3ThreadProjection | null | undefined,
+  summaryStatus?: string | null,
+  snapshotStatus?: string | null,
+): T3StatusState {
+  const subagents = Math.max(0, projection?.running_subagent_count ?? 0);
+  const backgroundTasks = Math.max(0, projection?.pending_background_tasks ?? 0);
+  const raw = (projection?.status || snapshotStatus || summaryStatus || "").toLowerCase().trim();
+  const activeRun = Boolean(projection?.active_run_id) || Boolean(projection?.messages.some((m) => m.streaming)) ||
+    Boolean(projection?.work_items?.some(isWorkActive)) || ACTIVE_T3_STATUSES.has(raw);
+  if (projection?.pending_requests.length || raw === "blocked" || (raw === "waiting" && (summaryStatus === "blocked" || snapshotStatus === "blocked"))) {
+    return { kind: "waiting_input", activeRun, subagents, backgroundTasks };
+  }
+  if (activeRun || subagents > 0 || backgroundTasks > 0 || raw === "waiting") return { kind: "working", activeRun, subagents, backgroundTasks };
+  return { kind: raw === "failed" ? "failed" : "idle", activeRun: false, subagents, backgroundTasks };
+}
+
+export type T3TimelineEntry =
+  | { kind: "message"; key: string; message: T3ProjectionMessage }
+  | { kind: "work_group"; key: string; runId?: string; items: T3WorkItem[]; active: boolean }
+  | { kind: "plan"; key: string; plan: T3Plan }
+  | { kind: "turn_diff"; key: string; diff: T3TurnDiff };
+
+function t3WorkItemMatchesSysId(id: string | undefined, sysIds: Set<string>): boolean {
+  if (!id) return false;
+  if (sysIds.has(id)) return true;
+  if (!id.startsWith("turn-item:message:")) return false;
+  const rem = id.slice("turn-item:message:".length);
+  if (sysIds.has(rem)) return true;
+  try {
+    return sysIds.has(decodeURIComponent(rem));
+  } catch {
+    return false;
+  }
+}
+
+export function buildT3TimelineEntries(projection: T3ThreadProjection, isWorking = false): T3TimelineEntry[] {
+  const msgs = projection.messages
+    .map((m, i) => ({ m, i, ms: parseT3Ms(m.created_at), ord: t3RunOrd(m.run_id) }))
+    .sort((a, b) => (a.ms !== null && b.ms !== null && a.ms !== b.ms) ? a.ms - b.ms
+      : (a.ord !== null && b.ord !== null && a.ord !== b.ord) ? a.ord - b.ord
+        : (a.ms !== null && b.ms !== null && a.m.role !== b.m.role)
+          ? (a.m.role === "user" ? 0 : a.m.role === "system" ? 1 : 2) - (b.m.role === "user" ? 0 : b.m.role === "system" ? 1 : 2)
+          : a.i - b.i)
+    .map((x) => x.m);
+  const sysIds = new Set(msgs.filter((m) => m.id && m.role === "system").map((m) => m.id!));
+  const workByRun = new Map<string, T3WorkItem[]>(), plansByRun = new Map<string, T3Plan[]>();
+  const diffByRun = new Map((projection.turn_diffs ?? []).map((d) => [d.run_id, d]));
+  for (const w of projection.work_items ?? []) if (!(w.type === "notification" && t3WorkItemMatchesSysId(w.id, sysIds))) pushMap(workByRun, w.run_id ?? "__unscoped__", w);
+  for (const list of workByRun.values()) list.sort((a, b) => {
+    const am = parseT3Ms(a.started_at ?? a.completed_at), bm = parseT3Ms(b.started_at ?? b.completed_at);
+    return am !== null && bm !== null && am !== bm ? am - bm : 0;
+  });
+  for (const pl of projection.plans ?? []) pushMap(plansByRun, pl.run_id ?? "__unscoped__", pl);
+  const firstIdx = new Map<string, number>(), lastIdx = new Map<string, number>(), cursor = new Map<string, number>();
+  msgs.forEach((m, i) => { if (m.role === "assistant" && m.run_id) { if (!firstIdx.has(m.run_id)) firstIdx.set(m.run_id, i); lastIdx.set(m.run_id, i); } });
+  const latestRun = projection.active_run_id ?? [...msgs].reverse().find((m) => m.run_id)?.run_id;
+  const entries: T3TimelineEntry[] = [];
+  msgs.forEach((m, i) => {
+    const key = m.id ? `msg-${m.id}` : `msg-${m.role}-${i}`;
+    if (m.role !== "assistant" || !m.run_id) { entries.push({ kind: "message", key, message: m }); return; }
+    const rid = m.run_id, isFirst = firstIdx.get(rid) === i, isLast = lastIdx.get(rid) === i, msgMs = parseT3Ms(m.created_at ?? m.updated_at);
+    const cur = cursor.get(rid) ?? 0, before: T3WorkItem[] = [], after: T3WorkItem[] = [];
+    let next = cur;
+    for (const item of (workByRun.get(rid) ?? []).slice(cur)) {
+      const im = parseT3Ms(item.started_at ?? item.completed_at);
+      const isAfter = isLast && ((msgMs !== null && im !== null && im > msgMs) || (!m.streaming && isWorkActive(item)));
+      const isBefore = isLast ? !isAfter : (msgMs !== null && im !== null ? im <= msgMs : isFirst);
+      if (isBefore) { before.push(item); next += 1; }
+      else if (isLast) { after.push(item); next += 1; }
+      else break;
+    }
+    cursor.set(rid, next);
+    if (before.length) entries.push({ kind: "work_group", key: `work-${rid}-pre-${i}`, runId: rid, items: before, active: Boolean((m.streaming && !after.length) || before.some(isWorkActive)) });
+    entries.push({ kind: "message", key, message: m });
+    if (after.length) entries.push({ kind: "work_group", key: `work-${rid}-post-${i}`, runId: rid, items: after, active: Boolean(after.some(isWorkActive) || (isWorking && rid === latestRun)) });
+    if (isLast) {
+      workByRun.delete(rid);
+      for (const plan of plansByRun.get(rid) ?? []) entries.push({ kind: "plan", key: `plan-${plan.id}`, plan });
+      plansByRun.delete(rid);
+      const diff = diffByRun.get(rid);
+      if (diff) { entries.push({ kind: "turn_diff", key: `diff-${diff.run_id}`, diff }); diffByRun.delete(rid); }
+    }
+  });
+  for (const [rid, items] of workByRun) if (items.length) entries.push({ kind: "work_group", key: `tail-work-${rid}`, runId: rid === "__unscoped__" ? undefined : rid, items, active: Boolean(items.some(isWorkActive) || (isWorking && (rid === latestRun || rid === "__unscoped__"))) });
+  for (const plans of plansByRun.values()) for (const plan of plans) entries.push({ kind: "plan", key: `tail-plan-${plan.id}`, plan });
+  for (const diff of diffByRun.values()) entries.push({ kind: "turn_diff", key: `tail-diff-${diff.run_id}`, diff });
+  return entries;
 }
 
 export const parseInterruptOutcome = (v: unknown, label: string) => {

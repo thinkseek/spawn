@@ -4,9 +4,11 @@ import {
   ShieldAlert, Sparkles, Terminal, Wrench, X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import type {
-  T3ApprovalOption, T3PendingRequest, T3Plan, T3ProjectionMessage,
-  T3ThreadProjection, T3TurnDiff, T3UserInputQuestion, T3WorkItem,
+import {
+  buildT3TimelineEntries, deriveT3StatusState,
+  type T3ApprovalOption, type T3MessageKind, type T3PendingRequest, type T3Plan,
+  type T3ProjectionMessage, type T3ThreadProjection, type T3TurnDiff,
+  type T3UserInputQuestion, type T3WorkItem,
 } from "../../agent-runtime/validators.ts";
 import { formatDuration, relativeTime } from "../../format.ts";
 import { tr, type Locale } from "../../i18n.ts";
@@ -37,7 +39,61 @@ const INSET_CARD = "min-w-0 border border-surface-border bg-inset/60 text-captio
 const META_CHIP = "rounded-md border border-surface-border bg-inset px-2 py-0.5 text-[11px]";
 const PRE_BOX = "rounded border border-surface-border bg-inset px-2.5 py-1.5 font-mono text-micro";
 const FIELD_BOX = "w-full rounded-lg border border-surface-border px-2.5 text-caption text-foreground placeholder:text-faint-foreground";
-const TOUCH_BTN = "inline-flex min-h-9 items-center gap-1.5 rounded-lg text-caption font-medium transition-colors disabled:opacity-40 pointer-coarse:min-h-11";
+const TOUCH_BTN = "inline-flex min-h-9 items-center gap-1.5 rounded-lg text-caption font-medium transition-colors disabled:opacity-40 max-sm:min-h-[44px] max-sm:min-w-[44px] pointer-coarse:min-h-[44px]";
+
+const T3_MODE_LABELS: Record<string, [string, string]> = {
+  "full-access": ["完全权限", "Full access"], "approval-required": ["需审批", "Ask"], ask: ["需审批", "Ask"],
+  "read-only": ["只读", "Read-only"], default: ["默认模式", "Default"], plan: ["规划模式", "Plan"], auto: ["自动模式", "Auto"],
+};
+const T3_STATUS_LABELS: Record<string, [string, string]> = {
+  running: ["运行中", "Working"], working: ["运行中", "Working"], starting: ["运行中", "Working"],
+  preparing: ["运行中", "Working"], queued: ["运行中", "Working"], in_progress: ["运行中", "Working"],
+  waiting: ["等待确认", "Needs input"], waiting_input: ["等待确认", "Needs input"], blocked: ["等待确认", "Needs input"],
+  failed: ["执行失败", "Failed"], error: ["执行失败", "Failed"], idle: ["待命", "Idle"], completed: ["待命", "Idle"],
+};
+const PLAN_STATUS_LABELS: Record<string, [string, string]> = {
+  draft: ["草稿", "Draft"], active: ["进行中", "Active"], completed: ["已完成", "Completed"], superseded: ["已替代", "Superseded"],
+};
+const SYSTEM_KIND_LABELS: Record<T3MessageKind, [string, string]> = {
+  delegated_completion: ["子任务回报", "Subagent report"], notification: ["后台通知", "Background notice"],
+  scheduled: ["定时触发", "Scheduled"], system_trigger: ["系统事件", "System event"],
+};
+const mapLabel = (table: Record<string, [string, string]>, v: string | undefined, locale: Locale): string | null =>
+  v ? (table[v.toLowerCase()] ? tr(locale, table[v.toLowerCase()][0], table[v.toLowerCase()][1]) : v) : null;
+export const localizeT3Mode = (mode: string | undefined, locale: Locale) => mapLabel(T3_MODE_LABELS, mode, locale);
+export const localizeT3Status = (status: string | undefined, locale: Locale) => mapLabel(T3_STATUS_LABELS, status, locale);
+const normalizeMatchText = (s: string): string => s.replace(/\s+/g, " ").trim();
+const COPY_TOUCH = "inline-flex max-sm:[&_button]:min-h-[44px] max-sm:[&_button]:min-w-[44px] max-sm:[&_button]:justify-center";
+function extractDelegatedTitle(src: string): string | null {
+  const m = /delegated-task:\S+\s*\(/i.exec(src);
+  if (!m) return null;
+  const start = m.index + m[0].length;
+  let depth = 1;
+  for (let i = start; i < src.length; i += 1) {
+    if (src[i] === "(") depth += 1;
+    else if (src[i] === ")") {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, i).trim() || null;
+    }
+  }
+  const rest = src.slice(start).split(" in child thread")[0]?.trim();
+  return rest || null;
+}
+
+function formatSystemSummary(message: T3ProjectionMessage, locale: Locale): string {
+  const raw = (message.title || message.text.split("\n").find((l) => l.trim())?.trim() || "").trim();
+  if (/^Background task completed\.?$/i.test(raw)) return tr(locale, "后台任务已完成", "Background task completed");
+  if (!raw || /delegated-task:/i.test(raw) || /^Delegated task node:/i.test(raw)) {
+    const src = `${message.text.split("\n")[0] ?? ""}\n${raw}`;
+    const extracted = extractDelegatedTitle(src);
+    if (extracted) return extracted;
+    if (message.kind === "delegated_completion" || /^Delegated task node:/i.test(raw)) {
+      return tr(locale, "子任务已完成回报", "Subagent task completed");
+    }
+  }
+  return raw;
+}
+export type T3OptimisticMessage = string | { text: string; sentAtMs: number } | null | undefined;
 const approvalTone = (d: string) =>
   d === "decline" || d === "cancel" ? "border-destructive/40 bg-fail-tint text-destructive hover:opacity-90"
     : d === "accept" ? "border-primary bg-primary text-primary-foreground hover:opacity-90"
@@ -77,7 +133,7 @@ function FoldableMarkdown({ source, foldable, maxHeightClass, expandLabel, colla
         {foldable && !expanded && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-surface via-surface/85 to-transparent" />}
       </div>
       {foldable && (
-        <button type="button" onClick={() => setExpanded((v) => !v)} className={cx("mt-1.5 text-caption font-medium text-info hover:underline", FOCUS_RING)}>
+        <button type="button" onClick={() => setExpanded((v) => !v)} className={cx("mt-1.5 inline-flex items-center text-caption font-medium text-info hover:underline max-sm:min-h-[44px] max-sm:px-2", FOCUS_RING)}>
           {expanded ? collapseLabel : expandLabel}
         </button>
       )}
@@ -94,7 +150,7 @@ function WorkItemRow({ item, locale }: { item: T3WorkItem; locale: Locale }) {
   return (
     <div className="min-w-0 rounded-md border border-transparent hover:border-surface-border hover:bg-surface/60">
       <button type="button" disabled={!hasDetail} aria-expanded={hasDetail ? expanded : undefined} onClick={() => hasDetail && setExpanded((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-caption", hasDetail ? "cursor-pointer" : "cursor-default", FOCUS_RING)}>
+        className={cx("flex w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-caption max-sm:min-h-[44px]", hasDetail ? "cursor-pointer" : "cursor-default", FOCUS_RING)}>
         {hasDetail ? <Chevron open={expanded} size={11} /> : <span className="inline-block w-[11px] shrink-0" aria-hidden="true" />}
         <Icon size={12} aria-hidden="true" className={cx("shrink-0", isError ? "text-destructive" : isRunning ? "text-info" : "text-muted-foreground")} />
         <span className={cx("min-w-0 flex-1 truncate", isError ? "text-destructive" : "text-foreground")}>{workSummary(item)}</span>
@@ -120,8 +176,8 @@ function WorkLogGroup({ items, active, liveActivity, startedAt, locale }: {
   items: T3WorkItem[]; active: boolean; liveActivity?: string; startedAt?: string; locale: Locale;
 }) {
   const [open, setOpen] = useState(false);
-  const elapsed = useElapsedLabel(startedAt, active);
   const current = items[items.length - 1];
+  const elapsed = useElapsedLabel(current?.started_at ?? startedAt, active);
   const uniqueTypes = useMemo(() => Array.from(new Set(items.map((i) => i.type))).slice(0, 3), [items]);
   const spanDuration = useMemo(() => {
     if (active || items.length === 0) return null;
@@ -133,7 +189,7 @@ function WorkLogGroup({ items, active, liveActivity, startedAt, locale }: {
   return (
     <div data-testid="t3-work-log" className={cx(INSET_CARD, "rounded-xl")}>
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left transition-colors hover:bg-surface-hover/60", FOCUS_RING)}>
+        className={cx("flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left transition-colors hover:bg-surface-hover/60 max-sm:min-h-[44px] pointer-coarse:min-h-[44px]", FOCUS_RING)}>
         <Chevron open={open} size={13} className="text-muted-foreground" />
         {active ? (
           <>
@@ -201,7 +257,11 @@ function PlanCard({ plan, locale }: { plan: T3Plan; locale: Locale }) {
       <div className="mb-2 flex items-center gap-2">
         <ClipboardList size={14} className="shrink-0 text-info" aria-hidden="true" />
         <span className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground">{plan.title || tr(locale, "执行计划", "Proposed Plan")}</span>
-        {plan.status && <Badge tone="info" size="sm">{plan.status}</Badge>}
+        {plan.status && (
+          <Badge tone="info" size="sm">
+            {PLAN_STATUS_LABELS[plan.status] ? tr(locale, PLAN_STATUS_LABELS[plan.status][0], PLAN_STATUS_LABELS[plan.status][1]) : plan.status}
+          </Badge>
+        )}
       </div>
       <FoldableMarkdown source={md} foldable={md.length > 900} maxHeightClass="max-h-64"
         expandLabel={tr(locale, "展开完整计划", "Show full plan")} collapseLabel={tr(locale, "收起计划", "Collapse plan")} />
@@ -215,7 +275,7 @@ function TurnDiffSummary({ diff, locale }: { diff: T3TurnDiff; locale: Locale })
   return (
     <div data-testid="t3-turn-diff" className={cx(INSET_CARD, "rounded-lg")}>
       <button type="button" disabled={!hasFiles} aria-expanded={hasFiles ? open : undefined} onClick={() => hasFiles && setOpen((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-1.5 text-left", hasFiles ? "cursor-pointer hover:bg-surface-hover/60" : "cursor-default", FOCUS_RING)}>
+        className={cx("flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-1.5 text-left max-sm:min-h-[44px] pointer-coarse:min-h-[44px]", hasFiles ? "cursor-pointer hover:bg-surface-hover/60" : "cursor-default", FOCUS_RING)}>
         <FileDiff size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="min-w-0 flex-1 truncate text-muted-foreground">{tr(locale, `本轮变更 ${diff.files_count} 个文件`, `${diff.files_count} files changed`)}</span>
         <DiffCounts add={diff.additions} del={diff.deletions} className="gap-1.5 font-medium" />
@@ -235,17 +295,42 @@ function TurnDiffSummary({ diff, locale }: { diff: T3TurnDiff; locale: Locale })
   );
 }
 
+function SystemEventRow({ message, locale }: { message: T3ProjectionMessage; locale: Locale }) {
+  const [open, setOpen] = useState(false);
+  const labelPair = message.kind ? SYSTEM_KIND_LABELS[message.kind] : SYSTEM_KIND_LABELS.system_trigger;
+  const firstLine = formatSystemSummary(message, locale);
+  const rawBody = message.text.trim();
+  const hasMore = rawBody.length > 0 && (rawBody !== (message.title || "").trim() || rawBody.includes("\n")) && rawBody !== firstLine;
+  const tsMs = parseIsoMs(message.created_at ?? message.updated_at);
+  return (
+    <article data-t3-role="system" data-t3-kind={message.kind ?? "system"} className={cx(INSET_CARD, "rounded-xl")}>
+      <button type="button" disabled={!hasMore} aria-expanded={hasMore ? open : undefined} onClick={() => hasMore && setOpen((v) => !v)}
+        className={cx("flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left max-sm:min-h-[44px] pointer-coarse:min-h-[44px]", hasMore ? "cursor-pointer hover:bg-surface-hover/60" : "cursor-default", FOCUS_RING)}>
+        {hasMore ? <Chevron open={open} size={12} /> : <span className="inline-block w-[12px] shrink-0" aria-hidden="true" />}
+        <Badge tone="neutral" size="sm" className="shrink-0">{tr(locale, labelPair[0], labelPair[1])}</Badge>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground">{firstLine}</span>
+        {tsMs !== null && <span className="tnum shrink-0 text-micro text-faint-foreground">{relativeTime(tsMs, locale)}</span>}
+      </button>
+      {open && hasMore && (
+        <div className="border-t border-surface-border px-3.5 py-2.5 text-caption text-muted-foreground">
+          <Markdown source={message.text} wide />
+        </div>
+      )}
+    </article>
+  );
+}
+
 function UserMessageBubble({ message, locale, sending = false }: { message: T3ProjectionMessage; locale: Locale; sending?: boolean }) {
   const isTall = message.text.length > 900 || message.text.split("\n").length > 14;
   const tsMs = parseIsoMs(message.created_at ?? message.updated_at);
   return (
     <article data-t3-role="user" data-t3-optimistic={sending ? "true" : undefined}
-      className={cx("group ml-auto flex max-w-[85%] flex-col items-end sm:max-w-[80%]", sending && "opacity-80")}>
-      <div className="w-full min-w-0 rounded-2xl border border-surface-border bg-surface px-3.5 py-2.5 shadow-hairline">
+      className={cx("group ml-auto flex max-w-[85%] flex-col items-end sm:max-w-[78%]", sending && "opacity-80")}>
+      <div className="w-fit max-w-full min-w-0 rounded-2xl border border-surface-border bg-inset px-3.5 py-2.5 shadow-hairline">
         {message.attachments && message.attachments.length > 0 && (
           <div className={cx("flex flex-wrap gap-1.5", message.text && "mb-2")}>
             {message.attachments.map((att, idx) => (
-              <span key={`${att.name}-${idx}`} className="inline-flex max-w-full items-center gap-1 rounded-md border border-surface-border bg-inset px-2 py-0.5 text-micro text-muted-foreground">
+              <span key={`${att.name}-${idx}`} className="inline-flex max-w-full items-center gap-1 rounded-md border border-surface-border bg-surface px-2 py-0.5 text-micro text-muted-foreground">
                 <Paperclip size={11} className="shrink-0" aria-hidden="true" /><span className="truncate">{att.name}</span>
               </span>
             ))}
@@ -260,7 +345,7 @@ function UserMessageBubble({ message, locale, sending = false }: { message: T3Pr
         {sending && <span>{tr(locale, "发送中…", "Sending…")}</span>}
         {tsMs !== null && <span className="tnum">{relativeTime(tsMs, locale)}</span>}
         {!sending && (
-          <span className="opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+          <span className={cx(COPY_TOUCH, "opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100")}>
             <CopyTextButton locale={locale} text={message.text} label={tr(locale, "复制", "Copy")} />
           </span>
         )}
@@ -279,36 +364,61 @@ function AssistantMessageBlock({ message, locale }: { message: T3ProjectionMessa
       </div>
       <div className="flex flex-wrap items-center gap-2 text-micro text-faint-foreground">
         {message.streaming && <Badge tone="info" dot live size="sm">{tr(locale, "输出中", "Streaming")}</Badge>}
-        <CopyTextButton locale={locale} text={message.text} label={tr(locale, "复制", "Copy")} />
+        <span className={COPY_TOUCH}><CopyTextButton locale={locale} text={message.text} label={tr(locale, "复制", "Copy")} /></span>
         {tsMs !== null && <span className="tnum">{relativeTime(tsMs, locale)}</span>}
       </div>
     </article>
   );
 }
 
-const groupByRun = <T extends { run_id?: string }>(items?: T[]) => {
-  const map = new Map<string, T[]>();
-  for (const item of items ?? []) {
-    const key = item.run_id ?? "__unscoped__";
-    const list = map.get(key);
-    if (list) list.push(item); else map.set(key, [item]);
+export function isOptimisticPending(
+  optimistic: T3OptimisticMessage,
+  messages: readonly T3ProjectionMessage[],
+): string | null {
+  const raw = typeof optimistic === "string" ? optimistic : optimistic?.text ?? "";
+  const text = normalizeMatchText(raw);
+  if (!text) return null;
+  const sentAtMs = typeof optimistic === "object" && optimistic !== null ? optimistic.sentAtMs : null;
+  const prefix = text.length > 200 ? text.slice(0, 200) : null;
+  const matched = messages.some((m) => {
+    if (m.role !== "user") return false;
+    const mt = normalizeMatchText(m.text);
+    return mt === text || (prefix !== null && mt.startsWith(prefix));
+  });
+  if (matched) return null;
+  if (sentAtMs !== null) {
+    const newerAssistant = messages.some((m) => {
+      if (m.role !== "assistant") return false;
+      const ms = parseIsoMs(m.created_at ?? m.updated_at);
+      return ms !== null && ms > sentAtMs;
+    });
+    if (newerAssistant) return null;
   }
-  return map;
-};
+  return raw.trim();
+}
 
-export function T3TimelineView({ projection, locale, optimisticMessage }: {
-  projection: T3ThreadProjection; locale: Locale; optimisticMessage?: string | null;
+export function T3TimelineView({ projection, locale, optimisticMessage, showMetaBar = true }: {
+  projection: T3ThreadProjection; locale: Locale; optimisticMessage?: T3OptimisticMessage; showMetaBar?: boolean;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [pinnedToBottom, setPinnedToBottom] = useState(true);
   const lastLen = projection.messages[projection.messages.length - 1]?.text.length ?? 0;
   const workCount = projection.work_items?.length ?? 0;
-  const isRunning = projection.status === "working" || projection.status === "running" || projection.messages.some((m) => m.streaming);
+  const t3State = useMemo(() => deriveT3StatusState(projection), [projection]);
+  const isRunning = t3State.kind === "working";
+  const pendingOptimistic = useMemo(
+    () => isOptimisticPending(optimisticMessage, projection.messages),
+    [optimisticMessage, projection.messages],
+  );
+  const entries = useMemo(
+    () => buildT3TimelineEntries(projection, isRunning),
+    [projection, isRunning],
+  );
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el && pinnedToBottom) el.scrollTop = el.scrollHeight;
-  }, [pinnedToBottom, projection.messages.length, lastLen, workCount, projection.plans?.length, projection.turn_diffs?.length, optimisticMessage, projection.live_activity]);
+  }, [pinnedToBottom, entries.length, lastLen, workCount, projection.plans?.length, projection.turn_diffs?.length, pendingOptimistic, projection.live_activity, isRunning]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -318,29 +428,21 @@ export function T3TimelineView({ projection, locale, optimisticMessage }: {
   };
   const jumpToLatest = () => { setPinnedToBottom(true); if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; };
 
-  const grouped = useMemo(() => {
-    const lastAssistantIdxByRun = new Map<string, number>();
-    projection.messages.forEach((m, i) => { if (m.role === "assistant" && m.run_id) lastAssistantIdxByRun.set(m.run_id, i); });
-    return {
-      workByRun: groupByRun(projection.work_items),
-      plansByRun: groupByRun(projection.plans),
-      diffByRun: new Map((projection.turn_diffs ?? []).map((d) => [d.run_id, d])),
-      lastAssistantIdxByRun,
-    };
-  }, [projection.messages, projection.plans, projection.turn_diffs, projection.work_items]);
-
-  const workByRun = new Map(grouped.workByRun);
-  const plansByRun = new Map(grouped.plansByRun);
-  const diffByRun = new Map(grouped.diffByRun);
-  const take = <T,>(map: Map<string, T>, id?: string) => {
-    const v = id ? map.get(id) : undefined;
-    if (id && v !== undefined) map.delete(id);
-    return v;
-  };
-  const activeRuns = new Set(projection.messages.filter((m) => m.streaming && m.run_id).map((m) => m.run_id as string));
   const workMeta = { liveActivity: projection.live_activity, startedAt: projection.active_run_started_at, locale };
-  const showOptimistic = Boolean(optimisticMessage?.trim()) && projection.messages[projection.messages.length - 1]?.text.trim() !== optimisticMessage?.trim();
-  const hasMeta = Boolean(projection.model || projection.branch || projection.interaction_mode || projection.runtime_mode || projection.status);
+  const lastEntry = entries[entries.length - 1];
+  const lastIsActive =
+    (lastEntry?.kind === "work_group" && lastEntry.active) ||
+    (lastEntry?.kind === "message" && Boolean(lastEntry.message.streaming));
+  const fallbackLiveLabel =
+    projection.live_activity ||
+    (t3State.subagents > 0
+      ? tr(locale, `${t3State.subagents} 个子代理运行中`, `${t3State.subagents} subagents running`)
+      : t3State.backgroundTasks > 0
+        ? tr(locale, `等待 ${t3State.backgroundTasks} 个后台任务`, `Waiting on ${t3State.backgroundTasks} background task(s)`)
+        : tr(locale, "正在思考…", "Working…"));
+  const modeChips = [localizeT3Mode(projection.interaction_mode, locale), localizeT3Mode(projection.runtime_mode, locale)].filter(Boolean) as string[];
+  const statusLabel = localizeT3Status(projection.status, locale);
+  const hasMeta = showMetaBar && Boolean(projection.model || projection.branch || modeChips.length > 0 || statusLabel);
 
   return (
     <div className="relative h-full min-h-0 w-full bg-background">
@@ -355,38 +457,32 @@ export function T3TimelineView({ projection, locale, optimisticMessage }: {
             <div className="flex flex-wrap items-center gap-1.5 text-micro text-muted-foreground">
               {projection.model && <span className={cx(META_CHIP, "font-mono text-foreground")}>{projection.model}</span>}
               {projection.branch && <span className={cx(META_CHIP, "inline-flex items-center gap-1 font-mono")}><GitBranch size={11} aria-hidden="true" /><span>{projection.branch}</span></span>}
-              {[projection.interaction_mode, projection.runtime_mode].filter(Boolean).map((m) => <span key={m} className={META_CHIP}>{m}</span>)}
-              {projection.status && <span className="px-1 text-muted-foreground">{projection.status}</span>}
+              {modeChips.map((m) => <span key={m} className={META_CHIP}>{m}</span>)}
+              {statusLabel && <span className="px-1 text-muted-foreground">{statusLabel}</span>}
             </div>
           )}
           {projection.error && <div className="rounded-xl border border-destructive/35 bg-fail-tint/60 px-3.5 py-2.5 text-caption text-destructive">{projection.error}</div>}
-          {projection.messages.length === 0 && !showOptimistic && workCount === 0 && !projection.live_activity ? (
+          {entries.length === 0 && !pendingOptimistic && !isRunning ? (
             <p className="py-12 text-center text-caption text-muted-foreground">{tr(locale, "暂无对话记录，可在下方直接发送指令。", "No messages yet. Send a message below.")}</p>
           ) : (
-            projection.messages.map((m, idx) => {
-              const key = m.id ?? `${m.role}-${idx}`;
-              if (m.role === "user") return <UserMessageBubble key={key} message={m} locale={locale} />;
-              if (m.role === "system") return <article key={key} data-t3-role="system" className="rounded-xl border border-surface-border bg-inset/70 px-3.5 py-2 text-caption text-muted-foreground"><Markdown source={m.text} wide /></article>;
-              const runId = m.run_id;
-              const runWork = take(workByRun, runId);
-              const isLast = Boolean(runId && grouped.lastAssistantIdxByRun.get(runId) === idx);
-              const runPlans = isLast ? take(plansByRun, runId) : undefined;
-              const runDiff = isLast ? take(diffByRun, runId) : undefined;
-              return (
-                <div key={key} className="min-w-0 space-y-2.5">
-                  {runWork && runWork.length > 0 && <WorkLogGroup items={runWork} active={Boolean(m.streaming || (runId && activeRuns.has(runId)))} {...workMeta} />}
-                  <AssistantMessageBlock message={m} locale={locale} />
-                  {runPlans?.map((plan) => <PlanCard key={plan.id} plan={plan} locale={locale} />)}
-                  {runDiff && <TurnDiffSummary diff={runDiff} locale={locale} />}
-                </div>
-              );
+            entries.map((entry) => {
+              if (entry.kind === "message") {
+                const m = entry.message;
+                if (m.role === "user") return <UserMessageBubble key={entry.key} message={m} locale={locale} />;
+                if (m.role === "system") return <SystemEventRow key={entry.key} message={m} locale={locale} />;
+                return <AssistantMessageBlock key={entry.key} message={m} locale={locale} />;
+              }
+              if (entry.kind === "work_group") {
+                return <WorkLogGroup key={entry.key} items={entry.items} active={entry.active} {...workMeta} />;
+              }
+              if (entry.kind === "plan") {
+                return <PlanCard key={entry.key} plan={entry.plan} locale={locale} />;
+              }
+              return <TurnDiffSummary key={entry.key} diff={entry.diff} locale={locale} />;
             })
           )}
-          {Array.from(workByRun, ([id, items]) => <WorkLogGroup key={`tail-work-${id}`} items={items} active={isRunning} {...workMeta} />)}
-          {Array.from(plansByRun.values()).flat().map((plan) => <PlanCard key={`tail-plan-${plan.id}`} plan={plan} locale={locale} />)}
-          {Array.from(diffByRun.values(), (diff) => <TurnDiffSummary key={`tail-diff-${diff.run_id}`} diff={diff} locale={locale} />)}
-          {isRunning && grouped.workByRun.size === 0 && projection.live_activity && <WorkLogGroup items={[]} active {...workMeta} />}
-          {showOptimistic && optimisticMessage && <UserMessageBubble message={{ role: "user", text: optimisticMessage }} locale={locale} sending />}
+          {pendingOptimistic && <UserMessageBubble message={{ role: "user", text: pendingOptimistic }} locale={locale} sending />}
+          {isRunning && !lastIsActive && <WorkLogGroup items={[]} active {...workMeta} liveActivity={fallbackLiveLabel} />}
         </div>
       </div>
       {!pinnedToBottom && <JumpToLatestButton onClick={jumpToLatest} icon={<ArrowDown size={12} aria-hidden="true" />} label={tr(locale, "回到底部", "Scroll to end")} />}
