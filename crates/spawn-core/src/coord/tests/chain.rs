@@ -282,6 +282,7 @@ fn make_contract(
             through_event: 42,
         },
         split_from: None,
+        intent: None,
     }
 }
 

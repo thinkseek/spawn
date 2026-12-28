@@ -95,6 +95,7 @@ fn mk_contract(
             through_event: 1,
         },
         split_from: None,
+        intent: None,
     }
 }
 

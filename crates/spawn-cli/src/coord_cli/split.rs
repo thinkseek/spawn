@@ -321,6 +321,7 @@ fn stage_split_children(
                 parent_budget: validated.parent_budget,
                 allocated_budget: child.budget,
             }),
+            intent: None,
         };
         let mut kept = keep_checked(cas, &provisional, &folded, child.protected.as_ref())
             .map_err(Refusal::message)?;

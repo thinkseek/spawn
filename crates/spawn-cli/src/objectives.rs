@@ -1654,6 +1654,7 @@ fn assign_contracted_objective(
         acceptance: spec.acceptance.clone(),
         context: context.clone(),
         split_from: None,
+        intent: None,
     };
     spawn_postgres::credential_free("contract", &build(1)).map_err(|e| e.to_string())?;
     let kept = match &cas {
