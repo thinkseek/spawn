@@ -1220,18 +1220,24 @@ for (const vp of [VIEWPORTS.mobile, VIEWPORTS.tablet]) {
         assert.equal(approveDisabled, true, "approve button must stay disabled after verdict.ok");
 
         // 4. Settings subnav scrolls active tab fully into view on narrow mobile viewports (no right-edge clip)
-        await setHash(page, "#/scorecard");
-        await page.waitForText("系统交付综合分");
-        const tabVisible = await page.evaluate(() => {
-          const a = document.querySelector('nav a[aria-current="page"]');
-          const n = a?.closest("nav");
-          if (!a || !n) return false;
-          const ar = a.getBoundingClientRect();
-          const nr = n.getBoundingClientRect();
-          return ar.left >= nr.left - 1 && ar.right <= nr.right + 1;
-        });
-        assert.equal(tabVisible, true, `J-UI-14 active scorecard subnav tab must stay unclipped on ${vp.name}`);
-        await assertNoOverflow(page, `J-UI-14 scorecard ${vp.name}`);
+        for (const [hash, anchor, label] of [
+          ["#/scorecard", "系统交付综合分", "scorecard"],
+          ["#/grading", "模型评估与路由", "grading"],
+          ["#/hardware", "硬件监控", "hardware"],
+        ]) {
+          await setHash(page, hash);
+          await page.waitForText(anchor);
+          const tabVisible = await page.evaluate(() => {
+            const a = document.querySelector('nav a[aria-current="page"]');
+            const n = a?.closest("nav");
+            if (!a || !n) return false;
+            const ar = a.getBoundingClientRect();
+            const nr = n.getBoundingClientRect();
+            return ar.left >= nr.left - 1 && ar.right <= nr.right + 1;
+          });
+          assert.equal(tabVisible, true, `J-UI-14 active ${label} subnav tab must stay unclipped on ${vp.name}`);
+          await assertNoOverflow(page, `J-UI-14 ${label} ${vp.name}`);
+        }
         assert.deepEqual(page.errors, [], `J-UI-14 console errors on ${vp.name}`);
       });
     });

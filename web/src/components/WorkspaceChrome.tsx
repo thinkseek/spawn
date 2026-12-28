@@ -22,12 +22,20 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
 
   useEffect(() => {
     const nav = navRef.current;
-    const active = activeRef.current;
-    if (!nav || !active || nav.scrollWidth <= nav.clientWidth) return;
-    const nr = nav.getBoundingClientRect();
-    const er = active.getBoundingClientRect();
-    if (er.right > nr.right) nav.scrollLeft += Math.ceil(er.right - nr.right);
-    else if (er.left < nr.left) nav.scrollLeft -= Math.ceil(nr.left - er.left);
+    if (!nav) return;
+    const syncScroll = () => {
+      const active = activeRef.current;
+      if (!active || nav.scrollWidth <= nav.clientWidth) return;
+      const nr = nav.getBoundingClientRect();
+      const er = active.getBoundingClientRect();
+      if (er.right > nr.right) nav.scrollLeft += Math.ceil(er.right - nr.right);
+      else if (er.left < nr.left) nav.scrollLeft -= Math.ceil(nr.left - er.left);
+    };
+    syncScroll();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncScroll);
+    ro.observe(nav);
+    return () => ro.disconnect();
   }, [p.label, activeId]);
 
   return (
