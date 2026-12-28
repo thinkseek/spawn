@@ -1348,3 +1348,160 @@ fn adaptive_gate_tmpfs_mb_scales_small_repos_and_preserves_large_headroom() {
         );
     }
 }
+
+fn complete_gate_job(
+    ledger: &Ledger,
+    results: &std::path::Path,
+    node: &str,
+    seed: u8,
+    exit: Option<i64>,
+    verdict: Option<&str>,
+) -> (String, String) {
+    let node = ledger.enroll(node, seed, &json!({"pg": "16"}));
+    let job = enqueue(&ledger.store, &gate_job(JUDGING)).unwrap();
+    let epoch = ledger
+        .beat(&node)
+        .into_iter()
+        .find(|(id, _)| *id == job)
+        .expect("grant")
+        .1;
+    let (m, log) = meta(
+        &job,
+        epoch,
+        exit,
+        verdict,
+        "| out\n",
+        "err\n",
+        Some(&job_inputs()),
+    );
+    ledger.complete(results, &node, &m, &log);
+    let db_node: Option<String> = ledger
+        .admin()
+        .query_one(
+            "select node_id from spawn_remote_jobs where job_id = $1",
+            &[&job],
+        )
+        .unwrap()
+        .get(0);
+    (job, db_node.expect("node id"))
+}
+
+fn primary_for(results: &std::path::Path, dir: &Scratch) -> Primary {
+    Primary::new(
+        PrimarySettings {
+            fallback: Fallback::RemoteRequired,
+            believe_reject: true,
+            spool: Spool::Shared {
+                artifacts: dir.0.join("artifacts"),
+                results: results.to_path_buf(),
+            },
+            cargo_home: dir.0.join("cargo"),
+            queue_wait: Duration::from_secs(1),
+            every: Duration::from_millis(5),
+            limit: Duration::from_secs(5),
+        },
+        dir.0.join("work"),
+    )
+}
+
+#[test]
+fn remote_settlement_not_applied_is_never_believed() {
+    {
+        let ledger = Ledger::new("remote_settle_valid_unapplied");
+        let results = Scratch::new("settle-valid-results");
+        let (job, node_id) = complete_gate_job(
+            &ledger,
+            &results.0,
+            "n1",
+            1,
+            Some(0),
+            Some(&verdict("accepted")),
+        );
+        ledger
+            .admin()
+            .execute(
+                "update spawn_remote_jobs set excluded_nodes = array[$2] where job_id = $1",
+                &[&job, &node_id],
+            )
+            .unwrap();
+        let dir = Scratch::new("settle-valid-primary");
+        let primary = primary_for(&results.0, &dir);
+        let outcome = primary.follow(&ledger.store, "task 7", &job, &job_inputs(), false, &|| {
+            false
+        });
+        assert!(
+            matches!(outcome, PrimaryOutcome::Local { ref why, .. } if why.contains("not believed")),
+            "{outcome:?}"
+        );
+        assert!(!matches!(outcome, PrimaryOutcome::Believed(_)));
+    }
+    {
+        let ledger = Ledger::new("remote_settle_fault_not_applied");
+        let results = Scratch::new("settle-fault-results");
+        let fault = json!({
+            "v": 1, "host_fault": true, "scenario": "056.sh", "on": "base",
+            "runs": "2", "reason": "056.sh exited 2 on the base",
+            "base": BASE, "candidate": CANDIDATE,
+        })
+        .to_string();
+        let (job, node_id) = complete_gate_job(&ledger, &results.0, "n1", 2, Some(6), Some(&fault));
+        ledger
+            .admin()
+            .execute(
+                "update spawn_remote_jobs set excluded_nodes = array[$2] where job_id = $1",
+                &[&job, &node_id],
+            )
+            .unwrap();
+        let dir = Scratch::new("settle-fault-primary");
+        let primary = primary_for(&results.0, &dir);
+        let outcome = primary.follow(&ledger.store, "task 7", &job, &job_inputs(), false, &|| {
+            false
+        });
+        assert!(
+            matches!(outcome, PrimaryOutcome::Local { ref why, .. } if why.contains("not believed")),
+            "{outcome:?}"
+        );
+        assert!(!matches!(outcome, PrimaryOutcome::Unjudged(_)));
+    }
+    let err = settlement_refusal(&Err("db down".to_string())).unwrap();
+    assert!(err.contains("db down"), "{err}");
+    assert!(settlement_refusal(&Ok(Settlement::Valid { applied: true })).is_none());
+    assert!(settlement_refusal(&Ok(Settlement::Valid { applied: false })).is_some());
+    assert!(settlement_refusal(&Ok(Settlement::Fault(FaultOutcome::NotApplied))).is_some());
+}
+
+#[test]
+fn chunked_body_and_remote_wait_bounds_reject_overflow() {
+    assert!(decode_chunked_body(b"ffffffffffffffff\r\n").is_err());
+    assert!(decode_chunked_body(b"ffffffffffffffff\r\nx").is_err());
+    assert!(decode_chunked_body(b"2\r\nhiXX").is_err());
+    assert_eq!(decode_chunked_body(b"2\r\nhi\r\n0\r\n").unwrap(), b"hi");
+    assert_eq!(
+        decode_chunked_body(b"2\r\nhi\r\n").unwrap_err(),
+        "unterminated chunked body"
+    );
+    let huge = u64::MAX.to_string();
+    assert_eq!(
+        queue_wait_or(Some(&huge), Duration::from_secs(30)),
+        Duration::from_secs(MAX_QUEUE_WAIT_SECS)
+    );
+    let settings = primary_settings(|name| match name {
+        "SPAWN_GATE_REMOTE" => Some("node-required".into()),
+        "SPAWN_NODE_ARTIFACTS" => Some("/a".into()),
+        "SPAWN_NODE_RESULTS" => Some("/r".into()),
+        "CARGO_HOME" => Some("/c".into()),
+        "SPAWN_REMOTE_QUEUE_WAIT_SECS" => Some(huge.clone()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        settings.queue_wait,
+        Duration::from_secs(MAX_QUEUE_WAIT_SECS)
+    );
+    let now = Instant::now();
+    assert!(super::super::deadline_after(now, Duration::MAX) >= now);
+    assert!(
+        super::super::deadline_after(now, Duration::from_secs(10)) >= now + Duration::from_secs(10)
+    );
+}

@@ -17,6 +17,8 @@ use crate::dispatch::Facts;
 
 pub(crate) const FOLLOW_UPS: &str = ".spawn/follow-ups";
 const REQUEST_LIMIT: u64 = 64 * 1024;
+const MAX_FILES_PER_AGENT: usize = 64;
+const MAX_BYTES_PER_AGENT: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ownership {
@@ -77,6 +79,14 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
         };
         names.retain(|n| !n.starts_with(b".") && n.ends_with(b".json"));
         names.sort();
+        if names.len() > MAX_FILES_PER_AGENT {
+            lines.push(format!(
+                "follow-up: {}: {} request file(s) over the per-agent limit of {MAX_FILES_PER_AGENT}; the rest stay for a later pass",
+                log_safe(agent),
+                names.len() - MAX_FILES_PER_AGENT
+            ));
+            names.truncate(MAX_FILES_PER_AGENT);
+        }
         if !names.is_empty() {
             pending.push(PendingPane {
                 agent,
@@ -116,12 +126,21 @@ pub(crate) fn collect(store: &PostgresStore, rows: &[Facts], mounts: &Mounts) ->
             }
         };
         let count = open_count.get(session.as_str()).copied().unwrap_or(0);
+        let mut budget = MAX_BYTES_PER_AGENT;
         for name_bytes in pane.names {
             let Ok(name) = String::from_utf8(name_bytes) else {
                 continue;
             };
             let path = TreePath::from(format!("{FOLLOW_UPS}/{name}").as_str());
-            let outcome = settle_one(store, &pane.workspace, &path, count, &session, &open);
+            let outcome = settle_one(
+                store,
+                &pane.workspace,
+                &path,
+                count,
+                &session,
+                &open,
+                &mut budget,
+            );
             lines.push(report_outcome(
                 &pane.workspace,
                 &path,
@@ -277,13 +296,29 @@ fn settle_one(
     open_count: usize,
     session: &SessionId,
     open: &[OpenFollowUp],
+    budget: &mut u64,
 ) -> FileOutcome {
-    let bytes = match agent_files::read_regular(workspace, path, REQUEST_LIMIT) {
-        Ok(Some((bytes, _, false))) => bytes,
-        Ok(Some((_, _, true))) => {
-            return FileOutcome::Refused(format!(
-                "request entry is larger than {REQUEST_LIMIT} bytes"
-            ));
+    if *budget == 0 {
+        return FileOutcome::Retained(format!(
+            "the agent's request files exceed {MAX_BYTES_PER_AGENT} bytes; kept for a later pass"
+        ));
+    }
+    let bytes = match agent_files::read_regular(workspace, path, REQUEST_LIMIT.min(*budget)) {
+        Ok(Some((bytes, meta, more))) => {
+            let len = meta.len();
+            if len > REQUEST_LIMIT {
+                return FileOutcome::Refused(format!(
+                    "request entry is larger than {REQUEST_LIMIT} bytes"
+                ));
+            }
+            if more || len > *budget {
+                *budget = 0;
+                return FileOutcome::Retained(format!(
+                    "the agent's request files exceed {MAX_BYTES_PER_AGENT} bytes; kept for a later pass"
+                ));
+            }
+            *budget -= len;
+            bytes
         }
         Ok(None) => {
             return FileOutcome::Gone("the request entry vanished before it was read".to_owned());
@@ -922,3 +957,7 @@ mod tests {
         assert!(text.contains("step [redacted] rotate") && !text.contains("Qa441StepSecret0002"));
     }
 }
+
+#[cfg(test)]
+#[path = "follow_up_files_tests.rs"]
+mod hardening_tests;

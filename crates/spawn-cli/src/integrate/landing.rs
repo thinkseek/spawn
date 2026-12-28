@@ -1218,13 +1218,9 @@ fn remove_git_index_path(
     if entry_line.trim_start().starts_with("040000 ") {
         nested = git_in(
             mirror_path,
-            &["ls-tree", "-r", "--name-only", tree, "--", path],
+            &["ls-tree", "-r", "-z", "--name-only", tree, "--", path],
         )?;
-        let names: Vec<&str> = nested
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let names: Vec<&str> = nested.split('\0').filter(|s| !s.is_empty()).collect();
         if names.is_empty() {
             return Ok(());
         }
