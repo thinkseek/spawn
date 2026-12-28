@@ -811,6 +811,18 @@ test("deriveAgentPresence and deriveNodeGuardians catch 429 API errors, CLI moda
   assert.equal(api429.kind, "attention");
   assert.equal(api429.verb, "API 故障");
 
+  const quotaProse = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "n252/t1g",
+      role: "guardian",
+      screenPreview: ["Issue #1429 documents the upstream account quota usage limit."],
+    },
+    "zh",
+  );
+  assert.equal(quotaProse.kind, "idle");
+
   const codexModal = deriveAgentPresence(
     {
       guardianStatus: "idle",
