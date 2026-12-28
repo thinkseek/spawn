@@ -5770,13 +5770,6 @@ fn recovery_commands_for_snapshot(snap: &spawn_postgres::SnapshotRow) -> Vec<Val
     let branch = shell_token(&format!("recover/{short_id}"));
     [
         (
-            "inspect_source",
-            "Inspect mission source",
-            "Read-only inspection of the mission source and mirror state.",
-            format!("spawn source show {proj} --json"),
-            "read_only",
-        ),
-        (
             "verify_store",
             "Verify D6 workspace store",
             "Verify D6 CAS store, ref ledger, and .gc-fence via bundle roundtrip (run 'spawn storage reconcile --json' after PG restore; 'spawn storage gc --json' for CAS GC).",

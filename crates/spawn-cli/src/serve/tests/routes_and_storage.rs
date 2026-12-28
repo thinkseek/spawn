@@ -107,7 +107,7 @@ fn episodes_storage_classification_shell_escape_and_unconfigured_db() {
         created_at_ms: 1000,
     };
     let cmds = super::recovery_commands_for_snapshot(&snap);
-    assert_eq!(cmds.len(), 4);
+    assert_eq!(cmds.len(), 3);
     assert!(cmds[0]["command"].as_str().unwrap().contains("'proj'\"'\"'; rm -rf / #'"));
 
     super::with_reader_url("", || {

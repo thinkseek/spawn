@@ -1063,22 +1063,8 @@ impl WorkspaceSettings {
     }
 }
 
-pub(crate) const AUTH_CONFIG_ENV: &str = "SPAWN_AUTH_CONFIG";
-pub(crate) const AUTH_PROFILES_DIR_ENV: &str = "SPAWN_AUTH_PROFILES_DIR";
-
 fn non_empty_env(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     env(name).filter(|v| !v.trim().is_empty())
-}
-
-fn default_auth_config_path_with(env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
-    first_env_path(
-        env,
-        &[
-            ("XDG_CONFIG_HOME", "spawn/auth.toml"),
-            ("HOME", ".config/spawn/auth.toml"),
-        ],
-    )
-    .unwrap_or_else(|| PathBuf::from(".spawn/auth.toml"))
 }
 
 pub(crate) fn hardware_telemetry_cache_path() -> PathBuf {
@@ -1099,80 +1085,6 @@ fn hardware_telemetry_cache_path_with(env: &dyn Fn(&str) -> Option<String>) -> P
     .unwrap_or_else(|| PathBuf::from(".spawn/hardware-telemetry-history.json"))
 }
 
-pub(crate) fn auth_config_write_path_with(
-    explicit: Option<&Path>,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> PathBuf {
-    explicit
-        .map(Path::to_path_buf)
-        .or_else(|| non_empty_env(env, AUTH_CONFIG_ENV).map(PathBuf::from))
-        .unwrap_or_else(|| default_auth_config_path_with(env))
-}
-
-pub(crate) fn auth_config_read_path_with(
-    explicit: Option<&Path>,
-    env: &dyn Fn(&str) -> Option<String>,
-    exists: &dyn Fn(&Path) -> bool,
-) -> PathBuf {
-    if let Some(p) = explicit
-        .map(Path::to_path_buf)
-        .or_else(|| non_empty_env(env, AUTH_CONFIG_ENV).map(PathBuf::from))
-    {
-        return p;
-    }
-    let default_auth = default_auth_config_path_with(env);
-    if exists(&default_auth) {
-        return default_auth;
-    }
-    let spawn_toml = first_env_path(
-        env,
-        &[
-            ("XDG_CONFIG_HOME", "spawn/spawn.toml"),
-            ("HOME", ".config/spawn/spawn.toml"),
-        ],
-    );
-    for candidate in [
-        non_empty_env(env, "SPAWN_CONFIG").map(PathBuf::from),
-        spawn_toml,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if exists(&candidate) {
-            return candidate;
-        }
-    }
-    default_auth
-}
-
-pub(crate) fn auth_profiles_root_dir_with(
-    env: &dyn Fn(&str) -> Option<String>,
-) -> Result<PathBuf, String> {
-    first_env_path(
-        env,
-        &[
-            (AUTH_PROFILES_DIR_ENV, ""),
-            ("XDG_STATE_HOME", "spawn/auth-profiles"),
-            ("XDG_DATA_HOME", "spawn/auth-profiles"),
-            ("HOME", ".local/state/spawn/auth-profiles"),
-        ],
-    )
-    .ok_or_else(|| {
-        "cannot resolve isolated auth profiles directory: set SPAWN_AUTH_PROFILES_DIR, \
-         XDG_STATE_HOME, XDG_DATA_HOME, or HOME (shared temp fallback is refused)"
-            .to_string()
-    })
-}
-
-pub(crate) fn auth_config_write_path(explicit: Option<&Path>) -> PathBuf {
-    auth_config_write_path_with(explicit, &|n| env_value(n))
-}
-pub(crate) fn auth_config_read_path(explicit: Option<&Path>) -> PathBuf {
-    auth_config_read_path_with(explicit, &|n| env_value(n), &Path::exists)
-}
-pub(crate) fn auth_profiles_root_dir() -> Result<PathBuf, String> {
-    auth_profiles_root_dir_with(&|n| env_value(n))
-}
 pub(crate) fn checkpoint_cas_dir() -> Option<PathBuf> {
     env_value("SPAWN_CAS_DIR").map(PathBuf::from)
 }
@@ -1564,37 +1476,6 @@ mod tests {
 
     #[test]
     fn path_precedence_matrix() {
-        let full = make_env(&[
-            (AUTH_CONFIG_ENV, "/srv/auth.toml"),
-            ("HOME", "/home/u"),
-            (AUTH_PROFILES_DIR_ENV, "/var/lib/spawn/auth-profiles"),
-        ]);
-        assert_eq!(
-            auth_config_write_path_with(Some(Path::new("/etc/a.toml")), &full),
-            PathBuf::from("/etc/a.toml")
-        );
-        assert_eq!(
-            auth_config_write_path_with(None, &full),
-            PathBuf::from("/srv/auth.toml")
-        );
-        assert_eq!(
-            auth_profiles_root_dir_with(&full).unwrap(),
-            PathBuf::from("/var/lib/spawn/auth-profiles")
-        );
-        assert!(
-            auth_profiles_root_dir_with(&make_env(&[]))
-                .unwrap_err()
-                .contains("refused")
-        );
-        let home_cfg = make_env(&[
-            ("HOME", "/home/u"),
-            ("SPAWN_CONFIG", "/etc/spawn/spawn.toml"),
-        ]);
-        assert_eq!(
-            auth_config_read_path_with(None, &home_cfg, &|p| p
-                == Path::new("/etc/spawn/spawn.toml")),
-            PathBuf::from("/etc/spawn/spawn.toml")
-        );
         assert_eq!(
             FeatureCoverageSource::resolve_with(
                 make_env(&[("SPAWN_FEATURE_COVERAGE_SNAPSHOT", "/var/cov.json")]),
