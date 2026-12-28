@@ -1650,7 +1650,10 @@ fn guardian_roster_status(
 
 #[path = "guardian_jev.rs"]
 mod guardian_jev;
-use guardian_jev::{GuardianJevBlocked, guardian_jev_blocked_map, lookup_guardian_jev_blocked};
+use guardian_jev::{
+    GuardianJevBlocked, guardian_jev_blocked_map, is_excluded_guardian_lifecycle,
+    lookup_guardian_jev_blocked,
+};
 
 fn surface_live_guardians_in_roster(
     agents: &mut Value,
@@ -1665,17 +1668,16 @@ fn surface_live_guardians_in_roster(
     for (node_name, pane) in guardian_panes {
         let beat_g = beat_by_node.get(node_name);
         let terminal = pane_full_address(node_name, pane);
-        let agent_id = pane
+        let agent_id = format!("agent_guardian_{node_name}");
+        let session_id = format!("session_guardian_{node_name}");
+        let rep_agent = pane
             .labels
             .get("spawn_agent_id")
             .filter(|s| !s.is_empty())
-            .cloned()
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "agent_id")))
-            .unwrap_or_else(|| format!("agent_guardian_{node_name}"));
-        let session_id = pane_session_id(pane)
-            .map(str::to_string)
-            .or_else(|| beat_g.and_then(|g| str_opt(g, "session_id")))
-            .unwrap_or_else(|| format!("session_guardian_{node_name}"));
+            .map(String::as_str)
+            .or_else(|| beat_g.and_then(|g| text(g, "agent_id")));
+        let rep_session =
+            pane_session_id(pane).or_else(|| beat_g.and_then(|g| text(g, "session_id")));
         let updated_at_ms = beat_g
             .and_then(|g| int(g, "updated_at_ms"))
             .or_else(|| node_beat_ms.get(node_name).copied());
@@ -1683,8 +1685,8 @@ fn surface_live_guardians_in_roster(
             node_name,
             beat_g,
             None,
-            Some(&session_id),
-            Some(&agent_id),
+            rep_session,
+            rep_agent,
             updated_at_ms,
             jev_blocked,
         )
@@ -1697,16 +1699,19 @@ fn surface_live_guardians_in_roster(
         });
         let (engine, model, fallback, fallback_reason) = guardian_runtime_meta(Some(pane), beat_g);
         let preview = pane_screen_preview(pane);
-
         let row = if let Some(existing) = rows.iter_mut().find(|r| {
-            text(r, "session_id") == Some(session_id.as_str())
-                || text(r, "agent_id") == Some(agent_id.as_str())
-                || text(r, "terminal") == Some(terminal.as_str())
+            text(r, "node").is_none_or(|n| n == node_name)
+                && (text(r, "session_id") == Some(session_id.as_str())
+                    || text(r, "agent_id") == Some(agent_id.as_str())
+                    || text(r, "terminal") == Some(terminal.as_str()))
         }) {
-            if matches!(
-                text(&existing["status"], "kind"),
-                None | Some("ended" | "unreachable")
-            ) || (blocked_reason.is_some() && text(&existing["status"], "kind") == Some("idle"))
+            let ek = text(&existing["status"], "kind");
+            let stale_jev = is_excluded_guardian_lifecycle(beat_g)
+                && ek == Some("needs_owner")
+                && text(&existing["status"]["ask"], "what") == Some("blocked");
+            if matches!(ek, None | Some("ended" | "unreachable"))
+                || (blocked_reason.is_some() && ek == Some("idle"))
+                || stale_jev
             {
                 existing["status"] = status;
             }
@@ -1714,17 +1719,13 @@ fn surface_live_guardians_in_roster(
         } else {
             let working = text(&status, "kind") == Some("working");
             rows.push(json!({
-                "session_id": session_id,
-                "agent_id": agent_id,
-                "engine": Value::Null, "model": Value::Null, "fallback_reason": Value::Null, "current_activity": Value::Null, "screen_preview": Value::Null,
-                "label": format!("guardian · {node_name}"),
-                "status": status,
+                "session_id": session_id, "agent_id": agent_id,
+                "engine": Value::Null, "model": Value::Null, "fallback_reason": Value::Null,
+                "current_activity": Value::Null, "screen_preview": Value::Null,
+                "label": format!("guardian · {node_name}"), "status": status,
                 "activity": {
-                    "current_tool": Value::Null,
-                    "current_tool_summary": activity,
-                    "jobs": [],
-                    "last_event_at_ms": updated_at_ms,
-                    "turn_open": working,
+                    "current_tool": Value::Null, "current_tool_summary": activity,
+                    "jobs": [], "last_event_at_ms": updated_at_ms, "turn_open": working,
                 },
             }));
             rows.last_mut().expect("just pushed")
@@ -1735,14 +1736,14 @@ fn surface_live_guardians_in_roster(
         row["watched"] = json!(true);
         row["terminal"] = json!(terminal);
         row["fallback"] = json!(fallback);
-        if let Some(ref m) = model {
-            row["model"] = json!(m);
-        }
-        if let Some(ref fr) = fallback_reason {
-            row["fallback_reason"] = json!(fr);
-        }
-        if let Some(ref act) = activity {
-            row["current_activity"] = json!(act);
+        for (k, v) in [
+            ("model", &model),
+            ("fallback_reason", &fallback_reason),
+            ("current_activity", &activity),
+        ] {
+            if let Some(s) = v {
+                row[k] = json!(s);
+            }
         }
         if let Some(ref lines) = preview {
             row["screen_preview"] = json!(lines);
@@ -1930,6 +1931,16 @@ pub(in crate::serve) fn project_node_guardians(
                 if merged["last_error"].is_null() {
                     merged["last_error"] = json!(blocked.reason);
                 }
+            }
+            let (canonical_session, canonical_agent) = (
+                format!("session_guardian_{name}"),
+                format!("agent_guardian_{name}"),
+            );
+            if text(&merged, "session_id").is_some_and(|s| s != canonical_session) {
+                merged["session_id"] = json!(canonical_session);
+            }
+            if text(&merged, "agent_id").is_some_and(|s| s != canonical_agent) {
+                merged["agent_id"] = json!(canonical_agent);
             }
             node["guardian"] = merged;
         }

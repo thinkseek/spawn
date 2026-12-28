@@ -23,6 +23,24 @@ impl GuardianJevBlocked {
     }
 }
 
+pub(super) fn is_excluded_guardian_lifecycle(beat_g: Option<&Value>) -> bool {
+    beat_g.is_some_and(|g| {
+        g["enabled"] == false
+            || matches!(
+                text(g, "state"),
+                Some(
+                    "working"
+                        | "degraded"
+                        | "restarting"
+                        | "offline"
+                        | "standby"
+                        | "disabled"
+                        | "stopped"
+                )
+            )
+    })
+}
+
 pub(super) fn lookup_guardian_jev_blocked<'a>(
     node_name: &str,
     beat_g: Option<&Value>,
@@ -32,12 +50,9 @@ pub(super) fn lookup_guardian_jev_blocked<'a>(
     updated_at_ms: Option<i64>,
     jev_blocked: &'a BTreeMap<String, GuardianJevBlocked>,
 ) -> Option<&'a GuardianJevBlocked> {
-    if beat_g.is_some_and(|g| g["enabled"] == false) {
-        return None;
-    }
-    let excluded = |s: Option<&str>| {
-        matches!(
-            s,
+    if is_excluded_guardian_lifecycle(beat_g)
+        || matches!(
+            merged_state,
             Some(
                 "working"
                     | "degraded"
@@ -48,8 +63,7 @@ pub(super) fn lookup_guardian_jev_blocked<'a>(
                     | "stopped"
             )
         )
-    };
-    if excluded(beat_g.and_then(|g| text(g, "state"))) || excluded(merged_state) {
+    {
         return None;
     }
     let canonical_session = format!("session_guardian_{node_name}");
