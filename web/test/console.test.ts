@@ -1448,9 +1448,13 @@ test("T3 timeline ordering, synthetic system events, live work split, optimistic
       { id: "a2", run_id: "r:ordinal:2", role: "assistant", text: "Interim reply", created_at: "2026-12-28T06:59:25Z" },
       { id: "u1", run_id: "r:ordinal:1", role: "user", text: "First human prompt", created_at: "2026-12-28T06:53:12Z" },
       { id: "n2", run_id: "r:ordinal:2", role: "system", kind: "delegated_completion", title: "Worker done", text: "Huge dump\nline 2", created_at: "2026-12-28T06:59:03Z" },
+      { id: "message:pr-watch:060abf2f-5644-4803-a112-d586e54a537b", run_id: "r:ordinal:2", role: "system", kind: "notification", title: "PR watch", text: "PR updated", created_at: "2026-12-28T06:59:04Z" },
+      { id: "message:thread:mcp%3Alaunch%3Aabc:ordinal:9:f1d7", run_id: "r:ordinal:2", role: "system", kind: "delegated_completion", title: "Delegated task node:delegated-task:command%3Amcp%3A182e%3Averify (Tier A Vote (", text: "Delegated task node:delegated-task:command%3Amcp%3A182e%3Averify (Tier A Vote (Seed Dev) for PR #1828 (#1644 nested checkout)) in child thread thread:x [completed]:\nOK", created_at: "2026-12-28T06:59:05Z" },
     ],
     work_items: [
       { id: "n2", run_id: "r:ordinal:2", type: "notification", status: "completed", title: "Duplicate notice", started_at: "2026-12-28T06:59:03Z" },
+      { id: "turn-item:message:message%3Apr-watch%3A060abf2f-5644-4803-a112-d586e54a537b", run_id: "r:ordinal:2", type: "notification", status: "completed", title: "Duplicate PR notice", started_at: "2026-12-28T06:59:04Z" },
+      { id: "turn-item:message:message%3Athread%3Amcp%253Alaunch%253Aabc%3Aordinal%3A9%3Af1d7", run_id: "r:ordinal:2", type: "notification", status: "completed", title: "Duplicate nested notice", started_at: "2026-12-28T06:59:05Z" },
       { id: "w-pre", run_id: "r:ordinal:2", type: "dynamic_tool", status: "completed", title: "Read file", started_at: "2026-12-28T06:59:07Z" },
       { id: "w-post", run_id: "r:ordinal:2", type: "command_execution", status: "running", title: "Running e2e", started_at: "2026-12-28T06:59:55Z" },
     ],
@@ -1459,7 +1463,7 @@ test("T3 timeline ordering, synthetic system events, live work split, optimistic
   const entries = buildT3TimelineEntries(scrambled, true);
   assert.deepEqual(
     entries.map((e) => e.kind === "message" ? `msg:${e.message.id}` : e.kind === "work_group" ? `work:${e.items.map((w) => w.id).join(",")}:${e.active}` : e.kind),
-    ["msg:u1", "msg:a1", "msg:n2", "work:w-pre:false", "msg:a2", "work:w-post:true"],
+    ["msg:u1", "msg:a1", "msg:n2", "msg:message:pr-watch:060abf2f-5644-4803-a112-d586e54a537b", "msg:message:thread:mcp%3Alaunch%3Aabc:ordinal:9:f1d7", "work:w-pre:false", "msg:a2", "work:w-post:true"],
   );
 
   // Optimistic message dedup: cleared when matching earlier user message OR truncated prefix OR newer assistant reply.
@@ -1486,11 +1490,17 @@ test("T3 timeline ordering, synthetic system events, live work split, optimistic
     optimisticMessage: { text: "First human prompt", sentAtMs: Date.parse("2026-12-28T06:53:10Z") },
   }));
   assert.ok(html.includes("子任务回报") && html.includes("Worker done"));
+  assert.ok(html.includes("Tier A Vote (Seed Dev) for PR #1828 (#1644 nested checkout)"), "nested parens must be preserved");
+  assert.ok(!html.includes("Duplicate PR notice") && !html.includes("Duplicate nested notice"));
   assert.ok(!html.includes("data-t3-optimistic=\"true\""), "ghost optimistic bubble must be suppressed");
   assert.ok(!html.includes("full-access") && !html.includes("Duplicate notice"));
   assert.ok(html.indexOf("First human prompt") < html.indexOf("First reply"));
   assert.ok(html.indexOf("First reply") < html.indexOf("Interim reply"));
   assert.ok(html.indexOf("Interim reply") < html.indexOf("Running e2e"));
+  const { readFileSync } = await import("node:fs");
+  const panelSrc = readFileSync(new URL("../src/components/agents/T3ThreadPanel.tsx", import.meta.url), "utf8");
+  assert.ok(panelSrc.includes("max-sm:min-h-[44px] max-sm:px-2"), "FoldableMarkdown button needs >=44px mobile touch height");
+  assert.ok(panelSrc.includes("text-left text-caption max-sm:min-h-[44px]"), "WorkItemRow button needs >=44px mobile touch height");
 });
 
 test("sanitizeAgentsListForCache preserves only T3 carrier/source labels and isT3CodeTerminal detects them", async () => {

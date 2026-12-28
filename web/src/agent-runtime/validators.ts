@@ -389,6 +389,19 @@ export type T3TimelineEntry =
   | { kind: "plan"; key: string; plan: T3Plan }
   | { kind: "turn_diff"; key: string; diff: T3TurnDiff };
 
+function t3WorkItemMatchesSysId(id: string | undefined, sysIds: Set<string>): boolean {
+  if (!id) return false;
+  if (sysIds.has(id)) return true;
+  if (!id.startsWith("turn-item:message:")) return false;
+  const rem = id.slice("turn-item:message:".length);
+  if (sysIds.has(rem)) return true;
+  try {
+    return sysIds.has(decodeURIComponent(rem));
+  } catch {
+    return false;
+  }
+}
+
 export function buildT3TimelineEntries(projection: T3ThreadProjection, isWorking = false): T3TimelineEntry[] {
   const msgs = projection.messages
     .map((m, i) => ({ m, i, ms: parseT3Ms(m.created_at), ord: t3RunOrd(m.run_id) }))
@@ -398,10 +411,10 @@ export function buildT3TimelineEntries(projection: T3ThreadProjection, isWorking
           ? (a.m.role === "user" ? 0 : a.m.role === "system" ? 1 : 2) - (b.m.role === "user" ? 0 : b.m.role === "system" ? 1 : 2)
           : a.i - b.i)
     .map((x) => x.m);
-  const sysIds = new Set(msgs.filter((m) => m.id && m.role === "system" && (m.kind === "notification" || m.kind === "delegated_completion")).map((m) => m.id!));
+  const sysIds = new Set(msgs.filter((m) => m.id && m.role === "system").map((m) => m.id!));
   const workByRun = new Map<string, T3WorkItem[]>(), plansByRun = new Map<string, T3Plan[]>();
   const diffByRun = new Map((projection.turn_diffs ?? []).map((d) => [d.run_id, d]));
-  for (const w of projection.work_items ?? []) if (!(w.type === "notification" && sysIds.has(w.id))) pushMap(workByRun, w.run_id ?? "__unscoped__", w);
+  for (const w of projection.work_items ?? []) if (!(w.type === "notification" && t3WorkItemMatchesSysId(w.id, sysIds))) pushMap(workByRun, w.run_id ?? "__unscoped__", w);
   for (const list of workByRun.values()) list.sort((a, b) => {
     const am = parseT3Ms(a.started_at ?? a.completed_at), bm = parseT3Ms(b.started_at ?? b.completed_at);
     return am !== null && bm !== null && am !== bm ? am - bm : 0;

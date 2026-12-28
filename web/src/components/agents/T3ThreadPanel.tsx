@@ -64,13 +64,29 @@ export const localizeT3Mode = (mode: string | undefined, locale: Locale) => mapL
 export const localizeT3Status = (status: string | undefined, locale: Locale) => mapLabel(T3_STATUS_LABELS, status, locale);
 const normalizeMatchText = (s: string): string => s.replace(/\s+/g, " ").trim();
 const COPY_TOUCH = "inline-flex max-sm:[&_button]:min-h-[44px] max-sm:[&_button]:min-w-[44px] max-sm:[&_button]:justify-center";
+function extractDelegatedTitle(src: string): string | null {
+  const m = /delegated-task:\S+\s*\(/i.exec(src);
+  if (!m) return null;
+  const start = m.index + m[0].length;
+  let depth = 1;
+  for (let i = start; i < src.length; i += 1) {
+    if (src[i] === "(") depth += 1;
+    else if (src[i] === ")") {
+      depth -= 1;
+      if (depth === 0) return src.slice(start, i).trim() || null;
+    }
+  }
+  const rest = src.slice(start).split(" in child thread")[0]?.trim();
+  return rest || null;
+}
+
 function formatSystemSummary(message: T3ProjectionMessage, locale: Locale): string {
   const raw = (message.title || message.text.split("\n").find((l) => l.trim())?.trim() || "").trim();
   if (/^Background task completed\.?$/i.test(raw)) return tr(locale, "后台任务已完成", "Background task completed");
   if (!raw || /delegated-task:/i.test(raw) || /^Delegated task node:/i.test(raw)) {
     const src = `${message.text.split("\n")[0] ?? ""}\n${raw}`;
-    const m = /delegated-task:\S+\s*\(([^)]*)/i.exec(src);
-    if (m?.[1]?.trim()) return m[1].trim();
+    const extracted = extractDelegatedTitle(src);
+    if (extracted) return extracted;
     if (message.kind === "delegated_completion" || /^Delegated task node:/i.test(raw)) {
       return tr(locale, "子任务已完成回报", "Subagent task completed");
     }
@@ -117,7 +133,7 @@ function FoldableMarkdown({ source, foldable, maxHeightClass, expandLabel, colla
         {foldable && !expanded && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-surface via-surface/85 to-transparent" />}
       </div>
       {foldable && (
-        <button type="button" onClick={() => setExpanded((v) => !v)} className={cx("mt-1.5 text-caption font-medium text-info hover:underline", FOCUS_RING)}>
+        <button type="button" onClick={() => setExpanded((v) => !v)} className={cx("mt-1.5 inline-flex items-center text-caption font-medium text-info hover:underline max-sm:min-h-[44px] max-sm:px-2", FOCUS_RING)}>
           {expanded ? collapseLabel : expandLabel}
         </button>
       )}
@@ -134,7 +150,7 @@ function WorkItemRow({ item, locale }: { item: T3WorkItem; locale: Locale }) {
   return (
     <div className="min-w-0 rounded-md border border-transparent hover:border-surface-border hover:bg-surface/60">
       <button type="button" disabled={!hasDetail} aria-expanded={hasDetail ? expanded : undefined} onClick={() => hasDetail && setExpanded((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-caption", hasDetail ? "cursor-pointer" : "cursor-default", FOCUS_RING)}>
+        className={cx("flex w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-caption max-sm:min-h-[44px]", hasDetail ? "cursor-pointer" : "cursor-default", FOCUS_RING)}>
         {hasDetail ? <Chevron open={expanded} size={11} /> : <span className="inline-block w-[11px] shrink-0" aria-hidden="true" />}
         <Icon size={12} aria-hidden="true" className={cx("shrink-0", isError ? "text-destructive" : isRunning ? "text-info" : "text-muted-foreground")} />
         <span className={cx("min-w-0 flex-1 truncate", isError ? "text-destructive" : "text-foreground")}>{workSummary(item)}</span>
