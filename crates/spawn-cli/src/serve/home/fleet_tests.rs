@@ -488,7 +488,9 @@ fn untrusted_pane_without_node_cannot_spoof_other_guardian_roster_row() {
 fn missing_node_conflict_address_and_cross_suffix_board_row_cannot_spoof() {
     let now = 1_000_000;
     // 1. Existing node_b row without top-level `node` must not be hijacked by node_a pane claiming address "node_b/guardian-b".
-    let mut nodes = json!([]);
+    let mut nodes = json!([
+        { "name": "node_a", "state": "active", "lost": false, "last_beat_ms": now }
+    ]);
     let mut agents = json!([
         {
             "session_id": "session_guardian_node_b",
@@ -504,6 +506,12 @@ fn missing_node_conflict_address_and_cross_suffix_board_row_cannot_spoof() {
     pane.machine = Some("node_a".into());
     pane.address = "node_b/guardian-b".into();
     project_node_guardians(&mut nodes, &mut agents, &[pane]);
+    assert_eq!(nodes[0]["guardian"]["terminal"], "node_a/guardian-b");
+    assert_eq!(
+        nodes[0]["guardian"]["session_id"],
+        "session_guardian_node_a"
+    );
+    assert_eq!(nodes[0]["guardian"]["agent_id"], "agent_guardian_node_a");
     let rows = agents.as_array().unwrap();
     assert_eq!(rows.len(), 2);
     let b = rows
@@ -543,4 +551,39 @@ fn missing_node_conflict_address_and_cross_suffix_board_row_cannot_spoof() {
     project_node_guardians(&mut nodes, &mut agents, &[]);
     assert_eq!(nodes[0]["guardian"]["state"], "idle");
     assert!(nodes[0]["guardian"]["last_error"].is_null());
+
+    // 3. Orb resident_ops fallback must ignore foreign-node and leading-slash panes.
+    let mut nodes = json!([
+        { "name": "orb", "state": "active", "lost": false, "last_beat_ms": now }
+    ]);
+    let mut agents = json!([
+        {
+            "live": true,
+            "agent_id": "agent_resident_ops",
+            "session_id": "session_resident_ops",
+            "terminal": "ops",
+            "status": {"kind": "idle", "since_ms": now}
+        }
+    ]);
+    let mut foreign_pane = live_guardian_pane("node_a", "ops", WireAgentStatus::Idle);
+    assert!(foreign_pane.screen_preview.is_some());
+    foreign_pane.origin = TerminalOrigin::SpawnManaged {
+        owner_session: "session_resident_ops".into(),
+        terminal_name: "ops".into(),
+        workspace: None,
+    };
+    let mut slash_pane = live_guardian_pane("node_a", "ops", WireAgentStatus::Idle);
+    assert!(slash_pane.screen_preview.is_some());
+    slash_pane.machine = None;
+    slash_pane.address = "/ops".into();
+    slash_pane.labels.remove("spawn_node");
+    slash_pane.origin = TerminalOrigin::SpawnManaged {
+        owner_session: "session_resident_ops".into(),
+        terminal_name: "ops".into(),
+        workspace: None,
+    };
+    project_node_guardians(&mut nodes, &mut agents, &[foreign_pane, slash_pane]);
+    assert_eq!(nodes[0]["guardian"]["source"], "resident_ops");
+    assert_eq!(nodes[0]["guardian"]["terminal"], "orb/ops");
+    assert!(nodes[0]["guardian"]["screen_preview"].is_null());
 }

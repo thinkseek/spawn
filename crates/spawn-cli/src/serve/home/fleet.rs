@@ -1346,14 +1346,6 @@ fn pane_local(pane: &spawn_core::tui::DiscoveredTerminal) -> &str {
         .map_or(pane.address.as_str(), |(_, local)| local)
 }
 
-fn pane_full_address(node: &str, pane: &spawn_core::tui::DiscoveredTerminal) -> String {
-    if pane.address.contains('/') {
-        pane.address.clone()
-    } else {
-        format!("{node}/{}", pane.address)
-    }
-}
-
 fn pane_activity_line(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<String> {
     use super::super::agent_status::sanitize_activity_line;
     pane.current_activity
@@ -1400,8 +1392,14 @@ fn orb_resident_ops_guardian(
     })?;
     let session = text(ops, "session_id").unwrap_or("session_resident_ops");
     let raw_term = text(ops, "terminal").filter(|s| !s.is_empty());
+    let is_orb_pane =
+        |t: &spawn_core::tui::DiscoveredTerminal| match guardian_pane_node(t).as_deref() {
+            Some(n) => n == "orb" || n == CONTROL_PLANE,
+            None => !t.address.contains('/'),
+        };
     let matched_pane = live_terminals.iter().find(|t| {
         matches!(t.state, spawn_core::tui::TerminalLiveState::Live { .. })
+            && is_orb_pane(t)
             && (pane_session_id(t) == Some(session)
                 || raw_term.is_some_and(|rt| {
                     t.address == rt
@@ -1410,7 +1408,10 @@ fn orb_resident_ops_guardian(
                 }))
     });
     let terminal = matched_pane
-        .map(|p| pane_full_address("orb", p))
+        .map(|p| {
+            let node = guardian_pane_node(p).unwrap_or_else(|| "orb".to_string());
+            format!("{node}/{}", pane_local(p))
+        })
         .or_else(|| {
             raw_term.map(|rt| {
                 if rt.contains('/') {
@@ -1522,9 +1523,7 @@ fn merged_guardian_json(
                 .map(str::to_string)
         })
     });
-    let terminal = pane
-        .map(|p| pane_full_address(node_name, p))
-        .or_else(|| terminal_local.as_ref().map(|l| format!("{node_name}/{l}")));
+    let terminal = terminal_local.as_ref().map(|l| format!("{node_name}/{l}"));
     let agent_id = pane
         .and_then(|p| p.labels.get("spawn_agent_id").map(String::as_str))
         .filter(|s| !s.is_empty())
