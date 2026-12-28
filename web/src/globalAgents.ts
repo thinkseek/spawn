@@ -31,6 +31,8 @@ let warmAgentsInflight: {
 } | null = null;
 let warmAgentsFreshUntilMs = 0;
 let cacheGeneration = 0;
+let networkRequestSeq = 0;
+let latestAgentsWriteSeq = 0;
 
 /** Strip sensitive fields before persisting `/api/agents` in browser storage. */
 export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsListResponse {
@@ -82,6 +84,8 @@ function clearGlobalAgentsCache(): void {
   warmAgentsPromise = null;
   warmAgentsInflight = null;
   warmAgentsFreshUntilMs = 0;
+  networkRequestSeq = 0;
+  latestAgentsWriteSeq = 0;
 }
 
 subscribeAuthEpoch(clearGlobalAgentsCache);
@@ -154,6 +158,7 @@ async function fetchGlobalAgentsNetwork(
 ): Promise<AgentResult<AgentsListResponse>> {
   const requestEpoch = getAuthEpoch();
   const requestScope = tokenScope(getServeToken());
+  const requestSeq = includeAll ? 0 : ++networkRequestSeq;
   const { isCurrent, onUnauthorized, isSelfUnauthorized } = epochGuards(requestEpoch, signal);
   if (!isCurrent()) throw abortError();
   const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -180,7 +185,8 @@ async function fetchGlobalAgentsNetwork(
     }
     if (result.ok) {
       settle(() => recordReadSuccess(elapsed));
-      if (!includeAll) {
+      if (!includeAll && requestSeq > latestAgentsWriteSeq) {
+        latestAgentsWriteSeq = requestSeq;
         latestGlobalAgents = result.data;
         hydratedAgentsScope = requestScope;
         saveSnapshot(

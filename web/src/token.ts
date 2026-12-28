@@ -247,6 +247,7 @@ export function classifyStorageTokenEvent(
 export type SessionRole = { kind: "operator" } | { kind: "viewer"; expiresAtMs: number };
 
 const VIEWER_TOKEN_PATTERN = /^sv1\.([1-9][0-9]*)\.([A-Za-z0-9_-]{43})$/;
+const TEN_YEARS_MS = 10 * 365 * 24 * 60 * 60 * 1000;
 
 export function classifyTokenRole(token: string | null): SessionRole {
   const match = token === null ? null : VIEWER_TOKEN_PATTERN.exec(token);
@@ -254,4 +255,20 @@ export function classifyTokenRole(token: string | null): SessionRole {
   return Number.isSafeInteger(expiresAtMs) && Number.isSafeInteger(Number(match?.[1]))
     ? { kind: "viewer", expiresAtMs }
     : { kind: "operator" };
+}
+
+/** Resolve the UI role from the shell's verified session role + read-only flag.
+ *  Unknown/loading/default state is always a viewer; an explicit read-only
+ *  flag always wins over an operator role. */
+export function resolveSessionRole(
+  role: SessionRole | undefined,
+  readOnly?: boolean,
+  nowMs = Date.now(),
+): SessionRole {
+  if (readOnly === true) {
+    return role?.kind === "viewer" ? role : { kind: "viewer", expiresAtMs: nowMs + TEN_YEARS_MS };
+  }
+  if (role) return role;
+  if (readOnly === false) return { kind: "operator" };
+  return { kind: "viewer", expiresAtMs: nowMs + TEN_YEARS_MS };
 }

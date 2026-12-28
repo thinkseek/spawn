@@ -23,11 +23,14 @@ import { WildFileScanPanel } from "./WildFileScanPanel";
 
 type CoverageTab = "files" | "dependencies";
 
-export function CoveragePage() {
+export function CoveragePage({ readOnly = true }: { readOnly?: boolean } = {}) {
   const { locale, t } = useLocale();
   const [tab, setTab] = useState<CoverageTab>("files");
   const [scope, setScope] = useState<CoverageScope>(INITIAL_COVERAGE_SCOPE);
   const scopeRef = useRef<CoverageScope>(INITIAL_COVERAGE_SCOPE);
+  const truthAbortRef = useRef<AbortController | null>(null);
+  const truthSeqRef = useRef(0);
+  const mutationSeqRef = useRef(0);
   const [projects, setProjects] = useState<CoverageProject[]>([]);
   const [shown, setShown] = useState<{ scope: CoverageScope; data: FeatureCoverageResponse } | null>(null);
   const [truthShown, setTruthShown] = useState<{ scope: CoverageScope; data: FeatureTruthResponse } | null>(null);
@@ -43,21 +46,36 @@ export function CoveragePage() {
     truthShown && isCurrentCoverageScope(truthShown.scope, scope) ? truthShown.data : null;
 
   const loadTruthForScope = useCallback((target: CoverageScope, signal?: AbortSignal) => {
+    truthAbortRef.current?.abort();
+    const controller = new AbortController();
+    truthAbortRef.current = controller;
+    const onExternalAbort = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener("abort", onExternalAbort, { once: true });
+    const seq = ++truthSeqRef.current;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      seq === truthSeqRef.current &&
+      isCurrentCoverageScope(target, scopeRef.current);
     setTruthLoading(true);
     setTruthError(null);
-    void fetchFeatureTruth(signal ?? new AbortController().signal, target.mission)
+    void fetchFeatureTruth(controller.signal, target.mission)
       .then((next) => {
-        if (!isCurrentCoverageScope(target, scopeRef.current)) return;
+        if (!isCurrent()) return;
         setTruthShown({ scope: target, data: next });
         setTruthError(null);
         setTruthLoading(false);
       })
       .catch((cause) => {
-        if (isAbortError(cause) || !isCurrentCoverageScope(target, scopeRef.current)) return;
+        if (!isCurrent() || isAbortError(cause)) return;
         setTruthError(cause instanceof Error ? cause.message : t("依赖真值加载失败", "Failed to load dependency truth"));
         setTruthLoading(false);
+      })
+      .finally(() => {
+        signal?.removeEventListener("abort", onExternalAbort);
+        if (truthAbortRef.current === controller) truthAbortRef.current = null;
       });
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -65,9 +83,23 @@ export function CoveragePage() {
     return () => controller.abort();
   }, []);
 
+  useEffect(
+    () => () => {
+      mutationSeqRef.current += 1;
+      truthSeqRef.current += 1;
+      truthAbortRef.current?.abort();
+      truthAbortRef.current = null;
+    },
+    [],
+  );
+
   const selectMission = useCallback((next: number | null) => {
     const nextScope = nextCoverageScope(scopeRef.current, next);
     scopeRef.current = nextScope;
+    mutationSeqRef.current += 1;
+    truthSeqRef.current += 1;
+    truthAbortRef.current?.abort();
+    truthAbortRef.current = null;
     setScope(nextScope);
     setShown(null);
     setTruthShown(null);
@@ -103,40 +135,47 @@ export function CoveragePage() {
       trackScan = false,
       notice?: string,
     ) => {
+      if (readOnly) return;
       const started = scopeRef.current;
+      const seq = ++mutationSeqRef.current;
+      const isCurrentMutation = () =>
+        seq === mutationSeqRef.current && isCurrentCoverageScope(started, scopeRef.current);
       if (trackScan) setScanning(true);
+      else setScanning(false);
       setActionError(null);
       setActionNotice(null);
       try {
         const next = await op(started.mission);
-        if (!isCurrentCoverageScope(started, scopeRef.current)) return;
+        if (!isCurrentMutation()) return;
         setShown({ scope: started, data: next });
         setLoadError(null);
         if (notice) setActionNotice(notice);
         loadTruthForScope(started);
       } catch (cause) {
-        if (isCurrentCoverageScope(started, scopeRef.current))
+        if (isCurrentMutation())
           setActionError(cause instanceof Error ? cause.message : errText);
       } finally {
-        if (trackScan && isCurrentCoverageScope(started, scopeRef.current)) setScanning(false);
+        if (trackScan && isCurrentMutation()) setScanning(false);
       }
     },
-    [loadTruthForScope],
+    [loadTruthForScope, readOnly],
   );
 
-  const handleScan = useCallback(
-    () => runMutation((m) => runWildFileScan(undefined, m), "Scan failed", true),
-    [runMutation],
-  );
+  const handleScan = useCallback(() => {
+    if (readOnly) return;
+    return runMutation((m) => runWildFileScan(undefined, m), "Scan failed", true);
+  }, [readOnly, runMutation]);
   const handleAssociate = useCallback(
-    (path: string, ids: string[]) =>
-      runMutation(
+    (path: string, ids: string[]) => {
+      if (readOnly) return Promise.resolve();
+      return runMutation(
         (m) => associateWildFile(path, ids, undefined, m),
         "Association failed",
         false,
         t(`已将 ${path} 关联到 ${ids.join(", ")}`, `Linked ${path} to ${ids.join(", ")}`),
-      ),
-    [runMutation, t],
+      );
+    },
+    [readOnly, runMutation, t],
   );
 
   const wild = data?.report.counts.unassociated_wild ?? null;
@@ -190,7 +229,7 @@ export function CoveragePage() {
               {t(`扫描于 ${relativeTime(data.report.scanned_at_ms, locale)}`, `Scanned ${relativeTime(data.report.scanned_at_ms, locale)}`)}
             </span>
           )}
-          {data && tab === "files" && (
+          {data && tab === "files" && !readOnly && (
             <button
               type="button"
               onClick={() => void handleScan()}
@@ -220,6 +259,7 @@ export function CoveragePage() {
                 actionError={actionError}
                 actionNotice={actionNotice}
                 onAssociate={handleAssociate}
+                readOnly={readOnly}
               />
             ) : (
               <DependencyTruthPanel

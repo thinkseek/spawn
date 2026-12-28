@@ -311,6 +311,7 @@ export function AgentObserveViewportLayer(p: {
   address: string;
   attachState: AttachConnectionState;
   interactive: boolean;
+  readOnly?: boolean;
   controllerRef: { current: TerminalInputWriter | null };
   onStateChange: (state: AttachConnectionState) => void;
   onTerminalExited?: () => void;
@@ -336,6 +337,7 @@ export function AgentObserveViewportLayer(p: {
         key={p.attachKey}
         address={p.address}
         interactive={p.interactive}
+        readOnly={p.readOnly}
         controllerRef={p.controllerRef}
         onStateChange={p.onStateChange}
         onTerminalExited={p.onTerminalExited}

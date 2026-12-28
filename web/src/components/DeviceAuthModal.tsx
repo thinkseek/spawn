@@ -11,7 +11,7 @@ import {
   ShieldOff,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   bindCurrentDeviceCookie,
@@ -24,6 +24,8 @@ import {
   renameBoundDevice,
   revokeBoundDevice,
   setServeToken,
+  subscribeAuthEpoch,
+  subscribeAuthSync,
   type AuthSessionInfo,
   type BindDeviceResponse,
   type DeviceRole,
@@ -35,7 +37,7 @@ import {
   suggestDefaultDeviceLabel,
   type SignOutResult,
 } from "../deviceAuth";
-import { useMountedRef } from "../hooks/useCommon";
+import { useAuthReset, useMountedRef } from "../hooks/useCommon";
 import {
   Ago,
   BTN_DANGER,
@@ -66,10 +68,31 @@ export interface DeviceAuthModalProps {
 }
 
 const DEVICE_LISTS = new Map<boolean, DeviceTokenRecord[]>();
+let deviceListScope: string | null = null;
 
-export async function warmDevices(): Promise<void> {
-  const res = await fetchBoundDevices(false);
-  if (res.ok) DEVICE_LISTS.set(false, res.data);
+const sessionCacheKey = (session: AuthSessionInfo | null): string =>
+  `${session?.principal ?? ""}:${session?.device?.id ?? ""}:${session?.role ?? ""}:${session?.can_mutate ?? ""}`;
+const scopeForSession = (session: AuthSessionInfo | null): string => `${getAuthEpoch()}:${sessionCacheKey(session)}`;
+
+const clearDeviceListCache = (): void => { DEVICE_LISTS.clear(); deviceListScope = null; };
+subscribeAuthEpoch(clearDeviceListCache);
+subscribeAuthSync(clearDeviceListCache);
+
+function cachedDevices(session: AuthSessionInfo | null, includeRevoked: boolean): DeviceTokenRecord[] | null {
+  return deviceListScope === scopeForSession(session) ? (DEVICE_LISTS.get(includeRevoked) ?? null) : null;
+}
+
+function rememberDevices(session: AuthSessionInfo | null, includeRevoked: boolean, devices: DeviceTokenRecord[]): void {
+  const scope = scopeForSession(session);
+  if (deviceListScope !== scope) { DEVICE_LISTS.clear(); deviceListScope = scope; }
+  DEVICE_LISTS.set(includeRevoked, devices);
+}
+
+export async function warmDevices(session: AuthSessionInfo | null = null): Promise<void> {
+  const epoch = getAuthEpoch(), scope = scopeForSession(session);
+  const res = await fetchBoundDevices(false).catch(() => null);
+  if (!res?.ok || getAuthEpoch() !== epoch || scopeForSession(session) !== scope) return;
+  rememberDevices(session, false, res.data);
 }
 
 const roleWord = (role: DeviceRole, locale: "zh" | "en"): string =>
@@ -80,7 +103,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
   const { locale, t } = useLocale();
   const canMutate = Boolean(session?.can_mutate);
 
-  const [devices, setDevices] = useState<DeviceTokenRecord[]>(() => DEVICE_LISTS.get(false) ?? []);
+  const [devices, setDevices] = useState<DeviceTokenRecord[]>(() => cachedDevices(session, false) ?? []);
   const [includeRevoked, setIncludeRevoked] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
@@ -102,6 +125,11 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
 
   const signOutBusy = signingOut || appSigningOut;
   const mountedRef = useMountedRef();
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+  const mintAbortRef = useRef<AbortController | null>(null);
+  const sessionKey = sessionCacheKey(session);
+  const lastSessionKeyRef = useRef(sessionKey);
   const defaultLabel = useMemo(
     () => suggestDefaultDeviceLabel(typeof navigator !== "undefined" ? navigator.userAgent : null),
     [],
@@ -109,26 +137,95 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
 
   const authSame = (ep: number, sync: number) => getAuthEpoch() === ep && getAuthSyncEpoch() === sync;
 
+  useAuthReset(() => {
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    loadSeqRef.current += 1;
+    mintAbortRef.current?.abort();
+    mintAbortRef.current = null;
+    clearDeviceListCache();
+    setDevices([]);
+    setLoadingDevices(false);
+    setMintingPair(false);
+    setMinted(null);
+    setMintError(null);
+    setListError(null);
+  });
+
+  useEffect(
+    () => () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      loadSeqRef.current += 1;
+      mintAbortRef.current?.abort();
+      mintAbortRef.current = null;
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (lastSessionKeyRef.current === sessionKey) return;
+    lastSessionKeyRef.current = sessionKey;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    loadSeqRef.current += 1;
+    mintAbortRef.current?.abort();
+    mintAbortRef.current = null;
+    clearDeviceListCache();
+    setDevices([]);
+    setMinted(null);
+    setMintError(null);
+    setActionError(null);
+  }, [sessionKey]);
+
   const loadDevices = useCallback(async () => {
     if (!canMutate) return;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const seq = ++loadSeqRef.current;
+    const epoch = getAuthEpoch();
+    const sync = getAuthSyncEpoch();
+    const requestSession = session;
+    const isCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      seq === loadSeqRef.current &&
+      authSame(epoch, sync);
     setLoadingDevices(true);
     setListError(null);
-    const res = await fetchBoundDevices(includeRevoked);
-    setLoadingDevices(false);
-    if (!res.ok) {
+    try {
+      const res = await fetchBoundDevices(includeRevoked, controller.signal);
+      if (!isCurrent()) return;
+      if (!res.ok) {
+        setListError(
+          res.status === 503
+            ? t("服务端未启用设备存储，暂时无法管理设备。", "Device storage is not enabled on the server.")
+            : res.message,
+        );
+        return;
+      }
+      rememberDevices(requestSession, includeRevoked, res.data);
+      setDevices(res.data);
+    } catch (cause) {
+      if (!isCurrent()) return;
       setListError(
-        res.status === 503
-          ? t("服务端未启用设备存储，暂时无法管理设备。", "Device storage is not enabled on the server.")
-          : res.message,
+        cause instanceof Error
+          ? cause.message
+          : t("设备列表加载失败，请稍后重试。", "Could not load devices; try again."),
       );
-      return;
+    } finally {
+      if (loadAbortRef.current === controller) loadAbortRef.current = null;
+      if (mountedRef.current && seq === loadSeqRef.current) setLoadingDevices(false);
     }
-    DEVICE_LISTS.set(includeRevoked, res.data);
-    setDevices(res.data);
-  }, [canMutate, includeRevoked, t]);
+  }, [canMutate, includeRevoked, mountedRef, session, t]);
 
   useEffect(() => {
     void loadDevices();
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
   }, [loadDevices]);
 
   const handleBindCurrentBrowser = async () => {
@@ -204,21 +301,45 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
 
   const handleMintPairing = async () => {
     if (mintingPair || !canMutate) return;
+    mintAbortRef.current?.abort();
+    const controller = new AbortController();
+    mintAbortRef.current = controller;
+    const epochBefore = getAuthEpoch();
+    const syncBefore = getAuthSyncEpoch();
+    const isCurrent = () =>
+      mountedRef.current && !controller.signal.aborted && authSame(epochBefore, syncBefore);
     setMintingPair(true);
     setMintError(null);
     setActionError(null);
-    const res = await mintPairingDevice({
-      label: pairLabel.trim() || t("移动设备", "Mobile device"),
-      role: pairRole,
-    });
-    setMintingPair(false);
-    if (!res.ok) {
-      setMintError(res.message);
-      return;
+    try {
+      const res = await mintPairingDevice(
+        {
+          label: pairLabel.trim() || t("移动设备", "Mobile device"),
+          role: pairRole,
+        },
+        controller.signal,
+      );
+      if (!isCurrent()) return;
+      if (!res.ok) {
+        setMintError(res.message);
+        return;
+      }
+      setMinted(res.data);
+      setPairLabel("");
+      void loadDevices();
+    } catch (cause) {
+      if (!isCurrent()) return;
+      setMintError(
+        cause instanceof Error
+          ? cause.message
+          : t("生成配对链接失败，请稍后重试。", "Could not create the pairing link; try again."),
+      );
+    } finally {
+      if (mintAbortRef.current === controller) {
+        mintAbortRef.current = null;
+        if (mountedRef.current) setMintingPair(false);
+      }
     }
-    setMinted(res.data);
-    setPairLabel("");
-    void loadDevices();
   };
 
   const handleSaveRename = async (deviceId: string) => {

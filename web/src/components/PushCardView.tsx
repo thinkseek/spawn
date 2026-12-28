@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { actVerdict } from "../approvals.ts";
-import { apiHeaders, postApprovalAct, sameOriginFetch } from "../api.ts";
+import { apiHeaders, postApprovalAct, reportUnauthorizedStatus, sameOriginFetch } from "../api.ts";
 import { newKey } from "../input.ts";
 import { cardFromHash, formatCost, type PushCard } from "../push.ts";
 import { FOCUS_RING, cx, useLocale } from "./ui.tsx";
@@ -26,7 +26,7 @@ const STATUS: Record<PushCard["status"], { zh: string; en: string; className: st
   needs_decision: { zh: "待决定", en: "Needs decision", className: "rounded-full bg-wait-tint px-2.5 py-1 text-micro font-semibold text-warning" },
 };
 
-export function PushCardView() {
+export function PushCardView({ readOnly = true }: { readOnly?: boolean } = {}) {
   const [hash, setHash] = useState(() => window.location.hash);
 
   useEffect(() => {
@@ -41,10 +41,10 @@ export function PushCardView() {
   }, []);
 
   const card = useMemo(() => cardFromHash(hash), [hash]);
-  return <PushCardBody key={hash} card={card} />;
+  return <PushCardBody key={hash} card={card} readOnly={readOnly} />;
 }
 
-function PushCardBody({ card }: { card: PushCard | null }) {
+function PushCardBody({ card, readOnly }: { card: PushCard | null; readOnly: boolean }) {
   const { locale, t } = useLocale();
   const [item, setItem] = useState<ApprovalItem | null>(null);
   const [busy, setBusy] = useState<"allow" | "deny" | null>(null);
@@ -60,13 +60,19 @@ function PushCardBody({ card }: { card: PushCard | null }) {
   }, []);
 
   useEffect(() => {
-    if (!card || card.status !== "needs_decision" || !card.session_id) return;
+    if (readOnly || !card || card.status !== "needs_decision" || !card.session_id) return;
     const controller = new AbortController();
     sameOriginFetch("/api/approvals", {
       headers: apiHeaders(),
       signal: controller.signal,
     })
-      .then((response) => (response.ok ? response.json() : null))
+      .then((response) => {
+        if (!response.ok) {
+          reportUnauthorizedStatus(response.status);
+          return null;
+        }
+        return response.json();
+      })
       .then((raw: { items?: ApprovalItem[] } | null) => {
         if (controller.signal.aborted) return;
         const found = raw?.items?.find((row) => row.session_id === card.session_id) ?? null;
@@ -74,7 +80,7 @@ function PushCardBody({ card }: { card: PushCard | null }) {
       })
       .catch(() => undefined);
     return () => controller.abort();
-  }, [card]);
+  }, [card, readOnly]);
 
   if (!card) return (
     <div className="flex min-h-screen items-center justify-center bg-background p-6">
@@ -122,7 +128,7 @@ function PushCardBody({ card }: { card: PushCard | null }) {
         <div className="space-y-3 px-4 py-4">
           <h1 className="break-words text-body font-semibold text-foreground">{card.title}</h1>
           <p className="tnum text-caption text-muted-foreground">{formatCost(card.cost_micro_usd, locale)}</p>
-          {card.status === "needs_decision" && allow && deny ? (
+          {card.status === "needs_decision" && !readOnly && allow && deny ? (
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
@@ -155,7 +161,7 @@ function PushCardBody({ card }: { card: PushCard | null }) {
                 FOCUS_RING,
               )}
             >
-              {t("在收件箱中处理决定", "Review the decision in Inbox")}
+              {t("在收件箱中查看", "Review in Inbox")}
             </a>
           ) : null}
           {message && <p className="text-micro text-muted-foreground">{message}</p>}

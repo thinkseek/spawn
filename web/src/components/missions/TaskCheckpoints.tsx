@@ -40,17 +40,17 @@ export function TaskCheckpoints(p: {
   const { locale, t } = useLocale();
   const url = taskCheckpointsUrl(taskId);
   const pollMs = settled ? SETTLED_POLL_MS : ACTIVE_POLL_MS;
-  appStore.register<TaskCheckpointView>({
-    url,
-    normalize: normalizeTaskCheckpointView,
-    topics: ["missions", "nodes"],
-    intervalMs: pollMs,
-    liveIntervalMs: pollMs,
-  });
-  const { data } = useResource<TaskCheckpointView, LiveSignal, LiveTopic>(appStore, url);
   useEffect(() => {
+    appStore.register<TaskCheckpointView>({
+      url,
+      normalize: normalizeTaskCheckpointView,
+      topics: ["missions", "nodes"],
+      intervalMs: pollMs,
+      liveIntervalMs: pollMs,
+    });
     appStore.configureCadence(url, { intervalMs: pollMs, liveIntervalMs: pollMs });
   }, [url, pollMs]);
+  const { data } = useResource<TaskCheckpointView, LiveSignal, LiveTopic>(appStore, url);
 
   const [feedback, setFeedback] = useState<ActionFeedback>({ state: "idle" });
   const sync = data?.sync ?? p.initialSync ?? null;

@@ -41,13 +41,14 @@ export function Timeline(p: {
   to?: string | null;
   reassignedTo?: TaskLink | null;
   reassignedFrom?: TaskLink | null;
+  readOnly?: boolean;
   onOpenSession?: (sessionId: string) => void;
   sidePanelOpen?: boolean;
   onSpanOpen?: () => void;
 }) {
   const {
     sessionId, tail, executions, to = null, reassignedTo = null, reassignedFrom = null,
-    onOpenSession, sidePanelOpen = false, onSpanOpen,
+    readOnly = true, onOpenSession, sidePanelOpen = false, onSpanOpen,
   } = p;
   const { t } = useLocale();
   const [mode, choose] = useStoredChoice<Mode>("spawn.timeline.mode", MODES, "stream");
@@ -185,6 +186,7 @@ export function Timeline(p: {
       executions={executions}
       commands={commands}
       to={to}
+      readOnly={readOnly}
       header={toggle}
     />
   ) : mode === "trace" ? (

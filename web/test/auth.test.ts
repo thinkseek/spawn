@@ -6,8 +6,8 @@ import { test } from "node:test";
 
 import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE, TOKEN_KEY, authStateFromProbe, authStateOnUnauthorized,
-  chooseToken, classifyStorageTokenEvent, isAbortError, probeAuthWithFetch, serveCredential,
-  takeUrlToken, unauthorizedReason, validateSubmittedToken, verifyTokenWithFetch,
+  chooseToken, classifyStorageTokenEvent, isAbortError, probeAuthWithFetch, resolveSessionRole,
+  serveCredential, takeUrlToken, unauthorizedReason, validateSubmittedToken, verifyTokenWithFetch,
 } from "../src/token.ts";
 import {
   bindDeviceCookieWithFetch, cookieBindWarning, bindDeviceWithFetch, buildDevicePairingUrl,
@@ -20,9 +20,11 @@ import {
 import {
   apiHeaders, bindCurrentDeviceCookie, bindDeviceCookieWithToken, clearServeTokenForSignOut,
   fetchAuthSession, getAuthCredentialSyncEpoch, getAuthEpoch, getAuthSyncEpoch, getServeToken,
-  live, logoutCurrentDevice, probeAuth, reads, reportUnauthorizedStatus, setServeToken,
+  live, logoutCurrentDevice, postMaster, probeAuth, reads, reportUnauthorizedStatus, setServeToken,
   subscribeAuthEpoch, subscribeAuthSync, verifyAndApplyToken,
 } from "../src/api.ts";
+import { fetchOptionalEpisodes } from "../src/episodes.ts";
+import { fetchSegmentCiphertext, resolveSegmentCiphertextUrl } from "../src/rawArchive.ts";
 import {
   clearSnapshots, isSnapshotAllowed, loadSnapshots, MAX_ENTRY_CHARS, MAX_SNAPSHOT_AGE_MS,
   removeSnapshot, saveSnapshot, SNAPSHOT_PATHS, SNAPSHOT_PREFIX, tokenScope, type SnapshotStorageLike,
@@ -170,6 +172,19 @@ test("session roles map operator/viewer/fallback closedly", () => {
   assert.equal(shouldCompleteGateBind({ kind: "bound", device: opSession.device as never, token: "sd1.d.s", reused: false }, 1, 3, 0, 0), false);
   assert.equal(shouldCompleteGateVerify({ kind: "applied", role: { kind: "operator" } } as never, 1, 2, 0, 0), true);
   assert.equal(cookieBindWarning({ kind: "bound", device: opSession.device as never, token: "sd1.d.s", reused: false }), null);
+});
+
+test("resolveSessionRole treats unknown roles and sd1 device tokens as read-only viewers", () => {
+  const now = 1_700_000_000_000, sd1Role = sessionRoleForVerifiedSession(null, "sd1.dev_1.secret");
+  assert.equal(sd1Role.kind, "viewer");
+  const unknown = resolveSessionRole(undefined, undefined, now);
+  assert.equal(unknown.kind, "viewer");
+  if (unknown.kind === "viewer") assert.equal(unknown.expiresAtMs, now + 10 * 365 * 24 * 60 * 60 * 1000);
+  for (const [r, ro, kind] of [
+    [{ kind: "operator" }, true, "viewer"], [sd1Role, false, "viewer"],
+    [{ kind: "viewer", expiresAtMs: now }, false, "viewer"], [{ kind: "operator" }, false, "operator"],
+    [{ kind: "operator" }, undefined, "operator"], [undefined, false, "operator"],
+  ] as const) assert.equal(resolveSessionRole(r as never, ro, now).kind, kind);
 });
 
 test("device fetch helpers hit canonical endpoints with same-origin credentials", async () => {
@@ -384,4 +399,66 @@ test("strict home reader parses upgrade variants and refuses unknown states", ()
   assert.throws(badUpgrade({ server_build_sha: null, nodes: [], last: { kind: "exploded", update_id: "x" } }), /upgrade\.last\.kind/);
   assert.throws(badUpgrade({ server_build_sha: SERVER, nodes: [{ name: "n", build_sha: NODE_SHA, rollout: { state: "stalled", tag: "t" } }], last: null }), /rollout\.state/);
   assert.throws(badUpgrade({ server_build_sha: SERVER, nodes: [{ name: "n", build_sha: NODE_SHA, rollout: { state: "behind" } }], last: null }), /rollout\.tag/);
+});
+
+test("postMaster honors an already-aborted signal before creating a timer or fetching", async () => {
+  const originalFetch = globalThis.fetch, originalSetTimeout = globalThis.setTimeout;
+  let fetchCalls = 0, timerCalls = 0;
+  globalThis.fetch = (async () => { fetchCalls += 1; return new Response("{}", { status: 200 }); }) as typeof fetch;
+  globalThis.setTimeout = ((...args: unknown[]) => {
+    timerCalls += 1;
+    return (originalSetTimeout as (...a: unknown[]) => unknown)(...args);
+  }) as typeof setTimeout;
+  try {
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(postMaster({ probe: true }, controller.signal), (cause: unknown) =>
+      cause instanceof DOMException && cause.name === "AbortError");
+    assert.equal(fetchCalls, 0);
+    assert.equal(timerCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setTimeout = originalSetTimeout;
+  }
+});
+
+test("episodes 401 and archive segment fetches report unauthorized status", async () => {
+  const events: string[] = [], unsub = subscribeAuthSync((event) => events.push(event.kind));
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = (async (url: unknown) => {
+    fetchCalls += 1;
+    assert.equal(String(url), "/api/raw-sessions/segments/1/ciphertext");
+    return new Response("no", { status: 401 });
+  }) as typeof fetch;
+  try {
+    const ep = await fetchOptionalEpisodes({
+      fetchImpl: (async () => new Response(JSON.stringify({ error: "nope" }), { status: 401 })) as typeof fetch,
+    });
+    assert.equal(ep.ok, false);
+    if (!ep.ok) assert.deepEqual([ep.status, ep.error], [401, "nope"]);
+    const signal = () => new AbortController().signal;
+    await assert.rejects(
+      fetchSegmentCiphertext("https://evil.example/api/raw-sessions/segments/1/ciphertext", signal()),
+      /archive segment URL/,
+    );
+    assert.equal(fetchCalls, 0);
+    await assert.rejects(fetchSegmentCiphertext("/api/raw-sessions/segments/1/ciphertext", signal()), /HTTP 401/);
+    assert.equal(fetchCalls, 1);
+    assert.deepEqual(events, ["unauthorized", "unauthorized"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    unsub();
+  }
+});
+
+test("resolveSegmentCiphertextUrl stays same-origin under /api/raw-sessions/segments/", () => {
+  for (const ok of ["/api/raw-sessions/segments/7/ciphertext", "/api/raw-sessions/segments/7/plaintext?x=1"])
+    assert.equal(resolveSegmentCiphertextUrl(ok), ok);
+  for (const bad of [
+    "https://evil.example/api/raw-sessions/segments/7/ciphertext",
+    "//evil.example/api/raw-sessions/segments/7/ciphertext",
+    "/api/raw-sessions/segments/../secret", "/api/raw-sessions/other",
+    "javascript:alert(1)", "data:text/plain,x", "http://[",
+  ]) assert.throws(() => resolveSegmentCiphertextUrl(bad), /archive segment URL/);
 });

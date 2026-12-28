@@ -239,6 +239,11 @@ export const interactiveKeyAction = (
 export const shouldUseInteractiveAttach = (roleCanMutate: boolean, observeOnly: boolean): boolean =>
   roleCanMutate && !observeOnly;
 
+/** Auto mode defaults to observe-only unless the caller has verified an
+ *  operator session (`readOnly === false`) and the terminal is interactive. */
+export const resolveObserveInteractive = (readOnly: boolean, observeOnly: boolean): boolean =>
+  !readOnly && !observeOnly;
+
 export type TerminalInputMode =
   | { kind: "interactive" }
   | { kind: "connecting" }

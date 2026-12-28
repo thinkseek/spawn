@@ -16,6 +16,7 @@ const {
   resolveInteractiveSizeFont,
   interactiveKeyAction,
   shouldUseInteractiveAttach,
+  resolveObserveInteractive,
   terminalInputMode,
   isScrolledNearBottom,
   attachModeBadgeLabel,
@@ -96,6 +97,10 @@ test("interactive grid clamps, uses 11px on mobile (<640px) vs desktop 13px, and
   assert.equal(interactiveKeyAction({ key: "a" } as never, false), "passthrough");
   assert.equal(shouldUseInteractiveAttach(false, false), false);
   assert.equal(shouldUseInteractiveAttach(true, false), true);
+  assert.equal(resolveObserveInteractive(true, false), false);
+  assert.equal(resolveObserveInteractive(true, true), false);
+  assert.equal(resolveObserveInteractive(false, true), false);
+  assert.equal(resolveObserveInteractive(false, false), true);
   assert.equal(terminalInputMode(false, false, false).kind, "fallback");
   assert.equal(isScrolledNearBottom({ scrollTop: 990, clientHeight: 100, scrollHeight: 1090 } as never), true);
   assert.equal(isScrolledNearBottom({ scrollTop: 0, clientHeight: 100, scrollHeight: 1000 } as never), false);

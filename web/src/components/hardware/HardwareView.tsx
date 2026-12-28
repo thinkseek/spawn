@@ -18,6 +18,7 @@ import {
   peekHardware,
   formatCompactTokens,
   formatMemBytes,
+  hardwareScopeMatches,
   hardwareUrl,
   normalizeHardware,
   physicalDisks,
@@ -609,10 +610,12 @@ export function HardwareView({
   );
   const [shown, setShown] = useState<HardwareResponse | null>(null);
   useEffect(() => {
-    if (poll.data) setShown(poll.data);
-  }, [poll.data]);
-  const data = poll.data ?? shown;
-  const switching = poll.data === null && shown !== null;
+    if (poll.data && hardwareScopeMatches(poll.data, windowSpan, selectedNode)) setShown(poll.data);
+  }, [poll.data, windowSpan, selectedNode]);
+  const shownMatchesScope =
+    shown !== null && hardwareScopeMatches(shown, windowSpan, selectedNode);
+  const data = poll.data ?? (shownMatchesScope ? shown : null);
+  const switching = poll.data === null && shownMatchesScope;
 
   const pick = (name: string | null) => {
     const next = name === null || selectedNode === name ? null : name;

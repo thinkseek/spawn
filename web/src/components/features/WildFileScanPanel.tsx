@@ -37,15 +37,16 @@ export function WildFileScanPanel(p: {
   actionError: string | null;
   actionNotice: string | null;
   onAssociate: (path: string, featureIds: string[]) => Promise<void>;
+  readOnly?: boolean;
 }) {
-  const { data, actionError, actionNotice, onAssociate } = p;
+  const { data, actionError, actionNotice, onAssociate, readOnly = true } = p;
   const { t } = useLocale();
   const { report, features } = data;
   const { counts } = report;
   const clean = isScanClean(report);
   const consistencyIssues = consistencyIssueCount(report.consistency);
   const readOnlyNotice = registryReadOnlyNotice(data);
-  const registryWritable = readOnlyNotice === null;
+  const registryWritable = readOnlyNotice === null && !readOnly;
   const consistencyLines = [
     ...report.consistency.orphan_features.map((x) => `orphan: ${x}`),
     ...report.consistency.dangling_relations.map((x) => `dangling: ${x}`),

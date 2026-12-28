@@ -1,6 +1,6 @@
 import { CircleAlert, CircleCheck, LoaderCircle, SendHorizontal } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { getServeToken, postMaster, type AuthSessionInfo } from "../../api";
+import { postMaster, type AuthSessionInfo } from "../../api";
 import { preferredDraftStorage } from "../../browserStorage";
 import {
   draftBlocks,
@@ -15,7 +15,7 @@ import { newKey, textProblem } from "../../input";
 import { expired, isMode, masterBody, masterVerdict, modeText, type MasterMode } from "../../master";
 import type { MasterContext } from "../../masterContext";
 import { Outbox, openOutboxStore, type OutboxEntry, type OutboxScope, type SendOutcome } from "../../outbox";
-import { classifyTokenRole } from "../../token";
+import { resolveSessionRole, type SessionRole } from "../../token";
 import {
   OutboxItemRow,
   StorageUnavailableWarning,
@@ -30,6 +30,8 @@ export interface MasterComposerProps {
   autoFocus?: boolean;
   context?: MasterContext;
   authSession?: AuthSessionInfo | null;
+  readOnly?: boolean;
+  role?: SessionRole;
 }
 
 let outboxOpening: Promise<Outbox> | null = null;
@@ -79,13 +81,18 @@ export function MasterComposer({
   autoFocus = false,
   context,
   authSession = null,
+  readOnly,
+  role,
 }: MasterComposerProps = {}) {
   const { locale, t } = useLocale();
-  const roleKind = authSession
-    ? authSession.can_mutate || authSession.role === "operator"
-      ? "operator"
-      : "viewer"
-    : classifyTokenRole(getServeToken()).kind;
+  const verifiedRole: SessionRole | undefined =
+    role ??
+    (authSession
+      ? authSession.can_mutate || authSession.role === "operator"
+        ? { kind: "operator" }
+        : { kind: "viewer", expiresAtMs: Number.MAX_SAFE_INTEGER }
+      : undefined);
+  const roleKind = resolveSessionRole(verifiedRole, readOnly).kind;
   const { identityScope, expectedPrincipal, pageOrigin: masterProject } = useAuthIdentityScope(
     roleKind,
     authSession,
@@ -205,6 +212,13 @@ export function MasterComposer({
 
   const probe = useCallback(async () => {
     probeCtrlRef.current?.abort();
+    if (roleKind === "viewer") {
+      setWritable({
+        state: "no",
+        reason: t("当前为只读，无法给主控发消息", "Read-only: cannot message Master"),
+      });
+      return;
+    }
     const ctrl = new AbortController();
     probeCtrlRef.current = ctrl;
     try {
@@ -227,7 +241,7 @@ export function MasterComposer({
     } catch {
       /* aborted */
     }
-  }, [mounted, t]);
+  }, [mounted, roleKind, t]);
 
   const retrySync = useStableCallback(() => {
     void probe();
@@ -266,7 +280,7 @@ export function MasterComposer({
   };
 
   const send = async () => {
-    if (busy || writable.state !== "yes") return;
+    if (busy || writable.state !== "yes" || roleKind === "viewer") return;
     const wrong = textProblem(text);
     setProblem(wrong);
     if (wrong) return;
@@ -312,7 +326,11 @@ export function MasterComposer({
     await discard(entry.key);
   };
 
-  const ready = writable.state === "yes";
+  const effectiveWritable: Writable =
+    roleKind === "viewer"
+      ? { state: "no", reason: t("当前为只读，无法给主控发消息", "Read-only: cannot message Master") }
+      : writable;
+  const ready = effectiveWritable.state === "yes";
   const now = Date.now();
   const entryLabel = (raw: string) => modeText(isMode(raw) ? raw : "auto", locale).label;
 
@@ -324,7 +342,7 @@ export function MasterComposer({
       <label htmlFor={id} className="sr-only">
         {t("发给主控的消息", "Message to Master")}
       </label>
-      {writable.state === "checking" && (
+      {effectiveWritable.state === "checking" && (
         <p className="mb-2 inline-flex items-center gap-1.5 text-caption text-muted-foreground">
           <PixelGridLoader tone="accent" size="xs" />
           <ShimmerLabel>{t("正在连接主控…", "Connecting to Master…")}</ShimmerLabel>
@@ -345,7 +363,7 @@ export function MasterComposer({
           value={text}
           disabled={!ready}
           placeholder={
-            writable.state === "checking"
+            effectiveWritable.state === "checking"
               ? t("正在确认当前会话是否有权限给主控发消息…", "Checking whether this page may write…")
               : ready
                 ? t("输入发给主控的消息…", "Message Master…")
@@ -390,7 +408,7 @@ export function MasterComposer({
           </button>
         </div>
       </div>
-      {writable.state === "no" && <p className="mt-1.5 text-caption text-muted-foreground">{writable.reason}</p>}
+      {effectiveWritable.state === "no" && <p className="mt-1.5 text-caption text-muted-foreground">{effectiveWritable.reason}</p>}
       {problem && <p className="mt-1.5 text-caption text-destructive">{problem}</p>}
       {(draftStorageUnavailable || !durable) && (
         <StorageUnavailableWarning

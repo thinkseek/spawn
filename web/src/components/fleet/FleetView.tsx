@@ -7,6 +7,7 @@ import { agentNames, nameTask } from "../../home";
 import { copyFreshness, nodeAvailability, type Home } from "../../homeModel";
 import { sanitizeLinkError } from "../../linkHealth";
 import type { FleetContext } from "../../ordering";
+import type { SessionRole } from "../../token";
 import { RouteErrorBoundary, retryableLazy } from "../RouteErrorBoundary";
 import {
   LinkHealthBadge,
@@ -40,6 +41,7 @@ interface FleetViewProps {
   fleet: PollResult<Fleet>;
   context: FleetContext;
   readOnly?: boolean;
+  role?: SessionRole;
   onShowMissions: () => void;
   onOpenMission?: (missionId: number) => void;
   onOpenTask?: (missionId: number, taskId: number) => void;
@@ -112,7 +114,8 @@ export function FleetView(p: FleetViewProps) {
     home,
     fleet,
     context,
-    readOnly = false,
+    readOnly = true,
+    role,
     selectedId,
     onSelect,
     onOpenTimeline,
@@ -291,6 +294,8 @@ export function FleetView(p: FleetViewProps) {
               agent={selected}
               name={names.get(selected.session_id) ?? null}
               held={nameTask(selected, context)}
+              readOnly={readOnly}
+              role={role}
               onClose={() => onSelect(null)}
               onOpenTimeline={onOpenTimeline}
             />

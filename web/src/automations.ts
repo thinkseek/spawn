@@ -1,5 +1,5 @@
 /** Domain types, normalizers and API for the Spawn Automations panel (`#/automation`). */
-import { apiError, apiHeaders, peekApi, readApi, sameOriginFetch } from "./api.ts";
+import { apiError, apiHeaders, peekApi, readApi, reportUnauthorizedStatus, sameOriginFetch } from "./api.ts";
 
 export type MisfirePolicy = { kind: "skip" } | { kind: "catch_up_once" };
 
@@ -176,7 +176,10 @@ export async function postAutomationAct(
     headers: { ...apiHeaders(), "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
     body: JSON.stringify(payload),
   });
-  if (!response.ok) throw apiError(response.status, await response.text(), "write");
+  if (!response.ok) {
+    reportUnauthorizedStatus(response.status);
+    throw apiError(response.status, await response.text(), "write");
+  }
   return response.json();
 }
 

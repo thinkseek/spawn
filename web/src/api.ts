@@ -703,9 +703,10 @@ export async function postMaster(
   timeoutMs = MASTER_TIMEOUT_MS,
   extraHeaders?: Record<string, string>,
 ): Promise<{ status: number | null; body: unknown }> {
+  if (signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
   const controller = new AbortController();
   let timedOut = false;
-  const timer = window.setTimeout(() => {
+  const timer = globalThis.setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, timeoutMs);
@@ -721,7 +722,7 @@ export async function postMaster(
       return { status: null, body: { error: `No answer in ${Math.round(timeoutMs / 1000)} s.` } };
     throw cause;
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);
   }
 }

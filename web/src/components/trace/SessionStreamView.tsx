@@ -465,9 +465,10 @@ export function SessionStreamView(p: {
   executions: readonly KnownExecution[];
   commands: ReadonlyMap<string, KnownCommand>;
   to?: string | null;
+  readOnly?: boolean;
   header: ReactNode;
 }) {
-  const { sessionId, events, executions, commands, to = null, header } = p;
+  const { sessionId, events, executions, commands, to = null, readOnly = true, header } = p;
   const { t } = useLocale();
   const [filter, setFilter] = useState<StreamFilter>("all");
   const [noiseKind, setNoiseKind] = useStoredChoice<ToolNoiseModeKind>(
@@ -536,7 +537,15 @@ export function SessionStreamView(p: {
     [model.turns, layout],
   );
   const settleFrame = useRef(0);
-  useEffect(() => () => cancelAnimationFrame(settleFrame.current), []);
+  useEffect(
+    () => () => {
+      cancelAnimationFrame(settleFrame.current);
+      if (typeof CSS !== "undefined" && CSS.highlights) {
+        CSS.highlights.delete("multica-find-active");
+      }
+    },
+    [],
+  );
 
   const settle = useCallback((turnIndex: number, key: string | null, q = "") => {
     cancelAnimationFrame(settleFrame.current);
@@ -679,23 +688,25 @@ export function SessionStreamView(p: {
             className="w-24 bg-transparent text-micro text-foreground outline-none placeholder:text-faint-foreground sm:w-28"
           />
         </label>
-        <button
-          type="button"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            const sel = window.getSelection()?.toString().trim() ?? "";
-            sideChatDo({ kind: "open", quotedExcerpt: sel || null });
-          }}
-          aria-pressed={sideChat.kind !== "discarded"}
-          title={t("选中文字后点击即可就选中内容提问", "Select text first to ask about it")}
-          className={cx(
-            "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:min-h-10 pointer-coarse:px-2.5",
-            FOCUS_RING_INSET,
-          )}
-        >
-          <MessageCircleQuestion size={12} aria-hidden="true" />
-          {t("侧聊", "Side chat")}
-        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              const sel = window.getSelection()?.toString().trim() ?? "";
+              sideChatDo({ kind: "open", quotedExcerpt: sel || null });
+            }}
+            aria-pressed={sideChat.kind !== "discarded"}
+            title={t("选中文字后点击即可就选中内容提问", "Select text first to ask about it")}
+            className={cx(
+              "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:min-h-10 pointer-coarse:px-2.5",
+              FOCUS_RING_INSET,
+            )}
+          >
+            <MessageCircleQuestion size={12} aria-hidden="true" />
+            {t("侧聊", "Side chat")}
+          </button>
+        )}
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-surface-border bg-inset/40 px-4 py-2 text-micro sm:px-5">
@@ -815,12 +826,14 @@ export function SessionStreamView(p: {
             })}
           </nav>
         )}
-        <SelectionToolbar
-          scope={scrollRef}
-          sessionId={sessionId}
-          onAsk={(excerpt) => sideChatDo({ kind: "open", quotedExcerpt: excerpt })}
-        />
-        {sideChat.kind !== "discarded" && (
+        {!readOnly && (
+          <SelectionToolbar
+            scope={scrollRef}
+            sessionId={sessionId}
+            onAsk={(excerpt) => sideChatDo({ kind: "open", quotedExcerpt: excerpt })}
+          />
+        )}
+        {!readOnly && sideChat.kind !== "discarded" && (
           <SideChatPanel
             sessionId={sessionId}
             state={sideChat}
