@@ -618,8 +618,11 @@ pub(super) fn accept(store: &PostgresStore, flags: &Flags) -> Result<Value, Stri
 }
 
 #[rustfmt::skip]
-fn verify_review_intent(ctx: &spawn_postgres::TaskSigningContext, task: i64) -> Result<(), String> {
+fn verify_review_intent(ctx: &spawn_postgres::TaskSigningContext, task: i64, reviewer: &str) -> Result<(), String> {
     let Some(spec) = &ctx.held.contract.intent else { return Ok(()); };
+    if spawn_core::coord::same_model_family(reviewer, &ctx.producer) {
+        return Err(format!("self-review refused: reviewer {reviewer:?} shares model family with task {task} producer {:?}", ctx.producer));
+    }
     let ivs = spawn_core::coord::contract_intent_violations(spec, &ctx.held.contract.acceptance, Some(&ctx.producer));
     if ivs.is_empty() { return Ok(()); }
     let detail: Vec<_> = ivs.iter().map(|v| serde_json::to_string(v).unwrap_or_else(|_| format!("{v:?}"))).collect();
@@ -645,7 +648,7 @@ pub(super) fn sign_review_attestation(
             ctx.producer
         ));
     }
-    verify_review_intent(ctx, task)?;
+    verify_review_intent(ctx, task, reviewer)?;
     let acceptance = &ctx.held.contract.acceptance;
     if !acceptance
         .iter()
@@ -859,4 +862,161 @@ pub(crate) fn continuation_route(
         )
         .or_else(|_| route_preset_at(routed.difficulty, rejections, None, &catalog, now_ms)),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use spawn_core::coord::{
+        Acceptance, BaseRef, ContextRef, HandoffPacket, IntentSpec, NonEmpty, Outcome, Sha256,
+        TaskContract, Text, TightnessCheck, TightnessCheckKind, Witness, WitnessOracle,
+    };
+    use spawn_core::id::CommitId;
+    use spawn_postgres::{HeldContract, TaskSigningContext};
+
+    use super::verify_review_intent;
+
+    fn sample_intent(tightness_checks: Vec<TightnessCheck>) -> IntentSpec {
+        IntentSpec {
+            id: Text::new("intent-review-1").expect("id"),
+            must_hold: NonEmpty::new(vec![Text::new("preserve invariants").expect("mh")])
+                .expect("ne"),
+            must_not: NonEmpty::new(vec![Text::new("allow self review").expect("mn")]).expect("ne"),
+            witnesses: NonEmpty::new(vec![
+                Witness::Positive {
+                    id: Text::new("p1").expect("id"),
+                    claim: Text::new("clippy passes").expect("c"),
+                    oracle: Some(WitnessOracle::Check {
+                        name: Text::new("clippy").expect("n"),
+                    }),
+                },
+                Witness::Counterexample {
+                    id: Text::new("c1").expect("id"),
+                    claim: Text::new("zero wall gap").expect("c"),
+                    oracle: Some(WitnessOracle::Conservation {
+                        metric: Text::new("wall_gap_ms").expect("m"),
+                        max_violation: 0,
+                    }),
+                },
+            ])
+            .expect("ne"),
+            tightness_checks,
+        }
+    }
+
+    fn signing_ctx(producer: &str, intent: Option<IntentSpec>) -> TaskSigningContext {
+        let base_commit = CommitId::new("a".repeat(40)).expect("commit");
+        let snap = Sha256::of(b"snap");
+        let digest = Sha256::of(b"contract");
+        let base = BaseRef {
+            commit: base_commit.clone(),
+            snapshot: snap,
+        };
+        let contract = TaskContract {
+            task: 7,
+            revision: 1,
+            mission: 1,
+            source: Text::new("default").expect("src"),
+            base: base.clone(),
+            goal: Text::new("verify review intent").expect("goal"),
+            non_goals: Vec::new(),
+            leases: BTreeSet::new(),
+            invariants: BTreeSet::new(),
+            acceptance: NonEmpty::new(vec![
+                Acceptance::Review {},
+                Acceptance::Check {
+                    name: Text::new("clippy").expect("chk"),
+                },
+            ])
+            .expect("acc"),
+            context: ContextRef {
+                bundle: Sha256::of(b"bundle"),
+                through_event: 1,
+            },
+            split_from: None,
+            intent,
+        };
+        let handoff = HandoffPacket {
+            task: 7,
+            contract: digest,
+            commit: base_commit,
+            outcome: Outcome::Done {},
+            summary: Text::new("done").expect("summary"),
+            facts: Vec::new(),
+            artifacts: Vec::new(),
+            touched: BTreeSet::new(),
+            open: Vec::new(),
+        };
+        TaskSigningContext {
+            revisions: 1,
+            held: HeldContract {
+                revision: 1,
+                digest,
+                contract,
+                prior_bundle: None,
+            },
+            base_tree: "t0".into(),
+            producer: producer.into(),
+            handoff_base: base,
+            handoff_base_tree: "t0".into(),
+            handoff_digest: Sha256::of(b"handoff"),
+            handoff,
+            handoff_snapshot: snap,
+            handoff_tree: "t1".into(),
+            has_mission_gate: false,
+        }
+    }
+
+    #[test]
+    fn verify_review_intent_blocks_same_family_reviewer_and_bad_tightness() {
+        let clean = signing_ctx(
+            "claude-sonnet-4",
+            Some(sample_intent(vec![TightnessCheck {
+                kind: TightnessCheckKind::AdversarialSpecGaming {},
+                author_id: Text::new("claude-sonnet-4").expect("a"),
+                reviewer_id: Text::new("gemini-3-pro").expect("r"),
+                surviving_exploits: Vec::new(),
+            }])),
+        );
+        verify_review_intent(&clean, 7, "gemini-3-pro").expect("cross-family reviewer passes");
+
+        for same in ["claude-opus-4", "Claude Opus 5.5"] {
+            let err = verify_review_intent(&clean, 7, same).expect_err("same-family rejected");
+            assert!(
+                err.contains("self-review refused") && err.contains("model family"),
+                "{same}: {err}"
+            );
+        }
+
+        let bad_author_reviewer = signing_ctx(
+            "claude-sonnet-4",
+            Some(sample_intent(vec![TightnessCheck {
+                kind: TightnessCheckKind::BlindRoundTrip {},
+                author_id: Text::new("gpt-5").expect("a"),
+                reviewer_id: Text::new("gpt-4o").expect("r"),
+                surviving_exploits: Vec::new(),
+            }])),
+        );
+        let err = verify_review_intent(&bad_author_reviewer, 7, "gemini-3-pro")
+            .expect_err("same-family tightness check rejected");
+        assert!(err.contains("self_reviewed_tightness"), "{err}");
+
+        let bad_producer_tightness = signing_ctx(
+            "claude-sonnet-4",
+            Some(sample_intent(vec![TightnessCheck {
+                kind: TightnessCheckKind::AdversarialSpecGaming {},
+                author_id: Text::new("deepseek-v3").expect("a"),
+                reviewer_id: Text::new("claude-haiku-4").expect("r"),
+                surviving_exploits: Vec::new(),
+            }])),
+        );
+        let err = verify_review_intent(&bad_producer_tightness, 7, "gemini-3-pro")
+            .expect_err("producer-family tightness reviewer rejected");
+        assert!(err.contains("self_reviewed_tightness"), "{err}");
+
+        let no_intent = signing_ctx("claude-sonnet-4", None);
+        verify_review_intent(&no_intent, 7, "claude-opus-4")
+            .expect("non-intent contracts leave exact-name check to sign_review_attestation");
+    }
 }

@@ -239,6 +239,28 @@ fn witnesses_from_report_maps_anomalies_and_roundtrips_through_dsl() {
             .collect::<Vec<_>>(),
         vec!["zero_unclassified_events"]
     );
+
+    // Overlapping cohort + activity_window unclassified events must not be double-counted.
+    let overlap = json!({
+        "overall": {
+            "wall_gap_ms": 0,
+            "events": { "unclassified": { "task.x": 3 } },
+            "actors": { "ambiguous": 0 },
+            "failure_reasons": {}
+        },
+        "activity_window": { "events": { "unclassified": { "task.x": 3 } } }
+    });
+    let overlap_ws = witnesses_from_report(&overlap);
+    assert_eq!(overlap_ws.len(), 1);
+    assert!(
+        overlap_ws[0]
+            .claim()
+            .as_str()
+            .contains("3 unclassified event(s)")
+            && !overlap_ws[0].claim().as_str().contains("6 unclassified"),
+        "{}",
+        overlap_ws[0].claim().as_str()
+    );
 }
 
 #[test]

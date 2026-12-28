@@ -748,3 +748,105 @@ fn assert_adversarial_brief_task(tid: &str, env: &[(&str, &str)]) {
     );
     assert_eq!(missing_task.status.code(), Some(1));
 }
+
+#[test]
+fn cli_witness_from_delivery_report_and_unknown_task_subcommand_offline() {
+    let sc = ScratchDir::new("offline-report-and-task");
+    let report = json!({
+        "since_ms": 1_700_000_000_000_i64,
+        "until_ms": 1_700_086_400_000_i64,
+        "mission_id": 42,
+        "overall": {
+            "wall_gap_ms": 0,
+            "events": { "unclassified": { "task.odd": 3 } },
+            "actors": { "ambiguous": 0 },
+            "failure_reasons": { "infra_friction": 2 }
+        },
+        "activity_window": { "events": { "unclassified": { "task.odd": 3 } } }
+    });
+    let report_bytes = serde_json::to_vec(&report).unwrap();
+    let report_path = sc.write("delivery.json", &report_bytes);
+    let report_s = report_path.to_str().unwrap();
+
+    // File input without SPAWN_DATABASE_URL.
+    let dsl_out = run_spawn(
+        &[
+            "context",
+            "intent",
+            "witness-from-delivery",
+            "--report",
+            report_s,
+            "--format",
+            "dsl",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        dsl_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&dsl_out.stderr)
+    );
+    let dsl = String::from_utf8_lossy(&dsl_out.stdout);
+    assert!(
+        dsl.contains("zero_unclassified_events oracle=conservation:unclassified_events:0: 3 unclassified event(s)")
+            && !dsl.contains("6 unclassified")
+            && dsl.contains("fail_infra_friction oracle=conservation:failure_infra_friction:0"),
+        "{dsl}"
+    );
+
+    // Stdin (`-`) input + `--json` without SPAWN_DATABASE_URL.
+    let stdin_out = run_spawn(
+        &[
+            "context",
+            "intent",
+            "witness-from-delivery",
+            "--report",
+            "-",
+            "--json",
+        ],
+        Some(&report_bytes),
+        &[],
+    );
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let body = json_out(&stdin_out);
+    assert_eq!(body["mission_id"], json!(42));
+    assert_eq!(body["since_ms"], json!(1_700_000_000_000_i64));
+    assert_eq!(body["witnesses"].as_array().unwrap().len(), 2);
+
+    // Combining --report with PG window flags is rejected.
+    let bad_combo = run_spawn(
+        &[
+            "context",
+            "intent",
+            "witness-from-delivery",
+            "--report",
+            report_s,
+            "--since",
+            "1h",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(bad_combo.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_combo.stderr).contains("cannot combine --report"));
+
+    // Unknown `spawn task <subcommand>` fails before opening PG.
+    for bogus in ["split", "bogus"] {
+        let out = run_spawn(&["task", bogus], None, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{bogus}: {stderr}");
+        assert!(
+            stderr.contains(&format!("unknown task subcommand '{bogus}'"))
+                && stderr.contains("usage:")
+                && !stderr.contains("SPAWN_DATABASE_URL"),
+            "{bogus}: {stderr}"
+        );
+    }
+}

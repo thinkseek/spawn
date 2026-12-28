@@ -88,7 +88,7 @@ fn cli_usage_missing_db_ack_help_word_and_offline_json_schemas() {
         &["status"][..],
         &["say", "agent_supervisor", "hi"],
         &["fleet"],
-        &["task", "list"],
+        &["task", "stages", "--id", "1"],
     ] {
         let out = spawn(args, &[]);
         assert_eq!(out.status.code(), Some(1));

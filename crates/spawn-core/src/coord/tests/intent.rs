@@ -1171,6 +1171,17 @@ fn tightness_blocks_same_model_family_and_producer_family_self_review() {
         "claude"
     );
     assert_eq!(crate::coord::intent::model_family("model-a-v2"), "model-a");
+    assert!(crate::coord::same_model_family(
+        "claude-opus-4",
+        "claude-sonnet-4"
+    ));
+    assert!(!crate::coord::same_model_family("claude-opus-4", "gpt-5"));
+
+    let overlap_metrics = crate::coord::delivery_conservation_metrics(&serde_json::json!({
+        "overall": { "events": { "unclassified": { "x": 3 } } },
+        "activity_window": { "events": { "unclassified": { "x": 3 } } }
+    }));
+    assert_eq!(overlap_metrics.get("unclassified_events").copied(), Some(3));
 
     let anchor = base_ref(1, "s0");
     let r1 = base_ref(2, "s1");

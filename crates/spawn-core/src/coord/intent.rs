@@ -90,6 +90,15 @@ pub(super) fn model_family(raw: &str) -> String {
     }
     toks[..end].join("-")
 }
+/// Whether two principal or model identifiers belong to the same model family.
+pub fn same_model_family(a: &str, b: &str) -> bool {
+    let (fa, fb) = (model_family(a), model_family(b));
+    if fa.is_empty() || fb.is_empty() {
+        canonical_principal(a) == canonical_principal(b)
+    } else {
+        fa == fb
+    }
+}
 fn find_w<'a>(nd: &'a IntentSpec, pw: &Witness) -> Option<&'a Witness> {
     nd.witnesses
         .iter()
@@ -296,10 +305,9 @@ fn verify_node(
         .collect();
     node.must_not.iter().for_each(|mn| emit!(holds.contains(&norm_text(mn.as_str())) => out, BoundaryOverlap { node_id: id.clone(), claim: mn.clone() }));
     for tc in &node.tightness_checks {
-        let actors_same =
-            model_family(tc.author_id.as_str()) == model_family(tc.reviewer_id.as_str());
+        let actors_same = same_model_family(tc.author_id.as_str(), tc.reviewer_id.as_str());
         let producer_review =
-            producer.is_some_and(|p| model_family(tc.reviewer_id.as_str()) == model_family(p));
+            producer.is_some_and(|p| same_model_family(tc.reviewer_id.as_str(), p));
         emit!(actors_same => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.author_id.clone() });
         emit!(producer_review => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.reviewer_id.clone() });
         tc.surviving_exploits.iter().for_each(|ex| emit!(!ce_ids.contains(ex.as_str()) => out, UnclosedExploit { node_id: id.clone(), exploit_id: ex.clone() }));
@@ -524,7 +532,7 @@ pub fn delivery_conservation_metrics(report: &serde_json::Value) -> Map<String, 
     let ov = &report["overall"];
     let mut m = Map::from([
         ("wall_gap_ms".into(), ov["wall_gap_ms"].as_i64().and_then(|g| u64::try_from(g).ok()).unwrap_or(0)),
-        ("unclassified_events".into(), sum(&ov["events"]["unclassified"]).saturating_add(sum(&report["activity_window"]["events"]["unclassified"]))),
+        ("unclassified_events".into(), sum(&ov["events"]["unclassified"]).max(sum(&report["activity_window"]["events"]["unclassified"]))),
         ("ambiguous_actors".into(), ov["actors"]["ambiguous"].as_u64().unwrap_or(0)),
     ]);
     for (k, v) in ov["failure_reasons"].as_object().into_iter().flatten() {
