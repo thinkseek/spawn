@@ -22,6 +22,8 @@ use crate::{context, sources, supervise};
 pub(crate) struct Runtime {
     pub(crate) bridge: Bridge,
     pub(crate) observer: Observer,
+    pub(crate) judge: Option<Arc<dyn StateJudge>>,
+    pub(crate) guardian_judge: crate::guardian_judge::GuardianJudge,
     store: Arc<spawn_postgres::PostgresStore>,
 }
 
@@ -37,8 +39,15 @@ impl Runtime {
         Ok(Self {
             bridge,
             observer,
+            judge: None,
+            guardian_judge: crate::guardian_judge::GuardianJudge::default(),
             store,
         })
+    }
+
+    pub(crate) fn with_judge(mut self, judge: Arc<dyn StateJudge>) -> Self {
+        self.judge = Some(judge);
+        self
     }
 
     pub(crate) fn reconnect(&mut self) -> Result<(), String> {
@@ -180,13 +189,17 @@ fn runtime_with(flags: &Flags, lease_recovery: LeaseRecovery) -> Result<Runtime,
     }
     let context = context::HostContext::new(Arc::clone(&store), terminals);
     let mut observer = Observer::new(log).with_context(Arc::new(context));
+    let mut attached_judge: Option<Arc<dyn StateJudge>> = None;
     if let Some(j) = judge(flags) {
-        observer = observer.with_judge(Arc::new(crate::judge_watch::WatchedJudge::new(
-            j,
-            store.clone(),
-        )));
+        let watched: Arc<dyn StateJudge> =
+            Arc::new(crate::judge_watch::WatchedJudge::new(j, store.clone()));
+        observer = observer.with_judge(Arc::clone(&watched));
+        attached_judge = Some(watched);
     }
-    let recovered = Runtime::recovered(bridge, observer, store)?;
+    let mut recovered = Runtime::recovered(bridge, observer, store)?;
+    if let Some(j) = attached_judge {
+        recovered = recovered.with_judge(j);
+    }
     if let Err(e) = missions.republish() {
         eprintln!("sources: {e}; a push lost with the last process waits for its next");
     }

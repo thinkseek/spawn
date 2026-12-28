@@ -1936,6 +1936,8 @@
       "summary": "Zero-dependency HTTP/1.1 Jev judge client (`spawn-jev`), credential-isolated model/Jev relays, and judge health watch.",
       "files": [
         "crates/spawn-cli/src/context.rs",
+        "crates/spawn-cli/src/guardian_judge.rs",
+        "crates/spawn-cli/src/guardian_judge_tests.rs",
         "crates/spawn-cli/src/judge_watch.rs",
         "crates/spawn-cli/tests/model_relay.rs",
         "crates/spawn-jev/Cargo.toml",
