@@ -340,7 +340,10 @@ export function reportUnauthorizedStatus(status: number | null): void {
 export const getServeToken = (): string | null => serveToken;
 export const getInitialTokenProblem = (): string | null => initialTokenProblem;
 
-function applyServeToken(next: string | null, options?: { keepLive?: boolean }): boolean {
+function applyServeToken(
+  next: string | null,
+  options?: { keepLive?: boolean; advanceEpoch?: boolean },
+): boolean {
   const normalized = next === null ? null : serveCredential(next);
   serveToken = normalized;
   initialTokenProblem = null;
@@ -358,13 +361,18 @@ function applyServeToken(next: string | null, options?: { keepLive?: boolean }):
     advanceAuthEpoch("signed_out");
     return serveToken === null && authEpoch === ep + 1 && authCredentialSyncEpoch === cred;
   }
+  if (options?.advanceEpoch === false) return serveToken === normalized;
   const ep = authEpoch;
   const sync = authSyncEpoch;
   advanceAuthEpoch("updated");
+  live.restart();
   return serveToken === normalized && authEpoch === ep + 1 && authSyncEpoch === sync;
 }
 
-export function setServeToken(next: string | null, options?: { keepLive?: boolean }): void {
+export function setServeToken(
+  next: string | null,
+  options?: { keepLive?: boolean; advanceEpoch?: boolean },
+): void {
   applyServeToken(next, options);
 }
 
@@ -477,6 +485,7 @@ if (typeof window !== "undefined") {
     if (change.kind === "token_updated") {
       serveToken = change.token;
       advanceAuthEpoch("updated");
+      live.restart();
       emitAuthSync(change);
     }
   });
@@ -730,6 +739,7 @@ export async function postMaster(
 export const live = new LiveStream({
   fetch: sameOriginFetch,
   headers: apiHeaders,
+  authEpoch: getAuthEpoch,
   channel: () =>
     typeof BroadcastChannel === "function" ? new BroadcastChannel(CHANNEL_NAME) : null,
   locks:

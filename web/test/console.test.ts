@@ -1669,3 +1669,16 @@ test("snapshot ETag bypass is scoped to refreshSeq increments on the same addres
   assert.match(src, /snapshotRefreshBypass/);
   assert.doesNotMatch(src, /bypassNextRef\.current = refreshSeq > 0/);
 });
+
+test("deriveAgentPresence redacts URLs and credentials in API-error and CLI-modal details", () => {
+  const base = { guardianStatus: "idle", nodeOnline: true, liveAddress: "n252/t1", role: "guardian" } as const;
+  const api = deriveAgentPresence({ ...base, screenPreview: ["API Error: Request rejected (429) https://api.example.com/v1?token=spw_secret123"] }, "en");
+  assert.equal(api.kind, "attention");
+  assert.doesNotMatch(api.detail, /https?:\/\/|spw_secret123|token=/i);
+  const modal = deriveAgentPresence({ ...base, screenPreview: ["enter continue · esc skip Authorization: Bearer sd1.dev.secret"] }, "en");
+  assert.equal(modal.verb, "Terminal Prompt");
+  assert.doesNotMatch(modal.detail, /sd1\.|Bearer/i);
+  const urlModal = deriveAgentPresence({ ...base, screenPreview: ["Syntax theme: Monokai https://example.com/?token=abc"] }, "en");
+  assert.equal(urlModal.kind, "attention");
+  assert.doesNotMatch(urlModal.detail, /https?:\/\/|token=/i);
+});

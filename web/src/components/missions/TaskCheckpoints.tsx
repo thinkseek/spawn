@@ -1,5 +1,5 @@
 import { GitBranch, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { postTaskCheckpointAction } from "../../api";
 import { appStore } from "../../appStore";
@@ -53,6 +53,10 @@ export function TaskCheckpoints(p: {
   const { data } = useResource<TaskCheckpointView, LiveSignal, LiveTopic>(appStore, url);
 
   const [feedback, setFeedback] = useState<ActionFeedback>({ state: "idle" });
+  const taskIdRef = useRef(taskId);
+  taskIdRef.current = taskId;
+  const actionEpochRef = useRef(0);
+  useEffect(() => () => { actionEpochRef.current += 1; }, []);
   const sync = data?.sync ?? p.initialSync ?? null;
   const checkpoints = data?.checkpoints ?? [];
   if (
@@ -64,6 +68,8 @@ export function TaskCheckpoints(p: {
 
   const runAction = (action: CheckpointActionKind, entry: TaskCheckpointEntry) => {
     if (readOnly) return;
+    const epoch = ++actionEpochRef.current;
+    const current = () => actionEpochRef.current === epoch && taskIdRef.current === taskId;
     const rowKey = `${action}:${entry.job_id}:${entry.turn_seq}`;
     const unreachable = t("无法连接服务端", "Server not reachable");
     setFeedback({ state: "sending", key: rowKey });
@@ -73,6 +79,7 @@ export function TaskCheckpoints(p: {
       newKey(),
     ).then(
       ({ status, body }) => {
+        if (!current()) return;
         const obj = readObject(body);
         if (status === 200 && obj.ok === true) {
           const branch = typeof obj.branch === "string" ? obj.branch : null;
@@ -90,7 +97,7 @@ export function TaskCheckpoints(p: {
             typeof obj.error === "string" ? obj.error : status === null ? unreachable : `HTTP ${status}`,
         });
       },
-      () => setFeedback({ state: "error", key: rowKey, message: unreachable }),
+      () => { if (current()) setFeedback({ state: "error", key: rowKey, message: unreachable }); },
     );
   };
 

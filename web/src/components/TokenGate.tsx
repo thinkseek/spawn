@@ -98,10 +98,10 @@ export function TokenGate(p: TokenGateProps) {
           }
           const epochBeforeClear = getAuthEpoch();
           const syncBeforeClear = getAuthSyncEpoch();
-          setServeToken(null, { keepLive: true });
+          setServeToken(null, { keepLive: true, advanceEpoch: false });
           if (
             getServeToken() !== null ||
-            getAuthEpoch() !== epochBeforeClear + 1 ||
+            getAuthEpoch() !== epochBeforeClear ||
             getAuthSyncEpoch() !== syncBeforeClear
           ) {
             return;

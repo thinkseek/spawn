@@ -10,7 +10,8 @@ import {
   serveCredential, takeUrlToken, unauthorizedReason, validateSubmittedToken, verifyTokenWithFetch,
 } from "../src/token.ts";
 import {
-  AUTH_SESSION_RETRY_MAX, authSessionRetryDelayMs, bindDeviceCookieWithFetch, cookieBindWarning,
+  AUTH_SESSION_RETRY_MAX, AUTH_SESSION_SLOW_RETRY_MS, AUTH_SESSION_TIMEOUT_MS,
+  authSessionRetryDelayMs, bindDeviceCookieWithFetch, cookieBindWarning,
   bindDeviceWithFetch, buildDevicePairingUrl, createSignOutCoordinator, fetchAuthSessionWithFetch,
   isDeviceTokenFormat, isTransientAuthSessionError, listDevicesWithFetch, logoutDeviceWithFetch,
   normalizeAuthSession, renameDeviceWithFetch, revokeDeviceWithFetch, sessionRoleForVerifiedSession,
@@ -24,6 +25,8 @@ import {
   subscribeAuthEpoch, subscribeAuthSync, verifyAndApplyToken,
 } from "../src/api.ts";
 import { fetchOptionalEpisodes } from "../src/episodes.ts";
+import { postAutomationAct } from "../src/automations.ts";
+import { runWildFileScan } from "../src/featureCoverage.ts";
 import { fetchSegmentCiphertext, resolveSegmentCiphertextUrl } from "../src/rawArchive.ts";
 import {
   clearSnapshots, isSnapshotAllowed, loadSnapshots, MAX_ENTRY_CHARS, MAX_SNAPSHOT_AGE_MS,
@@ -484,4 +487,36 @@ test("transient auth session failures retry with bounded backoff; 401 stays unau
     /authSessionPending/,
     /data-terminal-auth-pending/,
   ]) assert.match(appSrc, re);
+});
+
+test("stale 401 from a superseded token does not emit unauthorized for the new token", async () => {
+  const events: string[] = [], unsub = subscribeAuthSync((e) => events.push(e.kind)), originalFetch = globalThis.fetch;
+  const pending: Array<(r: Response) => void> = [], deferred = () => new Promise<Response>((resolve) => pending.push(resolve));
+  globalThis.fetch = (async () => deferred()) as typeof fetch;
+  try {
+    setServeToken("spw_token_a");
+    const calls = [postAutomationAct({ op: "pause", id: 1 }, "k1").catch((e) => e), runWildFileScan(new AbortController().signal).catch((e) => e), fetchOptionalEpisodes({ fetchImpl: (() => deferred()) as typeof fetch })];
+    setServeToken("spw_token_b");
+    assert.equal(pending.length, 3);
+    for (const resolve of pending) resolve(new Response(JSON.stringify({ error: "nope" }), { status: 401 }));
+    await Promise.all(calls);
+    assert.deepEqual(events, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setServeToken(null, { keepLive: true, advanceEpoch: false });
+    unsub();
+  }
+});
+
+test("auth refresh isolates background updates and auto-bind uses a single epoch", () => {
+  assert.ok(AUTH_SESSION_TIMEOUT_MS > 0 && AUTH_SESSION_SLOW_RETRY_MS > 0);
+  setServeToken("spw_tok_a");
+  const ep = getAuthEpoch();
+  setServeToken(null, { keepLive: true, advanceEpoch: false });
+  assert.deepEqual([getServeToken(), getAuthEpoch()], [null, ep]);
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  for (const re of [/AUTH_SESSION_TIMEOUT_MS/, /AUTH_SESSION_SLOW_RETRY_MS/, /advanceEpoch: false/, /authSessionError/, /key=\{route\.detail/, /auth_epoch: sseAuthEpoch/]) assert.match(app, re);
+  const grading = readFileSync(new URL("../src/components/grading/GradingView.tsx", import.meta.url), "utf8");
+  for (const re of [/useAuthReset/, /etagRef\.current = null/, /setEpData\(null\)/, /getAuthEpoch\(\) !== ep/]) assert.match(grading, re);
+  setServeToken(null);
 });

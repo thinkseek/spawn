@@ -1,4 +1,4 @@
-import { apiError, apiHeaders, peekApi, readApi, reportUnauthorizedStatus, sameOriginFetch } from "./api.ts";
+import { apiError, apiHeaders, getAuthEpoch, peekApi, readApi, reportUnauthorizedStatus, sameOriginFetch } from "./api.ts";
 import { FEATURE_KINDS, RELATION_KINDS, type FeatureKind, type RelationKind } from "./features.ts";
 import {
   isRecord,
@@ -234,6 +234,7 @@ async function postCoverage(
   signal?: AbortSignal,
   mission: number | null = null,
 ): Promise<FeatureCoverageResponse> {
+  const ep = getAuthEpoch();
   const response = await sameOriginFetch(coverageUrl(path, mission), {
     method: "POST",
     signal,
@@ -241,7 +242,7 @@ async function postCoverage(
     headers: { ...apiHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  reportUnauthorizedStatus(response.status);
+  if (!signal?.aborted && getAuthEpoch() === ep) reportUnauthorizedStatus(response.status);
   return parseCoverageHttpResponse(response, (status, detail) => apiError(status, detail, "write"));
 }
 

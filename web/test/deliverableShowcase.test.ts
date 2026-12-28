@@ -7,7 +7,7 @@ import "./harness/tsxLoader.ts";
 import type { Mission, MissionTask } from "../src/missions.ts";
 
 test("Markdown renders GFM tables, safe deliverable images, and blocks unsafe URLs", async () => {
-  const { Markdown } = await import("../src/components/missions/Markdown.tsx");
+  const { Markdown, isSafeMediaUrl } = await import("../src/components/missions/Markdown.tsx");
   const md = [
     "# Verification",
     "",
@@ -17,6 +17,10 @@ test("Markdown renders GFM tables, safe deliverable images, and blocks unsafe UR
     "",
     "![Live UI screenshot](/api/deliverables/media/" + "a".repeat(64) + ")",
     "![Blocked](javascript:alert(1))",
+    "![Local](http://localhost:8787/api/local.png)",
+    "![Loopback](http://127.0.0.1:8787/api/loopback.png)",
+    "![Evil host](http://localhost.evil.com/x.png)",
+    "![Evil ip](http://127.0.0.1.evil.com/x.png)",
     "See [report](https://example.com/r), `inline_id`, and [bad](javascript:void(0)).",
     "",
     "```poetry",
@@ -41,10 +45,15 @@ test("Markdown renders GFM tables, safe deliverable images, and blocks unsafe UR
   assert.match(html, /prose-poetry/);
   assert.match(html, /prose-poetry-vertical/);
   assert.match(html, /opacity-45">，<\/span>/);
+  assert.match(html, /src="http:\/\/localhost:8787\/api\/local\.png"/);
+  assert.match(html, /src="http:\/\/127\.0\.0\.1:8787\/api\/loopback\.png"/);
+  assert.doesNotMatch(html, /src="http:\/\/localhost\.evil\.com|src="http:\/\/127\.0\.0\.1\.evil\.com/);
+  for (const bad of ["http://localhost.evil.com/x.png", "http://127.0.0.1.evil.com/x.png", "javascript:alert(1)"])
+    assert.equal(isSafeMediaUrl(bad), false, bad);
 });
 
 test("DeliverableShowcase renders screenshot gallery and rich non-screenshot outcome cards", async () => {
-  const { DeliverableShowcase } = await import("../src/components/missions/DeliverableShowcase.tsx");
+  const { DeliverableShowcase, safeDeliverableMediaUrl } = await import("../src/components/missions/DeliverableShowcase.tsx");
   const mission = { id: 7, text: "PA", state: "active", tasks: [] } as unknown as Mission;
   const task = {
     id: 1701,
@@ -79,4 +88,13 @@ test("DeliverableShowcase renders screenshot gallery and rich non-screenshot out
   assert.match(html, /Hybrid Compute Medium UI/);
   assert.match(html, /\+18% throughput/);
   assert.match(html, /4cec662/);
+  for (const [url, ok] of [["/api/deliverables/media/abc", true], ["https://cdn.example/x.png", true], ["http://127.0.0.1:8787/x", true], ["javascript:alert(1)", false], ["//evil.example/x.png", false], ["/api/deliverables/../secret", false]] as const)
+    assert.equal(safeDeliverableMediaUrl(url) !== null, ok, url);
+  const media = (url: string) => ({ sha256: "c".repeat(64), mission_id: 7, task_id: 1701, kind: "screenshot", title: "Shot", caption: "", rel_path: "x.png", mime: "image/png", size_bytes: 1, created_at_ms: 0, url });
+  const mixed = renderToStaticMarkup(createElement(DeliverableShowcase, {
+    mission, deliverables: [],
+    media: [media("javascript:alert(1)"), media("//evil.example/x.png"), media("https://cdn.example/ok.png")],
+  }));
+  assert.doesNotMatch(mixed, /javascript:|evil\.example/);
+  assert.match(mixed, /https:\/\/cdn\.example\/ok\.png/);
 });

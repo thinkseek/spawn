@@ -25,6 +25,7 @@ export const DEFAULT_POLL_INTERVAL_MS = 2_000;
 export const DEFAULT_HIDDEN_INTERVAL_MS = 60_000;
 export const LIVE_STRETCH = 4;
 export const CHECKED_AT_INTERVAL_MS = 30_000;
+export const MAX_MISSING_SNAPSHOTS = 256;
 
 export function pollStoreKey(key: string): string {
   return `poll:${key}`;
@@ -261,6 +262,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
 
   register<T>(spec: ResourceSpec<T, TTopic>): ResourceHandle<T> {
     const key = resourceSpecKey(spec);
+    this.missingSnapshots.delete(key);
     const existing = this.entries.get(key);
     const isLoad = typeof spec.load === "function";
     if (existing) {
@@ -435,6 +437,10 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (entry) return entry.snapshot as ResourceSnapshot<T>;
     let missing = this.missingSnapshots.get(url);
     if (!missing) {
+      if (this.missingSnapshots.size >= MAX_MISSING_SNAPSHOTS) {
+        const oldest = this.missingSnapshots.keys().next().value;
+        if (oldest !== undefined) this.missingSnapshots.delete(oldest);
+      }
       missing = {
         url,
         data: null,
@@ -580,6 +586,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (this.disposed) return;
     this.disposed = true;
     for (const entry of this.entries.values()) this.stopEntry(entry, true);
+    this.missingSnapshots.clear();
     this.listeners.clear();
     this.legacyListeners.clear();
     this.resetListeners.clear();
@@ -589,6 +596,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     const revalidate = options?.revalidate ?? true;
     this._resetCount += 1;
     this.suspended = !revalidate;
+    this.missingSnapshots.clear();
     for (const entry of this.entries.values()) {
       const hadPaintSeed = entry.load !== null && !entry.hasServer && entry.server !== undefined;
       const changed =

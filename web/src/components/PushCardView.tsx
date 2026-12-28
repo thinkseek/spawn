@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { actVerdict } from "../approvals.ts";
-import { apiHeaders, postApprovalAct, reportUnauthorizedStatus, sameOriginFetch } from "../api.ts";
+import { apiHeaders, getAuthEpoch, postApprovalAct, reportUnauthorizedStatus, sameOriginFetch } from "../api.ts";
 import { newKey } from "../input.ts";
 import { cardFromHash, formatCost, type PushCard } from "../push.ts";
 import { FOCUS_RING, cx, useLocale } from "./ui.tsx";
@@ -62,19 +62,20 @@ function PushCardBody({ card, readOnly }: { card: PushCard | null; readOnly: boo
   useEffect(() => {
     if (readOnly || !card || card.status !== "needs_decision" || !card.session_id) return;
     const controller = new AbortController();
+    const ep = getAuthEpoch();
     sameOriginFetch("/api/approvals", {
       headers: apiHeaders(),
       signal: controller.signal,
     })
       .then((response) => {
         if (!response.ok) {
-          reportUnauthorizedStatus(response.status);
+          if (!controller.signal.aborted && getAuthEpoch() === ep) reportUnauthorizedStatus(response.status);
           return null;
         }
         return response.json();
       })
       .then((raw: { items?: ApprovalItem[] } | null) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || getAuthEpoch() !== ep) return;
         const found = raw?.items?.find((row) => row.session_id === card.session_id) ?? null;
         setItem(found);
       })

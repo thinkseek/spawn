@@ -157,6 +157,8 @@ export function sessionRoleForVerifiedSession(
 }
 
 export const AUTH_SESSION_RETRY_MAX = 5;
+export const AUTH_SESSION_TIMEOUT_MS = 10_000;
+export const AUTH_SESSION_SLOW_RETRY_MS = 30_000;
 export function isTransientAuthSessionError(status: number, code?: string): boolean { return code === "invalid_payload" || status === 0 || status === 408 || status === 425 || status === 429 || status >= 500; }
 export function authSessionRetryDelayMs(retry: number): number | null { return Number.isInteger(retry) && retry >= 0 && retry < AUTH_SESSION_RETRY_MAX ? Math.min(8_000, 500 * 2 ** retry) : null; }
 

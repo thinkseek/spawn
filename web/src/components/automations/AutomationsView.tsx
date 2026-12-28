@@ -6,7 +6,7 @@ import {
   History,
   PackageCheck,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
   describeTrigger,
@@ -81,6 +81,14 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [busyRunId, setBusyRunId] = useState<number | null>(null);
   const [actError, setActError] = useState<string | null>(null);
+  const actionAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => actionAbortRef.current?.abort(), []);
+  const beginAction = () => {
+    actionAbortRef.current?.abort();
+    const controller = new AbortController();
+    actionAbortRef.current = controller;
+    return controller;
+  };
   const board = useStorePoll<AutomationsBoard>(
     `automations:${refreshSeq}`,
     fetchAutomations,
@@ -89,28 +97,30 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
   );
 
   const runAction = async (id: number, op: "pause" | "resume" | "cancel" | "revoke_auth") => {
+    const controller = beginAction();
     setBusyId(id);
     setActError(null);
     try {
-      await postAutomationAct({ op, id }, `ui-auto-${op}-${id}-${Date.now()}`);
-      setRefreshSeq((n) => n + 1);
+      await postAutomationAct({ op, id }, `ui-auto-${op}-${id}-${Date.now()}`, controller.signal);
+      if (!controller.signal.aborted) setRefreshSeq((n) => n + 1);
     } catch (err) {
-      setActError(err instanceof Error ? err.message : String(err));
+      if (!controller.signal.aborted) setActError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyId(null);
+      if (!controller.signal.aborted) setBusyId(null);
     }
   };
 
   const runApprovePublish = async (runId: number) => {
+    const controller = beginAction();
     setBusyRunId(runId);
     setActError(null);
     try {
-      await approveAutomationPublish(runId);
-      setRefreshSeq((n) => n + 1);
+      await approveAutomationPublish(runId, undefined, controller.signal);
+      if (!controller.signal.aborted) setRefreshSeq((n) => n + 1);
     } catch (err) {
-      setActError(err instanceof Error ? err.message : String(err));
+      if (!controller.signal.aborted) setActError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyRunId(null);
+      if (!controller.signal.aborted) setBusyRunId(null);
     }
   };
 

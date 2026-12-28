@@ -1,5 +1,5 @@
 /** Domain types, normalizers and API for the Spawn Automations panel (`#/automation`). */
-import { apiError, apiHeaders, peekApi, readApi, reportUnauthorizedStatus, sameOriginFetch } from "./api.ts";
+import { apiError, apiHeaders, getAuthEpoch, peekApi, readApi, reportUnauthorizedStatus, sameOriginFetch } from "./api.ts";
 
 export type MisfirePolicy = { kind: "skip" } | { kind: "catch_up_once" };
 
@@ -192,14 +192,17 @@ export const peekAutomations = (): AutomationsBoard | null =>
 export async function postAutomationAct(
   payload: Record<string, unknown>,
   idempotencyKey: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
+  const ep = getAuthEpoch();
   const response = await sameOriginFetch("/api/automations/act", {
     method: "POST",
+    signal,
     headers: { ...apiHeaders(), "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
     body: JSON.stringify(payload),
   });
   if (!response.ok) {
-    reportUnauthorizedStatus(response.status);
+    if (!signal?.aborted && getAuthEpoch() === ep) reportUnauthorizedStatus(response.status);
     throw apiError(response.status, await response.text(), "write");
   }
   return response.json();
@@ -208,7 +211,8 @@ export async function postAutomationAct(
 export const approveAutomationPublish = (
   runId: number,
   idempotencyKey = `ui-auto-approve-publish-${runId}-${Date.now()}`,
-): Promise<unknown> => postAutomationAct(approvePublishPayload(runId), idempotencyKey);
+  signal?: AbortSignal,
+): Promise<unknown> => postAutomationAct(approvePublishPayload(runId), idempotencyKey, signal);
 
 export const formatUsdMicros = (micros: number): string =>
   `$${((Number.isFinite(micros) ? micros : 0) / 1_000_000).toFixed(4)}`;
