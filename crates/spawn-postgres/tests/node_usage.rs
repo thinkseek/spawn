@@ -775,7 +775,9 @@ fn proxy_usage_dedups_against_fleet_and_remote_with_trend_parity() {
     );
     assert!((ext["usd"].as_f64().unwrap() - 0.40).abs() < 1e-9);
 
-    let win = store.cost_window(h1, h3 + HOUR_MS).unwrap();
+    let win = store
+        .cost_window_for_mission(h1, h3 + HOUR_MS, None)
+        .unwrap();
     let trend = store
         .cost_trend_for_mission(h1, h3 + HOUR_MS, HOUR_MS, None)
         .unwrap();

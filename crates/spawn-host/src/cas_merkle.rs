@@ -1546,22 +1546,6 @@ impl CasMerkleStore {
         Ok(scanner.entries)
     }
 
-    /// Check that a candidate tree contains zero untracked ignored/sensitive files (fail-closed).
-    pub fn verify_no_ignored_untracked_leaks(
-        &self,
-        workspace_dir: &Path,
-        candidate_tree: &Digest,
-        policy: &TrackedSetPolicy<'_>,
-    ) -> Result<(), D6StoreError> {
-        self.verify_no_ignored_untracked_leaks_tracking(
-            workspace_dir,
-            candidate_tree,
-            policy,
-            &[],
-            false,
-        )
-    }
-
     pub(crate) fn verify_no_ignored_untracked_leaks_tracking(
         &self,
         workspace_dir: &Path,

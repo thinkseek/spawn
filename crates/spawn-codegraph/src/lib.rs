@@ -20,30 +20,6 @@ use scaffold::file_name;
 /// Source files larger than this are skipped rather than read.
 pub const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Known static-analysis blind spots and their error direction.
-pub const LIMITS: [&str; 20] = [
-    "value-flow-without-a-named-path: misses an edge",
-    "rust-shadowing-is-approximated: explicit names, child modules, crates, local items, then declarations behind globs, then macro mentions",
-    "cfg-not-evaluated: adds an edge",
-    "macro-generated-items: a name only an item-level macro call mentions is a guess with precision macro, consulted after every real declaration; others miss an edge",
-    "deep-or-oversized-code-degrades: a file nesting brackets past 256 levels is unparsed (no outgoing edges); a part that cannot be cut to the parser's token budget is read with a token walk (token_fallback: its a::b paths only)",
-    "only-rust-js-ts-python-go-and-their-manifests-are-read: other files (vue, svelte, shell, ...) have no edges",
-    "js-ts-resolution-has-no-node-modules: external packages are counted, never followed; a dist/ target not in scope falls back to src/index or the package.json at precision package",
-    "js-ts-barrels-follow-named-imports-only: default and namespace imports stop at the barrel",
-    "js-ts-dynamic-import-of-a-non-literal-is-counted-not-guessed",
-    "jsx-text-is-lexed-as-code: an apostrophe or quote in JSX text hides at most the rest of its line; a backtick or a block comment that never closes makes the file unparsed (no outgoing edges)",
-    "tsconfig-references-are-not-followed: each project resolves with its nearest tsconfig.json / jsconfig.json and its extends chain only",
-    "import-meta-glob-is-not-expanded: import.meta.glob(...) patterns and new URL(..., import.meta.url) miss an edge",
-    "python-sys-path-and-dynamic-imports-not-followed: runtime sys.path mutation and non-literal importlib.import_module(...) calls are counted, not guessed",
-    "python-stdlib-and-external-packages-counted-not-followed: external distributions and Python stdlib imports increment external_imports without synthetic edges",
-    "python-init-barrels-follow-static-reexports-only: __init__.py/__init__.pyi re-export chains follow named from-imports, stars, and static __all__ up to 8 hops",
-    "go-build-tags-not-evaluated: build-constrained files are all indexed together and may add edges across OS/arch constraints",
-    "go-imports-resolve-at-package-granularity: importing a Go package connects to all non-test .go files in that directory rather than individual symbols",
-    "reachability-is-per-file-not-per-item",
-    "references-resolve-only-to-in-scope-inventory-files",
-    "globs-are-not-chased-across-globs: a glob whose leading segment comes only from another glob (use super::*; use sub::*;) is not resolved; names it brings miss an edge",
-];
-
 /// Pure-Rust Go source header extractor (`package` clause and static `import` declarations).
 pub mod go {
     use spawn_core::feature_deps::Scope;

@@ -205,7 +205,9 @@ fn cost_folding_budgets_trends_sessions_archives_and_backfill() {
             &[],
         )
         .unwrap();
-    let win = store.cost_window(now - DAY_MS, now + 10_000).unwrap();
+    let win = store
+        .cost_window_for_mission(now - DAY_MS, now + 10_000, None)
+        .unwrap();
     near(&win["total"]["usd"], 0.45, "0.30 in + 0.15 out");
     let sum = store.cost_summary(now - DAY_MS, now + 10_000).unwrap();
     near(&sum["total"]["usd"], 0.45, "summary total");
@@ -214,14 +216,19 @@ fn cost_folding_budgets_trends_sessions_archives_and_backfill() {
     near(&budgets[0]["spent_usd"], 0.45, "spent");
     assert_eq!(
         store
-            .cost_trend(now - 2 * HOUR_MS, now + HOUR_MS, HOUR_MS)
+            .cost_trend_for_mission(now - 2 * HOUR_MS, now + HOUR_MS, HOUR_MS, None)
             .unwrap()
             .as_array()
             .unwrap()
             .len(),
         3
     );
-    assert_eq!(store.cost_trend(now, now, HOUR_MS).unwrap(), json!([]));
+    assert_eq!(
+        store
+            .cost_trend_for_mission(now, now, HOUR_MS, None)
+            .unwrap(),
+        json!([])
+    );
 
     // Sessions & archives count separately from engines, and backfill is owner-only.
     assert_sessions_archives_and_backfill(&store, &schema, &w, now);
@@ -300,7 +307,9 @@ fn assert_backfill_and_price_registration(
     );
     assert_eq!(store.cost_record(&json!({})).unwrap(), 1);
     assert!(
-        store.cost_window(now - DAY_MS, now + 10_000).unwrap()["total"]["usd"]
+        store
+            .cost_window_for_mission(now - DAY_MS, now + 10_000, None)
+            .unwrap()["total"]["usd"]
             .as_f64()
             .unwrap()
             > 4.0
@@ -398,7 +407,9 @@ fn coverage_17_sample_late_usage_and_500_row_cap() {
 
     let p = json!({"claude-sonnet-4-5": {"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.3}});
     assert_eq!(store.cost_record(&p).unwrap(), 2);
-    let c1 = store.cost_coverage(now - HOUR_MS, now).unwrap();
+    let c1 = store
+        .cost_coverage_for_mission(now - HOUR_MS, now, None)
+        .unwrap();
     assert_eq!(
         (
             &c1["total"],
@@ -425,7 +436,9 @@ fn coverage_17_sample_late_usage_and_500_row_cap() {
     db.query("select * from spawn_append_trusted('agent_cov','session_cov','exec_agent-728-noex-00','usage','late',$1)",
         &[&json!({"name":"model.usage","detail":{"message_id":"m-late","model":"claude-sonnet-4-5","at_ms":now - 10 * HOUR_MS,"input_tokens":1_000_000,"output_tokens":0,"cache_write_tokens":0,"cache_read_tokens":0}})]).unwrap();
     assert_eq!(store.cost_record(&p).unwrap(), 1);
-    let c2 = store.cost_coverage(now - HOUR_MS, now).unwrap();
+    let c2 = store
+        .cost_coverage_for_mission(now - HOUR_MS, now, None)
+        .unwrap();
     assert_eq!(
         (
             &c2["with_usage"],
@@ -436,7 +449,9 @@ fn coverage_17_sample_late_usage_and_500_row_cap() {
     );
 
     db.batch_execute(&format!("insert into spawn_remote_jobs (job_id,kind,state,spec,enqueued_at_ms,finished_at_ms,exit_code,node_id) select 'agent-728-cap-'||lpad(i::text,4,'0'),'agent','completed','{{\"inputs\":{{\"engine\":\"claude\"}}}}'::jsonb,{now}-3601000,{now}-1000,0,repeat('a',64) from generate_series(1,505) s(i)")).unwrap();
-    let cap = store.cost_coverage(now - HOUR_MS, now).unwrap();
+    let cap = store
+        .cost_coverage_for_mission(now - HOUR_MS, now, None)
+        .unwrap();
     assert_eq!(
         (&cap["total"], &cap["listed"], &cap["truncated"]),
         (&json!(522), &json!(500), &json!(true))
@@ -769,7 +784,23 @@ fn assert_watermark_restore_and_dup_chain(
     now: i64,
     q: ReconciliationQuery,
 ) {
-    let wm = store.cost_watermark().unwrap();
+    let mut db = admin(schema);
+    let row = db
+        .query_one(
+            "select coalesce((select max(id) from spawn_events), 0)::bigint, \
+                    greatest( \
+                      coalesce((select max(recorded_at_ms) from spawn_cost_messages), 0), \
+                      coalesce((select max(ingested_at_ms) from spawn_cost_bills), 0), \
+                      coalesce((select max(ingested_at_ms) from spawn_cost_fx_rates), 0), \
+                      (extract(epoch from clock_timestamp()) * 1000)::bigint \
+                    )::bigint",
+            &[],
+        )
+        .unwrap();
+    let wm = spawn_postgres::CostWatermark {
+        event_id: row.get(0),
+        as_of_ms: row.get(1),
+    };
     let wmq = ReconciliationQuery {
         watermark_event_id: Some(wm.event_id),
         watermark_ms: Some(wm.as_of_ms),

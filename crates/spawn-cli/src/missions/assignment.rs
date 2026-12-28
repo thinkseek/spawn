@@ -230,13 +230,11 @@ fn route_explicit(
     difficulty: Option<TaskDifficulty>,
     preset: Option<&str>,
     explicit_urgency: Option<TaskUrgency>,
-    legacy: bool,
     reprobe_interval_ms: i64,
 ) -> Result<Placement, String> {
     let now_ms = crate::grading::now_ms();
     if let Some(d) = difficulty
         && preset.is_none()
-        && !legacy
     {
         let (urgency, axis) = if let Some(u) = explicit_urgency {
             (u, None)
@@ -373,7 +371,6 @@ pub(super) fn placement(
         }
         return Ok(Placement::Model { fallback: None });
     }
-    let legacy = crate::config::env_value("SPAWN_ROUTING_MODE").as_deref() == Some("legacy");
     if let Some(policy) = policy {
         let mut axis = (difficulty.is_none() || explicit_urgency.is_none())
             .then(|| crate::grading::semantic_classifier::classify_for_dispatch(brief));
@@ -418,7 +415,6 @@ pub(super) fn placement(
             difficulty,
             preset.as_deref(),
             explicit_urgency,
-            legacy,
             reprobe_interval_ms,
         );
     }
@@ -505,28 +501,23 @@ pub(super) fn route_unflagged_with_reprobe(
         });
     };
     let activity = store.grading_activity().se()?;
-    let legacy = crate::config::env_value("SPAWN_ROUTING_MODE").as_deref() == Some("legacy");
-    if !legacy
-        && let Some(decision) = crate::grading::resource_routing::async_canary_for_assignment(
-            store,
-            target,
-            axis.urgency,
-            Some(&activity),
-            (now_ms, reprobe_interval_ms),
-        )
-    {
+    if let Some(decision) = crate::grading::resource_routing::async_canary_for_assignment(
+        store,
+        target,
+        axis.urgency,
+        Some(&activity),
+        (now_ms, reprobe_interval_ms),
+    ) {
         return Ok(CatalogRoute::Routed(decision, classified, axis));
     }
-    if !legacy
-        && let Ok((decision, _)) = crate::grading::resource_routing::route_for_assignment(
-            store,
-            target,
-            axis.urgency,
-            spawn_core::grading::resource_router::RoutingPolicy::Auto,
-            None,
-            now_ms,
-        )
-    {
+    if let Ok((decision, _)) = crate::grading::resource_routing::route_for_assignment(
+        store,
+        target,
+        axis.urgency,
+        spawn_core::grading::resource_router::RoutingPolicy::Auto,
+        None,
+        now_ms,
+    ) {
         return Ok(CatalogRoute::Routed(decision, classified, axis));
     }
     let in_flight = store.grading_in_flight().unwrap_or_default();
@@ -536,11 +527,7 @@ pub(super) fn route_unflagged_with_reprobe(
         &activity,
         (&in_flight, crate::grading::preset_soft_cap()),
         now_ms,
-        if legacy {
-            reprobe_interval_ms
-        } else {
-            i64::MAX
-        },
+        i64::MAX,
     )
     .map(|decision| CatalogRoute::Routed(decision, classified, axis))
     .map_err(|e| format!("agent grading: {e}"))

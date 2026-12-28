@@ -266,7 +266,7 @@ impl L1WorkspaceAccounting {
     }
 }
 
-/// Result returned by [`D6Workspace::flush_l1_workspace`] / [`D6Workspace::flush_l1_if_needed`].
+/// Result returned by [`D6Workspace::flush_l1_workspace`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L1FlushOutcome {
     /// CAS Merkle + [`RefLedger`] commit created (or `Commit::Unchanged` if already clean).
@@ -1571,22 +1571,6 @@ impl<L: RefLedger> D6Workspace<L> {
             reclaimed_bytes: 0,
             demoted_to_disk: None,
         })
-    }
-
-    /// Check [`Self::l1_needs_flush`] and flush + reclaim L1 space automatically if triggered.
-    pub fn flush_l1_if_needed(
-        &self,
-        workspace: &WorkspaceId,
-        message: &str,
-    ) -> Result<Option<L1FlushOutcome>, WorkspaceError>
-    where
-        L: Send + Sync,
-    {
-        let Some(reason) = self.l1_needs_flush(workspace)? else {
-            return Ok(None);
-        };
-        self.flush_l1_workspace(workspace, message, reason)
-            .map(Some)
     }
 
     /// Discard a branch's local mounted workspace directory and sidecar state under its lock.

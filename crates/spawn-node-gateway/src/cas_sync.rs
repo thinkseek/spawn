@@ -305,11 +305,6 @@ impl StagingBudget {
         );
     }
 
-    /// Currently charged bytes for `job_id`.
-    pub fn charged_bytes_for_job(&self, job_id: &str) -> u64 {
-        lock(&self.state).jobs.get(job_id).map_or(0, |e| e.bytes)
-    }
-
     /// Clears only the exact `(job_id, node_id, lease_epoch)` entry on terminal fencing.
     pub fn clear_job_owner_epoch(&self, job_id: &str, node_id: &str, lease_epoch: u64) {
         let mut state = lock(&self.state);
@@ -805,19 +800,6 @@ impl JobGrants {
         jobs.retain(|(job, epoch), _| !(job == job_id && *epoch < lease_epoch));
     }
 
-    pub(crate) fn uploaded_len(&self, job_id: &str, lease_epoch: u64) -> usize {
-        let Some(uploaded) = lock(&self.jobs)
-            .get(&(job_id.to_owned(), lease_epoch))
-            .map(|g| Arc::clone(&g.uploaded))
-        else {
-            return 0;
-        };
-        uploaded
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
-    }
-
     pub(crate) fn reserve_upload_slot(
         &self,
         job_id: &str,
@@ -1176,16 +1158,6 @@ impl Gateway {
         self.cas
             .as_deref()
             .ok_or(Answer::Refuse(Refusal::Unavailable))
-    }
-
-    /// Bytes currently charged to `job_id`'s staging budget.
-    pub fn staging_charged_bytes(&self, job_id: &str) -> u64 {
-        self.cas_staging.charged_bytes_for_job(job_id)
-    }
-
-    /// Count of distinct digests currently tracked in `uploaded` for `(job_id, lease_epoch)`.
-    pub fn cas_uploaded_len(&self, job_id: &str, lease_epoch: u64) -> usize {
-        self.cas_grants.uploaded_len(job_id, lease_epoch)
     }
 
     fn cas_ledger_call<E: std::fmt::Display>(

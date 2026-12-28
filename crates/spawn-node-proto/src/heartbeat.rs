@@ -15,8 +15,6 @@ use crate::json::{self, OrderedMap};
 use crate::spec::Holds;
 use crate::{Error, Limit, VERSION};
 
-/// Suggested beat interval while busy.
-pub const NEXT_BEAT_BUSY_MS: u64 = 5_000;
 /// Suggested beat interval while idle.
 pub const NEXT_BEAT_IDLE_MS: u64 = 30_000;
 /// Maximum grants carried in one ack.
@@ -27,8 +25,6 @@ pub const MAX_WARM_BASES: usize = 4;
 pub const FEATURE_USAGE_REPORT: &str = "usage-report";
 /// Version of [`FEATURE_USAGE_REPORT`].
 pub const FEATURE_USAGE_REPORT_VERSION: u64 = 1;
-/// Coalescing window for edge-triggered beats.
-pub const EDGE_COALESCE_MS: u64 = 500;
 /// Maximum battery charge percentage (`0..=100`).
 pub const MAX_BATTERY_PCT: u8 = 100;
 /// Maximum true CPU busy utilization in tenths of a percent (`0..=1000`, where `1000 == 100.0%`).

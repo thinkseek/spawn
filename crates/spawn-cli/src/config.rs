@@ -1,10 +1,16 @@
 //! Environment/flag configuration and PostgreSQL/host store resolution.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
+use spawn_node_proto::codec::EMPTY_SHA256;
+use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use spawn_postgres::{ConnectOptions, LibpqDefaults, PostgresStore};
+use zeroize::Zeroizing;
 
 pub(crate) use crate::config_file::SecretString;
 pub(crate) use spawn_host::WorkspaceBackend;
@@ -1223,6 +1229,74 @@ pub(crate) fn terminal_host() -> Result<spawn_host::LocalTerminalHost, String> {
                 .map_err(|e| format!("SPAWN_HERDR_SESSION: {}", e.0))?,
         )
     })
+}
+
+/// S3 location and signing credentials for a signed object `GET`.
+pub(crate) struct S3Get<'a> {
+    /// Endpoint origin without a trailing slash.
+    pub(crate) endpoint: &'a str,
+    /// Lowercase `Host` header value.
+    pub(crate) host: &'a str,
+    /// Bucket name.
+    pub(crate) bucket: &'a str,
+    /// SigV4 signing region.
+    pub(crate) region: &'a str,
+    /// Access key id.
+    pub(crate) access_key: &'a str,
+    /// Secret access key.
+    pub(crate) secret_key: &'a str,
+}
+
+/// Fetch `key` from S3 with a SigV4-signed `GET` passed to `curl` on stdin.
+pub(crate) fn s3_get_object(
+    target: &S3Get<'_>,
+    key: &str,
+    connect_timeout_s: u64,
+    max_time_s: u64,
+) -> Result<Vec<u8>, String> {
+    let raw_path = format!("/{}/{}", target.bucket, key);
+    let url = format!("{}{}", target.endpoint, uri_encode(&raw_path, false));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let headers = SigV4 {
+        host: target.host,
+        region: target.region,
+        service: "s3",
+        access_key_id: target.access_key,
+        secret_access_key: target.secret_key,
+    }
+    .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
+    let mut cfg = Zeroizing::new(format!(
+        "silent\nshow-error\nfail\nconnect-timeout = {connect_timeout_s}\nmax-time = {max_time_s}\nurl = \"{}\"\nheader = \"Host: {}\"\n",
+        url.replace('"', "\\\""),
+        target.host
+    ));
+    for (k, v) in headers {
+        let _ = writeln!(cfg, "header = \"{k}: {v}\"");
+    }
+    let mut child = Command::new("curl")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(cfg.as_bytes())
+            .map_err(|e| format!("curl stdin: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "S3 GET {key} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
 }
 
 #[cfg(test)]

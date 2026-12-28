@@ -2112,7 +2112,11 @@ mod database_tests {
             latest_main_ref_snapshot(&f.harness.store, &f.project),
             f.task_pub.snapshot.to_string()
         );
-        let logs = f.harness.store.list_ref_log_after(0).expect("list ref log");
+        let logs = f
+            .harness
+            .store
+            .list_ref_log_for_project(&f.project, 100)
+            .expect("list ref log");
         assert!(
             logs.iter().any(|row| row.project == f.project
                 && row.name == "main"

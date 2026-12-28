@@ -2034,6 +2034,31 @@ fn main_listed_blobs(mirror: &Path, spec: &str) -> Result<Vec<(String, String)>,
     Ok(blobs)
 }
 
+/// Whether `branch` is listed on `source`, read from the local mirror at `path`.
+pub(crate) fn remote_branch_listed(
+    path: &str,
+    source: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<bool, crate::push::Unanswered> {
+    let listed = crate::push::git_bounded(
+        &[
+            "--git-dir",
+            path,
+            "ls-remote",
+            "--heads",
+            "--",
+            source,
+            branch,
+        ],
+        timeout,
+    )?;
+    Ok(listed
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .any(|(_, name)| name.trim_end() == branch))
+}
+
 fn has_branch(repo: &Path, branch: &str) -> bool {
     ref_commit(repo, &format!("refs/heads/{branch}")).is_some()
 }
@@ -2070,23 +2095,8 @@ fn fetch_published(
         if matches!(error, crate::push::Unanswered::TimedOut(_)) {
             return Err(unread());
         }
-        let listed = crate::push::git_bounded(
-            &[
-                "--git-dir",
-                &path,
-                "ls-remote",
-                "--heads",
-                "--",
-                source.as_str(),
-                &branch,
-            ],
-            timeout,
-        )
-        .map_err(|listing| unavailable(format!("{}; {listing}", unread())))?;
-        let named = listed
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .any(|(_, name)| name.trim_end() == branch);
+        let named = remote_branch_listed(&path, source.as_str(), &branch, timeout)
+            .map_err(|listing| unavailable(format!("{}; {listing}", unread())))?;
         return if named { Err(unread()) } else { Ok(None) };
     }
     Ok(ref_commit(repo, &branch))

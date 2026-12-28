@@ -174,8 +174,6 @@ pub(crate) const NEWEST_BACKUPS: &str = concat!(
     ")"
 );
 
-pub(crate) const NEWEST_PASSED: &str = "select e.recorded_at_ms from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = $1 and e.kind -> 'detail' -> 'record' -> 'ok' = 'true'::jsonb order by e.recorded_at_ms desc, e.id desc limit 1";
-
 pub(crate) const DRILL_OF_TYPE: &str = concat!(
     "with newest as (select e.recorded_at_ms as at_ms, e.kind -> 'detail' -> 'record' as record from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' = $1 order by e.recorded_at_ms desc, e.id desc limit 1) \
      select jsonb_build_object('at_ms', n.at_ms, 'record', n.record, 'passed_at_ms', case when n.record -> 'ok' = 'true'::jsonb then n.at_ms else (",
@@ -321,15 +319,6 @@ impl HostLocality {
     pub const fn is_local(&self) -> bool {
         matches!(self, Self::Local)
     }
-
-    /// Normalized remote host string, or `None` when local.
-    #[must_use]
-    pub fn remote_host(&self) -> Option<&str> {
-        match self {
-            Self::Local => None,
-            Self::Remote(host) => Some(host.as_str()),
-        }
-    }
 }
 
 /// Resolved PostgreSQL database identity after libpq defaults.
@@ -453,10 +442,6 @@ impl PostgresStore {
         }
         /// Newest `backup.dumped` and `backup.bundled` records.
         pub fn newest_backups(&self) -> Result<Value, StoreError> { query_json(NEWEST_BACKUPS) }
-        /// Timestamp of the newest passing (`ok = true`) control record of type `kind`.
-        pub fn newest_passed_record(&self, kind: &str) -> Result<Option<i64>, StoreError> {
-            query_opt_scalar(NEWEST_PASSED, &kind)
-        }
         /// Newest control record of type `kind` and its last pass timestamp.
         pub fn drill_of_type(&self, kind: &str) -> Result<Option<Value>, StoreError> {
             query_opt_scalar(DRILL_OF_TYPE, &kind)
@@ -475,12 +460,19 @@ impl PostgresStore {
 mod tests {
     use super::{HostLocality, LibpqDefaults, RemoteHost, database_identity_with_defaults};
 
+    fn remote_host(locality: &HostLocality) -> Option<&str> {
+        match locality {
+            HostLocality::Local => None,
+            HostLocality::Remote(host) => Some(host.as_str()),
+        }
+    }
+
     #[test]
     fn database_identity_uses_explicit_defaults_without_reading_env() {
         let def = LibpqDefaults::default();
         let bare = database_identity_with_defaults("postgres:///spawn_test", &def).expect("parse");
         assert!(bare.is_local() && bare.locality == HostLocality::Local);
-        assert_eq!(bare.locality.remote_host(), None);
+        assert_eq!(remote_host(&bare.locality), None);
         assert_eq!((bare.port, bare.database.as_str()), (5432, "spawn_test"));
 
         let with_defaults = database_identity_with_defaults(
@@ -512,7 +504,7 @@ mod tests {
             explicit_db.locality,
             HostLocality::Remote(RemoteHost::parse("db.example.com").expect("remote"))
         );
-        assert_eq!(explicit_db.locality.remote_host(), Some("db.example.com"));
+        assert_eq!(remote_host(&explicit_db.locality), Some("db.example.com"));
         assert_eq!(
             (explicit_db.port, explicit_db.database.as_str()),
             (5433, "custom_db")
@@ -558,7 +550,7 @@ mod tests {
         .expect("parses hostaddr override");
         assert!(!remote_addr_with_local_host.is_local());
         assert_eq!(
-            remote_addr_with_local_host.locality.remote_host(),
+            remote_host(&remote_addr_with_local_host.locality),
             Some("203.0.113.10")
         );
         for equiv in [
@@ -587,7 +579,7 @@ mod tests {
             database_identity_with_defaults("hostaddr=2001:db8::1 dbname=spawn_test", &def)
                 .expect("v6 hostaddr");
         assert_eq!(v6_long, v6_addr);
-        assert_eq!(v6_long.locality.remote_host(), Some("2001:db8::1"));
+        assert_eq!(remote_host(&v6_long.locality), Some("2001:db8::1"));
 
         let multi_addr = database_identity_with_defaults(
             "host=a,b hostaddr=127.0.0.1,127.0.0.2 dbname=spawn",

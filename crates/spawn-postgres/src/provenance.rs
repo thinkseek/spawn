@@ -420,25 +420,6 @@ impl PostgresStore {
         )
     }
 
-    /// Changes made by `agent_id`, oldest first.
-    pub fn prov_changes_for_agent(
-        &self,
-        agent_id: &str,
-    ) -> Result<Vec<ProvChangeRecord>, StoreError> {
-        self.query_changes("where c.agent_id = $1 order by c.at_ms, c.id", &[&agent_id])
-    }
-
-    /// Changes made in `execution_id`, oldest first.
-    pub fn prov_changes_for_execution(
-        &self,
-        execution_id: &str,
-    ) -> Result<Vec<ProvChangeRecord>, StoreError> {
-        self.query_changes(
-            "where c.execution_id = $1 order by c.at_ms, c.id",
-            &[&execution_id],
-        )
-    }
-
     /// Entries of `change`, by path.
     pub fn prov_entries(&self, change: i64) -> Result<Vec<ProvEntryRecord>, StoreError> {
         self.query_vec(

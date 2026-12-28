@@ -20,7 +20,7 @@ use spawn_core::tui::{
     DiscoveredTerminal, ExitCause, InterruptOutcome, InterruptReport, KeyChord, KeyChordSequence,
     RawPlainSnapshot, RawStyledSnapshot, ScreenGuard, SnapshotObservation, TerminalAddress,
     TerminalLiveState, TerminalOrigin, TuiAction, TuiActionOutcome, TuiSnapshot, WaitOutcome,
-    WaitReason, is_reserved_spawn_label,
+    WaitReason,
 };
 
 use crate::herdr_witness::{OscStatus, ProcSnapshot, inspect_process_tree_in, observe_in};
@@ -869,38 +869,6 @@ impl HerdrGlobalClient {
                 "respond_request is only supported on remote T3 Code threads",
             )),
         }
-    }
-
-    /// Attaches or updates non-reserved observation metadata labels (`""` removes a key).
-    pub fn tag_observe(
-        &self,
-        address: &str,
-        labels: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>, GlobalHerdrError> {
-        parse_address(address)?;
-        if labels.is_empty() {
-            return Err(GlobalHerdrError::invalid(
-                "invalid_params: tag_observe requires at least one label",
-            ));
-        }
-        for key in labels.keys() {
-            if is_reserved_spawn_label(key) {
-                return Err(GlobalHerdrError::invalid(format!(
-                    "reserved_label: cannot mutate Spawn-managed label {key:?} via tag_observe"
-                )));
-            }
-            if key.is_empty() || key.contains('=') || key.chars().any(char::is_whitespace) {
-                return Err(GlobalHerdrError::invalid(format!(
-                    "invalid_label_key: {key:?}"
-                )));
-            }
-        }
-        let result = self.call_rpc(
-            "terminal.label",
-            &json!({ "terminal": address, "labels": labels }),
-            CALL_LIMIT,
-        )?;
-        Ok(parse_labels(&result["labels"]))
     }
 
     fn verify_optimistic_guard(

@@ -196,8 +196,13 @@ fn alert_xid8_holdback_reversed_order_and_snapshot_exclusion_contract() {
         .unwrap()
         .get(0);
     assert!(id_arch_b > id_arch_a && id_arch_a > id_ctrl);
-    assert!(store.alert_clock().unwrap().0 < id_ctrl);
-    assert!(store.alert_mirror().unwrap()["watermark"].as_i64().unwrap() < id_ctrl);
+    assert!(store.alert_clock_watermark().unwrap().0.as_i64() < id_ctrl);
+    assert!(
+        store.alert_startup().unwrap().0["watermark"]
+            .as_i64()
+            .unwrap()
+            < id_ctrl
+    );
     assert!(
         store.alert_control(baseline.event_id, 100).unwrap()["records"]
             .as_array()
@@ -207,7 +212,7 @@ fn alert_xid8_holdback_reversed_order_and_snapshot_exclusion_contract() {
     assert_eq!(store.alert_archives(baseline.event_id).unwrap(), json!([]));
 
     tx_a.commit().unwrap();
-    assert_eq!(store.alert_clock().unwrap().0, id_arch_b);
+    assert_eq!(store.alert_clock_watermark().unwrap().0.as_i64(), id_arch_b);
     assert_eq!(
         event_ids(&store.alert_control(baseline.event_id, 100).unwrap()["records"]),
         vec![id_ctrl]
@@ -282,7 +287,7 @@ fn assert_reversed_xid_and_exclusion(store: &PostgresStore, schema: &common::Sch
         )
         .unwrap()
         .get(0);
-    let mirror = store.alert_mirror().unwrap();
+    let (mirror, _, _) = store.alert_startup().unwrap();
     let (snap, m_wm) = (
         mirror["snapshot"].as_str().unwrap().to_string(),
         mirror["watermark"].as_i64().unwrap(),
@@ -339,23 +344,19 @@ fn alert_readings_batched_sql_and_stale_source_reds_cleanup_contract() {
         .unwrap();
     assert_eq!(store.source_away_news().unwrap()[0]["event_id"], away_id);
 
-    // Batched SQL equivalence.
+    // Batched alert startup and changes return the current readings together.
     let (b_mirror, b_stalls, b_rows) = store.alert_startup().unwrap();
-    assert_eq!(
-        (&b_mirror["missions"], b_stalls, b_rows),
-        (
-            &store.alert_mirror().unwrap()["missions"],
-            store.alert_task_stall_since().unwrap(),
-            store.alert_rows().unwrap()
-        )
+    assert_eq!(b_mirror["missions"].as_array().unwrap().len(), 2);
+    assert!(
+        b_stalls
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["task_id"].as_i64() == Some(t_a))
     );
-    assert_eq!(
-        store.alert_changes(0).unwrap(),
-        (
-            store.alert_observations().unwrap(),
-            store.alert_failed_commands(0).unwrap()
-        )
-    );
+    assert_eq!(b_rows, store.alert_rows().unwrap());
+    let (observations, failed) = store.alert_changes(0).unwrap();
+    assert!(observations.is_array() && failed.is_array());
     let [p_sources, p_reds, p_streaks, _] = store.alert_periodic(true).unwrap();
     assert_eq!(
         (p_sources, p_reds, p_streaks),

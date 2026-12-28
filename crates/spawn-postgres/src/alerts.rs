@@ -709,8 +709,6 @@ impl PostgresStore {
         pub fn alert_history_page(&self, since_ms: i64, limit: i64, snapshot: Option<&str>, cursor_commit: &str, cursor_event: i64) -> Result<Value, StoreError> {
             query_json(HISTORY_PAGE, &since_ms, &limit, &snapshot, &cursor_commit, &cursor_event)
         }
-        /// Current `revise`/`reported` episode entry time per task.
-        pub fn alert_task_stall_since(&self) -> Result<Value, StoreError> { query_json(TASK_STALL_SINCE) }
         /// Live red-source ledger.
         pub fn alert_source_reds(&self) -> Result<Value, StoreError> { query_json(SOURCE_REDS) }
         /// Trailing consecutive `host_fault` gate run per mission.
@@ -724,8 +722,6 @@ impl PostgresStore {
         pub fn alert_deploys_in_snapshot(&self, after: i64, upto: i64, since_ms: i64, limit: i64, snapshot: Option<&str>) -> Result<Value, StoreError> {
             query_json(DEPLOYS, &after, &upto, &since_ms, &limit, &snapshot)
         }
-        /// Every session's latest judgement.
-        pub fn alert_observations(&self) -> Result<Value, StoreError> { query_json(OBSERVATIONS) }
         /// Messages read at `message_not_taken` alert startup.
         pub fn alert_messages_all(&self, bound_ms: i64, open: &[i64]) -> Result<Value, StoreError> {
             query_json(MESSAGES_ALL, &bound_ms, &open)
@@ -734,8 +730,6 @@ impl PostgresStore {
         pub fn alert_messages_since(&self, bound_ms: i64, after: i64, due: &[i64], open: &[i64], since_ms: i64) -> Result<Value, StoreError> {
             query_json(MESSAGES_SINCE, &bound_ms, &after, &due, &open, &since_ms)
         }
-        /// Commands that finished failed after `since_ms`.
-        pub fn alert_failed_commands(&self, since_ms: i64) -> Result<Value, StoreError> { query_json(FAILED_COMMANDS, &since_ms) }
         /// Integrator lock status and waiting reported tasks.
         pub fn alert_integrator(&self) -> Result<Value, StoreError> { query_json(INTEGRATOR, &crate::missions::INTEGRATOR_LOCK_KEY) }
         /// Missions whose controller is compared with the owner's latest landing.
@@ -767,17 +761,6 @@ impl PostgresStore {
             crate::CommittedWatermark::new(commit_xid, row.get("id")),
             row.get("now_ms"),
         ))
-    }
-
-    /// Newest committed frontier event id and database clock.
-    pub fn alert_clock(&self) -> Result<(i64, i64), StoreError> {
-        self.alert_clock_watermark()
-            .map(|(w, now)| (w.as_i64(), now))
-    }
-
-    /// Missions and tasks mirror snapshot for the alert loop.
-    pub fn alert_mirror(&self) -> Result<Value, StoreError> {
-        Ok(self.query_one_watermark(MIRROR, &[])?.get(0))
     }
 
     /// Alert rows matching `kinds`.

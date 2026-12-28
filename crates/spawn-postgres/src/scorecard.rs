@@ -89,7 +89,7 @@ macro_rules! facts_sql {
 
 const FACTS: &str = facts_sql!("", "", "", "");
 
-const FACTS_SINCE: &str = facts_sql!(
+pub(crate) const FACTS_SINCE: &str = facts_sql!(
     "'still', exists (select 1 from spawn_events s where s.id = $5 and s.recorded_at_ms = $6 and s.session_id = $7 and s.session_seq = $8), ",
     "cross join (select array(select s.id from spawn_events s where s.session_id = 'session_control' and s.session_seq > $3 and s.recorded_at_ms < $1 \
       union select s.id from spawn_events s where s.event_name = 'control.recorded' and s.recorded_at_ms >= $2 and s.recorded_at_ms < $1) as ids) w ",
@@ -273,11 +273,6 @@ impl PostgresStore {
         facts["live_from_ms"] = serde_json::json!(live_from);
         facts["owner_runs_from_ms"] = serde_json::json!(owner_runs_from);
         Ok(facts)
-    }
-
-    /// Incremental scorecard SQL statement (`FACTS_SINCE`), exposed for plan/timing tests.
-    pub fn scorecard_facts_since_statement() -> &'static str {
-        FACTS_SINCE
     }
 
     fn facts_whole(&self, until_ms: i64) -> Result<(Value, Kept), StoreError> {

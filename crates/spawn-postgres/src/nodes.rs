@@ -110,20 +110,6 @@ pub(crate) const NODES: &str = joined!(concat!(
       'power', case when h.id is not null and h.record ? 'power' then h.record -> 'power' else j.record -> 'power' end) as node"
 ));
 
-pub(crate) const MEMBERS: &str = joined!(concat!(
-    "j.name, jsonb_build_object( \
-      'name', j.name, 'ssh', j.record ->> 'ssh', 'transport', coalesce(j.record ->> 'transport', 'ssh'), \
-      'endpoint', coalesce(j.record ->> 'endpoint', j.record ->> 'ssh'), ",
-    via_mode_sql!(),
-    ", 'join', j.id, 'beat_ms', h.at_ms, \
-      'lost', case when l.id is not null then l.record || jsonb_build_object( \
-          'event_id', l.id, 'at_ms', l.at_ms, 'open', l.seq > coalesce(b.seq, 0), \
-          'alerted', exists (select 1 from spawn_alerts a where a.key = format('node_lost:%s:%s', j.name, l.id))) end) \
-      || jsonb_strip_nulls(jsonb_build_object( \
-          'node_id', j.record ->> 'node_id', 'pubkey', j.record ->> 'pubkey', \
-          'role', j.record ->> 'role', 'zone', j.record ->> 'zone')) as node"
-));
-
 const NODE_INDEX: &str = "((kind -> 'detail' -> 'record' ->> 'type'), (kind -> 'detail' -> 'record' ->> 'name'), session_seq) \
     where session_id = 'session_control' and event_name = 'node.recorded'";
 const REMOTE_EXECUTION_INDEX: &str = "(execution_id, id) where execution_id is not null and (source = 'usage' or event_name = 'agent.observed')";
@@ -154,8 +140,6 @@ impl PostgresStore {
         }
         /// Every joined, non-removed node (`NODES`).
         pub fn nodes(&self) -> Result<Value, StoreError> { query_json(NODES) }
-        /// Joined node membership for the heartbeat worker (`MEMBERS`).
-        pub fn node_members(&self) -> Result<Value, StoreError> { query_json(MEMBERS) }
     }
 
     /// Create a [`StoreConnector`] targeting this store's database and schema.

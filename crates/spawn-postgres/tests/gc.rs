@@ -129,19 +129,12 @@ fn backup_records_schema_validation_drill_reads_and_owner_rbac() {
             .is_err()
     );
 
-    assert!(
-        store
-            .newest_passed_record("backup.drilled.transcripts")
-            .unwrap()
-            .is_some_and(|ms| ms > 0)
-    );
-    let _ = drill_ok;
-    assert!(
-        store
-            .drill_of_type("backup.drilled.transcripts")
-            .unwrap()
-            .is_some()
-    );
+    assert!(drill_ok > 0);
+    let drill = store
+        .drill_of_type("backup.drilled.transcripts")
+        .unwrap()
+        .expect("drill record");
+    assert!(drill["passed_at_ms"].as_i64().is_some_and(|ms| ms > 0));
     db.batch_execute("select spawn_control_refold()").unwrap();
 
     let sup = login_store(&schema, "spawn_supervisor");

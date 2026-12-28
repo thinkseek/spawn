@@ -2,17 +2,14 @@
 //! source-encrypted verbatim raw session archives.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use rustix::fs::OFlags;
-use spawn_node_proto::codec::{EMPTY_SHA256, sha256_hex};
+use spawn_node_proto::codec::sha256_hex;
 use spawn_node_proto::raw_archive::{ArchiveSecretKey, SRW1_SECKEY_PREFIX, open};
-use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use spawn_postgres::{RawSessionFilter, RawSessionSegmentRow};
 use zeroize::Zeroizing;
 
@@ -379,47 +376,19 @@ impl S3Reader {
     }
 
     fn get_object(&self, key: &str) -> Result<Vec<u8>, String> {
-        let raw_path = format!("/{}/{}", self.bucket, key);
-        let url = format!("{}{}", self.endpoint, uri_encode(&raw_path, false));
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let headers = SigV4 {
-            host: &self.host,
-            region: &self.region,
-            service: "s3",
-            access_key_id: &self.access_key,
-            secret_access_key: &self.secret_key,
-        }
-        .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
-        let mut cfg = Zeroizing::new(format!(
-            "silent\nshow-error\nfail\nconnect-timeout = 15\nmax-time = 600\nurl = \"{}\"\nheader = \"Host: {}\"\n",
-            url.replace('"', "\\\""),
-            self.host
-        ));
-        for (k, v) in headers {
-            let _ = writeln!(cfg, "header = \"{k}: {v}\"");
-        }
-        let mut child = Command::new("curl")
-            .args(["--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn curl: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(cfg.as_bytes())
-                .map_err(|e| format!("curl stdin: {e}"))?;
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("wait curl: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("S3 GET {key} failed: {}", err.trim()));
-        }
-        Ok(out.stdout)
+        crate::config::s3_get_object(
+            &crate::config::S3Get {
+                endpoint: &self.endpoint,
+                host: &self.host,
+                bucket: &self.bucket,
+                region: &self.region,
+                access_key: self.access_key.as_str(),
+                secret_key: self.secret_key.as_str(),
+            },
+            key,
+            15,
+            600,
+        )
     }
 }
 

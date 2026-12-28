@@ -869,7 +869,13 @@ fn scenarios_1_5_7_happy_rollup_and_thin_control_plane_verification() {
         assert!(st["proof_hash"].as_str().unwrap().starts_with("sha256:"));
     }
 
-    let (dig, saved) = env.store.get_chain_bundle(t_tool).unwrap().unwrap();
+    let (dig, saved) = env
+        .store
+        .get_chain_bundles(&[t_tool])
+        .unwrap()
+        .get(&t_tool)
+        .cloned()
+        .unwrap();
     assert_eq!(
         feature_row(&env.fetch_api(true), "cap-workspace-toolchain")["single_truth"]["kind"],
         "verified"
@@ -1222,7 +1228,13 @@ fn scenarios_8_9b_parallel_reconvergence_and_warm_thin_cache_invalidation() {
         );
     }
 
-    let (cdig, mut cb) = env.store.get_chain_bundle(c1).unwrap().unwrap();
+    let (cdig, mut cb) = env
+        .store
+        .get_chain_bundles(&[c1])
+        .unwrap()
+        .get(&c1)
+        .cloned()
+        .unwrap();
     cb["links"][0]["attestation"]["signature"] = json!("B".repeat(86));
     env.store.save_chain_bundle(c1, &cdig, &cb).unwrap();
     let tamp = env.fetch(&mut thin_srv);

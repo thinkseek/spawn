@@ -252,8 +252,6 @@ const TASK_CHAIN_REVIEWED: &str = concat!(
 const SNAPSHOT_BY_ID: &str = "select id, git_oid, tree, parents from spawn_snapshots where id = $1";
 const SNAPSHOT_BY_OID: &str =
     "select id, git_oid, tree, parents from spawn_snapshots where git_oid = $1";
-const CONTRACT_BY_DIGEST: &str =
-    "select contract from coord_contracts where digest = $1 order by task, revision limit 1";
 
 /// Where a task's checkpoint stands against main ([`PostgresStore::task_merge`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,35 +419,11 @@ fn read_held_contract_tx(
         .transpose()
 }
 
-fn parse_and_verify_contract(digest: &Sha256, body: Value) -> Result<TaskContract, StoreError> {
-    let contract: TaskContract = parse("contract", body)?;
-    let actual = contract
-        .digest()
-        .map_err(|error| StoreError::Backend(format!("contract {digest}: {error}")))?;
-    if actual != *digest {
-        return Err(StoreError::Backend(format!(
-            "the contract recorded as {digest} rebuilds as {actual}"
-        )));
-    }
-    Ok(contract)
-}
-
 impl PostgresStore {
     /// Latest verified contract revision for `task`, or `None`.
     pub fn task_contract_held(&self, task: i64) -> Result<Option<HeldContract>, StoreError> {
         self.query_opt_json(HELD_CONTRACT, &[&task])?
             .map(|v| parse_held_contract(task, v))
-            .transpose()
-    }
-
-    /// Verified [`TaskContract`] by `digest`, or `None`.
-    pub fn get_contract_by_digest(
-        &self,
-        digest: &Sha256,
-    ) -> Result<Option<TaskContract>, StoreError> {
-        let key = digest.to_string();
-        self.query_opt(CONTRACT_BY_DIGEST, &[&key])?
-            .map(|row| parse_and_verify_contract(digest, row.get(0)))
             .transpose()
     }
 
@@ -639,16 +613,6 @@ impl PostgresStore {
         })
     }
 
-    /// Persisted `(chain_digest, bundle)` row for `task_id`, or `None`.
-    pub fn get_chain_bundle(&self, task_id: i64) -> Result<Option<(String, Value)>, StoreError> {
-        Ok(self
-            .query_opt(
-                "select chain_digest, bundle from coord_chain_bundles where task = $1",
-                &[&task_id],
-            )?
-            .map(|row| (row.get(0), row.get(1))))
-    }
-
     /// Batch-read persisted `(chain_digest, bundle)` rows for `task_ids` in one query.
     pub fn get_chain_bundles(
         &self,
@@ -665,21 +629,6 @@ impl PostgresStore {
             .into_iter()
             .map(|row| (row.get::<_, i64>(0), (row.get(1), row.get(2))))
             .collect())
-    }
-
-    /// Persisted `(chain_digest, bundle_sha256)` fingerprint for `task_id`, or `None`.
-    pub fn get_chain_bundle_fingerprint(
-        &self,
-        task_id: i64,
-    ) -> Result<Option<(String, String)>, StoreError> {
-        Ok(self
-            .query_opt(
-                "select chain_digest, \
-                        coalesce(bundle_sha256, encode(sha256(convert_to(bundle::text, 'UTF8')), 'hex')) \
-                   from coord_chain_bundles where task = $1",
-                &[&task_id],
-            )?
-            .map(|row| (row.get(0), row.get(1))))
     }
 
     /// Batch-read persisted `(chain_digest, bundle_sha256)` fingerprints for `task_ids`.

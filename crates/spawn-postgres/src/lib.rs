@@ -268,7 +268,7 @@ pub use sessions::{
 pub use task_recovery::{ScheduledRecoveryTask, UsageReportFault};
 pub use wake::{
     COST_CHANNEL, CommittedWatermark, HEAR_BATCH_MAX, Hear, IntegrateWatermark, Listener,
-    LoopWatermarks, WatermarkStatus,
+    LoopWatermarks,
 };
 pub use watermark::ServeWatermark;
 

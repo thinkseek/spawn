@@ -99,16 +99,6 @@ pub enum DeviceTokenError {
     Store(StoreError),
 }
 
-impl DeviceTokenError {
-    /// Return the wrapped [`StoreError`] for backend failures.
-    pub const fn store_error(&self) -> Option<&StoreError> {
-        match self {
-            Self::Store(err) => Some(err),
-            Self::Invalid(_) | Self::NotFound(_) | Self::Conflict(_) => None,
-        }
-    }
-}
-
 impl fmt::Display for DeviceTokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

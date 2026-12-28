@@ -4,6 +4,7 @@
 
 use postgres::Client;
 use serde_json::{Value, json};
+use spawn_postgres::testing::SCORECARD_FACTS_SINCE;
 use spawn_postgres::{ConnectOptions, PostgresStore, role_url_with_passfile};
 
 mod common;
@@ -293,10 +294,7 @@ fn scorecard_incremental_query_scales_with_new_rows_not_log_size() {
             .batch_execute("analyze spawn_events; set plan_cache_mode = force_generic_plan")
             .unwrap();
         let end = records * 10;
-        let stmt = format!(
-            "explain (analyze, buffers, format json) {}",
-            PostgresStore::scorecard_facts_since_statement()
-        );
+        let stmt = format!("explain (analyze, buffers, format json) {SCORECARD_FACTS_SINCE}");
         let plan: Value = client
             .query_one(
                 &stmt,

@@ -98,15 +98,6 @@ pub struct IntegrateWatermark {
     maps: Option<String>,
 }
 
-/// Committed watermark and snapshot hold flag ([`PostgresStore::watermark_status`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WatermarkStatus {
-    /// Committed watermark event id.
-    pub watermark: i64,
-    /// Whether an open transaction holds the safe bound below `xmax`.
-    pub held: bool,
-}
-
 /// Both committed frontiers read by [`PostgresStore::loop_watermarks`] in one round trip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopWatermarks {
@@ -150,15 +141,6 @@ impl PostgresStore {
         let row = self.query_one_watermark(WATERMARK, &[])?;
         let commit_xid = parse_commit_xid(&row.get::<_, String>("xid"))?;
         Ok(CommittedWatermark::new(commit_xid, row.get("id")))
-    }
-
-    /// Committed watermark and whether an open transaction holds it back.
-    pub fn watermark_status(&self) -> Result<WatermarkStatus, StoreError> {
-        let row = self.query_one_watermark(WATERMARK, &[])?;
-        Ok(WatermarkStatus {
-            watermark: row.get("id"),
-            held: row.get("wm_held"),
-        })
     }
 
     /// Scalar committed event watermark (`self.committed_watermark()?.as_i64()`).
@@ -222,26 +204,6 @@ impl PostgresStore {
     /// Listen before binding sessions so a concurrent submission cannot be missed.
     pub fn listen_runtime(&self) -> Result<Listener, StoreError> {
         self.listen_channels(&["spawn_runtime"])
-    }
-
-    /// Open a dedicated connection listening on a caller-chosen channel (tests).
-    #[cfg(any(test, feature = "testing"))]
-    pub fn listen_on(&self, channel: &str) -> Result<Listener, StoreError> {
-        let valid = !channel.is_empty()
-            && channel.len() <= 63
-            && channel
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-            && channel
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if !valid {
-            return Err(StoreError::Rejected(format!(
-                "channel name {channel:?} is not a lowercase bare identifier of at most 63 bytes"
-            )));
-        }
-        self.listen_channels(&[channel])
     }
 
     fn listen_channels(&self, channels: &[&str]) -> Result<Listener, StoreError> {
@@ -428,17 +390,9 @@ mod tests {
     }
 
     #[test]
-    fn listen_on_rejects_invalid_channels_and_isolates_from_spawn_events() {
-        use spawn_core::port::StoreError;
+    fn listen_isolates_from_spawn_events() {
         let (url, schema, store) = test_env("wake_chan");
-        let too_long = "a".repeat(64);
-        for bad in ["", "1bad", "a; select 1", "Upper", too_long.as_str()] {
-            assert!(
-                matches!(store.listen_on(bad), Err(StoreError::Rejected(_))),
-                "{bad:?}"
-            );
-        }
-        let mut listener = store.listen_on(&schema).expect("listen_on");
+        let mut listener = store.listen_channels(&[schema.name()]).expect("listen");
         submit_stop(&store, "wake_chan");
         assert_eq!(listener.wait(Duration::from_millis(50)).expect("wait"), 0);
         let mut notify = crate::passfile::config(&url, None)
@@ -589,7 +543,7 @@ mod tests {
     fn hear_bounds_a_large_burst_to_the_batch_max() {
         const BURST: usize = HEAR_BATCH_MAX * 2 + 144;
         let (url, schema, store) = test_env("wake_hear_burst");
-        let mut listener = store.listen_on(schema.name()).expect("listen_on");
+        let mut listener = store.listen_channels(&[schema.name()]).expect("listen");
         let mut notify = crate::passfile::config(&url, None)
             .expect("config")
             .connect(NoTls)

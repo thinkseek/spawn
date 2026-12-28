@@ -10,7 +10,8 @@ use spawn_core::event::{EventKind, GlobalPosition, ModelProfile};
 use spawn_core::grading::{PresetState, SkillGrade, TaskDifficulty, route_preset_at};
 use spawn_core::port::EventLog;
 use spawn_postgres::{
-    Assignment, DeliveryFence, ObjectiveAssignment, PostgresStore, RemoteJobKind, RemoteJobSpec,
+    Assignment, DeliveryFence, ObjectiveAssignment, PostgresStore, RemoteDeliveryFence,
+    RemoteJobKind, RemoteJobSpec,
 };
 
 mod common;
@@ -106,7 +107,9 @@ fn catalog_fold_refold_validation_unlock_and_rbac() {
     client
         .batch_execute("delete from grading_presets; select spawn_control_refold()")
         .unwrap();
-    store.grading_refold().unwrap();
+    client
+        .batch_execute("select spawn_grading_refold()")
+        .unwrap();
     assert_eq!(
         client.query_one(snap_sql, &[]).unwrap().get::<_, Value>(0),
         snap
@@ -352,7 +355,9 @@ fn calibration_windows_frictions_pv5_cooling_and_degrade() {
             .preset_id,
         "agy-l3"
     );
-    store.grading_refold().unwrap();
+    client
+        .batch_execute("select spawn_grading_refold()")
+        .unwrap();
     assert_eq!(preset_cooling(&store, "agy-l3"), Some(50_000));
     store.grading_cool("agy-l3", None, "recovered").unwrap();
     assert_eq!(preset_cooling(&store, "agy-l3"), None);
@@ -393,7 +398,11 @@ fn assert_task_degrade(store: &PostgresStore, client: &mut Client, m: i64) {
         agent_id: facts["agent_id"].as_str().unwrap(),
         session_id: facts["session_id"].as_str().unwrap(),
     };
-    assert!(store.task_delivered_remote(task, &fence, &spec).unwrap());
+    assert!(
+        store
+            .task_delivered_remote_as_built(task, &fence, &spec, &RemoteDeliveryFence::default())
+            .unwrap()
+    );
     client.execute("update spawn_remote_jobs set state='completed', lease_epoch=1, result='{\"lease_epoch\":1}'::jsonb where job_id=$1", &[&job]).unwrap();
 
     let deg = store
@@ -493,7 +502,11 @@ fn grading_frictions_remote_agent_job_seconds_for_refused_review() {
         agent_id: facts["agent_id"].as_str().unwrap(),
         session_id: facts["session_id"].as_str().unwrap(),
     };
-    assert!(store.task_delivered_remote(task, &fence, &spec).unwrap());
+    assert!(
+        store
+            .task_delivered_remote_as_built(task, &fence, &spec, &RemoteDeliveryFence::default())
+            .unwrap()
+    );
     // A 1,765s agent run finished just before the review was recorded.
     client
         .execute(
@@ -800,7 +813,9 @@ fn quota_cooldown_is_monotonic_and_survives_state_toggle() {
     );
 
     // Refold replays the exact same monotonic cooldown.
-    store.grading_refold().unwrap();
+    client
+        .batch_execute("select spawn_grading_refold()")
+        .unwrap();
     assert_eq!(preset_cooling(&store, "agy-l3"), Some(sixty_min));
 
     // Explicit clear (`None`) still ends cooldown; an expired cooldown is cleared on toggle.
@@ -819,7 +834,9 @@ fn quota_cooldown_is_monotonic_and_survives_state_toggle() {
         }))
         .unwrap();
     assert_eq!(preset_cooling(&store, "agy-l3"), None);
-    store.grading_refold().unwrap();
+    client
+        .batch_execute("select spawn_grading_refold()")
+        .unwrap();
     assert_eq!(preset_cooling(&store, "agy-l3"), None);
 }
 

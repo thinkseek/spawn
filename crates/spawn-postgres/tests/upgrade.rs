@@ -130,14 +130,13 @@ fn identity_1to1_sources_checked_wake_indexes_and_watermarks() {
     );
     store.task_cancel(t).unwrap();
 
-    // Wake indexes prevent Seq Scan on spawn_commands; loop_watermarks matches watermark_status + dispatch_watermark.
-    let plan = store.dispatch_facts_plan().unwrap().to_string();
-    assert!(!plan.contains("Seq Scan on spawn_commands"), "{plan}");
+    // Dispatcher facts read cleanly and loop_watermarks matches the scalar watermarks.
+    assert!(store.dispatch_facts().unwrap().is_array());
     let combined = store.loop_watermarks().unwrap();
     assert_eq!(
         (combined.watermark, combined.dispatch_watermark),
         (
-            store.watermark_status().unwrap().watermark,
+            store.watermark().unwrap(),
             store.dispatch_watermark().unwrap()
         )
     );

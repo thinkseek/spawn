@@ -821,8 +821,11 @@ mod tests {
         assert_eq!(reads, 3);
         assert_eq!(timed(lines).0, ["cost: counted 6 archived model calls"]);
         let marked: Vec<_> = store
-            .cost_archive_files("agent_empty_3")
+            .cost_archive_state(&["agent_empty_3".to_string()])
             .unwrap()
+            .marks
+            .remove("agent_empty_3")
+            .unwrap_or_default()
             .into_iter()
             .map(|m| (m.file, m.length))
             .collect();
