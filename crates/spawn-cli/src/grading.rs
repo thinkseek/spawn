@@ -82,7 +82,7 @@ pub(crate) const USAGE: &str = "usage:
        calibration_window with samples_collected, window_days_elapsed, min_window_days (28),
        min_samples, ready_to_calibrate and per-tier sample counts l1/l2/l3)
   spawn grade route [--input <snapshot.json>] [--policy auto|subscription-first|quality-first|speed-first]
-                    [--difficulty l1|l2|l3 | --brief <text>] [--rework <n>]
+                    [--difficulty l1|l2|l3 | --brief <text>] [--urgency interactive|async] [--rework <n>]
                     [--lock-preset <id> | --lock-model <label> | --lock-engine <name> | --lock-node <name>]
                     [--budget-usd <usd>] [--subscription-only] [--data-scope public|internal|confidential|local_only]
                     [--require-cap <tags>] [--min-context <tokens>] [--min-mem-mb <mb>]

@@ -762,6 +762,41 @@ fn observed_outcome_from_episode(
     }
 }
 
+fn active_rework_secs(ep: &TaskEpisode, first_verified: i64, closed: i64) -> u64 {
+    let (mut saw_post, mut total_ms, mut active_start) = (false, 0i64, None::<i64>);
+    for s in ep.stages.iter().filter(|s| s.at_ms >= first_verified) {
+        match s.kind {
+            ControlRecordKind::TaskDelivered => {
+                saw_post = true;
+                active_start.get_or_insert(s.at_ms);
+            }
+            ControlRecordKind::TaskReported => {
+                if let Some(st) = active_start {
+                    total_ms = total_ms.saturating_add(s.at_ms.saturating_sub(st).max(0));
+                    active_start = Some(s.at_ms);
+                }
+            }
+            ControlRecordKind::TaskGated
+            | ControlRecordKind::TaskReviewed
+            | ControlRecordKind::TaskLanded => {
+                if let Some(st) = active_start.take() {
+                    total_ms = total_ms.saturating_add(s.at_ms.saturating_sub(st).max(0));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(st) = active_start {
+        total_ms = total_ms.saturating_add(closed.saturating_sub(st).max(0));
+    }
+    let ms = if saw_post {
+        total_ms
+    } else {
+        closed.saturating_sub(first_verified)
+    };
+    u64::try_from(ms.max(0)).unwrap_or(0) / 1000
+}
+
 fn phase_timings_secs(ep: &TaskEpisode) -> (u64, u64, u64, u64) {
     let ms_diff =
         |end: i64, start: i64| u64::try_from(end.saturating_sub(start).max(0)).unwrap_or(0) / 1000;
@@ -789,7 +824,7 @@ fn phase_timings_secs(ep: &TaskEpisode) -> (u64, u64, u64, u64) {
         _ => 30,
     };
     let rework_secs = if ep.quality_rejections > 0 {
-        first_verified.map_or(0, |ver| ms_diff(closed, ver))
+        first_verified.map_or(0, |ver| active_rework_secs(ep, ver, closed))
     } else {
         0
     };

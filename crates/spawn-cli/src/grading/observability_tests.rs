@@ -28,6 +28,7 @@ pub(crate) fn api_evaluation(
     };
     let ctx = LiveEvalContext {
         friction: &view,
+        activity: &[],
         now_ms,
         classifier_status: None,
         reprobe_interval_secs: None,
@@ -121,6 +122,7 @@ fn timed_friction_view_exposes_24h_recency_samples_and_task_primary_bottleneck()
     let cls = json!({"mode": "auto", "effective_method": "llm-two-axis", "configured_endpoints": 2, "cooling_endpoints": 1, "primary_model": "model_api/test"});
     let ctx = LiveEvalContext {
         friction: &view,
+        activity: &[],
         now_ms: now,
         classifier_status: Some(cls.clone()),
         reprobe_interval_secs: Some(3600),
@@ -218,4 +220,217 @@ fn live_replay_respects_preset_window_start_ms() {
         &[RoutingPolicy::Auto],
     );
     assert_eq!(reports[0].sample_coverage.total_records, 1);
+}
+
+#[test]
+fn router_diag_reflects_24h_and_live_llm_classifier_and_canary_due() {
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let catalog = vec![
+        preset("l1-due", "agy", "gemini-helium-low", SkillGrade::L1, since),
+        preset(
+            "l2-fresh",
+            "agy",
+            "gemini-helium-high",
+            SkillGrade::L2,
+            since,
+        ),
+        preset(
+            "l3-top",
+            "agy",
+            "gemini-helium-xhigh",
+            SkillGrade::L3,
+            since,
+        ),
+        preset("l2-emp", "claude", "model-l2", SkillGrade::L2, since),
+    ];
+    let mut eps: Vec<_> = (0..5)
+        .map(|i| ep(i + 1, "l2-emp", "l2", 200, now - 4 * DAY_MS + i * 1_000, 0))
+        .collect();
+    let mut step = ep(99, "l2-emp", "l2", 300, now - 4 * DAY_MS, 2);
+    step.preset_id = Some("l3-top".into());
+    eps.push(step);
+    let mut step2 = ep(100, "l2-emp", "l2", 300, now - 3 * DAY_MS, 1);
+    step2.preset_id = Some("l3-top".into());
+    eps.push(step2);
+    let activity = vec![spawn_core::grading::PresetActivity {
+        preset_id: "l2-fresh".into(),
+        difficulty: spawn_core::grading::TaskDifficulty::L2,
+        last_assigned_ms: now - 600_000,
+    }];
+    let view = SystemFrictionView::default();
+    let cls = json!({"mode": "auto", "effective_method": "llm-two-axis", "configured_endpoints": 3, "cooling_endpoints": 0, "primary_model": "deepseek-chat"});
+    let ctx = LiveEvalContext {
+        friction: &view,
+        activity: &activity,
+        now_ms: now,
+        classifier_status: Some(cls),
+        reprobe_interval_secs: Some(3600),
+    };
+    let rep = api_evaluation_live(&catalog, &[], &eps, &Prices::built_in(), &ctx);
+    assert_eq!(
+        rep["loss_attribution"]["router_misclassification_24h"],
+        json!(0)
+    );
+    let rd = rep["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "router:misclassification")
+        .unwrap();
+    assert_eq!(rd["severity"], "info");
+    assert!(rd["finding"].as_str().unwrap().contains("(0 in 24h)"));
+    let act = rd["recommended_action"].as_str().unwrap();
+    assert!(act.contains("llm-two-axis is active") && !act.contains("Enable llm-two-axis"));
+    let due_of = |id: &str| {
+        rep["model_harness_leaderboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["preset_id"] == id)
+            .unwrap()["canary_due"]
+            .as_bool()
+            .unwrap()
+    };
+    assert_eq!(
+        (
+            due_of("l1-due"),
+            due_of("l2-fresh"),
+            due_of("l3-top"),
+            due_of("l2-emp")
+        ),
+        (true, false, false, false)
+    );
+}
+
+#[test]
+fn sla_breach_blames_system_friction_when_exec_within_sla_and_gate_pushes_over() {
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let catalog = vec![
+        preset(
+            "l3-top",
+            "agy",
+            "gemini-helium-xhigh",
+            SkillGrade::L3,
+            since,
+        ),
+        preset("l2-weak", "claude", "model-l2", SkillGrade::L2, since),
+    ];
+    let mut eps: Vec<_> = (0..5)
+        .map(|i| {
+            let base = now - 2 * DAY_MS + i * 1_000_000;
+            serde_json::from_value(json!({
+                "task_id": i + 1, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+                "session_id": format!("s{i}"), "brief": "task", "model": "default",
+                "difficulty": "l2", "preset_id": "l3-top", "first_preset_id": "l3-top",
+                "pinned": false, "state": "landed", "outcome": "landed",
+                "rework": 0, "quality_rejections": 0, "reroutes": 0,
+                "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+                "review_sync_points": [], "gate_verdicts": [],
+                "assigned_seq": i + 1, "assigned_at_ms": base,
+                "delivered_at_ms": base + 16_000,
+                "closed_at_ms": base + 468_000, "updated_at_ms": base + 468_000,
+                "stages": [
+                    {"event_seq": 1, "at_ms": base + 16_000, "kind": "TaskDelivered"},
+                    {"event_seq": 2, "at_ms": base + 275_000, "kind": "TaskReported"},
+                    {"event_seq": 3, "at_ms": base + 452_000, "kind": "TaskGated"},
+                    {"event_seq": 4, "at_ms": base + 468_000, "kind": "TaskLanded"}
+                ]
+            }))
+            .unwrap()
+        })
+        .collect();
+    for i in 0..5 {
+        eps.push(ep(
+            20 + i,
+            "l2-weak",
+            "l2",
+            400,
+            now - 2 * DAY_MS + i * 1_000,
+            u32::from(i < 3),
+        ));
+    }
+    let view = SystemFrictionView::default();
+    let ctx = LiveEvalContext {
+        friction: &view,
+        activity: &[],
+        now_ms: now,
+        classifier_status: None,
+        reprobe_interval_secs: None,
+    };
+    let rep = api_evaluation_live(&catalog, &[], &eps, &Prices::built_in(), &ctx);
+    let d = rep["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "sla-breach:l2:interactive")
+        .unwrap();
+    assert_eq!(d["blame_bucket"], json!("system_friction"));
+    assert!(
+        d["finding"]
+            .as_str()
+            .unwrap()
+            .contains("exec 259s + q/verify 193s")
+    );
+}
+
+#[test]
+fn active_rework_secs_excludes_idle_pause_and_preserves_fallback() {
+    use spawn_core::grading::resource_router::PeerOutcome;
+    let base = 40 * DAY_MS;
+    let gap = 4 * 3_600_000;
+    let paused: TaskEpisode = serde_json::from_value(json!({
+        "task_id": 1, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": "s1", "brief": "rework", "model": "default",
+        "difficulty": "l2", "preset_id": "p1", "first_preset_id": "p1",
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": 1, "quality_rejections": 1, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 2, "reports": 2,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": 1, "assigned_at_ms": base,
+        "first_delivered_at_ms": base, "delivered_at_ms": base + 200_000 + gap,
+        "closed_at_ms": base + 310_000 + gap, "updated_at_ms": base + 310_000 + gap,
+        "stages": [
+            {"event_seq": 1, "at_ms": base, "kind": "TaskDelivered"},
+            {"event_seq": 2, "at_ms": base + 150_000, "kind": "TaskReported"},
+            {"event_seq": 3, "at_ms": base + 200_000, "kind": "TaskGated"},
+            {"event_seq": 4, "at_ms": base + 200_000 + gap, "kind": "TaskDelivered"},
+            {"event_seq": 5, "at_ms": base + 260_000 + gap, "kind": "TaskReported"},
+            {"event_seq": 6, "at_ms": base + 300_000 + gap, "kind": "TaskGated"},
+            {"event_seq": 7, "at_ms": base + 310_000 + gap, "kind": "TaskLanded"}
+        ]
+    }))
+    .unwrap();
+    let obs = super::resource_routing::observation_from_episode(&paused).unwrap();
+    assert!(matches!(
+        obs.outcome,
+        PeerOutcome::QualityRework {
+            rework_secs: 100,
+            ..
+        }
+    ));
+    let legacy: TaskEpisode = serde_json::from_value(json!({
+        "task_id": 2, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": "s2", "brief": "legacy", "model": "default",
+        "difficulty": "l2", "preset_id": "p1", "first_preset_id": "p1",
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": 1, "quality_rejections": 1, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": 2, "assigned_at_ms": base,
+        "delivered_at_ms": base, "closed_at_ms": base + 500_000, "updated_at_ms": base + 500_000,
+        "stages": [
+            {"event_seq": 1, "at_ms": base, "kind": "TaskDelivered"},
+            {"event_seq": 2, "at_ms": base + 150_000, "kind": "TaskReported"},
+            {"event_seq": 3, "at_ms": base + 200_000, "kind": "TaskGated"}
+        ]
+    }))
+    .unwrap();
+    let leg_obs = super::resource_routing::observation_from_episode(&legacy).unwrap();
+    assert!(matches!(
+        leg_obs.outcome,
+        PeerOutcome::QualityRework {
+            rework_secs: 300,
+            ..
+        }
+    ));
 }
