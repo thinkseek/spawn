@@ -16,6 +16,7 @@ use spawn_postgres::{NodeV1, PostgresStore, SessionState};
 const GUARDIAN_JUDGE_INTERVAL_MS: i64 = 60_000;
 const GUARDIAN_BEAT_STALE_MS: i64 = 5 * 60_000;
 const BLOCKED_REJUDGE_MS: i64 = 2 * 60_000;
+const URGENT_REJUDGE_MS: i64 = 4 * 60_000;
 const MAX_SCREEN_CHARS: usize = 2000;
 const MAX_JUDGES_PER_TICK: usize = 4;
 const MAX_TICK_BUDGET_MS: u64 = 12_000;
@@ -35,9 +36,10 @@ pub(crate) struct GuardianJudge {
     cache: HashMap<String, CachedState>,
     hydrated: bool,
     cursor: usize,
+    due_cursor: usize,
 }
 
-struct GuardianSample {
+struct Sample {
     engine: Option<String>,
     last_error: Option<String>,
     screen_tail: String,
@@ -46,7 +48,7 @@ struct GuardianSample {
 }
 
 enum NodeSample {
-    Judge(GuardianSample),
+    Judge(Sample),
     Recovered,
     Skip,
 }
@@ -55,23 +57,22 @@ impl GuardianJudge {
     pub(crate) fn hydrate_states(&mut self, states: &[SessionState]) {
         for st in states {
             let sid = st.session_id.as_str();
-            if !sid.starts_with("session_guardian_") {
-                continue;
+            if sid.starts_with("session_guardian_") {
+                let fp = st
+                    .observation
+                    .fingerprint
+                    .as_deref()
+                    .and_then(|s| u64::from_str_radix(s, 16).ok());
+                let (state, judged_ms) = (st.observation.state, st.recorded_at.0);
+                self.cache.insert(
+                    sid.into(),
+                    CachedState {
+                        state,
+                        fp,
+                        judged_ms,
+                    },
+                );
             }
-            let fp = st
-                .observation
-                .fingerprint
-                .as_deref()
-                .and_then(|s| u64::from_str_radix(s, 16).ok());
-            let (state, judged_ms) = (st.observation.state, st.recorded_at.0);
-            self.cache.insert(
-                sid.to_string(),
-                CachedState {
-                    state,
-                    fp,
-                    judged_ms,
-                },
-            );
         }
         self.hydrated = true;
     }
@@ -90,12 +91,8 @@ impl GuardianJudge {
         if !self.hydrated {
             self.hydrate_states(&store.states().map_err(|e| e.to_string())?);
         }
-        self.tick_nodes(
-            &store.nodes_v1().map_err(|e| e.to_string())?,
-            store,
-            judge,
-            now_ms,
-        )
+        let nodes = store.nodes_v1().map_err(|e| e.to_string())?;
+        self.tick_nodes(&nodes, store, judge, now_ms)
     }
 
     pub(crate) fn tick_nodes(
@@ -110,52 +107,67 @@ impl GuardianJudge {
             return Ok(0);
         }
         let started = Instant::now();
-        let start = self.cursor % nodes.len();
-        let (mut emitted, mut judge_calls, mut errs) = (0usize, 0usize, Vec::new());
-        let mut record = |name: &str, res: Result<bool, String>| match res {
+        let (mut emitted, mut calls, mut errs) = (0usize, 0usize, Vec::new());
+        let mut record = |name: &str, r: Result<bool, String>| match r {
             Ok(true) => emitted += 1,
             Ok(false) => {}
             Err(e) => errs.push(format!("{name}: {e}")),
         };
         let (mut due, mut changed) = (Vec::new(), Vec::new());
-        for offset in 0..nodes.len() {
-            let idx = (start + offset) % nodes.len();
-            let node = &nodes[idx];
+        for (idx, node) in nodes.iter().enumerate() {
             match classify_node(node, now_ms) {
                 NodeSample::Skip => {}
                 NodeSample::Recovered => {
-                    let r = self.clear_recovered_node(node, log);
+                    let r = self.clear_recovered(node, log);
                     record(&node.name, r);
                 }
-                NodeSample::Judge(sample) => {
-                    let (_, sid) = canonical_ids(&node.name);
-                    let cached = self.cache.get(&sid);
-                    let same_fp = cached.and_then(|c| c.fp) == Some(sample.fingerprint);
-                    let age = cached.map_or(0, |c| now_ms.saturating_sub(c.judged_ms));
-                    let is_blk = matches!(cached, Some(c) if c.state == SemanticState::Blocked);
-                    if is_blk && same_fp && age >= 4 * 60_000 {
-                        due.push((idx, node, sample));
-                    } else if !same_fp || (is_blk && age >= BLOCKED_REJUDGE_MS) {
-                        changed.push((idx, node, sample));
+                NodeSample::Judge(s) => {
+                    let c = self.cache.get(&canonical_ids(&node.name).1);
+                    let same = c.and_then(|x| x.fp) == Some(s.fingerprint);
+                    let age = c.map_or(0, |x| now_ms.saturating_sub(x.judged_ms));
+                    let blk = matches!(c, Some(x) if x.state == SemanticState::Blocked);
+                    if blk && same && age >= URGENT_REJUDGE_MS {
+                        due.push((idx, node, s));
+                    } else if !same || (blk && age >= BLOCKED_REJUDGE_MS) {
+                        changed.push((idx, node, s));
                     }
                 }
             }
         }
-        let (mut deferred, mut next_cursor) = (None, None);
-        for (idx, node, sample) in due.into_iter().chain(changed) {
-            let rem = Duration::from_millis(MAX_TICK_BUDGET_MS).saturating_sub(started.elapsed());
-            if judge_calls >= MAX_JUDGES_PER_TICK || rem.is_zero() {
-                deferred.get_or_insert(idx);
-                continue;
+        let rotate = |v: &mut Vec<(usize, &NodeV1, Sample)>, cur: usize| {
+            let start = cur % nodes.len();
+            if let Some(pos) = v.iter().position(|(i, _, _)| *i >= start) {
+                v.rotate_left(pos);
             }
-            judge_calls += 1;
-            next_cursor = Some((idx + 1) % nodes.len());
-            let r = self.judge_sample(&node.name, sample, log, judge, rem, now_ms);
-            record(&node.name, r);
-        }
-        if let Some(next) = deferred.or(next_cursor) {
-            self.cursor = next;
-        }
+        };
+        rotate(&mut due, self.due_cursor);
+        rotate(&mut changed, self.cursor);
+        let due_cap = if changed.is_empty() {
+            MAX_JUDGES_PER_TICK
+        } else {
+            MAX_JUDGES_PER_TICK - 1
+        };
+        let mut run_q = |q: Vec<(usize, &NodeV1, Sample)>, cap: usize, cur: &mut usize| {
+            let (mut ran, mut def, mut next) = (0usize, None, None);
+            for (idx, node, s) in q {
+                let rem =
+                    Duration::from_millis(MAX_TICK_BUDGET_MS).saturating_sub(started.elapsed());
+                if ran >= cap || calls >= MAX_JUDGES_PER_TICK || rem.is_zero() {
+                    def.get_or_insert(idx);
+                    continue;
+                }
+                ran += 1;
+                calls += 1;
+                next = Some((idx + 1) % nodes.len());
+                let r = self.judge_sample(&node.name, s, log, judge, rem, now_ms);
+                record(&node.name, r);
+            }
+            if let Some(n) = def.or(next) {
+                *cur = n;
+            }
+        };
+        run_q(due, due_cap, &mut self.due_cursor);
+        run_q(changed, MAX_JUDGES_PER_TICK - calls, &mut self.cursor);
         if errs.is_empty() {
             Ok(emitted)
         } else {
@@ -165,31 +177,30 @@ impl GuardianJudge {
 
     fn judge_sample(
         &mut self,
-        node_name: &str,
-        sample: GuardianSample,
+        node: &str,
+        s: Sample,
         log: &dyn EventLog,
         judge: &dyn StateJudge,
         timeout: Duration,
         now_ms: i64,
     ) -> Result<bool, String> {
-        let (aid, sid) = canonical_ids(node_name);
-        let (ambiguity, guess) =
-            if sample.last_error.is_some() || has_error_cue(&sample.screen_tail) {
-                (Ambiguity::EngineError, SemanticState::Blocked)
-            } else {
-                (Ambiguity::TurnStoppedIdle, SemanticState::Waiting)
-            };
+        let (aid, sid) = canonical_ids(node);
+        let (ambiguity, guess) = if s.last_error.is_some() || has_error_cue(&s.screen_tail) {
+            (Ambiguity::EngineError, SemanticState::Blocked)
+        } else {
+            (Ambiguity::TurnStoppedIdle, SemanticState::Waiting)
+        };
         let input = JudgeInput {
             agent_id: aid.clone(),
             session_id: sid.clone(),
-            engine: sample.engine,
+            engine: s.engine,
             phase: ExecutionPhase::Running,
-            last_error: sample.last_error.clone(),
+            last_error: s.last_error.clone(),
             ambiguity: Some(ambiguity),
             task: Some(format!(
-                "Node guardian on {node_name}: stand by at ready prompt; BLOCKED if showing API/quota error, CLI update/onboarding prompt, or approval dialog"
+                "Node guardian on {node}: stand by; BLOCKED if API/quota error, CLI update/onboarding, or approval dialog"
             )),
-            screen_tail: Some(sample.screen_tail),
+            screen_tail: Some(s.screen_tail),
             perpetual: true,
             ..Default::default()
         };
@@ -197,49 +208,39 @@ impl GuardianJudge {
         let Ok(raw) = judge.judge_within(&input, timeout) else {
             return Ok(false);
         };
-        let verdict = resolve_model_verdict(&input, ambiguity, guess, &raw);
-        let was_blocked =
-            matches!(self.cache.get(&sid), Some(c) if c.state == SemanticState::Blocked);
-        if !sample.has_preview
-            && sample.last_error.is_none()
-            && verdict.state != SemanticState::Blocked
-            && was_blocked
+        let v = resolve_model_verdict(&input, ambiguity, guess, &raw);
+        let was_blk = matches!(self.cache.get(&sid), Some(c) if c.state == SemanticState::Blocked);
+        if !s.has_preview && s.last_error.is_none() && v.state != SemanticState::Blocked && was_blk
         {
             return Ok(false);
         }
-        let mut conf = verdict.confidence;
-        if !conf.value().is_finite() {
-            conf = Confidence::ZERO;
-        }
-        let mut obs = Observation::basic(
-            verdict.state,
-            verdict.wait_reason,
-            SessionSeq(0),
-            conf,
-            judge.name(),
-        );
+        let conf = if v.confidence.value().is_finite() {
+            v.confidence
+        } else {
+            Confidence::ZERO
+        };
+        let mut obs = Observation::basic(v.state, v.wait_reason, SessionSeq(0), conf, judge.name());
         obs.ambiguity = Some(ambiguity);
         obs.rules_state = Some(guess);
         obs.latency_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-        obs.needs_human = verdict.needs_human;
-        obs.attention = verdict.attention;
-        obs.attention_reason = verdict.attention_reason;
-        obs.human_question = verdict.human_question;
-        obs.fingerprint = Some(format!("{:016x}", sample.fingerprint));
+        obs.needs_human = v.needs_human;
+        obs.attention = v.attention;
+        obs.attention_reason = v.attention_reason;
+        obs.human_question = v.human_question;
+        obs.fingerprint = Some(format!("{:016x}", s.fingerprint));
         append_obs(log, &aid, &sid, obs)?;
-        let (state, fp) = (verdict.state, Some(sample.fingerprint));
         self.cache.insert(
             sid,
             CachedState {
-                state,
-                fp,
+                state: v.state,
+                fp: Some(s.fingerprint),
                 judged_ms: now_ms,
             },
         );
         Ok(true)
     }
 
-    fn clear_recovered_node(&mut self, node: &NodeV1, log: &dyn EventLog) -> Result<bool, String> {
+    fn clear_recovered(&mut self, node: &NodeV1, log: &dyn EventLog) -> Result<bool, String> {
         let (aid, sid) = canonical_ids(&node.name);
         if !matches!(self.cache.get(&sid), Some(c) if c.state == SemanticState::Blocked) {
             return Ok(false);
@@ -255,22 +256,18 @@ impl GuardianJudge {
     }
 }
 
-fn append_obs(
-    log: &dyn EventLog,
-    aid: &str,
-    sid: &str,
-    observation: Observation,
-) -> Result<(), String> {
+fn append_obs(log: &dyn EventLog, aid: &str, sid: &str, obs: Observation) -> Result<(), String> {
     let (Ok(agent_id), Ok(session_id)) = (AgentId::new(aid), SessionId::new(sid)) else {
         return Err("invalid guardian identity".into());
     };
+    let kind = EventKind::ObservationRecorded { observation: obs };
     log.append(NewEvent {
         agent_id,
         session_id,
         execution_id: None,
         source: Source::Observer,
         source_event_id: None,
-        kind: EventKind::ObservationRecorded { observation },
+        kind,
     })
     .map(|_| ())
     .map_err(|e| e.to_string())
@@ -293,72 +290,74 @@ fn classify_node(node: &NodeV1, now_ms: i64) -> NodeSample {
     let Some(g) = node.guardian.as_ref().filter(|v| v.is_object()) else {
         return NodeSample::Skip;
     };
-    let (agent_id, session_id) = canonical_ids(&node.name);
+    let (aid, sid) = canonical_ids(&node.name);
     let field = |k: &str| g[k].as_str().map(str::trim).filter(|s| !s.is_empty());
-    if field("agent_id").is_some_and(|s| s != agent_id)
-        || field("session_id").is_some_and(|s| s != session_id)
+    if field("agent_id").is_some_and(|s| s != aid) || field("session_id").is_some_and(|s| s != sid)
     {
         return NodeSample::Skip;
     }
-    let state = g["state"].as_str().unwrap_or("");
-    if g["enabled"].as_bool() != Some(true) || matches!(state, "standby" | "disabled" | "stopped") {
+    let st = g["state"].as_str().unwrap_or("");
+    if g["enabled"].as_bool() != Some(true) || matches!(st, "standby" | "disabled" | "stopped") {
         return NodeSample::Recovered;
     }
     if !matches!(
-        state,
+        st,
         "live" | "running" | "working" | "idle" | "degraded" | "blocked"
     ) {
         return NodeSample::Skip;
     }
-    let preview: Vec<&str> = g["screen_preview"]
+    let prev: Vec<&str> = g["screen_preview"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
         .collect();
-    let last_error = field("last_error");
-    let activity = field("activity")
+    let err = field("last_error");
+    let act = field("activity")
         .filter(|s| !matches!(s.to_ascii_lowercase().as_str(), "待命" | "standby" | "idle"));
-    let screen_tail = if !preview.is_empty() {
-        preview.join("\n")
-    } else if let Some(err) = last_error {
-        err.to_string()
-    } else if let Some(act) = activity {
-        act.to_string()
+    let raw = if !prev.is_empty() {
+        prev.join("\n")
+    } else if let Some(e) = err {
+        e.into()
+    } else if let Some(a) = act {
+        a.into()
     } else {
-        let explicit_empty = g["screen_preview"].as_array().is_some_and(Vec::is_empty);
-        return if matches!(state, "live" | "idle") && explicit_empty {
+        let empty = g["screen_preview"].as_array().is_some_and(Vec::is_empty);
+        return if matches!(st, "live" | "idle") && empty {
             NodeSample::Recovered
         } else {
             NodeSample::Skip
         };
     };
-    let screen_tail = tail_chars(&screen_tail, MAX_SCREEN_CHARS);
+    let tail: String = raw
+        .chars()
+        .skip(raw.chars().count().saturating_sub(MAX_SCREEN_CHARS))
+        .collect();
     let mut h = DefaultHasher::new();
     [
         node.name.as_str(),
-        &session_id,
-        state,
-        activity.unwrap_or(""),
-        last_error.unwrap_or(""),
-        &screen_tail,
+        &sid,
+        st,
+        act.unwrap_or(""),
+        err.unwrap_or(""),
+        &tail,
     ]
     .hash(&mut h);
-    NodeSample::Judge(GuardianSample {
-        engine: g["engine"].as_str().map(str::to_string),
-        last_error: last_error.map(str::to_string),
-        screen_tail,
-        has_preview: !preview.is_empty(),
+    NodeSample::Judge(Sample {
+        engine: g["engine"].as_str().map(str::into),
+        last_error: err.map(str::into),
+        screen_tail: tail,
+        has_preview: !prev.is_empty(),
         fingerprint: h.finish(),
     })
 }
 
 fn has_token(s: &str, pat: &str) -> bool {
-    let b = s.as_bytes();
+    let (b, is_w) = (s.as_bytes(), |c: u8| c.is_ascii_alphanumeric() || c == b'_');
     s.match_indices(pat).any(|(i, _)| {
         let j = i + pat.len();
-        (pat.starts_with('(') || i == 0 || !b[i - 1].is_ascii_alphanumeric())
-            && (pat.ends_with(')') || j == b.len() || !b[j].is_ascii_alphanumeric())
+        (pat.starts_with('(') || i == 0 || !is_w(b[i - 1]))
+            && (pat.ends_with(')') || j == b.len() || !is_w(b[j]))
     })
 }
 
@@ -373,11 +372,6 @@ fn has_error_cue(s: &str) -> bool {
         ctx.split('|').any(|c| has_token(ln, c))
             && (ln.contains("upstream account quota") || ln.contains("quota usage limit"))
     })
-}
-
-fn tail_chars(text: &str, max_chars: usize) -> String {
-    let skip = text.chars().count().saturating_sub(max_chars);
-    text.chars().skip(skip).collect()
 }
 
 #[cfg(test)]

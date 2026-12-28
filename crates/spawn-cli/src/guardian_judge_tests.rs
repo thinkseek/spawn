@@ -479,6 +479,7 @@ fn urgent_blocked_preempts_churn_and_prose_429_is_not_engine_error() {
     for prose in [
         "Issue #1429 documents the upstream account quota usage limit",
         "Issue #1429 Too many retries when displaying the quota usage limit",
+        "issue_429 Too many retries when displaying the quota usage limit",
     ] {
         assert!(!has_error_cue(prose), "false positive on {prose}");
     }
@@ -486,4 +487,69 @@ fn urgent_blocked_preempts_churn_and_prose_429_is_not_engine_error() {
         "Request rejected (429) · upstream account quota usage limit"
     ));
     assert!(has_error_cue("429 Too Many Requests: quota usage limit"));
+}
+
+#[test]
+fn failing_urgent_blocked_nodes_do_not_starve_changed_nodes() {
+    let now = 1_800_000_000_000;
+    let log = MemLog::default();
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    struct FailUrgentJudge(Arc<Mutex<Vec<String>>>);
+    impl StateJudge for FailUrgentJudge {
+        fn name(&self) -> &'static str {
+            "jev"
+        }
+        fn judge(&self, input: &JudgeInput) -> Result<Judgement, JudgeError> {
+            self.0.lock().unwrap().push(input.session_id.clone());
+            if input.session_id.starts_with("session_guardian_u") {
+                Err(JudgeError::Unavailable("transient".into()))
+            } else {
+                Ok(Judgement {
+                    state: SemanticState::Waiting,
+                    confidence: Confidence::new(0.9).unwrap(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+    let judge = FailUrgentJudge(Arc::clone(&calls));
+    let mut gj = GuardianJudge::default();
+    let mut nodes = Vec::new();
+    let mut states = Vec::new();
+    for i in 0..4 {
+        let name = format!("u{i}");
+        let n = node_preview(&name, now, "idle", Some(&["API Error: 429"]));
+        let fp = match classify_node(&n, now) {
+            NodeSample::Judge(s) => format!("{:016x}", s.fingerprint),
+            _ => panic!("expected Judge"),
+        };
+        let mut obs = Observation::basic(
+            SemanticState::Blocked,
+            None,
+            SessionSeq(1),
+            Confidence::new(0.9).unwrap(),
+            "jev",
+        );
+        obs.fingerprint = Some(fp);
+        states.push(SessionState {
+            session_id: SessionId::new(&format!("session_guardian_{name}")).unwrap(),
+            agent_id: AgentId::new(&format!("agent_guardian_{name}")).unwrap(),
+            observation: obs,
+            session_seq: SessionSeq(1),
+            event_id: GlobalPosition(i + 1),
+            recorded_at: Timestamp(now - 4 * 60_000),
+        });
+        nodes.push(n);
+    }
+    nodes.push(node_preview("c0", now, "idle", Some(&["fresh 0"])));
+    nodes.push(node_preview("c1", now, "idle", Some(&["fresh 1"])));
+    gj.hydrate_states(&states);
+
+    let _ = gj.tick_nodes(&nodes, &log, &judge, now).unwrap();
+    let _ = gj.tick_nodes(&nodes, &log, &judge, now + 60_000).unwrap();
+    let seen = calls.lock().unwrap().clone();
+    assert_eq!(seen.len(), 8);
+    assert!(seen.contains(&"session_guardian_c0".into()));
+    assert!(seen.contains(&"session_guardian_c1".into()));
+    assert!(seen.contains(&"session_guardian_u3".into()));
 }
