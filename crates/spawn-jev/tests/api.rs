@@ -163,6 +163,21 @@ fn request_reply_and_endpoint_contract() {
         assert!(pos >= prev, "declaration order");
         prev = pos;
     }
+    let blocked_desc = v["questions"]["semantic_state"]["criteria"]["BLOCKED"]
+        .as_str()
+        .expect("BLOCKED criteria");
+    let instructions = v["questions"]["semantic_state"]["instructions"]
+        .as_str()
+        .expect("instructions");
+    assert!(
+        instructions.contains("429")
+            && instructions.contains("quota usage limit")
+            && instructions.contains("Update available")
+            && instructions.contains("Syntax theme:")
+            && blocked_desc.contains("API/quota/auth error")
+            && blocked_desc.contains("CLI modal"),
+        "prompt must classify API errors and CLI modals as BLOCKED: {instructions} / {blocked_desc}"
+    );
 
     let j1 = parse_reply(ANSWER).expect("live answer");
     assert!(
@@ -419,4 +434,67 @@ fn jev_relay_timeout_margin_and_self_test() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn judge_within_enforces_end_to_end_deadline_across_slow_chunks() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let _ = read_http(&mut s);
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{";
+        if s.write_all(head.as_bytes()).is_ok() {
+            let _ = s.flush();
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(60));
+                if s.write_all(b" ").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let err = JevJudge::new(JevConfig::new(&format!("http://{addr}")))
+        .judge_within(&sample_input(), Duration::from_millis(120))
+        .expect_err("slow trickle must hit deadline");
+    assert!(matches!(err, JudgeError::Unavailable(_)));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "elapsed {:?} exceeded deadline bound",
+        started.elapsed()
+    );
+    let _ = srv.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn judge_within_unix_nonblocking_connect_roundtrip_and_zero_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let dir = TempDir::new("jev-uds-dl");
+    let sock = dir.0.join("out.sock");
+    let listener = UnixListener::bind(&sock).expect("bind uds");
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let judge = JevJudge::from_out_sock(&sock);
+    let zero_err = judge
+        .judge_within(&sample_input(), Duration::ZERO)
+        .expect_err("zero deadline must fail fast");
+    assert!(matches!(zero_err, JudgeError::Unavailable(_)));
+
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let _ = read_http(&mut s);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ANSWER}",
+            ANSWER.len()
+        );
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let j = judge
+        .judge_within(&sample_input(), Duration::from_secs(2))
+        .expect("uds nonblocking connect succeeds");
+    assert_eq!(j.state, SemanticState::Working);
+    let _ = srv.join();
 }

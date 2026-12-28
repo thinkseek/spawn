@@ -121,13 +121,11 @@ fn standing_of(records: &Value, judge: &str) -> Standing {
     }
 }
 
-impl StateJudge for WatchedJudge {
-    fn name(&self) -> &'static str {
-        self.inner.name()
-    }
-
-    fn judge(&self, input: &JudgeInput) -> Result<Judgement, JudgeError> {
-        let result = self.inner.judge(input);
+impl WatchedJudge {
+    fn observe_result(
+        &self,
+        result: Result<Judgement, JudgeError>,
+    ) -> Result<Judgement, JudgeError> {
         let mut standing = self
             .standing
             .lock()
@@ -166,6 +164,24 @@ impl StateJudge for WatchedJudge {
             (Ok(_), Standing::Up) => {}
         }
         result
+    }
+}
+
+impl StateJudge for WatchedJudge {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn judge(&self, input: &JudgeInput) -> Result<Judgement, JudgeError> {
+        self.observe_result(self.inner.judge(input))
+    }
+
+    fn judge_within(
+        &self,
+        input: &JudgeInput,
+        timeout: std::time::Duration,
+    ) -> Result<Judgement, JudgeError> {
+        self.observe_result(self.inner.judge_within(input, timeout))
     }
 }
 
