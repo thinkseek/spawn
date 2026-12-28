@@ -87,6 +87,7 @@ with ev as (
           or ((e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'
               and coalesce(e.kind -> 'detail' -> 'record' -> 'action' ->> 'type', '') <> 'refresh_facts')))
 select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
+       e.recorded_at_ms as recorded_at_ms,
        e.r ->> 'type' as source, e.r ->> 'verdict' as verdict,
        (e.r ->> 'quality')::boolean as quality, e.r ->> 'refusal_kind' as refusal_kind,
        e.r ->> 'reason' as reason, e.r ->> 'note' as note, e.r ->> 'by' as review_by,
@@ -136,6 +137,8 @@ pub struct TaskFriction {
     pub task_id: i64,
     /// Mission owning `task_id`, when known.
     pub mission_id: Option<i64>,
+    /// Epoch milliseconds when the friction event was recorded.
+    pub recorded_at_ms: i64,
     /// Friction bucket and wasted seconds.
     pub incident: FrictionIncident,
     /// Short diagnostic excerpt (`reason`/`note`/`evidence`), when present.
@@ -327,6 +330,7 @@ impl PostgresStore {
                         Some(TaskFriction {
                             task_id: row.get("task"),
                             mission_id: row.get("mission"),
+                            recorded_at_ms: row.get("recorded_at_ms"),
                             incident: FrictionIncident {
                                 bucket,
                                 wasted_secs: u64::try_from(wasted_ms.div_euclid(1000)).unwrap_or(0),

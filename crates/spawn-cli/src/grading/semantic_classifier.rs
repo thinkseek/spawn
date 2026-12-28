@@ -268,6 +268,19 @@ impl CooldownTracker {
             let _ = fs::remove_file(&tmp);
         }
     }
+    pub(super) fn cooling_count(&mut self, keys: &[String], now: u64) -> usize {
+        if self.cooldown_secs == 0 || keys.is_empty() {
+            return 0;
+        }
+        self.reload();
+        keys.iter()
+            .filter(|k| {
+                self.degraded
+                    .get(k.as_str())
+                    .is_some_and(|&until| now < until)
+            })
+            .count()
+    }
     pub(super) fn begin_probe(&mut self, key: &str, now: u64) -> Option<bool> {
         if self.cooldown_secs == 0 {
             return Some(false);
@@ -554,6 +567,45 @@ pub(crate) fn classify_for_dispatch(brief: &str) -> AxisClassification {
         Some("llm") => classify_task_axes(brief, true),
         _ => classify_task_axes(brief, false),
     }
+}
+
+/// Zero-secret status snapshot of `SemanticAxisClassifier` for `/api/grading` & `diagnose`.
+pub(crate) fn status_snapshot() -> Value {
+    let raw_mode = env_value("SPAWN_AXIS_CLASSIFIER_MODE")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mode = raw_mode.as_deref().unwrap_or("auto");
+    if mode == "rules" {
+        return json!({
+            "mode": "rules",
+            "effective_method": "rule-two-axis",
+            "configured_endpoints": 0,
+            "cooling_endpoints": 0,
+            "primary_model": Value::Null,
+        });
+    }
+    let eps = load_endpoints(mode == "llm");
+    let keys: Vec<String> = eps
+        .iter()
+        .map(|ep| endpoint_key(&ep.base_url, &ep.model))
+        .collect();
+    let cooling = global_cooldowns()
+        .lock()
+        .map_or(0, |mut t| t.cooling_count(&keys, now_dur().as_secs()));
+    let effective = if eps.is_empty() {
+        "rule-two-axis"
+    } else if cooling >= eps.len() {
+        "degraded_to_rules"
+    } else {
+        "llm-two-axis"
+    };
+    json!({
+        "mode": mode,
+        "effective_method": effective,
+        "configured_endpoints": eps.len(),
+        "cooling_endpoints": cooling,
+        "primary_model": eps.first().map(|e| e.model.as_str()),
+    })
 }
 
 /// Classify a task brief into `(difficulty, urgency)` across ordered endpoints with

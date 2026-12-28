@@ -952,6 +952,176 @@ fn model_harness_matrix_deduplicates_same_harness_presets() {
     );
 }
 
+fn friction_view_fixture(
+    now: i64,
+    since: i64,
+) -> (
+    Vec<GradedPreset>,
+    Vec<TaskEpisode>,
+    Vec<spawn_postgres::TaskFriction>,
+) {
+    use spawn_core::grading::{FrictionBucket, FrictionIncident};
+    use spawn_postgres::TaskFriction;
+
+    let mut p1 = test_preset("fast-l1", "agy", "gemini-helium-low", SkillGrade::L1);
+    let mut p2 = test_preset("steady-l2", "claude", "model-l2", SkillGrade::L2);
+    p1.window_start_ms = since;
+    p2.window_start_ms = since;
+    let eps: Vec<_> = (0..10)
+        .map(|i| {
+            let mut ep = timed_episode(
+                i + 1,
+                "steady-l2",
+                "l2",
+                "landed",
+                200,
+                now - 2 * 86_400_000 + i * 1_000,
+            );
+            ep.quality_rejections = 1;
+            ep
+        })
+        .collect();
+    let mk = |days_ago: i64, wasted_secs: u64, sample: &str| TaskFriction {
+        task_id: 501,
+        mission_id: Some(1),
+        recorded_at_ms: now - days_ago * 86_400_000,
+        incident: FrictionIncident {
+            bucket: FrictionBucket::ControllerHostFault {},
+            wasted_secs,
+        },
+        sample: Some(sample.into()),
+        judged: true,
+    };
+    (
+        vec![p1, p2],
+        eps,
+        vec![
+            mk(4, 60, "oldest fault"),
+            mk(3, 120, "older fault"),
+            mk(2, 180, "latest host fault"),
+        ],
+    )
+}
+
+#[test]
+fn timed_friction_view_exposes_24h_recency_samples_and_task_primary_bottleneck() {
+    use super::super::SystemFrictionView;
+    use super::super::drift_matrix::DAY_MS;
+    use super::super::evaluator_report::api_evaluation_live;
+    use spawn_core::grading::FrictionBucket;
+
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let (catalog, eps, rows) = friction_view_fixture(now, since);
+    let view = SystemFrictionView::from_rows(&rows, 10, since, now);
+    assert_eq!(
+        (
+            view.incidents_24h,
+            view.incidents_7d,
+            view.affected_tasks_24h
+        ),
+        (Some(0), Some(3), Some(0))
+    );
+    assert_eq!(
+        view.by_bucket[&FrictionBucket::ControllerHostFault {}]
+            .latest_sample
+            .as_deref(),
+        Some("latest host fault")
+    );
+    let cls = json!({"mode": "auto", "effective_method": "llm-two-axis", "configured_endpoints": 2, "cooling_endpoints": 1, "primary_model": "model_api/test"});
+    let rep = api_evaluation_live(
+        &catalog,
+        &[],
+        &eps,
+        &Prices::built_in(),
+        &view,
+        now,
+        Some(cls.clone()),
+        Some(3600),
+    );
+    assert_eq!(rep["reprobe_interval_secs"], 3600);
+    assert_eq!(rep["classifier_status"], cls);
+    let attr = &rep["loss_attribution"];
+    assert_eq!(attr["system_friction"], 3);
+    assert_eq!(attr["system_friction_tasks"], 1);
+    assert_eq!(attr["system_friction_24h"], 0);
+    assert_eq!(attr["system_friction_tasks_24h"], 0);
+    assert_eq!(attr["window_since_ms"], since);
+    assert_eq!(attr["primary_bottleneck"], "model_capability_or_speed");
+    let row = rep["model_harness_leaderboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["preset_id"] == "steady-l2")
+        .unwrap();
+    assert_eq!(row["median_exec_secs"], 200);
+    assert_eq!(row["median_queue_secs"], 0);
+    assert_eq!(row["median_verify_secs"], 30);
+    assert_eq!(row["infra_fault_samples"], 0);
+    let fr = rep["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "friction:controller_host_fault")
+        .unwrap();
+    assert_eq!(fr["severity"], "info");
+    assert!(fr["finding"].as_str().unwrap().contains("0 in 24h"));
+}
+
+#[test]
+fn latency_only_drift_reports_before_after_and_medium_severity() {
+    use super::super::drift_matrix::append_drift_and_harness_diagnostics;
+
+    let mut drift_diags = Vec::new();
+    append_drift_and_harness_diagnostics(
+        &mut drift_diags,
+        &[json!({
+            "preset_id": "steady-l2",
+            "drift_status": "degraded",
+            "quality_drift": false,
+            "latency_drift": true,
+            "baseline_clean_pass_bps": 4000,
+            "recent_clean_pass_bps": 8077,
+            "baseline_samples": 5,
+            "recent_samples": 52,
+            "baseline_p80_secs": 1646,
+            "recent_p80_secs": 2500,
+            "p80_ratio_bps": 15188,
+        })],
+        &[],
+    );
+    assert_eq!(drift_diags[0]["severity"], "medium");
+    assert_eq!(drift_diags[0]["rsi_command"], "spawn grade diagnose --json");
+    assert!(
+        drift_diags[0]["finding"]
+            .as_str()
+            .unwrap()
+            .contains("40.0%->80.7% (n=5->52)")
+    );
+}
+
+#[test]
+fn live_replay_respects_preset_window_start_ms() {
+    use super::super::drift_matrix::DAY_MS;
+    use spawn_core::grading::resource_router::RoutingPolicy;
+
+    let now = 40 * DAY_MS;
+    let mut preset = test_preset("reset-l2", "claude", "model-l2", SkillGrade::L2);
+    preset.window_start_ms = now - 5 * DAY_MS;
+    let catalog = vec![preset];
+    let eps = vec![
+        timed_episode(1, "reset-l2", "l2", "landed", 100, now - 10 * DAY_MS),
+        timed_episode(2, "reset-l2", "l2", "landed", 120, now - DAY_MS),
+    ];
+    let reports = evaluate_live_replays(
+        &catalog,
+        &[],
+        &eps,
+        &Prices::built_in(),
+        &[RoutingPolicy::Auto],
+    );
+    assert_eq!(reports[0].sample_coverage.total_records, 1);
+}
+
 #[test]
 fn production_audit_fixes_scenario_evidence_recovery_diag_and_llm_missing_fail_closed() {
     use super::super::drift_matrix::DAY_MS;

@@ -9,11 +9,10 @@ use spawn_core::grading::resource_router::{
     CandidateEvidenceSource, PeerTaskObservation, PeerTaskStats, ResourceRoutingRequest,
     RoutingPolicy, aggregate_peer_evidence, select_resource,
 };
-use spawn_core::grading::{
-    FrictionSummary, GradedPreset, PresetState, SkillGrade, TaskDifficulty, TaskUrgency,
-};
+use spawn_core::grading::{GradedPreset, PresetState, SkillGrade, TaskDifficulty, TaskUrgency};
 use spawn_postgres::NodeV1;
 
+use super::SystemFrictionView;
 use super::resource_routing::{
     build_live_candidates, episode_in_preset_window, load_live_routing_inputs,
     observation_from_episode, preset_window_starts,
@@ -33,8 +32,17 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
     let store = open_store()?;
     let lv = load_live_routing_inputs(&store, false)?;
     let now = super::now_ms();
-    let fr = super::system_friction_30d(&store, &lv.catalog, now)?;
-    let r = api_evaluation(&lv.catalog, &lv.nodes, &lv.episodes, &lv.prices, &fr, now);
+    let fr = super::system_friction_view_30d(&store, &lv.catalog, now)?;
+    let r = api_evaluation_live(
+        &lv.catalog,
+        &lv.nodes,
+        &lv.episodes,
+        &lv.prices,
+        &fr,
+        now,
+        Some(super::semantic_classifier::status_snapshot()),
+        super::reprobe_interval_secs_opt(super::reprobe_interval_ms()),
+    );
     if flags.switch("json") {
         super::print(&r);
         return Ok(());
@@ -57,13 +65,30 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn api_evaluation(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
     episodes: &[TaskEpisode],
     prices: &Prices,
-    friction: &FrictionSummary,
+    friction: &spawn_core::grading::FrictionSummary,
     now_ms: i64,
+) -> Value {
+    let view =
+        SystemFrictionView::from_summary(friction.clone(), super::friction_since_ms(catalog));
+    api_evaluation_live(catalog, nodes, episodes, prices, &view, now_ms, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn api_evaluation_live(
+    catalog: &[GradedPreset],
+    nodes: &[NodeV1],
+    episodes: &[TaskEpisode],
+    prices: &Prices,
+    friction: &SystemFrictionView,
+    now_ms: i64,
+    classifier_status: Option<Value>,
+    reprobe_interval_secs: Option<u64>,
 ) -> Value {
     let mut by_preset: BTreeMap<String, Vec<PeerTaskObservation>> = BTreeMap::new();
     let mut by_preset_diff: BTreeMap<String, BTreeMap<TaskDifficulty, Vec<PeerTaskObservation>>> =
@@ -93,9 +118,17 @@ pub(crate) fn api_evaluation(
     let attribution = build_loss_attribution(catalog, episodes, friction, now_ms);
     let (drift, _) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
     let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
-    let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, friction, &drift);
+    let mut diags = build_rsi_diagnostics(
+        &board,
+        &matrix,
+        &score,
+        &attribution,
+        friction,
+        &drift,
+        reprobe_interval_secs,
+    );
     super::drift_matrix::append_drift_and_harness_diagnostics(&mut diags, &drift, &mh_matrix);
-    json!({
+    let mut out = json!({
         "router_name": "EffectFirstRouter",
         "system_score": score,
         "loss_attribution": attribution,
@@ -104,7 +137,12 @@ pub(crate) fn api_evaluation(
         "drift_alerts": drift,
         "scenario_matrix": matrix,
         "rsi_diagnostics": diags,
-    })
+        "reprobe_interval_secs": reprobe_interval_secs,
+    });
+    if let Some(cs) = classifier_status {
+        out["classifier_status"] = cs;
+    }
+    out
 }
 
 fn fit_tag(p: &GradedPreset, s: &PeerTaskStats, clean: u32, p80: u64) -> &'static str {
@@ -170,6 +208,10 @@ fn build_leaderboard(
                 "timeout_samples": s.timeout_samples,
                 "rework_samples": rw,
                 "p80_exec_secs": (s.judged_samples > 0).then_some(p80),
+                "median_exec_secs": (s.judged_samples > 0).then_some(s.avg_exec_secs),
+                "median_queue_secs": (s.judged_samples > 0).then_some(s.avg_queue_secs),
+                "median_verify_secs": (s.judged_samples > 0).then_some(s.avg_verify_secs),
+                "infra_fault_samples": s.infra_fault_samples,
                 "evidence_sufficient": s.is_sufficient(),
                 "recommended_fit": fit_tag(p, &s, clean, p80),
                 "by_difficulty": by_diff,
@@ -265,7 +307,7 @@ fn build_system_score(rows: &[Value], cells: &[Value]) -> Value {
 fn build_loss_attribution(
     catalog: &[GradedPreset],
     episodes: &[TaskEpisode],
-    friction: &FrictionSummary,
+    friction: &SystemFrictionView,
     now_ms: i64,
 ) -> Value {
     let floor = super::friction_since_ms(catalog)
@@ -290,17 +332,36 @@ fn build_loss_attribution(
             mc += 1;
         }
     }
+    let f = &friction.summary;
+    let friction_tasks = if f.affected_tasks > 0 || f.incidents == 0 {
+        f.affected_tasks
+    } else {
+        f.incidents
+    };
     let primary = [
         ("router_misclassification", rm),
         ("model_capability_or_speed", mc),
         ("harness_compat", hc),
-        ("system_friction", friction.incidents),
+        ("system_friction", friction_tasks),
     ]
     .into_iter()
     .max_by_key(|(_, n)| *n)
     .filter(|(_, n)| *n > 0)
     .map_or("none", |(k, _)| k);
-    json!({"router_misclassification": rm, "model_capability_or_speed": mc, "harness_compat": hc, "system_friction": friction.incidents, "primary_bottleneck": primary})
+    let mut obj = json!({
+        "router_misclassification": rm,
+        "model_capability_or_speed": mc,
+        "harness_compat": hc,
+        "system_friction": f.incidents,
+        "system_friction_tasks": f.affected_tasks,
+        "window_since_ms": floor,
+        "primary_bottleneck": primary,
+    });
+    if friction.incidents_24h.is_some() {
+        obj["system_friction_24h"] = json!(friction.incidents_24h);
+        obj["system_friction_tasks_24h"] = json!(friction.affected_tasks_24h);
+    }
+    obj
 }
 
 pub(super) fn push_diag_with_action(
@@ -459,8 +520,9 @@ fn build_rsi_diagnostics(
     cells: &[Value],
     score: &Value,
     attr: &Value,
-    friction: &FrictionSummary,
+    friction: &SystemFrictionView,
     drift: &[Value],
+    reprobe_interval_secs: Option<u64>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     append_model_health_diags(&mut out, rows, drift);
@@ -482,6 +544,14 @@ fn build_rsi_diagnostics(
     append_sla_breach_diags(&mut out, rows, cells);
     let cov = score["evidence_coverage_score"].as_u64().unwrap_or(0);
     if cov < 50 {
+        let act = reprobe_interval_secs.map_or_else(
+            || "Enable SPAWN_GRADING_REPROBE_SECS to collect bounded async canary samples".into(),
+            |s| {
+                format!(
+                    "Async canary is enabled (every {s}s); run L1/L2 async tasks to collect >=5 samples per active preset"
+                )
+            },
+        );
         push_diag_with_action(
             &mut out,
             [
@@ -492,19 +562,36 @@ fn build_rsi_diagnostics(
             ],
             6,
             &format!("Empirical coverage only {cov}% of active presets"),
-            "Enable SPAWN_GRADING_REPROBE_SECS to collect bounded async canary samples",
+            &act,
             "spawn grade status --json",
         );
     }
-    if let Some(top) = friction.top.first().filter(|t| t.incidents >= 3) {
+    if let Some(top) = friction.summary.top.first().filter(|t| t.incidents >= 3) {
         let b = top.bucket.as_str();
-        let f = format!(
-            "{b}: {} incidents ({}s wasted)",
-            top.incidents, top.wasted_secs
-        );
+        let (sev, f) = if friction.incidents_24h.is_some() {
+            let inc_24h = friction
+                .by_bucket
+                .get(&top.bucket)
+                .map_or(0, |r| r.incidents_24h);
+            (
+                if inc_24h == 0 { "info" } else { "medium" },
+                format!(
+                    "{b}: {} incidents across {} tasks ({inc_24h} in 24h, {}s wasted)",
+                    top.incidents, top.affected_tasks, top.wasted_secs
+                ),
+            )
+        } else {
+            (
+                "medium",
+                format!(
+                    "{b}: {} incidents ({}s wasted)",
+                    top.incidents, top.wasted_secs
+                ),
+            )
+        };
         push_diag(
             &mut out,
-            [&format!("friction:{b}"), "medium", "system_friction", b],
+            [&format!("friction:{b}"), sev, "system_friction", b],
             7,
             &f,
             "spawn scorecard --json",

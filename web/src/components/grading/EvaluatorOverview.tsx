@@ -8,6 +8,7 @@ import {
   type RsiDiagnosticItem,
 } from "../../grading.ts";
 import { openMasterWithContext } from "../../masterContext.ts";
+import { formatWindowSince } from "../../systemFriction.ts";
 import { Badge } from "../ui/badge";
 import { Card, CardHeader, FOCUS_RING, TD_CLS, TH_CLS, cx, trKey, useLocale } from "../ui";
 
@@ -131,6 +132,33 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                 {t("三步决策：两轴分类 (SemanticAxisClassifier) → 净通过画像 (CleanPassEstimator) → 全局效果打分 (GlobalEffectScorer)。",
                    "3-stage pipeline: SemanticAxisClassifier → CleanPassEstimator → GlobalEffectScorer.")}
               </p>
+              {(ev.classifier_status || ev.reprobe_interval_secs !== null) && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 text-micro">
+                  {ev.classifier_status && (() => {
+                    const cs = ev.classifier_status;
+                    const tone = cs.effective_method === "llm-two-axis" ? "success" : cs.effective_method === "degraded_to_rules" ? "warning" : "neutral";
+                    const label = cs.effective_method === "llm-two-axis"
+                      ? t(`两轴分类器 llm-two-axis (${cs.configured_endpoints} 端点${cs.cooling_endpoints > 0 ? ` · ${cs.cooling_endpoints} 冷却` : ""})`,
+                          `Classifier llm-two-axis (${cs.configured_endpoints} ep${cs.cooling_endpoints > 0 ? ` · ${cs.cooling_endpoints} cooling` : ""})`)
+                      : cs.effective_method === "degraded_to_rules"
+                        ? t(`两轴分类器 降级规则 (${cs.cooling_endpoints}/${cs.configured_endpoints} 冷却)`,
+                            `Classifier degraded to rules (${cs.cooling_endpoints}/${cs.configured_endpoints} cooling)`)
+                        : t("两轴分类器 rule-two-axis", "Classifier rule-two-axis");
+                    return (
+                      <Badge tone={tone} title={cs.primary_model ?? undefined}>
+                        {label}{cs.primary_model ? ` · ${cs.primary_model}` : ""}
+                      </Badge>
+                    );
+                  })()}
+                  {ev.reprobe_interval_secs !== null ? (
+                    <Badge tone="info">
+                      {t(`异步探针 已开启 (${ev.reprobe_interval_secs}s)`, `Async canary ON (${ev.reprobe_interval_secs}s)`)}
+                    </Badge>
+                  ) : (
+                    <Badge tone="neutral">{t("异步探针 未开启", "Async canary OFF")}</Badge>
+                  )}
+                </div>
+              )}
             </div>
             <Badge tone={diagnostics.some((d) => d.severity === "high") ? "danger" : "info"}>
               {t(`${diagnostics.length} 条 RSI 升级信号`, `${diagnostics.length} RSI upgrade signal(s)`)}
@@ -145,51 +173,78 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
               </div>
             ))}
           </div>
-          {ev.loss_attribution && (
-            <div className="grid grid-cols-2 gap-2 border-t border-surface-border pt-3 lg:grid-cols-4">
-              {([
-                ["router_misclassification", ev.loss_attribution.router_misclassification],
-                ["model_capability_or_speed", ev.loss_attribution.model_capability_or_speed],
-                ["harness_compat", ev.loss_attribution.harness_compat],
-                ["system_friction", ev.loss_attribution.system_friction],
-              ] as const).map(([key, count]) => {
-                const isPrimary = ev.loss_attribution?.primary_bottleneck === key;
-                const [zh, en] = BLAME_LABELS[key];
-                return (
-                  <div
-                    key={key}
-                    className={cx(
-                      "flex min-w-0 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-micro",
-                      isPrimary ? "border-warning/60 bg-warning/5" : "border-surface-border bg-surface/50",
+          {ev.loss_attribution && (() => {
+            const la = ev.loss_attribution;
+            const winText = formatWindowSince(la.window_since_ms, locale);
+            return (
+              <div className="space-y-2 border-t border-surface-border pt-3">
+                {winText && (
+                  <div className="flex flex-wrap items-center gap-2 text-micro text-faint-foreground">
+                    <span>{t(`归因窗口 ${winText}（按任务数对比主瓶颈）`, `Attribution window ${winText} (top bottleneck by task count)`)}</span>
+                    {la.system_friction_24h !== null && (
+                      <Badge tone={la.system_friction_24h === 0 ? "success" : "warning"}>
+                        {t(`基建摩擦近 24h: ${la.system_friction_24h} 次`, `Infra friction 24h: ${la.system_friction_24h}`)}
+                      </Badge>
                     )}
-                  >
-                    <span className="min-w-0 truncate text-muted-foreground" title={t(zh, en)}>{t(zh, en)}</span>
-                    <span className="flex shrink-0 items-center gap-1.5 font-mono font-semibold text-foreground">
-                      <span className="tnum">{count}</span>
-                      {isPrimary && <Badge tone="warning">{t("主瓶颈", "Top")}</Badge>}
-                    </span>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                )}
+                <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                  {([
+                    ["router_misclassification", la.router_misclassification, t(`${la.router_misclassification} 任务`, `${la.router_misclassification} tasks`)],
+                    ["model_capability_or_speed", la.model_capability_or_speed, t(`${la.model_capability_or_speed} 任务`, `${la.model_capability_or_speed} tasks`)],
+                    ["harness_compat", la.harness_compat, t(`${la.harness_compat} 任务`, `${la.harness_compat} tasks`)],
+                    [
+                      "system_friction",
+                      la.system_friction,
+                      la.system_friction_tasks !== null
+                        ? t(`${la.system_friction_tasks} 任务 (${la.system_friction} 次)`, `${la.system_friction_tasks} tasks (${la.system_friction}×)`)
+                        : t(`${la.system_friction} 次`, `${la.system_friction}×`),
+                    ],
+                  ] as const).map(([key, , display]) => {
+                    const isPrimary = la.primary_bottleneck === key;
+                    const [zh, en] = BLAME_LABELS[key];
+                    return (
+                      <div
+                        key={key}
+                        className={cx(
+                          "flex min-w-0 items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-micro",
+                          isPrimary ? "border-warning/60 bg-warning/5" : "border-surface-border bg-surface/50",
+                        )}
+                      >
+                        <span className="min-w-0 truncate text-muted-foreground" title={t(zh, en)}>{t(zh, en)}</span>
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono font-semibold text-foreground">
+                          <span className="tnum">{display}</span>
+                          {isPrimary && <Badge tone="warning">{t("主瓶颈", "Top")}</Badge>}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
           {ev.drift_alerts.length > 0 && (() => {
             const degraded = ev.drift_alerts.filter((d) => d.drift_status === "degraded");
+            const stable = ev.drift_alerts.filter((d) => d.drift_status === "stable");
+            const insufficient = ev.drift_alerts.filter((d) => d.drift_status === "insufficient_data");
+            const summaryTone = degraded.length > 0 ? "danger" : stable.length > 0 ? "success" : "neutral";
             return (
               <div className="flex flex-wrap items-center gap-2 border-t border-surface-border pt-2.5 text-micro">
                 <span className="inline-flex items-center gap-1 font-medium text-muted-foreground">
                   <Activity size={12} />
                   {t("7d/30d 漂移哨兵", "7d/30d Drift Guard")}
                 </span>
-                {degraded.length === 0 ? (
-                  <Badge tone="success">{t(`正常（监测 ${ev.drift_alerts.length} 个组合）`, `Stable (${ev.drift_alerts.length} monitored)`)}</Badge>
-                ) : (
-                  degraded.map((d) => (
-                    <Badge key={d.preset_id} tone="danger">
-                      {`${d.preset_id}: -${Math.floor(d.clean_pass_drop_bps / 100)}pp · p80 ${Math.floor(d.p80_ratio_bps / 100)}%${d.mix_shifted ? " (mix)" : ""}`}
-                    </Badge>
-                  ))
-                )}
+                <Badge tone={summaryTone}>
+                  {t(
+                    `${degraded.length} 漂移 · ${stable.length} 稳定 · ${insufficient.length} 样本不足`,
+                    `${degraded.length} drifted · ${stable.length} stable · ${insufficient.length} insufficient`,
+                  )}
+                </Badge>
+                {degraded.map((d) => (
+                  <Badge key={d.preset_id} tone={d.quality_drift ? "danger" : "warning"}>
+                    {`${d.preset_id}: ${formatBpsPercent(d.baseline_clean_pass_bps)}→${formatBpsPercent(d.recent_clean_pass_bps)} (n=${d.baseline_samples}→${d.recent_samples}) · p80 ${d.baseline_p80_secs}s→${d.recent_p80_secs}s (${Math.floor(d.p80_ratio_bps / 100)}%)${d.mix_shifted ? " mix" : ""}`}
+                  </Badge>
+                ))}
               </div>
             );
           })()}
@@ -209,7 +264,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                 <th className={TH_CLS}>{t("组合 (Model × Harness)", "Model × Harness")}</th>
                 <th className={TH_CLS}>{t("分层", "Tier")}</th>
                 <th className={cx(TH_CLS, "text-right")}>{t("净通过率", "CleanPass")}</th>
-                <th className={cx(TH_CLS, "text-right")}>{t("p80 耗时", "p80 exec")}</th>
+                <th className={cx(TH_CLS, "text-right")}>{t("p50 / p80 耗时", "p50 / p80 exec")}</th>
                 <th className={cx(TH_CLS, "text-right")}>{t("超时 / 返工", "Timeout / Rework")}</th>
                 <th className={cx(TH_CLS, "text-right")}>{t("样本", "Samples")}</th>
                 <th className={TH_CLS}>{t("推荐定位", "Recommended fit")}</th>
@@ -218,6 +273,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
             <tbody className="divide-y divide-surface-border">
               {ev.model_harness_leaderboard.map((row) => {
                 const [fitZh, fitEn, fitTone] = FIT_LABELS[row.recommended_fit];
+                const tiers = Object.entries(row.by_difficulty);
                 return (
                   <tr key={row.preset_id} className="hover:bg-surface-hover/40">
                     <td className={TD_CLS}>
@@ -226,12 +282,31 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                         <Badge tone="neutral">{row.harness}</Badge>
                       </div>
                       <div className="max-w-[24rem] truncate font-mono text-micro text-muted-foreground" title={row.model}>{row.model}</div>
+                      {(tiers.length > 0 || row.infra_fault_samples > 0) && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-micro text-faint-foreground">
+                          {tiers.map(([tier, ts]) => (
+                            <span key={tier} className="rounded bg-inset px-1.5 py-0.5 font-mono">
+                              {`${tier.toUpperCase()}:${ts.judged_samples}`}
+                            </span>
+                          ))}
+                          {row.infra_fault_samples > 0 && (
+                            <span className="text-muted-foreground">
+                              {t(`基建剔除 ${row.infra_fault_samples}`, `infra excl. ${row.infra_fault_samples}`)}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className={TD_CLS}>
                       {row.routing_grade ? <Badge tone={gradeTone(row.routing_grade)}>{row.routing_grade.toUpperCase()}</Badge> : <span className="text-faint-foreground">—</span>}
                     </td>
                     <td className={cx(TD_CLS, "text-right font-mono font-semibold")}>{formatBpsPercent(row.clean_pass_bps)}</td>
-                    <td className={cx(TD_CLS, "text-right font-mono")}>{row.p80_exec_secs !== null ? `${row.p80_exec_secs}s` : "—"}</td>
+                    <td className={cx(TD_CLS, "text-right font-mono")}>
+                      <div>{row.p80_exec_secs !== null ? `${row.median_exec_secs ?? "—"}s / ${row.p80_exec_secs}s` : "—"}</div>
+                      {row.median_verify_secs !== null && (
+                        <div className="text-micro text-faint-foreground">{t(`门禁 ${row.median_verify_secs}s`, `gate ${row.median_verify_secs}s`)}</div>
+                      )}
+                    </td>
                     <td className={cx(TD_CLS, "text-right font-mono")}>
                       <span className={row.timeout_samples > 0 ? "font-semibold text-destructive" : "text-muted-foreground"}>{row.timeout_samples}</span>
                       {" / "}
@@ -306,6 +381,9 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                   <span className="text-label font-semibold text-foreground">
                     {cell.urgency === "interactive" ? t("交互实时", "Interactive") : t("后台异步", "Async / Batch")}
                   </span>
+                  {cell.selected_grade && cell.selected_grade !== cell.difficulty && (
+                    <Badge tone="warning">{t(`${cell.selected_grade.toUpperCase()} 兜底`, `${cell.selected_grade.toUpperCase()} fallback`)}</Badge>
+                  )}
                 </div>
                 <Badge tone={cell.evidence_mode === "empirical" ? "success" : cell.evidence_mode === "cold_start" ? "info" : "danger"}>
                   {cell.evidence_mode === "empirical" ? t("实证排序", "Empirical") : cell.evidence_mode === "cold_start" ? t("冷启动先验", "Cold-start") : t("无可用", "None")}
@@ -320,6 +398,14 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                     <span>·</span>
                     <span>{cell.expected_secs ?? "—"}s{cell.sla_secs !== null ? ` (SLA ≤${cell.sla_secs}s)` : ""}</span>
                   </div>
+                  {cell.exec_secs !== null && cell.queue_verify_secs !== null && (
+                    <div className="tnum text-micro text-faint-foreground">
+                      {t(
+                        `执行 ${cell.exec_secs}s + 队列/门禁 ${cell.queue_verify_secs}s = ${cell.expected_secs ?? "—"}s`,
+                        `exec ${cell.exec_secs}s + q/gate ${cell.queue_verify_secs}s = ${cell.expected_secs ?? "—"}s`,
+                      )}
+                    </div>
+                  )}
                 </>
               ) : (
                 <p className="text-caption text-destructive">{cell.why || t("无可用候选", "No eligible candidate")}</p>

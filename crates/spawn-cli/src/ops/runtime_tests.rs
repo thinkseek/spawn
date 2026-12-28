@@ -262,6 +262,7 @@ fn patrol_friction_rsi_wake_formats_missions_tasks_and_redacts_samples() {
         TaskFriction {
             task_id: 201,
             mission_id: Some(2),
+            recorded_at_ms: 1_000,
             incident: FrictionIncident {
                 bucket: hf,
                 wasted_secs: 360,
@@ -272,6 +273,7 @@ fn patrol_friction_rsi_wake_formats_missions_tasks_and_redacts_samples() {
         TaskFriction {
             task_id: 202,
             mission_id: Some(7),
+            recorded_at_ms: 2_000,
             incident: FrictionIncident {
                 bucket: hf,
                 wasted_secs: 360,

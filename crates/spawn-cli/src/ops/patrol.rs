@@ -1249,16 +1249,18 @@ fn step_grading_rsi(
         return "no catalog".into();
     }
     let now_ms = now.saturating_mul(1_000);
-    let Ok(fr) = crate::grading::system_friction_30d(st, &lv.catalog, now_ms) else {
+    let Ok(fr) = crate::grading::system_friction_view_30d(st, &lv.catalog, now_ms) else {
         return "query failed".into();
     };
-    let eval = crate::grading::evaluator_report::api_evaluation(
+    let eval = crate::grading::evaluator_report::api_evaluation_live(
         &lv.catalog,
         &lv.nodes,
         &lv.episodes,
         &lv.prices,
         &fr,
         now_ms,
+        Some(crate::grading::semantic_classifier::status_snapshot()),
+        crate::grading::reprobe_interval_secs_opt(crate::grading::reprobe_interval_ms()),
     );
     let overall = eval["system_score"]["overall_score"].as_u64().unwrap_or(0);
     let mut woken: BTreeMap<String, i64> = state
