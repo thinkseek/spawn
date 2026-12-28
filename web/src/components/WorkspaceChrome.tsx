@@ -1,5 +1,5 @@
 import { ArrowLeft } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 import type { Mission } from "../missions";
 import { handleHashLinkClick, withRouteContext, type RouteContext } from "../navigation";
@@ -16,15 +16,31 @@ export interface SubnavTab {
 }
 
 export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; trailing?: ReactNode }) {
+  const navRef = useRef<HTMLElement | null>(null);
+  const activeRef = useRef<HTMLAnchorElement | null>(null);
+  const activeId = p.tabs.find((t) => t.active)?.id ?? null;
+
+  useEffect(() => {
+    const nav = navRef.current;
+    const active = activeRef.current;
+    if (!nav || !active || nav.scrollWidth <= nav.clientWidth) return;
+    const nr = nav.getBoundingClientRect();
+    const er = active.getBoundingClientRect();
+    if (er.right > nr.right) nav.scrollLeft += Math.ceil(er.right - nr.right);
+    else if (er.left < nr.left) nav.scrollLeft -= Math.ceil(nr.left - er.left);
+  }, [p.label, activeId]);
+
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-4 py-2 sm:px-5">
       <nav
+        ref={navRef}
         aria-label={p.label}
         className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {p.tabs.map((tab) => (
           <a
             key={tab.id}
+            ref={tab.active ? activeRef : undefined}
             href={tab.href}
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
