@@ -427,14 +427,14 @@ fn bridge_config_for(herdr_backend: bool, workspace_root: &Path) -> Result<Bridg
         passfile.as_deref(),
     ) {
         Ok(url) => {
+            let routing_env = gateway_routing_env(&env_value);
             for session in gateway_sessions(&env_value) {
-                config.session_environment.push((
-                    session,
-                    vec![
-                        ("SPAWN_DATABASE_URL".to_string(), url.clone()),
-                        ("SPAWN_GATEWAY".to_string(), "1".to_string()),
-                    ],
-                ));
+                let mut vars = vec![
+                    ("SPAWN_DATABASE_URL".to_string(), url.clone()),
+                    ("SPAWN_GATEWAY".to_string(), "1".to_string()),
+                ];
+                vars.extend(routing_env.iter().cloned());
+                config.session_environment.push((session, vars));
             }
         }
         Err(e) if crate::config::supervised() => return Err(e),
@@ -449,6 +449,34 @@ fn bridge_config_for(herdr_backend: bool, workspace_root: &Path) -> Result<Bridg
 fn fleet_cluster_identity(url: &str) -> Result<String, String> {
     spawn_postgres::cluster_identity_with_passfile(url, crate::config::pg_passfile().as_deref())
         .map_err(|e| e.to_string())
+}
+
+fn gateway_routing_env(env_value: &impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    const STATIC_KEYS: &[&str] = &[
+        "SPAWN_GRADING_REPROBE_SECS",
+        "SPAWN_AXIS_CLASSIFIER_MODE",
+        "SPAWN_AXIS_CLASSIFIER_BASE_URL",
+        "SPAWN_AXIS_CLASSIFIER_MODEL",
+        "SPAWN_AXIS_CLASSIFIER_TOKEN_FILE",
+        "SPAWN_AXIS_CLASSIFIER_SETTINGS",
+        "SPAWN_AXIS_CLASSIFIER_STATE_FILE",
+        "SPAWN_AXIS_CLASSIFIER_COOLDOWN_SECS",
+    ];
+    let mut out = Vec::new();
+    for &key in STATIC_KEYS {
+        if let Some(val) = env_value(key).filter(|v| !v.is_empty()) {
+            out.push((key.to_string(), val));
+        }
+    }
+    for idx in 1..=8 {
+        for suffix in ["BASE_URL", "MODEL", "TOKEN_FILE"] {
+            let key = format!("SPAWN_AXIS_CLASSIFIER_FALLBACK_{idx}_{suffix}");
+            if let Some(val) = env_value(&key).filter(|v| !v.is_empty()) {
+                out.push((key, val));
+            }
+        }
+    }
+    out
 }
 
 fn gateway_sessions(env_value: &impl Fn(&str) -> Option<String>) -> Vec<String> {
@@ -1439,8 +1467,8 @@ fn judge(flags: &Flags) -> Option<Arc<dyn StateJudge>> {
 mod tests {
     use super::{
         FleetTestDatabase, TrustDialog, claude_config_env, engine_view, engine_view_with, engines,
-        engines_for, gateway_sessions, path_env, resolve_claude_projects, resolve_model_relay,
-        supply_pa_env, trust_dialog,
+        engines_for, gateway_routing_env, gateway_sessions, path_env, resolve_claude_projects,
+        resolve_model_relay, supply_pa_env, trust_dialog,
     };
     use spawn_core::bridge::LaunchEnvironment;
     use std::sync::Arc;
@@ -1993,5 +2021,66 @@ mod tests {
         rt.observer.tick().unwrap();
         assert!((2..20).contains(&log.records.swap(0, std::sync::atomic::Ordering::SeqCst)));
         assert_eq!(checked(&mut client), (Some(held[0]), true));
+    }
+
+    #[test]
+    fn gateway_routing_env_forwards_only_non_secret_keys() {
+        let vars = env(&[
+            ("SPAWN_GRADING_REPROBE_SECS", "3600"),
+            ("SPAWN_AXIS_CLASSIFIER_MODE", "auto"),
+            (
+                "SPAWN_AXIS_CLASSIFIER_BASE_URL",
+                "https://api.deepseek.com/anthropic",
+            ),
+            ("SPAWN_AXIS_CLASSIFIER_MODEL", "deepseek-chat"),
+            (
+                "SPAWN_AXIS_CLASSIFIER_TOKEN_FILE",
+                "/run/user/1000/keep/static/deepseek.api-key",
+            ),
+            ("SPAWN_AXIS_CLASSIFIER_SETTINGS", ""),
+            ("SPAWN_AXIS_CLASSIFIER_STATE_FILE", "/tmp/state.json"),
+            ("SPAWN_AXIS_CLASSIFIER_COOLDOWN_SECS", "3600"),
+            (
+                "SPAWN_AXIS_CLASSIFIER_FALLBACK_1_BASE_URL",
+                "http://127.0.0.1:18080",
+            ),
+            ("SPAWN_AXIS_CLASSIFIER_FALLBACK_1_MODEL", "m1"),
+            (
+                "SPAWN_AXIS_CLASSIFIER_FALLBACK_1_TOKEN_FILE",
+                "/run/user/1000/keep/static/fb1.key",
+            ),
+            (
+                "SPAWN_AXIS_CLASSIFIER_FALLBACK_8_BASE_URL",
+                "http://127.0.0.1:18088",
+            ),
+            ("SPAWN_AXIS_CLASSIFIER_FALLBACK_8_MODEL", "m8"),
+            (
+                "SPAWN_AXIS_CLASSIFIER_FALLBACK_8_TOKEN_FILE",
+                "/run/user/1000/keep/static/fb8.key",
+            ),
+            ("SPAWN_AXIS_CLASSIFIER_FALLBACK_9_MODEL", "m9"),
+            ("SPAWN_AXIS_CLASSIFIER_TOKEN", "secret-inline"),
+            ("SPAWN_AXIS_CLASSIFIER_API_KEY", "secret-inline"),
+            ("SPAWN_AXIS_CLASSIFIER_FALLBACK_1_TOKEN", "secret-inline"),
+            ("SPAWN_AXIS_CLASSIFIER_FALLBACK_1_API_KEY", "secret-inline"),
+            ("SPAWN_SERVE_TOKEN", "secret-serve"),
+        ]);
+        let pairs = gateway_routing_env(&vars);
+        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys.len(), 13);
+        assert!(keys.contains(&"SPAWN_GRADING_REPROBE_SECS"));
+        assert!(keys.contains(&"SPAWN_AXIS_CLASSIFIER_FALLBACK_1_TOKEN_FILE"));
+        assert!(keys.contains(&"SPAWN_AXIS_CLASSIFIER_FALLBACK_8_TOKEN_FILE"));
+        for denied in [
+            "SPAWN_AXIS_CLASSIFIER_SETTINGS",
+            "SPAWN_AXIS_CLASSIFIER_FALLBACK_9_MODEL",
+            "SPAWN_AXIS_CLASSIFIER_TOKEN",
+            "SPAWN_AXIS_CLASSIFIER_API_KEY",
+            "SPAWN_AXIS_CLASSIFIER_FALLBACK_1_TOKEN",
+            "SPAWN_AXIS_CLASSIFIER_FALLBACK_1_API_KEY",
+            "SPAWN_SERVE_TOKEN",
+        ] {
+            assert!(!keys.contains(&denied), "must not forward {denied}");
+        }
     }
 }
