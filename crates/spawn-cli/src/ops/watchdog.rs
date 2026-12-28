@@ -229,7 +229,7 @@ pub(crate) fn run_tick(cfg: &WatchdogConfig) -> Result<i32, String> {
         (&cur, &prev),
         role,
         &rb_why,
-        &wu,
+        (&wu, &[]),
     );
     Ok(if ok.is_ok() { 0 } else { 4 })
 }

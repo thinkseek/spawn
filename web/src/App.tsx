@@ -747,7 +747,7 @@ function DashboardShell(p: {
         <RouteErrorBoundary resetKey={`terminal:${auth.sessionRefreshSeq}:${route.detail ?? ""}`}>
           <Suspense fallback={<PageFrame title={navLabel("terminal", getLocale())} />}>
             <StandaloneTerminalView
-              key={auth.sessionRefreshSeq}
+              key={`${auth.sessionRefreshSeq}:${route.detail ?? ""}`}
               address={route.detail}
               role={auth.tokenRole}
               onBackToConsole={backToSwarmOverview}

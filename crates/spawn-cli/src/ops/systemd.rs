@@ -371,8 +371,9 @@ pub(crate) fn perform_rollback(
     tags: (&str, &str),
     role: UpgradeRole,
     reason: &str,
-    units: &[String],
+    unit_sets: (&[String], &[String]),
 ) -> Result<(), String> {
+    let (units, force_restore) = unit_sets;
     let (from, prev) = tags;
     let (sep, rsi) = (now_epoch(), &env.rsi_dir);
     let rec = |status: &str, cur: &str, msg: &str| {
@@ -399,7 +400,7 @@ pub(crate) fn perform_rollback(
         return Err(msg);
     }
     let mut rbu = units.to_vec();
-    rbu.retain(|u| !unit_clean_stop(env, u));
+    rbu.retain(|u| force_restore.iter().any(|f| f == u) || !unit_clean_stop(env, u));
     let pr = &env.probe;
     let recovered = sync_cp_dropins(env, prev, role, rbu.len())
         .and_then(|()| rb_restart(env, actor, prev, &rbu))

@@ -1,7 +1,7 @@
 //! Shared state, locking, redaction, fs/verify helpers, audit logging, and release pruning.
 
 use std::collections::BTreeSet;
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
@@ -716,14 +716,16 @@ fn walk_web(rel_dir: &Path, dir: &Path, seen: Option<&BTreeSet<String>>) -> Resu
 }
 pub(crate) fn verify_release(rsi: &Path, tag: &str, role: UpgradeRole) -> Result<(), String> {
     ensure!(valid_tag(tag), "invalid tag '{tag}'");
-    let rel = rsi.join("releases").join(tag);
-    ensure!(is_dir(&rel), "missing release {}", rel.display());
-    let seen = verify_sums(&rel, &rel.join("SHA256SUMS"))?;
+    verify_release_dir(&rsi.join("releases").join(tag), role)
+}
+pub(crate) fn verify_release_dir(rel: &Path, role: UpgradeRole) -> Result<(), String> {
+    ensure!(is_dir(rel), "missing release {}", rel.display());
+    let seen = verify_sums(rel, &rel.join("SHA256SUMS"))?;
     let has_sp = seen.contains("spawn") && is_exec(&rel.join("spawn"));
     ensure!(has_sp, "missing 'spawn'");
     let gw = seen.contains("spawn-node-gateway") && is_exec(&rel.join("spawn-node-gateway"));
     ensure!(!role.has_cp() || gw, "missing 'spawn-node-gateway'");
-    for (base, path) in dir_entries(&rel)? {
+    for (base, path) in dir_entries(rel)? {
         if matches!(base.as_str(), "SHA256SUMS" | "web") {
             continue;
         }
@@ -754,7 +756,112 @@ pub(crate) fn verify_release(rsi: &Path, tag: &str, role: UpgradeRole) -> Result
     }
     let ok_dist = !exists(&wdir.join("dist")) || is_dir(&wdir.join("dist"));
     ensure!(is_dir(&wdir) && ok_dist, "web must be real dir");
-    walk_web(&rel, &wdir, Some(&seen))
+    walk_web(rel, &wdir, Some(&seen))
+}
+fn copy_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = lstat(src)?;
+    ensure!(
+        meta.file_type().is_file(),
+        "non-regular file: {}",
+        src.display()
+    );
+    if let Some(par) = dst.parent() {
+        mkdir(par)?;
+    }
+    fs::copy(src, dst).map_err(err("copy legacy file"))?;
+    chmod(dst, meta.permissions().mode() & 0o777)
+}
+fn copy_legacy_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    mkdir(dst)?;
+    for (name, path) in dir_entries(src)? {
+        let meta = lstat(&path)?;
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "legacy symlink rejected: {}",
+            path.display()
+        );
+        let out = dst.join(&name);
+        if meta.file_type().is_dir() {
+            copy_legacy_dir(&path, &out)?;
+        } else if meta.file_type().is_file() {
+            copy_regular_file(&path, &out)?;
+        } else {
+            return Err(format!("non-regular in legacy dir: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+fn collect_rel_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<(), String> {
+    for (_, path) in dir_entries(cur)? {
+        let meta = lstat(&path)?;
+        if meta.file_type().is_dir() {
+            collect_rel_files(root, &path, out)?;
+        } else if meta.file_type().is_file() {
+            let rel = path.strip_prefix(root).map_err(err("strip"))?;
+            let key = rel.to_string_lossy().replace('\\', "/");
+            if key != "SHA256SUMS" {
+                out.push(key);
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn snapshot_legacy_layout(rsi: &Path, ts: u64) -> Result<Option<String>, String> {
+    if exists(&rsi.join("current")) {
+        return Ok(None);
+    }
+    let bin_dir = rsi.join("bin");
+    let mut bins = Vec::new();
+    if is_dir(&bin_dir) {
+        for (name, path) in dir_entries(&bin_dir)? {
+            if is_reg(&path) {
+                bins.push((name, path));
+            }
+        }
+    }
+    let web_dir = rsi.join("web");
+    let has_web = is_dir(&web_dir);
+    if bins.is_empty() && !has_web {
+        return Ok(None);
+    }
+    let rels = rsi.join("releases");
+    mkdir(&rels)?;
+    let mut tag = format!("pre-upgrade-{ts}");
+    if exists(&rels.join(&tag)) {
+        tag = format!("pre-upgrade-{ts}-{}", tmp_id().replace('.', "-"));
+    }
+    let stage = rsi.join(format!(".legacy-snap-{tag}.{}", tmp_id()));
+    let _ = remove_tree(&stage);
+    mkdir(&stage)?;
+    let copied = (|| -> Result<(), String> {
+        for (name, src) in &bins {
+            copy_regular_file(src, &stage.join(name))?;
+        }
+        if has_web {
+            copy_legacy_dir(&web_dir, &stage.join("web"))?;
+        }
+        let mut files = Vec::new();
+        collect_rel_files(&stage, &stage, &mut files)?;
+        files.sort();
+        ensure!(!files.is_empty(), "legacy snapshot empty");
+        let mut sums = String::new();
+        for rel in files {
+            let _ = writeln!(sums, "{}  {rel}", sha256_file(&stage.join(&rel))?);
+        }
+        let sums_path = stage.join("SHA256SUMS");
+        atomic_write(&sums_path, &sums)?;
+        verify_sums(&stage, &sums_path)?;
+        Ok(())
+    })();
+    if let Err(e) = copied {
+        let _ = remove_tree(&stage);
+        return Err(format!("snapshot legacy layout: {e}"));
+    }
+    fs::rename(&stage, rels.join(&tag)).map_err(|e| {
+        let _ = remove_tree(&stage);
+        format!("install legacy snapshot {tag}: {e}")
+    })?;
+    Ok(Some(tag))
 }
 pub(crate) fn prepare_web(rsi: &Path, tag: &str) -> Result<(), String> {
     let rel = rsi.join("releases").join(tag);
@@ -828,7 +935,7 @@ pub(crate) fn activate_release_links(
     }
     if is_reg(&rel.join("web.tar.gz")) && is_dir(&rsi.join("web-extracted").join(tag)) {
         atomic_symlink(&format!("web-extracted/{tag}"), &wl)?;
-    } else if is_dir(&rel.join("web/dist")) {
+    } else if is_dir(&rel.join("web/dist")) && !is_reg(&rel.join("web/index.html")) {
         atomic_symlink("current/web/dist", &wl)?;
     } else if is_dir(&rel.join("web")) {
         atomic_symlink("current/web", &wl)?;

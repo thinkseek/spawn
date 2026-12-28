@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -15,11 +15,12 @@ use super::systemd::{
     sync_cp_dropins, sysctl_prop, unit_active, unit_clean_stop, unit_healthy,
 };
 use super::upgrade_state::{
-    FileLock, OpsEnv, UpgradeRole, UpgradeState, activate_release_links, apply_common_flag, chmod,
-    emit_redacted, env_1, env_s, env_u, err, exists, is_dir, is_reg, is_sym, link_release_tag,
-    mkdir, new_update_id, next_val, now_epoch, parse_sums, parse_u64, prepare_web,
-    prune_old_releases, read_upgrade_state, record_event, remove_tree, run_sh, sanitize, split_cmd,
-    tar_extract, tmp_id, valid_tag, validate_tarball, verify_release, verify_sums,
+    FileLock, OpsEnv, UpgradeRole, UpgradeState, activate_release_links, apply_common_flag,
+    atomic_symlink, chmod, emit_redacted, env_1, env_s, env_u, err, exists, is_dir, is_reg, is_sym,
+    link_release_tag, mkdir, new_update_id, next_val, now_epoch, parse_sums, parse_u64,
+    prepare_web, prune_old_releases, read_upgrade_state, record_event, remove_tree, run_sh,
+    sanitize, snapshot_legacy_layout, split_cmd, tar_extract, tmp_id, valid_tag, validate_tarball,
+    verify_release, verify_release_dir, verify_sums,
 };
 
 const P: &str = "self-upgrade";
@@ -243,16 +244,14 @@ fn curl_dl(curl: &[String], url: &str, dest: &Path, max_t: &str) -> Result<(), S
     Ok(())
 }
 
-pub(crate) fn download_release(
+pub(crate) fn stage_release_download(
     rsi: &Path,
     tag: &str,
     base_url: &str,
     curl: &[String],
     arch: &str,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     ensure!(valid_tag(tag), "invalid release tag '{tag}'");
-    let rels = rsi.join("releases");
-    mkdir(&rels)?;
     let base = format!("{}/{tag}", base_url.trim_end_matches('/'));
     let stage = rsi.join(format!(".download-stage-{tag}.{}", tmp_id()));
     let _ = remove_tree(&stage);
@@ -300,12 +299,43 @@ pub(crate) fn download_release(
         let _ = remove_tree(&stage);
         return Err(e);
     }
+    Ok(stage)
+}
+
+fn publish_staged_release(rsi: &Path, tag: &str, stage: &Path) -> Result<(), String> {
+    let rels = rsi.join("releases");
+    mkdir(&rels)?;
     let dest = rels.join(tag);
-    let _ = remove_tree(&dest);
-    fs::rename(&stage, &dest).map_err(|e| {
-        let _ = remove_tree(&stage);
-        format!("install release {tag}: {e}")
-    })
+    let backup = exists(&dest).then(|| rsi.join(format!(".replace-{tag}.{}", tmp_id())));
+    if let Some(ref bak) = backup {
+        fs::rename(&dest, bak).map_err(|e| {
+            let _ = remove_tree(stage);
+            format!("stage backup for {tag}: {e}")
+        })?;
+    }
+    if let Err(e) = fs::rename(stage, &dest) {
+        if let Some(ref bak) = backup {
+            let _ = fs::rename(bak, &dest);
+        }
+        let _ = remove_tree(stage);
+        return Err(format!("install release {tag}: {e}"));
+    }
+    if let Some(ref bak) = backup {
+        let _ = remove_tree(bak);
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn download_release(
+    rsi: &Path,
+    tag: &str,
+    base_url: &str,
+    curl: &[String],
+    arch: &str,
+) -> Result<(), String> {
+    let stage = stage_release_download(rsi, tag, base_url, curl, arch)?;
+    publish_staged_release(rsi, tag, &stage)
 }
 
 fn assert_db_blind(cfg: &Cfg, units: &[String]) -> Result<(), String> {
@@ -357,12 +387,12 @@ fn run_pre_backup(cfg: &Cfg) -> Result<(), String> {
     Ok(())
 }
 
-fn drain_worker(cfg: &Cfg, units: &[String]) -> Result<(), String> {
+fn drain_worker(cfg: &Cfg, units: &[String]) -> Result<Vec<String>, String> {
     let Some(to) = cfg.drain_timeout else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     if !env_1("SPAWN_UPGRADE_DRAIN_ALWAYS") && !unit_active(&cfg.env, "spawn-integrate.service") {
-        return Ok(());
+        return Ok(Vec::new());
     }
     say!(P, "draining spawn-integrate (timeout={to}s)");
     let tos = to.to_string();
@@ -384,8 +414,9 @@ fn drain_worker(cfg: &Cfg, units: &[String]) -> Result<(), String> {
     if cfg.role.has_wk() && units.iter().any(|u| u == svc) {
         let ok = run_sysctl(&cfg.env, &["stop", svc])?.status.success();
         ensure!(ok, "systemctl stop {svc} failed");
+        return Ok(vec![svc.into()]);
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 fn run_init_db(cfg: &Cfg) -> Result<(), String> {
@@ -498,24 +529,43 @@ fn run_inner(cfg: &Cfg, args: &[String]) -> Result<i32, String> {
                 say!(P, "dry-run ok: rollback {cur} -> {prev}");
                 return Ok(0);
             }
-            let ok = perform_rollback(&cfg.env, P, &uid, (&cur, &prev), cfg.role, reason, &units);
+            let ok = perform_rollback(
+                &cfg.env,
+                P,
+                &uid,
+                (&cur, &prev),
+                cfg.role,
+                reason,
+                (&units, &[]),
+            );
             Ok(if ok.is_ok() { 0 } else { 4 })
         }
         Action::Upgrade { version, download } => {
             if *download {
                 let arch = std::env::consts::ARCH;
-                download_release(
+                let stage = stage_release_download(
                     rsi,
                     version,
                     &cfg.release_base,
                     &cfg.env.probe.curl_cmd,
                     arch,
                 )?;
-            }
-            verify_release(rsi, version, cfg.role)?;
-            if cfg.has(DRY_RUN) {
-                say!(P, "dry-run ok: verified {version} ({})", cfg.role.as_str());
-                return Ok(0);
+                if let Err(e) = verify_release_dir(&stage, cfg.role) {
+                    let _ = remove_tree(&stage);
+                    return Err(e);
+                }
+                if cfg.has(DRY_RUN) {
+                    let _ = remove_tree(&stage);
+                    say!(P, "dry-run ok: verified {version} ({})", cfg.role.as_str());
+                    return Ok(0);
+                }
+                publish_staged_release(rsi, version, &stage)?;
+            } else {
+                verify_release(rsi, version, cfg.role)?;
+                if cfg.has(DRY_RUN) {
+                    say!(P, "dry-run ok: verified {version} ({})", cfg.role.as_str());
+                    return Ok(0);
+                }
             }
             let cur_link = rsi.join("current");
             ensure!(
@@ -523,13 +573,31 @@ fn run_inner(cfg: &Cfg, args: &[String]) -> Result<i32, String> {
                 "current is not a symlink"
             );
             prepare_web(rsi, version)?;
+            let legacy_snap = if exists(&cur_link) {
+                None
+            } else {
+                snapshot_legacy_layout(rsi, now_epoch())?
+            };
             run_pre_backup(cfg)?;
-            if cfg.role.has_wk() {
-                drain_worker(cfg, &units)?;
+            let upgrade_stopped = if cfg.role.has_wk() {
+                drain_worker(cfg, &units)?
+            } else {
+                Vec::new()
+            };
+            if let Some(ref snap_tag) = legacy_snap {
+                atomic_symlink(&format!("releases/{snap_tag}"), &rsi.join("previous"))?;
             }
             let cur = link_release_tag(&cur_link);
             let prev = link_release_tag(&rsi.join("previous"));
-            activate_and_verify(cfg, &uid, version, cur.as_deref(), prev.as_deref(), &units)
+            activate_and_verify(
+                cfg,
+                &uid,
+                version,
+                cur.as_deref(),
+                prev.as_deref(),
+                &units,
+                &upgrade_stopped,
+            )
         }
     }
 }
@@ -541,6 +609,7 @@ fn activate_and_verify(
     cur: Option<&str>,
     prev: Option<&str>,
     units: &[String],
+    upgrade_stopped: &[String],
 ) -> Result<i32, String> {
     let rsi = &cfg.env.rsi_dir;
     let (sep, from) = (now_epoch(), cur.unwrap_or("none"));
@@ -572,7 +641,15 @@ fn activate_and_verify(
         .and_then(|()| probe_health(&cfg.env, cfg.role, units, pr.retries, pr.interval_secs, ver))
         .and_then(|()| verify_settle(cfg, units));
     if let Err(why) = post {
-        let ok = perform_rollback(&cfg.env, P, uid, (ver, prev_s), cfg.role, &why, units);
+        let ok = perform_rollback(
+            &cfg.env,
+            P,
+            uid,
+            (ver, prev_s),
+            cfg.role,
+            &why,
+            (units, upgrade_stopped),
+        );
         return Ok(if ok.is_ok() { 3 } else { 4 });
     }
     let wu = now_epoch().saturating_add(cfg.watch_window_secs);

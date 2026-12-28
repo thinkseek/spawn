@@ -923,6 +923,207 @@ fn db_summary(
     (out, keys, res)
 }
 
+const SUPERVISOR_MAX_ESCALATION_ATTEMPTS: u64 = 3;
+
+pub(super) struct WakeCtx<'a> {
+    pub(super) ops: (&'a str, &'a str),
+    pub(super) sup: (&'a str, &'a str),
+    pub(super) timing: (i64, i64, i64),
+    pub(super) snap: &'a Path,
+    pub(super) now: i64,
+}
+
+fn submit_supervisor_escalation<FSub>(
+    state: &mut Map<String, Value>,
+    ctx: &WakeCtx<'_>,
+    (for_wake, attempt): (u64, u64),
+    fp: &str,
+    text: String,
+    submit_input: &mut FSub,
+) -> (String, bool)
+where
+    FSub: FnMut((&str, &str), &str, String) -> Result<u64, String>,
+{
+    let key = format!("ops-patrol-escalate-{for_wake}-{attempt}");
+    match submit_input(ctx.sup, &key, text) {
+        Ok(sup_id) => {
+            state.insert(
+                "supervisor_escalation".into(),
+                json!({
+                    "for_wake": for_wake,
+                    "fp": fp,
+                    "command": sup_id,
+                    "attempts": attempt,
+                    "escalated_at": ctx.now,
+                }),
+            );
+            state.insert("last_wake".into(), json!(ctx.now));
+            state.insert("last_fp".into(), json!(fp));
+            (
+                format!("escalated wake #{for_wake} -> supervisor #{sup_id}"),
+                false,
+            )
+        }
+        Err(err) => {
+            eprintln!("ops-patrol supervisor escalation: {err}");
+            state.insert(
+                "supervisor_escalation".into(),
+                json!({
+                    "for_wake": for_wake,
+                    "fp": fp,
+                    "attempts": attempt,
+                    "escalated_at": ctx.now,
+                    "pending_retry": true,
+                }),
+            );
+            ("supervisor escalate failed".into(), true)
+        }
+    }
+}
+
+fn check_supervisor_escalation<FSub>(
+    state: &mut Map<String, Value>,
+    ctx: &WakeCtx<'_>,
+    uniq_len: usize,
+    fp: &str,
+    submit_input: &mut FSub,
+) -> Option<(String, bool)>
+where
+    FSub: FnMut((&str, &str), &str, String) -> Result<u64, String>,
+{
+    let esc = state.get("supervisor_escalation").cloned()?;
+    if uniq_len == 0 || esc["fp"].as_str() != Some(fp) {
+        state.remove("supervisor_escalation");
+        return None;
+    }
+    if esc["pending_retry"].as_bool() == Some(true) {
+        let for_wake = esc["for_wake"].as_u64().unwrap_or(0);
+        let attempts = esc["attempts"].as_u64().unwrap_or(0);
+        if attempts >= SUPERVISOR_MAX_ESCALATION_ATTEMPTS {
+            return Some(("supervisor escalation retries exhausted".into(), false));
+        }
+        let next_attempt = attempts + 1;
+        let text = format!(
+            "[ops-patrol] takeover: {} did not consume wake #{for_wake} (retry {next_attempt}/{SUPERVISOR_MAX_ESCALATION_ATTEMPTS}); open_alerts={uniq_len}. Snapshot: {}",
+            ctx.ops.1,
+            ctx.snap.display()
+        );
+        return Some(submit_supervisor_escalation(
+            state,
+            ctx,
+            (for_wake, next_attempt),
+            fp,
+            text,
+            submit_input,
+        ));
+    }
+    let sup_cmd = esc["command"].as_u64().filter(|&id| id > 0)?;
+    let for_wake = esc["for_wake"].as_u64().unwrap_or(0);
+    Some((
+        format!("escalated to supervisor #{sup_cmd} (wake #{for_wake})"),
+        false,
+    ))
+}
+
+pub(super) fn step_wake_with<FTaken, FSub>(
+    state: &mut Map<String, Value>,
+    open_k: &[String],
+    res: ResidentState,
+    ctx: &WakeCtx<'_>,
+    mut find_taken: FTaken,
+    mut submit_input: FSub,
+) -> (String, bool)
+where
+    FTaken: FnMut(u64) -> Option<i64>,
+    FSub: FnMut((&str, &str), &str, String) -> Result<u64, String>,
+{
+    let (wake_ttl, cd, per) = ctx.timing;
+    let uniq: BTreeSet<_> = open_k.iter().cloned().collect();
+    let fp = serde_json::to_string(&uniq).unwrap_or_else(|_| "[]".into());
+    if uniq.is_empty() {
+        state.remove("supervisor_escalation");
+    }
+    let mut confirmed = false;
+    if let Some(w) = state
+        .get("wake")
+        .cloned()
+        .filter(|w| w["command"].as_u64().unwrap_or(0) > 0)
+    {
+        let cmd = w["command"].as_u64().unwrap_or(0);
+        let sub = w["submitted_at"].as_i64().unwrap_or(0);
+        match evaluate_pending_wake(ctx.now, sub, find_taken(cmd), wake_ttl) {
+            PendingWakeOutcome::Confirmed { at } => {
+                state.insert("last_wake".into(), json!(sub.max(ctx.now.min(at))));
+                state.insert("last_fp".into(), json!(w["fp"].as_str().unwrap_or("")));
+                state.remove("wake");
+                state.remove("supervisor_escalation");
+                confirmed = true;
+            }
+            PendingWakeOutcome::StillPending {} => return (format!("wake #{cmd} pending"), false),
+            PendingWakeOutcome::Expired { age_secs } => {
+                eprintln!(
+                    "ops-patrol: clearing stale unconfirmed wake #{cmd} after {age_secs}s (ttl={wake_ttl}s)"
+                );
+                state.remove("wake");
+                if !uniq.is_empty() {
+                    let text = format!(
+                        "[ops-patrol] takeover: {} did not consume wake #{cmd} after {age_secs}s (ttl={wake_ttl}s); open_alerts={}. Snapshot: {}",
+                        ctx.ops.1,
+                        uniq.len(),
+                        ctx.snap.display()
+                    );
+                    return submit_supervisor_escalation(
+                        state,
+                        ctx,
+                        (cmd, 1),
+                        &fp,
+                        text,
+                        &mut submit_input,
+                    );
+                }
+            }
+        }
+    }
+    if let Some(out) = check_supervisor_escalation(state, ctx, uniq.len(), &fp, &mut submit_input) {
+        return out;
+    }
+    let retry = state
+        .get("wake_retry")
+        .and_then(|w| w["retry_after_at"].as_i64())
+        .unwrap_or(0);
+    let lw = state.get("last_wake").and_then(Value::as_i64).unwrap_or(0);
+    let lfp = state.get("last_fp").and_then(Value::as_str).unwrap_or("");
+    let WakeDecision::Wake(why) = decide_wake(
+        ctx.now,
+        lw,
+        (lfp, &fp),
+        !uniq.is_empty(),
+        (cd, per, retry),
+        res,
+        confirmed,
+    ) else {
+        return ("debounced".into(), false);
+    };
+    let text = format!(
+        "[ops-patrol] trigger={why} open_alerts={}. Snapshot: {}",
+        uniq.len(),
+        ctx.snap.display()
+    );
+    match submit_input(ctx.ops, &format!("ops-patrol-{}", ctx.now), text) {
+        Ok(id) => {
+            state.insert(
+                "wake".into(),
+                json!({"command": id, "fp": fp, "submitted_at": ctx.now}),
+            );
+            (format!("woke #{id}"), false)
+        }
+        Err(err) => {
+            eprintln!("ops-patrol: {err}");
+            ("submit failed".into(), true)
+        }
+    }
+}
+
 fn step_wake(
     st: &PostgresStore,
     state: &mut Map<String, Value>,
@@ -933,46 +1134,17 @@ fn step_wake(
 ) -> (String, bool) {
     let ops_a = env_or("OPS_AGENT", "SPAWN_OPS_AGENT", "agent_resident_ops");
     let ops_s = env_or("OPS_SESSION", "SPAWN_OPS_SESSION", "session_resident_ops");
-    let mut confirmed = false;
-    if let Some(w) = state
-        .get("wake")
-        .cloned()
-        .filter(|w| w["command"].as_u64().unwrap_or(0) > 0)
-    {
-        let cmd = w["command"].as_u64().unwrap_or(0);
-        let sub = w["submitted_at"].as_i64().unwrap_or(0);
-        let tail = SessionId::new(&ops_s)
-            .ok()
-            .and_then(|sid| st.tail_json(&sid, 200).ok());
-        let evs = tail.as_ref().and_then(|t| t["events"].as_array());
-        let taken = evs.and_then(|arr| {
-            arr.iter().find_map(|e| {
-                let ok = e["event_name"].as_str() == Some("message.taken")
-                    && e["detail"]["command_id"].as_u64() == Some(cmd);
-                ok.then(|| e["recorded_at_ms"].as_i64().map_or(now, |m| m / 1_000))
-            })
-        });
-        let wake_ttl = env_i64("OPS_WAKE_TTL_SECS", "SPAWN_OPS_WAKE_TTL_SECS", 900);
-        match evaluate_pending_wake(now, sub, taken, wake_ttl) {
-            PendingWakeOutcome::Confirmed { at } => {
-                state.insert("last_wake".into(), json!(sub.max(now.min(at))));
-                state.insert("last_fp".into(), json!(w["fp"].as_str().unwrap_or("")));
-                state.remove("wake");
-                confirmed = true;
-            }
-            PendingWakeOutcome::StillPending {} => {
-                return (format!("wake #{cmd} pending"), false);
-            }
-            PendingWakeOutcome::Expired { age_secs } => {
-                eprintln!(
-                    "ops-patrol: clearing stale unconfirmed wake #{cmd} after {age_secs}s (ttl={wake_ttl}s)"
-                );
-                state.remove("wake");
-            }
-        }
-    }
-    let uniq: BTreeSet<_> = open_k.iter().cloned().collect();
-    let fp = serde_json::to_string(&uniq).unwrap_or_else(|_| "[]".into());
+    let sup_a = env_or(
+        "SUPERVISOR_AGENT",
+        "SPAWN_SUPERVISOR_AGENT",
+        "agent_supervisor",
+    );
+    let sup_s = env_or(
+        "SUPERVISOR_SESSION",
+        "SPAWN_SUPERVISOR_SESSION",
+        "session_supervisor",
+    );
+    let wake_ttl = env_i64("OPS_WAKE_TTL_SECS", "SPAWN_OPS_WAKE_TTL_SECS", 900);
     let cd = env_i64(
         "ANOMALY_COOLDOWN_SECS",
         "SPAWN_OPS_ANOMALY_COOLDOWN_SECS",
@@ -983,39 +1155,33 @@ fn step_wake(
         "SPAWN_OPS_PERIODIC_INTERVAL_SECS",
         0,
     );
-    let retry = state
-        .get("wake_retry")
-        .and_then(|w| w["retry_after_at"].as_i64())
-        .unwrap_or(0);
-    let lw = state.get("last_wake").and_then(Value::as_i64).unwrap_or(0);
-    let lfp = state.get("last_fp").and_then(Value::as_str).unwrap_or("");
-    let dec = decide_wake(
+    let ctx = WakeCtx {
+        ops: (&ops_a, &ops_s),
+        sup: (&sup_a, &sup_s),
+        timing: (wake_ttl, cd, per),
+        snap,
         now,
-        lw,
-        (lfp, &fp),
-        !uniq.is_empty(),
-        (cd, per, retry),
-        res,
-        confirmed,
-    );
-    let WakeDecision::Wake(why) = dec else {
-        return ("debounced".into(), false);
     };
-    let (n, sp_disp) = (uniq.len(), snap.display());
-    let text = format!("[ops-patrol] trigger={why} open_alerts={n}. Snapshot: {sp_disp}");
-    match submit_patrol_input(st, (&ops_a, &ops_s), &format!("ops-patrol-{now}"), text) {
-        Ok(id) => {
-            state.insert(
-                "wake".into(),
-                json!({"command": id, "fp": fp, "submitted_at": now}),
-            );
-            (format!("woke #{id}"), false)
-        }
-        Err(err) => {
-            eprintln!("ops-patrol: {err}");
-            ("submit failed".into(), true)
-        }
-    }
+    step_wake_with(
+        state,
+        open_k,
+        res,
+        &ctx,
+        |cmd| {
+            let tail = SessionId::new(&ops_s)
+                .ok()
+                .and_then(|sid| st.tail_json(&sid, 200).ok());
+            let evs = tail.as_ref().and_then(|t| t["events"].as_array());
+            evs.and_then(|arr| {
+                arr.iter().find_map(|e| {
+                    let ok = e["event_name"].as_str() == Some("message.taken")
+                        && e["detail"]["command_id"].as_u64() == Some(cmd);
+                    ok.then(|| e["recorded_at_ms"].as_i64().map_or(now, |m| m / 1_000))
+                })
+            })
+        },
+        |target, key, text| submit_patrol_input(st, target, key, text),
+    )
 }
 
 fn submit_patrol_input(

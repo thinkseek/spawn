@@ -704,3 +704,308 @@ fn controller_refuses_missing_gate_binary_when_pinned_and_rescues_from_prev() {
     assert!(verified.contains(&c2), "verify output: {verified}");
     let _ = remove_tree(&live);
 }
+
+fn write_arch_fixture(server_dir: &Path, build_dir: impl FnOnce(&Path)) {
+    fs::create_dir_all(server_dir).unwrap();
+    if std::env::consts::ARCH == "aarch64" {
+        let stage = server_dir.join(".arm-stage");
+        fs::create_dir_all(&stage).unwrap();
+        build_dir(&stage);
+        write_sums_for_dir(&stage);
+        assert!(
+            Command::new("tar")
+                .args(["-czf"])
+                .arg(server_dir.join("spawn-linux-aarch64.tar.gz"))
+                .args(["-C"])
+                .arg(&stage)
+                .arg(".")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let tar_sha = sha256_file(&server_dir.join("spawn-linux-aarch64.tar.gz")).unwrap();
+        fs::write(
+            server_dir.join("SHA256SUMS.aarch64"),
+            format!("{tar_sha}  spawn-linux-aarch64.tar.gz\n"),
+        )
+        .unwrap();
+        let _ = remove_tree(&stage);
+    } else {
+        build_dir(server_dir);
+        write_sums_for_dir(server_dir);
+    }
+}
+
+#[test]
+fn dry_run_and_incomplete_download_never_clobber_active_release() {
+    let tmp = TestScratch::new("ops", "dry_run_active");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    fs::create_dir_all(&units).unwrap();
+    make_release(&rsi, "v1", false);
+    activate_release_links(&rsi, "v1", true).unwrap();
+    let orig_spawn = fs::read(rsi.join("releases/v1/spawn")).unwrap();
+
+    let server_root = tmp.0.join("server");
+    let valid_dir = server_root.join("valid/v1");
+    write_arch_fixture(&valid_dir, |d| {
+        write_exec(&d.join("spawn"), "#!/usr/bin/env bash\necho NEW-VALID\n");
+    });
+    let bad_dir = server_root.join("bad/v1");
+    write_arch_fixture(&bad_dir, |d| {
+        // Valid SHA256SUMS, but missing the required 'spawn' executable.
+        fs::write(d.join("README.txt"), "incomplete\n").unwrap();
+    });
+
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    make_mock_systemctl(&mock_ctl, &rsi);
+    let make_curl = |name: &str, root: &Path| {
+        let p = tmp.0.join(name);
+        write_exec(
+            &p,
+            &format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+out="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    --retry|--max-time|--speed-limit|--speed-time) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+rel=${{url#https://mock.local/releases/}}
+cp "{}/$rel" "$out"
+"#,
+                root.display()
+            ),
+        );
+        p
+    };
+    let curl_valid = make_curl("curl-valid", &server_root.join("valid"));
+    let curl_bad = make_curl("curl-bad", &server_root.join("bad"));
+
+    let run_dry = |curl: &Path| {
+        let s = |v: &str| v.to_string();
+        run_upgrade(&[
+            s("--rsi-dir"),
+            rsi.to_string_lossy().into_owned(),
+            s("--unit-dir"),
+            units.to_string_lossy().into_owned(),
+            s("--systemctl"),
+            mock_ctl.to_string_lossy().into_owned(),
+            s("--curl"),
+            curl.to_string_lossy().into_owned(),
+            s("--release-base-url"),
+            s("https://mock.local/releases"),
+            s("--role"),
+            s("worker-node"),
+            s("--version"),
+            s("v1"),
+            s("--download"),
+            s("--dry-run"),
+            s("--skip-backup"),
+        ])
+    };
+
+    assert_eq!(run_dry(&curl_valid), 0);
+    assert_eq!(fs::read(rsi.join("releases/v1/spawn")).unwrap(), orig_spawn);
+    assert_eq!(fs::read(rsi.join("bin/spawn")).unwrap(), orig_spawn);
+
+    assert_eq!(run_dry(&curl_bad), 1);
+    assert_eq!(fs::read(rsi.join("releases/v1/spawn")).unwrap(), orig_spawn);
+    assert_eq!(fs::read(rsi.join("bin/spawn")).unwrap(), orig_spawn);
+}
+
+#[test]
+fn first_upgrade_snapshots_legacy_layout_and_restores_on_init_db_failure() {
+    let tmp = TestScratch::new("ops", "legacy_snapshot");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    fs::create_dir_all(&units).unwrap();
+
+    // Legacy layout: regular bin/spawn and real web/ tree, no current/previous symlinks.
+    let legacy_spawn = b"#!/usr/bin/env bash\necho legacy-v0\n";
+    write_exec(&rsi.join("bin/spawn"), std::str::from_utf8(legacy_spawn).unwrap());
+    fs::create_dir_all(rsi.join("web/assets")).unwrap();
+    fs::write(rsi.join("web/index.html"), "<html>legacy</html>").unwrap();
+    fs::write(rsi.join("web/assets/app.js"), "console.log('legacy');").unwrap();
+
+    // Target release v2 fails init-db so upgrade must roll back to the legacy snapshot.
+    let v2 = rsi.join("releases/v2");
+    fs::create_dir_all(v2.join("web/dist")).unwrap();
+    write_exec(
+        &v2.join("spawn"),
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"init-db\" ]; then exit 1; fi\necho v2\n",
+    );
+    write_exec(&v2.join("spawn-node-gateway"), "#!/usr/bin/env bash\necho gw-v2\n");
+    fs::write(v2.join("web/dist/index.html"), "<html>v2</html>").unwrap();
+    write_sums_for_dir(&v2);
+
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    let mock_curl = tmp.0.join("mock-curl");
+    write_exec(
+        &mock_ctl,
+        r#"#!/usr/bin/env bash
+cmd=""
+for a in "$@"; do
+  case "$a" in --user|--job-mode=*) ;; *) cmd=$a; break ;; esac
+done
+case "$cmd" in
+  is-active) exit 0 ;;
+  show)
+    prop=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-p" ]; then prop=$2; shift 2; else shift; fi
+    done
+    case "$prop" in
+      ActiveState) echo active ;;
+      SubState) echo running ;;
+      Result) echo success ;;
+      NRestarts) echo 0 ;;
+      LoadState) echo loaded ;;
+      *) echo "" ;;
+    esac
+    ;;
+  restart|stop|daemon-reload) exit 0 ;;
+esac
+"#,
+    );
+    write_exec(&mock_curl, "#!/usr/bin/env bash\nprintf 200\n");
+
+    let s = |v: &str| v.to_string();
+    let code = run_upgrade(&[
+        s("--rsi-dir"),
+        rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"),
+        units.to_string_lossy().into_owned(),
+        s("--systemctl"),
+        mock_ctl.to_string_lossy().into_owned(),
+        s("--curl"),
+        mock_curl.to_string_lossy().into_owned(),
+        s("--probe-retries"),
+        s("1"),
+        s("--probe-interval"),
+        s("0"),
+        s("--skip-backup"),
+        s("--role"),
+        s("control-plane"),
+        s("--version"),
+        s("v2"),
+    ]);
+    assert_eq!(code, 3);
+    let prev = link_release_tag(&rsi.join("previous")).expect("previous symlink");
+    let cur = link_release_tag(&rsi.join("current")).expect("current symlink");
+    assert!(prev.starts_with("pre-upgrade-"), "prev={prev}");
+    assert_eq!(cur, prev);
+    assert_eq!(fs::read(rsi.join("bin/spawn")).unwrap(), legacy_spawn);
+    assert_eq!(
+        fs::read_to_string(rsi.join("web/index.html")).unwrap(),
+        "<html>legacy</html>"
+    );
+    assert_eq!(
+        fs::read_to_string(rsi.join("web/assets/app.js")).unwrap(),
+        "console.log('legacy');"
+    );
+}
+
+fn write_stateful_mock_systemctl(mock_ctl: &Path, ctl_state: &Path, log_file: &Path) {
+    write_exec(
+        mock_ctl,
+        &format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+sd="{}"
+lf="{}"
+args=()
+for a in "$@"; do
+  case "$a" in --user|--job-mode=*) ;; *) args+=("$a") ;; esac
+done
+cmd="${{args[0]}}"
+unit="${{args[${{#args[@]}}-1]:-}}"
+case "$cmd" in
+  is-active) [ "$(cat "$sd/$unit.state" 2>/dev/null || echo inactive)" = "active" ] ;;
+  stop)
+    echo "stop $unit" >> "$lf"
+    echo inactive > "$sd/$unit.state"
+    if [ "$unit" = "spawn-integrate.service" ]; then
+      echo inactive > "$sd/spawn-loop.service.state"
+    fi
+    ;;
+  restart) echo "restart $unit" >> "$lf"; echo active > "$sd/$unit.state" ;;
+  show)
+    prop=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "-p" ]; then prop=$2; shift 2; else shift; fi
+    done
+    st="$(cat "$sd/$unit.state" 2>/dev/null || echo inactive)"
+    case "$prop" in
+      ActiveState) echo "$st" ;;
+      SubState) [ "$st" = "active" ] && echo running || echo dead ;;
+      Result) echo success ;;
+      NRestarts) echo 0 ;;
+      LoadState) echo loaded ;;
+      *) echo "" ;;
+    esac
+    ;;
+  daemon-reload) exit 0 ;;
+esac
+"#,
+            ctl_state.display(),
+            log_file.display()
+        ),
+    );
+}
+
+#[test]
+fn rollback_restarts_upgrade_stopped_integrate_but_keeps_operator_stopped_unit_down() {
+    let tmp = TestScratch::new("ops", "rb_integrate");
+    let rsi = tmp.0.join("rsi");
+    let units = tmp.0.join("units");
+    let ctl_state = tmp.0.join("ctl-state");
+    fs::create_dir_all(&units).unwrap();
+    fs::create_dir_all(&ctl_state).unwrap();
+
+    make_release(&rsi, "v1", true);
+    let v2 = rsi.join("releases/v2");
+    fs::create_dir_all(v2.join("web/dist")).unwrap();
+    write_exec(
+        &v2.join("spawn"),
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"init-db\" ]; then exit 1; fi\necho v2\n",
+    );
+    write_exec(&v2.join("spawn-node-gateway"), "#!/usr/bin/env bash\necho gw-v2\n");
+    fs::write(v2.join("web/dist/index.html"), "<html>v2</html>").unwrap();
+    write_sums_for_dir(&v2);
+    activate_release_links(&rsi, "v1", true).unwrap();
+
+    for u in ["spawn-serve.service", "spawn-integrate.service", "spawn-loop.service"] {
+        fs::write(ctl_state.join(format!("{u}.state")), "active\n").unwrap();
+    }
+    let log_file = ctl_state.join("actions.log");
+    let mock_ctl = tmp.0.join("mock-systemctl");
+    write_stateful_mock_systemctl(&mock_ctl, &ctl_state, &log_file);
+    let mock_curl = tmp.0.join("mock-curl");
+    write_exec(&mock_curl, "#!/usr/bin/env bash\nprintf 200\n");
+
+    let s = |v: &str| v.to_string();
+    let code = run_upgrade(&[
+        s("--rsi-dir"), rsi.to_string_lossy().into_owned(),
+        s("--unit-dir"), units.to_string_lossy().into_owned(),
+        s("--systemctl"), mock_ctl.to_string_lossy().into_owned(),
+        s("--curl"), mock_curl.to_string_lossy().into_owned(),
+        s("--probe-retries"), s("1"),
+        s("--probe-interval"), s("0"),
+        s("--skip-backup"),
+        s("--role"), s("unified"),
+        s("--units"), s("spawn-serve.service,spawn-integrate.service,spawn-loop.service"),
+        s("--version"), s("v2"),
+    ]);
+    assert_eq!(code, 3);
+    assert_eq!(fs::read_to_string(ctl_state.join("spawn-integrate.service.state")).unwrap().trim(), "active");
+    assert_eq!(fs::read_to_string(ctl_state.join("spawn-serve.service.state")).unwrap().trim(), "active");
+    assert_eq!(fs::read_to_string(ctl_state.join("spawn-loop.service.state")).unwrap().trim(), "inactive");
+    let actions = fs::read_to_string(&log_file).unwrap();
+    assert!(actions.contains("restart spawn-integrate.service"), "{actions}");
+    assert!(!actions.contains("restart spawn-loop.service"), "{actions}");
+}
