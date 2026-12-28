@@ -18,9 +18,6 @@ export interface FrictionBucketTotal {
   incidents: number;
   affected_tasks: number;
   wasted_secs: number;
-  incidents_24h: number | null;
-  last_incident_at_ms: number | null;
-  latest_sample: string | null;
 }
 
 export interface SystemFriction {
@@ -31,11 +28,6 @@ export interface SystemFriction {
   judged_tasks: number;
   tax: number | null;
   since_ms: number | null;
-  incidents_24h: number | null;
-  incidents_7d: number | null;
-  affected_tasks_24h: number | null;
-  wasted_secs_24h: number | null;
-  last_incident_at_ms: number | null;
   top: FrictionBucketTotal[];
 }
 
@@ -47,17 +39,8 @@ export const emptySystemFriction = (): SystemFriction => ({
   judged_tasks: 0,
   tax: null,
   since_ms: null,
-  incidents_24h: null,
-  incidents_7d: null,
-  affected_tasks_24h: null,
-  wasted_secs_24h: null,
-  last_incident_at_ms: null,
   top: [],
 });
-
-const optNonNegInt = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : null);
-const optTs = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.trunc(v) : null);
-const optStr = (v: unknown): string | null => (typeof v === "string" && v.trim().length > 0 ? v.trim() : null);
 
 const frictionBucketId = (v: unknown): FrictionBucketId =>
   readEnum(v, FRICTION_BUCKETS, "unknown");
@@ -79,9 +62,6 @@ export function normalizeSystemFriction(value: unknown): SystemFriction {
                 incidents: wholeCount(row.incidents),
                 affected_tasks: wholeCount(row.affected_tasks),
                 wasted_secs: wholeCount(row.wasted_secs),
-                incidents_24h: optNonNegInt(row.incidents_24h),
-                last_incident_at_ms: optTs(row.last_incident_at_ms),
-                latest_sample: optStr(row.latest_sample),
               },
             ];
       })
@@ -102,11 +82,6 @@ export function normalizeSystemFriction(value: unknown): SystemFriction {
         ? Math.min(Math.max(tax, 0), 1)
         : null,
     since_ms,
-    incidents_24h: optNonNegInt(raw.incidents_24h),
-    incidents_7d: optNonNegInt(raw.incidents_7d),
-    affected_tasks_24h: optNonNegInt(raw.affected_tasks_24h),
-    wasted_secs_24h: optNonNegInt(raw.wasted_secs_24h),
-    last_incident_at_ms: optTs(raw.last_incident_at_ms),
     top,
   };
 }

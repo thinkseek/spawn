@@ -33,12 +33,7 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
     let lv = load_live_routing_inputs(&store, false)?;
     let now = super::now_ms();
     let fr = super::system_friction_view_30d(&store, &lv.catalog, now)?;
-    let ctx = LiveEvalContext {
-        friction: &fr,
-        now_ms: now,
-        classifier_status: Some(super::semantic_classifier::status_snapshot()),
-        reprobe_interval_secs: super::reprobe_interval_secs_opt(super::reprobe_interval_ms()),
-    };
+    let ctx = LiveEvalContext::live(&fr, now, super::reprobe_interval_ms());
     let r = api_evaluation_live(&lv.catalog, &lv.nodes, &lv.episodes, &lv.prices, &ctx);
     if flags.switch("json") {
         super::print(&r);
@@ -69,25 +64,19 @@ pub(crate) struct LiveEvalContext<'a> {
     pub(crate) reprobe_interval_secs: Option<u64>,
 }
 
-#[cfg(test)]
-pub(crate) fn api_evaluation(
-    catalog: &[GradedPreset],
-    nodes: &[NodeV1],
-    episodes: &[TaskEpisode],
-    prices: &Prices,
-    friction: &spawn_core::grading::FrictionSummary,
-    now_ms: i64,
-) -> Value {
-    let view =
-        SystemFrictionView::from_summary(friction.clone(), super::friction_since_ms(catalog));
-    let ctx = LiveEvalContext {
-        friction: &view,
-        now_ms,
-        classifier_status: None,
-        reprobe_interval_secs: None,
-    };
-    api_evaluation_live(catalog, nodes, episodes, prices, &ctx)
+impl<'a> LiveEvalContext<'a> {
+    pub(crate) fn live(friction: &'a SystemFrictionView, now_ms: i64, reprobe_ms: i64) -> Self {
+        Self {
+            friction,
+            now_ms,
+            classifier_status: Some(super::semantic_classifier::status_snapshot()),
+            reprobe_interval_secs: super::reprobe_interval_secs_opt(reprobe_ms),
+        }
+    }
 }
+
+#[cfg(test)]
+pub(crate) use super::observability_tests::api_evaluation;
 
 pub(crate) fn api_evaluation_live(
     catalog: &[GradedPreset],
@@ -334,16 +323,15 @@ fn build_loss_attribution(
         }
     }
     let f = &friction.summary;
-    let friction_tasks = if f.affected_tasks > 0 || f.incidents == 0 {
-        f.affected_tasks
-    } else {
-        f.incidents
+    let ft = match f.affected_tasks {
+        0 => f.incidents,
+        n => n,
     };
     let primary = [
         ("router_misclassification", rm),
         ("model_capability_or_speed", mc),
         ("harness_compat", hc),
-        ("system_friction", friction_tasks),
+        ("system_friction", ft),
     ]
     .into_iter()
     .max_by_key(|(_, n)| *n)
@@ -539,11 +527,7 @@ fn build_rsi_diagnostics(
     if cov < 50 {
         let act = reprobe_interval_secs.map_or_else(
             || "Enable SPAWN_GRADING_REPROBE_SECS to collect bounded async canary samples".into(),
-            |s| {
-                format!(
-                    "Async canary is enabled (every {s}s); run L1/L2 async tasks to collect >=5 samples per active preset"
-                )
-            },
+            |s| format!("Async canary is enabled (every {s}s); run L1/L2 async tasks to collect >=5 samples per active preset"),
         );
         push_diag_with_action(
             &mut out,
@@ -561,21 +545,16 @@ fn build_rsi_diagnostics(
     }
     if let Some(top) = friction.summary.top.first().filter(|t| t.incidents >= 3) {
         let b = top.bucket.as_str();
-        let (sev, f) = friction.recency.as_ref().map_or_else(
-            || {
-                (
-                    "medium",
-                    format!(
-                        "{b}: {} incidents ({}s wasted)",
-                        top.incidents, top.wasted_secs
-                    ),
-                )
-            },
-            |rec| {
-                let n24 = rec
-                    .by_bucket
-                    .get(&top.bucket)
-                    .map_or(0, |r| r.incidents_24h);
+        let (sev, f) = match &friction.recency {
+            None => (
+                "medium",
+                format!(
+                    "{b}: {} incidents ({}s wasted)",
+                    top.incidents, top.wasted_secs
+                ),
+            ),
+            Some(rec) => {
+                let n24 = rec.by_bucket.get(&top.bucket).map_or(0, |r| r.0);
                 (
                     if n24 == 0 { "info" } else { "medium" },
                     format!(
@@ -583,8 +562,8 @@ fn build_rsi_diagnostics(
                         top.incidents, top.affected_tasks, top.wasted_secs
                     ),
                 )
-            },
-        );
+            }
+        };
         push_diag(
             &mut out,
             [&format!("friction:{b}"), sev, "system_friction", b],

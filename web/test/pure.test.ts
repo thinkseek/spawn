@@ -389,14 +389,4 @@ test("systemFriction exposes 5 live buckets including drift_and_stall and drops 
     top: ["drift_and_stall", "data_affinity_miss", "infra_retry_jitter"].map((bucket) => ({ bucket, incidents: 1, affected_tasks: 1, wasted_secs: 5 })),
   });
   assert.deepEqual(n.top.map((t) => t.bucket), ["drift_and_stall", "unknown", "unknown"]);
-  assert.equal(n.incidents_24h, null);
-  assert.equal(n.top[0]?.latest_sample, null);
-  const timed = normalizeSystemFriction({
-    incidents: 3, affected_tasks: 2, judged_affected_tasks: 2, wasted_secs: 15, judged_tasks: 4, tax: 0.5,
-    incidents_24h: 0, incidents_7d: 3, affected_tasks_24h: 0, wasted_secs_24h: 0, last_incident_at_ms: 1798200000000,
-    top: [{ bucket: "controller_host_fault", incidents: 3, affected_tasks: 2, wasted_secs: 15, incidents_24h: 0, last_incident_at_ms: 1798200000000, latest_sample: "node gave no verdict" }],
-  });
-  assert.equal(timed.incidents_24h, 0);
-  assert.equal(timed.last_incident_at_ms, 1798200000000);
-  assert.equal(timed.top[0]?.latest_sample, "node gave no verdict");
 });

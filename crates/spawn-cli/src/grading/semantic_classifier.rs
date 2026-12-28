@@ -268,19 +268,6 @@ impl CooldownTracker {
             let _ = fs::remove_file(&tmp);
         }
     }
-    pub(super) fn cooling_count(&mut self, keys: &[String], now: u64) -> usize {
-        if self.cooldown_secs == 0 || keys.is_empty() {
-            return 0;
-        }
-        self.reload();
-        keys.iter()
-            .filter(|k| {
-                self.degraded
-                    .get(k.as_str())
-                    .is_some_and(|&until| now < until)
-            })
-            .count()
-    }
     pub(super) fn begin_probe(&mut self, key: &str, now: u64) -> Option<bool> {
         if self.cooldown_secs == 0 {
             return Some(false);
@@ -573,23 +560,33 @@ pub(crate) fn classify_for_dispatch(brief: &str) -> AxisClassification {
 pub(crate) fn status_snapshot() -> Value {
     let raw = env_value("SPAWN_AXIS_CLASSIFIER_MODE").map(|s| s.trim().to_ascii_lowercase());
     let mode = raw.as_deref().filter(|s| !s.is_empty()).unwrap_or("auto");
-    if mode == "rules" {
-        return json!({"mode": "rules", "effective_method": "rule-two-axis", "configured_endpoints": 0, "cooling_endpoints": 0, "primary_model": Value::Null});
-    }
-    let eps = load_endpoints(mode == "llm");
-    let keys: Vec<String> = eps
+    let eps = if mode == "rules" {
+        vec![]
+    } else {
+        load_endpoints(mode == "llm")
+    };
+    let keys: Vec<_> = eps
         .iter()
         .map(|e| endpoint_key(&e.base_url, &e.model))
         .collect();
-    let cooling = global_cooldowns()
-        .lock()
-        .map_or(0, |mut t| t.cooling_count(&keys, now_dur().as_secs()));
-    let eff = if eps.is_empty() {
-        "rule-two-axis"
-    } else if cooling >= eps.len() {
-        "degraded_to_rules"
+    let cooling = if eps.is_empty() {
+        0
     } else {
-        "llm-two-axis"
+        global_cooldowns().lock().map_or(0, |mut t| {
+            if t.cooldown_secs == 0 {
+                return 0;
+            }
+            t.reload();
+            let now = now_dur().as_secs();
+            keys.iter()
+                .filter(|k| t.degraded.get(k.as_str()).is_some_and(|&u| now < u))
+                .count()
+        })
+    };
+    let eff = match (eps.len(), cooling) {
+        (0, _) => "rule-two-axis",
+        (n, c) if c >= n => "degraded_to_rules",
+        _ => "llm-two-axis",
     };
     json!({"mode": mode, "effective_method": eff, "configured_endpoints": eps.len(), "cooling_endpoints": cooling, "primary_model": eps.first().map(|e| e.model.as_str())})
 }

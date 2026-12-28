@@ -163,24 +163,27 @@ pub(crate) fn append_drift_and_harness_diagnostics(
             u(d, "recent_p80_secs"),
             u(d, "p80_ratio_bps") / 100
         );
-        if d["quality_drift"] == true {
-            push_diag(
-                out,
-                [&did, "high", "model_capability_or_speed", id],
-                10,
-                &f,
-                &format!("spawn grade disable {id}"),
-            );
+        let (sev, act, cmd) = if d["quality_drift"] == true {
+            (
+                "high",
+                "Restrict to async-only, switch harness, or disable preset",
+                format!("spawn grade disable {id}"),
+            )
         } else {
-            push_diag_with_action(
-                out,
-                [&did, "medium", "model_capability_or_speed", id],
-                10,
-                &f,
+            (
+                "medium",
                 "Inspect latency/queue or keep restricted to async-only (do not blindly disable)",
-                "spawn grade diagnose --json",
-            );
-        }
+                "spawn grade diagnose --json".into(),
+            )
+        };
+        push_diag_with_action(
+            out,
+            [&did, sev, "model_capability_or_speed", id],
+            10,
+            &f,
+            act,
+            &cmd,
+        );
     }
     for m in matrix {
         let hs = m["harnesses"].as_array().map_or(&[][..], Vec::as_slice);

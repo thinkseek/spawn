@@ -13,6 +13,28 @@ use super::evaluator_report::{LiveEvalContext, api_evaluation_live};
 use super::resource_routing::evaluate_live_replays;
 use crate::model_prices::Prices;
 
+pub(crate) fn api_evaluation(
+    catalog: &[GradedPreset],
+    nodes: &[spawn_postgres::NodeV1],
+    episodes: &[TaskEpisode],
+    prices: &Prices,
+    friction: &spawn_core::grading::FrictionSummary,
+    now_ms: i64,
+) -> serde_json::Value {
+    let view = SystemFrictionView {
+        summary: friction.clone(),
+        since_ms: super::friction_since_ms(catalog),
+        recency: None,
+    };
+    let ctx = LiveEvalContext {
+        friction: &view,
+        now_ms,
+        classifier_status: None,
+        reprobe_interval_secs: None,
+    };
+    api_evaluation_live(catalog, nodes, episodes, prices, &ctx)
+}
+
 fn preset(id: &str, engine: &str, model: &str, grade: SkillGrade, since: i64) -> GradedPreset {
     GradedPreset {
         preset_id: id.into(),
@@ -92,7 +114,7 @@ fn timed_friction_view_exposes_24h_recency_samples_and_task_primary_bottleneck()
     );
     assert_eq!(
         rec.by_bucket[&FrictionBucket::ControllerHostFault {}]
-            .latest_sample
+            .2
             .as_deref(),
         Some("latest host fault")
     );

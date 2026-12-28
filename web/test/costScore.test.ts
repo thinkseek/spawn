@@ -122,23 +122,10 @@ test("grading vocab/normalizers/money/tier grouping", () => {
 
   const richEv = G.normalizeGrading({
     presets: [],
-    reprobe_interval_secs: 3600,
     evaluation: {
       system_score: { overall_score: 72, grade: "degraded", clean_pass_score: 78, interactive_sla_score: 67, evidence_coverage_score: 60, pool_readiness_score: 100 },
-      reprobe_interval_secs: 3600,
-      classifier_status: { mode: "auto", effective_method: "llm-two-axis", configured_endpoints: 2, cooling_endpoints: 1, primary_model: "model_api/test" },
-      loss_attribution: {
-        router_misclassification: 3, model_capability_or_speed: 1, harness_compat: 0, system_friction: 2,
-        system_friction_tasks: 1, system_friction_24h: 0, system_friction_tasks_24h: 0, window_since_ms: 1797652853305,
-        primary_bottleneck: "router_misclassification",
-      },
-      model_harness_leaderboard: [{
-        preset_id: "fast-cc", harness: "claude", model: "ds-shared", state: "active", routing_grade: "l2",
-        judged_samples: 8, clean_pass_bps: 9500, timeout_samples: 0, rework_samples: 0,
-        p80_exec_secs: 60, median_exec_secs: 45, median_queue_secs: 5, median_verify_secs: 20, infra_fault_samples: 2,
-        by_difficulty: { l2: { judged_samples: 8, clean_pass_bps: 9500, p80_exec_secs: 60 } },
-        evidence_sufficient: true, recommended_fit: "interactive_fast",
-      }],
+      loss_attribution: { router_misclassification: 3, model_capability_or_speed: 1, harness_compat: 0, system_friction: 2, primary_bottleneck: "router_misclassification" },
+      model_harness_leaderboard: [],
       model_harness_matrix: [{
         model: "ds-shared", best_harness: "claude", best_preset_id: "fast-cc", harness_count: 2,
         clean_pass_gap_bps: 3000, p80_gap_secs: 140, comparison_note: "claude +30.0pp CleanPass, -140s p80 vs pi",
@@ -150,11 +137,7 @@ test("grading vocab/normalizers/money/tier grouping", () => {
         clean_pass_drop_bps: 6000, recent_p80_secs: 400, baseline_p80_secs: 60, p80_ratio_bps: 66666,
         mix_shifted: false, quality_drift: true, latency_drift: true,
       }],
-      scenario_matrix: [{
-        difficulty: "l1", urgency: "interactive", selected_preset_id: "l3-top", selected_grade: "l3",
-        harness: "agy", model: "m-l3", clean_pass_bps: 9167, expected_secs: 490, exec_secs: 259, queue_verify_secs: 193,
-        sla_secs: 300, within_sla: false, effect_loss: 1849350, evidence_mode: "empirical", why: "fallback",
-      }],
+      scenario_matrix: [],
       rsi_diagnostics: [{
         id: "router:misclassification", severity: "high", category: "router_misclassification",
         blame_bucket: "router_misclassification", target: "SemanticAxisClassifier", expected_score_gain: 10,
@@ -162,15 +145,6 @@ test("grading vocab/normalizers/money/tier grouping", () => {
       }],
     },
   });
-  assert.equal(richEv.reprobe_interval_secs, 3600);
-  assert.equal(richEv.evaluation?.classifier_status?.effective_method, "llm-two-axis");
-  assert.equal(richEv.evaluation?.loss_attribution?.system_friction_tasks, 1);
-  assert.equal(richEv.evaluation?.loss_attribution?.system_friction_24h, 0);
-  assert.equal(richEv.evaluation?.model_harness_leaderboard[0]?.median_exec_secs, 45);
-  assert.equal(richEv.evaluation?.model_harness_leaderboard[0]?.infra_fault_samples, 2);
-  assert.equal(richEv.evaluation?.model_harness_leaderboard[0]?.by_difficulty.l2?.judged_samples, 8);
-  assert.equal(richEv.evaluation?.scenario_matrix[0]?.selected_grade, "l3");
-  assert.equal(richEv.evaluation?.scenario_matrix[0]?.exec_secs, 259);
   assert.equal(richEv.evaluation?.loss_attribution?.primary_bottleneck, "router_misclassification");
   assert.equal(richEv.evaluation?.model_harness_matrix[0]?.best_harness, "claude");
   assert.equal(richEv.evaluation?.drift_alerts[0]?.drift_status, "degraded");

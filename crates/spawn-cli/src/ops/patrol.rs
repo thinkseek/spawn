@@ -1252,14 +1252,11 @@ fn step_grading_rsi(
     let Ok(fr) = crate::grading::system_friction_view_30d(st, &lv.catalog, now_ms) else {
         return "query failed".into();
     };
-    let ctx = crate::grading::evaluator_report::LiveEvalContext {
-        friction: &fr,
+    let ctx = crate::grading::evaluator_report::LiveEvalContext::live(
+        &fr,
         now_ms,
-        classifier_status: Some(crate::grading::semantic_classifier::status_snapshot()),
-        reprobe_interval_secs: crate::grading::reprobe_interval_secs_opt(
-            crate::grading::reprobe_interval_ms(),
-        ),
-    };
+        crate::grading::reprobe_interval_ms(),
+    );
     let eval = crate::grading::evaluator_report::api_evaluation_live(
         &lv.catalog,
         &lv.nodes,
