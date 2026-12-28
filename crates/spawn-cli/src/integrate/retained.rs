@@ -1,7 +1,7 @@
 //! Retained gate logs under `<root>/no-verdict-logs/` and `<root>/gate-logs/`.
 
 use std::io::{Read as _, Seek as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 pub(crate) const DIRECTORY: &str = "no-verdict-logs";
@@ -12,10 +12,24 @@ pub(crate) const GATE_KEEP: usize = 200;
 pub(crate) const GATE_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const GATE_FILES: [&str; 4] = ["stdout", "stderr", "verdict", "status"];
 
+fn nofollow() -> i32 {
+    rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
+}
+
 pub(super) fn create_dir_0700(path: &Path) -> Result<(), String> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            if !meta.file_type().is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+                return Err(format!(
+                    "{} is not a directory owned by this user",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
         Err(error) => Err(format!("create {}: {error}", path.display())),
     }
 }
@@ -41,6 +55,7 @@ pub(crate) fn keep(
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(nofollow())
             .open(&temporary)?;
         file.write_all(tail(log, LOG_BYTES).as_bytes())?;
         file.sync_all()?;
@@ -109,6 +124,7 @@ pub(crate) fn keep_gate(
             .create(true)
             .truncate(true)
             .mode(0o600)
+            .custom_flags(nofollow())
             .open(&path)
             .and_then(|mut out| out.write_all(tail(&text, LOG_BYTES).as_bytes()))
             .map_err(|error| format!("write {}: {error}", path.display()))?;

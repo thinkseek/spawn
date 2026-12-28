@@ -25,6 +25,7 @@ const SLOW_PASS: Duration = Duration::from_secs(5);
 const DRAIN: Duration = Duration::from_secs(10);
 const COST_RETRY_MS: i64 = 30_000;
 const BUDGET_RECONCILE_EVERY_MS: i64 = 60_000;
+const DISABLED_STEP_RETRY_MS: i64 = 1_000;
 
 pub(crate) const TICK_USAGE: &str = "usage: spawn tick [--repo <bare repo>] [--root <workspace root>] [--judge-url <url>]\n      \
                                      (one Bridge and Observer pass; --repo or SPAWN_GIT_REPO,\n       \
@@ -612,7 +613,11 @@ fn run_step<I: IntoIterator<Item = String>>(
     (lines, errors, laps): (&mut Vec<String>, &mut Vec<String>, &mut Laps),
     f: impl FnOnce() -> Result<(I, Option<i64>), String>,
 ) {
-    if !enabled || !step.runs(wm, now) {
+    if !enabled {
+        step.ran(wm, Some(now.saturating_add(DISABLED_STEP_RETRY_MS)));
+        return;
+    }
+    if !step.runs(wm, now) {
         return;
     }
     match f() {
@@ -1034,18 +1039,15 @@ impl Fleet {
             return None;
         }
         let forced = self.schedule.recovery.clock_due(now) || pending_outage;
-        let signals = forced
-            || match open.recovery_signals(self.schedule.recovery.mark().unwrap_or(0)) {
-                Ok(s) => s,
-                Err(error) => {
-                    Fleet::fail(errors, "recover", &error.to_string());
-                    false
-                }
-            };
+        let signals = Self::recovery_signal(
+            &mut self.schedule.recovery,
+            watermark,
+            now,
+            forced,
+            errors,
+            |mark| open.recovery_signals(mark).map_err(|e| e.to_string()),
+        )?;
         if !signals {
-            if self.schedule.recovery.runs(watermark, now) {
-                self.schedule.recovery.advance(watermark);
-            }
             return None;
         }
         let work = match crate::deliver::Work::load(open) {
@@ -1086,6 +1088,32 @@ impl Fleet {
     fn fail(errors: &mut Vec<String>, what: &str, error: &str) {
         eprintln!("spawn loop: {what}: {error}");
         errors.push(error.to_string());
+    }
+
+    fn recovery_signal(
+        step: &mut Step,
+        watermark: i64,
+        now: i64,
+        forced: bool,
+        errors: &mut Vec<String>,
+        read: impl FnOnce(i64) -> Result<bool, String>,
+    ) -> Option<bool> {
+        if forced {
+            return Some(true);
+        }
+        match read(step.mark().unwrap_or(0)) {
+            Ok(true) => Some(true),
+            Ok(false) => {
+                if step.runs(watermark, now) {
+                    step.advance(watermark);
+                }
+                Some(false)
+            }
+            Err(error) => {
+                Fleet::fail(errors, "recover", &error);
+                None
+            }
+        }
     }
 
     fn wait(&mut self, stopping: &AtomicBool) -> bool {
@@ -1289,7 +1317,10 @@ impl Housekeeping {
         passed.said(cost_step(&mut self.cost, watermark, now, || {
             cost::record(open, prices)
         }));
-        budget_reconcile_step(&mut self.budget, watermark, now, || open.budget_reconcile());
+        match budget_reconcile_step(&mut self.budget, watermark, now, || open.budget_reconcile()) {
+            Ok(_) => {}
+            Err(error) => passed.said(Err(format!("budget reconcile: {error}"))),
+        }
         if self.alerts.runs(watermark, now) {
             let checked = self.alerting.check(open);
             let mut due = self.alerting.due_ms();
@@ -1360,16 +1391,21 @@ fn budget_reconcile_step<T, E>(
     watermark: i64,
     now: i64,
     reconcile: impl FnOnce() -> Result<T, E>,
-) -> bool {
+) -> Result<bool, E> {
     if !step.runs(watermark, now) {
-        return false;
+        return Ok(false);
     }
-    let _ = reconcile();
-    step.ran(
-        watermark,
-        Some(now.saturating_add(BUDGET_RECONCILE_EVERY_MS)),
-    );
-    true
+    match reconcile() {
+        Ok(_) => step.ran(
+            watermark,
+            Some(now.saturating_add(BUDGET_RECONCILE_EVERY_MS)),
+        ),
+        Err(error) => {
+            step.ran(watermark, Some(now.saturating_add(COST_RETRY_MS)));
+            return Err(error);
+        }
+    }
+    Ok(true)
 }
 
 #[derive(Debug, Default)]
@@ -2083,6 +2119,7 @@ mod tests {
                 calls.set(calls.get() + 1);
                 Ok(())
             })
+            .unwrap()
         };
         assert!(run(10, 1_000), "first pass must run");
         assert!(!run(10, 10_000), "unchanged watermark within 60s must skip");
@@ -2100,3 +2137,7 @@ mod tests {
         assert_eq!(calls.get(), 3);
     }
 }
+
+#[cfg(test)]
+#[path = "loops_tests.rs"]
+mod hardening_tests;

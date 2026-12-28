@@ -165,6 +165,13 @@ fn parse_pos_u64(text: Option<&str>, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+pub(super) fn deadline_after(from: Instant, wait: Duration) -> Instant {
+    const CAP: Duration = Duration::from_hours(1);
+    from.checked_add(wait)
+        .or_else(|| from.checked_add(CAP))
+        .unwrap_or(from)
+}
+
 fn env_secs_ms(var: &str, default_secs: u64) -> i64 {
     let secs = crate::config::env_value(var)
         .and_then(|t| t.trim().parse::<u64>().ok())

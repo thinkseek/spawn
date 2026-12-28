@@ -1282,3 +1282,73 @@ fn retired_d6_refs_without_main_cannot_silently_bypass_d6_or_lose_main() {
         "failed atomic resync must roll back retire and preserve live D6 main"
     );
 }
+
+#[test]
+fn stripping_handoff_removes_non_ascii_tree_paths() {
+    let root = TempDir::new("landing-strip", "cafe");
+    let work = root.join("work");
+    let work_s = work.to_string_lossy().to_string();
+    git(&["init", "-q", "--initial-branch=main", &work_s]).unwrap();
+    std::fs::write(work.join("a.txt"), "a\n").unwrap();
+    std::fs::create_dir_all(work.join(".spawn")).unwrap();
+    std::fs::write(work.join(".spawn/handoff.json"), "main\n").unwrap();
+    super::super::tests::commit_in(&work_s, "base");
+    let base = git(&["-C", &work_s, "rev-parse", "HEAD"]).unwrap();
+    std::fs::remove_file(work.join(".spawn/handoff.json")).unwrap();
+    std::fs::create_dir_all(work.join(".spawn/handoff.json")).unwrap();
+    std::fs::write(work.join(".spawn/handoff.json/café.txt"), "candidate\n").unwrap();
+    super::super::tests::commit_in(&work_s, "candidate");
+    let cand = git(&["-C", &work_s, "rev-parse", "HEAD"]).unwrap();
+    let mirror = work.join(".git").to_string_lossy().to_string();
+    let base_tree = git(&[
+        "--git-dir",
+        &mirror,
+        "rev-parse",
+        &format!("{base}^{{tree}}"),
+    ])
+    .unwrap();
+    let cand_tree = git(&[
+        "--git-dir",
+        &mirror,
+        "rev-parse",
+        &format!("{cand}^{{tree}}"),
+    ])
+    .unwrap();
+    assert_eq!(
+        super::strip_handoff_from_git_tree(&mirror, &base, &cand_tree).unwrap(),
+        base_tree
+    );
+}
+
+#[test]
+fn retained_dirs_and_logs_refuse_symlinks() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new("landing-retained", "symlink");
+    let fresh = root.join("fresh");
+    super::super::retained::create_dir_0700(&fresh).unwrap();
+    assert!(std::fs::symlink_metadata(&fresh).unwrap().is_dir());
+
+    let parent = root.join("parent");
+    super::super::retained::create_dir_0700(&parent).unwrap();
+    let link = parent.join("target");
+    symlink(root.join("elsewhere"), &link).unwrap();
+    assert!(super::super::retained::create_dir_0700(&link).is_err());
+    let file = parent.join("file");
+    std::fs::write(&file, "x").unwrap();
+    assert!(super::super::retained::create_dir_0700(&file).is_err());
+
+    let outside = root.join("victim");
+    std::fs::write(&outside, "keep\n").unwrap();
+    let logs = root.join(super::super::retained::GATE_LOGS);
+    let judging = logs.join("0001");
+    super::super::retained::create_dir_0700(&logs).unwrap();
+    super::super::retained::create_dir_0700(&judging).unwrap();
+    let into = judging.join("gate");
+    super::super::retained::create_dir_0700(&into).unwrap();
+    symlink(&outside, into.join("stdout")).unwrap();
+    let gate = root.join("gate");
+    std::fs::create_dir_all(&gate).unwrap();
+    std::fs::write(gate.join("stdout"), "new\n").unwrap();
+    assert!(super::super::retained::keep_gate(&root, "0001", &gate, 10, u64::MAX).is_err());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n");
+}

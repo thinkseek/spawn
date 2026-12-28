@@ -102,6 +102,7 @@ const PRIMARY_EVERY: Duration = Duration::from_secs(1);
 const PRIMARY_GRACE: Duration = Duration::from_mins(15);
 const PRIMARY_READ_FAILURES: u32 = 5;
 const PRIMARY_REGISTRY_EVERY: Duration = Duration::from_hours(1);
+const MAX_QUEUE_WAIT_SECS: u64 = 24 * 60 * 60;
 
 const ADMIN_CODES: [&str; 16] = [
     "unauthorized",
@@ -123,7 +124,7 @@ const ADMIN_CODES: [&str; 16] = [
 ];
 
 fn queue_wait_or(text: Option<&str>, default: Duration) -> Duration {
-    Duration::from_secs(super::parse_pos_u64(text, default.as_secs()))
+    Duration::from_secs(super::parse_pos_u64(text, default.as_secs()).min(MAX_QUEUE_WAIT_SECS))
 }
 
 fn names_a_database(value: &str) -> bool {
@@ -4238,6 +4239,19 @@ pub(super) fn belief(judged: &Judged, believe_reject: bool) -> Option<&'static s
     }
 }
 
+fn settlement_refusal(settled: &Result<Settlement, String>) -> Option<String> {
+    match settled {
+        Ok(Settlement::Valid { applied: false }) => {
+            Some("its valid run was not applied on the ledger".to_string())
+        }
+        Ok(Settlement::Fault(FaultOutcome::NotApplied)) => {
+            Some("its fault was not applied on the ledger".to_string())
+        }
+        Err(error) => Some(format!("settling it failed: {error}")),
+        _ => None,
+    }
+}
+
 pub(super) fn names_no_work_failure(verdict: &gate::Verdict, test_database: bool) -> bool {
     !verdict.accepted
         && test_database
@@ -4925,7 +4939,11 @@ impl Primary {
         };
         let (queue_wait, limit) = (self.settings.queue_wait, self.settings.limit);
         let (mut since, mut leased, mut accumulated_gate_ms) = (Instant::now(), None, 0i64);
-        let (mut deadline, mut failures, mut last_fault) = (since + queue_wait + limit, 0u32, None);
+        let (mut deadline, mut failures, mut last_fault) = (
+            super::deadline_after(since, queue_wait.saturating_add(limit)),
+            0u32,
+            None,
+        );
         loop {
             if stopped() {
                 Self::abandon(store, job_id);
@@ -4957,7 +4975,7 @@ impl Primary {
                     since = Instant::now();
                     if leased.map(|(e, _)| e) != Some(epoch) {
                         leased = Some((epoch, since));
-                        deadline = since + limit;
+                        deadline = super::deadline_after(since, limit);
                     }
                     std::thread::sleep(self.settings.every);
                 }
@@ -4985,7 +5003,7 @@ impl Primary {
                         (accumulated_gate_ms, leased, last_fault) =
                             (next_acc, None, Some((why, log)));
                         since = Instant::now();
-                        deadline = since + queue_wait + limit;
+                        deadline = super::deadline_after(since, queue_wait.saturating_add(limit));
                     }
                 },
                 Look::Ended(state) => {
@@ -5103,11 +5121,21 @@ impl Primary {
                     attempt_ms,
                 };
             }
-        } else if self
-            .settle_and_reclaim(ctx, row, judged, Some(node))
-            .is_none()
-        {
-            return Settled::Stopped;
+        } else {
+            let Some(settled) = self.settle_and_reclaim(ctx, row, judged, Some(node)) else {
+                return Settled::Stopped;
+            };
+            if let Some(refusal) = settlement_refusal(&settled) {
+                eprintln!(
+                    "integrate: {}: node {node}'s verdict on {job_id} not believed: {refusal}",
+                    ctx.whose
+                );
+                return Settled::Local {
+                    why: format!("node {node}'s verdict on {job_id} not believed: {refusal}"),
+                    log: redacted_log_tail(&stored.log),
+                    attempt_ms,
+                };
+            }
         }
         let word = if verdict.accepted {
             "accepted"
@@ -5177,6 +5205,17 @@ impl Primary {
             Err(e) => eprintln!("integrate: {}'s node gate {job_id}: {e}", ctx.whose),
         }
         let log = redacted_log_tail(&stored.log);
+        if let Some(refusal) = settlement_refusal(settled) {
+            eprintln!(
+                "integrate: {}: node {node} on {job_id} not believed: {refusal}",
+                ctx.whose
+            );
+            return Settled::Local {
+                why: format!("node {node} on {job_id} not believed: {refusal}"),
+                log,
+                attempt_ms,
+            };
+        }
         let why = format!(
             "node {node} gave no verdict to believe on {job_id}: {} ({})",
             judged.evidence, judged.reason
@@ -5769,11 +5808,15 @@ fn decode_chunked_body(mut raw: &[u8]) -> Result<Vec<u8>, String> {
         if len == 0 {
             return Ok(out);
         }
-        if raw.len() < len + 2 {
+        let need = len.checked_add(2).ok_or("bad chunk len")?;
+        if need > raw.len() {
             return Err("truncated chunk".to_string());
         }
+        if &raw[len..need] != b"\r\n" {
+            return Err("bad chunk".to_string());
+        }
         out.extend_from_slice(&raw[..len]);
-        raw = &raw[len + 2..];
+        raw = &raw[need..];
     }
     Err("unterminated chunked body".to_string())
 }

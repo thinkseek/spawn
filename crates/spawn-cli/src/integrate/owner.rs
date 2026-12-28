@@ -2,6 +2,7 @@
 //! owner landings, withdrawal, and candidate `web/node_modules` safety checks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -627,8 +628,27 @@ fn candidate_scenarios(
             String::from_utf8_lossy(&untar.stderr).trim()
         ));
     }
-    let copy = tree.join(inside);
-    std::fs::write(copy.join("protected"), "")
+    let root = std::fs::canonicalize(&tree).map_err(|e| format!("{}: {e}", tree.display()))?;
+    let copy = std::fs::canonicalize(tree.join(inside))
+        .map_err(|e| format!("{}: {e}", tree.join(inside).display()))?;
+    if !copy.starts_with(&root) {
+        return Err(format!(
+            "{} is outside the candidate's tree",
+            copy.display()
+        ));
+    }
+    let protected = copy.join("protected");
+    if let Ok(meta) = std::fs::symlink_metadata(&protected)
+        && !meta.is_file()
+    {
+        return Err(format!("{} is not a regular file", protected.display()));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(&protected)
         .map_err(|e| format!("empty the copy's protected list: {e}"))?;
     Ok(copy)
 }
@@ -895,7 +915,7 @@ fn scalar_starts(body: &str) -> Vec<usize> {
     for at in 0..bytes.len() {
         let next = match bytes[at] {
             b'{' | b'[' => at + 1,
-            b':' | b',' | b'-' if bytes.get(at + 1) == Some(&b' ') => {
+            b':' | b',' | b'-' if matches!(bytes.get(at + 1), Some(b' ' | b'\t')) => {
                 if bytes[at] == b'-' && at != 0 {
                     continue;
                 }
@@ -904,7 +924,7 @@ fn scalar_starts(body: &str) -> Vec<usize> {
             _ => continue,
         };
         let mut start = next;
-        while bytes.get(start) == Some(&b' ') {
+        while matches!(bytes.get(start), Some(b' ' | b'\t')) {
             start += 1;
         }
         if start < bytes.len() {
@@ -969,7 +989,7 @@ fn scheme_at(body: &str) -> Option<String> {
         return None;
     }
     let key = unquoted
-        .trim_start_matches("- ")
+        .trim_start_matches(['-', ' ', '\t'])
         .split_once(':')
         .map(|(k, _)| k.trim())
         .filter(|k| plain(k) && !k.contains(['@', '/', '.']));
@@ -1426,32 +1446,55 @@ impl super::Judge {
             Ok(Some(why)) => return Judged::Ended(why),
             Err(error) => return Judged::NoVerdict(error),
         }
-        if let Err(error) = super::upstream::push_owner_to_graft(
+        let graft_pushed = match super::upstream::push_owner_to_graft(
             &mirror_path,
             source,
             ctx.branch,
             ctx.main,
             ctx.candidate,
         ) {
-            return Judged::Again(format!("push owner landing to graft for {source}: {error}"));
-        }
-        let pushed = push_lease(&mirror_path, source, ctx.branch, ctx.main, ctx.candidate);
+            Ok(pushed) => pushed,
+            Err(error) => {
+                return Judged::Again(format!("push owner landing to graft for {source}: {error}"));
+            }
+        };
+        let lease = push_lease(&mirror_path, source, ctx.branch, ctx.main, ctx.candidate);
         let now = match source_head(source) {
             Ok((_, now)) => now,
-            Err(error) => return Judged::NoVerdict(error),
+            Err(error) => return land_abort(store, ctx, graft_pushed, error, false),
         };
         if now != ctx.candidate {
-            return Judged::Again(format!(
-                "main of {source} moved to {now} under the owner's landing: {}",
-                pushed.err().unwrap_or_default()
-            ));
+            return land_abort(
+                store,
+                ctx,
+                graft_pushed,
+                format!(
+                    "main of {source} moved to {now} under the owner's landing: {}",
+                    lease.err().unwrap_or_default()
+                ),
+                true,
+            );
         }
-        let _ = git_in(
+        if let Err(error) = git_in(
             &mirror_path,
             &["update-ref", "refs/heads/main", ctx.candidate],
-        );
+        ) {
+            return land_abort(
+                store,
+                ctx,
+                graft_pushed,
+                format!("update the mirror's main to {}: {error}", ctx.candidate),
+                false,
+            );
+        }
         if let Err(error) = moved_with(store, ctx.request, ctx.main, ctx.candidate, extra) {
-            return Judged::Again(format!("record the move: {error}"));
+            return land_abort(
+                store,
+                ctx,
+                graft_pushed,
+                format!("record the move: {error}"),
+                true,
+            );
         }
         if let Ok(mut landed) = self.landed.lock() {
             landed.push(super::warm::Want {
@@ -1486,6 +1529,54 @@ fn refuse_owner(store: &PostgresStore, request: &Request, reason: String, extra:
     match refused_with(store, request, reason.clone(), extra) {
         Ok(_) => Judged::Refused(reason),
         Err(error) => Judged::NoVerdict(format!("record its refusal ({reason}): {error}")),
+    }
+}
+
+fn land_abort(
+    store: &PostgresStore,
+    ctx: &OwnerCandidate<'_>,
+    graft_pushed: bool,
+    error: String,
+    again: bool,
+) -> Judged {
+    let verdict = |why: String| {
+        if again {
+            Judged::Again(why)
+        } else {
+            Judged::NoVerdict(why)
+        }
+    };
+    if !graft_pushed {
+        return verdict(error);
+    }
+    match super::upstream::rollback_owner_to_graft(
+        ctx.request.source.as_str(),
+        ctx.branch,
+        ctx.candidate,
+        ctx.main,
+    ) {
+        Ok(true) => verdict(format!(
+            "{error} (rolled back the remote Graft branch to {})",
+            ctx.main
+        )),
+        Ok(false) => refuse_owner(
+            store,
+            ctx.request,
+            format!(
+                "{error}; the owner landing reached Graft but remote rollback to {} did not run",
+                ctx.main
+            ),
+            &json!({}),
+        ),
+        Err(rb) => refuse_owner(
+            store,
+            ctx.request,
+            format!(
+                "{error}; the owner landing reached Graft at {} and remote rollback to {} failed: {rb}",
+                ctx.candidate, ctx.main
+            ),
+            &json!({}),
+        ),
     }
 }
 
