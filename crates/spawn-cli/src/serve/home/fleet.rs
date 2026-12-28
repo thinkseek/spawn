@@ -1340,7 +1340,7 @@ fn home_remote(row: &Value) -> Option<HomeRemote> {
     })
 }
 
-fn guardian_pane_node(pane: &spawn_core::tui::DiscoveredTerminal) -> String {
+fn guardian_pane_node(pane: &spawn_core::tui::DiscoveredTerminal) -> Option<String> {
     pane.machine
         .as_deref()
         .filter(|s| !s.is_empty())
@@ -1351,13 +1351,7 @@ fn guardian_pane_node(pane: &spawn_core::tui::DiscoveredTerminal) -> String {
                 .map(String::as_str)
                 .filter(|s| !s.is_empty())
         })
-        .or_else(|| {
-            pane.labels
-                .get("spawn_agent_id")
-                .and_then(|a| a.strip_prefix("agent_guardian_"))
-        })
-        .unwrap_or("orb")
-        .to_string()
+        .map(str::to_string)
 }
 
 fn pane_local(pane: &spawn_core::tui::DiscoveredTerminal) -> &str {
@@ -1791,9 +1785,9 @@ impl<'a> LiveTerminalIndex<'a> {
             if let Some(aid) = t.labels.get("spawn_agent_id").map(String::as_str) {
                 idx.agent.entry(aid).or_insert(t);
             }
-            idx.node_local
-                .entry((guardian_pane_node(t), local))
-                .or_insert(t);
+            if let Some(node) = guardian_pane_node(t) {
+                idx.node_local.entry((node, local)).or_insert(t);
+            }
         }
         idx
     }
@@ -1867,7 +1861,9 @@ pub(in crate::serve) fn project_node_guardians(
         {
             continue;
         }
-        let node = guardian_pane_node(t);
+        let Some(node) = guardian_pane_node(t) else {
+            continue;
+        };
         let replace = guardian_panes.get(&node).is_none_or(|prev| {
             prev.labels.get("spawn.control").map(String::as_str) == Some("observe_only")
                 && t.labels.get("spawn.control").map(String::as_str) != Some("observe_only")
