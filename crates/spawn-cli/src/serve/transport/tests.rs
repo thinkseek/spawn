@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use tiny_http::Response;
 
 use super::{
-    Ask, BoundServer, BridgeHandle, BridgeLink, Client, ClientDirection, ClientFraming, Closing,
-    Connection, Door, FrameError, Gate, HeaderBodyMode, MAX_ABORT_DEADLINES,
+    Ask, BoundServer, BridgeHandle, BridgeLink, Client, ClientDirection, ClientFraming, Clocks,
+    Closing, Connection, Door, FrameError, Gate, HeaderBodyMode, MAX_ABORT_DEADLINES,
     MAX_RELAY_CONTENT_LENGTH, MAX_RELAY_HEADER_BYTES, NEXT_ABORT_TOKEN, Open, PeerTable, Pending,
-    Relay, RequestLineInfo, RequestLineProtocol, SCRATCH, SentinelFilter, StreamDeadline,
+    Relay, RequestLineInfo, RequestLineProtocol, SCRATCH, SentinelFilter, Step, StreamDeadline,
     TransportAbort, UpgradeGrantFilter, UpgradeRefused, closing_deadline_passed,
     mint_close_sentinel, parse_header_routing, tiny_http_connection_closes,
 };
@@ -85,6 +85,8 @@ fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStre
         down,
         client_dir: ClientDirection::Open,
         deadline,
+        request_read_deadline: None,
+        request_read_timeout: super::REQUEST_READ_TIMEOUT,
         abort_deadlines: Vec::new(),
         framing: ClientFraming::Passthrough,
         bridge_used: false,
@@ -408,30 +410,6 @@ fn framing_state_machine_and_request_line_contract_matrix() {
         Err(FrameError::ContentTooLarge { is_head: false })
     ));
 
-    let chunked = b"POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
-    let (mut f, mut out) = (ClientFraming::new(), Vec::new());
-    for c in chunked.chunks(7) {
-        f.feed(c, &mut out).unwrap();
-    }
-    assert_eq!(out, chunked);
-
-    for (line, is_head, is_10, rejected) in [
-        (&b"GET / HTTP/1.1"[..], false, false, false),
-        (b"HEAD /x HTTP/1.1", true, false, false),
-        (b"\tHEAD /x HTTP/1.0", true, true, false),
-        (b"GET / HTTP/1.9", false, false, true),
-        (b"GET /", false, false, true),
-    ] {
-        let info = RequestLineInfo::parse(line);
-        assert_eq!(
-            (
-                info.is_head,
-                info.protocol == RequestLineProtocol::Http10,
-                info.protocol == RequestLineProtocol::Rejected,
-            ),
-            (is_head, is_10, rejected)
-        );
-    }
     for (is_10, hdr, expected) in [
         (false, None, false),
         (false, Some(&b"close"[..]), true),
@@ -447,6 +425,82 @@ fn framing_state_machine_and_request_line_contract_matrix() {
         (routed.body, routed.connection_close),
         (HeaderBodyMode::Upgrade, true)
     );
+}
+
+#[test]
+fn chunked_dechunking_and_request_line_version_contract() {
+    let chunked = b"POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    let (mut f, mut out) = (ClientFraming::new(), Vec::new());
+    for c in chunked.chunks(7) {
+        f.feed(c, &mut out).unwrap();
+    }
+    assert_eq!(
+        out,
+        b"POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloGET /b HTTP/1.1\r\nHost: x\r\n\r\n"
+    );
+
+    for (line, is_head, is_10, protocol) in [
+        (
+            &b"GET / HTTP/1.1"[..],
+            false,
+            false,
+            RequestLineProtocol::OtherSupported,
+        ),
+        (
+            b"HEAD /x HTTP/1.1",
+            true,
+            false,
+            RequestLineProtocol::OtherSupported,
+        ),
+        (
+            b"\tHEAD /x HTTP/1.0",
+            true,
+            true,
+            RequestLineProtocol::Http10,
+        ),
+        (
+            b"GET / HTTP/1.9",
+            false,
+            false,
+            RequestLineProtocol::VersionUnsupported,
+        ),
+        (
+            b"GET / HTTP/2.0",
+            false,
+            false,
+            RequestLineProtocol::VersionUnsupported,
+        ),
+        (
+            b"GET / HTTP/3.0",
+            false,
+            false,
+            RequestLineProtocol::VersionUnsupported,
+        ),
+        (b"GET /", false, false, RequestLineProtocol::Rejected),
+    ] {
+        let info = RequestLineInfo::parse(line);
+        assert_eq!(
+            (
+                info.is_head,
+                info.protocol == RequestLineProtocol::Http10,
+                info.protocol,
+            ),
+            (is_head, is_10, protocol)
+        );
+    }
+    for version in [b"HTTP/2.0".as_slice(), b"HTTP/3.0", b"HTTP/1.9"] {
+        let mut wire = b"GET / ".to_vec();
+        wire.extend_from_slice(version);
+        wire.extend_from_slice(b"\r\nHost: x");
+        assert!(matches!(
+            parse_header_routing(&wire),
+            Err(FrameError::VersionNotSupported)
+        ));
+    }
+    assert!(matches!(
+        parse_header_routing(b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip"),
+        Err(FrameError::BadRequest)
+    ));
 }
 
 #[test]
@@ -466,14 +520,25 @@ fn framing_real_socket_refusals_leave_door_healthy() {
                 .to_vec(),
             "HTTP/1.1 400",
         ),
+        (
+            b"GET / HTTP/2.0\r\nHost: x\r\n\r\n".to_vec(),
+            "HTTP/1.1 505",
+        ),
         (vec![b'X'; MAX_RELAY_HEADER_BYTES + 64], "HTTP/1.1 431"),
     ] {
         let mut c = connect(&server);
         let _ = c.write_all(&wire);
-        let (resp, _) = read_out(&mut c);
+        let (resp, clean) = read_out(&mut c);
         let text = String::from_utf8_lossy(&resp);
-        assert!(text.starts_with(expected_prefix), "got: {text:?}");
+        assert!(clean && text.starts_with(expected_prefix), "got: {text:?}");
     }
+    assert!(
+        server
+            .recv_timeout(Duration::from_millis(50))
+            .unwrap()
+            .is_none(),
+        "rejected HTTP/2.0 request must never reach tiny_http"
+    );
 
     let mut ok_cli = connect(&server);
     ok_cli
@@ -501,4 +566,181 @@ fn framing_real_socket_refusals_leave_door_healthy() {
     relay.expire(Instant::now());
     let (seen, _) = read_out(&mut page);
     assert!(seen.is_empty());
+}
+
+#[test]
+fn chunked_request_cannot_smuggle_second_request() {
+    let server = door();
+    let mut client = connect(&server);
+    let filler = b"012345678901234567890123456789";
+    assert_eq!(filler.len(), 0x1e);
+    let mut wire = b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    wire.extend_from_slice(b"1e;GET /index.html HTTP/1.1\r\n");
+    wire.extend_from_slice(filler);
+    wire.extend_from_slice(b"\r\n0\r\n\r\n");
+    let mut sent = 0;
+    while sent < wire.len() {
+        match client.write(&wire[sent..]) {
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("write: {e}"),
+        }
+    }
+    let mut request = server.recv().unwrap();
+    assert_eq!(request.url(), "/");
+    assert_eq!(request.method().as_str(), "GET");
+    let mut body = Vec::new();
+    request.as_reader().read_to_end(&mut body).unwrap();
+    assert_eq!(body, filler.as_slice());
+    request.respond(Response::from_string("only-one")).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match client.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => response.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("read: {e}"),
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    assert!(
+        text.starts_with("HTTP/1.1 200") && text.ends_with("only-one"),
+        "got: {text:?}"
+    );
+    assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "got: {text:?}");
+    assert!(
+        !text.contains("/index.html"),
+        "smuggled path leaked: {text:?}"
+    );
+    assert!(
+        server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none(),
+        "smuggled second request reached tiny_http"
+    );
+}
+
+#[test]
+fn chunked_oversized_or_malformed_body_is_rejected_locally() {
+    let server = door();
+    for (wire, expected_prefix) in [
+        (
+            format!(
+                "POST /big HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\nx",
+                MAX_RELAY_CONTENT_LENGTH + 1
+            )
+            .into_bytes(),
+            "HTTP/1.1 413",
+        ),
+        (
+            b"POST /bad HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n".to_vec(),
+            "HTTP/1.1 400",
+        ),
+    ] {
+        let mut c = connect(&server);
+        let _ = c.write_all(&wire);
+        let (resp, _) = read_out(&mut c);
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with(expected_prefix), "got: {text:?}");
+    }
+    assert!(
+        server
+            .recv_timeout(Duration::from_millis(50))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn request_read_deadline_arms_for_partial_requests_and_closes_both_sockets() {
+    let base = Instant::now();
+    let mut scratch = vec![0u8; SCRATCH];
+    let mut clock = || Clocks {
+        monotonic: base,
+        wall_ms: None,
+    };
+
+    let (mut partial, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    partial.framing = ClientFraming::new();
+    partial.request_read_timeout = Duration::from_millis(50);
+    page.write_all(b"GET / HTTP/1.1\r\nHost:").unwrap();
+    assert!(matches!(
+        partial.turn(true, false, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert!(matches!(
+        partial.framing,
+        ClientFraming::Headers { ref buf } if !buf.is_empty()
+    ));
+    assert_eq!(
+        partial.request_read_deadline,
+        Some(base + Duration::from_millis(50))
+    );
+
+    for (wire, expected_deadline) in [
+        (&b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"[..], None),
+        (
+            &b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
+            None,
+        ),
+    ] {
+        let (mut open, mut peer, _backend) = relayed(StreamDeadline::Unbounded, b"");
+        open.framing = ClientFraming::new();
+        open.request_read_timeout = Duration::from_millis(50);
+        peer.write_all(wire).unwrap();
+        assert!(matches!(
+            open.turn(true, false, &mut scratch, &mut clock),
+            Step::Keep
+        ));
+        assert_eq!(open.request_read_deadline, expected_deadline);
+    }
+
+    let (mut open, mut page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    open.framing = ClientFraming::new();
+    open.request_read_timeout = Duration::from_millis(50);
+    let gate = Arc::clone(&open.gate);
+    page.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n")
+        .unwrap();
+    assert!(matches!(
+        open.turn(true, false, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert!(matches!(
+        open.framing,
+        ClientFraming::FixedBody { remaining: 100 }
+    ));
+    let deadline = open
+        .request_read_deadline
+        .expect("body read deadline armed");
+    assert_eq!(deadline, base + Duration::from_millis(50));
+    let mut relay = relay_of(open);
+    relay.expire(base + Duration::from_millis(49));
+    assert!(relay.connections.contains_key(&0));
+    relay.expire(base + Duration::from_millis(51));
+    assert!(!relay.connections.contains_key(&0));
+    assert!(gate.severed());
+    assert!(relay.peers.clients.lock().unwrap().is_empty());
+    page.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut buf = [0u8; 16];
+    assert!(matches!(page.read(&mut buf), Ok(0) | Err(_)));
+    backend
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut drained = Vec::new();
+    loop {
+        match backend.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => drained.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    assert!(drained.starts_with(b"GET /slow HTTP/1.1\r\n"));
 }

@@ -43,6 +43,7 @@ const MAX_WIRE_PAYLOAD: usize = 16 << 20;
 const MAX_PAINT_BYTES: usize = 2 << 20;
 const MAX_HELLO_LINE_BYTES: usize = 64 * 1024;
 const OUTBOUND_COMPACT_THRESHOLD: usize = 4096;
+const MAX_ATTACH_OUTBOUND_QUEUE: usize = 1024 * 1024;
 const ATTACH_ERROR_TEXT_MAX_CHARS: usize = 256;
 const ATTACH_ERROR_KIND_MAX_CHARS: usize = 64;
 
@@ -1221,36 +1222,39 @@ impl HerdrAttachStream {
     }
 
     /// Queue a CREDIT frame granting `bytes` more bytes of terminal output. Zero is a no-op.
-    pub fn queue_credit(&mut self, bytes: u32) {
+    pub fn queue_credit(&mut self, bytes: u32) -> Result<(), GlobalHerdrError> {
         if bytes != 0 {
-            self.queue_frame(WIRE_CREDIT, &bytes.to_le_bytes());
+            self.queue_frame(WIRE_CREDIT, &bytes.to_le_bytes())?;
         }
+        Ok(())
     }
 
     /// Queue a CLOSE frame detaching this observer. Idempotent.
-    pub fn queue_close(&mut self) {
+    pub fn queue_close(&mut self) -> Result<(), GlobalHerdrError> {
         if self.close_state != HerdrCloseState::CloseQueued {
+            self.queue_frame(WIRE_CLOSE, &[])?;
             self.close_state = HerdrCloseState::CloseQueued;
-            self.queue_frame(WIRE_CLOSE, &[]);
         }
+        Ok(())
     }
 
     /// Queue raw browser stdin bytes as `WIRE_DATA` (no-op on passive observe streams).
-    pub fn queue_input(&mut self, data: &[u8]) {
+    pub fn queue_input(&mut self, data: &[u8]) -> Result<(), GlobalHerdrError> {
         if self.mode == HerdrAttachMode::Interactive && !data.is_empty() {
-            self.queue_frame(WIRE_DATA, data);
+            self.queue_frame(WIRE_DATA, data)?;
         }
+        Ok(())
     }
 
     /// Queue a PTY grid resize as `WIRE_RESIZE` (no-op on passive observe streams).
-    pub fn queue_resize(&mut self, cols: u16, rows: u16) {
+    pub fn queue_resize(&mut self, cols: u16, rows: u16) -> Result<(), GlobalHerdrError> {
         if self.mode != HerdrAttachMode::Interactive {
-            return;
+            return Ok(());
         }
         let mut payload = [0_u8; 4];
         payload[0..2].copy_from_slice(&cols.to_le_bytes());
         payload[2..4].copy_from_slice(&rows.to_le_bytes());
-        self.queue_frame(WIRE_RESIZE, &payload);
+        self.queue_frame(WIRE_RESIZE, &payload)
     }
 
     /// Whether encoded outbound frames are still waiting to be written.
@@ -1325,12 +1329,22 @@ impl HerdrAttachStream {
         }
     }
 
-    fn queue_frame(&mut self, kind: u8, payload: &[u8]) {
+    fn queue_frame(&mut self, kind: u8, payload: &[u8]) -> Result<(), GlobalHerdrError> {
         self.compact_outbound();
-        let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(payload.len()).map_err(|_| {
+            GlobalHerdrError::internal("herdr attach outbound payload exceeds u32 length")
+        })?;
+        let pending = self.outbound.len().saturating_sub(self.out_sent);
+        let frame_len = WIRE_HEADER_LEN.saturating_add(payload.len());
+        if pending.saturating_add(frame_len) > MAX_ATTACH_OUTBOUND_QUEUE {
+            return Err(GlobalHerdrError::internal(format!(
+                "herdr attach outbound queue exceeded {MAX_ATTACH_OUTBOUND_QUEUE} bytes"
+            )));
+        }
         self.outbound
             .extend_from_slice(&encode_wire_header(self.channel, kind, len));
         self.outbound.extend_from_slice(payload);
+        Ok(())
     }
 
     fn decode_buffered(&mut self) -> Result<Option<HerdrAttachFrame>, GlobalHerdrError> {
