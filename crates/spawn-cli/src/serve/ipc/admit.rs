@@ -1,22 +1,36 @@
 //! Request admission and graceful drain wait for the `--ipc` core.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+pub(super) const MAX_IPC_CONNECTIONS: usize = 128;
 
 #[derive(Default)]
 pub(super) struct Admissions {
     answering: Mutex<usize>,
     idle: Condvar,
+    connections: AtomicUsize,
 }
 
 pub(super) struct Answering(Arc<Admissions>);
+pub(super) struct ConnectionLease(Arc<Admissions>);
 
 impl Admissions {
     fn count(&self) -> MutexGuard<'_, usize> {
         self.answering
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn connect(admissions: &Arc<Self>) -> Option<ConnectionLease> {
+        let previous = admissions.connections.fetch_add(1, Ordering::AcqRel);
+        if previous >= MAX_IPC_CONNECTIONS {
+            admissions.connections.fetch_sub(1, Ordering::AcqRel);
+            None
+        } else {
+            Some(ConnectionLease(Arc::clone(admissions)))
+        }
     }
 
     pub(super) fn owe(admissions: &Arc<Self>) -> Answering {
@@ -48,6 +62,12 @@ impl Admissions {
                 .0;
         }
         true
+    }
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

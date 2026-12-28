@@ -169,7 +169,8 @@ fn read_crlf_line(
     max_len: usize,
 ) -> std::io::Result<Option<String>> {
     let mut raw = Vec::new();
-    if reader.read_until(b'\n', &mut raw)? == 0 {
+    let cap = u64::try_from(max_len.saturating_add(1)).unwrap_or(u64::MAX);
+    if (&mut *reader).take(cap).read_until(b'\n', &mut raw)? == 0 {
         return Ok(None);
     }
     if raw.len() > max_len {

@@ -42,6 +42,10 @@ const CLOSE_SENTINEL_PREFIX: &[u8] = b"\x00spawn-close:";
 const CLOSE_SENTINEL_LEN: usize = CLOSE_SENTINEL_PREFIX.len() + GRANT_NONCE_LEN;
 const MAX_UPGRADE_TAIL: usize = 128 * 1024;
 const CONTENT_TOO_LARGE_BODY: &[u8] = b"{\"error\":\"request content length too large\"}";
+const DOWNSTREAM_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(65);
+const MAX_RELAY_CONNECTIONS: usize = 1024;
+const MAX_RELAY_PER_PEER: usize = 128;
 
 static NEXT_ABORT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -762,6 +766,10 @@ impl Pending {
     }
 }
 
+fn admit_within_caps(total: usize, same_peer: usize) -> bool {
+    total < MAX_RELAY_CONNECTIONS && same_peer < MAX_RELAY_PER_PEER
+}
+
 fn send(mut to: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
     match to.write(bytes) {
         Ok(sent) => Ok(sent),
@@ -1357,6 +1365,12 @@ enum BridgeLink {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseState {
+    Pending,
+    Received,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientDirection {
     Open,
     Ended,
@@ -1380,6 +1394,9 @@ struct Open {
     bridge_used: bool,
     pending_reject: Option<Vec<u8>>,
     bridge_will_close: bool,
+    down_stall_deadline: Option<Instant>,
+    response_state: ResponseState,
+    idle_deadline: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -1445,8 +1462,9 @@ impl Open {
     fn awaiting_request_bytes(&self) -> bool {
         match &self.framing {
             ClientFraming::Headers { buf } => !buf.is_empty(),
-            ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true,
-            ClientFraming::Passthrough => false,
+            ClientFraming::FixedBody { .. }
+            | ClientFraming::Chunked(_)
+            | ClientFraming::Passthrough => true,
         }
     }
 
@@ -1474,13 +1492,124 @@ impl Open {
             StreamWindow::Expired => (!self.down.is_empty()).then_some(clocks.monotonic),
         };
         let read = self.request_read_deadline;
-        let earliest = match (stream, self.earliest_abort_at()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        match (earliest, read) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let quiet = [self.down_stall_deadline, self.idle_deadline]
+            .into_iter()
+            .flatten()
+            .min();
+        [stream, self.earliest_abort_at(), quiet, read]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn flush_down(&mut self, clock: &mut dyn FnMut() -> Clocks) -> Result<(), Step> {
+        if self.down.is_empty() {
+            return Ok(());
+        }
+        let now = clock().monotonic;
+        if self.expired(clock()) || self.down_stall_deadline.is_some_and(|at| now >= at) {
+            return Err(Step::ClientGone);
+        }
+        let pending = self.down.pending();
+        if self.down.flush(&self.client).is_err() {
+            return Err(Step::ClientGone);
+        }
+        if self.down.is_empty() {
+            self.down_stall_deadline = None;
+        } else if self.down.pending() < pending || self.down_stall_deadline.is_none() {
+            self.down_stall_deadline = Some(now + DOWNSTREAM_STALL_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    fn pump_bridge_down(
+        &mut self,
+        scratch: &mut [u8],
+        clock: &mut dyn FnMut() -> Clocks,
+    ) -> Result<(), Step> {
+        match self.bridge.stream().read(scratch) {
+            Ok(0) => Err(Step::BackendEnded),
+            Ok(_) if self.expired(clock()) => Err(Step::ClientGone),
+            Ok(read) => {
+                self.response_state = ResponseState::Received;
+                self.idle_deadline = None;
+                match send(&self.client, &scratch[..read]) {
+                    Ok(sent) => {
+                        self.down.keep(&scratch[sent..read]);
+                        self.down_stall_deadline = if self.down.is_empty() {
+                            None
+                        } else {
+                            Some(clock().monotonic + DOWNSTREAM_STALL_TIMEOUT)
+                        };
+                        Ok(())
+                    }
+                    Err(_) => Err(Step::ClientGone),
+                }
+            }
+            Err(e) if not_now(&e) => Ok(()),
+            Err(_) => Err(Step::BackendBroken),
+        }
+    }
+
+    fn read_client_input(
+        &mut self,
+        scratch: &mut [u8],
+        clock: &mut dyn FnMut() -> Clocks,
+    ) -> Result<(), Step> {
+        match (&self.client).read(scratch) {
+            Ok(0) => self.client_dir = ClientDirection::Ended,
+            Ok(read) => {
+                if matches!(&self.framing, ClientFraming::Headers { buf } if buf.is_empty()) {
+                    self.response_state = ResponseState::Pending;
+                    self.idle_deadline = None;
+                }
+                let mut framed = Vec::with_capacity(read);
+                let frame_result = self.framing.feed_tracked(
+                    &scratch[..read],
+                    &mut framed,
+                    &mut self.bridge_will_close,
+                );
+                if !framed.is_empty() {
+                    self.bridge_used = true;
+                    match send(self.bridge.stream(), &framed) {
+                        Ok(sent) => self.up.keep(&framed[sent..]),
+                        Err(_) => return Err(Step::BackendBroken),
+                    }
+                }
+                if let Err(error) = frame_result {
+                    let raw = error.raw_response();
+                    let headers_never_forwarded = matches!(
+                        self.framing,
+                        ClientFraming::Headers { .. } | ClientFraming::Chunked(_)
+                    );
+                    if headers_never_forwarded && !self.bridge_used {
+                        return Err(Step::RefuseNow(raw));
+                    }
+                    self.client_dir = ClientDirection::Ended;
+                    if headers_never_forwarded && !self.bridge_will_close {
+                        self.pending_reject = Some(raw);
+                    }
+                } else {
+                    self.update_request_read_deadline(clock().monotonic);
+                }
+            }
+            Err(e) if not_now(&e) => {}
+            Err(_) => return Err(Step::ClientGone),
+        }
+        Ok(())
+    }
+
+    fn arm_idle_deadline(&mut self, clock: &mut dyn FnMut() -> Clocks) {
+        if self.down.is_empty()
+            && self.up.is_empty()
+            && self.response_state == ResponseState::Received
+            && matches!(&self.framing, ClientFraming::Headers { buf } if buf.is_empty())
+        {
+            if self.idle_deadline.is_none() {
+                self.idle_deadline = Some(clock().monotonic + IDLE_KEEPALIVE_TIMEOUT);
+            }
+        } else {
+            self.idle_deadline = None;
         }
     }
 
@@ -1507,63 +1636,24 @@ impl Open {
         {
             return Step::ClientGone;
         }
-        if !self.down.is_empty()
-            && (self.expired(clock()) || self.down.flush(&self.client).is_err())
-        {
-            return Step::ClientGone;
+        if let Err(step) = self.flush_down(clock) {
+            return step;
         }
-        if self.down.is_empty() && bridge_ready {
-            match self.bridge.stream().read(scratch) {
-                Ok(0) => return Step::BackendEnded,
-                Ok(_) if self.expired(clock()) => return Step::ClientGone,
-                Ok(read) => match send(&self.client, &scratch[..read]) {
-                    Ok(sent) => self.down.keep(&scratch[sent..read]),
-                    Err(_) => return Step::ClientGone,
-                },
-                Err(e) if not_now(&e) => {}
-                Err(_) => return Step::BackendBroken,
-            }
+        if self.down.is_empty()
+            && bridge_ready
+            && let Err(step) = self.pump_bridge_down(scratch, clock)
+        {
+            return step;
         }
         if !self.up.is_empty() && self.up.flush(self.bridge.stream()).is_err() {
             return Step::BackendBroken;
         }
-        if self.up.is_empty() && self.client_dir == ClientDirection::Open && client_ready {
-            match (&self.client).read(scratch) {
-                Ok(0) => self.client_dir = ClientDirection::Ended,
-                Ok(read) => {
-                    let mut framed = Vec::with_capacity(read);
-                    let frame_result = self.framing.feed_tracked(
-                        &scratch[..read],
-                        &mut framed,
-                        &mut self.bridge_will_close,
-                    );
-                    if !framed.is_empty() {
-                        self.bridge_used = true;
-                        match send(self.bridge.stream(), &framed) {
-                            Ok(sent) => self.up.keep(&framed[sent..]),
-                            Err(_) => return Step::BackendBroken,
-                        }
-                    }
-                    if let Err(error) = frame_result {
-                        let raw = error.raw_response();
-                        let headers_never_forwarded = matches!(
-                            self.framing,
-                            ClientFraming::Headers { .. } | ClientFraming::Chunked(_)
-                        );
-                        if headers_never_forwarded && !self.bridge_used {
-                            return Step::RefuseNow(raw);
-                        }
-                        self.client_dir = ClientDirection::Ended;
-                        if headers_never_forwarded && !self.bridge_will_close {
-                            self.pending_reject = Some(raw);
-                        }
-                    } else {
-                        self.update_request_read_deadline(clock().monotonic);
-                    }
-                }
-                Err(e) if not_now(&e) => {}
-                Err(_) => return Step::ClientGone,
-            }
+        if self.up.is_empty()
+            && self.client_dir == ClientDirection::Open
+            && client_ready
+            && let Err(step) = self.read_client_input(scratch, clock)
+        {
+            return step;
         }
         if self.client_dir == ClientDirection::Ended
             && self.up.is_empty()
@@ -1571,10 +1661,10 @@ impl Open {
         {
             self.client_dir = ClientDirection::BridgeNotified;
         }
+        self.arm_idle_deadline(clock);
         Step::Keep
     }
 }
-
 fn stream_deadline_wake(deadline: StreamDeadline, clocks: Clocks) -> Option<Instant> {
     match stream_window(deadline, clocks) {
         StreamWindow::Unbounded => None,
@@ -2109,6 +2199,16 @@ impl Relay {
     }
 
     fn admit(&mut self, client: TcpStream, peer: SocketAddr, now: Instant) -> io::Result<()> {
+        let same_peer = lock(&self.peers.clients)
+            .values()
+            .filter(|c| c.peer.ip() == peer.ip())
+            .count();
+        if !admit_within_caps(self.connections.len(), same_peer) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "relay connection cap reached",
+            ));
+        }
         client.set_nonblocking(true)?;
         let _ = client.set_nodelay(true);
         let source = self.sources.as_mut().map(Sources::draw).transpose()?;
@@ -2153,6 +2253,9 @@ impl Relay {
                 bridge_used: false,
                 pending_reject: None,
                 bridge_will_close: false,
+                down_stall_deadline: None,
+                response_state: ResponseState::Pending,
+                idle_deadline: None,
             }),
         );
         Ok(())
@@ -2604,13 +2707,15 @@ impl Relay {
     }
 
     fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> {
+        let mut open = up.open;
+        open.request_read_deadline = None;
         let Open {
             client,
             up: pending_up,
             bridge,
             key,
             ..
-        } = up.open;
+        } = open;
         let _ = bridge.stream().shutdown(Shutdown::Write);
         drop(bridge);
         self.peers.remove(&key);
@@ -2655,10 +2760,13 @@ impl Relay {
                 Connection::Open(o) => {
                     o.earliest_abort_at().is_some_and(|at| now >= at)
                         || o.request_read_expired(now)
+                        || o.down_stall_deadline.is_some_and(|at| now >= at)
+                        || o.idle_deadline.is_some_and(|at| now >= at)
                         || (!o.down.is_empty() && o.expired(Clocks::now()))
                 }
                 Connection::Upgrading(u) => {
                     u.open.earliest_abort_at().is_some_and(|at| now >= at)
+                        || u.open.request_read_expired(now)
                         || u.open.expired(Clocks::now())
                         || u.handshake_expired(now)
                 }

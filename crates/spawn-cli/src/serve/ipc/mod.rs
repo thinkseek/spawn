@@ -29,7 +29,7 @@ use spawn_host::systemd::{Notice, Notify};
 use spawn_postgres::PostgresStore;
 use zeroize::Zeroizing;
 
-use self::admit::{Admissions, Answering};
+use self::admit::{Admissions, Answering, ConnectionLease};
 use self::http::{ReadOutcome, read_request, write_json_error};
 use self::routes::handle_connection_request;
 use crate::serve::STATEMENT_TIMEOUT;
@@ -987,6 +987,10 @@ fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<At
                 return;
             }
         };
+        let Some(lease) = Admissions::connect(&state.admissions) else {
+            drop(stream);
+            continue;
+        };
         let owed = Admissions::owe(&state.admissions);
         if stream.set_nonblocking(false).is_err() {
             continue;
@@ -995,7 +999,10 @@ fn accept_loop(listener: &UnixListener, state: &Arc<IpcState>, shutdown: &Arc<At
         let conn_shutdown = Arc::clone(shutdown);
         let _ = std::thread::Builder::new()
             .name("ipc-conn".to_string())
-            .spawn(move || handle_client(stream, &state, &conn_shutdown, owed));
+            .spawn(move || {
+                let _lease: ConnectionLease = lease;
+                handle_client(stream, &state, &conn_shutdown, owed);
+            });
     }
 }
 

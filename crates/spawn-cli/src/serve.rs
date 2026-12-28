@@ -4707,6 +4707,12 @@ fn is_json(content_type: Option<&str>) -> bool {
 
 fn read_body(request: &mut Request) -> Result<Vec<u8>, (u16, String)> {
     use std::io::Read;
+    if request.body_length().is_none() && request_connection_upgrade(request) {
+        return Err((
+            400,
+            format!("{BAD_REQUEST}an upgrade request with a body must declare a Content-Length"),
+        ));
+    }
     let too_big = || {
         (
             413,

@@ -5485,6 +5485,7 @@
         "crates/spawn-cli/src/serve/attach_ticket_tests.rs",
         "crates/spawn-host/src/herdr_global.rs",
         "crates/spawn-node-gateway/src/terminal_bridge.rs",
+        "crates/spawn-node-gateway/src/terminal_bridge/audit44_tests.rs",
         "crates/spawn-node-gateway/src/terminal_bridge/runtime.rs",
         "crates/spawn-node-proto/src/terminal_bridge.rs",
         "web/src/agentAttach.ts",

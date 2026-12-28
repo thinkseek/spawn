@@ -32,6 +32,12 @@ impl Gateway {
     ) -> Flow {
         let Call { checked, now, rid } = *call;
         let cached_node_name = self.require_cached(checked)?;
+        let Some(expected_key_id) = self.raw_archive_key_id() else {
+            return Err(BAD);
+        };
+        if self.raw_sessions_s3().is_none() && self.raw_sessions_dir().is_none() {
+            return Err(BAD);
+        }
         let meta_line = checked.signed_body;
         let meta =
             RawSessionSegmentMeta::parse(meta_line).map_err(|e| Answer::Refuse(e.refusal()))?;
@@ -49,24 +55,17 @@ impl Gateway {
         if rest != meta.ciphertext_bytes {
             return Err(BAD);
         }
-        if let Some(expected_key_id) = self.raw_archive_key_id()
-            && meta.recipient_key_id != expected_key_id
-        {
+        if meta.recipient_key_id != expected_key_id {
             return Err(BAD);
         }
-        let node_segment = sanitize_key_component(
+        let object_key = raw_segment_object_key(
             cached_node_name
                 .as_deref()
                 .unwrap_or(&checked.envelope.node_id[..16]),
-        );
-        let object_key = format!(
-            "raw-sessions/v1/{node_segment}/{}/{}/{}.srw1",
-            meta.source_kind.as_str(),
-            &meta.ciphertext_sha256[..2],
-            meta.ciphertext_sha256,
+            &meta,
         );
 
-        let root = self.raw_sessions_dir();
+        let root = self.raw_sessions_tmp_root();
         let tmp_dir = root.join(".tmp");
         fs::create_dir_all(&tmp_dir).map_err(|err| {
             eprintln!("spawn-node-gateway: raw-sessions tmp dir: {err}");
@@ -88,19 +87,21 @@ impl Gateway {
             return Err(BAD);
         }
 
-        let storage_backend = if let Some(s3) = self.raw_sessions_s3() {
-            s3.put_raw_object(&object_key, &tmp_path, &meta.ciphertext_sha256)
+        let (storage_backend, newly_written) = if let Some(s3) = self.raw_sessions_s3() {
+            let created = s3
+                .put_raw_object(&object_key, &tmp_path, &meta.ciphertext_sha256)
                 .map_err(|err| {
                     eprintln!("spawn-node-gateway: raw-sessions s3 put {object_key}: {err}");
                     Answer::Refuse(Refusal::Unavailable)
                 })?;
-            "s3"
+            ("s3", created)
         } else {
-            persist_local_immutable(root, &object_key, &tmp_path).map_err(|err| {
+            let root = self.raw_sessions_dir().ok_or(BAD)?;
+            let created = persist_local_immutable(root, &object_key, &tmp_path).map_err(|err| {
                 eprintln!("spawn-node-gateway: raw-sessions local store {object_key}: {err}");
                 Answer::Refuse(Refusal::Unavailable)
             })?;
-            "local"
+            ("local", created)
         };
         drop(cleanup);
 
@@ -110,11 +111,15 @@ impl Gateway {
 
         let cached_key = self.cached_key(&checked.envelope.node_id);
         let env = &checked.envelope;
-        let (called, _) = self
-            .verified_ledger_call(checked, cached_key, false, |l, c| {
-                l.node_gw_raw_session_segment(&env.node_id, &env.boot_id, &db_meta, c)
-            })
-            .map_err(|(_, err)| err)?;
+        let (called, _) = match self.verified_ledger_call(checked, cached_key, false, |l, c| {
+            l.node_gw_raw_session_segment(&env.node_id, &env.boot_id, &db_meta, c)
+        }) {
+            Ok(called) => called,
+            Err((_, err)) => {
+                self.cleanup_refused_segment(storage_backend, &object_key, newly_written);
+                return Err(err);
+            }
+        };
         let a = &called.answer;
         let answer = RawSessionSegmentAnswer {
             v: VERSION,
@@ -129,6 +134,29 @@ impl Gateway {
         };
         Ok(self.signed(200, rid, now, json::to_vec(&answer)))
     }
+
+    fn cleanup_refused_segment(&self, backend: &str, object_key: &str, newly_written: bool) {
+        if !newly_written {
+            return;
+        }
+        if backend == "s3" {
+            if let Some(s3) = self.raw_sessions_s3() {
+                let _ = s3.delete_raw_object(object_key);
+            }
+        } else if let Some(root) = self.raw_sessions_dir() {
+            let _ = fs::remove_file(root.join(object_key));
+        }
+    }
+}
+
+fn raw_segment_object_key(node_segment: &str, meta: &RawSessionSegmentMeta) -> String {
+    let node_segment = sanitize_key_component(node_segment);
+    format!(
+        "raw-sessions/v1/{node_segment}/{}/{}/{}.srw1",
+        meta.source_kind.as_str(),
+        &meta.ciphertext_sha256[..2],
+        meta.ciphertext_sha256,
+    )
 }
 
 struct TempGuard<'a>(&'a Path);
@@ -192,7 +220,7 @@ fn stream_verify_ciphertext(
     Ok((header, hex))
 }
 
-fn persist_local_immutable(root: &Path, object_key: &str, tmp_path: &Path) -> Result<(), String> {
+fn persist_local_immutable(root: &Path, object_key: &str, tmp_path: &Path) -> Result<bool, String> {
     let dest: PathBuf = root.join(object_key);
     let parent = dest
         .parent()
@@ -200,19 +228,20 @@ fn persist_local_immutable(root: &Path, object_key: &str, tmp_path: &Path) -> Re
     fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     if dest.exists() {
         let _ = fs::remove_file(tmp_path);
-        return Ok(());
+        return Ok(false);
     }
     match fs::hard_link(tmp_path, &dest) {
         Ok(()) => {
             let _ = fs::remove_file(tmp_path);
-            Ok(())
+            Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = fs::remove_file(tmp_path);
-            Ok(())
+            Ok(false)
         }
         Err(_) => {
-            fs::rename(tmp_path, &dest).map_err(|e| format!("rename {}: {e}", dest.display()))
+            fs::rename(tmp_path, &dest).map_err(|e| format!("rename {}: {e}", dest.display()))?;
+            Ok(true)
         }
     }
 }

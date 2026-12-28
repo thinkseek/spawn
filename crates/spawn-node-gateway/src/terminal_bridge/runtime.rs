@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use super::{
     Arc, BridgeFrame, BridgeInner, BridgeRpcCommand, BridgeRpcError, BridgeRpcResult, Duration,
-    NodeLoopState, NodeSession, NodeTerminalSummary, SessionCmd, TerminalBridge, WaiterAnswer,
-    lock, rpc_err, thread,
+    ListenerState, NodeLoopState, NodeSession, NodeTerminalSummary, SessionCmd, TerminalBridge,
+    WaiterAnswer, lock, rpc_err, thread,
 };
 use crate::dbpool::PgPool;
 use serde_json::{Value, json};
@@ -288,10 +288,9 @@ impl BridgeInner {
             })
     }
 
-    fn listener_alive(&self) -> bool {
-        lock(&self.listener)
-            .as_ref()
-            .is_some_and(|t| !t.is_finished())
+    pub(super) fn listener_alive(&self) -> bool {
+        let state = lock(&self.listener);
+        matches!(&*state, ListenerState::Running(t) if !t.is_finished())
     }
 
     fn enqueue_shard(
@@ -318,20 +317,29 @@ impl BridgeInner {
         }
     }
 
-    fn listen(self: &Arc<Self>) -> Option<bool> {
-        let mut thread = lock(&self.listener);
-        if thread.as_ref().is_some_and(|t| !t.is_finished()) {
-            return Some(false);
-        }
+    pub(super) fn listen(self: &Arc<Self>) -> Option<bool> {
         let pool = self.runtime.as_ref()?;
+        {
+            let mut state = lock(&self.listener);
+            match &*state {
+                ListenerState::Running(t) if !t.is_finished() => return Some(false),
+                ListenerState::Starting => return Some(false),
+                ListenerState::Running(_) | ListenerState::None => {}
+            }
+            *state = ListenerState::Starting;
+        }
         let Ok(mut events) = pool
             .acquire()
             .and_then(|db| db.get().listen_runtime().map_err(|e| e.to_string()))
         else {
+            let mut state = lock(&self.listener);
+            if matches!(&*state, ListenerState::Starting) {
+                *state = ListenerState::None;
+            }
             return None;
         };
         let weak = Arc::downgrade(self);
-        *thread = Some(thread::spawn(move || {
+        let handle = thread::spawn(move || {
             while weak.strong_count() > 0 {
                 let Ok(notice) = events.next_session(Duration::from_secs(2)) else {
                     break;
@@ -341,7 +349,8 @@ impl BridgeInner {
                 };
                 inner.enqueue_dispatch(sid, false);
             }
-        }));
+        });
+        *lock(&self.listener) = ListenerState::Running(handle);
         Some(true)
     }
 }

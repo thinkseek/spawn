@@ -199,3 +199,53 @@ fn ipc_pool_reuse_eviction_and_end_to_end_pg_routes() {
     );
     assert_eq!(status, 200);
 }
+
+#[test]
+fn ipc_crlf_line_cap_and_connection_ceiling_are_bounded() {
+    let dir = short_uds_sock_dir("ipc-hardening");
+    let sock = dir.join("ipc.sock");
+    let urls = RoleUrls::from_explicit(
+        "postgres://spawn_reader@127.0.0.1:1/spawn".into(),
+        "postgres://spawn_human@127.0.0.1:1/spawn".into(),
+        "postgres://spawn_node_gateway@127.0.0.1:1/spawn".into(),
+    );
+    let _srv = spawn_ipc_server(sock.clone(), urls, dir.join("cas"), None).unwrap();
+    let mut raw = b"GET /".to_vec();
+    raw.extend_from_slice(&vec![b'a'; 9000]);
+    let (st, _, _) = exchange_raw(&sock, &raw);
+    assert_eq!(st, 400);
+
+    let admissions = Arc::new(super::admit::Admissions::default());
+    let mut leases = Vec::new();
+    for _ in 0..super::admit::MAX_IPC_CONNECTIONS {
+        leases.push(super::admit::Admissions::connect(&admissions).expect("under cap"));
+    }
+    assert!(super::admit::Admissions::connect(&admissions).is_none());
+    leases.pop();
+    assert!(super::admit::Admissions::connect(&admissions).is_some());
+}
+
+#[test]
+fn ipc_viewer_role_cannot_post_api_mutations() {
+    let dir = short_uds_sock_dir("ipc-viewer");
+    let sock = dir.join("ipc.sock");
+    let urls = RoleUrls::from_explicit(
+        "postgres://spawn_reader@127.0.0.1:1/spawn".into(),
+        "postgres://spawn_human@127.0.0.1:1/spawn".into(),
+        "postgres://spawn_node_gateway@127.0.0.1:1/spawn".into(),
+    );
+    let _srv = spawn_ipc_server(sock.clone(), urls, dir.join("cas"), None).unwrap();
+    for path in ["/api/master/message", "/api/missions/1/pause"] {
+        let raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Spawn-Role: viewer\r\nIdempotency-Key: k1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (st, _, body) = exchange_raw(&sock, raw.as_bytes());
+        assert_eq!(st, 403, "{path}: {}", String::from_utf8_lossy(&body));
+    }
+    let get = "GET /api/overview HTTP/1.1\r\nHost: localhost\r\nX-Spawn-Role: viewer\r\nConnection: close\r\n\r\n";
+    let (st, _, _) = exchange_raw(&sock, get.as_bytes());
+    assert_ne!(st, 403);
+    let logout = "POST /api/auth/logout HTTP/1.1\r\nHost: localhost\r\nX-Spawn-Role: viewer\r\nIdempotency-Key: k1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let (st, _, _) = exchange_raw(&sock, logout.as_bytes());
+    assert_eq!(st, 404);
+}

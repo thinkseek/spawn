@@ -206,6 +206,17 @@ fn ipc_405(allow: &str) -> IpcResponse {
 }
 
 fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
+    let access = ipc_agent_principal(req);
+    if !access.can_mutate()
+        && !matches!(req.method.as_str(), "GET" | "HEAD")
+        && req.path.starts_with("/api/")
+        && req.path != "/api/auth/logout"
+    {
+        return IpcResponse::json(
+            403,
+            &json!({ "error": serve::auth_token::READONLY_MUTATION_ERROR }),
+        );
+    }
     if req.path == "/ipc/v1/hello" {
         return if req.method == "GET" {
             handle_hello(state)
@@ -269,7 +280,7 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
     }
 
     if let Some(agent_route) = serve::parse_agent_route(&req.path) {
-        return handle_agent_ipc_route(agent_route, req, state);
+        return handle_agent_ipc_route(agent_route, req, state, &access);
     }
 
     let Some((expected_method, pattern, values)) = route(&req.path) else {
@@ -432,14 +443,8 @@ fn handle_agent_ipc_route(
     agent_route: serve::AgentRoute,
     req: &IpcRequest,
     state: &IpcState,
+    access: &serve::auth_token::AuthPrincipal,
 ) -> IpcResponse {
-    let access = ipc_agent_principal(req);
-    if !access.can_mutate() && !matches!(req.method.as_str(), "GET" | "HEAD") {
-        return IpcResponse::json(
-            403,
-            &json!({ "error": serve::auth_token::READONLY_MUTATION_ERROR }),
-        );
-    }
     let discovery_env = crate::config::herdr_discovery_env();
     let sock = state.agent_socket.as_deref();
     let bridge = state.gateway_bridge.as_ref();
@@ -453,22 +458,16 @@ fn handle_agent_ipc_route(
             &json!({ "error": format!("{BAD_REQUEST}invalid queue item id") }),
         ),
         serve::AgentRoute::List => ipc_agent_get(req, || {
-            serve::agent_list_answer_with_bridge(&req.query, &access, sock, &discovery_env, bridge)
+            serve::agent_list_answer_with_bridge(&req.query, access, sock, &discovery_env, bridge)
         }),
         serve::AgentRoute::Snapshot { address } => ipc_agent_get(req, || {
-            serve::agent_snapshot_answer_with_bridge(
-                &address,
-                &access,
-                sock,
-                &discovery_env,
-                bridge,
-            )
+            serve::agent_snapshot_answer_with_bridge(&address, access, sock, &discovery_env, bridge)
         }),
         serve::AgentRoute::Events { address } => ipc_agent_get(req, || {
             serve::agent_events_answer_with_bridge(
                 &address,
                 &req.query,
-                &access,
+                access,
                 sock,
                 &discovery_env,
                 bridge,
@@ -493,7 +492,7 @@ fn handle_agent_ipc_route(
             )
         }),
         serve::AgentRoute::Queue(queue_route) => {
-            handle_agent_ipc_queue_route(queue_route, req, state, &access, &discovery_env)
+            handle_agent_ipc_queue_route(queue_route, req, state, access, &discovery_env)
         }
     }
 }
@@ -686,12 +685,6 @@ fn handle_api_post(pattern: &str, id: &str, req: &IpcRequest, state: &IpcState) 
             return IpcResponse::json(status, &value);
         }
         "/api/nodes/<name>/guardian/ensure" => {
-            if !ipc_agent_principal(req).can_mutate() {
-                return IpcResponse::json(
-                    403,
-                    &json!({ "error": serve::auth_token::READONLY_MUTATION_ERROR }),
-                );
-            }
             return ipc_result_json(serve::node_guardian_ensure(
                 id,
                 state.gateway_bridge.as_ref(),
