@@ -191,7 +191,7 @@ pub use checkpoints::{
     TaskCheckpointView, TaskSyncBoardEntry,
 };
 pub use control_mask::stored_text as control_stored_text;
-pub use coord::{SplitChildRecorded, SplitChildSpec, TaskSplitRecorded, credential_free};
+pub use coord::credential_free;
 pub use coord_assign::{Assignment, Contracted, ObjectiveAssignment};
 pub use coord_drift::{DriftTarget, PendingDrift};
 pub use coord_read::{

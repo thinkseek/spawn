@@ -220,12 +220,6 @@ pub(super) struct ProofCacheKey {
     pub(super) persisted_chain_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct MissionChainCacheKey {
-    pub(super) task_keys: Vec<ProofCacheKey>,
-    pub(super) split_provenance_digest: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CachedChainLinkProof {
     pub(super) task_id: i64,
@@ -243,11 +237,10 @@ pub(super) struct CachedMissionChainOutcome {
 }
 
 static MISSION_CHAIN_PROOF_CACHE: OnceLock<
-    Mutex<HashMap<MissionChainCacheKey, CachedMissionChainOutcome>>,
+    Mutex<HashMap<Vec<ProofCacheKey>, CachedMissionChainOutcome>>,
 > = OnceLock::new();
 
-fn mission_chain_cache() -> &'static Mutex<HashMap<MissionChainCacheKey, CachedMissionChainOutcome>>
-{
+fn mission_chain_cache() -> &'static Mutex<HashMap<Vec<ProofCacheKey>, CachedMissionChainOutcome>> {
     MISSION_CHAIN_PROOF_CACHE.get_or_init(Mutex::default)
 }
 
@@ -280,46 +273,77 @@ pub(super) fn cached_verify<K: Eq + Hash, V: Clone>(
     Ok(outcome)
 }
 
-fn push_len_u64(out: &mut Vec<u8>, len: usize) {
-    out.extend_from_slice(&u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
-}
+struct LenPrefixedHasher(Vec<u8>);
 
-fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_len_u64(out, bytes.len());
-    out.extend_from_slice(bytes);
-}
+impl LenPrefixedHasher {
+    fn new(domain: &[u8]) -> Self {
+        let mut h = Self(Vec::new());
+        h.bytes(domain);
+        h
+    }
 
-fn push_key_map(out: &mut Vec<u8>, keys: &BTreeMap<String, [u8; 32]>) {
-    push_len_u64(out, keys.len());
-    for (principal, pubkey) in keys {
-        push_len_prefixed(out, principal.as_bytes());
-        push_len_prefixed(out, pubkey);
+    fn u64_len(&mut self, len: usize) {
+        self.0
+            .extend_from_slice(&u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        self.u64_len(data.len());
+        self.0.extend_from_slice(data);
+    }
+
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    fn count_prefixed(&mut self, len: usize) {
+        self.bytes(&u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
+    }
+
+    fn key_map(&mut self, keys: &BTreeMap<String, [u8; 32]>) {
+        self.u64_len(keys.len());
+        for (principal, pubkey) in keys {
+            self.str(principal);
+            self.bytes(pubkey);
+        }
+    }
+
+    fn proven_refs(&mut self, ids: &[String], proven: &BTreeMap<String, (String, String)>) {
+        self.count_prefixed(ids.len());
+        for id in ids {
+            self.str(id);
+            if let Some((_, hash)) = proven.get(id) {
+                self.str(hash);
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        Sha256::of(&self.0).to_string()
     }
 }
 
 pub(super) fn trust_policy_digest(trust: &TrustPolicy) -> String {
-    let mut preimage = Vec::new();
-    push_len_prefixed(&mut preimage, b"spawn-trust-policy-cache-v1");
-    push_key_map(&mut preimage, &trust.gate_keys);
-    push_len_u64(&mut preimage, trust.gate_verifier_digests.len());
+    let mut h = LenPrefixedHasher::new(b"spawn-trust-policy-cache-v1");
+    h.key_map(&trust.gate_keys);
+    h.u64_len(trust.gate_verifier_digests.len());
     for (principal, digests) in &trust.gate_verifier_digests {
-        push_len_prefixed(&mut preimage, principal.as_bytes());
-        push_len_u64(&mut preimage, digests.len());
+        h.str(principal);
+        h.u64_len(digests.len());
         for digest in digests {
-            push_len_prefixed(&mut preimage, digest.as_bytes());
+            h.bytes(digest.as_bytes());
         }
     }
-    push_key_map(&mut preimage, &trust.review_keys);
-    push_key_map(&mut preimage, &trust.producer_keys);
-    Sha256::of(&preimage).to_string()
+    h.key_map(&trust.review_keys);
+    h.key_map(&trust.producer_keys);
+    h.finish()
 }
 
 fn persisted_bundle_fingerprint_digest(chain_digest: &str, bundle_sha256: &str) -> String {
-    let mut preimage = Vec::new();
-    push_len_prefixed(&mut preimage, b"spawn-persisted-chain-bundle-v2");
-    push_len_prefixed(&mut preimage, chain_digest.as_bytes());
-    push_len_prefixed(&mut preimage, bundle_sha256.as_bytes());
-    Sha256::of(&preimage).to_string()
+    let mut h = LenPrefixedHasher::new(b"spawn-persisted-chain-bundle-v2");
+    h.str(chain_digest);
+    h.str(bundle_sha256);
+    h.finish()
 }
 
 pub(super) fn build_proof_cache_key(
@@ -356,24 +380,6 @@ pub(super) struct SingleTruthSummary {
     pub(super) runtime: RuntimeSummary,
 }
 
-fn push_count_prefixed(out: &mut Vec<u8>, len: usize) {
-    push_len_prefixed(out, &u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
-}
-
-fn push_proven_refs(
-    out: &mut Vec<u8>,
-    ids: &[String],
-    proven: &BTreeMap<String, (String, String)>,
-) {
-    push_count_prefixed(out, ids.len());
-    for id in ids {
-        push_len_prefixed(out, id.as_bytes());
-        if let Some((_, hash)) = proven.get(id) {
-            push_len_prefixed(out, hash.as_bytes());
-        }
-    }
-}
-
 fn compute_single_truth_node_hash(
     id: &str,
     own_proof_hash: Option<&str>,
@@ -381,13 +387,12 @@ fn compute_single_truth_node_hash(
     deps: &[String],
     proven: &BTreeMap<String, (String, String)>,
 ) -> String {
-    let mut preimage = Vec::new();
-    push_len_prefixed(&mut preimage, SINGLE_TRUTH_NODE_DOMAIN);
-    push_len_prefixed(&mut preimage, id.as_bytes());
-    push_len_prefixed(&mut preimage, own_proof_hash.unwrap_or_default().as_bytes());
-    push_proven_refs(&mut preimage, children, proven);
-    push_proven_refs(&mut preimage, deps, proven);
-    Sha256::of(&preimage).to_string()
+    let mut h = LenPrefixedHasher::new(SINGLE_TRUTH_NODE_DOMAIN);
+    h.str(id);
+    h.str(own_proof_hash.unwrap_or_default());
+    h.proven_refs(children, proven);
+    h.proven_refs(deps, proven);
+    h.finish()
 }
 
 fn compute_single_truth_mission_root_hash(proven_entries: &[(String, String)]) -> Option<String> {
@@ -396,14 +401,13 @@ fn compute_single_truth_mission_root_hash(proven_entries: &[(String, String)]) -
     }
     let mut sorted = proven_entries.to_vec();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut preimage = Vec::new();
-    push_len_prefixed(&mut preimage, SINGLE_TRUTH_ROOT_DOMAIN);
-    push_count_prefixed(&mut preimage, sorted.len());
+    let mut h = LenPrefixedHasher::new(SINGLE_TRUTH_ROOT_DOMAIN);
+    h.count_prefixed(sorted.len());
     for (id, hash) in &sorted {
-        push_len_prefixed(&mut preimage, id.as_bytes());
-        push_len_prefixed(&mut preimage, hash.as_bytes());
+        h.str(id);
+        h.str(hash);
     }
-    Some(Sha256::of(&preimage).to_string())
+    Some(h.finish())
 }
 
 fn task_raw_touched_prod(task: &Value) -> BTreeSet<String> {
@@ -464,30 +468,11 @@ struct VerifyTaskContext<'a> {
     trust_digest: &'a str,
 }
 
-fn push_json_list<T: Serialize>(out: &mut Vec<u8>, items: &[T]) -> Option<()> {
-    push_len_u64(out, items.len());
-    for item in items {
-        push_len_prefixed(out, &serde_json::to_vec(item).ok()?);
-    }
-    Some(())
-}
-
-fn split_provenance_cache_digest(
-    parents: &[spawn_core::coord::TaskContract],
-    splits: &[spawn_core::coord::SplitEdge],
-) -> Option<String> {
-    let mut preimage = Vec::new();
-    push_len_prefixed(&mut preimage, b"spawn-split-provenance-cache-v1");
-    push_json_list(&mut preimage, parents)?;
-    push_json_list(&mut preimage, splits)?;
-    Some(Sha256::of(&preimage).to_string())
-}
-
 fn build_mission_chain_cache_key(
     ctx_in: &VerifyTaskContext<'_>,
     tasks: &[&Value],
     ordered_ids: &[i64],
-) -> Option<MissionChainCacheKey> {
+) -> Option<Vec<ProofCacheKey>> {
     let bundles = if ctx_in.effective_cas_dir.is_none() {
         Some(
             ctx_in
@@ -499,24 +484,19 @@ fn build_mission_chain_cache_key(
         None
     };
     let mut task_keys = Vec::with_capacity(tasks.len());
-    let mut contract_digests = Vec::with_capacity(tasks.len());
     for (task, &task_id) in tasks.iter().zip(ordered_ids) {
         let fp = bundles.as_ref().and_then(|map| {
             map.get(&task_id)
                 .map(|(d, sha)| persisted_bundle_fingerprint_digest(d, sha))
         });
-        let key = build_proof_cache_key(task, ctx_in.trust_digest, ctx_in.effective_cas_dir, fp)?;
-        contract_digests.push(key.contract_digest.parse::<Sha256>().ok()?);
-        task_keys.push(key);
+        task_keys.push(build_proof_cache_key(
+            task,
+            ctx_in.trust_digest,
+            ctx_in.effective_cas_dir,
+            fp,
+        )?);
     }
-    let (parents, splits) = ctx_in
-        .store
-        .get_split_provenance_for_contracts(&contract_digests)
-        .ok()?;
-    Some(MissionChainCacheKey {
-        task_keys,
-        split_provenance_digest: split_provenance_cache_digest(&parents, &splits)?,
-    })
+    Some(task_keys)
 }
 
 fn verify_chain_slice(

@@ -7598,40 +7598,6 @@ fn compute_impact(
     }
 }
 
-fn load_contract_protected_lists(
-    cas_root: &Path,
-    contract: &spawn_core::coord::TaskContract,
-) -> Result<BTreeMap<spawn_core::coord::Sha256, spawn_core::coord::ProtectedList>, String> {
-    use spawn_core::coord::{Invariant, ProtectedList, Sha256};
-
-    let needed: BTreeSet<_> = contract
-        .invariants
-        .iter()
-        .filter_map(|inv| match inv {
-            Invariant::ProtectedPathsUntouched { list } => Some(*list),
-            _ => None,
-        })
-        .collect();
-    let mut loaded = BTreeMap::new();
-    if needed.is_empty() {
-        return Ok(loaded);
-    }
-    let ctx_cas = crate::coord_store::cas::ContextCas::open(cas_root)?;
-    for digest in needed {
-        let bytes = ctx_cas
-            .get(&digest)?
-            .ok_or_else(|| format!("protected list {digest} is missing from CAS"))?;
-        let actual = Sha256::of(&bytes);
-        if actual != digest {
-            return Err(format!(
-                "protected list {digest} digest mismatch: got {actual}"
-            ));
-        }
-        loaded.insert(digest, ProtectedList::parse(&bytes)?);
-    }
-    Ok(loaded)
-}
-
 fn read_git_blob_capped(
     mirror: &Path,
     spec: &str,
@@ -7917,7 +7883,10 @@ fn try_pre_gate_contract_hygiene(
     let Some(held) = req.store.task_contract_held(req.task_id).se()? else {
         return Ok(PreGateHygieneOutcome::Pass { impacted });
     };
-    let protected_lists = match load_contract_protected_lists(cas.cas().root(), &held.contract) {
+    let protected_lists = match crate::coord_store::protected::load_lists_for_contract(
+        cas.cas().root(),
+        &held.contract,
+    ) {
         Ok(lists) => lists,
         Err(msg) => return Ok(reject(msg)),
     };

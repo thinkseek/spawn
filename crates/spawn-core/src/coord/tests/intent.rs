@@ -9,13 +9,12 @@ use super::chain::{sign_statement, test_pubkey, test_verify_sig};
 use super::samples::{lease, path, sha, text};
 use crate::coord::{
     Acceptance, Artifact, AttestationKind, AttestationStatement, BaseRef, Canonical,
-    ChainAttestation, ChainBundle, ChainLink, ChainViolation, ContextRef, ContractSplitRef,
-    HandoffPacket, IntentChain, IntentSpec, IntentViolation, Invariant, LeaseMode, LeasePath,
-    MerkleFileChange, NonEmpty, Outcome, ProductionSource, ProofInputs, RefinementEdge,
-    ResultMerge, Sha256, SplitEdge, TaskContract, Text, TightnessCheck, TightnessCheckKind,
-    TrustPolicy, Witness, WitnessOracle, compute_proof_digest, merkle_changes_digest,
-    parse_intent_document, parse_intent_dsl, verify_chain, verify_intent_chain, verify_intent_node,
-    verify_refinement_edge,
+    ChainAttestation, ChainBundle, ChainLink, ChainViolation, ContextRef, HandoffPacket,
+    IntentChain, IntentSpec, IntentViolation, Invariant, LeaseMode, LeasePath, MerkleFileChange,
+    NonEmpty, Outcome, ProductionSource, ProofInputs, RefinementEdge, ResultMerge, Sha256,
+    TaskContract, Text, TightnessCheck, TightnessCheckKind, TrustPolicy, Witness, WitnessOracle,
+    compute_proof_digest, merkle_changes_digest, parse_intent_document, parse_intent_dsl,
+    verify_chain, verify_intent_chain, verify_intent_node, verify_refinement_edge,
 };
 use crate::id::CommitId;
 
@@ -159,7 +158,6 @@ fn contract_with_intent(
     rel: &str,
     acceptance: Vec<Acceptance>,
     intent: Option<IntentSpec>,
-    split_from: Option<ContractSplitRef>,
 ) -> TaskContract {
     TaskContract {
         task,
@@ -176,7 +174,7 @@ fn contract_with_intent(
             bundle: sha("bundle-intent"),
             through_event: 7,
         },
-        split_from,
+        split_from: None,
         intent,
     }
 }
@@ -258,17 +256,10 @@ fn seal_link(contract: TaskContract, result: BaseRef, rel: &str, tag: &str) -> C
     }
 }
 
-fn bundle_of(
-    anchor: BaseRef,
-    links: Vec<ChainLink>,
-    parent_contracts: Vec<TaskContract>,
-    splits: Vec<SplitEdge>,
-) -> ChainBundle {
+fn bundle_of(anchor: BaseRef, links: Vec<ChainLink>) -> ChainBundle {
     ChainBundle {
         anchor,
         links: NonEmpty::new(links).expect("links"),
-        parent_contracts,
-        splits,
         protected_paths: Vec::new(),
         protected_lists: BTreeMap::from([(protected_sha(), PROTECTED_LIST_TEXT.to_string())]),
     }
@@ -715,13 +706,10 @@ fn verify_chain_enforces_single_link_intent_and_acceptance_anchoring() {
         rel,
         full_acceptance,
         Some(valid_intent.clone()),
-        None,
     );
     let ok_bundle = bundle_of(
         anchor.clone(),
         vec![seal_link(ok_contract, r1.clone(), rel, "t1")],
-        vec![],
-        vec![],
     );
     verify_chain(&ok_bundle, &trust_policy(), test_verify_sig).expect("valid intent link passes");
 
@@ -737,13 +725,10 @@ fn verify_chain_enforces_single_link_intent_and_acceptance_anchoring() {
             },
         ],
         Some(valid_intent),
-        None,
     );
     let missing_acc_bundle = bundle_of(
         anchor.clone(),
         vec![seal_link(missing_acc_contract, r1.clone(), rel, "t1")],
-        vec![],
-        vec![],
     );
     let errs = verify_chain(&missing_acc_bundle, &trust_policy(), test_verify_sig)
         .expect_err("unmatched oracle must fail");
@@ -786,14 +771,8 @@ fn verify_chain_rejects_self_reviewed_tightness_in_link() {
         rel,
         vec![Acceptance::Check { name: text("fmt") }],
         Some(self_rev),
-        None,
     );
-    let bad_bundle = bundle_of(
-        anchor,
-        vec![seal_link(bad_contract, r1, rel, "t1")],
-        vec![],
-        vec![],
-    );
+    let bad_bundle = bundle_of(anchor, vec![seal_link(bad_contract, r1, rel, "t1")]);
     let errs = verify_chain(&bad_bundle, &trust_policy(), test_verify_sig)
         .expect_err("self-reviewed intent must fail");
     assert!(errs.contains(&ChainViolation::IntentViolation {
@@ -801,167 +780,6 @@ fn verify_chain_rejects_self_reviewed_tightness_in_link() {
         violation: IntentViolation::SelfReviewedTightness {
             node_id: t120("self-rev-node"),
             actor_id: t120("same-model"),
-        },
-    }));
-}
-
-fn split_fixture(c1_i: Option<IntentSpec>, c2_i: Option<IntentSpec>) -> (Sha256, ChainBundle) {
-    let (anchor, r1, r2) = (
-        base_ref(10, "s10"),
-        base_ref(11, "s11"),
-        base_ref(12, "s12"),
-    );
-    let (rel1, rel2) = (
-        "crates/spawn-core/src/coord/intent.rs",
-        "crates/spawn-core/src/coord/chain.rs",
-    );
-    let parent_intent = spec(
-        "parent-split",
-        &["complete end-to-end refinement"],
-        &["never drop boundary", "never skip witness"],
-        vec![
-            pos("w-p1", "slice 1 holds", Some(check_oracle("chk-1"))),
-            pos("w-p2", "slice 2 holds", Some(check_oracle("chk-2"))),
-            ce("w-ce", "gaming fails", Some(check_oracle("chk-1"))),
-        ],
-        vec![],
-    );
-    let mut parent = contract_with_intent(
-        100,
-        anchor.clone(),
-        rel1,
-        vec![
-            Acceptance::Check {
-                name: text("chk-1"),
-            },
-            Acceptance::Check {
-                name: text("chk-2"),
-            },
-        ],
-        Some(parent_intent),
-        None,
-    );
-    parent.leases = BTreeSet::from([lease(
-        LeasePath::Dir(path("crates/spawn-core/src/coord")),
-        LeaseMode::Exclusive,
-    )]);
-    let p_digest = parent.digest().expect("parent digest");
-    let sr = || {
-        Some(ContractSplitRef {
-            parent_contract: p_digest,
-            parent_depth: 0,
-            parent_budget: 100,
-            allocated_budget: 50,
-        })
-    };
-    let c1 = contract_with_intent(
-        101,
-        anchor.clone(),
-        rel1,
-        vec![Acceptance::Check {
-            name: text("chk-1"),
-        }],
-        c1_i,
-        sr(),
-    );
-    let c2 = contract_with_intent(
-        102,
-        r1.clone(),
-        rel2,
-        vec![Acceptance::Check {
-            name: text("chk-2"),
-        }],
-        c2_i,
-        sr(),
-    );
-    let edge = SplitEdge {
-        parent_contract: p_digest,
-        parent_depth: 0,
-        parent_budget: 100,
-        children: vec![c1.digest().expect("d1"), c2.digest().expect("d2")],
-        child_budgets: vec![50, 50],
-    };
-    let bundle = bundle_of(
-        anchor,
-        vec![seal_link(c1, r1, rel1, "t1"), seal_link(c2, r2, rel2, "t2")],
-        vec![parent],
-        vec![edge],
-    );
-    (p_digest, bundle)
-}
-
-#[test]
-fn verify_chain_enforces_split_intent_refinement_and_rejects_degradation() {
-    let c1_intent = spec(
-        "child-1",
-        &["complete end-to-end refinement", "implement slice 1"],
-        &["never drop boundary", "never skip witness"],
-        vec![
-            pos("w-p1", "slice 1 holds", Some(check_oracle("chk-1"))),
-            ce("w-ce", "gaming fails", Some(check_oracle("chk-1"))),
-        ],
-        vec![],
-    );
-    let c2_intent = spec(
-        "child-2",
-        &["implement slice 2"],
-        &["never drop boundary", "never skip witness"],
-        vec![
-            pos("w-p2", "slice 2 holds", Some(check_oracle("chk-2"))),
-            ce("w-c2-ce", "local ce", Some(check_oracle("chk-2"))),
-        ],
-        vec![],
-    );
-
-    let (_, valid_bundle) = split_fixture(Some(c1_intent.clone()), Some(c2_intent));
-    verify_chain(&valid_bundle, &trust_policy(), test_verify_sig)
-        .expect("valid intent split passes");
-
-    let (p_digest, missing_bundle) = split_fixture(Some(c1_intent.clone()), None);
-    let errs = verify_chain(&missing_bundle, &trust_policy(), test_verify_sig)
-        .expect_err("missing child intent must fail");
-    assert!(errs.contains(&ChainViolation::SplitIntentViolation {
-        parent: p_digest,
-        violation: IntentViolation::MissingChildIntent {
-            parent_id: t120("parent-split"),
-            child_task: 102,
-        },
-    }));
-    assert!(errs.contains(&ChainViolation::SplitIntentViolation {
-        parent: p_digest,
-        violation: IntentViolation::ParentWitnessUncovered {
-            parent_id: t120("parent-split"),
-            witness_id: t64("w-p2"),
-        },
-    }));
-
-    let degraded_c2 = spec(
-        "child-2",
-        &["implement slice 2"],
-        &["never drop boundary"],
-        vec![
-            pos("w-p2", "slice 2 holds", None),
-            ce("w-c2-ce", "local ce", Some(check_oracle("chk-2"))),
-        ],
-        vec![],
-    );
-    let (p_digest, degraded_bundle) = split_fixture(Some(c1_intent), Some(degraded_c2));
-    let errs = verify_chain(&degraded_bundle, &trust_policy(), test_verify_sig)
-        .expect_err("degraded split child must fail");
-    assert!(errs.contains(&ChainViolation::SplitIntentViolation {
-        parent: p_digest,
-        violation: IntentViolation::ParentMustNotDropped {
-            parent_id: t120("parent-split"),
-            child_id: t120("child-2"),
-            must_not: t400("never skip witness"),
-        },
-    }));
-    assert!(errs.contains(&ChainViolation::SplitIntentViolation {
-        parent: p_digest,
-        violation: IntentViolation::WitnessOracleDowngraded {
-            parent_id: t120("parent-split"),
-            child_id: t120("child-2"),
-            witness_id: t64("w-p2"),
         },
     }));
 }
@@ -1189,13 +1007,10 @@ fn verify_link_enforces_oracles_and_conservation_machine_acceptance() {
         rel,
         vec![Acceptance::Check { name: text("fmt") }],
         Some(unanchored),
-        None,
     );
     let bundle = bundle_of(
         anchor.clone(),
         vec![seal_link(contract, r1.clone(), rel, "t1")],
-        vec![],
-        vec![],
     );
     let errs = verify_chain(&bundle, &trust_policy(), test_verify_sig)
         .expect_err("unanchored link witness must fail");
@@ -1223,14 +1038,8 @@ fn verify_link_enforces_oracles_and_conservation_machine_acceptance() {
         rel,
         vec![Acceptance::Review {}],
         Some(review_only),
-        None,
     );
-    let bundle = bundle_of(
-        anchor,
-        vec![seal_link(contract, r1, rel, "t1")],
-        vec![],
-        vec![],
-    );
+    let bundle = bundle_of(anchor, vec![seal_link(contract, r1, rel, "t1")]);
     let errs = verify_chain(&bundle, &trust_policy(), test_verify_sig)
         .expect_err("conservation oracle needs machine acceptance");
     assert!(errs.contains(&ChainViolation::IntentViolation {
@@ -1239,73 +1048,6 @@ fn verify_link_enforces_oracles_and_conservation_machine_acceptance() {
             node_id: t120("link-cons-review"),
             witness_id: t64("p"),
             oracle: conservation_oracle("unaccounted_ms", 0),
-        },
-    }));
-}
-
-#[test]
-fn split_verifies_child_nodes_directly_without_relying_on_bundle_links() {
-    let parent = spec(
-        "split-parent",
-        &["g"],
-        &["n"],
-        vec![
-            pos("w1", "ok", Some(check_oracle("chk"))),
-            ce("w2", "bad", Some(check_oracle("chk"))),
-        ],
-        vec![],
-    );
-    let bad_child = spec(
-        "split-child-bad",
-        &["g"],
-        &["n"],
-        vec![pos("w1", "ok", Some(check_oracle("chk")))],
-        vec![],
-    );
-    let unanchored_child = spec(
-        "split-child-unanchored",
-        &["g"],
-        &["n"],
-        vec![pos("w1", "ok", None), ce("w2", "bad", None)],
-        vec![],
-    );
-    let anchor = base_ref(1, "s0");
-    let rel = "crates/spawn-core/src/coord/intent.rs";
-    let p_digest = sha("parent-contract");
-    let c1 = contract_with_intent(
-        30,
-        anchor.clone(),
-        rel,
-        vec![Acceptance::Check { name: text("chk") }],
-        Some(bad_child),
-        None,
-    );
-    let c2 = contract_with_intent(
-        31,
-        anchor,
-        rel,
-        vec![Acceptance::Check { name: text("chk") }],
-        Some(unanchored_child),
-        None,
-    );
-    let mut out = Vec::new();
-    crate::coord::intent::verify_split_intent(
-        p_digest,
-        &parent,
-        &[(sha("c1"), &c1), (sha("c2"), &c2)],
-        &mut out,
-    );
-    assert!(out.contains(&ChainViolation::SplitIntentViolation {
-        parent: p_digest,
-        violation: IntentViolation::MissingCounterexampleWitness {
-            node_id: t120("split-child-bad"),
-        },
-    }));
-    assert!(out.contains(&ChainViolation::SplitIntentViolation {
-        parent: p_digest,
-        violation: IntentViolation::UnanchoredWitness {
-            node_id: t120("split-child-unanchored"),
-            witness_id: t64("w1"),
         },
     }));
 }
@@ -1454,14 +1196,8 @@ fn tightness_blocks_same_model_family_and_producer_family_self_review() {
         rel,
         vec![Acceptance::Check { name: text("fmt") }],
         Some(producer_self),
-        None,
     );
-    let bundle = bundle_of(
-        anchor,
-        vec![seal_link(contract, r1, rel, "t1")],
-        vec![],
-        vec![],
-    );
+    let bundle = bundle_of(anchor, vec![seal_link(contract, r1, rel, "t1")]);
     let errs = verify_chain(&bundle, &trust_policy(), test_verify_sig)
         .expect_err("producer family reviewer must fail");
     assert!(errs.contains(&ChainViolation::IntentViolation {
