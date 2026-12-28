@@ -793,7 +793,9 @@ fn server_error_episode_key_fire_update_and_quiet_clear_contract() {
     let fired = run(t_503 + 21_000);
     assert_eq!(fires(&fired), [key_503.as_str()]);
     assert!(
-        fired.iter().any(|e| matches!(e, Event::Fire { key, evidence, .. }
+        fired
+            .iter()
+            .any(|e| matches!(e, Event::Fire { key, evidence, .. }
             if key == &key_503 && evidence["count"] == 3)),
         "third 503 hit fires with count 3"
     );
