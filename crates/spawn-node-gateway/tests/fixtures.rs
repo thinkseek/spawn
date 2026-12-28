@@ -345,9 +345,13 @@ fn assert_core_module_contracts() {
         ..Rates::default()
     });
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    assert!(lim.allow(Class::Api, ip, "n1"));
-    assert!(lim.allow(Class::Api, ip, "n1"));
-    assert!(!lim.allow(Class::Api, ip, "n1"));
+    assert!(lim.allow_source(Class::Api, ip));
+    assert!(lim.allow_source(Class::Api, ip));
+    assert!(!lim.allow_source(Class::Api, ip));
+    assert!(lim.allow_node(Class::Api, "n1"));
+    assert!(lim.allow_node(Class::Api, "n1"));
+    assert!(!lim.allow_node(Class::Api, "n1"));
+    assert!(lim.allow_node(Class::Api, "n2"));
 
     let json_b = br#"{"a":1,"spec":{"k":"v"}}"#;
     let span = member(json_b, "spec").unwrap();
@@ -374,6 +378,61 @@ fn signed_scb1(
         },
         &[],
     )
+}
+
+#[test]
+fn spoofed_invalid_signature_requests_do_not_drain_victim_node_bucket() {
+    let (h, gw, _) = CoreHarness::start_inner(
+        "spoof-limit",
+        no_db(),
+        "",
+        Timeouts::default(),
+        4,
+        StagingLimits::default(),
+    );
+    gw.keys()
+        .insert(&node_id(), node_key().public_key(), &boot_id());
+    gw.set_rates(Rates {
+        api: 1,
+        ..Rates::default()
+    });
+    let beat = read("heartbeat.req.json");
+    for i in 1..=4u8 {
+        let spoof = h.signed(
+            &signer(),
+            &Req {
+                method: Method::Post,
+                target: "/node/v1/heartbeat",
+                seq: u64::from(i),
+                ts_ms: now_ms(),
+                signed_body: b"{}",
+                body: Some(&beat),
+            },
+            &[("X-Forwarded-For".into(), format!("10.9.0.{i}"))],
+        );
+        assert_eq!(
+            (spoof.status, spoof.json()["error"].as_str()),
+            (401, Some("bad_signature")),
+            "spoof #{i}"
+        );
+    }
+    let victim = h.signed(
+        &signer(),
+        &Req {
+            method: Method::Post,
+            target: "/node/v1/heartbeat",
+            seq: 10,
+            ts_ms: now_ms(),
+            signed_body: &beat,
+            body: Some(&beat),
+        },
+        &[],
+    );
+    assert_eq!(
+        (victim.status, victim.json()["error"].as_str()),
+        (503, Some("busy")),
+        "victim node bucket must remain intact"
+    );
 }
 
 #[test]

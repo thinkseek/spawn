@@ -9,6 +9,18 @@ use crate::{CasError, Digest, NS_TREE, OnDamage, Store, WriteBarrier, sha256_of}
 
 pub(crate) const TREE_MAGIC: &[u8] = b"spawn-tree-v1\n";
 pub(crate) const SNAPSHOT_MAGIC: &[u8] = b"spawn-snapshot-v1\n";
+const MAX_SNAPSHOT_PARENTS: usize = 1_024;
+
+fn validate_snapshot_parents(parents: &[Digest]) -> Result<(), CasError> {
+    if parents.len() > MAX_SNAPSHOT_PARENTS {
+        return Err(CasError::BadFormat("too many snapshot parents"));
+    }
+    let mut seen = BTreeSet::new();
+    if parents.iter().any(|parent| !seen.insert(parent)) {
+        return Err(CasError::BadFormat("duplicate parent digest in snapshot"));
+    }
+    Ok(())
+}
 const GIT_OID_SHA1_LEN: u64 = 20;
 const GIT_OID_SHA256_LEN: u64 = 32;
 
@@ -350,6 +362,7 @@ impl Snapshot {
     /// Encode into canonical `spawn-snapshot-v1` bytes.
     pub fn encode(&self) -> Result<Vec<u8>, CasError> {
         use std::fmt::Write as _;
+        validate_snapshot_parents(&self.parents)?;
         let mut header = String::with_capacity(96 + self.parents.len() * 80);
         let _ = writeln!(header, "spawn-snapshot-v1\ntree {}", self.tree);
         for p in &self.parents {
@@ -383,12 +396,20 @@ impl Snapshot {
             std::str::from_utf8(tree_raw).map_err(|_| CasError::BadFormat("non-utf8 tree line"))?,
         )?;
         let mut parents = Vec::new();
+        let mut seen = BTreeSet::new();
         let commit_len = loop {
             let line = read_line(bytes, &mut pos, "unterminated snapshot header line")?;
             if let Some(raw) = line.strip_prefix(b"parent ") {
+                if parents.len() >= MAX_SNAPSHOT_PARENTS {
+                    return Err(CasError::BadFormat("too many snapshot parents"));
+                }
                 let s = std::str::from_utf8(raw)
                     .map_err(|_| CasError::BadFormat("non-utf8 parent line"))?;
-                parents.push(Digest::parse(s)?);
+                let parent = Digest::parse(s)?;
+                if !seen.insert(parent.clone()) {
+                    return Err(CasError::BadFormat("duplicate parent digest in snapshot"));
+                }
+                parents.push(parent);
             } else if let Some(raw) = line.strip_prefix(b"commit ") {
                 break parse_strict_usize(raw)
                     .ok_or(CasError::BadFormat("invalid commit byte length"))?;

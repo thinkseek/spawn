@@ -11,6 +11,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use common::{CoreHarness, Reply, Req, boot_id, node_id, now_ms, primary_key, read, signer, v};
 use postgres::{Client, NoTls};
 use serde_json::json;
-use spawn_cas::{ChunkIndex, NS_BLOB, Snapshot, Store, Tree, TreeEntry, sha256_of};
+use spawn_cas::{
+    CHUNKER_FASTCDC_V1, ChunkIndex, ChunkRef, NS_BLOB, NS_TREE, Snapshot, Store, Tree, TreeEntry,
+    sha256_of,
+};
 use spawn_node_gateway::{Connector, StagingLimits, http::Timeouts};
 use spawn_node_proto::agent::{
     AGENT_JAIL, AGENT_RUNTIME, AGENT_RUNTIME_VERSION, HERDR_VERSION, SANDBOX_LABEL, SANDBOX_POOL,
@@ -557,6 +561,320 @@ fn assert_scb1_isolation_cap_and_fence(
         (r_fenced.status, r_fenced.json()["error"].as_str()),
         (409, Some("lease_fenced"))
     );
+}
+
+#[test]
+fn cas_sync_checkpoint_rejects_blob_parent_snapshot() {
+    let (schema, owner, h) = setup("cas_parent_snapshot", StagingLimits::default());
+    let node = signer();
+    let job_id = "agent-cas-parent";
+    let (spec_sha, mut seq) = enroll_node(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "n-parent",
+        [0x55; 32],
+    );
+    let epoch = grant_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+
+    let (_s, local) = Scratch::open_store("parent-local");
+    let blob = b"not-a-snapshot-envelope".to_vec();
+    let blob_digest = sha256_of(&blob);
+    let blob_put = put(
+        &h,
+        &node,
+        &cas_object_path(&blob_digest.to_string(), job_id, epoch, CasObjectKind::Blob),
+        seq,
+        &blob,
+    );
+    assert_eq!(blob_put.status, 200, "{}", blob_put.json());
+    seq += 1;
+
+    let tree = Tree::from_entries(vec![]).unwrap();
+    let td = local.put_tree(&tree).unwrap();
+    assert_eq!(
+        put(
+            &h,
+            &node,
+            &cas_object_path(&td.to_string(), job_id, epoch, CasObjectKind::Tree),
+            seq,
+            &tree.encode().unwrap()
+        )
+        .status,
+        200
+    );
+    seq += 1;
+    let snap = Snapshot {
+        tree: td,
+        parents: vec![],
+        commit_body: b"author T <t@e> 1 +0000\n\nok\n".to_vec(),
+    };
+    let sd = local.put_merkle_snapshot(&snap).unwrap();
+    assert_eq!(
+        put(
+            &h,
+            &node,
+            &cas_object_path(&sd.to_string(), job_id, epoch, CasObjectKind::Snapshot),
+            seq,
+            &snap.encode().unwrap()
+        )
+        .status,
+        200
+    );
+    seq += 1;
+
+    let ck_body = wire_json::to_vec(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": sd.to_string(),
+        "parent_snapshot": blob_digest.to_string(),
+        "source_event_id": "e-parent",
+        "idempotency_key": "k-parent"
+    }));
+    let r = post(&h, &node, &checkpoint_path(job_id), seq, &ck_body);
+    assert_eq!(
+        (r.status, r.json()["error"].as_str()),
+        (400, Some("bad_request"))
+    );
+    drop(schema);
+}
+
+#[test]
+fn cas_sync_checkpoint_rejects_malformed_snapshot_lineage() {
+    let (schema, owner, h) = setup("cas_bad_lineage", StagingLimits::default());
+    let node = signer();
+    let job_id = "agent-cas-lineage";
+    let (spec_sha, mut seq) = enroll_node(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "n-lineage",
+        [0x56; 32],
+    );
+    let epoch = grant_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+
+    let (_s, local) = Scratch::open_store("lineage-local");
+    let tree = Tree::from_entries(vec![]).unwrap();
+    let td = local.put_tree(&tree).unwrap();
+    let gw_cas = Store::open(h.root.join("cas")).unwrap();
+    let body = b"ok\n";
+
+    // Repeated parent digests must be rejected before any ancestor/tree read.
+    let dup_parent = sha256_of(b"duplicate-parent");
+    let mut dup_raw = format!(
+        "spawn-snapshot-v1\ntree {td}\nparent {dup_parent}\nparent {dup_parent}\ncommit {}\n",
+        body.len()
+    )
+    .into_bytes();
+    dup_raw.extend_from_slice(body);
+    let dup_digest = sha256_of(&dup_raw);
+    gw_cas
+        .put(NS_TREE, &mut dup_raw.as_slice(), &dup_digest)
+        .unwrap();
+    let dup_ck = wire_json::to_vec(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": dup_digest.to_string(),
+        "source_event_id": "e-dup",
+        "idempotency_key": "k-dup"
+    }));
+    let dup_reply = post(&h, &node, &checkpoint_path(job_id), seq, &dup_ck);
+    assert_eq!(
+        (dup_reply.status, dup_reply.json()["error"].as_str()),
+        (400, Some("bad_request"))
+    );
+    seq += 1;
+
+    // More than MAX_LINEAGE_SNAPSHOTS parents is rejected immediately too.
+    let mut over_header = format!("spawn-snapshot-v1\ntree {td}\n");
+    for i in 0..=1024u32 {
+        let _ = writeln!(over_header, "parent {}", sha256_of(&i.to_be_bytes()));
+    }
+    let _ = writeln!(over_header, "commit {}", body.len());
+    let mut over_raw = over_header.into_bytes();
+    over_raw.extend_from_slice(body);
+    let over_digest = sha256_of(&over_raw);
+    gw_cas
+        .put(NS_TREE, &mut over_raw.as_slice(), &over_digest)
+        .unwrap();
+    let over_ck = wire_json::to_vec(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 2,
+        "snapshot": over_digest.to_string(),
+        "source_event_id": "e-over",
+        "idempotency_key": "k-over"
+    }));
+    let over_reply = post(&h, &node, &checkpoint_path(job_id), seq, &over_ck);
+    assert_eq!(
+        (over_reply.status, over_reply.json()["error"].as_str()),
+        (400, Some("bad_request"))
+    );
+    drop(schema);
+}
+
+#[test]
+fn cas_sync_batch_put_prevalidates_chunk_indexes() {
+    let (schema, owner, h) = setup("cas_batch_prevalidate", StagingLimits::default());
+    let node = signer();
+    let job_id = "agent-cas-prevalidate";
+    let (spec_sha, mut seq) = enroll_node(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "n-prevalidate",
+        [0x57; 32],
+    );
+    let epoch = grant_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let put_t = format!("/node/v1/cas/batch-put?job_id={job_id}&lease_epoch={epoch}");
+
+    // [valid Blob, ChunkIndex with missing chunk]: rejected before the Blob is written.
+    let blob = b"staging-bypass-blob".to_vec();
+    let blob_digest = sha256_of(&blob);
+    let missing_chunk = sha256_of(b"missing-chunk-payload");
+    let missing_len = 21u32;
+    let declared_digest = sha256_of(b"declared-whole-file");
+    let bad_idx = ChunkIndex {
+        file_id: declared_digest.clone(),
+        file_size: u64::from(missing_len),
+        chunker: CHUNKER_FASTCDC_V1,
+        chunks: vec![ChunkRef {
+            id: missing_chunk,
+            len: missing_len,
+        }],
+    };
+    let bad_frame = encode_batch_put(&[
+        CasBatchPutEntry {
+            digest: blob_digest.as_bytes(),
+            kind: CasObjectKind::Blob,
+            payload: blob,
+        },
+        CasBatchPutEntry {
+            digest: declared_digest.as_bytes(),
+            kind: CasObjectKind::ChunkIndex,
+            payload: bad_idx.encode().unwrap(),
+        },
+    ]);
+    let rejected = put(&h, &node, &put_t, seq, &bad_frame);
+    assert_eq!(
+        (rejected.status, rejected.json()["error"].as_str()),
+        (400, Some("bad_request"))
+    );
+    seq += 1;
+    let gw_cas = Store::open(h.root.join("cas")).unwrap();
+    assert!(
+        !gw_cas.has(&blob_digest),
+        "earlier batch entry must not be written when a later entry fails prevalidation"
+    );
+    assert!(!gw_cas.has_blob(&declared_digest));
+
+    // Chunks supplied earlier in the same batch satisfy ChunkIndex prevalidation.
+    let (c1, c2) = (&b"batch-chunk-one"[..], &b"batch-chunk-two"[..]);
+    let whole = [c1, c2].concat();
+    let file_id = sha256_of(&whole);
+    let (chunk1, chunk2) = (sha256_of(c1), sha256_of(c2));
+    let good_idx = ChunkIndex {
+        file_id: file_id.clone(),
+        file_size: u64::try_from(whole.len()).unwrap(),
+        chunker: CHUNKER_FASTCDC_V1,
+        chunks: vec![
+            ChunkRef {
+                id: chunk1.clone(),
+                len: u32::try_from(c1.len()).unwrap(),
+            },
+            ChunkRef {
+                id: chunk2.clone(),
+                len: u32::try_from(c2.len()).unwrap(),
+            },
+        ],
+    };
+    let good_frame = encode_batch_put(&[
+        CasBatchPutEntry {
+            digest: chunk1.as_bytes(),
+            kind: CasObjectKind::Chunk,
+            payload: c1.to_vec(),
+        },
+        CasBatchPutEntry {
+            digest: chunk2.as_bytes(),
+            kind: CasObjectKind::Chunk,
+            payload: c2.to_vec(),
+        },
+        CasBatchPutEntry {
+            digest: file_id.as_bytes(),
+            kind: CasObjectKind::ChunkIndex,
+            payload: good_idx.encode().unwrap(),
+        },
+    ]);
+    let accepted = put(&h, &node, &put_t, seq, &good_frame);
+    assert_eq!(accepted.status, 200, "{}", accepted.json());
+    let accepted_resp: Scb1PutResponse = serde_json::from_slice(&accepted.body).unwrap();
+    assert_eq!((accepted_resp.stored, accepted_resp.deduped), (3, 0));
+    drop(schema);
+}
+
+#[test]
+fn cas_sync_have_dedupes_duplicate_digests() {
+    let (schema, owner, h) = setup("cas_have_dupes", StagingLimits::default());
+    let node = signer();
+    let job_id = "agent-cas-have-dupes";
+    let (spec_sha, mut seq) = enroll_node(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "n-have-dupes",
+        [0x58; 32],
+    );
+    let epoch = grant_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let p1 = b"have-blob-1".to_vec();
+    let p2 = b"have-blob-2".to_vec();
+    let (d1, d2) = (sha256_of(&p1), sha256_of(&p2));
+    let frame = encode_batch_put(&[
+        CasBatchPutEntry {
+            digest: d1.as_bytes(),
+            kind: CasObjectKind::Blob,
+            payload: p1,
+        },
+        CasBatchPutEntry {
+            digest: d2.as_bytes(),
+            kind: CasObjectKind::Blob,
+            payload: p2,
+        },
+    ]);
+    let put_t = format!("/node/v1/cas/batch-put?job_id={job_id}&lease_epoch={epoch}");
+    let uploaded = put(&h, &node, &put_t, seq, &frame);
+    assert_eq!(uploaded.status, 200, "{}", uploaded.json());
+    seq += 1;
+
+    let missing = sha256_of(b"absent-have-digest");
+    let have_b = wire_json::to_vec(&json!({
+        "job_id": job_id,
+        "lease_epoch": epoch,
+        "digests": [
+            d1.to_string(),
+            missing.to_string(),
+            d1.to_string(),
+            d2.to_string(),
+            missing.to_string(),
+            d2.to_string()
+        ]
+    }));
+    let have_reply = post(&h, &node, "/node/v1/cas/have", seq, &have_b);
+    assert_eq!(have_reply.status, 200, "{}", have_reply.json());
+    let have = CasHaveResponse::parse(&have_reply.body).unwrap();
+    assert_eq!(
+        have.have,
+        vec![
+            d1.to_string(),
+            d1.to_string(),
+            d2.to_string(),
+            d2.to_string()
+        ]
+    );
+    assert_eq!(have.missing, vec![missing.to_string(), missing.to_string()]);
+    drop(schema);
 }
 
 #[test]
