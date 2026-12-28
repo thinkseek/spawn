@@ -1213,9 +1213,14 @@ fn pruned_sync_atomic_ref_update_and_recovery_after_head_lock() {
     ])
     .unwrap();
     assert_eq!(tree, "reference/README.md");
-    commit_sync_step(&local, "main", (&u0, &to), || {
-        Err("transient step failure".to_string())
-    })
+    commit_sync_step(
+        &local,
+        "main",
+        (&u0, &to),
+        None,
+        &std::cell::Cell::new(false),
+        || Err("transient step failure".to_string()),
+    )
     .expect_err("simulated step failure");
     assert_eq!(
         git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
@@ -1248,9 +1253,14 @@ fn sync_step_failure_rolls_back_main_and_next_sync_re_advances() {
         panic!("expected initial advance");
     };
     assert_eq!(from, c0);
-    let err = commit_sync_step(&local, "main", (&from, &to), || {
-        Err("transient step failure".to_string())
-    })
+    let err = commit_sync_step(
+        &local,
+        "main",
+        (&from, &to),
+        None,
+        &std::cell::Cell::new(false),
+        || Err("transient step failure".to_string()),
+    )
     .expect_err("step must fail");
     assert_eq!(err, "transient step failure");
     assert_eq!(
@@ -1269,7 +1279,124 @@ fn sync_step_failure_rolls_back_main_and_next_sync_re_advances() {
         (retry_from.as_str(), retry_to.as_str()),
         (c0.as_str(), to.as_str())
     );
-    commit_sync_step(&local, "main", (&retry_from, &retry_to), || Ok(())).expect("step succeeds");
+    commit_sync_step(
+        &local,
+        "main",
+        (&retry_from, &retry_to),
+        None,
+        &std::cell::Cell::new(false),
+        || Ok(()),
+    )
+    .expect("step succeeds");
+    assert_eq!(
+        sync_bare_repo(&local, "main"),
+        UpstreamSyncOutcome::Unchanged {}
+    );
+}
+
+#[test]
+fn pruned_sync_rollback_restores_head_and_upstream_ref() {
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-upstream-pruned-rb-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (_origin, url, u0, _orig_ref) = seed_origin_with_reference_tree(&root.0);
+    let local = root.0.join("source.git").to_string_lossy().to_string();
+    git(&["clone", "-q", "--bare", &url, &local]).unwrap();
+    git(&[
+        "--git-dir",
+        &local,
+        "config",
+        "spawn.upstream.pruneTopTree",
+        "reference",
+    ])
+    .unwrap();
+    let UpstreamSyncOutcome::Advanced { to: t0, .. } = sync_bare_repo(&local, "main") else {
+        panic!("expected initial pruned advance");
+    };
+    let uref = "refs/spawn-upstream/main";
+    assert_eq!(git(&["--git-dir", &local, "rev-parse", uref]).unwrap(), u0);
+
+    let work = root.0.join("work-origin");
+    let ws = work.to_string_lossy();
+    std::fs::write(work.join("engine/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    git(&["-C", &ws, "add", "."]).unwrap();
+    git(&[
+        "-C",
+        &ws,
+        "-c",
+        "user.name=upstream",
+        "-c",
+        "user.email=up@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "advance",
+    ])
+    .unwrap();
+    let u1 = git(&["-C", &ws, "rev-parse", "HEAD"]).unwrap();
+    push_main(&work);
+    let prev = git(&[
+        "--git-dir",
+        &local,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        uref,
+    ])
+    .ok();
+    let UpstreamSyncOutcome::Advanced { from, to, .. } = sync_bare_repo(&local, "main") else {
+        panic!("expected second pruned advance");
+    };
+    assert_eq!(from, t0);
+    assert_eq!(git(&["--git-dir", &local, "rev-parse", uref]).unwrap(), u1);
+    commit_sync_step(
+        &local,
+        "main",
+        (&from, &to),
+        prev.as_deref(),
+        &std::cell::Cell::new(false),
+        || Err("transient step failure before PG commit".to_string()),
+    )
+    .expect_err("simulated step failure");
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
+        t0
+    );
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", uref]).unwrap(),
+        u0,
+        "rollback before PG commit must also restore refs/spawn-upstream/main"
+    );
+}
+
+#[test]
+fn sync_step_after_d6_main_reanchor_keeps_source_head() {
+    let root = TempDir(
+        std::env::temp_dir().join(format!("spawn-upstream-reanchor-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root.0);
+    std::fs::create_dir_all(&root.0).unwrap();
+    let (local, c0, work_origin) = setup_bare_pair(&root.0);
+    let _c1 = commit_file(&work_origin, "a.txt", "v1\n", "c1");
+    push_main(&work_origin);
+    let UpstreamSyncOutcome::Advanced { from, to, .. } = sync_bare_repo(&local, "main") else {
+        panic!("expected initial advance");
+    };
+    assert_eq!(from, c0);
+    let reanchored = std::cell::Cell::new(false);
+    let err = commit_sync_step(&local, "main", (&from, &to), None, &reanchored, || {
+        reanchored.set(true);
+        Err("post-resync bookkeeping failed".to_string())
+    })
+    .expect_err("step must fail");
+    assert!(err.contains("re-anchored"), "{err}");
+    assert_eq!(
+        git(&["--git-dir", &local, "rev-parse", "refs/heads/main"]).unwrap(),
+        to,
+        "must not roll back source head after PG D6 main was re-anchored"
+    );
     assert_eq!(
         sync_bare_repo(&local, "main"),
         UpstreamSyncOutcome::Unchanged {}

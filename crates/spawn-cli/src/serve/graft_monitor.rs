@@ -498,9 +498,15 @@ pub(super) fn build_monitor_payload(
 pub(super) fn answer(
     guarded: super::GuardedRequest,
     query: &str,
+    access: &super::AuthPrincipal,
     shared: &super::Shared,
 ) -> Result<Option<super::GuardedRequest>, String> {
     if guarded.request().method() == &tiny_http::Method::Post {
+        if let Err((status, message)) =
+            super::authorize_mutation_request(guarded.request(), access, shared, "a monitor sample")
+        {
+            return super::finish(guarded, |req| super::respond_error(req, status, &message));
+        }
         return super::finish(guarded, respond_ingest);
     }
     if !super::is_read_method(guarded.request()) {

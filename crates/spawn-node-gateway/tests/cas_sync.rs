@@ -970,3 +970,137 @@ fn cas_sync_authz_isolation_staging_cap_and_scb1_batch_contract() {
         (&mut seq_a, &mut seq_b),
     );
 }
+
+fn upload_journal_checkpoint_objects(
+    h: &CoreHarness,
+    node: &NodeSigner,
+    job_id: &str,
+    epoch: u64,
+    seq: &mut u64,
+) -> spawn_cas::Digest {
+    let (_s, local) = Scratch::open_store("journal-local");
+    let blob = b"journal-heal-payload".to_vec();
+    let stored = local.put_blob(NS_BLOB, &mut blob.as_slice()).unwrap();
+    assert!(!stored.chunked);
+    let tree =
+        Tree::from_entries(vec![TreeEntry::file("w.bin", &stored.digest, stored.size)]).unwrap();
+    let td = local.put_tree(&tree).unwrap();
+    let snap = Snapshot {
+        tree: td.clone(),
+        parents: vec![],
+        commit_body: b"author T <t@e> 1 +0000\n\nok\n".to_vec(),
+    };
+    let sd = local.put_merkle_snapshot(&snap).unwrap();
+    for (digest, kind, body) in [
+        (
+            stored.digest.to_string(),
+            CasObjectKind::Blob,
+            blob.as_slice(),
+        ),
+        (
+            td.to_string(),
+            CasObjectKind::Tree,
+            tree.encode().unwrap().as_slice(),
+        ),
+        (
+            sd.to_string(),
+            CasObjectKind::Snapshot,
+            snap.encode().unwrap().as_slice(),
+        ),
+    ] {
+        let r = put(
+            h,
+            node,
+            &cas_object_path(&digest, job_id, epoch, kind),
+            *seq,
+            body,
+        );
+        assert_eq!(r.status, 200, "{}", r.json());
+        *seq += 1;
+    }
+    sd
+}
+
+#[test]
+fn cas_sync_checkpoint_journal_failure_is_retry_healed_by_dedup() {
+    let (schema, owner, h) = setup("cas_journal_heal", StagingLimits::default());
+    let node = signer();
+    let job_id = "agent-cas-journal";
+    let (spec_sha, mut seq) = enroll_node(
+        &owner,
+        &h,
+        &node,
+        &v("node_pubkey_b64u"),
+        "n-journal",
+        [0x5a; 32],
+    );
+    let epoch = grant_job(&owner, &h, &node, &spec_sha, &mut seq, job_id);
+    let sd = upload_journal_checkpoint_objects(&h, &node, job_id, epoch, &mut seq);
+    let ck_body = wire_json::to_vec(&json!({
+        "lease_epoch": epoch,
+        "turn_seq": 1,
+        "snapshot": sd.to_string(),
+        "source_event_id": "e-journal",
+        "idempotency_key": "k-journal"
+    }));
+    let journal_path = h.root.join("cas").join("refs.journal");
+    std::fs::create_dir(&journal_path).unwrap();
+    let failed = post(&h, &node, &checkpoint_path(job_id), seq, &ck_body);
+    assert_eq!(
+        (failed.status, failed.json()["error"].as_str()),
+        (
+            Refusal::Unavailable.status(),
+            Some(Refusal::Unavailable.error())
+        ),
+        "{}",
+        failed.json()
+    );
+    seq += 1;
+
+    // Removing the blocker lets the same idempotency key heal the missing entry.
+    std::fs::remove_dir(&journal_path).unwrap();
+    let healed = post(&h, &node, &checkpoint_path(job_id), seq, &ck_body);
+    assert_eq!(healed.status, 200, "{}", healed.json());
+    let ack: CheckpointResponse = serde_json::from_slice(&healed.body).unwrap();
+    assert!(ack.dedup);
+    seq += 1;
+    let journal = std::fs::read_to_string(&journal_path).unwrap();
+    let entries: Vec<spawn_cas::JournalEntry> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].new_snapshot, sd);
+    assert_eq!(entries[0].project, "spawn");
+    assert_eq!(entries[0].name, format!("remote-ckpt/{job_id}"));
+    assert_eq!(entries[0].kind, "wip");
+    assert_eq!(entries[0].old_snapshot, None);
+    let mut c = Client::connect(schema.url(), NoTls).unwrap();
+    c.batch_execute(&format!("set search_path to {}", schema.name()))
+        .unwrap();
+    let pg_seq: i64 = c
+        .query_one(
+            "select seq from spawn_ref_log where project = 'spawn' and name = $1",
+            &[&format!("remote-ckpt/{job_id}")],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(entries[0].seq, u64::try_from(pg_seq).unwrap());
+
+    // A repeat dedup retry is idempotent and does not append a duplicate journal line.
+    let again = post(&h, &node, &checkpoint_path(job_id), seq, &ck_body);
+    assert_eq!(again.status, 200, "{}", again.json());
+    assert!(
+        serde_json::from_slice::<CheckpointResponse>(&again.body)
+            .unwrap()
+            .dedup
+    );
+    assert_eq!(
+        std::fs::read_to_string(&journal_path)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    drop(schema);
+}

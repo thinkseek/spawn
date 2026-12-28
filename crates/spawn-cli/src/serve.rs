@@ -2709,7 +2709,7 @@ fn handle_api_request(
         return respond_get_answer(guarded, shared, || hardware_or_delivery_answer(path, query));
     }
     if path == "/api/graft/monitor" {
-        return graft_monitor::answer(guarded, query, shared);
+        return graft_monitor::answer(guarded, query, &access, shared);
     }
     if raw_sessions::is_raw_sessions_route(path) {
         return finish(guarded, |r| raw_sessions::respond(r, path, query, shared));
@@ -4591,7 +4591,7 @@ fn feature_scan_post(
     if *request.method() != Method::Post {
         return respond_not_allowed(request, "POST");
     }
-    if let Err((status, msg)) = authorize_origin_and_role(&request, access, "a scan") {
+    if let Err((status, msg)) = authorize_mutation_request(&request, access, shared, "a scan") {
         return respond_error(request, status, &msg);
     }
     let _ = read_body(&mut request);

@@ -337,6 +337,17 @@ fn sync_one(
     policy: &UpstreamPolicy,
     gates: &[String],
 ) -> UpstreamSyncOutcome {
+    let prev_upstream = git_in(
+        src,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/spawn-upstream/{br}"),
+        ],
+    )
+    .ok();
+    let main_reanchored = std::cell::Cell::new(false);
     let out = match policy {
         UpstreamPolicy::GraftPrimary {
             graft_url,
@@ -371,7 +382,19 @@ fn sync_one(
             import_d6(store, root, &mirror, "upstream sync")?;
             let ws = sources::open_workspace_store_readonly(&mirror, root, store)?;
             let d6 = ws.d6_workspace();
-            super::landing::resync_d6_main_atomic(store, d6, to, "upstream sync diverged")?;
+            let resync =
+                super::landing::resync_d6_main_atomic(store, d6, to, "upstream sync diverged");
+            if resync.is_err()
+                && d6
+                    .main_snapshot()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|snap| snap.git_oid.to_hex() == *to)
+            {
+                main_reanchored.set(true);
+            }
+            resync?;
+            main_reanchored.set(true);
         }
         import_d6(store, root, &mirror, "upstream sync")?;
         let rec = json!({"type": "source.moved", "source": src, "from": from, "to": to, "by": "upstream"});
@@ -386,7 +409,14 @@ fn sync_one(
         }
         Ok(())
     };
-    if let Err(e) = commit_sync_step(src, br, (from, to), step) {
+    if let Err(e) = commit_sync_step(
+        src,
+        br,
+        (from, to),
+        prev_upstream.as_deref(),
+        &main_reanchored,
+        step,
+    ) {
         return UpstreamSyncOutcome::Failed(e);
     }
     refresh_controllers(src, to, gates);
@@ -397,12 +427,36 @@ fn commit_sync_step(
     src: &str,
     br: &str,
     (from, to): (&str, &str),
+    prev_upstream: Option<&str>,
+    main_reanchored: &std::cell::Cell<bool>,
     step: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     if let Err(e) = step() {
+        if main_reanchored.get() {
+            eprintln!("integrate: keeping source head {br} at {to} after D6 main re-anchored: {e}");
+            return Err(format!(
+                "{e} (D6 main re-anchored at {}; keeping source head without split rollback)",
+                short_commit(to)
+            ));
+        }
         let head = format!("refs/heads/{br}");
         if let Err(rb) = git_in(src, &["update-ref", &head, from, to]) {
             eprintln!("integrate: rollback {head} {to} -> {from} failed: {rb}");
+        }
+        let uref = format!("refs/spawn-upstream/{br}");
+        let current = git_in(src, &["rev-parse", "--verify", "--quiet", &uref]).ok();
+        if current.as_deref() != prev_upstream {
+            let restored = match (prev_upstream, current.as_deref()) {
+                (Some(prev), Some(cur)) => git_in(src, &["update-ref", &uref, prev, cur]),
+                (None, Some(cur)) => git_in(src, &["update-ref", "-d", &uref, cur]),
+                _ => Ok(String::new()),
+            };
+            if let Err(rb) = restored {
+                eprintln!(
+                    "integrate: rollback {uref} to {} failed: {rb}",
+                    prev_upstream.unwrap_or("<absent>")
+                );
+            }
         }
         return Err(e);
     }
@@ -1141,7 +1195,7 @@ pub(super) fn graft_change_id_push_option(task_id: i64) -> String {
     format!("change-id={}", graft_change_id(task_id))
 }
 
-pub(super) fn push_owner_to_graft(
+fn push_graft_lease(
     dir: &str,
     source: &str,
     branch: &str,
@@ -1162,14 +1216,52 @@ pub(super) fn push_owner_to_graft(
         .filter(|s| !s.is_empty())
         .unwrap_or(&default_branch);
     let git_url = format!("{graft_url}/{repo_slug}.git");
+    push_lease_to(
+        dir,
+        &git_url,
+        short_br,
+        expected_main,
+        new_oid,
+        token.as_deref().map(String::as_str),
+    )?;
+    Ok(true)
+}
+
+pub(super) fn push_lease_to(
+    dir: &str,
+    git_url: &str,
+    short_br: &str,
+    expected_main: &str,
+    new_oid: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
     let lease = format!("--force-with-lease=refs/heads/{short_br}:{expected_main}");
     let spec = format!("{new_oid}:refs/heads/{short_br}");
     git_in_with_bearer(
         dir,
-        &["push", "--quiet", &lease, "--", &git_url, &spec],
-        token.as_deref().map(String::as_str),
+        &["push", "--quiet", &lease, "--", git_url, &spec],
+        token,
     )?;
-    Ok(true)
+    Ok(())
+}
+
+pub(super) fn push_owner_to_graft(
+    dir: &str,
+    source: &str,
+    branch: &str,
+    expected_main: &str,
+    new_oid: &str,
+) -> Result<bool, String> {
+    push_graft_lease(dir, source, branch, expected_main, new_oid)
+}
+
+pub(super) fn rollback_owner_to_graft(
+    source: &str,
+    branch: &str,
+    expected_main: &str,
+    new_oid: &str,
+) -> Result<bool, String> {
+    push_graft_lease(source, source, branch, expected_main, new_oid)
 }
 
 fn find_graft_change_number(

@@ -2339,6 +2339,7 @@
         "crates/spawn-cli/src/integrate/landing_tests.rs",
         "crates/spawn-cli/src/integrate/main_red_tests.rs",
         "crates/spawn-cli/src/integrate/owner.rs",
+        "crates/spawn-cli/src/integrate/owner_tests.rs",
         "crates/spawn-cli/src/integrate/reads.rs",
         "crates/spawn-cli/src/integrate/registry_hygiene_tests.rs",
         "crates/spawn-cli/src/integrate/remote.rs",
@@ -3767,6 +3768,7 @@
         "crates/spawn-cli/src/serve/tests/auth_and_writes.rs",
         "crates/spawn-cli/src/serve/tests/listener_and_static.rs",
         "crates/spawn-cli/src/serve/tests/mod.rs",
+        "crates/spawn-cli/src/serve/tests/monitor_scan_guards.rs",
         "crates/spawn-cli/src/serve/tests/push_delivery.rs",
         "crates/spawn-cli/src/serve/tests/push_enqueue.rs",
         "crates/spawn-cli/src/serve/tests/push_unit.rs",
@@ -5447,6 +5449,7 @@
       "summary": "Native ttyd-style interactive attach for every controllable terminal (Spawn-managed and external tmux/herdr carriers), with the gateway/protocol bridge parity that relays observe frames and bounded interactive input/resize across machines (PR #549, #558).",
       "files": [
         "crates/spawn-cli/src/serve/attach.rs",
+        "crates/spawn-cli/src/serve/attach_ticket_tests.rs",
         "crates/spawn-host/src/herdr_global.rs",
         "crates/spawn-node-gateway/src/terminal_bridge.rs",
         "crates/spawn-node-gateway/src/terminal_bridge/runtime.rs",

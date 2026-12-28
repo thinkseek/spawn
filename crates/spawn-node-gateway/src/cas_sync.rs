@@ -1848,20 +1848,8 @@ impl Gateway {
         )?;
         let recorded_at_ms = called.answer["recorded_at_ms"].as_u64().unwrap_or(now);
         let dedup = called.answer["dedup"].as_bool().unwrap_or(false);
+        let journal_result = append_checkpoint_journal(cas, &called.answer, &snapshot_digest, now);
         if !dedup {
-            match checkpoint_journal_entry(&called.answer, &snapshot_digest, now) {
-                Ok(entry) => {
-                    if let Err(err) = cas.append_ref_journal(&entry) {
-                        eprintln!(
-                            "spawn-node-gateway: refs.journal append failed after checkpoint commit job={job_id} seq={}: {err}",
-                            entry.seq
-                        );
-                    }
-                }
-                Err(reason) => eprintln!(
-                    "spawn-node-gateway: cannot build refs.journal entry for checkpoint job={job_id}: {reason}"
-                ),
-            }
             self.cas_grants.invalidate_closure(&snapshot_digest, true);
         }
         drop(journal_lock);
@@ -1874,6 +1862,10 @@ impl Gateway {
             pre_commit_gen,
             &graph.digests,
         );
+        if let Err(reason) = journal_result {
+            eprintln!("spawn-node-gateway: checkpoint refs.journal failed job={job_id}: {reason}");
+            return Err(Answer::Refuse(Refusal::Unavailable));
+        }
         let resp = CheckpointResponse {
             v: VERSION,
             job_id: job_id.to_string(),
@@ -1886,6 +1878,36 @@ impl Gateway {
             server_time_ms: now,
         };
         Ok(self.signed(200, rid, now, json::to_vec(&resp)))
+    }
+}
+
+fn append_checkpoint_journal(
+    cas: &Store,
+    answer: &serde_json::Value,
+    new_snapshot: &Digest,
+    now_ms: u64,
+) -> Result<(), String> {
+    let entry = checkpoint_journal_entry(answer, new_snapshot, now_ms)?;
+    let latest = cas
+        .latest_seq()
+        .map_err(|e| format!("read refs.journal latest seq: {e}"))?;
+    if latest < entry.seq {
+        return cas
+            .append_ref_journal(&entry)
+            .map_err(|e| format!("append refs.journal seq {}: {e}", entry.seq));
+    }
+    let present = cas
+        .read_ref_journal()
+        .map_err(|e| format!("read refs.journal: {e}"))?
+        .iter()
+        .any(|e| e.seq == entry.seq);
+    if present {
+        Ok(())
+    } else {
+        Err(format!(
+            "refs.journal missing checkpoint seq {} (latest {latest})",
+            entry.seq
+        ))
     }
 }
 
