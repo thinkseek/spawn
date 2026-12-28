@@ -299,3 +299,116 @@ fn raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection() {
     drop(server);
     let _ = std::fs::remove_dir_all(raw_dir.parent().unwrap());
 }
+
+fn start_no_db_gateway(
+    public_key: Option<&ArchivePublicKey>,
+    raw_dir: Option<&std::path::Path>,
+) -> (Server, Arc<Gateway>, PathBuf) {
+    let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("spawn-raww-gw-{}-{seq}", std::process::id()));
+    let (artifacts, results) = (root.join("artifacts"), root.join("results"));
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::create_dir_all(&results).unwrap();
+    let connector: Connector = Arc::new(|| Err("no database in this test".into()));
+    let gw = Arc::new(
+        Gateway::new(Settings {
+            primary: primary_key(),
+            cells: vec!["c0".to_string()],
+            public_prefix: String::new(),
+            artifacts,
+            results,
+            cas_dir: None,
+            staging_limits: StagingLimits::default(),
+            s3_offload: None,
+            raw_archive_pubkey: public_key.map(ArchivePublicKey::encode),
+            raw_sessions_dir: raw_dir.map(PathBuf::from),
+            clock: Arc::new(now_ms),
+            connector,
+            db_pool: spawn_node_gateway::DEFAULT_DB_POOL,
+            db_acquire_ms: spawn_node_gateway::dbpool::DEFAULT_DB_ACQUIRE_MS,
+        })
+        .unwrap(),
+    );
+    let node = node_signer();
+    gw.keys()
+        .insert(&node.node_id, node.key.public_key(), &node.boot_id);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = spawn_with(listener, &gw, 2, Timeouts::default()).unwrap();
+    (server, gw, root)
+}
+
+fn count_files(dir: &std::path::Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() { count_files(&path) } else { 1 }
+        })
+        .sum()
+}
+
+#[test]
+fn raw_session_refused_without_recipient_key_or_backend_and_cleans_blob_on_ledger_refusal() {
+    let plain = b"{\"role\":\"user\",\"content\":\"hello\"}\n";
+    let secret_key = ArchiveSecretKey::generate().unwrap();
+    let public_key = secret_key.public_key();
+    let sealed = seal(&public_key, plain).unwrap();
+    let meta = RawSessionSegmentMeta {
+        v: VERSION,
+        cell_id: "c0".into(),
+        source_kind: RawSourceKind::SpawnRemoteJob,
+        engine: "claude".into(),
+        artifact_kind: RawArtifactKind::NativeTranscript,
+        session_key: "job:agent-1:native".into(),
+        logical_path: "jobs/agent-1/1/native.jsonl".into(),
+        job_id: Some("agent-1".into()),
+        lease_epoch: Some(1),
+        spawn_session_id: Some("sess-1".into()),
+        native_session_id: Some("native-1".into()),
+        generation: 0,
+        byte_offset: 0,
+        plain_bytes: plain.len() as u64,
+        plain_sha256: sha256_hex(plain),
+        ciphertext_bytes: sealed.len() as u64,
+        ciphertext_sha256: sha256_hex(&sealed),
+        recipient_key_id: public_key.key_id(),
+        captured_at_ms: now_ms(),
+    };
+    let node = node_signer();
+
+    let no_key_dir = std::env::temp_dir().join(format!(
+        "spawn-raw-nokey-{}-{}",
+        std::process::id(),
+        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let (server, _gw, root) = start_no_db_gateway(None, Some(&no_key_dir));
+    assert_eq!(post_segment(server.addr(), &node, 1, &meta, &sealed).0, 400);
+    assert_eq!(count_files(&no_key_dir), 0);
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+
+    let (server, _gw, root) = start_no_db_gateway(Some(&public_key), None);
+    assert_eq!(post_segment(server.addr(), &node, 1, &meta, &sealed).0, 400);
+    drop(server);
+    let _ = std::fs::remove_dir_all(root);
+
+    let raw_dir = std::env::temp_dir().join(format!(
+        "spawn-raw-cleanup-{}-{}",
+        std::process::id(),
+        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let (server, _gw, root) = start_no_db_gateway(Some(&public_key), Some(&raw_dir));
+    let (status, body) = post_segment(server.addr(), &node, 1, &meta, &sealed);
+    assert_eq!(status, 503, "body: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        count_files(&raw_dir),
+        0,
+        "refused ledger call must remove the newly written segment blob"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(raw_dir);
+    let _ = std::fs::remove_dir_all(root);
+}

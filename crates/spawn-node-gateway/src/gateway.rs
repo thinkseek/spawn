@@ -5,7 +5,6 @@
 use std::io::{self, BufRead as _, Read as _};
 use std::net::{IpAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -134,7 +133,7 @@ pub struct Gateway {
     s3_offload: Option<Arc<S3Offload>>,
     raw_archive_pubkey: Option<String>,
     raw_archive_key_id: Option<String>,
-    raw_sessions_dir: PathBuf,
+    raw_sessions_dir: Option<PathBuf>,
     clock: Clock,
     db_pool: Arc<PgPool>,
     pub(crate) keys: Arc<KeyCache>,
@@ -144,7 +143,6 @@ pub struct Gateway {
     in_flight: Arc<InFlight>,
     terminal_bridge: Arc<TerminalBridge>,
     spool: results::Spool,
-    db_calls: AtomicU64,
 }
 
 pub(crate) struct NodeAuthGuard<'a> {
@@ -313,9 +311,7 @@ impl Gateway {
                 .ok()
                 .map(|pk| pk.key_id())
         });
-        let raw_sessions_dir = settings
-            .raw_sessions_dir
-            .unwrap_or_else(|| settings.artifacts.join("raw-sessions"));
+        let raw_sessions_dir = settings.raw_sessions_dir;
         Ok(Self {
             primary: settings.primary,
             cells: settings.cells,
@@ -341,7 +337,6 @@ impl Gateway {
             in_flight: Arc::new(InFlight::default()),
             terminal_bridge,
             spool,
-            db_calls: AtomicU64::new(0),
         })
     }
 
@@ -400,19 +395,9 @@ impl Gateway {
         self.limiter.set_rates(rates);
     }
 
-    /// Active rate-limit allowances.
-    pub fn rates(&self) -> Rates {
-        self.limiter.rates()
-    }
-
     /// Primary Ed25519 public key.
     pub fn primary_key(&self) -> PublicKey {
         self.primary.public_key()
-    }
-
-    /// Total database calls made so far.
-    pub fn db_calls(&self) -> u64 {
-        self.db_calls.load(Ordering::SeqCst)
     }
 
     /// Current shared-pool occupancy and busy-timeout counters for status
@@ -452,8 +437,14 @@ impl Gateway {
         self.raw_archive_key_id.as_deref()
     }
 
-    pub(crate) fn raw_sessions_dir(&self) -> &std::path::Path {
-        &self.raw_sessions_dir
+    pub(crate) fn raw_sessions_dir(&self) -> Option<&std::path::Path> {
+        self.raw_sessions_dir.as_deref()
+    }
+
+    pub(crate) fn raw_sessions_tmp_root(&self) -> PathBuf {
+        self.raw_sessions_dir
+            .clone()
+            .unwrap_or_else(|| self.artifacts.join("raw-sessions"))
     }
 
     pub(crate) fn raw_sessions_s3(&self) -> Option<&S3Offload> {
@@ -777,7 +768,6 @@ impl Gateway {
         &self,
         deadline: Instant,
     ) -> Result<PooledStore<'_>, Answer> {
-        self.db_calls.fetch_add(1, Ordering::SeqCst);
         let budget = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1));
@@ -1552,6 +1542,7 @@ pub(crate) fn read_signed_body(
         _ => None,
     };
     if let Some(cap) = line_cap {
+        request.arm_meta_deadline();
         let window = len.min(cap as u64 + 1);
         request
             .body()
@@ -1565,6 +1556,7 @@ pub(crate) fn read_signed_body(
                 BAD
             });
         }
+        request.arm_body_progress();
     } else {
         request
             .body()
@@ -1624,6 +1616,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use spawn_node_proto::response::verify_response;
+    use std::sync::atomic::Ordering;
 
     const AGENT_GRANT_V2: &str = r#"{"v":1,"job_id":"agent-0123456789abcdef","lease_epoch":1,"node_id":"3f6c1b2e9d8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e","kind":"agent","expires_ms":1793771200000,"attempt":1,"cost":{"agent_claude":1,"tmpfs_mb":32768},"timeout_s":14400,"inputs":{"engine":"claude","terminal":"agent-0123456789abcdef","workspace":{"repo":"spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},"prompt_mode":"oneshot","initial_prompt":"Fix the flaky test.\n\nCommit your work; write .spawn/report.md.","model":"claude-opus-5-5"},"env":{"SPAWN_EXECUTION_ID":"agent-0123456789abcdef","SPAWN_MISSION_ID":"7","SPAWN_TASK_ID":"42"}}"#;
 

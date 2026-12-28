@@ -66,10 +66,30 @@ impl Timeouts {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BodyProgress {
+    started: Instant,
+    base: Duration,
+    min_rate: u64,
+    bytes: u64,
+}
+
+impl BodyProgress {
+    fn deadline(self) -> Instant {
+        let extra = self
+            .base
+            .saturating_add(Duration::from_secs(self.bytes / self.min_rate.max(1)));
+        self.started
+            .checked_add(extra)
+            .unwrap_or_else(|| self.started + Duration::from_hours(1))
+    }
+}
+
 /// Socket reader enforcing per-read stall timeout, request deadline, and drain cut-off.
 pub struct TimedStream {
     stream: TcpStream,
     deadline: Cell<Option<Instant>>,
+    progress: Cell<Option<BodyProgress>>,
     last_read_timeout: Option<Duration>,
     stop: Arc<Stop>,
 }
@@ -77,25 +97,40 @@ pub struct TimedStream {
 impl TimedStream {
     fn set_deadline(&self, after: Duration) {
         self.deadline.set(Some(Instant::now() + after));
+        self.progress.set(None);
+    }
+
+    fn set_body_progress(&self, timeouts: Timeouts) {
+        self.deadline.set(None);
+        self.progress.set(Some(BodyProgress {
+            started: Instant::now(),
+            base: timeouts.body_base,
+            min_rate: timeouts.body_min_rate,
+            bytes: 0,
+        }));
     }
 }
 
 impl Read for TimedStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let stalled = Instant::now() + READ_TIMEOUT;
+        let progress = self.progress.get();
         loop {
+            let now = Instant::now();
             let mut until = stalled;
             if let Some(deadline) = self.deadline.get() {
                 until = until.min(deadline);
             }
+            if let Some(p) = progress {
+                until = until.min(p.deadline());
+            }
             if let Some(cut) = self.stop.cut() {
                 until = until.min(cut);
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if now >= until {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "deadline passed"));
             }
-            let timeout = left.min(READ_LOOK);
+            let timeout = until.saturating_duration_since(now).min(READ_LOOK);
             if self.last_read_timeout != Some(timeout) {
                 self.stream.set_read_timeout(Some(timeout))?;
                 self.last_read_timeout = Some(timeout);
@@ -106,7 +141,14 @@ impl Read for TimedStream {
                         err.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) => {}
-                other => return other,
+                Ok(read) => {
+                    if let Some(mut p) = self.progress.get() {
+                        p.bytes = p.bytes.saturating_add(read as u64);
+                        self.progress.set(Some(p));
+                    }
+                    return Ok(read);
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -125,6 +167,7 @@ pub struct Request<'a> {
     body: io::Take<&'a mut BufReader<TimedStream>>,
     writer: &'a mut TcpStream,
     continue_pending: bool,
+    timeouts: Timeouts,
 }
 
 impl Request<'_> {
@@ -171,6 +214,22 @@ impl Request<'_> {
     /// Framed body bytes still unread.
     pub fn body_remaining(&self) -> u64 {
         self.body.limit()
+    }
+
+    /// Arms a small fixed deadline for reading a body prefix such as a meta line.
+    pub(crate) fn arm_meta_deadline(&mut self) {
+        self.body
+            .get_mut()
+            .get_mut()
+            .set_deadline(self.timeouts.head);
+    }
+
+    /// Rearms the progress-rate deadline for the rest of the framed body.
+    pub(crate) fn arm_body_progress(&mut self) {
+        self.body
+            .get_mut()
+            .get_mut()
+            .set_body_progress(self.timeouts);
     }
 }
 
@@ -574,6 +633,7 @@ fn connection<H: Handler>(
     let mut reader = BufReader::new(TimedStream {
         stream,
         deadline: Cell::new(None),
+        progress: Cell::new(None),
         last_read_timeout: None,
         stop: Arc::clone(stop),
     });
@@ -603,9 +663,7 @@ fn connection<H: Handler>(
             n.eq_ignore_ascii_case("Expect") && v.eq_ignore_ascii_case("100-continue")
         });
         let head_only = method == "HEAD";
-        reader
-            .get_ref()
-            .set_deadline(timeouts.body(framed.unwrap_or(0)));
+        reader.get_ref().set_body_progress(timeouts);
         let mut request = Request {
             method,
             target: target.clone(),
@@ -614,6 +672,7 @@ fn connection<H: Handler>(
             body: (&mut reader).take(framed.unwrap_or(0)),
             writer: &mut writer,
             continue_pending: expect_continue,
+            timeouts,
         };
         let wants_close = http10 || request.has_header_token("Connection", "close");
         let (outcome, panicked) = invoke_handler(handler, &mut request, &target);

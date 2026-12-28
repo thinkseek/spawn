@@ -26,6 +26,8 @@ use spawn_node_proto::terminal_bridge::{
 use crate::http::BridgeSocket;
 use crate::lock;
 
+#[cfg(test)]
+mod audit44_tests;
 mod runtime;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -531,6 +533,14 @@ impl BridgeAuth {
     }
 }
 
+#[derive(Default)]
+enum ListenerState {
+    #[default]
+    None,
+    Starting,
+    Running(JoinHandle<()>),
+}
+
 struct BridgeInner {
     next_id: AtomicU64,
     draining: AtomicBool,
@@ -542,7 +552,7 @@ struct BridgeInner {
     auth: BridgeAuth,
     runtime: Option<Arc<crate::dbpool::PgPool>>,
     runtime_pool: Mutex<Option<runtime::RuntimePool>>,
-    listener: Mutex<Option<JoinHandle<()>>>,
+    listener: Mutex<ListenerState>,
 }
 
 impl BridgeInner {
@@ -1893,6 +1903,15 @@ impl NodeLoopState {
                                 .extend_within_cap(&buf[..n], MAX_BRIDGE_WS_PAYLOAD)
                             {
                                 close_reason = Some("admin rx cap exceeded".to_string());
+                                break;
+                            }
+                            if let Some(reason) = Self::process_admin_rx_into(
+                                &mut self.ws_out,
+                                &self.session,
+                                stream_id,
+                                stream,
+                            ) {
+                                close_reason = Some(reason);
                                 break;
                             }
                         }

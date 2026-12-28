@@ -7,10 +7,12 @@
 
 mod common;
 
-use std::net::{IpAddr, Ipv4Addr, TcpListener};
+use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
     CoreHarness, Req, boot_id, fixtures, node_id, node_key, now_ms, primary_key, raw_to, read,
@@ -28,10 +30,43 @@ use spawn_node_gateway::{Connector, StagingLimits};
 use spawn_node_proto::cas_batch::{CasBatchPutEntry, encode_batch_put};
 use spawn_node_proto::cas_sync::CasObjectKind;
 use spawn_node_proto::codec::sha256_hex;
-use spawn_node_proto::{Limit, Method};
+use spawn_node_proto::{Limit, Method, NodeSigner};
 
 fn no_db() -> Connector {
     Arc::new(|| Err("no database in this test".into()))
+}
+
+fn signed_headers(
+    signer: &NodeSigner,
+    method: Method,
+    target: &str,
+    seq: u64,
+    signed_body: &[u8],
+    content_length: u64,
+) -> Vec<u8> {
+    let env = signer
+        .sign(method, target, seq, now_ms(), signed_body)
+        .unwrap();
+    let mut head = format!(
+        "{} {target} HTTP/1.1\r\nHost: gateway\r\nContent-Length: {content_length}\r\nConnection: close\r\n",
+        method.as_str()
+    );
+    for (name, value) in env.to_headers() {
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+fn read_status_within(stream: &mut TcpStream, timeout: Duration) -> (String, Duration) {
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let started = Instant::now();
+    let mut buf = [0u8; 512];
+    let n = stream.read(&mut buf).expect("status line before deadline");
+    (
+        String::from_utf8_lossy(&buf[..n]).into_owned(),
+        started.elapsed(),
+    )
 }
 
 fn assert_prefix_and_pkcs8_contract(h: &CoreHarness, beat: &[u8]) {
@@ -181,6 +216,37 @@ fn fixtures_rejects_prefix_artifacts_rate_limits_and_pkcs8() {
     assert_prefix_and_pkcs8_contract(&h, &beat);
 }
 
+fn assert_head_read_only_artifact(
+    artifacts: &std::path::Path,
+    srv_addr: std::net::SocketAddr,
+    auth: &[(String, String)],
+    digest: &str,
+    size: usize,
+) {
+    let art_path = spawn_node_gateway::artifacts::artifact_path(
+        artifacts,
+        &spawn_cas::Digest::parse(digest).unwrap(),
+    );
+    std::fs::set_permissions(
+        &art_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o444),
+    )
+    .unwrap();
+    let head_ro = send_to(
+        srv_addr,
+        "HEAD",
+        &format!("/internal/v1/artifacts/{digest}"),
+        auth,
+        None,
+    );
+    assert_eq!(head_ro.status, 200);
+    let expected = size.to_string();
+    assert_eq!(
+        head_ro.header(HEADER_ARTIFACT_SIZE),
+        Some(expected.as_str())
+    );
+}
+
 fn assert_results_symlinks_and_reclaim(
     h: &CoreHarness,
     results: &std::path::Path,
@@ -297,6 +363,8 @@ fn admin_bridge_artifacts_results_symlinks_and_isolation() {
         200
     );
 
+    assert_head_read_only_artifact(&artifacts, srv.addr(), &auth, &digest, payload.len());
+
     let art_target = format!("/node/v1/artifacts/{digest}");
     let full = h.signed(
         &signer(),
@@ -329,6 +397,78 @@ fn admin_bridge_artifacts_results_symlinks_and_isolation() {
     assert_eq!((range.status, range.body.as_slice()), (206, &payload[..8]));
 
     assert_results_symlinks_and_reclaim(&h, &results, srv.addr(), &auth);
+}
+
+#[test]
+fn pre_auth_body_progress_deadline_rejects_declared_length_slowloris() {
+    let timeouts = Timeouts {
+        body_base: Duration::from_millis(150),
+        body_min_rate: 1,
+        ..Timeouts::default()
+    };
+    let (h, gw, _) = CoreHarness::start_inner(
+        "slow-body",
+        no_db(),
+        "",
+        timeouts,
+        2,
+        StagingLimits::default(),
+    );
+    gw.keys()
+        .insert(&node_id(), node_key().public_key(), &boot_id());
+    let head = signed_headers(
+        &signer(),
+        Method::Post,
+        "/node/v1/heartbeat",
+        1,
+        b"{}",
+        4096,
+    );
+    let mut stream = TcpStream::connect(h.addr).unwrap();
+    stream.write_all(&head).unwrap();
+    let (text, elapsed) = read_status_within(&mut stream, Duration::from_secs(3));
+    assert!(text.starts_with("HTTP/1.1 400"), "got: {text:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "slowloris held the worker for {elapsed:?}"
+    );
+}
+
+#[test]
+fn result_meta_line_uses_small_fixed_deadline_not_declared_length() {
+    let timeouts = Timeouts {
+        head: Duration::from_millis(150),
+        body_base: Duration::from_secs(30),
+        body_min_rate: 1,
+        ..Timeouts::default()
+    };
+    let (h, gw, _) = CoreHarness::start_inner(
+        "meta-line",
+        no_db(),
+        "",
+        timeouts,
+        2,
+        StagingLimits::default(),
+    );
+    gw.keys()
+        .insert(&node_id(), node_key().public_key(), &boot_id());
+    let head = signed_headers(
+        &signer(),
+        Method::Post,
+        "/node/v1/jobs/agent-1/result",
+        1,
+        b"{}",
+        1_000_000,
+    );
+    let mut stream = TcpStream::connect(h.addr).unwrap();
+    stream.write_all(&head).unwrap();
+    stream.write_all(b"{\"v\":1").unwrap();
+    let (text, elapsed) = read_status_within(&mut stream, Duration::from_secs(3));
+    assert!(text.starts_with("HTTP/1.1 400"), "got: {text:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "partial result meta line held the worker for {elapsed:?}"
+    );
 }
 
 fn assert_core_module_contracts() {
@@ -468,7 +608,8 @@ fn scb1_pre_auth_validation_and_core_module_contracts() {
     let r = signed_scb1(&h, Method::Put, put_t, 3, b"BAD!");
     assert_eq!(
         (r.status, r.json()["error"].as_str()),
-        (400, Some("bad_request"))
+        (503, Some("busy")),
+        "lease authorization must run before batch decoding"
     );
 
     let bad_hash = encode_batch_put(&[CasBatchPutEntry {
@@ -477,10 +618,7 @@ fn scb1_pre_auth_validation_and_core_module_contracts() {
         payload: b"hi".to_vec(),
     }]);
     let r = signed_scb1(&h, Method::Put, put_t, 4, &bad_hash);
-    assert_eq!(
-        (r.status, r.json()["error"].as_str()),
-        (400, Some("bad_request"))
-    );
+    assert_eq!((r.status, r.json()["error"].as_str()), (503, Some("busy")));
 
     let ok_frame = encode_batch_put(&[CasBatchPutEntry {
         digest: sha256_of(b"hi").as_bytes(),

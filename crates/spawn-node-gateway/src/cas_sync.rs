@@ -47,17 +47,6 @@ impl Default for StagingLimits {
     }
 }
 
-impl StagingLimits {
-    /// Builds explicit staging limits.
-    pub fn with_limits(per_job_max: u64, global_max: u64, ttl_ms: u64) -> Self {
-        Self {
-            per_job_max,
-            global_max,
-            ttl_ms,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct JobStaging {
     node_id: String,
@@ -110,11 +99,6 @@ impl StagingBudget {
             limits,
             state: Mutex::default(),
         }
-    }
-
-    /// Builds a budget with explicit per-job cap, global cap, and idle TTL.
-    pub fn with_limits(per_job_max: u64, global_max: u64, ttl_ms: u64) -> Self {
-        Self::new(StagingLimits::with_limits(per_job_max, global_max, ttl_ms))
     }
 
     fn evict_expired(state: &mut StagingState, ttl_ms: u64, now_ms: u64) {
@@ -1590,13 +1574,13 @@ impl Gateway {
         now: u64,
         rid: &Rid,
     ) -> Flow {
+        self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, true, now)?;
         let batch = decode_batch_put(checked.signed_body).map_err(|_| BAD)?;
         let DecodedBatchPut {
             digests,
             decoded,
             total_bytes,
         } = decode_batch_put_entries(&batch.entries)?;
-        self.authorize_cas_lease(checked, &query.job_id, query.lease_epoch, true, now)?;
         let cas = self.cas_store()?;
         prevalidate_batch_entries(cas, &batch.entries, &decoded, &digests)?;
         let upload_slots = self

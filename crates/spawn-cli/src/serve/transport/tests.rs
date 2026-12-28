@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -14,11 +14,13 @@ use tiny_http::Response;
 
 use super::{
     Ask, BoundServer, BridgeHandle, BridgeLink, Client, ClientDirection, ClientFraming, Clocks,
-    Closing, Connection, Door, FrameError, Gate, HeaderBodyMode, MAX_ABORT_DEADLINES,
-    MAX_RELAY_CONTENT_LENGTH, MAX_RELAY_HEADER_BYTES, NEXT_ABORT_TOKEN, Open, PeerTable, Pending,
-    Relay, RequestLineInfo, RequestLineProtocol, SCRATCH, SentinelFilter, Step, StreamDeadline,
-    TransportAbort, UpgradeGrantFilter, UpgradeRefused, closing_deadline_passed,
-    mint_close_sentinel, parse_header_routing, tiny_http_connection_closes,
+    Closing, Connection, DOWNSTREAM_STALL_TIMEOUT, Door, FrameError, Gate, HeaderBodyMode,
+    IDLE_KEEPALIVE_TIMEOUT, MAX_ABORT_DEADLINES, MAX_RELAY_CONNECTIONS, MAX_RELAY_CONTENT_LENGTH,
+    MAX_RELAY_HEADER_BYTES, MAX_RELAY_PER_PEER, NEXT_ABORT_TOKEN, Open, PeerTable, Pending, Relay,
+    RequestLineInfo, RequestLineProtocol, ResponseState, SCRATCH, SentinelFilter, Step,
+    StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeRefused, admit_within_caps,
+    closing_deadline_passed, mint_close_sentinel, parse_header_routing,
+    tiny_http_connection_closes,
 };
 
 fn door() -> BoundServer {
@@ -92,6 +94,9 @@ fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStre
         bridge_used: false,
         pending_reject: None,
         bridge_will_close: false,
+        down_stall_deadline: None,
+        response_state: ResponseState::Pending,
+        idle_deadline: None,
     };
     (open, page, backend)
 }
@@ -687,7 +692,7 @@ fn request_read_deadline_arms_for_partial_requests_and_closes_both_sockets() {
         (&b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"[..], None),
         (
             &b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
-            None,
+            Some(base + Duration::from_millis(50)),
         ),
     ] {
         let (mut open, mut peer, _backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -743,4 +748,133 @@ fn request_read_deadline_arms_for_partial_requests_and_closes_both_sockets() {
         }
     }
     assert!(drained.starts_with(b"GET /slow HTTP/1.1\r\n"));
+}
+
+#[test]
+fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {
+    let base = Instant::now();
+    let mut scratch = vec![0u8; SCRATCH];
+    let mut clock = || Clocks {
+        monotonic: base,
+        wall_ms: None,
+    };
+    let (mut open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    open.framing = ClientFraming::new();
+    open.request_read_timeout = Duration::from_millis(50);
+    page.write_all(b"POST /api/auth/logout HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\r\n")
+        .unwrap();
+    assert!(matches!(
+        open.turn(true, false, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert!(matches!(open.framing, ClientFraming::Passthrough));
+    assert_eq!(
+        open.request_read_deadline,
+        Some(base + Duration::from_millis(50))
+    );
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    relay.expire(base + Duration::from_millis(51));
+    assert!(!relay.connections.contains_key(&0));
+    assert!(gate.severed());
+}
+
+#[test]
+fn downstream_write_stall_and_idle_keepalive_deadlines_are_bounded() {
+    let base = Instant::now();
+    let mut scratch = vec![0u8; SCRATCH];
+    let mut clock = || Clocks {
+        monotonic: base,
+        wall_ms: None,
+    };
+    let (mut open, mut page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    open.framing = ClientFraming::new();
+    page.write_all(b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    assert!(matches!(
+        open.turn(true, false, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert_eq!(open.request_read_deadline, None);
+    assert_eq!(open.idle_deadline, None);
+    backend
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        .unwrap();
+    assert!(matches!(
+        open.turn(false, true, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert_eq!(open.response_state, ResponseState::Received);
+    assert_eq!(open.idle_deadline, Some(base + IDLE_KEEPALIVE_TIMEOUT));
+    page.write_all(b"GET /next").unwrap();
+    assert!(matches!(
+        open.turn(true, false, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert_eq!(open.response_state, ResponseState::Pending);
+    assert_eq!(open.idle_deadline, None);
+    open.idle_deadline = Some(base);
+    let mut relay = relay_of(open);
+    relay.expire(base + Duration::from_millis(1));
+    assert!(!matches!(
+        relay.connections.get(&0),
+        Some(Connection::Open(_))
+    ));
+
+    let (mut open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    rustix::net::sockopt::set_socket_send_buffer_size(&open.client, 4096).unwrap();
+    open.down.keep(&vec![b'x'; 64 * 1024]);
+    assert!(matches!(
+        open.turn(false, false, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert!(!open.down.is_empty());
+    assert_eq!(
+        open.down_stall_deadline,
+        Some(base + DOWNSTREAM_STALL_TIMEOUT)
+    );
+    let mut expired = || Clocks {
+        monotonic: base + DOWNSTREAM_STALL_TIMEOUT + Duration::from_millis(1),
+        wall_ms: None,
+    };
+    assert!(matches!(
+        open.turn(false, false, &mut scratch, &mut expired),
+        Step::ClientGone
+    ));
+}
+
+#[test]
+fn relay_admit_enforces_total_and_per_peer_connection_caps() {
+    assert!(admit_within_caps(0, 0));
+    assert!(!admit_within_caps(MAX_RELAY_CONNECTIONS, 0));
+    assert!(admit_within_caps(
+        MAX_RELAY_CONNECTIONS - 1,
+        MAX_RELAY_PER_PEER - 1
+    ));
+    assert!(!admit_within_caps(0, MAX_RELAY_PER_PEER));
+
+    let (open, _page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    let mut relay = relay_of(open);
+    let shared_peer = SocketAddr::from(([127, 9, 9, 9], 40000));
+    {
+        let mut clients = relay.peers.clients.lock().unwrap();
+        for i in 0..MAX_RELAY_PER_PEER {
+            clients.insert(
+                SocketAddr::from(([127, 0, 0, 1], 10000 + u16::try_from(i).unwrap())),
+                Client {
+                    peer: SocketAddr::from(([127, 9, 9, 9], 40000 + u16::try_from(i).unwrap())),
+                    abort: TransportAbort {
+                        connection: 0,
+                        gate: Arc::new(Gate::new()),
+                        door: Arc::clone(&relay.door),
+                    },
+                },
+            );
+        }
+    }
+    let (client, _peer) = tcp_pair();
+    let err = relay
+        .admit(client, shared_peer, Instant::now())
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 }

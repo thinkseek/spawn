@@ -547,6 +547,22 @@ impl S3Offload {
         Ok(true)
     }
 
+    /// Best-effort delete of a raw-session segment object by its object key.
+    pub fn delete_raw_object(&self, object_key: &str) -> Result<bool, String> {
+        let raw_path = format!("/{}/{}", self.config.bucket, object_key);
+        let url = format!("{}{}", self.config.endpoint, uri_encode(&raw_path, false));
+        let headers = self.signer().sign_headers(
+            "DELETE",
+            &raw_path,
+            &[],
+            &[],
+            EMPTY_SHA256,
+            current_unix_secs(),
+        );
+        let status = self.run_curl(&url, None, &headers)?;
+        Ok(matches!(status, 200 | 204 | 404))
+    }
+
     fn record_mirrored(&self, digest: &Digest) {
         crate::lock(&self.mirrored).insert(digest);
     }

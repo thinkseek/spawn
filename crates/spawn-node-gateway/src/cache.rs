@@ -236,12 +236,8 @@ impl KeyCache {
     }
 
     /// Number of entries currently stored.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.read().len()
-    }
-
-    /// True when the cache has no entries.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }

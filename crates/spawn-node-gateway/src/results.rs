@@ -320,12 +320,6 @@ impl Spool {
         })
     }
 
-    /// Bytes currently counted against the spool cap (disk + reservations).
-    pub fn used(&self) -> io::Result<u64> {
-        let held = crate::lock(&self.held);
-        Ok(disk_bytes(&self.root, &held.uploading)?.saturating_add(held.reserved))
-    }
-
     /// Reserves `bytes` for uploading into `dir`, returning `None` if busy or full.
     pub fn reserve(&self, dir: &Path, bytes: u64) -> io::Result<Option<Reservation<'_>>> {
         let mut held = crate::lock(&self.held);

@@ -683,7 +683,7 @@ impl Admin {
         let opened = self.root().and_then(|root| {
             let algo = open_dir(&root, digest.algo().name())?;
             let shard = open_dir(&algo, digest.shard())?;
-            open_file_at(&shard, digest.hex(), OFlags::WRONLY)
+            open_file_at(&shard, digest.hex(), OFlags::RDONLY)
         });
         let file = opened.map_err(|w| self.open_err("open", &w))?;
         let meta = file.metadata().map_err(|w| self.fault("stat", &w))?;
