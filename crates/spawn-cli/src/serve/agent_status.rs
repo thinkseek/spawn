@@ -44,8 +44,14 @@ pub(crate) enum AgentStatus {
 #[serde(tag = "what", rename_all = "snake_case")]
 pub(crate) enum Ask {
     Permission {},
-    Question { text: Option<String> },
+    Question {
+        text: Option<String>,
+    },
     EndStalled {},
+    Blocked {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +117,7 @@ impl Turn {
 struct Judged {
     permission: bool,
     question: Option<String>,
+    blocked_reason: Option<String>,
     based_on_seq: Option<i64>,
     at: Option<i64>,
 }
@@ -171,6 +178,20 @@ impl Facts {
         let judgement = &row["judgement"];
         let judged = judgement.is_object().then(|| {
             let evidence = &judgement["evidence"];
+            let state_blocked = judgement["state"].as_str() == Some("BLOCKED");
+            let engine_error_attn = judgement["ambiguity"].as_str() == Some("engine_error")
+                && judgement["attention"].as_bool() == Some(true);
+            let blocked_reason = (state_blocked || engine_error_attn).then(|| {
+                if judgement["ambiguity"].as_str() == Some("engine_error") {
+                    "API or engine error — needs attention".to_string()
+                } else {
+                    judgement["attention_reason"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && *s != "blocked")
+                        .and_then(sanitize_activity_line)
+                        .unwrap_or_else(|| "Blocked — needs attention".to_string())
+                }
+            });
             Judged {
                 permission: judgement["reason"].as_str() == Some(PERMISSION_REASON)
                     || evidence["permission_pending"].as_bool() == Some(true)
@@ -179,6 +200,7 @@ impl Facts {
                     .as_str()
                     .filter(|t| !t.trim().is_empty())
                     .map(str::to_string),
+                blocked_reason,
                 based_on_seq: judgement["based_on_seq"].as_i64(),
                 at: row["judged_at_ms"].as_i64(),
             }
@@ -217,6 +239,12 @@ impl Facts {
             (Some(s), None) => s.permission.then_some(Shown { since_ms: s.at }),
             (None, None) => None,
         }
+    }
+
+    fn screen_overrides_judged(&self, judged: &Judged) -> bool {
+        self.screen
+            .as_ref()
+            .is_some_and(|s| self.turn.holds(s.seq) && s.seq > judged.based_on_seq)
     }
 
     fn status(&self) -> AgentStatus {
@@ -270,6 +298,18 @@ impl Facts {
                 since_ms: judged.at,
                 ask: Ask::Question {
                     text: Some(text.clone()),
+                },
+            };
+        }
+        if let Some(judged) = &self.judged
+            && self.turn.holds(judged.based_on_seq)
+            && !self.screen_overrides_judged(judged)
+            && let Some(reason) = &judged.blocked_reason
+        {
+            return AgentStatus::NeedsOwner {
+                since_ms: judged.at,
+                ask: Ask::Blocked {
+                    reason: Some(reason.clone()),
                 },
             };
         }
@@ -382,6 +422,11 @@ pub(crate) fn board_activity_line(row: &Value) -> Option<String> {
         return match row.pointer("/status/ask/what").and_then(Value::as_str) {
             Some("permission") => Some("Waiting for permission".to_string()),
             Some("end_stalled") => Some("End stalled — needs owner".to_string()),
+            Some("blocked") => row
+                .pointer("/status/ask/reason")
+                .and_then(Value::as_str)
+                .and_then(sanitize_activity_line)
+                .or_else(|| Some("Blocked — needs attention".to_string())),
             Some("question") => row
                 .pointer("/status/ask/text")
                 .and_then(Value::as_str)
@@ -799,6 +844,45 @@ mod tests {
             status_with(5 * MIN, |r| {
                 r["judgement"]["human_question"] = json!("Deploy ffc9fe7 now?");
                 r["judgement"]["based_on_seq"] = json!(30);
+            })["kind"],
+            "idle"
+        );
+    }
+
+    #[test]
+    fn jev_blocked_and_screen_override_matrix() {
+        assert_eq!(
+            status_with(5 * MIN, |r| {
+                r["judgement"]["state"] = json!("BLOCKED");
+                r["judgement"]["attention_reason"] = json!("blocked");
+            }),
+            json!({"kind": "needs_owner", "since_ms": NOW - 4 * MIN,
+                   "ask": {"what": "blocked", "reason": "Blocked — needs attention"}})
+        );
+        assert_eq!(
+            status_with(5 * MIN, |r| {
+                r["judgement"]["ambiguity"] = json!("engine_error");
+                r["judgement"]["attention"] = json!(true);
+                r["judgement"]["attention_reason"] = json!("needs_human");
+            }),
+            json!({"kind": "needs_owner", "since_ms": NOW - 4 * MIN,
+                   "ask": {"what": "blocked", "reason": "API or engine error — needs attention"}})
+        );
+        assert_eq!(
+            status_with(5 * MIN, |r| {
+                r["judgement"]["state"] = json!("BLOCKED");
+                r["judgement"]["based_on_seq"] = json!(30);
+            })["kind"],
+            "idle"
+        );
+        // Newer ready screen clears stale BLOCKED permission judgement.
+        assert_eq!(
+            status_with(5 * MIN, |r| {
+                r["judgement"]["state"] = json!("BLOCKED");
+                r["judgement"]["reason"] = json!(PERMISSION_REASON);
+                r["judgement"]["based_on_seq"] = json!(41);
+                r["activity"]["screen_state"] = json!("ready");
+                r["activity"]["screen_seq"] = json!(42);
             })["kind"],
             "idle"
         );

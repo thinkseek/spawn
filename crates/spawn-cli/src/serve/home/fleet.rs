@@ -751,6 +751,7 @@ pub(in crate::serve) enum AskCode {
     Permission,
     Question,
     EndStalled,
+    Blocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -865,6 +866,13 @@ fn ask_of(status: &Value, attention: Option<&Value>) -> (AskCode, Option<String>
     match text(ask, "what") {
         Some("permission") => (AskCode::Permission, None),
         Some("end_stalled") => (AskCode::EndStalled, None),
+        Some("blocked") => (
+            AskCode::Blocked,
+            text(ask, "reason")
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+                .map(str::to_string),
+        ),
         _ => {
             let asked = text(ask, "text")
                 .map(str::trim)
@@ -1446,6 +1454,15 @@ fn orb_resident_ops_guardian(
         .or_else(|| super::super::agent_status::board_activity_line(ops));
     let updated_at_ms =
         int(&ops["activity"], "last_event_at_ms").or_else(|| int(ops, "started_at_ms"));
+    let last_error = if text(&ops["status"], "kind") == Some("needs_owner") {
+        text(&ops["status"]["ask"], "reason")
+            .or_else(|| text(&ops["status"]["ask"], "text"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or(Value::Null, |s| json!(s))
+    } else {
+        Value::Null
+    };
     Some(json!({
         "enabled": true,
         "state": state,
@@ -1458,7 +1475,7 @@ fn orb_resident_ops_guardian(
         "model": ops.get("model").cloned().unwrap_or(Value::Null),
         "pid": matched_pane.and_then(spawn_core::tui::DiscoveredTerminal::pid),
         "restarts": 0,
-        "last_error": Value::Null,
+        "last_error": last_error,
         "activity": activity,
         "screen_preview": matched_pane.and_then(pane_screen_preview),
         "updated_at_ms": updated_at_ms,
@@ -1574,7 +1591,15 @@ fn merged_guardian_json(
         "restarts": beat_g.and_then(|g| g["restarts"].as_u64()).unwrap_or(0),
         "last_error": beat_g.and_then(|g| text(g, "last_error")).filter(|s| !s.is_empty()),
         "activity": activity,
-        "screen_preview": pane.and_then(pane_screen_preview),
+        "screen_preview": pane.and_then(pane_screen_preview).or_else(|| {
+            let lines: Vec<String> = beat_g?
+                .get("screen_preview")?
+                .as_array()?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            (!lines.is_empty()).then_some(lines)
+        }),
         "updated_at_ms": beat_g.and_then(|g| int(g, "updated_at_ms")).or_else(|| int(node, "last_beat_ms")),
     })
 }
@@ -1583,6 +1608,7 @@ fn guardian_roster_status(
     pane: &spawn_core::tui::DiscoveredTerminal,
     beat_g: Option<&Value>,
     updated_at_ms: Option<i64>,
+    jev_blocked: Option<&str>,
 ) -> Value {
     use spawn_core::port::AgentStatus as WireAgentStatus;
     if matches!(
@@ -1593,6 +1619,15 @@ fn guardian_roster_status(
             "kind": "needs_owner",
             "since_ms": updated_at_ms,
             "ask": {"what": "question", "text": beat_g.and_then(|g| text(g, "last_error"))}
+        });
+    }
+    if let Some(reason) = jev_blocked
+        && pane.agent_status != WireAgentStatus::Working
+    {
+        return json!({
+            "kind": "needs_owner",
+            "since_ms": updated_at_ms,
+            "ask": {"what": "blocked", "reason": reason}
         });
     }
     match pane.agent_status {
@@ -1613,10 +1648,15 @@ fn guardian_roster_status(
     }
 }
 
+#[path = "guardian_jev.rs"]
+mod guardian_jev;
+use guardian_jev::{GuardianJevBlocked, guardian_jev_blocked_map};
+
 fn surface_live_guardians_in_roster(
     agents: &mut Value,
     guardian_panes: &BTreeMap<String, &spawn_core::tui::DiscoveredTerminal>,
     beat_by_node: &BTreeMap<String, Value>,
+    jev_blocked: &BTreeMap<String, GuardianJevBlocked>,
 ) {
     let Some(rows) = agents.as_array_mut() else {
         return;
@@ -1636,7 +1676,12 @@ fn surface_live_guardians_in_roster(
             .or_else(|| beat_g.and_then(|g| str_opt(g, "session_id")))
             .unwrap_or_else(|| format!("session_guardian_{node_name}"));
         let updated_at_ms = beat_g.and_then(|g| int(g, "updated_at_ms"));
-        let status = guardian_roster_status(pane, beat_g, updated_at_ms);
+        let blocked_reason = jev_blocked
+            .get(&session_id)
+            .or_else(|| jev_blocked.get(&agent_id))
+            .filter(|b| b.is_fresh(updated_at_ms))
+            .map(|b| b.reason.as_str());
+        let status = guardian_roster_status(pane, beat_g, updated_at_ms, blocked_reason);
         let activity = pane_activity_line(pane).or_else(|| {
             beat_g
                 .and_then(|g| text(g, "activity"))
@@ -1676,7 +1721,8 @@ fn surface_live_guardians_in_roster(
             if matches!(
                 text(&existing["status"], "kind"),
                 None | Some("ended" | "unreachable")
-            ) {
+            ) || (blocked_reason.is_some() && text(&existing["status"], "kind") == Some("idle"))
+            {
                 existing["status"] = status;
             }
         } else {
@@ -1830,6 +1876,7 @@ pub(in crate::serve) fn project_node_guardians(
         }
     }
 
+    let jev_blocked = guardian_jev_blocked_map(agents);
     let mut beat_by_node: BTreeMap<String, Value> = BTreeMap::new();
     for node in nodes.as_array_mut().into_iter().flatten() {
         let Some(name) = text(node, "name").map(str::to_string) else {
@@ -1863,11 +1910,37 @@ pub(in crate::serve) fn project_node_guardians(
             continue;
         }
         if pane.is_some() || beat_g.is_some() {
-            node["guardian"] = merged_guardian_json(&name, node, beat_g.as_ref(), pane);
+            let mut merged = merged_guardian_json(&name, node, beat_g.as_ref(), pane);
+            let sid = text(&merged, "session_id").unwrap_or("");
+            let aid = text(&merged, "agent_id").unwrap_or("");
+            if merged["live"] == true
+                && !matches!(
+                    text(&merged, "state"),
+                    Some(
+                        "working"
+                            | "degraded"
+                            | "restarting"
+                            | "offline"
+                            | "standby"
+                            | "disabled"
+                            | "stopped"
+                    )
+                )
+                && let Some(blocked) = jev_blocked
+                    .get(sid)
+                    .or_else(|| jev_blocked.get(aid))
+                    .filter(|b| b.is_fresh(int(&merged, "updated_at_ms")))
+            {
+                merged["state"] = json!("blocked");
+                if merged["last_error"].is_null() {
+                    merged["last_error"] = json!(blocked.reason);
+                }
+            }
+            node["guardian"] = merged;
         }
     }
 
-    surface_live_guardians_in_roster(agents, &guardian_panes, &beat_by_node);
+    surface_live_guardians_in_roster(agents, &guardian_panes, &beat_by_node, &jev_blocked);
     attach_live_previews_to_roster(agents, &terminal_index);
 }
 

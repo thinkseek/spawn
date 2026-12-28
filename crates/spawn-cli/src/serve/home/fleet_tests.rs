@@ -193,3 +193,90 @@ fn projects_degraded_live_pane_standby_and_fallback_labels() {
     assert_eq!(lost_nodes[0]["guardian"]["state"], "offline");
     assert_eq!(lost_nodes[0]["guardian"]["live"], false);
 }
+
+#[test]
+fn jev_blocked_judgement_elevates_guardian_and_orb_ops_last_error() {
+    let mut nodes = json!([
+        {
+            "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
+            "guardian": {
+                "enabled": true, "state": "idle", "engine": "claude",
+                "screen_preview": ["API Error: Request rejected (429)"]
+            }
+        },
+        { "name": "orb", "state": "active", "lost": false, "last_beat_ms": 1000 },
+        {
+            "name": "n199", "state": "active", "lost": false, "last_beat_ms": 1000,
+            "guardian": { "enabled": true, "state": "standby", "engine": "agy" }
+        },
+        {
+            "name": "n200", "state": "active", "lost": false, "last_beat_ms": 1_000_000,
+            "guardian": { "enabled": true, "state": "idle", "live": true, "engine": "claude", "updated_at_ms": 1_000_000 }
+        }
+    ]);
+    let mut agents = json!([
+        {
+            "session_id": "session_guardian_n252",
+            "agent_id": "agent_guardian_n252",
+            "live": true,
+            "watched": true,
+            "judged_at_ms": 950,
+            "status": {"kind": "idle", "since_ms": 900},
+            "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "blocked"}
+        },
+        {
+            "session_id": "session_guardian_n199",
+            "agent_id": "agent_guardian_n199",
+            "live": false,
+            "watched": false,
+            "judged_at_ms": 950,
+            "status": {"kind": "idle", "since_ms": 900},
+            "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "needs_human"}
+        },
+        {
+            "session_id": "session_guardian_n200",
+            "agent_id": "agent_guardian_n200",
+            "live": true,
+            "watched": true,
+            "judged_at_ms": 1_000_000 - 6 * 60_000,
+            "status": {"kind": "idle", "since_ms": 900},
+            "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "blocked"}
+        },
+        {
+            "session_id": "session_resident_ops",
+            "agent_id": "agent_resident_ops",
+            "live": true,
+            "watched": true,
+            "engine": "claude",
+            "terminal": "t3v",
+            "status": {"kind": "needs_owner", "since_ms": 950, "ask": {"what": "blocked", "reason": "API or engine error — needs attention"}},
+            "activity": {}
+        }
+    ]);
+    let panes = vec![live_guardian_pane(
+        "n252",
+        "guardian-n252",
+        WireAgentStatus::Idle,
+    )];
+    project_node_guardians(&mut nodes, &mut agents, &panes);
+
+    assert_eq!(nodes[0]["guardian"]["state"], "blocked");
+    assert_eq!(
+        nodes[0]["guardian"]["last_error"],
+        "Blocked — needs attention"
+    );
+    assert_eq!(
+        nodes[0]["guardian"]["screen_preview"],
+        json!(["❯ watching node health", "● all 32 cores nominal"])
+    );
+    assert_eq!(agents[0]["status"]["kind"], "needs_owner");
+    assert_eq!(agents[0]["status"]["ask"]["what"], "blocked");
+    assert_eq!(nodes[1]["guardian"]["state"], "blocked");
+    assert_eq!(
+        nodes[1]["guardian"]["last_error"],
+        "API or engine error — needs attention"
+    );
+    assert_eq!(nodes[2]["guardian"]["state"], "standby");
+    assert_eq!(nodes[2]["guardian"]["live"], false);
+    assert_eq!(nodes[3]["guardian"]["state"], "idle");
+}
