@@ -145,12 +145,6 @@
       "summary_zh": "本地与远端黑盒门禁用可写副本复用构建缓存，分片运行工作区测试，通过后自动提交主干并推进内容寻址基线。",
       "source": "seed"
     },
-    "74ccbd92849a9235": {
-      "id": "cap-agent-grading",
-      "title_zh": "智能体分级考核、安全路由与长期校准",
-      "summary_zh": "基于三级能力考核与 28 天统计窗口，按难度安全分配执行档位并在失败时只升不降。",
-      "source": "seed"
-    },
     "26cb30bf56b7e739": {
       "id": "cap-node-registry",
       "title_zh": "多机节点注册、签名网关与优雅排空",
@@ -329,6 +323,12 @@
       "id": "cap-mission-resident-runtime",
       "title_zh": "每任务专属项目常驻代理与跨节点会话连续性",
       "summary_zh": "为每个活跃 Mission 提供专属常驻代理（mission_residents），在所有远程派发 grant 上绑定连续逻辑 session_id，支持同节点原生恢复（NativeSameNode）与跨任意算力节点/跨引擎可移植恢复（PortableCrossNode），接入单节点多订阅 execution_profile 路由，并在 #/agents 独立呈现 Project Residents 状态。",
+      "source": "seed"
+    },
+    "7823044f0060ecec": {
+      "id": "cap-agent-grading",
+      "title_zh": "智能体分级考核、安全路由与长期校准",
+      "summary_zh": "基于三级能力考核与 28 天统计窗口，按难度安全分配执行档位并在失败时只升不降；摩擦耗时按任务 ID 批量查询历史事件并保留序列与时间边界。",
       "source": "seed"
     }
   }
