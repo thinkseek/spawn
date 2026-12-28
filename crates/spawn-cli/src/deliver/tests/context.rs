@@ -967,16 +967,12 @@ fn scoped_memory_is_path_bound_read_only_global_and_absent_from_proofs() {
         BaseRef, ChainAttestation, ProofInputs, ResultMerge, compute_proof_digest,
     };
 
-    use super::super::scoped_memory::{
-        MemoryNote, MemoryPhase, MemoryScope, Owner, SCOPED_MEMORY, ScopedMemory, write_note,
-    };
+    use super::super::scoped_memory::{MemoryScope, Owner, SCOPED_MEMORY, ScopedMemory};
 
     let s = Scratch::new("scoped-memory");
     let root = s.0.join("server-memory");
-    let task = MemoryScope::new(Owner::Task, 901).unwrap();
-    let mission = MemoryScope::new(Owner::Mission, 9).unwrap();
     assert!(MemoryScope::new(Owner::Task, 0).is_err());
-    assert!(MemoryNote::parse("../../etc/passwd").is_err());
+    assert!(ScopedMemory::load(&root, 0, None).is_err());
 
     let (handoff_digest, handoff) = packet(901);
     let handoff_bytes = handoff.encode().unwrap();
@@ -1006,36 +1002,19 @@ fn scoped_memory_is_path_bound_read_only_global_and_absent_from_proofs() {
     )
     .unwrap();
 
-    write_note(
-        &root,
-        task,
-        MemoryPhase::Active,
-        MemoryNote::parse("pitfalls").unwrap(),
+    std::fs::create_dir_all(root.join("task/901")).unwrap();
+    std::fs::write(
+        root.join("task/901/pitfalls.md"),
         "never repeat this task-specific mistake",
     )
     .unwrap();
-    write_note(
-        &root,
-        mission,
-        MemoryPhase::Active,
-        MemoryNote::parse("constraints").unwrap(),
+    std::fs::create_dir_all(root.join("mission/9")).unwrap();
+    std::fs::write(
+        root.join("mission/9/constraints.md"),
         "mission-local constraint",
     )
     .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(root.join("task/901/pitfalls.md")).unwrap(),
-        "never repeat this task-specific mistake"
-    );
     assert!(!root.join("global").exists());
-    let denied = write_note(
-        &root,
-        task,
-        MemoryPhase::Terminal,
-        MemoryNote::parse("constraints").unwrap(),
-        "revoked",
-    )
-    .unwrap_err();
-    assert!(denied.contains("write access is revoked"));
 
     let loaded = ScopedMemory::load(&root, 901, Some(9)).unwrap();
     let record = loaded.record().unwrap().unwrap();

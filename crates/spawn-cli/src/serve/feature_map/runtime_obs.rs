@@ -695,7 +695,6 @@ fn route_owning_file(route: &str) -> Option<&'static str> {
             "crates/spawn-cli/src/serve/capabilities.rs",
         ),
         ("/api/hardware", "crates/spawn-cli/src/serve/hardware.rs"),
-        ("/api/prov", "crates/spawn-cli/src/serve/prov.rs"),
         ("/api/fleet", "crates/spawn-cli/src/serve/workers.rs"),
         ("/api/nodes", "crates/spawn-cli/src/serve/workers.rs"),
     ];

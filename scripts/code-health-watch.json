@@ -35,7 +35,7 @@
     "crates/spawn-cli/src/remote_main_sync.rs": 1317,
     "crates/spawn-cli/src/runtime.rs": 1924,
     "crates/spawn-cli/src/scorecard/tests.rs": 963,
-    "crates/spawn-cli/src/serve.rs": 6891,
+    "crates/spawn-cli/src/serve.rs": 6643,
     "crates/spawn-cli/src/serve/answers.rs": 1105,
     "crates/spawn-cli/src/serve/attach.rs": 4874,
     "crates/spawn-cli/src/serve/attention.rs": 882,
