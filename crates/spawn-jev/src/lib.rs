@@ -215,10 +215,11 @@ impl StateJudge for JevJudge {
         if effective.is_zero() {
             return Err(JudgeError::Unavailable("judge deadline exhausted".into()));
         }
+        let deadline = Instant::now() + effective;
         let body = build_request_for(input, &self.config.model);
         let text = match &self.config.out_sock {
-            Some(path) => post_json_unix(path, &body, effective),
-            None => post_json(&endpoint(&self.config.base_url), &body, effective),
+            Some(path) => post_json_unix(path, &body, deadline),
+            None => post_json(&endpoint(&self.config.base_url), &body, deadline),
         }
         .map_err(JudgeError::Unavailable)?;
         parse_reply(&text)
@@ -298,7 +299,14 @@ fn dechunk(body: &str) -> Result<String, String> {
     }
 }
 
-fn post_json(url: &str, body: &str, timeout: Duration) -> Result<String, String> {
+fn rem(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "judge deadline exhausted".into())
+}
+
+fn post_json(url: &str, body: &str, deadline: Instant) -> Result<String, String> {
     let (host, port, path) = split_url(url)?;
     let address = format!("{host}:{port}");
     let socket = address
@@ -306,29 +314,36 @@ fn post_json(url: &str, body: &str, timeout: Duration) -> Result<String, String>
         .map_err(|e| format!("resolve {address}: {e}"))?
         .next()
         .ok_or_else(|| format!("resolve {address}: no address"))?;
-    let stream = TcpStream::connect_timeout(&socket, timeout)
+    let stream = TcpStream::connect_timeout(&socket, rem(deadline)?)
         .map_err(|e| format!("connect {address}: {e}"))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
-        .map_err(|e| format!("set timeout: {e}"))?;
-    post_json_over_stream(stream, &host, &path, body)
+    post_json_over_stream(stream, &host, &path, body, deadline, |s, t| {
+        s.set_read_timeout(Some(t))
+            .and_then(|()| s.set_write_timeout(Some(t)))
+    })
 }
 
 #[cfg(unix)]
-fn post_json_unix(path: &Path, body: &str, timeout: Duration) -> Result<String, String> {
+fn post_json_unix(path: &Path, body: &str, deadline: Instant) -> Result<String, String> {
     validate_out_sock(path)?;
+    // std UnixStream has no connect_timeout under forbid(unsafe_code); rem guards pre-connect and I/O.
+    rem(deadline)?;
     let stream = UnixStream::connect(path)
         .map_err(|e| format!("connect out.sock {}: {e}", path.display()))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
-        .map_err(|e| format!("set timeout: {e}"))?;
-    post_json_over_stream(stream, "spawn-out", OUT_JEV_CALL_PATH, body)
+    post_json_over_stream(
+        stream,
+        "spawn-out",
+        OUT_JEV_CALL_PATH,
+        body,
+        deadline,
+        |s, t| {
+            s.set_read_timeout(Some(t))
+                .and_then(|()| s.set_write_timeout(Some(t)))
+        },
+    )
 }
 
 #[cfg(not(unix))]
-fn post_json_unix(_path: &Path, _body: &str, _timeout: Duration) -> Result<String, String> {
+fn post_json_unix(_path: &Path, _body: &str, _deadline: Instant) -> Result<String, String> {
     Err("out.sock UDS transport requires Unix".into())
 }
 
@@ -337,23 +352,40 @@ fn post_json_over_stream<S: Read + Write>(
     host: &str,
     path: &str,
     body: &str,
+    deadline: Instant,
+    set_timeout: impl Fn(&S, Duration) -> std::io::Result<()>,
 ) -> Result<String, String> {
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("write request: {e}"))?;
+    let (bytes, mut written) = (request.as_bytes(), 0);
+    while written < bytes.len() {
+        set_timeout(&stream, rem(deadline)?).map_err(|e| format!("set timeout: {e}"))?;
+        let n = stream
+            .write(&bytes[written..])
+            .map_err(|e| format!("write request: {e}"))?;
+        if n == 0 {
+            return Err("write request: eof".into());
+        }
+        written += n;
+    }
+    stream.flush().map_err(|e| format!("write request: {e}"))?;
 
-    let mut raw = Vec::new();
-    (&mut stream)
-        .take(MAX_RESPONSE_BYTES)
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("read response: {e}"))?;
-    if raw.len() as u64 == MAX_RESPONSE_BYTES {
-        return Err("response exceeded maximum size".into());
+    let max = usize::try_from(MAX_RESPONSE_BYTES).unwrap_or(usize::MAX);
+    let (mut raw, mut buf) = (Vec::new(), [0u8; 4096]);
+    loop {
+        set_timeout(&stream, rem(deadline)?).map_err(|e| format!("set timeout: {e}"))?;
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| format!("read response: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n.min(max - raw.len())]);
+        if raw.len() == max {
+            return Err("response exceeded maximum size".into());
+        }
     }
     let text = String::from_utf8_lossy(&raw);
     let (head, payload) = text

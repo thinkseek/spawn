@@ -435,3 +435,35 @@ fn jev_relay_timeout_margin_and_self_test() {
         );
     }
 }
+
+#[test]
+fn judge_within_enforces_end_to_end_deadline_across_slow_chunks() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let _ = read_http(&mut s);
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{";
+        if s.write_all(head.as_bytes()).is_ok() {
+            let _ = s.flush();
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(60));
+                if s.write_all(b" ").is_err() {
+                    break;
+                }
+                let _ = s.flush();
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let err = JevJudge::new(JevConfig::new(&format!("http://{addr}")))
+        .judge_within(&sample_input(), Duration::from_millis(120))
+        .expect_err("slow trickle must hit deadline");
+    assert!(matches!(err, JudgeError::Unavailable(_)));
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "elapsed {:?} exceeded deadline bound",
+        started.elapsed()
+    );
+    let _ = srv.join();
+}

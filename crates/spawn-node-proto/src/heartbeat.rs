@@ -412,9 +412,6 @@ pub struct GuardianBeat {
     /// Concise 1-line human-readable current activity (<= 120 chars).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
-    /// Bounded redacted tail lines from the live guardian terminal (`<= 8` lines, `<= 96` chars each).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub screen_preview: Option<Vec<String>>,
     /// Unix millisecond timestamp of last guardian state update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<u64>,
@@ -491,22 +488,9 @@ impl GuardianBeat {
                     && a.chars().count() <= MAX_GUARDIAN_ACTIVITY_CHARS
             }),
             "guardian.activity",
-        )?;
-        crate::ensure_body(
-            self.screen_preview.as_ref().is_none_or(|lines| {
-                lines.len() <= crate::terminal_bridge::MAX_SCREEN_PREVIEW_LINES
-                    && lines.iter().all(|line| {
-                        !crate::terminal_bridge::has_nul(line)
-                            && line.chars().count() <= MAX_GUARDIAN_SCREEN_PREVIEW_LINE_CHARS
-                    })
-            }),
-            "guardian.screen_preview",
         )
     }
 }
-
-/// Maximum per-line rune count for `GuardianBeat.screen_preview` (lockstep with Go `proto.MaxScreenPreviewLineChars`).
-pub const MAX_GUARDIAN_SCREEN_PREVIEW_LINE_CHARS: usize = 96;
 
 /// Node auto-upgrade phase reported in a beat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

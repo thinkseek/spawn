@@ -276,11 +276,13 @@ fn hydrates_persisted_blocked_rejects_spoofed_id_isolates_errors_and_caps_ticks(
         node_preview("n1", now, "idle", Some(&["API Error: 429"])),
         node_preview("n2", now, "idle", Some(&["API Error: 429"])),
         node_preview("n3", now, "idle", Some(&["API Error: 429"])),
+        node_preview("n4", now, "idle", Some(&["API Error: 429"])),
+        node_preview("n5", now, "idle", Some(&["API Error: 429"])),
     ];
     let err = gj.tick_nodes(&nodes, &log, &judge, now).unwrap_err();
     assert!(err.contains("n1"));
-    // n0 cleared from hydrated state, spoof skipped, n1 failed append, n2 succeeded, n3 deferred by cap=2.
-    assert_eq!(calls.lock().unwrap().len(), 2);
+    // n0 cleared from hydrated state, spoof skipped, n1 failed append, n2..n4 succeeded, n5 deferred by cap=4.
+    assert_eq!(calls.lock().unwrap().len(), 4);
     let sids: Vec<String> = log
         .events
         .lock()
@@ -288,8 +290,16 @@ fn hydrates_persisted_blocked_rejects_spoofed_id_isolates_errors_and_caps_ticks(
         .iter()
         .map(|e| e.session_id.as_str().to_string())
         .collect();
-    assert_eq!(sids, vec!["session_guardian_n0", "session_guardian_n2"]);
-    // Next tick rotates cursor and evaluates n3.
+    assert_eq!(
+        sids,
+        vec![
+            "session_guardian_n0",
+            "session_guardian_n2",
+            "session_guardian_n3",
+            "session_guardian_n4"
+        ]
+    );
+    // Next tick rotates cursor and evaluates n5 (plus retries n1).
     let t1 = now + GUARDIAN_JUDGE_INTERVAL_MS;
     assert!(
         gj.tick_nodes(&nodes, &log, &judge, t1)
@@ -301,12 +311,12 @@ fn hydrates_persisted_blocked_rejects_spoofed_id_isolates_errors_and_caps_ticks(
             .lock()
             .unwrap()
             .iter()
-            .any(|e| e.session_id.as_str() == "session_guardian_n3")
+            .any(|e| e.session_id.as_str() == "session_guardian_n5")
     );
 }
 
 #[test]
-fn cursor_does_not_starve_when_first_two_nodes_fail() {
+fn cursor_does_not_starve_when_first_nodes_fail() {
     let now = 1_800_000_000_000;
     let log = MemLog::default();
     let (calls, judge) = blocked_judge();
@@ -317,6 +327,8 @@ fn cursor_does_not_starve_when_first_two_nodes_fail() {
         node_preview("n1", now, "idle", Some(&["API Error: 429"])),
         node_preview("n2", now, "idle", Some(&["API Error: 429"])),
         node_preview("n3", now, "idle", Some(&["API Error: 429"])),
+        node_preview("n4", now, "idle", Some(&["API Error: 429"])),
+        node_preview("n5", now, "idle", Some(&["API Error: 429"])),
     ];
     assert_eq!(gj.tick_nodes(&nodes, &log, &judge, now).unwrap(), 0);
     assert_eq!(
@@ -336,7 +348,11 @@ fn cursor_does_not_starve_when_first_two_nodes_fail() {
             "session_guardian_n0",
             "session_guardian_n1",
             "session_guardian_n2",
-            "session_guardian_n3"
+            "session_guardian_n3",
+            "session_guardian_n4",
+            "session_guardian_n5",
+            "session_guardian_n0",
+            "session_guardian_n1",
         ]
     );
     assert!(
@@ -359,11 +375,6 @@ fn rejudges_frozen_blocked_and_refuses_previewless_activity_downgrade() {
     assert_eq!(gj.tick_nodes(&blocked, &log, &judge, now).unwrap(), 1);
     assert_eq!(
         gj.tick_nodes(&blocked, &log, &judge, now + 60_000).unwrap(),
-        0
-    );
-    assert_eq!(
-        gj.tick_nodes(&blocked, &log, &judge, now + 120_000)
-            .unwrap(),
         0
     );
     assert_eq!(
@@ -426,4 +437,53 @@ fn hydrated_stale_blocked_rejudges_immediately() {
     }]);
     assert_eq!(gj.tick_nodes(&nodes, &log, &judge, now).unwrap(), 1);
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn urgent_blocked_preempts_churn_and_prose_429_is_not_engine_error() {
+    let now = 1_800_000_000_000;
+    let log = MemLog::default();
+    let (calls, judge) = blocked_judge();
+    let mut gj = GuardianJudge::default();
+    let blk = node_preview("nb", now, "idle", Some(&["API Error: 429"]));
+    let fp = match classify_node(&blk, now) {
+        NodeSample::Judge(s) => format!("{:016x}", s.fingerprint),
+        _ => panic!("expected Judge sample"),
+    };
+    let mut obs = Observation::basic(
+        SemanticState::Blocked,
+        None,
+        SessionSeq(1),
+        Confidence::new(0.9).unwrap(),
+        "jev",
+    );
+    obs.fingerprint = Some(fp);
+    gj.hydrate_states(&[SessionState {
+        session_id: SessionId::new("session_guardian_nb").unwrap(),
+        agent_id: AgentId::new("agent_guardian_nb").unwrap(),
+        observation: obs,
+        session_seq: SessionSeq(1),
+        event_id: GlobalPosition(1),
+        recorded_at: Timestamp(now - 4 * 60_000),
+    }]);
+    let nodes = [
+        node_preview("c0", now, "idle", Some(&["working 0"])),
+        node_preview("c1", now, "idle", Some(&["working 1"])),
+        node_preview("c2", now, "idle", Some(&["working 2"])),
+        node_preview("c3", now, "idle", Some(&["working 3"])),
+        blk,
+    ];
+    assert_eq!(gj.tick_nodes(&nodes, &log, &judge, now).unwrap(), 4);
+    assert_eq!(calls.lock().unwrap()[0].session_id, "session_guardian_nb");
+
+    for prose in [
+        "Issue #1429 documents the upstream account quota usage limit",
+        "Issue #1429 Too many retries when displaying the quota usage limit",
+    ] {
+        assert!(!has_error_cue(prose), "false positive on {prose}");
+    }
+    assert!(has_error_cue(
+        "Request rejected (429) · upstream account quota usage limit"
+    ));
+    assert!(has_error_cue("429 Too Many Requests: quota usage limit"));
 }

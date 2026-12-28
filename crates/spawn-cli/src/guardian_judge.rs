@@ -15,9 +15,9 @@ use spawn_postgres::{NodeV1, PostgresStore, SessionState};
 
 const GUARDIAN_JUDGE_INTERVAL_MS: i64 = 60_000;
 const GUARDIAN_BEAT_STALE_MS: i64 = 5 * 60_000;
-const BLOCKED_REJUDGE_MS: i64 = 3 * 60_000;
+const BLOCKED_REJUDGE_MS: i64 = 2 * 60_000;
 const MAX_SCREEN_CHARS: usize = 2000;
-const MAX_JUDGES_PER_TICK: usize = 2;
+const MAX_JUDGES_PER_TICK: usize = 4;
 const MAX_TICK_BUDGET_MS: u64 = 12_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -63,12 +63,13 @@ impl GuardianJudge {
                 .fingerprint
                 .as_deref()
                 .and_then(|s| u64::from_str_radix(s, 16).ok());
+            let (state, judged_ms) = (st.observation.state, st.recorded_at.0);
             self.cache.insert(
                 sid.to_string(),
                 CachedState {
-                    state: st.observation.state,
+                    state,
                     fp,
-                    judged_ms: st.recorded_at.0,
+                    judged_ms,
                 },
             );
         }
@@ -111,44 +112,48 @@ impl GuardianJudge {
         let started = Instant::now();
         let start = self.cursor % nodes.len();
         let (mut emitted, mut judge_calls, mut errs) = (0usize, 0usize, Vec::new());
-        let mut next_cursor: Option<usize> = None;
+        let mut record = |name: &str, res: Result<bool, String>| match res {
+            Ok(true) => emitted += 1,
+            Ok(false) => {}
+            Err(e) => errs.push(format!("{name}: {e}")),
+        };
+        let (mut due, mut changed) = (Vec::new(), Vec::new());
         for offset in 0..nodes.len() {
             let idx = (start + offset) % nodes.len();
             let node = &nodes[idx];
-            let res = match classify_node(node, now_ms) {
-                NodeSample::Skip => Ok(false),
-                NodeSample::Recovered => self.clear_recovered_node(node, log),
+            match classify_node(node, now_ms) {
+                NodeSample::Skip => {}
+                NodeSample::Recovered => {
+                    let r = self.clear_recovered_node(node, log);
+                    record(&node.name, r);
+                }
                 NodeSample::Judge(sample) => {
                     let (_, sid) = canonical_ids(&node.name);
                     let cached = self.cache.get(&sid);
                     let same_fp = cached.and_then(|c| c.fp) == Some(sample.fingerprint);
-                    let refresh = cached.is_some_and(|c| {
-                        c.state == SemanticState::Blocked
-                            && now_ms.saturating_sub(c.judged_ms) >= BLOCKED_REJUDGE_MS
-                    });
-                    if same_fp && !refresh {
-                        Ok(false)
-                    } else {
-                        let rem = Duration::from_millis(MAX_TICK_BUDGET_MS)
-                            .saturating_sub(started.elapsed());
-                        if judge_calls >= MAX_JUDGES_PER_TICK || rem.is_zero() {
-                            next_cursor.get_or_insert(idx);
-                            Ok(false)
-                        } else {
-                            judge_calls += 1;
-                            next_cursor = Some((idx + 1) % nodes.len());
-                            self.judge_sample(&node.name, sample, log, judge, rem, now_ms)
-                        }
+                    let age = cached.map_or(0, |c| now_ms.saturating_sub(c.judged_ms));
+                    let is_blk = matches!(cached, Some(c) if c.state == SemanticState::Blocked);
+                    if is_blk && same_fp && age >= 4 * 60_000 {
+                        due.push((idx, node, sample));
+                    } else if !same_fp || (is_blk && age >= BLOCKED_REJUDGE_MS) {
+                        changed.push((idx, node, sample));
                     }
                 }
-            };
-            match res {
-                Ok(true) => emitted += 1,
-                Ok(false) => {}
-                Err(e) => errs.push(format!("{}: {e}", node.name)),
             }
         }
-        if let Some(next) = next_cursor {
+        let (mut deferred, mut next_cursor) = (None, None);
+        for (idx, node, sample) in due.into_iter().chain(changed) {
+            let rem = Duration::from_millis(MAX_TICK_BUDGET_MS).saturating_sub(started.elapsed());
+            if judge_calls >= MAX_JUDGES_PER_TICK || rem.is_zero() {
+                deferred.get_or_insert(idx);
+                continue;
+            }
+            judge_calls += 1;
+            next_cursor = Some((idx + 1) % nodes.len());
+            let r = self.judge_sample(&node.name, sample, log, judge, rem, now_ms);
+            record(&node.name, r);
+        }
+        if let Some(next) = deferred.or(next_cursor) {
             self.cursor = next;
         }
         if errs.is_empty() {
@@ -202,12 +207,10 @@ impl GuardianJudge {
         {
             return Ok(false);
         }
-        let c = verdict.confidence;
-        let conf = if c.value().is_finite() {
-            c
-        } else {
-            Confidence::ZERO
-        };
+        let mut conf = verdict.confidence;
+        if !conf.value().is_finite() {
+            conf = Confidence::ZERO;
+        }
         let mut obs = Observation::basic(
             verdict.state,
             verdict.wait_reason,
@@ -332,16 +335,15 @@ fn classify_node(node: &NodeV1, now_ms: i64) -> NodeSample {
     };
     let screen_tail = tail_chars(&screen_tail, MAX_SCREEN_CHARS);
     let mut h = DefaultHasher::new();
-    for part in [
+    [
         node.name.as_str(),
         &session_id,
         state,
         activity.unwrap_or(""),
         last_error.unwrap_or(""),
         &screen_tail,
-    ] {
-        part.hash(&mut h);
-    }
+    ]
+    .hash(&mut h);
     NodeSample::Judge(GuardianSample {
         engine: g["engine"].as_str().map(str::to_string),
         last_error: last_error.map(str::to_string),
@@ -351,12 +353,26 @@ fn classify_node(node: &NodeV1, now_ms: i64) -> NodeSample {
     })
 }
 
+fn has_token(s: &str, pat: &str) -> bool {
+    let b = s.as_bytes();
+    s.match_indices(pat).any(|(i, _)| {
+        let j = i + pat.len();
+        (pat.starts_with('(') || i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && (pat.ends_with(')') || j == b.len() || !b[j].is_ascii_alphanumeric())
+    })
+}
+
 fn has_error_cue(s: &str) -> bool {
     let lo = s.to_ascii_lowercase();
-    "api error|request rejected (429)|429|503|502|quota usage limit|quota_exhausted|\
-     upstream account quota|rate limit|no eligible upstream account|authentication_error"
-        .split('|')
-        .any(|cue| lo.contains(cue))
+    let direct = "api error|request rejected (429)|quota_exhausted|rate limit exceeded|no eligible upstream account|authentication_error";
+    if direct.split('|').any(|p| has_token(&lo, p)) {
+        return true;
+    }
+    let ctx = "request rejected|http 429|status 429|(429)|429 too many|rate_limit";
+    lo.lines().any(|ln| {
+        ctx.split('|').any(|c| has_token(ln, c))
+            && (ln.contains("upstream account quota") || ln.contains("quota usage limit"))
+    })
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
