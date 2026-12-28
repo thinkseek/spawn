@@ -58,7 +58,7 @@ export type SwarmStatusFilter = "all" | SwarmPulseBucket;
 export type SwarmDensityMode = "auto" | "cards" | "compact";
 export type SwarmRoleKind = "supervisor" | "guardian" | "resident" | "worker";
 export type SwarmPulseBucket = "attention" | "working" | "queued" | "idle" | "unknown" | "error";
-export type GuardianCardStatus = "running" | "idle" | "recovering" | "offline";
+export type GuardianCardStatus = "running" | "idle" | "attention" | "recovering" | "offline";
 
 export const SWARM_COMPACT_THRESHOLD = 12;
 
@@ -168,7 +168,11 @@ function shortPresenceBadge(kind: AgentPresenceKind, verb: string, locale: Local
         ? tr(locale, "恢复中", "Recover")
         : verb === tr(locale, "正在唤醒…", "Waking up…")
           ? tr(locale, "唤醒中", "Waking")
-          : tr(locale, "待拍板", "Needs You");
+          : verb === tr(locale, "API 故障", "API Error")
+            ? tr(locale, "API 故障", "API Error")
+            : verb === tr(locale, "等待终端确认", "Terminal Prompt")
+              ? tr(locale, "需关注", "Attention")
+              : tr(locale, "待拍板", "Needs You");
     case "offline":
       return verb === tr(locale, "未上岗", "Standby")
         ? tr(locale, "未上岗", "Standby")
@@ -241,7 +245,7 @@ function PresenceStage({ presence, locale }: { presence: AgentPresence; locale: 
 function guardianMatchesStatusFilter(status: GuardianCardStatus, filter: SwarmStatusFilter): boolean {
   if (filter === "all") return true;
   if (filter === "working") return status === "running";
-  if (filter === "attention") return status === "recovering";
+  if (filter === "attention") return status === "recovering" || status === "attention";
   if (filter === "idle") return status === "idle";
   return filter === "error" && status === "offline";
 }
@@ -262,16 +266,12 @@ function guardianStatusOf(
 ): GuardianCardStatus {
   const s = (rawState ?? "").toLowerCase();
   if (!nodeOnline && !livePane) return "offline";
-  if (s === "degraded" || s === "restarting") return "recovering";
-  if (livePane) {
-    if (livePane.agent_status === "working") return "running";
-    if (livePane.agent_status === "blocked") return "recovering";
-    if (livePane.agent_status === "idle") return "idle";
-    // A live carrier alone does not prove a running turn.
-  }
+  if (s === "degraded" || s === "restarting" || s === "starting" || s === "recovering") return "recovering";
+  if (livePane?.agent_status === "working") return "running";
+  if (livePane?.agent_status === "blocked" || s === "blocked") return "attention";
+  if (livePane?.agent_status === "idle") return "idle";
   if (!nodeOnline) return "offline";
   if (s === "working" || s === "running") return "running";
-  if (s === "starting" || s === "recovering" || s === "blocked") return "recovering";
   if (s === "error" || s === "offline") return "offline";
   return "idle";
 }
@@ -282,6 +282,8 @@ function guardianStatusLabel(status: GuardianCardStatus, locale: Locale): string
       return tr(locale, "运行中", "Running");
     case "idle":
       return tr(locale, "待命", "Standby");
+    case "attention":
+      return tr(locale, "需关注", "Attention");
     case "recovering":
       return tr(locale, "恢复中", "Recovering");
     case "offline":
@@ -335,19 +337,34 @@ export function deriveNodeGuardians(
         : null);
     if (node.state === "standby" && pane === null) continue;
     const nodeOnline = node.state !== "lost" || pane !== null;
-    const status = guardianStatusOf(nodeOnline, pane, g?.state ?? null);
+    const baseStatus = guardianStatusOf(nodeOnline, pane, g?.state ?? null);
     const liveAddress = pane?.address ?? (g?.live && g.terminal ? g.terminal : null);
     const coresHint = node.cores !== null ? `${Math.round(node.cores)}C` : null;
-    const engineHint = pane?.agent ?? g?.engine ?? null;
+    const engineHint = pane?.labels?.["spawn_engine"] ?? g?.engine ?? pane?.agent ?? null;
     const activity =
       paneActivityText(pane) ??
       g?.activity ??
-      (status === "offline"
+      (baseStatus === "offline"
         ? g?.last_error ?? tr(locale, "节点离线，恢复后可唤醒", "Node offline")
         : liveAddress
           ? tr(locale, "守护服务在线，点击打开终端", "Guardian ready · click to open terminal")
           : tr(locale, "尚未上岗，点击一键唤醒", "Standby · click to wake up"));
     const screenPreview = pickPreviewLines(pane?.screen_preview, g?.screen_preview);
+    const status: GuardianCardStatus =
+      baseStatus === "idle" &&
+      deriveAgentPresence(
+        {
+          guardianStatus: baseStatus,
+          nodeOnline,
+          liveAddress,
+          role: "guardian",
+          activity,
+          screenPreview,
+        },
+        locale,
+      ).kind === "attention"
+        ? "attention"
+        : baseStatus;
     const agentId = pane?.labels?.["spawn_agent_id"] ?? g?.agent_id ?? `agent_guardian_${node.name}`;
     const sessionId =
       pane?.labels?.["spawn_session_id"] ??
@@ -419,7 +436,11 @@ export function deriveNodeGuardians(
     if (ops) {
       const kind = ops.agent.status?.kind ?? null;
       const status: GuardianCardStatus =
-        kind === "working" ? "running" : kind === "needs_owner" ? "recovering" : "idle";
+        kind === "working" ? "running" : kind === "needs_owner" ? "attention" : "idle";
+      const lastError =
+        ops.agent.status?.kind === "needs_owner" && ops.agent.status.ask.what === "blocked"
+          ? ops.agent.status.ask.reason
+          : null;
       cards.set("orb", {
         nodeName: "orb",
         nodeOnline: true,
@@ -435,7 +456,7 @@ export function deriveNodeGuardians(
           tr(locale, "控制面常驻守护在线", "Control-plane ops guardian live"),
         screenPreview: pickPreviewLines(ops.terminal?.screen_preview, ops.agent.screen_preview),
         coresHint: null,
-        engineHint: ops.terminal?.agent ?? ops.agent.engine ?? null,
+        engineHint: ops.terminal?.labels?.["spawn_engine"] ?? ops.agent.engine ?? ops.terminal?.agent ?? null,
         modelHint: ops.terminal?.labels?.["spawn_model"] ?? null,
         primaryModel: null,
         fallback: false,
@@ -443,7 +464,7 @@ export function deriveNodeGuardians(
         poolSize: null,
         healthyCandidates: null,
         restarts: 0,
-        lastError: null,
+        lastError,
         updatedAtMs: ops.agent.activity.last_event_at_ms,
       });
     }
@@ -696,7 +717,7 @@ export function countSwarmBuckets(
   };
   for (const g of guardians) {
     if (g.status === "running") counts.working += 1;
-    else if (g.status === "recovering") counts.attention += 1;
+    else if (g.status === "recovering" || g.status === "attention") counts.attention += 1;
     else if (g.status === "idle") counts.idle += 1;
     else counts.error += 1;
   }
@@ -1156,7 +1177,9 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               const stateCue = card.liveAddress
                 ? card.status === "recovering"
                   ? t("恢复中", "Recovering")
-                  : t("在线", "Online")
+                  : card.status === "attention"
+                    ? t("需关注", "Attention")
+                    : t("在线", "Online")
                 : card.nodeOnline
                   ? t("按需", "On-demand")
                   : t("离线", "Offline");

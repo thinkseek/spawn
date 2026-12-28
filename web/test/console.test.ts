@@ -797,6 +797,115 @@ test("deriveAgentPresence scrubs CLI updater/URL/changelog noise and productizes
   assert.equal(humanSummary.detail, "已完成冷启动分包优化。");
 });
 
+test("deriveAgentPresence and deriveNodeGuardians catch 429 API errors, CLI modals, and prefer spawn_engine", () => {
+  const api429 = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "orb/t3v",
+      role: "guardian",
+      screenPreview: [":: API Error: Request rejected (429) · upstream account quota usage limit"],
+    },
+    "zh",
+  );
+  assert.equal(api429.kind, "attention");
+  assert.equal(api429.verb, "API 故障");
+
+  const codexModal = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "mac24/t4",
+      role: "guardian",
+      screenPreview: ["enter continue · esc skip"],
+    },
+    "zh",
+  );
+  assert.equal(codexModal.kind, "attention");
+  assert.equal(codexModal.verb, "等待终端确认");
+
+  const claudeTheme = deriveAgentPresence(
+    {
+      guardianStatus: "idle",
+      nodeOnline: true,
+      liveAddress: "n252/t1g",
+      role: "guardian",
+      screenPreview: ["Syntax theme: Monokai Extended (ctrl+t to disable)"],
+    },
+    "zh",
+  );
+  assert.equal(claudeTheme.kind, "attention");
+  assert.equal(claudeTheme.verb, "等待终端确认");
+
+  const nodes = [
+    {
+      name: "n199",
+      state: "active",
+      cores: 64,
+      sampled_ms: 1000,
+      guardian: {
+        enabled: true,
+        state: "idle",
+        live: true,
+        terminal: "n199/t26",
+        engine: "agy",
+        model: "model_api/seed-serving-dev-test-20261128",
+        screen_preview: ["Syntax theme: Monokai Extended (ctrl+t to disable)"],
+      },
+    },
+  ];
+  const pane = {
+    address: "n199/t26",
+    machine: "n199",
+    name: "t26",
+    title: "guardian",
+    origin: { kind: "spawn_managed", owner_session: "session_guardian_n199", terminal_name: "t26", workspace: null },
+    state: { state: "live", pid: 42 },
+    agent: "antigravity",
+    agent_status: "idle",
+    labels: { spawn_role: "node_guardian", spawn_engine: "agy", spawn_model: "model_api/seed-serving-dev-test-20261128" },
+    cwd: "/home/tiger",
+    argv: [],
+    current_activity: "",
+    screen_preview: ["Syntax theme: Monokai Extended (ctrl+t to disable)"],
+    cols: 120,
+    rows: 40,
+    turn: 0,
+    keep: true,
+  };
+  const cards = deriveNodeGuardians(nodes as never, [], [pane] as never, "zh");
+  assert.equal(cards[0].engineHint, "agy");
+  assert.equal(cards[0].status, "attention");
+  assert.equal(countSwarmBuckets([], cards).attention, 1);
+  assert.equal(countSwarmBuckets([], cards).idle, 0);
+
+  // Live idle pane must NOT shadow backend Jev blocked state (clean preview).
+  const idleShadowNodes = [
+    {
+      ...nodes[0],
+      guardian: { ...nodes[0].guardian, state: "blocked", screen_preview: ["ready"] },
+    },
+  ];
+  const idleShadowPane = { ...pane, screen_preview: ["ready"] };
+  assert.equal(
+    deriveNodeGuardians(idleShadowNodes as never, [], [idleShadowPane] as never, "zh")[0].status,
+    "attention",
+  );
+
+  // Live blocked pane maps to "attention" (not "recovering").
+  const liveBlockedNodes = [
+    {
+      ...nodes[0],
+      guardian: { ...nodes[0].guardian, state: "live", screen_preview: ["ready"] },
+    },
+  ];
+  const liveBlockedPane = { ...pane, agent_status: "blocked", screen_preview: ["ready"] };
+  assert.equal(
+    deriveNodeGuardians(liveBlockedNodes as never, [], [liveBlockedPane] as never, "zh")[0].status,
+    "attention",
+  );
+});
+
 test("formatEngineLabel normalizes product engine names cleanly", () => {
   assert.equal(formatEngineLabel("claude"), "Claude");
   assert.equal(formatEngineLabel("CLAUDE"), "Claude");

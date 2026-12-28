@@ -6,7 +6,8 @@ import { readObjectOrNull as object, readOptionalNumber as time } from "./wire.t
 export type Ask =
   | { what: "permission" }
   | { what: "question"; text: string | null }
-  | { what: "end_stalled" };
+  | { what: "end_stalled" }
+  | { what: "blocked"; reason: string | null };
 
 export type End =
   | { how: "exited"; code: number | null }
@@ -29,6 +30,7 @@ export function normalizeAsk(value: unknown): Ask | null {
   const ask = object(value);
   if (ask?.what === "permission" || ask?.what === "end_stalled") return { what: ask.what };
   if (ask?.what === "question") return { what: "question", text: words(ask.text) };
+  if (ask?.what === "blocked") return { what: "blocked", reason: words(ask.reason) };
   return null;
 }
 
@@ -111,6 +113,16 @@ export function askWords(ask: Ask, locale: Locale): StatusWords {
       tone: "warning",
       reason: ask.text ?? tr(locale, "它问了你一个问题", "It asked you a question"),
       action: tr(locale, "回答它", "Answer it"),
+    };
+  }
+  if (ask.what === "blocked") {
+    return {
+      label,
+      tone: "warning",
+      reason:
+        ask.reason ??
+        tr(locale, "遇到接口故障或交互确认，已暂停等待处理", "Blocked on an API error or interactive prompt"),
+      action: tr(locale, "打开终端排查", "Open terminal to resolve"),
     };
   }
   return {
