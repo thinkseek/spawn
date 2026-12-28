@@ -326,8 +326,18 @@ struct MockSocket {
     handle: std::thread::JoinHandle<()>,
 }
 
+fn socket_scratch() -> Scratch {
+    let base = std::env::temp_dir();
+    let probe = base.join("sh-d2-1234567-0/h.sock");
+    if probe.to_string_lossy().len() <= 100 {
+        Scratch::new_in(&base, "sh-d2")
+    } else {
+        Scratch::new_in(Path::new("/tmp"), "sh-d2")
+    }
+}
+
 fn mock_observe_only_socket(scratch: &Path) -> MockSocket {
-    let sock = scratch.join("herdr.sock");
+    let sock = scratch.join("h.sock");
     let listener = UnixListener::bind(&sock).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -375,7 +385,7 @@ fn mock_observe_only_socket(scratch: &Path) -> MockSocket {
 
 #[test]
 fn herdr_send_keys_guarded_rejects_observe_only() {
-    let scratch = Scratch::new("deep2-keys");
+    let scratch = socket_scratch();
     let mock = mock_observe_only_socket(scratch.path());
     let keys = KeyChordSequence::from_legacy_keys(&["y"]).unwrap();
     let err = HerdrGlobalClient::at_socket(&mock.sock)
