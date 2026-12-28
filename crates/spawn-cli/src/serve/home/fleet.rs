@@ -1647,7 +1647,7 @@ fn surface_live_guardians_in_roster(
     };
     for (node_name, pane) in guardian_panes {
         let beat_g = beat_by_node.get(node_name);
-        let terminal = pane_full_address(node_name, pane);
+        let terminal = format!("{node_name}/{}", pane_local(pane));
         let agent_id = format!("agent_guardian_{node_name}");
         let session_id = format!("session_guardian_{node_name}");
         let rep_agent = pane
@@ -1680,7 +1680,9 @@ fn surface_live_guardians_in_roster(
         let (engine, model, fallback, fallback_reason) = guardian_runtime_meta(Some(pane), beat_g);
         let preview = pane_screen_preview(pane);
         let row = if let Some(existing) = rows.iter_mut().find(|r| {
-            text(r, "node").is_none_or(|n| n == node_name)
+            guardian_row_node(r).is_none_or(|n| n == node_name)
+                && text(r, "session_id").is_none_or(|s| s == session_id)
+                && text(r, "agent_id").is_none_or(|a| a == agent_id)
                 && (text(r, "session_id") == Some(session_id.as_str())
                     || text(r, "agent_id") == Some(agent_id.as_str())
                     || text(r, "terminal") == Some(terminal.as_str()))

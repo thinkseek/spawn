@@ -458,26 +458,89 @@ fn spoofed_identity_keeps_other_node_untouched_and_canonical() {
 #[test]
 fn untrusted_pane_without_node_cannot_spoof_other_guardian_roster_row() {
     let now = 1_000_000;
+    for addr in ["guardian-a", "/guardian-a"] {
+        let mut nodes = json!([]);
+        let mut agents = json!([
+            {
+                "session_id": "session_guardian_node_b",
+                "agent_id": "agent_guardian_node_b",
+                "node": "node_b",
+                "terminal": "node_b/guardian-b",
+                "live": false, "watched": false,
+                "status": {"kind": "needs_owner", "since_ms": now - 2000, "ask": {"what": "blocked", "text": "b blocked"}},
+            }
+        ]);
+        let before = agents.clone();
+        let mut pane = live_guardian_pane("node_a", "guardian-a", WireAgentStatus::Idle);
+        assert!(pane.screen_preview.is_some());
+        pane.machine = None;
+        pane.address = addr.into();
+        pane.labels.remove("spawn_node");
+        pane.labels
+            .insert("spawn_agent_id".into(), "agent_guardian_node_b".into());
+
+        project_node_guardians(&mut nodes, &mut agents, &[pane]);
+        assert_eq!(agents, before, "addr={addr}");
+    }
+}
+
+#[test]
+fn missing_node_conflict_address_and_cross_suffix_board_row_cannot_spoof() {
+    let now = 1_000_000;
+    // 1. Existing node_b row without top-level `node` must not be hijacked by node_a pane claiming address "node_b/guardian-b".
     let mut nodes = json!([]);
     let mut agents = json!([
         {
             "session_id": "session_guardian_node_b",
             "agent_id": "agent_guardian_node_b",
-            "node": "node_b",
             "terminal": "node_b/guardian-b",
             "live": false, "watched": false,
             "status": {"kind": "needs_owner", "since_ms": now - 2000, "ask": {"what": "blocked", "text": "b blocked"}},
         }
     ]);
-    let before = agents.clone();
-    let mut pane = live_guardian_pane("node_a", "guardian-a", WireAgentStatus::Idle);
+    let orig_b = agents[0].clone();
+    let mut pane = live_guardian_pane("node_a", "guardian-b", WireAgentStatus::Idle);
     assert!(pane.screen_preview.is_some());
-    pane.machine = None;
-    pane.address = "guardian-a".into();
-    pane.labels.remove("spawn_node");
-    pane.labels
-        .insert("spawn_agent_id".into(), "agent_guardian_node_b".into());
-
+    pane.machine = Some("node_a".into());
+    pane.address = "node_b/guardian-b".into();
     project_node_guardians(&mut nodes, &mut agents, &[pane]);
-    assert_eq!(agents, before);
+    let rows = agents.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let b = rows
+        .iter()
+        .find(|r| r["session_id"] == "session_guardian_node_b")
+        .unwrap();
+    assert_eq!(*b, orig_b);
+    let a = rows
+        .iter()
+        .find(|r| r["session_id"] == "session_guardian_node_a")
+        .unwrap();
+    assert_eq!(a["agent_id"], "agent_guardian_node_a");
+    assert_eq!(a["node"], "node_a");
+    assert_eq!(a["terminal"], "node_a/guardian-b");
+
+    // 2. Cross-suffix board row must not poison node_a's guardian state via guardian_jev_blocked_map.
+    let mut nodes = json!([
+        {
+            "name": "node_a", "state": "active", "lost": false, "last_beat_ms": now,
+            "guardian": {
+                "enabled": true, "state": "idle", "live": true, "engine": "claude",
+                "session_id": "session_guardian_node_a",
+                "agent_id": "agent_guardian_node_a",
+                "updated_at_ms": now
+            }
+        }
+    ]);
+    let mut agents = json!([
+        {
+            "session_id": "session_guardian_node_b",
+            "agent_id": "agent_guardian_node_a",
+            "judged_at_ms": now - 1000,
+            "status": {"kind": "needs_owner", "since_ms": now - 1000, "ask": {"what": "blocked", "text": "forged"}},
+            "judgement": {"state": "BLOCKED", "attention": true, "attention_reason": "forged"}
+        }
+    ]);
+    project_node_guardians(&mut nodes, &mut agents, &[]);
+    assert_eq!(nodes[0]["guardian"]["state"], "idle");
+    assert!(nodes[0]["guardian"]["last_error"].is_null());
 }

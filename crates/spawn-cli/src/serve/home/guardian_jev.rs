@@ -92,7 +92,21 @@ pub(super) fn guardian_jev_blocked_map(agents: &Value) -> BTreeMap<String, Guard
     for row in agents.as_array().into_iter().flatten() {
         let sid = text(row, "session_id").unwrap_or("");
         let aid = text(row, "agent_id").unwrap_or("");
-        if !sid.starts_with("session_guardian_") && !aid.starts_with("agent_guardian_") {
+        let s_node = sid
+            .strip_prefix("session_guardian_")
+            .filter(|n| !n.is_empty());
+        let a_node = aid
+            .strip_prefix("agent_guardian_")
+            .filter(|n| !n.is_empty());
+        let Some(row_node) = (match (s_node, a_node) {
+            (Some(sn), Some(an)) if sn == an => Some(sn),
+            (Some(sn), None) if aid.is_empty() => Some(sn),
+            (None, Some(an)) if sid.is_empty() => Some(an),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if text(row, "node").is_some_and(|n| !n.is_empty() && n != row_node) {
             continue;
         }
         let blocked = (text(&row["status"], "kind") == Some("needs_owner")
@@ -116,24 +130,20 @@ pub(super) fn guardian_jev_blocked_map(agents: &Value) -> BTreeMap<String, Guard
                 }
             });
         let judged_at_ms = int(row, "judged_at_ms");
-        if !sid.is_empty() {
-            map.insert(
-                sid.to_string(),
-                GuardianJevBlocked {
-                    reason: reason.clone(),
-                    judged_at_ms,
-                },
-            );
-        }
-        if !aid.is_empty() {
-            map.insert(
-                aid.to_string(),
-                GuardianJevBlocked {
-                    reason,
-                    judged_at_ms,
-                },
-            );
-        }
+        map.insert(
+            format!("session_guardian_{row_node}"),
+            GuardianJevBlocked {
+                reason: reason.clone(),
+                judged_at_ms,
+            },
+        );
+        map.insert(
+            format!("agent_guardian_{row_node}"),
+            GuardianJevBlocked {
+                reason,
+                judged_at_ms,
+            },
+        );
     }
     map
 }
