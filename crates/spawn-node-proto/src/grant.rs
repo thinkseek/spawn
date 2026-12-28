@@ -85,5 +85,16 @@ fn decode_grant_bytes(text: &str) -> Result<Vec<u8>, Error> {
         3 => 2,
         _ => return Err(Error::Base64),
     };
-    crate::codec::unb64u(text, text.len() / 4 * 3 + rem)
+    let bytes = crate::codec::unb64u(text, text.len() / 4 * 3 + rem)?;
+    if bytes.len() > Limit::Grant.bytes() {
+        return Err(Error::TooLarge {
+            limit: Limit::Grant,
+            size: bytes.len(),
+        });
+    }
+    Ok(bytes)
 }
+
+#[cfg(test)]
+#[path = "grant_tests.rs"]
+mod tests;

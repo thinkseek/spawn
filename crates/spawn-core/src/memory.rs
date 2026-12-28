@@ -363,11 +363,6 @@ impl MemoryStore {
         self.lock().branch_record_fails = true;
     }
 
-    /// Make the next append of an `archive.failed` or `archive.resumed`
-    pub fn lose_next_archive_answer(&self) {
-        self.lock().archive_answers_lost += 1;
-    }
-
     /// Make every append of an `artifact.committed` or `merge.conflicted`
     pub fn refuse_branch_records_of(&self, session: &SessionId, refuse: bool) {
         let mut state = self.lock();

@@ -836,7 +836,17 @@
         "spec/cairn/result_outcome.ca",
         "spec/cairn/result_outcome.proof.json",
         "spec/cairn/tier_watermarks.ca",
-        "spec/cairn/tier_watermarks.proof.json"
+        "spec/cairn/tier_watermarks.proof.json",
+        "crates/spawn-core/src/agent_events_tests.rs",
+        "crates/spawn-core/src/bridge/fold_snapshot_tests.rs",
+        "crates/spawn-core/src/bridge/mounts_tests.rs",
+        "crates/spawn-core/src/bridge/output_tests.rs",
+        "crates/spawn-core/src/driver_tests.rs",
+        "crates/spawn-core/src/id_tests.rs",
+        "crates/spawn-core/src/node_proto/agent_events_tests.rs",
+        "crates/spawn-core/src/node_proto/cas_batch_tests.rs",
+        "crates/spawn-core/src/node_proto/handoff_tests.rs",
+        "crates/spawn-core/src/node_proto/json_tests.rs"
       ],
       "relations": [],
       "provenance": {
@@ -1132,7 +1142,9 @@
         "crates/spawn-postgres/src/push.rs",
         "crates/spawn-postgres/sql/push_events.sql",
         "crates/spawn-postgres/src/push_events.rs",
-        "crates/spawn-postgres/tests/push_events.rs"
+        "crates/spawn-postgres/tests/push_events.rs",
+        "crates/spawn-core/src/automation/schedule_tests.rs",
+        "crates/spawn-core/src/automation/tz_tests.rs"
       ],
       "relations": [
         {
@@ -2842,7 +2854,9 @@
         "web/test/fixtures/pkcs8-ed25519-v2/vectors.json",
         "web/test/fixtures/spawn-e2e-v2/MANIFEST.sha256",
         "web/test/fixtures/spawn-e2e-v2/reject.json",
-        "web/test/fixtures/spawn-e2e-v2/vectors.json"
+        "web/test/fixtures/spawn-e2e-v2/vectors.json",
+        "crates/spawn-node-proto/src/grant_tests.rs",
+        "crates/spawn-node-proto/src/heartbeat_tests.rs"
       ],
       "relations": [
         {
@@ -2992,7 +3006,8 @@
         "rsi/scenarios/195.sh",
         "rsi/scenarios/nightly/matrix-cost-scorecard.sh",
         "rsi/scenarios/nightly/matrix-home-core-lines.sh",
-        "rsi/scenarios/nightly/matrix-integration-gate.sh"
+        "rsi/scenarios/nightly/matrix-integration-gate.sh",
+        "crates/spawn-core/src/cost_reconcile_tests.rs"
       ],
       "relations": [
         {

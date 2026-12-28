@@ -1,13 +1,13 @@
 //! Per-session cold-start fold snapshots (issue `thinkseek/spawn#379` Goal 3,
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::driver::driver_or_default;
+use crate::driver::{LineCursor, PendingCancel, driver_or_default};
 use crate::event::{CheckpointReason, EndCause, GlobalPosition, ModelProfile};
 use crate::id::{AgentId, CommandId, CommitId, ExecutionId, SessionId, WorkspaceId};
 use crate::node_proto::codec::sha256_hex;
@@ -78,6 +78,64 @@ struct ActiveFoldState {
     end_failures: u32,
     /// The transcript read position the execution started at
     offset: u64,
+    #[serde(default)]
+    tail: Vec<u8>,
+    #[serde(default)]
+    cursor: LineCursorFold,
+    #[serde(default)]
+    preexisting_natives: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LineCursorFold {
+    #[serde(default)]
+    lines: u64,
+    #[serde(default)]
+    native: String,
+    #[serde(default)]
+    pending_tools: Vec<(u64, usize)>,
+    #[serde(default)]
+    pending_cancels: Vec<((u64, usize), PendingCancel)>,
+    #[serde(default)]
+    open_jobs: BTreeSet<String>,
+    #[serde(default)]
+    open_subagents: BTreeSet<String>,
+    #[serde(default)]
+    closed_jobs: BTreeSet<String>,
+    #[serde(default)]
+    last_step: Option<u64>,
+}
+
+impl LineCursorFold {
+    fn from_cursor(cursor: &LineCursor) -> Self {
+        Self {
+            lines: cursor.lines,
+            native: cursor.native.clone(),
+            pending_tools: cursor.pending_tools.clone(),
+            pending_cancels: cursor
+                .pending_cancels
+                .iter()
+                .map(|(at, cancel)| (*at, cancel.clone()))
+                .collect(),
+            open_jobs: cursor.open_jobs.clone(),
+            open_subagents: cursor.open_subagents.clone(),
+            closed_jobs: cursor.closed_jobs.clone(),
+            last_step: cursor.last_step,
+        }
+    }
+
+    fn into_cursor(self) -> LineCursor {
+        LineCursor {
+            lines: self.lines,
+            native: self.native,
+            pending_tools: self.pending_tools,
+            pending_cancels: self.pending_cancels.into_iter().collect(),
+            open_jobs: self.open_jobs,
+            open_subagents: self.open_subagents,
+            closed_jobs: self.closed_jobs,
+            last_step: self.last_step,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +384,9 @@ impl SessionFoldState {
 
 impl ActiveFoldState {
     fn from_active(active: &Active) -> Self {
+        let mut preexisting_natives: Vec<String> =
+            active.preexisting_natives.iter().cloned().collect();
+        preexisting_natives.sort_unstable();
         Self {
             execution_id: active.execution_id.as_str().to_owned(),
             workspace: active.workspace.as_str().to_owned(),
@@ -343,6 +404,9 @@ impl ActiveFoldState {
             keyed_seq: active.follow.keyed_seq,
             end_failures: active.follow.end_failures,
             offset: active.follow.offset,
+            tail: active.follow.tail.clone(),
+            cursor: LineCursorFold::from_cursor(&active.follow.cursor),
+            preexisting_natives,
         }
     }
 
@@ -364,10 +428,12 @@ impl ActiveFoldState {
                 binding,
                 keyed_seq: self.keyed_seq,
                 end_failures: self.end_failures,
+                cursor: self.cursor.into_cursor(),
+                tail: self.tail,
                 ..Follow::default()
             },
             started_at: self.started_at,
-            preexisting_natives: HashSet::new(),
+            preexisting_natives: self.preexisting_natives.into_iter().collect(),
         })
     }
 }
@@ -594,3 +660,7 @@ impl Bridge {
         sha256_hex(&canonical)
     }
 }
+
+#[cfg(test)]
+#[path = "fold_snapshot_tests.rs"]
+mod tests;

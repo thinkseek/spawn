@@ -118,6 +118,9 @@ fn fold_mount_liveness(
                 open_executions.insert(execution_id);
             }
         }
+        EventKind::CommandFinished { command_id, .. } => {
+            mounted.remove(command_id);
+        }
         EventKind::ExecutionEnded { .. } if event.source == Source::Bridge => {
             if let Some(execution_id) = &event.execution_id {
                 open_executions.remove(execution_id);
@@ -221,3 +224,7 @@ fn fold_unmount_liveness(
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "mounts_tests.rs"]
+mod tests;

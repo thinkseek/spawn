@@ -124,6 +124,7 @@ pub fn validate_node_local_terminal(raw: &str) -> Result<TerminalAddress, Error>
     let bytes = raw.as_bytes();
     if raw.is_empty()
         || raw.len() > 128
+        || raw.contains("..")
         || !bytes[0].is_ascii_alphanumeric()
         || !bytes
             .iter()
@@ -252,3 +253,7 @@ fn entry_key(source_event_id: &str, raw_usage: Option<&EventKind>) -> String {
         safe_key(source_event_id)
     }
 }
+
+#[cfg(test)]
+#[path = "agent_events_tests.rs"]
+mod tests;

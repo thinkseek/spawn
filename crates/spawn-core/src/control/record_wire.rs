@@ -1,7 +1,5 @@
 //! Reading and writing a [`ControlRecord`](super::ControlRecord).
 
-use std::collections::BTreeSet;
-
 use serde_json::Value;
 
 use super::error::ControlRecordError;
@@ -48,9 +46,4 @@ impl ControlRecord {
     pub fn to_value(&self) -> Result<Value, ControlRecordError> {
         serde_json::to_value(self).map_err(|err| ControlRecordError::Serialize(err.to_string()))
     }
-}
-
-/// Helper for tests & tooling verifying [`ControlRecord::ALL_KINDS`].
-pub fn control_kind_set() -> BTreeSet<&'static str> {
-    ControlRecord::ALL_KINDS.iter().copied().collect()
 }

@@ -386,32 +386,37 @@ fn parse_posix_offset_after_abbr(s: &str) -> Result<(i32, &str), String> {
 
 fn parse_posix_signed_hms(s: &str) -> Result<(i32, &str), String> {
     let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
-        (-1_i32, r)
+        (-1_i64, r)
     } else if let Some(r) = s.strip_prefix('+') {
-        (1_i32, r)
+        (1_i64, r)
     } else {
-        (1_i32, s)
+        (1_i64, s)
     };
     let end = rest
         .find(|c: char| !(c.is_ascii_digit() || c == ':'))
         .unwrap_or(rest.len());
     let num = &rest[..end];
     let mut parts = num.split(':');
-    let h: i32 = parts
+    let h: i64 = parts
         .next()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| format!("invalid POSIX offset: {s}"))?;
-    let m: i32 = parts
+    let m: i64 = parts
         .next()
         .map(|v| v.parse().map_err(|_| format!("invalid POSIX min: {s}")))
         .transpose()?
         .unwrap_or(0);
-    let sec: i32 = parts
+    let sec: i64 = parts
         .next()
         .map(|v| v.parse().map_err(|_| format!("invalid POSIX sec: {s}")))
         .transpose()?
         .unwrap_or(0);
-    Ok((sign * (h * 3600 + m * 60 + sec), &rest[end..]))
+    if h > 167 || m > 59 || sec > 59 {
+        return Err(format!("out-of-range POSIX offset: {s}"));
+    }
+    let total = sign * (h * 3600 + m * 60 + sec);
+    let total = i32::try_from(total).map_err(|_| format!("POSIX offset out of range: {s}"))?;
+    Ok((total, &rest[end..]))
 }
 
 fn parse_posix_m_rule(s: &str) -> Result<PosixRuleDate, String> {
@@ -467,20 +472,41 @@ fn parse_tzif_v2(bytes: &[u8]) -> Result<ParsedTzif, String> {
     if !matches!(bytes[4], b'2' | b'3' | b'4') {
         return Err(format!("unsupported TZif version byte: {}", bytes[4]));
     }
-    let v2_off = 44 + tzif_body_len(&bytes[20..44], 4)?;
-    if bytes.len() < v2_off + 44 || &bytes[v2_off..v2_off + 4] != b"TZif" {
+    let v2_off = 44usize
+        .checked_add(tzif_body_len(&bytes[20..44], 4)?)
+        .ok_or_else(|| "TZif section overflow".to_string())?;
+    let v2_header_end = v2_off
+        .checked_add(44)
+        .ok_or_else(|| "TZif section overflow".to_string())?;
+    if bytes.len() < v2_header_end || &bytes[v2_off..v2_off + 4] != b"TZif" {
         return Err("missing TZif v2 header".to_string());
     }
     let [isut, isstd, leap, timecnt, typecnt, charcnt] =
-        parse_tzif_header(&bytes[v2_off + 20..v2_off + 44]);
+        parse_tzif_header(&bytes[v2_off + 20..v2_header_end]);
     if typecnt == 0 {
         return Err("TZif v2 has zero local time types".to_string());
     }
-    let pos = v2_off + 44;
-    let times_end = pos + timecnt * 8;
-    let idx_end = times_end + timecnt;
-    let types_end = idx_end + typecnt * 6;
-    let body_end = types_end + charcnt + leap * 12 + isstd + isut;
+    let pos = v2_header_end;
+    let times_end = timecnt
+        .checked_mul(8)
+        .and_then(|len| pos.checked_add(len))
+        .ok_or_else(|| "TZif section overflow".to_string())?;
+    let idx_end = timecnt
+        .checked_add(times_end)
+        .ok_or_else(|| "TZif section overflow".to_string())?;
+    let types_end = typecnt
+        .checked_mul(6)
+        .and_then(|len| idx_end.checked_add(len))
+        .ok_or_else(|| "TZif section overflow".to_string())?;
+    let body_end = charcnt
+        .checked_add(types_end)
+        .and_then(|len| {
+            leap.checked_mul(12)
+                .and_then(|leap_len| len.checked_add(leap_len))
+        })
+        .and_then(|len| len.checked_add(isstd))
+        .and_then(|len| len.checked_add(isut))
+        .ok_or_else(|| "TZif section overflow".to_string())?;
     if bytes.len() < body_end {
         return Err("truncated TZif v2 payload".to_string());
     }
@@ -516,10 +542,13 @@ fn tzif_body_len(hdr: &[u8], time_bytes: usize) -> Result<usize, String> {
     let [isut, isstd, leap, timecnt, typecnt, charcnt] = parse_tzif_header(hdr);
     timecnt
         .checked_mul(time_bytes + 1)
-        .and_then(|v| v.checked_add(typecnt * 6))
+        .and_then(|v| typecnt.checked_mul(6).and_then(|t| v.checked_add(t)))
         .and_then(|v| v.checked_add(charcnt))
-        .and_then(|v| v.checked_add(leap * (time_bytes + 4)))
-        .and_then(|v| v.checked_add(isstd + isut))
+        .and_then(|v| {
+            leap.checked_mul(time_bytes + 4)
+                .and_then(|l| v.checked_add(l))
+        })
+        .and_then(|v| isstd.checked_add(isut).and_then(|s| v.checked_add(s)))
         .ok_or_else(|| "TZif section overflow".to_string())
 }
 
@@ -609,3 +638,7 @@ pub fn weekday_of(year: i32, month: u8, day: u8) -> u8 {
     let days = days_from_civil(year, month, day);
     u8::try_from((days + 4).rem_euclid(7)).unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "tz_tests.rs"]
+mod tests;
