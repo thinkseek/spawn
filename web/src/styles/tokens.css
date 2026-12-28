@@ -179,18 +179,6 @@
     --surface-border: oklch(0.92 0.004 286.32);
     --surface-shadow: 0 1px 2px rgb(15 23 42 / 0.04), 0 1px 1px rgb(15 23 42 / 0.03);
     --floating-shadow: 0 16px 40px rgb(15 23 42 / 0.14), 0 3px 10px rgb(15 23 42 / 0.08);
-
-    /* The chat launcher is an overlay pinned to the dashboard's bottom-right
-       corner on every workspace page, so that corner is not available to page
-       content. Its geometry lives here rather than in the button so that the
-       clearance is derived from it: anything reaching that corner — a footer's
-       action buttons, a floating toolbar — reserves --chat-launcher-clearance
-       and stays correct if the launcher ever moves or changes size. */
-    --chat-launcher-size: 2.5rem;
-    --chat-launcher-inset: 0.5rem;
-    --chat-launcher-clearance: calc(
-      var(--chat-launcher-size) + var(--chat-launcher-inset) * 2
-    );
     /* Menus (dropdown/context/select/popover) hover just above their trigger,
        so they carry a lighter shadow than window-level overlays (dialogs,
        sheets), which keep --floating-shadow. */
@@ -273,10 +261,9 @@
     --scrollbar-thumb: oklch(0 0 0 / 10%);
     --scrollbar-thumb-hover: oklch(0 0 0 / 18%);
     --scrollbar-track: transparent;
-    /* In-page find (Cmd/Ctrl+F) match tints, painted via the CSS Custom
-       Highlight API. Bright fill + dark text so matches stay legible in
-       both themes; the active match steps to orange. */
-    --find-match: oklch(0.92 0.15 100);
+    /* In-page find (Cmd/Ctrl+F) active match tint, painted via the CSS Custom
+       Highlight API. Bright fill + dark text so the match stays legible in
+       both themes. */
     --find-match-active: oklch(0.82 0.17 62);
     --find-match-foreground: oklch(0.22 0.03 92);
 }
