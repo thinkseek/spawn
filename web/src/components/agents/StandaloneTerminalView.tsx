@@ -117,7 +117,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const viewportContainerRef = useRef<HTMLDivElement | null>(null);
   const attachControllerRef = useRef<TerminalInputWriter | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
-  const containerWidthPx = useElementWidth(viewportContainerRef, 28);
+  const containerWidthPx = useElementWidth(viewportContainerRef, 28, undefined, activeAddress);
 
   const selectedSummary = useMemo(
     () => terminals.find((e) => e.address === activeAddress) ?? null,

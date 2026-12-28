@@ -52,11 +52,16 @@ export function useVisiblePoll(
   }, [enabled, intervalMs, ...deps]);
 }
 
-/** Measure an element's clientWidth with ResizeObserver + window resize fallback. */
+/**
+ * Measure an element's clientWidth with ResizeObserver + window resize fallback.
+ * `rebindKey` re-attaches when a late-mounted ref node appears without remount
+ * (e.g. navigating from an invalid route to a valid one).
+ */
 export function useElementWidth(
   ref: RefObject<HTMLElement | null>,
   padding = 0,
   onMeasure?: () => void,
+  rebindKey?: unknown,
 ): number {
   const [width, setWidth] = useState(0);
   const after = useStableCallback(onMeasure ?? (() => undefined));
@@ -76,7 +81,7 @@ export function useElementWidth(
     }
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [ref, padding, after]);
+  }, [ref, padding, after, rebindKey]);
   return width;
 }
 

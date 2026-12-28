@@ -3,6 +3,7 @@
 import { validateTerminalAddress } from "./agentRuntime.ts";
 import { tr, type Locale } from "./i18n.ts";
 import { isAbortError } from "./token.ts";
+import { utf8Bytes } from "./validated.ts";
 import { isRecord } from "./wire.ts";
 import {
   ATTACH_RESIZE_COLS_MIN,
@@ -40,10 +41,9 @@ export const ATTACH_CLOSE_NORMAL = 1000;
 export const ATTACH_ACK_FRAME_TYPE = "ack" as const;
 export const WS_READY_STATE_OPEN = 1;
 
-const utf8Encoder = new TextEncoder();
 const ATTACH_TICKET_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-export const utf8ByteLength = (text: string): number => utf8Encoder.encode(text).byteLength;
+export const utf8ByteLength = utf8Bytes;
 export const isAttachMode = (v: unknown): v is AttachMode =>
   v === ATTACH_MODE_OBSERVE || v === ATTACH_MODE_INTERACTIVE;
 export const isPositiveInteger = (v: unknown): v is number =>

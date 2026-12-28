@@ -96,19 +96,32 @@ class MiniCharacterData extends MiniNode {
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
 const VALUE_TAGS = new Set(["input", "textarea", "select", "option"]);
 
+const ATTR_TOKEN_RE =
+  /^(?:\[([a-zA-Z-]+)(?:([~^$*|]?=)(?:"([^"]*)"|'([^']*)'|([^\]'"]+)))?\]|:not\(\[([a-zA-Z-]+)(?:([~^$*|]?=)(?:"([^"]*)"|'([^']*)'|([^\]'"]+)))?\]\))/;
+
 function matchesSelector(element: MiniElement, selector: string): boolean {
   return selector.split(",").some((raw) => {
-    const shape = /^([a-zA-Z0-9-]+)?((?:\[[^\]]+\])*)$/.exec(raw.trim());
-    if (!shape) throw new Error(`miniDom: unsupported selector ${selector}`);
-    if (shape[1] && element.nodeName !== shape[1].toUpperCase()) return false;
-    for (const p of shape[2].matchAll(/\[([a-zA-Z-]+)(?:([~^$*|]?=)(?:"([^"]*)"|'([^']*)'|([^\]'"]+)))?\]/g)) {
-      const value = element.getAttribute(p[1]);
-      if (value === null) return false;
-      const op = p[2] ?? "";
-      const wanted = p[3] ?? p[4] ?? p[5] ?? "";
-      if (op === "=") { if (value !== wanted) return false; }
-      else if (op === "~=") { if (!value.split(/\s+/).includes(wanted)) return false; }
-      else if (op !== "") throw new Error(`miniDom: unsupported selector operator ${op} in ${selector}`);
+    const trimmed = raw.trim();
+    const tag = /^([a-zA-Z0-9-]+)/.exec(trimmed)?.[1];
+    if (tag && element.nodeName !== tag.toUpperCase()) return false;
+    let rest = trimmed.slice(tag?.length ?? 0);
+    while (rest.length > 0) {
+      const m = ATTR_TOKEN_RE.exec(rest);
+      if (!m) throw new Error(`miniDom: unsupported selector ${selector}`);
+      rest = rest.slice(m[0].length);
+      const negated = m[6] !== undefined;
+      const attr = (negated ? m[6] : m[1]) as string;
+      const op = (negated ? m[7] : m[2]) ?? "";
+      const wanted = (negated ? m[8] ?? m[9] ?? m[10] : m[3] ?? m[4] ?? m[5]) ?? "";
+      const value = element.getAttribute(attr);
+      let matched = false;
+      if (value !== null) {
+        if (op === "=") matched = value === wanted;
+        else if (op === "~=") matched = value.split(/\s+/).includes(wanted);
+        else if (op === "") matched = true;
+        else throw new Error(`miniDom: unsupported selector operator ${op} in ${selector}`);
+      }
+      if (negated ? matched : !matched) return false;
     }
     return true;
   });
@@ -185,6 +198,10 @@ export class MiniElement extends MiniNode {
     return null;
   }
   findAll(accept: (el: MiniElement) => boolean): MiniElement[] { return descendantElements(this).filter(accept); }
+  querySelectorAll(selector: string): MiniElement[] {
+    return descendantElements(this).filter((el) => matchesSelector(el, selector));
+  }
+  querySelector(selector: string): MiniElement | null { return this.querySelectorAll(selector)[0] ?? null; }
   find(what: string, accept: (el: MiniElement) => boolean): MiniElement {
     const found = this.findAll(accept);
     if (found.length !== 1) throw new Error(`expected one ${what}, found ${found.length}`);

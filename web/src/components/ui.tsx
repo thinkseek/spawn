@@ -357,6 +357,8 @@ export function Drawer(p: {
   const headingId = useId();
   const dialogRef = useRef<HTMLElement>(null);
   const [slideIn] = useState(() => drawerFramesShowing === 0);
+  const onCloseRef = useRef(p.onClose);
+  onCloseRef.current = p.onClose;
   useEffect(() => {
     const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const node = dialogRef.current;
@@ -371,7 +373,7 @@ export function Drawer(p: {
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        p.onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== "Tab") return;
@@ -392,7 +394,7 @@ export function Drawer(p: {
       window.removeEventListener("keydown", onKey);
       prev?.focus?.({ preventScroll: true });
     };
-  }, [p.onClose]);
+  }, []);
 
   return (
     <div className="fixed inset-0 z-40 flex justify-end">

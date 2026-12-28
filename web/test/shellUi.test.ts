@@ -14,6 +14,7 @@ import * as BP from "../src/beautifulPrimitives.ts";
 import * as KA from "../src/keptAnswer.ts";
 import * as RP from "../src/routePrefetch.ts";
 import * as REB from "../src/routeErrorBoundary.ts";
+import "./harness/tsxLoader.ts";
 
 test("navigation vocabulary and hash helpers", () => {
   assert.ok(NAV.ALL_NAV_VIEWS.length >= 5);
@@ -132,4 +133,80 @@ test("typography contract pins self-hosted Inter Variable, metric fallback, Open
   for (const step of ["micro", "caption", "label", "body", "body-lg", "title-sm", "title", "title-lg", "display-sm", "display"]) {
     assert.match(tokensCss, new RegExp(`--text-${step}--letter-spacing:`));
   }
+});
+
+test("Drawer keeps input focus and invokes the latest onClose across parent re-renders", async (t) => {
+  const { installMiniDom, MiniElement, miniFire, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  Object.defineProperty(globalThis, "HTMLElement", { value: MiniElement, configurable: true, writable: true });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  const { createElement: h } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { Drawer } = await import("../src/components/ui.tsx");
+  const { setLocale } = await import("../src/i18n.ts");
+  setLocale("en");
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => root.unmount());
+  const calls: string[] = [];
+  const view = (tag: string) =>
+    h(
+      Drawer,
+      { onClose: () => calls.push(tag), header: h("h2", null, "Title") },
+      h("textarea", { "data-testid": "drawer-input" }),
+    );
+  root.render(view("first"));
+  await miniSettle();
+  const input = container.find("drawer textarea", (el) => el.tagName === "TEXTAREA");
+  input.focus();
+  assert.equal(win.document.activeElement, input);
+  root.render(view("second"));
+  await miniSettle();
+  assert.equal(win.document.activeElement, input, "a fresh onClose prop must not steal focus from the drawer body");
+  miniFire(input, "keydown", { key: "Escape" });
+  await miniSettle();
+  assert.deepEqual(calls, ["second"], "Escape uses the latest onClose without rebinding the effect");
+});
+
+test("useElementWidth attaches when its ref node mounts on a later render", async (t) => {
+  const { installMiniDom, MiniElement, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  Object.defineProperty(MiniElement.prototype, "clientWidth", {
+    configurable: true,
+    get(this: InstanceType<typeof MiniElement>) {
+      return Number(this.getAttribute("data-w") ?? 0);
+    },
+  });
+  let observed = 0;
+  Object.defineProperty(globalThis, "ResizeObserver", {
+    configurable: true,
+    writable: true,
+    value: class {
+      constructor() {
+        observed += 1;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  });
+  const { createElement: h, useRef } = await import("react");
+  const { createRoot } = await import("react-dom/client");
+  const { useElementWidth } = await import("../src/hooks/useCommon.ts");
+  let measured = -1;
+  function Probe(props: { show: boolean; rebindKey: unknown }) {
+    const ref = useRef<HTMLElement | null>(null);
+    measured = useElementWidth(ref, 28, undefined, props.rebindKey);
+    return h("div", props.show ? { ref, "data-w": "400" } : { "data-empty": "" });
+  }
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => root.unmount());
+  root.render(h(Probe, { show: false, rebindKey: null }));
+  await miniSettle();
+  assert.equal(measured, 0);
+  assert.equal(observed, 0);
+  root.render(h(Probe, { show: true, rebindKey: "n252/t1" }));
+  await miniSettle();
+  assert.equal(measured, 372);
+  assert.equal(observed, 1);
 });
