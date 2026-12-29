@@ -62,7 +62,7 @@ mod runtime;
 mod scorecard;
 mod scratch_owner;
 mod scratch_sweep;
-mod serve;
+pub mod serve;
 mod set_aside;
 mod sources;
 mod storage;
