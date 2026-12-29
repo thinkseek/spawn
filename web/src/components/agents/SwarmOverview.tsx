@@ -582,6 +582,30 @@ function localizeAgentLabel(rawLabel: string, locale: Locale): string {
   return `${ROLE_PREFIX_ZH[match[1].toLowerCase()] ?? match[1]}${rest}`;
 }
 
+function localizeSwarmAgentName(rawId: string, role: SwarmRoleKind, locale: Locale): string {
+  if (role === "supervisor" || /^(?:agent_|session_)?supervisor$/i.test(rawId)) {
+    return tr(locale, "主控", "Supervisor");
+  }
+  const workerMatch = /^(?:agent_|session_)?worker[_-](.+)$/i.exec(rawId);
+  if (workerMatch) {
+    const tail = shortAgentId(workerMatch[1]);
+    if (/^\d+$/.test(tail)) return tr(locale, `执行代理 #${tail}`, `Worker #${tail}`);
+    if (tail) return tr(locale, `执行代理 · ${tail}`, `Worker · ${tail}`);
+    return tr(locale, "执行代理", "Worker");
+  }
+  const residentMatch = /^(?:agent_|session_)?resident[_-](.+)$/i.exec(rawId);
+  if (residentMatch) {
+    const tail = shortAgentId(residentMatch[1]);
+    return tail ? tr(locale, `常驻 · ${tail}`, `Resident · ${tail}`) : tr(locale, "常驻代理", "Resident");
+  }
+  const guardianMatch = /^(?:agent_|session_)?guardian[_-](.+)$/i.exec(rawId);
+  if (guardianMatch) {
+    const tail = shortAgentId(guardianMatch[1]);
+    return tail ? tr(locale, `守护 · ${tail}`, `Guardian · ${tail}`) : tr(locale, "节点守护", "Guardian");
+  }
+  return shortAgentId(rawId);
+}
+
 export function deriveActiveSwarm(
   rosterAgents: readonly RosterAgent[] | null,
   unmatchedTerminals: readonly DiscoveredTerminal[],
@@ -654,10 +678,7 @@ export function deriveActiveSwarm(
       words.reason;
     const screenPreview = pickPreviewLines(terminal?.screen_preview, agent.screen_preview);
     const engineHint = terminal?.agent ?? agent.engine ?? agent.remote?.engine ?? null;
-    const displayName =
-      role.kind === "supervisor"
-        ? tr(locale, "主控", "Supervisor")
-        : shortAgentId(agent.agent_id || agent.session_id);
+    const displayName = localizeSwarmAgentName(agent.agent_id || agent.session_id, role.kind, locale);
     items.push({
       key: `agent:${agent.session_id}`,
       name: displayName,
@@ -715,7 +736,7 @@ export function deriveActiveSwarm(
     const engine = formatEngineLabel(t.agent) || tr(locale, "设备代理", "Host agent");
     const rawDisplayName = external
       ? t.title?.trim() || engine
-      : labelAgentId ? shortAgentId(labelAgentId) : row.title;
+      : labelAgentId ? localizeSwarmAgentName(labelAgentId, "worker", locale) : row.title;
     const displayName =
       source === "t3_code" ? rawDisplayName.replace(/^T3 Code\s*·\s*/i, "").trim() || rawDisplayName : rawDisplayName;
     const activity = t.current_activity?.trim() || t.telemetry?.active_command?.trim() ||
@@ -724,7 +745,7 @@ export function deriveActiveSwarm(
     items.push({
       key: `term:${t.address}`,
       name: displayName,
-      fullId: t.address,
+      fullId: labelAgentId || t.address,
       role: "worker",
       roleLabel: source === "t3_code" ? "T3 Code" : source === "pa_wal" ? "PA" :
         external ? tr(locale, "设备", "Host") : tr(locale, "代理", "Worker"),
@@ -739,7 +760,7 @@ export function deriveActiveSwarm(
       sessionId: ownerSession || null,
       interactive: !isObserveOnlyTerminal(t),
       isT3: isT3CodeTerminal(t),
-      searchHaystack: [displayName, row.title, t.address, node, activity, ...(screenPreview ?? []), t.agent, engine, t.cwd, source, source?.replaceAll("_", " "), t.session?.native_session_id]
+      searchHaystack: [displayName, labelAgentId ?? "", row.title, t.address, node, activity, ...(screenPreview ?? []), t.agent, engine, t.cwd, source, source?.replaceAll("_", " "), t.session?.native_session_id]
         .join(" ")
         .toLowerCase(),
     });
@@ -1025,10 +1046,15 @@ export function SwarmOverview(p: SwarmOverviewProps) {
       <section
         data-testid="swarm-pulse-bar"
         aria-label={t("蜂群态势与筛选", "Swarm pulse and filters")}
-        className="flex flex-col gap-2 rounded-card border border-surface-border bg-surface/80 p-2.5 shadow-hairline"
+        className="flex min-w-0 flex-col gap-1.5 rounded-card border border-surface-border bg-surface/80 p-2 shadow-hairline sm:gap-2 sm:p-2.5"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("状态筛选", "Status filter")}>
+        <div className="flex min-w-0 flex-col gap-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2">
+          <div
+            data-allow-x-scroll=""
+            className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:w-auto sm:flex-wrap sm:overflow-visible sm:pb-0"
+            role="group"
+            aria-label={t("状态筛选", "Status filter")}
+          >
             {statusChips.filter((c) => c.count || c.id === p.statusFilter || (c.id !== "queued" && c.id !== "unknown")).map((item) => {
               const active = p.statusFilter === item.id;
               return (
@@ -1039,7 +1065,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   aria-pressed={active}
                   onClick={() => p.onStatusFilterChange(item.id)}
                   className={cx(
-                    "inline-flex h-7 items-center gap-1.5 rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
+                    "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
                     active
                       ? "border-foreground/25 bg-surface-selected text-foreground shadow-hairline"
                       : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -1054,9 +1080,9 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             })}
           </div>
 
-          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 sm:w-auto sm:gap-2">
             {/* Search */}
-            <div className="relative w-full min-w-0 sm:w-52">
+            <div className="relative min-w-0 flex-1 sm:w-52 sm:flex-none">
               <Search
                 size={12}
                 aria-hidden="true"
@@ -1076,62 +1102,25 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               />
             </div>
 
-            {/* Adaptive Density Switch */}
-            <div
-              data-testid="swarm-density-switch"
-              data-effective-density={density}
-              role="group"
-              aria-label={t("密度切换", "Density switch")}
-              className="inline-flex min-h-7 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-11 max-sm:min-h-11"
-            >
-              {(
-                [
-                  ["auto", t("自动", "Auto"), Sparkles],
-                  ["cards", t("卡片", "Cards"), LayoutGrid],
-                  ["compact", t("紧凑", "Dense"), Rows3],
-                ] as const
-              ).map(([mode, label, Icon]) => {
-                const active = p.densityMode === mode;
-                return (
-                  <button
-                    key={mode}
-                    type="button"
-                    data-density-option={mode}
-                    aria-pressed={active}
-                    onClick={() => p.onDensityModeChange(mode)}
-                    className={cx(
-                      "inline-flex h-full min-h-7 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-11 max-sm:min-h-11",
-                      active
-                        ? "bg-surface-selected text-foreground shadow-hairline"
-                        : "text-muted-foreground hover:text-foreground",
-                      FOCUS_RING_INSET,
-                    )}
-                  >
-                    <Icon size={11} aria-hidden="true" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
             <button
               type="button"
               aria-expanded={moreFiltersOpen || hasSecondaryActive}
               onClick={() => setMoreFiltersOpen((v) => !v)}
               className={cx(
-                "ml-auto inline-flex h-7 items-center gap-1 rounded-control border px-2 text-caption font-medium transition-colors pointer-coarse:h-11 md:hidden",
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11 md:hidden",
                 moreFiltersOpen || hasSecondaryActive
                   ? "border-foreground/25 bg-surface-selected text-foreground"
                   : "border-surface-border bg-surface text-muted-foreground",
                 FOCUS_RING,
               )}
             >
-              <span>{t("节点与更多", "Nodes & more")}</span>
+              <span>{t("更多筛选", "More filters")}</span>
               <ChevronDown size={12} aria-hidden="true" className={cx((moreFiltersOpen || hasSecondaryActive) && "rotate-180")} />
             </button>
           </div>
         </div>
 
-        {/* Node Filter Chips + Secondary Toggles (collapsed on mobile unless expanded/active) */}
+        {/* Node Filter Chips + Density + Secondary Toggles (collapsed on mobile unless expanded/active) */}
         <div
           className={cx(
             "flex-wrap items-center justify-between gap-2 border-t border-surface-border/70 pt-2",
@@ -1164,6 +1153,43 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {/* Adaptive Density Switch */}
+            <div
+              data-testid="swarm-density-switch"
+              data-effective-density={density}
+              role="group"
+              aria-label={t("密度切换", "Density switch")}
+              className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-11 max-sm:min-h-11"
+            >
+              {(
+                [
+                  ["auto", t("自动", "Auto"), Sparkles],
+                  ["cards", t("卡片", "Cards"), LayoutGrid],
+                  ["compact", t("紧凑", "Dense"), Rows3],
+                ] as const
+              ).map(([mode, label, Icon]) => {
+                const active = p.densityMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    data-density-option={mode}
+                    aria-pressed={active}
+                    onClick={() => p.onDensityModeChange(mode)}
+                    className={cx(
+                      "inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-11 max-sm:min-h-11",
+                      active
+                        ? "bg-surface-selected text-foreground shadow-hairline"
+                        : "text-muted-foreground hover:text-foreground",
+                      FOCUS_RING_INSET,
+                    )}
+                  >
+                    <Icon size={11} aria-hidden="true" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
             {!isReadOnly && (
               <button
                 type="button"
@@ -1424,9 +1450,10 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             {filteredSwarm.map((item) => {
               const engineLabel = formatEngineLabel(item.engineHint);
               const presence = swarmPresence.get(item.key)!;
+              const idSuffix = item.fullId && item.fullId !== item.name ? ` [${item.fullId}]` : "";
               const rowTitle = item.terminalAddress
-                ? `${item.name} · ${item.node} (${item.terminalAddress}) · ${presence.verb} — ${presence.detail}`
-                : `${item.name} · ${item.node} · ${presence.verb} — ${presence.detail}`;
+                ? `${item.name}${idSuffix} · ${item.node} (${item.terminalAddress}) · ${presence.verb} — ${presence.detail}`
+                : `${item.name}${idSuffix} · ${item.node} · ${presence.verb} — ${presence.detail}`;
               return (
                 <button
                   key={item.key}
@@ -1501,9 +1528,10 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             {filteredSwarm.map((item) => {
               const engineLabel = formatEngineLabel(item.engineHint);
               const presence = swarmPresence.get(item.key)!;
+              const idSuffix = item.fullId && item.fullId !== item.name ? ` [${item.fullId}]` : "";
               const cardTitle = item.terminalAddress
-                ? `${item.name} · ${item.node} (${item.terminalAddress})`
-                : `${item.name} · ${item.node}`;
+                ? `${item.name}${idSuffix} · ${item.node} (${item.terminalAddress})`
+                : `${item.name}${idSuffix} · ${item.node}`;
               return (
                 <button
                   key={item.key}
@@ -1644,27 +1672,31 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <span className="tnum font-normal text-faint-foreground">({exitedAgents.length + exitedTerminals.length})</span>
           </h2>
           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {exitedAgents.map((entry) => (
-              <button
-                key={`exited-agent:${entry.agent.session_id}`}
-                type="button"
-                onClick={() =>
-                  entry.terminal
-                    ? p.onSelectTerminal(entry.terminal.address)
-                    : p.onOpenAgent(entry.agent.session_id)
-                }
-                className={cx(
-                  "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover",
-                  FOCUS_RING,
-                )}
-              >
-                <PulseDot tone="slate" size="sm" />
-                <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">
-                  {shortAgentId(entry.agent.agent_id || entry.agent.session_id)}
-                </span>
-                <span className="shrink-0 text-micro text-faint-foreground">{t("已退出", "Exited")}</span>
-              </button>
-            ))}
+            {exitedAgents.map((entry) => {
+              const rawId = entry.agent.agent_id || entry.agent.session_id;
+              return (
+                <button
+                  key={`exited-agent:${entry.agent.session_id}`}
+                  type="button"
+                  title={rawId}
+                  onClick={() =>
+                    entry.terminal
+                      ? p.onSelectTerminal(entry.terminal.address)
+                      : p.onOpenAgent(entry.agent.session_id)
+                  }
+                  className={cx(
+                    "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover",
+                    FOCUS_RING,
+                  )}
+                >
+                  <PulseDot tone="slate" size="sm" />
+                  <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">
+                    {localizeSwarmAgentName(rawId, swarmRoleOf(entry).kind, locale)}
+                  </span>
+                  <span className="shrink-0 text-micro text-faint-foreground">{t("已退出", "Exited")}</span>
+                </button>
+              );
+            })}
             {exitedTerminals.map((term) => {
               const row = terminalSidebarRow(term, locale);
               return (

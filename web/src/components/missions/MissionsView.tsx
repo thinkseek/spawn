@@ -102,7 +102,7 @@ export function MissionsView(p: MissionsViewProps) {
 
   return (
     <PageShell
-      title={<h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">{t("项目", "Projects")}</h1>}
+      title={<h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">{t("项目", "Projects")}</h1>}
       actions={
         <>
           {residents.length > 0 && (

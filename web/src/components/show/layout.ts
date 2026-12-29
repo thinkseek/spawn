@@ -1,7 +1,8 @@
 import { scaleLinear } from "d3-scale";
 import { curveNatural, line } from "d3-shape";
 
-import type { NodeKey, Place, Stage, Tone } from "../../show";
+import { tr, type Locale } from "../../i18n";
+import type { NodeKey, Place, Stage, StageAgent, Tone } from "../../show";
 
 export const WIDTH = 1600;
 export const HEIGHT = 900;
@@ -42,11 +43,21 @@ export const PLACE_SPECS: Record<Exclude<Place, "supervisor">, PlaceSpec> = {
 };
 
 export const COLUMNS = [
-  { x: 210, label: "control", labelZh: "控制面" },
-  { x: 690, label: "compute", labelZh: "算力层" },
-  { x: 1220, label: "storage", labelZh: "存储层" },
+  { x: 210, label: "control", labelZh: "控制面", zone: { x: 90, y: 185, width: 240, height: 635 } },
+  { x: 690, label: "compute", labelZh: "算力层", zone: { x: 400, y: 185, width: 580, height: 635 } },
+  { x: 1260, label: "storage", labelZh: "存储层", zone: { x: 1005, y: 185, width: 515, height: 635 } },
 ] as const;
 export const COLUMN_Y = 215;
+
+export function localizeShowAgentLabel(agent: Pick<StageAgent, "role" | "label">, locale: Locale): string {
+  if (agent.role === "supervisor") return tr(locale, "主控", "Supervisor");
+  if (agent.role === "worker") {
+    return /^\d+$/.test(agent.label)
+      ? tr(locale, `代理 #${agent.label}`, `Worker #${agent.label}`)
+      : tr(locale, `代理 ${agent.label}`, `Worker ${agent.label}`);
+  }
+  return agent.label;
+}
 
 const SUPERVISOR: Point = { x: 210, y: 310 };
 const RESIDENT_ROW = { x: 590, y: 310, step: 200 };
@@ -97,8 +108,13 @@ function bowed(points: Point[]): Point[] {
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const len = Math.hypot(dx, dy) || 1;
-    const bow = Math.min(60, len * 0.12);
-    out.push({ x: (a.x + b.x) / 2 - (dy / len) * bow, y: (a.y + b.y) / 2 + (dx / len) * bow }, b);
+    const vertical = Math.abs(dx) < Math.abs(dy) * 0.5;
+    const bow = vertical ? Math.min(54, Math.max(42, len * 0.24)) : Math.min(56, len * 0.12);
+    const sign = vertical ? (dy >= 0 ? 1 : -1) : (dx >= 0 ? -1 : 1);
+    out.push(
+      { x: (a.x + b.x) / 2 - (dy / len) * bow * sign, y: (a.y + b.y) / 2 + (dx / len) * bow * sign },
+      b,
+    );
   }
   return out;
 }

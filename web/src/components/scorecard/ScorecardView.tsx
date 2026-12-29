@@ -209,7 +209,7 @@ export function ScorecardView({
     <PageShell
       repeatsNav
       title={
-        <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
+        <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
           {t("系统评分卡", "System Scorecard")}
         </h1>
       }

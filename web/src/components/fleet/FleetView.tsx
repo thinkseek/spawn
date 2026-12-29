@@ -172,7 +172,7 @@ export function FleetView(p: FleetViewProps) {
       <PageShell
         hideHeader
         title={
-          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
+          <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
             {t("系统总览", "Overview")}
           </h1>
         }
@@ -190,6 +190,9 @@ export function FleetView(p: FleetViewProps) {
               data.action_required.act_count > 0 ||
               !allNodesWell ||
               Boolean(safeHomeError);
+            const hasPendingAction =
+              data.action_required.act_count > 0 ||
+              data.action_required.items.some((i) => i.tone === "act" && i.attention.kind === "active");
             const quickRequest = !readOnly && (
               <QuickRequestBar
                 missions={data.missions.items}
@@ -200,6 +203,7 @@ export function FleetView(p: FleetViewProps) {
             const statusHero = (
               <SystemStatusHero
                 compact={!urgent}
+                bannerShown={urgent && hasPendingAction}
                 status={data.system_status}
                 cluster={data.cluster}
                 alwaysOn={data.always_on}

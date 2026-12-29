@@ -13,6 +13,7 @@ import {
   TONE_COLOR,
   VERDICT_COLOR,
   WIDTH,
+  localizeShowAgentLabel,
   pointOf,
   routePath,
   type PlaceSpec,
@@ -54,18 +55,31 @@ export function Scene(p: {
     >
       <g aria-hidden="true">
         {COLUMNS.map((col) => (
-          <text
-            key={col.label}
-            x={col.x}
-            y={COLUMN_Y}
-            textAnchor="middle"
-            fill={FAINT}
-            fontSize={12}
-            letterSpacing="0.14em"
-            style={{ textTransform: "uppercase" }}
-          >
-            {t(col.labelZh, col.label)}
-          </text>
+          <g key={col.label}>
+            <rect
+              x={col.zone.x}
+              y={col.zone.y}
+              width={col.zone.width}
+              height={col.zone.height}
+              rx={16}
+              fill="var(--surface)"
+              fillOpacity={0.45}
+              stroke="var(--line)"
+              strokeOpacity={0.45}
+              strokeWidth={1}
+            />
+            <text
+              x={col.x}
+              y={COLUMN_Y}
+              textAnchor="middle"
+              fill={FAINT}
+              fontSize={12}
+              letterSpacing="0.14em"
+              style={{ textTransform: "uppercase" }}
+            >
+              {t(col.labelZh, col.label)}
+            </text>
+          </g>
         ))}
         <g fill="none" stroke={GUIDE} strokeWidth={1}>
           {GUIDES.map(([from, to]) => {
@@ -121,7 +135,17 @@ function PlaceNode({ place }: { place: PlaceSpec }) {
           strokeOpacity={0.35}
         />
       )}
-      <text x={place.x} y={place.y + (big ? 34 : 26)} textAnchor="middle" fill={MUTED} fontSize={13}>
+      <text
+        x={place.x}
+        y={place.y + (big ? 34 : 26)}
+        textAnchor="middle"
+        fill={MUTED}
+        fontSize={13}
+        paintOrder="stroke"
+        stroke="var(--canvas)"
+        strokeWidth={5}
+        strokeLinejoin="round"
+      >
         {t(place.labelZh, place.label)}
       </text>
     </g>
@@ -129,6 +153,7 @@ function PlaceNode({ place }: { place: PlaceSpec }) {
 }
 
 function AgentNode({ agent, stage, reduced }: { agent: StageAgent; stage: Stage; reduced: boolean }) {
+  const { locale } = useLocale();
   const at = pointOf(agent.key, stage);
   if (!at) return null;
   const radius = agent.role === "worker" ? 8 : 13;
@@ -164,8 +189,12 @@ function AgentNode({ agent, stage, reduced }: { agent: StageAgent; stage: Stage;
         textAnchor="middle"
         fill={agent.running ? INK : FAINT}
         fontSize={agent.role === "worker" ? 11 : 13}
+        paintOrder="stroke"
+        stroke="var(--canvas)"
+        strokeWidth={5}
+        strokeLinejoin="round"
       >
-        {agent.label}
+        {localizeShowAgentLabel(agent, locale)}
       </text>
     </motion.g>
   );
