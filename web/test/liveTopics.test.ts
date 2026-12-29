@@ -88,65 +88,31 @@ test("topic/domain classification and event vocabulary", () => {
   assert.ok(topicsOf({ kind: "resync" } as never).length >= ALL_TOPICS.length);
 });
 
-test("high-frequency engine_output events do not invalidate dashboard-wide topics while state transitions do", () => {
-  const highFreqEvents = [
-    "tool.started",
-    "tool.completed",
-    "tool.failed",
-    "model.usage",
-    "turn.stopped",
-    "job.started",
-    "job.ended",
-  ] as const;
-  const dashboardTopics = ["overview", "fleet", "attention", "approvals", "missions"] as const;
-
-  for (const topic of dashboardTopics) {
-    assert.equal(
-      BOARD_READS[topic].includes("engine_output"),
-      false,
-      `${topic} must not subscribe to high-frequency engine_output`,
-    );
+test("engine_output events skip dashboard invalidation while state transitions keep it", () => {
+  const noisy = ["tool.started", "tool.completed", "tool.failed", "model.usage", "turn.stopped", "job.started", "job.ended"];
+  for (const t of ["overview", "fleet", "attention", "approvals", "missions"] as const) {
+    assert.equal(BOARD_READS[t].includes("engine_output"), false);
   }
-  for (const name of highFreqEvents) {
-    assert.equal(eventDomain(name, {}), "engine_output", `${name} stays classified as engine_output`);
-    assert.deepEqual(topicsOf({ kind: "event", id: 1, name, data: {} }), []);
-  }
-
-  // Burst proof: 100 high-frequency engine_output events produce 0 dashboard topic invalidations.
-  let burstInvalidations = 0;
+  let burst = 0;
   for (let i = 0; i < 100; i += 1) {
-    const name = highFreqEvents[i % highFreqEvents.length];
-    burstInvalidations += topicsOf({ kind: "event", id: i + 1, name, data: {} }).length;
+    const name = noisy[i % noisy.length];
+    if (i < noisy.length) assert.equal(eventDomain(name, {}), "engine_output");
+    burst += topicsOf({ kind: "event", id: i + 1, name, data: {} }).length;
   }
-  assert.equal(burstInvalidations, 0);
-
-  // Genuine state-transition events still invalidate the dashboard-wide topics.
-  assert.deepEqual(topicsOf({ kind: "event", id: 101, name: "execution.started", data: {} }), [
-    "fleet", "overview", "attention", "approvals",
-  ]);
-  assert.deepEqual(topicsOf({ kind: "event", id: 102, name: "execution.ended", data: {} }), [
-    "fleet", "overview", "attention", "approvals",
-  ]);
+  assert.equal(burst, 0);
   assert.equal(eventDomain("turn.failed", {}), "session");
-  assert.deepEqual(topicsOf({ kind: "event", id: 103, name: "turn.failed", data: {} }), [
-    "fleet", "overview", "attention", "approvals",
-  ]);
-  assert.deepEqual(
-    topicsOf({
-      kind: "event",
-      id: 104,
-      name: "control.recorded",
-      data: { detail: { record: { type: "task.landed" } } },
-    }),
-    ["fleet", "overview", "attention", "missions", "approvals"],
-  );
-  assert.deepEqual(topicsOf({ kind: "event", id: 105, name: "command.finished", data: {} }), [
-    "fleet", "overview", "attention", "approvals",
-  ]);
-  assert.deepEqual(topicsOf({ kind: "event", id: 106, name: "grading.recorded", data: {} }), [
-    "missions", "approvals",
-  ]);
-  assert.deepEqual(topicsOf({ kind: "event", id: 107, name: "unknown.future_event", data: {} }), ALL_TOPICS);
+  const cases: Array<[string, Record<string, unknown>, readonly string[]]> = [
+    ["execution.started", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["execution.ended", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["turn.failed", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["control.recorded", { detail: { record: { type: "task.landed" } } }, ["fleet", "overview", "attention", "missions", "approvals"]],
+    ["command.finished", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["grading.recorded", {}, ["missions", "approvals"]],
+    ["unknown.future_event", {}, ALL_TOPICS],
+  ];
+  for (const [name, data, expected] of cases) {
+    assert.deepEqual(topicsOf({ kind: "event", id: 101, name, data }), expected);
+  }
 });
 
 test("liveTopics standalone release contract has zero node_modules/react imports", () => {

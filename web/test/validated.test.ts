@@ -125,41 +125,21 @@ test("a hidden page is one whose visibility says hidden", () => {
 });
 
 test("manual fresh reads send no-cache while SSE revalidate and periodic reads send max-age=1", async () => {
-  const { seen, fetcher } = server([
-    { body: { n: 1 }, etag: 'W/"1"' },
-    { body: { n: 2 }, etag: 'W/"2"' },
-    { body: { n: 3 }, etag: 'W/"3"' },
-  ]);
+  const { seen, fetcher } = server([{ body: { n: 1 }, etag: 'W/"1"' }, { body: { n: 2 }, etag: 'W/"2"' }, { body: { n: 3 }, etag: 'W/"3"' }]);
   const reads = new Validated(fetcher);
   await reads.read("/api/fleet", (r) => r, options());
-
-  // Revalidate bypasses a local boot-warm fresh window while still sending max-age=1 for server coalescing.
   reads.markFreshFor("/api/fleet", 5_000);
   const revalidateSignal = markRevalidate(new AbortController().signal);
-  const revalidated = await reads.read("/api/fleet", (r) => r, { ...options(), signal: revalidateSignal });
-  assert.deepEqual(revalidated, { n: 2 });
-
-  // Manual force-refresh bypasses both local warm window and server cache via no-cache.
+  assert.deepEqual(await reads.read("/api/fleet", (r) => r, { ...options(), signal: revalidateSignal }), { n: 2 });
   reads.markFreshFor("/api/fleet", 5_000);
   const freshSignal = markFresh(new AbortController().signal);
-  markRevalidate(freshSignal); // must not downgrade fresh
-  const forced = await reads.read("/api/fleet", (r) => r, { ...options(), signal: freshSignal });
-  assert.deepEqual(forced, { n: 3 });
-
+  markRevalidate(freshSignal);
+  assert.deepEqual(await reads.read("/api/fleet", (r) => r, { ...options(), signal: freshSignal }), { n: 3 });
   assert.deepEqual(seen.map((r) => r.headers["Cache-Control"]), [SHARED_FOR, SHARED_FOR, FRESH]);
-  assert.equal(FRESH, "no-cache");
-  assert.equal(SHARED_FOR, "max-age=1");
-  const modes: ReadCacheMode[] = [
-    readCacheModeOf(undefined),
-    readCacheModeOf(new AbortController().signal),
-    readCacheModeOf(revalidateSignal),
-    readCacheModeOf(freshSignal),
-  ];
-  assert.deepEqual(modes, ["shared", "shared", "revalidate", "fresh"]);
-  assert.equal(cacheControlFor(undefined), SHARED_FOR);
-  assert.equal(cacheControlFor(new AbortController().signal), SHARED_FOR);
-  assert.equal(cacheControlFor(revalidateSignal), SHARED_FOR);
-  assert.equal(cacheControlFor(freshSignal), FRESH);
+  assert.deepEqual([FRESH, SHARED_FOR], ["no-cache", "max-age=1"]);
+  const plain = new AbortController().signal;
+  assert.deepEqual<ReadCacheMode[]>([readCacheModeOf(undefined), readCacheModeOf(plain), readCacheModeOf(revalidateSignal), readCacheModeOf(freshSignal)], ["shared", "shared", "revalidate", "fresh"]);
+  assert.deepEqual([cacheControlFor(undefined), cacheControlFor(plain), cacheControlFor(revalidateSignal), cacheControlFor(freshSignal)], [SHARED_FOR, SHARED_FOR, SHARED_FOR, FRESH]);
 });
 
 test("clear forgets kept ETags so the next read omits If-None-Match", async () => {
