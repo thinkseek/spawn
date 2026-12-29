@@ -2,7 +2,7 @@
 //! serve-transport-ipc-rbac-gateway-bounds, drift-unpause-producer-model-protected-boundaries,
 //! and ops-deploy-secret-scrub-relay-checkers.
 //!
-//! Verifies all 34 workspace `.intent` specifications through the real
+//! Verifies all 37 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[rustfmt::skip]
-const ALL_SPECS: [&str; 34] = [
+const ALL_SPECS: [&str; 37] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -49,7 +49,7 @@ const ALL_SPECS: [&str; 34] = [
     "spec/intent/cli-push-ssrf-and-archive-safety.intent",
     "spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent",
     "spec/intent/intent-signed-reviewer-and-env-hygiene.intent",
-    "spec/intent/automations-cancel-spend-and-sending-lease.intent", "spec/intent/postgres-pgpass-lock-order-and-retry.intent", "spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent", "spec/intent/deploy-heredoc-git-config-and-push-hardening.intent",
+    "spec/intent/automations-cancel-spend-and-sending-lease.intent", "spec/intent/postgres-pgpass-lock-order-and-retry.intent", "spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent", "spec/intent/deploy-heredoc-git-config-and-push-hardening.intent", "spec/intent/serve-web-device-auth-upgrade-deadline-and-resize-clamp.intent", "spec/intent/model-family-owner-automation-and-web-guard-invariants.intent", "spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -273,7 +273,6 @@ fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     }
     (fns, targets)
 }
-
 fn real_check_names(root: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     if let Ok(gate) = fs::read_to_string(root.join("gate.toml")) {
@@ -397,7 +396,7 @@ fn phase8_all_25_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 34);
+    assert_eq!(ALL_SPECS.len(), 37);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
@@ -1970,7 +1969,6 @@ fn phase8_intent_spec_net_contract_oracle() {
     assert_checker_fail_closed(&root);
     assert_code_health_backup_upgrade(&root);
 }
-
 #[test]
 #[rustfmt::skip]
 fn audit95_witness_scanner_raw_boundary_attributes_and_ignore_whitespace() {

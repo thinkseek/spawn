@@ -1,0 +1,21 @@
+# Spec 35: Device auth canMutate gate, Passthrough upgrade-prep deadline, and terminal resize clamp
+# Anchors PR #1216 (Audit 113): DeviceAuthModal gates bind and revoke plus the bind panel on
+# canMutate and aborts stale binds, serve transport arms an 18s UPGRADE_PREP_TIMEOUT with
+# response probing for Passthrough upgrades, and serve and web clamp resize dims to 2x2..500x200.
+
+node serve-web-device-auth-upgrade-deadline-and-resize-clamp
+  must_hold: DeviceAuthModal derives canMutate from session.can_mutate and !readOnly, gates bind and revoke handlers plus the bind panel on it, aborts stale binds through bindAbortRef and controller.signal, and ignores results after unmount or auth epoch change
+  must_hold: serve transport defines UPGRADE_PREP_TIMEOUT 18s and RESPONSE_PROBE_MAX 256, observes the first HTTP status line in Passthrough, clears the request read deadline only on 2xx..999 responses, requires response_probe for the deadline, and arms the prep deadline after request head completion
+  must_hold: serve attach clamp_resize_dims clamps cols to 2..500 and rows to 2..200 for ready and resize frames, and web parseReadyMessage and parseSizeMessage clamp through clampAttachGrid
+  must_not: Offer bind or revoke mutation controls or run bind or revoke handlers without canMutate, or let stale or aborted bind responses update state after unmount or auth change
+  must_not: Drop the Passthrough upgrade-prep deadline before a confirmed non-101 response, keep it after a non-101 response, or expire allowed bridge preparation within 18s
+  must_not: Accept serve or web attach resize dimensions above 500x200 or below 2x2 without clamping
+  positive p_device_auth_can_mutate oracle=test:device_auth_can_mutate_and_bind_abort_contract: Source contract pins canMutate handler and panel gating plus stale bind abort guards
+  positive p_upgrade_prep_deadline oracle=test:upgrade_prep_deadline_survives_bridge_budget_then_expires: Unit test pins 18s upgrade prep deadline surviving bridge budget then expiring
+  positive p_upgrade_response_clears oracle=test:non_101_upgrade_response_clears_prep_deadline: Unit test pins non-101 response clearing prep deadline while 101 keeps it
+  positive p_resize_clamp_unit oracle=test:resize_dims_clamp_to_client_bounds: Unit test pins resize dimensions clamping to 500x200 and 2x2
+  positive p_source_contract oracle=test:device_auth_upgrade_deadline_and_resize_clamp_source_contract: Source contract pins canMutate upgrade prep probe and resize clamps
+  positive p_behavioral_oracle oracle=test:phase12_intent_spec_net_contract_oracle: Source contracts keep canMutate gating upgrade prep deadline and resize clamps
+  counterexample c_device_auth_gate_bypass oracle=test:device_auth_upgrade_deadline_and_resize_clamp_refusal_contract: Bare session.can_mutate gating or unguarded or un-aborted binds must never pass
+  counterexample c_upgrade_deadline_regression oracle=test:device_auth_upgrade_deadline_and_resize_clamp_refusal_contract: Fixed 50ms prep deadlines or unprobed deadline clears must never pass
+  counterexample c_resize_unclamped oracle=test:device_auth_upgrade_deadline_and_resize_clamp_refusal_contract: Unclamped resize hints or ready and size parsers above 500x200 must never pass

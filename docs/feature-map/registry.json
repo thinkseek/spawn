@@ -5653,6 +5653,7 @@
     "crates/spawn-cli/tests/intent_spec_net_phase9.rs",
     "crates/spawn-cli/tests/intent_spec_net_phase10.rs",
     "crates/spawn-cli/tests/intent_spec_net_phase11.rs",
+        "crates/spawn-cli/tests/intent_spec_net_phase12.rs",
         "crates/spawn-cli/tests/single_truth_chain_e2e.rs",
         "crates/spawn-core/src/verified/cairn_verified.rs",
         "crates/spawn-core/src/verified/gate_policy.rs",
@@ -5695,6 +5696,7 @@
         "spec/intent/integrate-land.intent",
     "spec/intent/integrate-owner-and-loop-bounds.intent",
         "spec/intent/intent-signed-reviewer-and-env-hygiene.intent",
+        "spec/intent/model-family-owner-automation-and-web-guard-invariants.intent",
         "spec/intent/node-gateway-lease.intent",
         "spec/intent/node_upgrade.ca",
         "spec/intent/objective-frontier-and-budget.intent",
@@ -5708,9 +5710,11 @@
         "spec/intent/serve-auth-and-attach-isolation.intent",
         "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent",
         "spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent",
+        "spec/intent/serve-web-device-auth-upgrade-deadline-and-resize-clamp.intent",
         "spec/intent/task-lifecycle.intent",
         "spec/intent/task_lifecycle.ca",
-        "spec/intent/web-security-and-pty-bounds.intent"
+        "spec/intent/web-security-and-pty-bounds.intent",
+        "spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent"
       ],
       "relations": [
         {

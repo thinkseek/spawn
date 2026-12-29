@@ -1,0 +1,19 @@
+# Spec 37: Web useStorePoll stability, isolated 1Hz clocks, and slimmed decoders
+# Anchors PR #1224: useStorePoll keeps a stable subscription and splits load ref-sync
+# from cadence registration, HardwareView and Home move 1Hz clocks into leaf components,
+# and decoders.ts drops dead combinators while keeping strict finite and record decoding.
+
+node web-storepoll-stable-clocks-and-slim-decoders
+  must_hold: web/src/storePoll.ts memoizes subscribe through useCallback keyed by storeKey, tracks specKey separately from the holder, syncs holder.load without re-registering, and re-registers only when the interval or live-topic spec changes
+  must_hold: HardwareView wraps seen-ago text in SeenAgo and host pressure in LiveHostPressureBanner with local useNow 1s clocks, and Home wraps since ages in SinceAge and auto-retry handler labels in AutoRetryHandlerBadge so parent views no longer tick at 1Hz
+  must_hold: web/src/framework/decoders.ts retains only decode tryDecode decodeOrNull decodeFiniteNumber decodeRecord and MAX_DECODE_DEPTH 128 with depth enforcement
+  must_not: Resubscribe or re-register useStorePoll when an inline load closure changes, or merge load ref-sync into the cadence registration effect
+  must_not: Keep a 1Hz useNow clock in HardwareView or MissionCompletionCard parents, or format handler labels from a parent 60s clock
+  must_not: Keep or re-export deleted decoder combinators describeValue decodeOrDefault wireStringIssue decodeString decodeWireString decodeSafeInt decodeBoolean decodeNull decodeArray decodeNullable decodeOptional decodeLiteral decodeShape decodeTaggedUnion
+  positive p_storepoll_stability oracle=test:web_storepoll_stability_source_contract: Source contract pins useCallback subscription holder specKey split and guarded cadence re-registration
+  positive p_isolated_clocks oracle=test:web_isolated_clocks_source_contract: Source contract pins leaf 1Hz clock components in HardwareView and Home
+  positive p_slim_decoders oracle=test:web_slim_decoders_source_contract: Source contract pins slim decoder exports and depth enforcement
+  positive p_behavioral_oracle oracle=test:phase12_intent_spec_net_contract_oracle: Source contracts keep storePoll stability isolated clocks and slim decoders
+  counterexample c_storepoll_churn oracle=test:web_storepoll_clock_decoder_refusal_contract: Inline load resubscriptions or re-registrations must never pass
+  counterexample c_clock_parent_rerender oracle=test:web_storepoll_clock_decoder_refusal_contract: Parent 1Hz clocks or stale handler labels must never pass
+  counterexample c_decoder_dead_code oracle=test:web_storepoll_clock_decoder_refusal_contract: Deleted decoder combinators present again must never pass

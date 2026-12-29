@@ -1,0 +1,22 @@
+# Spec 36: Model-family delimiter normalization, owner and automation spend/lease invariants, and web guards
+# Anchors PR #1219 (Audit 120): same_model_family splits on any non-alphanumeric delimiter,
+# owner moved_under_landing and automation Sending lease and spend folding close owner and
+# budget gaps, and web automations, showcase, task panel, store, and stream guard stale state.
+
+node model-family-owner-automation-and-web-guard-invariants
+  must_hold: coord/intent.rs model_family tokenizes on any non-ASCII-alphanumeric character so same_model_family treats @ + = and other delimiters as separators and blocks nested vendor self-review bypasses
+  must_hold: decide_outbound_step checks ConfirmedDelivered before the Sending lease and treats negative clock skew as expired VerifyBeforeRetry, step_outbound_delivery verifies SendInFlight deliveries before resending and bumps attempts on VerifyBeforeRetry from Sending, and automation cancel folds partial ledger debits through refresh_automation_spend and SQL
+  must_hold: owner moved_under_landing appends the lease error only when present, and web keeps sending outbound state with its label, clears stale deliverable media and lightbox on scope change, resets the revise form on task switch, evicts the oldest missing snapshot under listener pressure, and aborts and cancels LiveStream readers on auth epoch change
+  must_not: Split model tokens only on - _ . : / or whitespace so @ + = bypass model-family detection
+  must_not: Ignore ConfirmedDelivered for Sending, treat negative skew as live, resend inside the lease, drop Sending verify-attempt bumps, or omit cancelled partial ledger debits from spent
+  must_not: Add lease-error text on a successful move, lose sending labels, retain stale deliverable media or revise input, leak missing snapshots, or leave LiveStream readers uncancelled
+  positive p_model_family_delimiters oracle=test:model_family_blocks_delimited_and_nested_self_review_bypasses: Unit test pins @ + = delimiter model-family equality
+  positive p_sending_confirmed_first oracle=test:sending_lease_treats_negative_clock_skew_as_expired_and_checks_confirmed_delivery_first: Unit test pins negative skew expiry and confirmed delivery precedence
+  positive p_owner_landing_message oracle=test:moved_under_landing_names_the_lease_error_only_when_the_lease_failed: Unit test pins lease error suffix only on failure
+  positive p_automation_sending_guard oracle=test:outbound_fresh_sending_claim_rejects_concurrent_reclaim: Unit test pins paused automation rejecting fresh Sending resend
+  positive p_guardrail_ledger_spend oracle=test:automation_guardrail_stop_folds_partial_ledger_cost_into_spent: Unit test pins guardrail cancel folding partial ledger cost into spent
+  positive p_source_contract oracle=test:model_family_owner_automation_and_web_guard_source_contract: Source contract pins delimiters owner spend lease and web guards
+  positive p_behavioral_oracle oracle=test:phase12_intent_spec_net_contract_oracle: Source and behavior contracts keep model-family owner automation and web guards
+  counterexample c_model_family_delimiter_bypass oracle=test:model_family_owner_automation_and_web_guard_refusal_contract: Narrow delimiter splitting that lets @ + = bypasses pass must never pass
+  counterexample c_owner_automation_spend_lease_bypass oracle=test:model_family_owner_automation_and_web_guard_refusal_contract: Unconditional lease-error suffix stale Sending resends or unfolded ledger spend must never pass
+  counterexample c_web_guard_leak oracle=test:model_family_owner_automation_and_web_guard_refusal_contract: Missing sending labels stale media or revise input missing snapshot eviction or uncancelled readers must never pass
