@@ -1,0 +1,19 @@
+# Spec 56: Web prototype-key dictionary guards and own-property index construction
+# Anchors PR #1260: Web UI dictionary lookups for states, labels, reasons,
+# stages, windows, kinds, and relation indexes guard Object.hasOwn or write
+# own data properties with Object.defineProperty so Object.prototype keys never
+# masquerade as known values or pollute file, relation, or answer indexes.
+
+node web-prototype-key-guard-and-own-dictionary-invariants
+  must_hold: Web UI dictionary lookups in fleet commands agentPage home i18n featureCoverage features automations causalTrace cost scorecard missionTimeline spine ui T3ThreadPanel and FleetDecisions guard Object.hasOwn before reading record entries so prototype keys constructor toString __proto__ and valueOf fall back to raw keys defaults muted labels or unknown states
+  must_hold: features-graph edges ownList buildFileIndex buildRelationIndex getSharedCoOwners and spine relation lookups create own __proto__ safe records with Object.defineProperty increment countsByKind only for own kinds and guard outgoing incoming and label tables while fleetDecisions T3ThreadPanel and FleetDecisions serialize own keys via Object.defineProperty
+  must_hold: Web regression tests in costScore featureCoverage featuresCore featuresGraph fleetNodes home missions and webRenderSmoke assert prototype keys are ignored as unknown labels states windows stages misfires verdicts and relation kinds while own __proto__ entries still round-trip
+  must_not: Read a prototype-bearing Record entry without Object.hasOwn write one with plain assignment or nullish coalesce use the in operator unchecked or increment countsByKind without an own check so Object.prototype members resolve as known values
+  must_not: Assign __proto__ keys directly onto file relation sparse answer or by-kind objects or drop Object.defineProperty own-key writes for index and serialized maps
+  must_not: Drop prototype-key regression tests from web/test or treat Object.prototype keys as known state labels reasons verdicts windows or relation kinds
+  positive p_web_guard_source oracle=test:web_prototype_key_guard_source_contract: Source contract pins Object.hasOwn guards in fleet commands agentPage home i18n coverage features graph spine timeline cost scorecard automations causal and UI components
+  positive p_web_tests oracle=test:web_prototype_key_guard_regression_tests_source_contract: Source contract pins prototype-key regression tests across eight web test suites including own __proto__ round-trip
+  positive p_web_guard_behavior oracle=test:web_prototype_key_guard_behavior_oracle: Node behavior oracle pins prototype keys ignored by web lookups and own __proto__ keys safe in graph indexes and serializers
+  positive p_behavioral_oracle oracle=test:phase19_intent_spec_net_contract_oracle: Behavior contract keeps web prototype guards bounded parallel probes relay pool single-pass JSON and circuit breaker invariants
+  counterexample c_lookup_bypass oracle=test:web_prototype_key_guard_refusal_contract: Unguarded prototype lookups plain __proto__ assignment careless in-operator checks or removed regression tests must never pass
+  counterexample c_index_proto_bypass oracle=test:web_prototype_key_guard_refusal_contract: Direct __proto__ assignment onto index or serialized maps or dropped Object.defineProperty own-key writes must never pass
