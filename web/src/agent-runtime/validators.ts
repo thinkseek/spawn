@@ -158,23 +158,51 @@ const parseTerminalBase = S.obj({
   keep: "b",
 });
 
+export type AgentLeaseEventKind = "acquired" | "taken_over" | "released" | "expired";
+export interface AgentLeaseEvent {
+  kind: AgentLeaseEventKind;
+  actor_id: string;
+  label: string;
+  previous_actor_id?: string;
+  previous_label?: string;
+  reason?: string;
+  ts_ms: number;
+}
+
 export interface AgentControlLease {
   holder: { actor_id: string; label: string; acquired_at_ms: number; expires_at_ms: number; last_takeover_reason?: string } | null;
   viewers: Array<{ actor_id: string; label: string; role: "operator" | "viewer"; last_seen_ms: number }>;
   you: { actor_id: string; label: string; role: "operator" | "viewer"; can_control: boolean; is_holder: boolean };
+  recent_events?: readonly AgentLeaseEvent[];
 }
+
+const LEASE_EVENT_KINDS = new Set<AgentLeaseEventKind>(["acquired", "taken_over", "released", "expired"]);
+const MAX_LEASE_EVENTS = 12;
 
 export function parseControlLease(v: unknown): AgentControlLease | undefined {
   if (!isRecord(v) || !isRecord(v.you)) return undefined;
   const y = v.you;
   if (typeof y.actor_id !== "string" || typeof y.label !== "string" || typeof y.can_control !== "boolean" || typeof y.is_holder !== "boolean") return undefined;
   const role = (r: unknown): "operator" | "viewer" => (r === "operator" ? "operator" : "viewer");
-  const num = (n: unknown): number => (typeof n === "number" ? n : 0);
+  const num = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) ? n : 0);
+  const optStr = (s: unknown): string | undefined => (typeof s === "string" && s ? s : undefined);
   const h = isRecord(v.holder) && typeof v.holder.actor_id === "string" && typeof v.holder.label === "string"
-    ? { actor_id: v.holder.actor_id, label: v.holder.label, acquired_at_ms: num(v.holder.acquired_at_ms), expires_at_ms: num(v.holder.expires_at_ms), ...(typeof v.holder.last_takeover_reason === "string" && v.holder.last_takeover_reason ? { last_takeover_reason: v.holder.last_takeover_reason } : {}) }
+    ? { actor_id: v.holder.actor_id, label: v.holder.label, acquired_at_ms: num(v.holder.acquired_at_ms), expires_at_ms: num(v.holder.expires_at_ms), ...(optStr(v.holder.last_takeover_reason) ? { last_takeover_reason: v.holder.last_takeover_reason as string } : {}) }
     : null;
   const viewers = Array.isArray(v.viewers) ? v.viewers.flatMap((x) => (isRecord(x) && typeof x.actor_id === "string" && typeof x.label === "string" ? [{ actor_id: x.actor_id, label: x.label, role: role(x.role), last_seen_ms: num(x.last_seen_ms) }] : [])) : [];
-  return { holder: h, viewers, you: { actor_id: y.actor_id, label: y.label, role: role(y.role), can_control: y.can_control, is_holder: y.is_holder } };
+  const recent_events = Array.isArray(v.recent_events)
+    ? v.recent_events.flatMap((x): AgentLeaseEvent[] => {
+        if (!isRecord(x) || typeof x.kind !== "string" || !LEASE_EVENT_KINDS.has(x.kind as AgentLeaseEventKind) || typeof x.actor_id !== "string" || typeof x.label !== "string") return [];
+        const prevId = optStr(x.previous_actor_id), prevLabel = optStr(x.previous_label), reason = optStr(x.reason);
+        return [{ kind: x.kind as AgentLeaseEventKind, actor_id: x.actor_id, label: x.label, ...(prevId ? { previous_actor_id: prevId } : {}), ...(prevLabel ? { previous_label: prevLabel } : {}), ...(reason ? { reason } : {}), ts_ms: num(x.ts_ms) }];
+      }).slice(0, MAX_LEASE_EVENTS)
+    : [];
+  return {
+    holder: h,
+    viewers,
+    you: { actor_id: y.actor_id, label: y.label, role: role(y.role), can_control: y.can_control, is_holder: y.is_holder },
+    ...(recent_events.length > 0 ? { recent_events } : {}),
+  };
 }
 
 type DiscoveredTerminalParsed = ReturnType<typeof parseTerminalBase> & {

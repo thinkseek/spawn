@@ -57,6 +57,7 @@ const {
   deriveNodeGuardians,
   effectiveSwarmDensity,
   filterSwarmItems,
+  formatSwarmLeaseBadge,
 } = await import("../src/components/agents/SwarmOverview.tsx");
 
 test("font fit clamps into [9.5,12] and estimates columns", () => {
@@ -1868,4 +1869,40 @@ test("parseDiscoveredTerminal normalizes control_lease and StandaloneTerminalVie
   await miniSettle(); assert.match(container.textContent, /Controlled by Alice.*2 watching/);
   miniFire(container.find("takeover", (el) => el.getAttribute("data-lease-takeover") !== null), "click"); await miniSettle();
   assert.ok(calls.includes("takeover")); assert.match(container.textContent, /In control/);
+});
+
+test("lease recent_events validate safely, fleet badges stay quiet when solo, and takeover audit hint renders", async (t) => {
+  const base = { address: "n252/t3-audit", machine: "n252", name: "t3-audit", origin: { kind: "external" }, state: { state: "live" }, cwd: "/home/tiger", title: "audit", argv: ["t3"], labels: { "spawn.carrier": "t3_code" }, cols: 80, rows: 24, agent: "codex", agent_status: "idle", turn: 1, keep: true };
+  const events = Array.from({ length: 15 }, (_, i) => ({ kind: i === 0 ? "taken_over" : "acquired", actor_id: "device:b", label: "Bob", ...(i === 0 ? { previous_actor_id: "device:a", previous_label: "Alice", reason: "incident" } : {}), ts_ms: 2000 - i }));
+  const held = { holder: { actor_id: "device:b", label: "Bob", acquired_at_ms: 2000, expires_at_ms: 62000, last_takeover_reason: "incident" }, viewers: [{ actor_id: "device:a", label: "Alice", role: "operator", last_seen_ms: 1900 }, { actor_id: "device:b", label: "Bob", role: "operator", last_seen_ms: 2000 }], you: { actor_id: "device:b", label: "Bob", role: "operator", can_control: true, is_holder: true }, recent_events: [{ kind: "bogus", actor_id: "x", label: "X", ts_ms: 0 }, ...events] };
+  const parsed = parseDiscoveredTerminal({ ...base, control_lease: held }, "item").control_lease!;
+  assert.equal(parsed.recent_events?.length, 12);
+  assert.equal(parsed.recent_events?.[0].kind, "taken_over");
+  assert.equal(parsed.recent_events?.[0].previous_label, "Alice");
+  assert.equal(parsed.recent_events?.[0].reason, "incident");
+  const soloIdle = { holder: null, viewers: [{ actor_id: "device:a", label: "Alice", role: "operator" as const, last_seen_ms: 1000 }], you: { actor_id: "device:a", label: "Alice", role: "operator" as const, can_control: true, is_holder: false } };
+  assert.equal(formatSwarmLeaseBadge(soloIdle, "en"), null);
+  assert.equal(formatSwarmLeaseBadge({ ...soloIdle, viewers: [...soloIdle.viewers, { actor_id: "device:b", label: "Bob", role: "viewer", last_seen_ms: 1100 }] }, "en")?.state, "watching");
+  assert.equal(formatSwarmLeaseBadge(parsed, "en")?.state, "held_self");
+  const swarmItem = deriveActiveSwarm([], [parseDiscoveredTerminal({ ...base, control_lease: parsed }, "item") as never], "en")[0];
+  assert.equal(swarmItem.controlLease?.holder?.label, "Bob");
+
+  const { installMiniDom, MiniElement, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {}, animate: () => ({}) });
+  Object.assign(win, { matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) });
+  if (typeof globalThis.ResizeObserver === "undefined") Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+  const [{ createElement }, { createRoot }, { StandaloneTerminalView }, { setLocale }] = await Promise.all([import("react"), import("react-dom/client"), import("../src/components/agents/StandaloneTerminalView.tsx"), import("../src/i18n.ts")]);
+  setLocale("en");
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/lease")) return Response.json(parsed);
+    if (url.includes("/api/agents") && !url.includes("/snapshot")) return Response.json({ agents: [{ ...base, control_lease: parsed }], count: 1 });
+    return Response.json({ address: base.address, cols: 80, rows: 24, live_state: { state: "live" }, title: "audit", fidelity: { fidelity: "styled_vt", alt_screen: false, styled_lines: [] }, plain_lines: [], agent: "codex", agent_status: "idle", blocker_visible: false, choices: [], guard: "0".repeat(64), t3_json: JSON.stringify({ title: "audit", status: "idle", messages: [], pending_requests: [] }) });
+  });
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never); t.after(() => root.unmount());
+  root.render(createElement(StandaloneTerminalView, { address: base.address, role: { kind: "owner" }, onBackToConsole: () => {} }));
+  await miniSettle();
+  assert.match(container.textContent, /Bob took over from Alice · incident/);
 });

@@ -556,10 +556,11 @@ fn assert_serve_lease_core_source(root: &Path) {
             r#"// Read-only denial is independent of holder state and must precede presence tracking. if matches!( spawn_agent_control_lease_decide_control_lease( action, p.can_mutate(), HolderRelation::NoHolder ), LeaseDecision::DenyReadOnly403 ) { return Err((403, json!({ "error": auth_token::READONLY_MUTATION_ERROR }))); }"#,
             r"let (exp, exp_ms) = ( now.checked_add(LEASE_TTL).unwrap_or(now), spawn_agent_control_lease_compute_expiry_ms(wall, 60_000), );",
             r"let holder = match s.0.as_ref() { None => HolderRelation::NoHolder, Some(h) if h.0.0 == a.0 => HolderRelation::SameActor, Some(_) => HolderRelation::OtherActor, };",
-            r#"match spawn_agent_control_lease_decide_control_lease(action, p.can_mutate(), holder) { LeaseDecision::AllowHeartbeat => {} LeaseDecision::AllowRelease => s.0 = None, LeaseDecision::AllowAcquire => { s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, None)); } LeaseDecision::AllowRenew => { if let Some(h) = s.0.as_mut() { h.0.1.clone_from(&a.1); (h.2, h.3) = (exp_ms, exp); } } LeaseDecision::AllowTakeover => { s.0 = Some(Holder( a.clone(), wall, exp_ms, exp, clean_reason(reason.as_deref()), )); } LeaseDecision::DenyReadOnly403 => { return Err((403, json!({ "error": auth_token::READONLY_MUTATION_ERROR }))); } LeaseDecision::DenyConflict409 => { if let Some(h) = s.0.as_ref().filter(|h| h.0.0 != a.0) { return Err(( 409, json!({ "error": format!("control lease is held by {}; take over control before sending actions", h.0.1), "code": "lease_held", "holder": holder_json(h), "control_lease": view_json(s.0.as_ref(), &s.1, p, &a), }), )); } } }"#,
-            r"fn clean_reason(raw: Option<&str>) -> Option<String> { let s: String = raw? .trim() .chars() .map(|c| if c.is_control() { ' ' } else { c }) .take(120) .collect(); let t = s.trim(); (!t.is_empty()).then(|| t.to_string()) }",
-            r"fn prune(s: &mut State, now: Instant) -> bool { if s.0.as_ref().is_some_and(|h| h.3 <= now) { s.0 = None; } s.1.retain(|_, v| now.saturating_duration_since(v.2) < PRESENCE_TTL); s.0.is_some() || !s.1.is_empty() }",
-            r"if !map.contains_key(addr) && map.len() >= MAX_TRACKED_AGENTS { map.retain(|_, s| prune(s, now)); if map.len() >= MAX_TRACKED_AGENTS { evict_oldest(&mut map, |s| s.2); } }",
+            r#"match spawn_agent_control_lease_decide_control_lease(action, p.can_mutate(), holder) { LeaseDecision::AllowHeartbeat => {} LeaseDecision::AllowRelease => { if s.0.take().is_some() { record_event(&mut s.3, "released", &a, None, None, wall); } } LeaseDecision::AllowAcquire => { record_event(&mut s.3, "acquired", &a, None, None, wall); s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, None)); } LeaseDecision::AllowRenew => { if let Some(h) = s.0.as_mut() { h.0.1.clone_from(&a.1); (h.2, h.3) = (exp_ms, exp); } } LeaseDecision::AllowTakeover => { let prev = s.0.take(); let clean = clean_reason(reason.as_deref()); eprintln!( "serve: agent_lease takeover addr={} actor={} prev={} reason={}", sanitize_text(addr, 120), sanitize_text(&a.0, 120), sanitize_text(prev.as_ref().map_or("none", |h| h.0.0.as_str()), 120), clean.as_deref().unwrap_or("-"), ); record_event( &mut s.3, "taken_over", &a, prev.as_ref(), clean.clone(), wall, ); s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, clean)); } LeaseDecision::DenyReadOnly403 => { return Err((403, json!({ "error": auth_token::READONLY_MUTATION_ERROR }))); } LeaseDecision::DenyConflict409 => { if let Some(h) = s.0.as_ref().filter(|h| h.0.0 != a.0) { return Err(( 409, json!({ "error": format!("control lease is held by {}; take over control before sending actions", h.0.1), "code": "lease_held", "holder": holder_json(h), "control_lease": view_json(s.0.as_ref(), &s.1, &s.3, p, &a), }), )); } } }"#,
+            r"fn sanitize_text(raw: &str, max_chars: usize) -> String { raw.trim() .chars() .map(|c| if c.is_control() { ' ' } else { c }) .take(max_chars) .collect::<String>() .trim() .to_string() }",
+            r"fn clean_reason(raw: Option<&str>) -> Option<String> { let t = sanitize_text(raw?, 120); (!t.is_empty()).then_some(t) }",
+            r#"fn prune(s: &mut State, now: Instant, wall: i64) -> bool { if s.0.as_ref().is_some_and(|h| h.3 <= now) && let Some(expired) = s.0.take() { record_event(&mut s.3, "expired", &expired.0, None, None, wall); } s.1.retain(|_, v| now.saturating_duration_since(v.2) < PRESENCE_TTL); s.0.is_some() || !s.1.is_empty() }"#,
+            r"if !map.contains_key(addr) && map.len() >= MAX_TRACKED_AGENTS { map.retain(|_, s| prune(s, now, wall)); if map.len() >= MAX_TRACKED_AGENTS { evict_oldest(&mut map, |s| s.2); } }",
             r"if !s.1.contains_key(&a.0) && s.1.len() >= MAX_VIEWERS_PER_AGENT { evict_oldest(&mut s.1, |v| v.2); }",
             r"s.1.insert(a.0.clone(), (a.clone(), wall, now));",
         ]),
@@ -642,13 +643,13 @@ fn assert_serve_lease_behavior(root: &Path) {
     assert!(p_action < p_readonly && p_readonly < p_actor, "verified readonly guard must precede state mutation");
     let p_decide = lease.find("match spawn_agent_control_lease_decide_control_lease(action, p.can_mutate(), holder) {").expect("decision match");
     let p_409 = lease.find("LeaseDecision::DenyConflict409 => { if let Some(h) = s.0.as_ref().filter(|h| h.0.0 != a.0) { return Err(( 409,").expect("409 guard");
-    let p_release = lease.find("LeaseDecision::AllowRelease => s.0 = None,").expect("release arm");
-    let p_takeover = lease.find("LeaseDecision::AllowTakeover => { s.0 = Some(Holder(").expect("takeover arm");
+    let p_release = lease.find("LeaseDecision::AllowRelease => {").expect("release arm");
+    let p_takeover = lease.find("LeaseDecision::AllowTakeover => {").expect("takeover arm");
     assert!(p_decide < p_release && p_decide < p_takeover && p_decide < p_409, "verified decision arms must all be matched by the decision call");
     let p_expiry = lease.find("let (exp, exp_ms) = ( now.checked_add(LEASE_TTL).unwrap_or(now), spawn_agent_control_lease_compute_expiry_ms(wall, 60_000), );").expect("verified expiry");
     let p_holder = lease.find("let holder = match s.0.as_ref() { None => HolderRelation::NoHolder, Some(h) if h.0.0 == a.0 => HolderRelation::SameActor, Some(_) => HolderRelation::OtherActor, };").expect("holder relation");
     assert!(p_expiry < p_holder && p_holder < p_decide, "expiry and holder relation feed verified decision");
-    for arm in ["LeaseDecision::AllowHeartbeat => {}", "LeaseDecision::AllowRelease => s.0 = None,", "LeaseDecision::AllowAcquire => {", "LeaseDecision::AllowRenew => {", "LeaseDecision::AllowTakeover => {", "LeaseDecision::DenyReadOnly403 => {", "LeaseDecision::DenyConflict409 => {"] {
+    for arm in ["LeaseDecision::AllowHeartbeat => {}", "LeaseDecision::AllowRelease => {", "LeaseDecision::AllowAcquire => {", "LeaseDecision::AllowRenew => {", "LeaseDecision::AllowTakeover => {", "LeaseDecision::DenyReadOnly403 => {", "LeaseDecision::DenyConflict409 => {"] {
         let found = lease.find(arm).unwrap_or_else(|| panic!("agent_lease missing decision arm {arm}"));
         assert!(found > p_decide, "decision arm {arm} must be inside the verified match");
     }
@@ -665,11 +666,12 @@ fn assert_serve_lease_behavior(root: &Path) {
     let p_expiry_lower = verified.find("if ttl_ms < 0i64 && wall_ms <").expect("expiry lower saturation");
     let p_expiry_wrap = verified.find("wall_ms.wrapping_add(ttl_ms) }").expect("expiry wrapping add");
     assert!(p_expiry_upper < p_expiry_lower && p_expiry_lower < p_expiry_wrap, "verified compute_expiry_ms saturation order");
-    let p_clean = lease.find("fn clean_reason(raw: Option<&str>) -> Option<String>").expect("clean_reason");
+    let p_san = lease.find("fn sanitize_text(raw: &str, max_chars: usize) -> String").expect("sanitize_text");
     let p_ctrl = lease.find("if c.is_control() { ' ' } else { c }").expect("control strip");
-    let p_take = lease.find(".take(120)").expect("reason cap");
-    assert!(p_clean < p_ctrl && p_ctrl < p_take, "clean_reason must replace control chars and cap 120");
-    let p_prune = lease.find("fn prune(s: &mut State, now: Instant) -> bool").expect("prune");
+    let p_clean = lease.find("fn clean_reason(raw: Option<&str>) -> Option<String>").expect("clean_reason");
+    let p_take = lease.find("sanitize_text(raw?, 120)").expect("reason cap");
+    assert!(p_san < p_ctrl && p_ctrl < p_clean && p_clean < p_take, "clean_reason must replace control chars and cap 120");
+    let p_prune = lease.find("fn prune(s: &mut State, now: Instant, wall: i64) -> bool").expect("prune");
     let p_lease_exp = lease.find("h.3 <= now").expect("lease ttl");
     let p_presence = lease.find("now.saturating_duration_since(v.2) < PRESENCE_TTL").expect("presence ttl");
     assert!(p_prune < p_lease_exp && p_lease_exp < p_presence, "prune must drop expired lease then stale presence");

@@ -11,8 +11,8 @@ use serde_json::json;
 use spawn_core::node_proto::codec::sha256_hex;
 
 use super::agent_lease::{
-    AgentLeaseStore, LEASE_TTL, LeaseAction, MAX_TRACKED_AGENTS, MAX_VIEWERS_PER_AGENT,
-    PRESENCE_TTL, actor_of,
+    AgentLeaseStore, LEASE_TTL, LeaseAction, MAX_LEASE_EVENTS, MAX_TRACKED_AGENTS,
+    MAX_VIEWERS_PER_AGENT, PRESENCE_TTL, actor_of,
 };
 use super::agent_lease_verified::{
     SpawnAgentControlLeaseControlAction as ControlAction,
@@ -652,4 +652,146 @@ fn cairn_agent_control_lease_expiry_saturates_without_overflow() {
             "wall={wall} ttl={ttl}"
         );
     }
+}
+
+#[test]
+fn audit_trail_records_acquire_takeover_release_and_omits_when_empty() {
+    let store = AgentLeaseStore::default();
+    let (t0, alice, bob) = (Instant::now(), op_a(), op_b());
+    let empty = store.view_at("n1/audit", &alice, t0);
+    assert!(empty.get("recent_events").is_none());
+
+    let hb = store
+        .apply_at("n1/audit", &alice, LeaseAction::Heartbeat {}, (t0, 1_000))
+        .unwrap();
+    assert!(hb.get("recent_events").is_none());
+
+    let no_op_rel = store
+        .apply_at("n1/audit", &alice, LeaseAction::Release {}, (t0, 1_100))
+        .unwrap();
+    assert!(no_op_rel.get("recent_events").is_none());
+
+    let acq = store
+        .apply_at("n1/audit", &alice, LeaseAction::Acquire {}, (t0, 2_000))
+        .unwrap();
+    let evs = acq["recent_events"].as_array().unwrap();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0]["kind"], "acquired");
+    assert_eq!(evs[0]["actor_id"], "device:dev_alice");
+    assert_eq!(evs[0]["label"], "Alice MacBook");
+    assert_eq!(evs[0]["ts_ms"], 2_000);
+
+    let taken = store
+        .apply_at(
+            "n1/audit",
+            &bob,
+            LeaseAction::Takeover {
+                reason: Some("  handoff\nnow\tplease  ".into()),
+            },
+            (t0 + Duration::from_secs(5), 7_000),
+        )
+        .unwrap();
+    let evs = taken["recent_events"].as_array().unwrap();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0]["kind"], "taken_over");
+    assert_eq!(evs[0]["actor_id"], "device:dev_bob");
+    assert_eq!(evs[0]["previous_actor_id"], "device:dev_alice");
+    assert_eq!(evs[0]["previous_label"], "Alice MacBook");
+    assert_eq!(evs[0]["reason"], "handoff now please");
+    assert_eq!(evs[0]["ts_ms"], 7_000);
+    assert_eq!(evs[1]["kind"], "acquired");
+
+    // Renew must not append spurious audit events.
+    let ren = store
+        .apply_at(
+            "n1/audit",
+            &bob,
+            LeaseAction::Renew {},
+            (t0 + Duration::from_secs(10), 12_000),
+        )
+        .unwrap();
+    assert_eq!(ren["recent_events"].as_array().unwrap().len(), 2);
+
+    let rel = store
+        .apply_at(
+            "n1/audit",
+            &bob,
+            LeaseAction::Release {},
+            (t0 + Duration::from_secs(15), 17_000),
+        )
+        .unwrap();
+    let evs = rel["recent_events"].as_array().unwrap();
+    assert_eq!(evs.len(), 3);
+    assert_eq!(evs[0]["kind"], "released");
+    assert_eq!(evs[0]["actor_id"], "device:dev_bob");
+    assert_eq!(evs[0]["ts_ms"], 17_000);
+    assert_eq!(evs[1]["kind"], "taken_over");
+    assert_eq!(evs[2]["kind"], "acquired");
+}
+
+#[test]
+fn audit_trail_records_ttl_expiry_and_evicts_fully_idle_entries() {
+    let store = AgentLeaseStore::default();
+    let (t0, alice, carol) = (Instant::now(), op_a(), viewer_c());
+    store
+        .apply_at("n1/exp", &alice, LeaseAction::Acquire {}, (t0, 1_000))
+        .unwrap();
+    // Viewer heartbeats shortly before lease expires so the entry remains live after expiry.
+    store
+        .apply_at(
+            "n1/exp",
+            &carol,
+            LeaseAction::Heartbeat {},
+            (t0 + Duration::from_secs(30), 31_000),
+        )
+        .unwrap();
+    let after = store.view_at_wall("n1/exp", &carol, t0 + LEASE_TTL, 61_000);
+    assert!(after["holder"].is_null());
+    let evs = after["recent_events"].as_array().unwrap();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0]["kind"], "expired");
+    assert_eq!(evs[0]["actor_id"], "device:dev_alice");
+    assert_eq!(evs[0]["label"], "Alice MacBook");
+    assert_eq!(evs[0]["ts_ms"], 61_000);
+    assert_eq!(evs[1]["kind"], "acquired");
+
+    // Once both holder and viewers expire, the idle entry is removed cleanly.
+    let gone = store.view_at_wall(
+        "n1/exp",
+        &carol,
+        t0 + Duration::from_secs(30) + PRESENCE_TTL,
+        76_000,
+    );
+    assert!(gone["holder"].is_null());
+    assert!(gone["viewers"].as_array().unwrap().is_empty());
+    assert!(gone.get("recent_events").is_none());
+}
+
+#[test]
+fn audit_trail_ring_is_bounded_newest_first() {
+    let store = AgentLeaseStore::default();
+    let (t0, alice, bob) = (Instant::now(), op_a(), op_b());
+    let mut last = json!(null);
+    for i in 0..(MAX_LEASE_EVENTS + 5) {
+        let who = if i % 2 == 0 { &alice } else { &bob };
+        let ts = 1_000 + i64::try_from(i).unwrap() * 100;
+        last = store
+            .apply_at(
+                "n1/ring",
+                who,
+                LeaseAction::Takeover {
+                    reason: Some(format!("turn {i}")),
+                },
+                (t0 + Duration::from_millis(u64::try_from(i).unwrap()), ts),
+            )
+            .unwrap();
+    }
+    let evs = last["recent_events"].as_array().unwrap();
+    assert_eq!(evs.len(), MAX_LEASE_EVENTS);
+    let newest = MAX_LEASE_EVENTS + 4;
+    assert_eq!(evs[0]["reason"], format!("turn {newest}"));
+    assert_eq!(
+        evs[MAX_LEASE_EVENTS - 1]["reason"],
+        format!("turn {}", newest - (MAX_LEASE_EVENTS - 1))
+    );
 }
