@@ -15,7 +15,7 @@ doc_enums! {
     #[doc = "Machine-checkable oracle anchoring a [`Witness`]."] #[derive(Hash)] "kind" WitnessOracle { Check { name: Text<200> }, Test { name: Text<200> }, Scenario { name: Text<200> }, Conservation { metric: Text<120>, max_violation: u64 } };
     #[doc = "Falsifiable witness pinning the positive or negative boundary of an [`IntentSpec`]."] "polarity" Witness { Positive { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> }, Counterexample { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> } };
     #[doc = "Independent cross-model tightness audit kind."] #[derive(Copy)] "kind" TightnessCheckKind { AdversarialSpecGaming {}, BlindRoundTrip {} };
-    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, InvalidConservationMetric { node_id: Text<120>, witness_id: Text<64>, metric: Text<120> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentMustHoldUncovered { parent_id: Text<120>, must_hold: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, UnknownCoverWitness { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessClaimDrifted { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, DisconnectedNode { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, ReceiptEncoding { reason: String }, StructuralLimit { scope: String, count: usize, limit: usize } };
+    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, InvalidConservationMetric { node_id: Text<120>, witness_id: Text<64>, metric: Text<120> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, DuplicateRefinementEdge { parent_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentMustHoldUncovered { parent_id: Text<120>, must_hold: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, UnknownCoverWitness { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessClaimDrifted { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, DisconnectedNode { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, ReceiptEncoding { reason: String }, StructuralLimit { scope: String, count: usize, limit: usize } };
 }
 doc_structs! {
     #[doc = "Cross-model tightness audit record on an [`IntentSpec`]."] TightnessCheck { kind: TightnessCheckKind, author_id: Text<120>, reviewer_id: Text<120>, #[serde(default, skip_serializing_if = "Vec::is_empty")] surviving_exploits: Vec<Text<64>> };
@@ -52,6 +52,18 @@ type ChainRes = Result<IntentReceipt, Vec<IntentViolation>>;
 type CVs = Vec<ChainViolation>;
 const MAX_CHAIN_NODES: usize = 1024;
 const MAX_EDGE_CHILDREN: usize = 1024;
+const MAX_EDGES: usize = 1024;
+const MAX_CLAUSES: usize = 256;
+const MAX_WITNESSES: usize = 512;
+const MAX_TIGHTNESS: usize = 64;
+const MAX_COVER_KEYS: usize = 1024;
+const MAX_COVER_TARGETS: usize = 1024;
+const MAX_COVER_TARGETS_TOTAL: usize = 8192;
+const MAX_VIOLATIONS: usize = 1024;
+const MAX_DSL_BYTES: usize = 1 << 20;
+const MAX_DSL_LINES: usize = 16_384;
+const MAX_DSL_LINE_BYTES: usize = 8192;
+const MAX_DSL_TOKENS: usize = 65_536;
 pub(super) fn norm_text(raw: &str) -> String {
     raw.chars()
         .filter(|ch| !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'))
@@ -143,10 +155,17 @@ pub fn same_model_family(a: &str, b: &str) -> bool {
         fa == fb
     }
 }
-fn find_w<'a>(nd: &'a IntentSpec, pw: &Witness) -> Option<&'a Witness> {
-    nd.witnesses
-        .iter()
-        .find(|w| w.id() == pw.id() && w.is_positive() == pw.is_positive())
+/// Whether `raw` is a trimmed printable identity with a parseable model family.
+#[rustfmt::skip]
+pub(super) fn parseable_identity(raw: &str) -> bool {
+    !raw.is_empty() && raw == raw.trim() && raw.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) && !model_family(raw).is_empty()
+}
+#[rustfmt::skip]
+fn over_budget(out: &mut Vec<IntentViolation>) -> bool {
+    if out.len() < MAX_VIOLATIONS { return false; }
+    out.truncate(MAX_VIOLATIONS);
+    out.push(IntentViolation::StructuralLimit { scope: "violations".into(), count: MAX_VIOLATIONS + 1, limit: MAX_VIOLATIONS });
+    true
 }
 fn ne<T>(items: Vec<T>, msg: &str) -> Result<NonEmpty<Vec<T>>, String> {
     NonEmpty::new(items).map_err(|_| msg.to_string())
@@ -154,9 +173,14 @@ fn ne<T>(items: Vec<T>, msg: &str) -> Result<NonEmpty<Vec<T>>, String> {
 fn txt<const N: usize>(raw: &str, ln: usize) -> Result<Text<N>, String> {
     Text::new(raw.trim()).map_err(|err| format!("line {ln}: {err}"))
 }
-fn csv<const N: usize>(raw: &str, ln: usize) -> Result<NonEmpty<Vec<Text<N>>>, String> {
-    let items: Result<Vec<_>, _> = raw.split(',').map(|s| txt(s, ln)).collect();
-    ne(items?, &format!("line {ln}: empty"))
+#[rustfmt::skip]
+fn csv_cap<const N: usize>(raw: &str, ln: usize, limit: usize, scope: &str) -> Result<NonEmpty<Vec<Text<N>>>, String> {
+    let mut items = Vec::new();
+    for part in raw.split(',') {
+        if items.len() >= limit { return Err(format!("line {ln}: {scope} limit {limit} exceeded")); }
+        items.push(txt(part, ln)?);
+    }
+    ne(items, &format!("line {ln}: empty"))
 }
 fn parse_witness(rest: &str, pos: bool, ln: usize) -> Result<Witness, String> {
     let bad = || format!("line {ln}: witness");
@@ -239,7 +263,7 @@ fn parse_tightness(rest: &str, ln: usize) -> Result<TightnessCheck, String> {
             Some(("exploits", val)) if !seen_ex => {
                 seen_ex = true;
                 if !val.is_empty() {
-                    ex = csv(val, ln)?.into_inner();
+                    ex = csv_cap::<64>(val, ln, MAX_WITNESSES, "exploits")?.into_inner();
                 }
             }
             _ => return Err(bad()),
@@ -248,63 +272,93 @@ fn parse_tightness(rest: &str, ln: usize) -> Result<TightnessCheck, String> {
     let (au, rv) = (au.ok_or_else(bad)?, rv.ok_or_else(bad)?);
     Ok(TightnessCheck::new(kind, au, rv, ex))
 }
+struct RawNode {
+    id: Text<120>,
+    holds: Vec<Text<400>>,
+    nots: Vec<Text<400>>,
+    not_norm: Set<String>,
+    wits: Vec<Witness>,
+    tightness: Vec<TightnessCheck>,
+}
 /// Parse the human/LLM-friendly `.intent` DSL into an [`IntentChain`].
+#[rustfmt::skip]
 pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
-    let (mut raw, mut edges, mut in_edge) = (Vec::new(), Vec::new(), false);
+    if src.len() > MAX_DSL_BYTES { return Err(format!("intent DSL exceeds {MAX_DSL_BYTES} bytes")); }
+    let (mut raw, mut index, mut edges, mut edge_parents, mut in_edge, mut tokens) = (Vec::new(), Map::new(), Vec::new(), Set::new(), false, 0usize);
     for (idx, line) in src.lines().enumerate() {
-        let (ln, line) = (idx + 1, line.trim());
+        let ln = idx + 1;
+        if ln > MAX_DSL_LINES { return Err(format!("intent DSL exceeds {MAX_DSL_LINES} lines")); }
+        if line.len() > MAX_DSL_LINE_BYTES { return Err(format!("line {ln}: exceeds {MAX_DSL_LINE_BYTES} bytes")); }
+        tokens += line.split_whitespace().count();
+        if tokens > MAX_DSL_TOKENS { return Err(format!("intent DSL exceeds {MAX_DSL_TOKENS} tokens")); }
+        let line = line.trim();
         let bad = || format!("line {ln}: syntax");
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
+        if line.is_empty() || line.starts_with('#') { continue; }
         let (kw, arg) = match line.split_once(':') {
             Some((k, v)) if matches!(k.trim(), "must_hold" | "must_not") => (k.trim(), v),
             _ => line.split_once(char::is_whitespace).ok_or_else(bad)?,
         };
         match (in_edge, kw) {
             (_, "node") if !arg.trim().contains(char::is_whitespace) => {
-                raw.push((txt(arg, ln)?, vec![], vec![], vec![], vec![]));
+                if raw.len() >= MAX_CHAIN_NODES { return Err(format!("line {ln}: node limit {MAX_CHAIN_NODES} exceeded")); }
+                let id = txt(arg, ln)?;
+                index.entry(id.as_str().to_owned()).or_insert(raw.len());
+                raw.push(RawNode { id, holds: Vec::new(), nots: Vec::new(), not_norm: Set::new(), wits: Vec::new(), tightness: Vec::new() });
                 in_edge = false;
             }
             (_, "refine") => {
+                if edges.len() >= MAX_EDGES { return Err(format!("line {ln}: refine edge limit {MAX_EDGES} exceeded")); }
                 let (pid, cs) = arg.split_once("->").ok_or_else(bad)?;
-                edges.push(RefinementEdge::new(txt(pid, ln)?, csv(cs, ln)?, Map::new()));
+                let pid = txt(pid, ln)?;
+                if !edge_parents.insert(pid.as_str().to_owned()) { return Err(format!("line {ln}: duplicate refine")); }
+                let children = csv_cap::<120>(cs, ln, MAX_EDGE_CHILDREN, "children")?;
+                edges.push(RefinementEdge::new(pid, children, Map::new()));
                 in_edge = true;
             }
             (true, "cover") => {
                 let (wid, cs) = arg.split_once("->").ok_or_else(bad)?;
                 let map = &mut edges.last_mut().expect("edge").witness_map;
-                map.insert(txt(wid, ln)?, csv(cs, ln)?)
-                    .is_none()
-                    .then_some(())
-                    .ok_or_else(bad)?;
+                if map.len() >= MAX_COVER_KEYS { return Err(format!("line {ln}: cover limit {MAX_COVER_KEYS} exceeded")); }
+                let wid = txt::<64>(wid, ln)?;
+                let raw_targets = csv_cap::<120>(cs, ln, MAX_COVER_TARGETS, "cover targets")?;
+                let mut seen = Set::new();
+                let targets: Vec<Text<120>> = raw_targets.into_inner().into_iter().filter(|t| seen.insert(t.as_str().to_owned())).collect();
+                let targets = ne(targets, &format!("line {ln}: empty"))?;
+                map.insert(wid, targets).is_none().then_some(()).ok_or_else(bad)?;
             }
             (false, "inherit") => {
                 let pid = txt::<120>(arg, ln)?;
-                let inherited = raw
-                    .iter()
-                    .find(|n| n.0 == pid)
-                    .map(|n| n.2.clone())
-                    .ok_or_else(bad)?;
+                let idx = *index.get(pid.as_str()).ok_or_else(bad)?;
+                let inherited = raw[idx].nots.clone();
                 let nd = raw.last_mut().ok_or_else(bad)?;
                 for mn in inherited {
-                    if !nd
-                        .2
-                        .iter()
-                        .any(|e: &Text<400>| norm_text(e.as_str()) == norm_text(mn.as_str()))
-                    {
-                        nd.2.push(mn);
+                    if nd.not_norm.insert(norm_text(mn.as_str())) {
+                        if nd.nots.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_not limit {MAX_CLAUSES} exceeded")); }
+                        nd.nots.push(mn);
                     }
                 }
             }
             (false, _) => {
                 let nd = raw.last_mut().ok_or_else(bad)?;
                 match kw {
-                    "must_hold" => nd.1.push(txt(arg, ln)?),
-                    "must_not" => nd.2.push(txt(arg, ln)?),
-                    "positive" => nd.3.push(parse_witness(arg, true, ln)?),
-                    "counterexample" => nd.3.push(parse_witness(arg, false, ln)?),
-                    "tightness" => nd.4.push(parse_tightness(arg, ln)?),
+                    "must_hold" => {
+                        if nd.holds.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_hold limit {MAX_CLAUSES} exceeded")); }
+                        nd.holds.push(txt(arg, ln)?);
+                    }
+                    "must_not" => {
+                        if nd.nots.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_not limit {MAX_CLAUSES} exceeded")); }
+                        let clause: Text<400> = txt(arg, ln)?;
+                        nd.not_norm.insert(norm_text(clause.as_str()));
+                        nd.nots.push(clause);
+                    }
+                    "positive" | "counterexample" => {
+                        if nd.wits.len() >= MAX_WITNESSES { return Err(format!("line {ln}: witness limit {MAX_WITNESSES} exceeded")); }
+                        nd.wits.push(parse_witness(arg, kw == "positive", ln)?);
+                    }
+                    "tightness" => {
+                        if nd.tightness.len() >= MAX_TIGHTNESS { return Err(format!("line {ln}: tightness limit {MAX_TIGHTNESS} exceeded")); }
+                        nd.tightness.push(parse_tightness(arg, ln)?);
+                    }
                     _ => return Err(bad()),
                 }
             }
@@ -312,15 +366,18 @@ pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
         }
     }
     let mut nodes = Vec::with_capacity(raw.len());
-    for (id, hs, ns, ws, tc) in raw {
-        let msg = format!("node '{}': empty", id.as_str());
-        let (mh, mn, ws) = (ne(hs, &msg)?, ne(ns, &msg)?, ne(ws, &msg)?);
-        nodes.push(IntentSpec::new(id, mh, mn, ws, tc));
+    for nd in raw {
+        let msg = format!("node '{}': empty", nd.id.as_str());
+        let (mh, mn, ws) = (ne(nd.holds, &msg)?, ne(nd.nots, &msg)?, ne(nd.wits, &msg)?);
+        nodes.push(IntentSpec::new(nd.id, mh, mn, ws, nd.tightness));
     }
     Ok(IntentChain::new(ne(nodes, "no intent nodes")?, edges))
 }
 /// Parse an intent document encoded as JSON (leading `{`) or `.intent` DSL.
 pub fn parse_intent_document(bytes: &[u8]) -> Result<IntentChain, String> {
+    if bytes.len() > MAX_DSL_BYTES {
+        return Err(format!("intent document exceeds {MAX_DSL_BYTES} bytes"));
+    }
     let src = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
     if src.trim_start().starts_with('{') {
         return serde_json::from_str(src).map_err(|e| e.to_string());
@@ -331,172 +388,159 @@ pub fn parse_intent_document(bytes: &[u8]) -> Result<IntentChain, String> {
 pub fn verify_intent_node(node: &IntentSpec, require_oracles: bool) -> Vec<IntentViolation> {
     verify_node(node, require_oracles, None)
 }
-fn verify_node(
-    node: &IntentSpec,
-    require_oracles: bool,
-    producer: Option<&str>,
-) -> Vec<IntentViolation> {
+#[rustfmt::skip]
+fn verify_node(node: &IntentSpec, require_oracles: bool, producer: Option<&str>) -> Vec<IntentViolation> {
+    for (scope, count, limit) in [("must_hold", node.must_hold.len(), MAX_CLAUSES), ("must_not", node.must_not.len(), MAX_CLAUSES), ("witnesses", node.witnesses.len(), MAX_WITNESSES), ("tightness_checks", node.tightness_checks.len(), MAX_TIGHTNESS)] {
+        if count > limit { return vec![IntentViolation::StructuralLimit { scope: scope.into(), count, limit }]; }
+    }
     let (id, mut out, mut seen, mut ce_ids) = (&node.id, Vec::new(), Set::new(), Set::new());
-    node.witnesses.iter().for_each(|wt| {
+    for wt in node.witnesses.iter() {
         emit!(!seen.insert(wt.id().as_str()) => out, DuplicateWitnessId { node_id: id.clone(), witness_id: wt.id().clone() });
         if !wt.is_positive() { ce_ids.insert(wt.id().as_str()); }
         emit!(require_oracles && wt.oracle().is_none() => out, UnanchoredWitness { node_id: id.clone(), witness_id: wt.id().clone() });
-        if let Some(WitnessOracle::Conservation { metric, .. }) = wt.oracle() {
-            emit!(!valid_metric(metric.as_str()) => out, InvalidConservationMetric { node_id: id.clone(), witness_id: wt.id().clone(), metric: metric.clone() });
-        }
-    });
+        if let Some(WitnessOracle::Conservation { metric, .. }) = wt.oracle() { emit!(!valid_metric(metric.as_str()) => out, InvalidConservationMetric { node_id: id.clone(), witness_id: wt.id().clone(), metric: metric.clone() }); }
+        if over_budget(&mut out) { return out; }
+    }
     emit!(!node.witnesses.iter().any(Witness::is_positive) => out, MissingPositiveWitness { node_id: id.clone() });
     emit!(ce_ids.is_empty() => out, MissingCounterexampleWitness { node_id: id.clone() });
-    let holds: Set<_> = node
-        .must_hold
-        .iter()
-        .map(|x| norm_text(x.as_str()))
-        .collect();
-    node.must_not.iter().for_each(|mn| emit!(holds.contains(&norm_text(mn.as_str())) => out, BoundaryOverlap { node_id: id.clone(), claim: mn.clone() }));
+    let holds: Set<_> = node.must_hold.iter().map(|x| norm_text(x.as_str())).collect();
+    for mn in node.must_not.iter() { emit!(holds.contains(&norm_text(mn.as_str())) => out, BoundaryOverlap { node_id: id.clone(), claim: mn.clone() }); }
     for tc in &node.tightness_checks {
+        if tc.surviving_exploits.len() > MAX_WITNESSES { return vec![IntentViolation::StructuralLimit { scope: "exploits".into(), count: tc.surviving_exploits.len(), limit: MAX_WITNESSES }]; }
         let actors_same = same_model_family(tc.author_id.as_str(), tc.reviewer_id.as_str());
-        let producer_review =
-            producer.is_some_and(|p| same_model_family(tc.reviewer_id.as_str(), p));
-        emit!(actors_same => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.author_id.clone() });
-        emit!(producer_review => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.reviewer_id.clone() });
-        tc.surviving_exploits.iter().for_each(|ex| emit!(!ce_ids.contains(ex.as_str()) => out, UnclosedExploit { node_id: id.clone(), exploit_id: ex.clone() }));
+        let producer_review = producer.is_some_and(|p| same_model_family(tc.reviewer_id.as_str(), p));
+        emit!(actors_same || !parseable_identity(tc.author_id.as_str()) => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.author_id.clone() });
+        emit!(producer_review || !parseable_identity(tc.reviewer_id.as_str()) => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.reviewer_id.clone() });
+        for ex in &tc.surviving_exploits {
+            emit!(!ce_ids.contains(ex.as_str()) => out, UnclosedExploit { node_id: id.clone(), exploit_id: ex.clone() });
+            if over_budget(&mut out) { return out; }
+        }
+        if over_budget(&mut out) { return out; }
     }
     out
 }
+#[rustfmt::skip]
+fn unique_norm(clauses: &[Text<400>]) -> Vec<(&Text<400>, String)> {
+    let mut seen = Set::new();
+    clauses.iter().filter_map(|clause| { let norm = norm_text(clause.as_str()); seen.insert(norm.clone()).then_some((clause, norm)) }).collect()
+}
 /// Verify monotone `must_not` inheritance, witness sufficiency/oracle preservation, and child necessity.
-pub fn verify_refinement_edge(edge: &RefinementEdge, nodes: &Nodes<'_>) -> Vec<IntentViolation> {
-    if edge.child_ids.len() > MAX_EDGE_CHILDREN {
-        return vec![IntentViolation::StructuralLimit {
-            scope: "children".into(),
-            count: edge.child_ids.len(),
-            limit: MAX_EDGE_CHILDREN,
-        }];
-    }
+#[rustfmt::skip]
+pub fn verify_refinement_edge<'a>(edge: &RefinementEdge, nodes: &Nodes<'a>) -> Vec<IntentViolation> {
+    if edge.child_ids.len() > MAX_EDGE_CHILDREN { return vec![IntentViolation::StructuralLimit { scope: "children".into(), count: edge.child_ids.len(), limit: MAX_EDGE_CHILDREN }]; }
+    if edge.witness_map.len() > MAX_COVER_KEYS { return vec![IntentViolation::StructuralLimit { scope: "cover_witnesses".into(), count: edge.witness_map.len(), limit: MAX_COVER_KEYS }]; }
+    let max_targets = edge.witness_map.values().map(|v| v.len()).max().unwrap_or(0);
+    if max_targets > MAX_COVER_TARGETS { return vec![IntentViolation::StructuralLimit { scope: "cover_targets".into(), count: max_targets, limit: MAX_COVER_TARGETS }]; }
+    let total_targets: usize = edge.witness_map.values().map(|v| v.len()).sum();
+    if total_targets > MAX_COVER_TARGETS_TOTAL { return vec![IntentViolation::StructuralLimit { scope: "cover_targets".into(), count: total_targets, limit: MAX_COVER_TARGETS_TOTAL }]; }
     let (pid, mut out, mut cset, mut res) = (&edge.parent_id, Vec::new(), Set::new(), Vec::new());
     let parent = nodes.get(pid.as_str()).copied();
     emit!(parent.is_none() => out, MissingNode { node_id: pid.clone() });
     for cid in edge.child_ids.iter() {
-        if cid == pid {
-            emit!(out => SelfRefinement { node_id: cid.clone() });
-        } else if !cset.insert(cid.as_str()) {
-            emit!(out => DuplicateChild { parent_id: pid.clone(), child_id: cid.clone() });
-        } else if let Some(&ch) = nodes.get(cid.as_str()) {
-            res.push(ch);
-        } else {
-            emit!(out => MissingNode { node_id: cid.clone() });
+        if cid == pid { emit!(out => SelfRefinement { node_id: cid.clone() }); }
+        else if !cset.insert(cid.as_str()) { emit!(out => DuplicateChild { parent_id: pid.clone(), child_id: cid.clone() }); }
+        else if let Some(&ch) = nodes.get(cid.as_str()) { res.push(ch); }
+        else { emit!(out => MissingNode { node_id: cid.clone() }); }
+        if over_budget(&mut out) { return out; }
+    }
+    let Some(parent) = parent else { return out; };
+    for (scope, count, limit) in [("must_hold", parent.must_hold.len(), MAX_CLAUSES), ("must_not", parent.must_not.len(), MAX_CLAUSES), ("witnesses", parent.witnesses.len(), MAX_WITNESSES), ("tightness_checks", parent.tightness_checks.len(), MAX_TIGHTNESS)] {
+        if count > limit { return vec![IntentViolation::StructuralLimit { scope: scope.into(), count, limit }]; }
+    }
+    for &ch in &res {
+        for (scope, count, limit) in [("must_hold", ch.must_hold.len(), MAX_CLAUSES), ("must_not", ch.must_not.len(), MAX_CLAUSES), ("witnesses", ch.witnesses.len(), MAX_WITNESSES)] {
+            if count > limit { return vec![IntentViolation::StructuralLimit { scope: scope.into(), count, limit }]; }
         }
     }
-    let Some(parent) = parent else {
-        return out;
-    };
     let known: Set<_> = parent.witnesses.iter().map(|w| w.id().as_str()).collect();
-    for wid in edge.witness_map.keys() {
-        emit!(!known.contains(wid.as_str()) => out, UnknownCoverWitness { parent_id: pid.clone(), witness_id: wid.clone() });
-    }
+    for wid in edge.witness_map.keys() { emit!(!known.contains(wid.as_str()) => out, UnknownCoverWitness { parent_id: pid.clone(), witness_id: wid.clone() }); }
     let mut covered = Set::new();
+    let mut wit_idx: Map<&'a str, Map<(&'a str, bool), &'a Witness>> = Map::new();
     for pw in parent.witnesses.iter() {
         let Some(targets) = edge.witness_map.get(pw.id()) else {
             emit!(out => ParentWitnessUncovered { parent_id: pid.clone(), witness_id: pw.id().clone() });
+            if over_budget(&mut out) { return out; }
             continue;
         };
+        let mut seen_targets = Set::new();
         for cid in targets.iter() {
+            if !seen_targets.insert(cid.as_str()) { continue; }
             if !cset.contains(cid.as_str()) {
                 emit!(out => MissingNode { node_id: cid.clone() });
+                if over_budget(&mut out) { return out; }
                 continue;
             }
             covered.insert(cid.as_str());
-            let Some(&ch) = nodes.get(cid.as_str()) else {
-                continue;
-            };
-            let Some(cw) = find_w(ch, pw) else {
+            let Some(&ch) = nodes.get(cid.as_str()) else { continue; };
+            let idx = wit_idx.entry(ch.id.as_str()).or_insert_with(|| ch.witnesses.iter().map(|w| ((w.id().as_str(), w.is_positive()), w)).collect());
+            let Some(&cw) = idx.get(&(pw.id().as_str(), pw.is_positive())) else {
                 emit!(out => ChildMissingMappedWitness { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
+                if over_budget(&mut out) { return out; }
                 continue;
             };
             let oracle_ok = match (pw.oracle(), cw.oracle()) {
-                (
-                    Some(WitnessOracle::Conservation {
-                        metric: pm,
-                        max_violation: pv,
-                    }),
-                    Some(WitnessOracle::Conservation {
-                        metric: cm,
-                        max_violation: cv,
-                    }),
-                ) => pm == cm && cv <= pv,
+                (Some(WitnessOracle::Conservation { metric: pm, max_violation: pv }), Some(WitnessOracle::Conservation { metric: cm, max_violation: cv })) => pm == cm && cv <= pv,
                 (Some(po), co) => co == Some(po),
                 (None, _) => true,
             };
             emit!(!oracle_ok => out, WitnessOracleDowngraded { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
             emit!(norm_text(cw.claim().as_str()) != norm_text(pw.claim().as_str()) => out, WitnessClaimDrifted { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
+            if over_budget(&mut out) { return out; }
         }
     }
+    let parent_not = unique_norm(parent.must_not.as_slice());
+    let parent_hold = unique_norm(parent.must_hold.as_slice());
     let mut seen_holds: Map<Set<String>, usize> = Map::new();
     let mut union: Set<String> = Set::new();
     for (idx, &ch) in res.iter().enumerate() {
         emit!(!covered.contains(ch.id.as_str()) => out, OrphanChildNode { parent_id: pid.clone(), child_id: ch.id.clone() });
         let cmn: Set<_> = ch.must_not.iter().map(|x| norm_text(x.as_str())).collect();
-        parent.must_not.iter().for_each(|mn| emit!(!cmn.contains(&norm_text(mn.as_str())) => out, ParentMustNotDropped { parent_id: pid.clone(), child_id: ch.id.clone(), must_not: mn.clone() }));
-        let hs: Set<String> = ch.must_hold.iter().map(|x| norm_text(x.as_str())).collect();
-        if let Some(&prev) = seen_holds.get(&hs) {
-            emit!(out => SiblingSemanticDuplicate { parent_id: pid.clone(), left_child: res[prev].id.clone(), right_child: ch.id.clone() });
-        } else {
-            seen_holds.insert(hs.clone(), idx);
+        for (mn, norm) in &parent_not {
+            emit!(!cmn.contains(norm.as_str()) => out, ParentMustNotDropped { parent_id: pid.clone(), child_id: ch.id.clone(), must_not: (*mn).clone() });
+            if over_budget(&mut out) { return out; }
         }
+        let hs: Set<String> = ch.must_hold.iter().map(|x| norm_text(x.as_str())).collect();
+        if let Some(&prev) = seen_holds.get(&hs) { emit!(out => SiblingSemanticDuplicate { parent_id: pid.clone(), left_child: res[prev].id.clone(), right_child: ch.id.clone() }); }
+        else { seen_holds.insert(hs.clone(), idx); }
         union.extend(hs);
     }
-    for mh in parent.must_hold.iter() {
-        emit!(!union.contains(&norm_text(mh.as_str())) => out, ParentMustHoldUncovered { parent_id: pid.clone(), must_hold: mh.clone() });
+    for (mh, norm) in &parent_hold {
+        emit!(!union.contains(norm.as_str()) => out, ParentMustHoldUncovered { parent_id: pid.clone(), must_hold: (*mh).clone() });
+        if over_budget(&mut out) { return out; }
     }
     out
 }
 /// Verify an entire [`IntentChain`] (unique IDs, DAG acyclicity, node clarity, and edge refinement).
+#[rustfmt::skip]
 pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes {
-    if chain.nodes.len() > MAX_CHAIN_NODES {
-        return Err(vec![IntentViolation::StructuralLimit {
-            scope: "nodes".into(),
-            count: chain.nodes.len(),
-            limit: MAX_CHAIN_NODES,
-        }]);
+    if chain.nodes.len() > MAX_CHAIN_NODES { return Err(vec![IntentViolation::StructuralLimit { scope: "nodes".into(), count: chain.nodes.len(), limit: MAX_CHAIN_NODES }]); }
+    if chain.edges.len() > MAX_EDGES { return Err(vec![IntentViolation::StructuralLimit { scope: "edges".into(), count: chain.edges.len(), limit: MAX_EDGES }]); }
+    let mut edge_parents = Set::new();
+    for ed in &chain.edges {
+        if !edge_parents.insert(ed.parent_id.as_str()) { return Err(vec![IntentViolation::DuplicateRefinementEdge { parent_id: ed.parent_id.clone() }]); }
     }
     let (mut out, mut nodes, mut adj) = (Vec::new(), Nodes::new(), Map::new());
     chain.nodes.iter().for_each(|nd| emit!(nodes.insert(nd.id.as_str(), nd).is_some() => out, DuplicateNodeId { node_id: nd.id.clone() }));
-    for ed in &chain.edges {
-        adj.entry(&ed.parent_id)
-            .or_insert_with(Vec::new)
-            .extend(ed.child_ids.iter());
-    }
-    for cyc in find_cycles(&adj) {
-        emit!(out => RefinementCycle { node_id: cyc.clone() });
-    }
+    for ed in &chain.edges { adj.entry(&ed.parent_id).or_insert_with(Vec::new).extend(ed.child_ids.iter()); }
+    for cyc in find_cycles(&adj) { emit!(out => RefinementCycle { node_id: cyc.clone() }); }
     if chain.nodes.len() > 1 {
-        let linked: Set<_> = chain
-            .edges
-            .iter()
-            .flat_map(|ed| {
-                std::iter::once(ed.parent_id.as_str()).chain(ed.child_ids.iter().map(Text::as_str))
-            })
-            .collect();
-        for nd in chain.nodes.iter() {
-            emit!(!linked.contains(nd.id.as_str()) => out, DisconnectedNode { node_id: nd.id.clone() });
-        }
+        let linked: Set<_> = chain.edges.iter().flat_map(|ed| std::iter::once(ed.parent_id.as_str()).chain(ed.child_ids.iter().map(Text::as_str))).collect();
+        for nd in chain.nodes.iter() { emit!(!linked.contains(nd.id.as_str()) => out, DisconnectedNode { node_id: nd.id.clone() }); }
     }
     for nd in chain.nodes.iter() {
         let leaf = leaf_oracles && !adj.contains_key(&nd.id);
         out.extend(verify_intent_node(nd, leaf));
+        if over_budget(&mut out) { return Err(out); }
     }
     for ed in &chain.edges {
         out.extend(verify_refinement_edge(ed, &nodes));
+        if over_budget(&mut out) { return Err(out); }
     }
-    if !out.is_empty() {
-        return Err(out);
-    }
+    if !out.is_empty() { return Err(out); }
     let (nn, ne) = (chain.nodes.len(), chain.edges.len());
     match digest_canonical(chain) {
         Ok(dig) => Ok(IntentReceipt::new(nn, ne, dig)),
-        Err(err) => {
-            emit!(out => ReceiptEncoding { reason: err.to_string() });
-            Err(out)
-        }
+        Err(err) => { emit!(out => ReceiptEncoding { reason: err.to_string() }); Err(out) }
     }
 }
 fn flatten_ws(raw: &str) -> String {

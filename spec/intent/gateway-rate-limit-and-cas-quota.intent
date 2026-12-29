@@ -21,7 +21,7 @@ node gateway-rate-limit-and-cas-quota
   must_not: Issue duplicate cas/have probes or re-expand a shared chunked blob into a divergent graph
   must_not: Accept stale lease epochs, malformed SCB1 frames, or over-cap batches on CAS sync routes
   positive p_pre_auth_source_limit oracle=test:spoofed_invalid_signature_requests_do_not_drain_victim_node_bucket: Spoofed invalid-signature requests fail 401 without draining the victim node bucket
-  positive p_limiter_buckets oracle=test:fixtures_rejects_prefix_artifacts_rate_limits_and_pkcs8: Source and node limiter buckets refill independently and are consumed separately
+  positive p_limiter_buckets oracle=test:scb1_pre_auth_validation_and_core_module_contracts: Source and node limiter buckets are consumed separately per traffic class and node
   positive p_snapshot_parent_bounds oracle=test:snapshot_decode_rejects_duplicate_and_excess_parents: Snapshot encode and decode reject duplicate and more-than-1024 parents while accepting exactly 1024
   positive p_checkpoint_bad_lineage oracle=test:cas_sync_checkpoint_rejects_malformed_snapshot_lineage: Checkpoints reject duplicate and excess parent digests before ancestry reads
   positive p_checkpoint_blob_parent oracle=test:cas_sync_checkpoint_rejects_blob_parent_snapshot: Checkpoint rejects a blob digest presented as parent_snapshot

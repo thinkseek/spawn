@@ -330,6 +330,112 @@ const CORE_TOML_RULES: &[RuleMap] = &[
     },
 ];
 
+const EARLY_SPECS: [SpecSource; 4] = [
+    SpecSource {
+        label: "spec/intent/delivery-conservation.intent",
+        node: "delivery-conservation",
+        source: include_str!("../../../spec/intent/delivery-conservation.intent"),
+    },
+    SpecSource {
+        label: "spec/intent/task-lifecycle.intent",
+        node: "task-lifecycle",
+        source: include_str!("../../../spec/intent/task-lifecycle.intent"),
+    },
+    SpecSource {
+        label: "spec/intent/quota-routing.intent",
+        node: "quota-routing",
+        source: include_str!("../../../spec/intent/quota-routing.intent"),
+    },
+    SpecSource {
+        label: "spec/intent/d6-cas-integrity.intent",
+        node: "d6-cas-integrity",
+        source: include_str!("../../../spec/intent/d6-cas-integrity.intent"),
+    },
+];
+
+fn early_rule_maps(label: &str, node_id: &str) -> &'static [RuleMap] {
+    match (label, node_id) {
+        ("spec/intent/delivery-conservation.intent", _) => DELIVERY_RULES,
+        ("spec/intent/quota-routing.intent", _) => QUOTA_ROUTING_RULES,
+        ("spec/intent/d6-cas-integrity.intent", _) => D6_CAS_RULES,
+        ("spec/intent/task-lifecycle.intent", "task-lifecycle") => TASK_LIFECYCLE_RULES,
+        ("spec/intent/task-lifecycle.intent", "task-landing-safety") => TASK_LANDING_RULES,
+        other => panic!("unexpected early spec {other:?}"),
+    }
+}
+
+#[rustfmt::skip]
+const DELIVERY_RULES: &[RuleMap] = &[
+    RuleMap { rule: "Wall-clock phases plus unaccounted_ms conserve to total_ms with zero wall_gap_ms", positive: &["p_delivery_outcome"], counterexample: &[] },
+    RuleMap { rule: "Every delivery event classifies into a responsibility domain with zero unclassified events", positive: &["p_delivery_outcome"], counterexample: &[] },
+    RuleMap { rule: "Every delivery intervention attributes to a known actor with zero ambiguous actors", positive: &["p_delivery_outcome"], counterexample: &[] },
+    RuleMap { rule: "Silently drop wall-clock gaps, unclassified events, or ambiguous actor attributions", positive: &[], counterexample: &["c_wall_gap_zero", "c_unclassified_events", "c_ambiguous_actors"] },
+    RuleMap { rule: "Normalize infrastructure friction or gate aborts as expected delivery outcomes", positive: &[], counterexample: &["c_failure_infra_friction", "c_failure_gate_aborted"] },
+];
+#[rustfmt::skip]
+const QUOTA_ROUTING_RULES: &[RuleMap] = &[
+    RuleMap { rule: "Disabled or exhausted quota never admits work and cools until reset or rejects", positive: &["p_quota_kernel"], counterexample: &[] },
+    RuleMap { rule: "Busy quota pools defer admission until a free slot exists", positive: &["p_quota_kernel"], counterexample: &[] },
+    RuleMap { rule: "Active quota cooldown never shortens and survives preset state toggles", positive: &["p_cooldown_monotonic"], counterexample: &[] },
+    RuleMap { rule: "Host-wait and room-wait backoff apply mission-wide to every task in the mission", positive: &["p_host_wait"], counterexample: &[] },
+    RuleMap { rule: "Effect-first auto routing shields scarce fast pools using unlimited high-quality capacity", positive: &["p_scarce_shield"], counterexample: &[] },
+    RuleMap { rule: "Semantic classifier degradation falls back in configured order for one hour", positive: &["p_semantic_degrade"], counterexample: &[] },
+    RuleMap { rule: "Transient classifier 429 and 5xx responses retry before degrading providers", positive: &["p_transient_retry"], counterexample: &[] },
+    RuleMap { rule: "Router respects engine-model allowlists and async canary guardrails", positive: &["p_engine_allowlist", "p_canary_guardrails"], counterexample: &[] },
+    RuleMap { rule: "Router penalises cold-start priors and rejects unpriced candidates under zero-cash policy", positive: &["p_cold_prior_guard", "p_zero_cash"], counterexample: &[] },
+    RuleMap { rule: "Router routes across difficulty and urgency tiers without downgrading L3 to save cash", positive: &["p_router_truth"], counterexample: &[] },
+    RuleMap { rule: "Grading replay counts timeouts and isolates the empirical switched subset", positive: &["p_eval_parity", "p_replay_timeouts"], counterexample: &[] },
+    RuleMap { rule: "Clean pass and p80 timing penalties demote timeout-heavy models", positive: &["p_preset_calibration", "p_timeout_penalty"], counterexample: &[] },
+    RuleMap { rule: "Admit disabled or exhausted quota, truncate an active cooldown, bypass mission backoff, or burn scarce fast pools", positive: &[], counterexample: &["c_exhausted_admission", "c_short_backoff_truncation", "c_host_fault_halt", "c_scarce_pool_burn", "c_mission_ping_pong"] },
+    RuleMap { rule: "Clear an unexpired cooldown on preset state changes or let another task reset mission due time", positive: &[], counterexample: &["c_toggle_cooling_loss", "c_mission_ping_pong"] },
+    RuleMap { rule: "Route to unauthorized engine-model nodes, skip canary guardrails, or trust cold priors over evidence", positive: &[], counterexample: &["c_l3_cash_downgrade", "c_clean_pass_zero_lost", "c_timeout_heavy_promoted", "c_cooldown_retrip"] },
+];
+#[rustfmt::skip]
+const D6_CAS_RULES: &[RuleMap] = &[
+    RuleMap { rule: "Content-addressed blob and commit digests equal their SHA-256 preimages", positive: &["p_cas_digest"], counterexample: &[] },
+    RuleMap { rule: "Canonical ledger snapshots are immutable and conflicting identities are refused", positive: &["p_ledger_canonical"], counterexample: &[] },
+    RuleMap { rule: "Three-way tree merges report overlapping edits as conflicts and keep disjoint edits clean", positive: &["p_merge_three_way"], counterexample: &[] },
+    RuleMap { rule: "Git border export and import preserve exact Git OIDs and pass git fsck", positive: &["p_git_border"], counterexample: &[] },
+    RuleMap { rule: "Tracked workspace scans exclude ignored, build, and engine runtime files", positive: &["p_tracked_exclusions", "p_runtime_exclusion"], counterexample: &[] },
+    RuleMap { rule: "Ref journal appends heal torn tails and advance sequence monotonically", positive: &["p_ref_journal"], counterexample: &[] },
+    RuleMap { rule: "CAS ref updates honor expected_ref compare-and-swap preconditions", positive: &["p_ref_cas"], counterexample: &[] },
+    RuleMap { rule: "Layer0 materialization never hardlinks read-only CAS objects into workspaces", positive: &["p_tracked_exclusions"], counterexample: &[] },
+    RuleMap { rule: "Persistent GC honors the durable fence and grace window before deleting orphans", positive: &["p_gc_fence"], counterexample: &[] },
+    RuleMap { rule: "Persistent GC protects every chunk of a pinned chunked blob", positive: &["p_pinned_gc"], counterexample: &[] },
+    RuleMap { rule: "Workspace mount, set-aside, and unmount respect cancellation and in-use gates", positive: &["p_workspace_gates"], counterexample: &[] },
+    RuleMap { rule: "D6 v2 commits decode both native and Git-compatible golden encodings fail-closed", positive: &["p_commit_v2", "p_v2_compat"], counterexample: &[] },
+    RuleMap { rule: "Merkle tree mutations upsert and remove paths round-trip deterministically", positive: &["p_tree_mutations"], counterexample: &[] },
+    RuleMap { rule: "D6 v1 blob streaming reconstructs chunked payloads byte-for-byte", positive: &["p_blob_stream"], counterexample: &[] },
+    RuleMap { rule: "Reuse a canonical snapshot identity for a conflicting tree or leak ignored or runtime files into a commit", positive: &[], counterexample: &["c_canonical_conflict", "c_merge_conflict_drop", "c_clean_merge_false_conflict", "c_git_fsck_failure", "c_ignored_leak", "c_runtime_leak", "c_cas_hardlink", "c_unmount_in_use"] },
+    RuleMap { rule: "Advance a CAS ref without matching expected_ref or delete pinned chunks before the GC grace window", positive: &[], counterexample: &["c_ref_cas_mismatch"] },
+];
+#[rustfmt::skip]
+const TASK_LIFECYCLE_RULES: &[RuleMap] = &[
+    RuleMap { rule: "Task states advance monotonically and terminal states absorb every event", positive: &["p_task_state", "p_state_helpers"], counterexample: &[] },
+    RuleMap { rule: "Landing begins and commits only after an accepted gate verdict", positive: &["p_landing_commit"], counterexample: &[] },
+    RuleMap { rule: "Intent tightness reviews require an independent model family", positive: &["p_cross_family"], counterexample: &[] },
+    RuleMap { rule: "Handoff sealing rejects stale, missing, forged, or over-cap artifacts", positive: &["p_handoff_seal"], counterexample: &[] },
+    RuleMap { rule: "Sealed handoff Done outcomes require every witnessed test and check to pass", positive: &["p_intent_seal"], counterexample: &[] },
+    RuleMap { rule: "Malformed handoff drafts fail preflight before sealing or landing", positive: &["p_handoff_preflight"], counterexample: &[] },
+    RuleMap { rule: "Landing commits are single two-parent commits carrying the task landing message", positive: &["p_landing_commit"], counterexample: &[] },
+    RuleMap { rule: "Revive a terminal task state or commit a landing without gate acceptance", positive: &[], counterexample: &["c_terminal_revival", "c_ungated_landing", "c_landing_message_drop"] },
+    RuleMap { rule: "Accept same-family tightness review or a sealed handoff with invalid artifacts", positive: &[], counterexample: &["c_self_review", "c_handoff_early_reject", "c_intent_refusal", "c_preflight_malformed"] },
+];
+#[rustfmt::skip]
+const TASK_LANDING_RULES: &[RuleMap] = &[
+    RuleMap { rule: "Task states advance monotonically and terminal states absorb every event", positive: &["p_task_state", "p_state_helpers"], counterexample: &[] },
+    RuleMap { rule: "Landing begins and commits only after an accepted gate verdict", positive: &["p_landing_commit"], counterexample: &[] },
+    RuleMap { rule: "Intent tightness reviews require an independent model family", positive: &["p_cross_family"], counterexample: &[] },
+    RuleMap { rule: "Handoff sealing rejects stale, missing, forged, or over-cap artifacts", positive: &["p_handoff_seal"], counterexample: &[] },
+    RuleMap { rule: "Sealed handoff Done outcomes require every witnessed test and check to pass", positive: &["p_intent_seal"], counterexample: &[] },
+    RuleMap { rule: "Malformed handoff drafts fail preflight before sealing or landing", positive: &["p_handoff_preflight"], counterexample: &[] },
+    RuleMap { rule: "Landing commits are single two-parent commits carrying the task landing message", positive: &["p_landing_commit"], counterexample: &[] },
+    RuleMap { rule: "Landing entry and commit both require gate_accepted and done handoffs must satisfy intent witness evidence", positive: &["p_landing_commit", "p_intent_seal"], counterexample: &[] },
+    RuleMap { rule: "Revive a terminal task state or commit a landing without gate acceptance", positive: &[], counterexample: &["c_terminal_revival", "c_ungated_landing", "c_landing_message_drop"] },
+    RuleMap { rule: "Accept same-family tightness review or a sealed handoff with invalid artifacts", positive: &[], counterexample: &["c_self_review", "c_handoff_early_reject", "c_intent_refusal", "c_preflight_malformed"] },
+    RuleMap { rule: "Commit a landing from an ungated task revision", positive: &[], counterexample: &["c_ungated_landing"] },
+];
+
 fn rule_maps(label: &str) -> &'static [RuleMap] {
     match label {
         "spec/intent/web-security-and-pty-bounds.intent" => WEB_RULES,
@@ -381,49 +487,72 @@ fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut sources = Vec::new();
-    collect_rust_sources(&root.join("crates"), &mut sources);
-    let mut fns = BTreeSet::new();
-    let mut targets = BTreeSet::new();
-    for path in sources {
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let rel_s = rel.to_string_lossy();
-        let parts: Vec<&str> = rel_s.split('/').collect();
-        if parts.len() == 4
-            && parts[0] == "crates"
-            && parts[2] == "tests"
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            targets.insert(stem.to_string());
-        }
-        let Ok(source) = fs::read_to_string(&path) else {
+#[rustfmt::skip]
+fn strip_block_comments(src: &str) -> String {
+    let (b, mut out, mut i) = (src.as_bytes(), Vec::with_capacity(src.len()), 0usize);
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { while i < b.len() && b[i] != b'\n' { out.push(b[i]); i += 1; } continue; }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let mut depth = 1usize; out.extend_from_slice(b"  "); i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' { depth += 1; out.extend_from_slice(b"  "); i += 2; }
+                else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' { depth -= 1; out.extend_from_slice(b"  "); i += 2; }
+                else { out.push(if b[i] == b'\n' { b'\n' } else { b' ' }); i += 1; }
+            }
             continue;
-        };
-        let mut pending_test = false;
-        for raw in source.lines() {
+        }
+        let raw_prefix = if b[i] == b'r' { Some(i + 1) } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' { Some(i + 2) } else { None };
+        if let Some(mut j) = raw_prefix {
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' { hashes += 1; j += 1; }
+            if j < b.len() && b[j] == b'"' {
+                let start = i; j += 1;
+                while j < b.len() {
+                    if b[j] == b'"' && j + hashes < b.len() && b[j + 1..=j + hashes].iter().all(|&c| c == b'#') { j += 1 + hashes; break; }
+                    j += 1;
+                }
+                out.extend_from_slice(&b[start..j]); i = j; continue;
+            }
+        }
+        if b[i] == b'"' {
+            let start = i; i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' { i += 2; } else if b[i] == b'"' { i += 1; break; } else { i += 1; }
+            }
+            let end = i.min(b.len()); out.extend_from_slice(&b[start..end]); i = end; continue;
+        }
+        if b[i] == b'\'' && i + 1 < b.len() {
+            let close = if b[i + 1] == b'\\' { (i + 2..b.len().min(i + 12)).find(|&k| b[k] == b'\'') } else if i + 2 < b.len() && b[i + 2] == b'\'' { Some(i + 2) } else { None };
+            if let Some(c) = close { out.extend_from_slice(&b[i..=c]); i = c + 1; continue; }
+        }
+        out.push(b[i]); i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+#[rustfmt::skip]
+fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut sources, mut fns, mut targets) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    collect_rust_sources(&root.join("crates"), &mut sources);
+    for path in sources {
+        let rel_s = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        let parts: Vec<&str> = rel_s.split('/').collect();
+        if parts.len() == 4 && parts[0] == "crates" && parts[2] == "tests" && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) { targets.insert(stem.to_string()); }
+        let Ok(source) = fs::read_to_string(&path) else { continue; };
+        let stripped = strip_block_comments(&source);
+        let (mut pending_test, mut disabled) = (false, false);
+        for raw in stripped.lines() {
             let line = raw.trim();
-            if line.is_empty() || line.starts_with("//") {
-                continue;
-            }
+            if line.is_empty() || line.starts_with("//") { continue; }
             if line.starts_with("#[") {
-                if !line.contains("cfg(")
-                    && (line.starts_with("#[test]") || line.contains("::test]"))
-                {
-                    pending_test = true;
-                }
+                if line.contains("ignore") || line.contains("cfg(any())") || line.contains("cfg(not(") { disabled = true; }
+                if !line.contains("cfg(") && (line.starts_with("#[test]") || line.contains("::test]")) { pending_test = true; }
                 continue;
             }
-            if pending_test && let Some(after) = line.split("fn ").nth(1) {
-                let name: String = after
-                    .chars()
-                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-                    .collect();
-                if !name.is_empty() {
-                    fns.insert(name);
-                }
+            if pending_test && !disabled && let Some(after) = line.split("fn ").nth(1) {
+                let name: String = after.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
+                if !name.is_empty() { fns.insert(name); }
             }
-            pending_test = false;
+            pending_test = false; disabled = false;
         }
     }
     (fns, targets)
@@ -483,13 +612,12 @@ fn missing_oracle_anchors(
         .collect()
 }
 
-fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
+fn assert_rule_table(label: &str, node: &IntentSpec, rules: &[RuleMap]) {
     let witnesses: BTreeMap<&str, &Witness> = node
         .witnesses
         .iter()
         .map(|w| (w.id().as_str(), w))
         .collect();
-    let rules = rule_maps(spec.label);
     let holds: BTreeSet<&str> = node.must_hold.iter().map(Text::as_str).collect();
     let must_nots: BTreeSet<&str> = node.must_not.iter().map(Text::as_str).collect();
     let hold_rules: BTreeSet<&str> = rules
@@ -502,15 +630,10 @@ fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
         .filter(|r| !r.counterexample.is_empty())
         .map(|r| r.rule)
         .collect();
-    assert_eq!(
-        holds, hold_rules,
-        "{}: must_hold rule map drift",
-        spec.label
-    );
+    assert_eq!(holds, hold_rules, "{label}: must_hold rule map drift");
     assert_eq!(
         must_nots, must_not_rules,
-        "{}: must_not rule map drift",
-        spec.label
+        "{label}: must_not rule map drift"
     );
 
     let mut mapped = BTreeSet::new();
@@ -518,11 +641,11 @@ fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
         for id in rule.positive {
             let witness = witnesses
                 .get(id)
-                .unwrap_or_else(|| panic!("{}: missing positive witness '{id}'", spec.label));
+                .unwrap_or_else(|| panic!("{label}: missing positive witness '{id}'"));
             assert!(
                 witness.is_positive(),
                 "{}: witness '{id}' must be positive for rule '{}'",
-                spec.label,
+                label,
                 rule.rule
             );
             mapped.insert(*id);
@@ -530,11 +653,11 @@ fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
         for id in rule.counterexample {
             let witness = witnesses
                 .get(id)
-                .unwrap_or_else(|| panic!("{}: missing counterexample witness '{id}'", spec.label));
+                .unwrap_or_else(|| panic!("{label}: missing counterexample witness '{id}'"));
             assert!(
                 !witness.is_positive(),
                 "{}: witness '{id}' must be a counterexample for rule '{}'",
-                spec.label,
+                label,
                 rule.rule
             );
             mapped.insert(*id);
@@ -543,9 +666,12 @@ fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
     assert_eq!(
         mapped,
         witnesses.keys().copied().collect::<BTreeSet<_>>(),
-        "{}: every witness must anchor at least one rule",
-        spec.label
+        "{label}: every witness must anchor at least one rule"
     );
+}
+
+fn assert_rule_map(spec: &SpecSource, node: &IntentSpec) {
+    assert_rule_table(spec.label, node, rule_maps(spec.label));
 }
 
 #[test]
@@ -834,6 +960,129 @@ fn phase7_specs_reject_adversarial_mutations_for_every_witness() {
         assert_witness_mutations(source.label, &spec, &real_fns, &real_checks);
         assert_boundary_mutations(source.label, &spec);
         assert_tightness_mutations(source.label, &spec);
+    }
+}
+
+#[rustfmt::skip]
+fn with_node(chain: &IntentChain, idx: usize, node: IntentSpec) -> IntentChain {
+    let mut nodes = chain.nodes.as_slice().to_vec(); nodes[idx] = node;
+    IntentChain { nodes: NonEmpty::new(nodes).expect("nodes"), edges: chain.edges.clone() }
+}
+#[rustfmt::skip]
+fn early_missing_anchors(spec: &IntentSpec, real_tests: &BTreeSet<String>, real_checks: &BTreeSet<String>) -> Vec<String> {
+    spec.witnesses.iter().filter_map(|witness| {
+        let anchored = match witness.oracle() {
+            Some(WitnessOracle::Test { name }) => real_tests.contains(name.as_str()),
+            Some(WitnessOracle::Check { name }) => real_checks.contains(name.as_str()),
+            Some(WitnessOracle::Conservation { metric, .. }) => !metric.as_str().is_empty(),
+            Some(WitnessOracle::Scenario { .. }) | None => false,
+        };
+        if anchored { None } else { Some(witness.id().as_str().to_string()) }
+    }).collect()
+}
+#[rustfmt::skip]
+fn assert_early_witness_mutations(label: &str, chain: &IntentChain, real_tests: &BTreeSet<String>, real_checks: &BTreeSet<String>) {
+    let witness_ids: Vec<String> = chain.nodes[0].witnesses.iter().map(|w| w.id().as_str().to_string()).collect();
+    for (idx, witness_id) in witness_ids.iter().enumerate() {
+        let mutate = |change: &dyn Fn(&mut Vec<Witness>)| -> IntentChain {
+            let nodes: Vec<IntentSpec> = chain.nodes.iter().map(|node| {
+                let mut node = node.clone(); let mut ws = node.witnesses.clone().into_inner(); change(&mut ws);
+                node.witnesses = NonEmpty::new(ws).expect("witnesses"); node
+            }).collect();
+            IntentChain { nodes: NonEmpty::new(nodes).expect("nodes"), edges: chain.edges.clone() }
+        };
+        let unanchored = mutate(&|ws| match &mut ws[idx] { Witness::Positive { oracle, .. } | Witness::Counterexample { oracle, .. } => { *oracle = None; } });
+        let errs = expect_violation(&unanchored, &format!("{label}: unanchored {witness_id}"));
+        assert!(errs.iter().any(|v| matches!(v, IntentViolation::UnanchoredWitness { witness_id: id, .. } if id.as_str() == witness_id)), "{label}: unanchored '{witness_id}' produced {errs:?}");
+        let duplicated = mutate(&|ws| ws.push(ws[idx].clone()));
+        let errs = expect_violation(&duplicated, &format!("{label}: duplicate {witness_id}"));
+        assert!(errs.iter().any(|v| matches!(v, IntentViolation::DuplicateWitnessId { witness_id: id, .. } if id.as_str() == witness_id)), "{label}: duplicate '{witness_id}' produced {errs:?}");
+        let tampered = mutate(&|ws| match &mut ws[idx] { Witness::Positive { oracle, .. } | Witness::Counterexample { oracle, .. } => { *oracle = Some(WitnessOracle::Test { name: Text::new("tampered_nonexistent_oracle_test").expect("name") }); } });
+        assert!(verify_intent_chain(&tampered, true).is_ok(), "{label}: tampered oracle stays structurally valid");
+        for node in tampered.nodes.iter() {
+            let missing = early_missing_anchors(node, real_tests, real_checks);
+            assert!(missing.contains(witness_id), "{label}: tampered witness '{witness_id}' must fail anchoring on '{}', got {missing:?}", node.id.as_str());
+        }
+    }
+}
+#[rustfmt::skip]
+fn assert_early_boundary_mutations(label: &str, chain: &IntentChain) {
+    let filter = |keep: &dyn Fn(&Witness) -> bool| -> IntentChain {
+        let nodes: Vec<IntentSpec> = chain.nodes.iter().map(|node| {
+            let ws: Vec<Witness> = node.witnesses.iter().filter(|w| keep(w)).cloned().collect();
+            IntentSpec { witnesses: NonEmpty::new(ws).expect("filtered witnesses"), ..node.clone() }
+        }).collect();
+        IntentChain { nodes: NonEmpty::new(nodes).expect("nodes"), edges: chain.edges.clone() }
+    };
+    let errs = expect_violation(&filter(&Witness::is_positive), &format!("{label}: no counterexample"));
+    assert!(errs.iter().any(|v| matches!(v, IntentViolation::MissingCounterexampleWitness { .. })), "{label}: missing counterexample produced {errs:?}");
+    let errs = expect_violation(&filter(&|w| !w.is_positive()), &format!("{label}: no positive"));
+    assert!(errs.iter().any(|v| matches!(v, IntentViolation::MissingPositiveWitness { .. })), "{label}: missing positive produced {errs:?}");
+    let nodes: Vec<IntentSpec> = chain.nodes.iter().map(|node| {
+        let mut overlap = node.clone(); let mut mn = overlap.must_not.clone().into_inner();
+        mn.push(Text::new(format!("{}!", overlap.must_hold[0].as_str())).expect("overlap"));
+        overlap.must_not = NonEmpty::new(mn).expect("must_not"); overlap
+    }).collect();
+    let overlap = IntentChain { nodes: NonEmpty::new(nodes).expect("nodes"), edges: chain.edges.clone() };
+    let errs = expect_violation(&overlap, &format!("{label}: overlap"));
+    assert!(errs.iter().any(|v| matches!(v, IntentViolation::BoundaryOverlap { .. })), "{label}: overlap produced {errs:?}");
+}
+#[rustfmt::skip]
+fn assert_early_tightness_mutations(label: &str, chain: &IntentChain, idx: usize) {
+    let known_ce = chain.nodes[idx].witnesses.iter().find(|w| !w.is_positive()).expect("counterexample").id().clone();
+    let mut tight = chain.nodes[idx].clone();
+    tight.tightness_checks.push(TightnessCheck { kind: TightnessCheckKind::AdversarialSpecGaming {}, author_id: Text::new("claude-3").expect("author"), reviewer_id: Text::new("gpt-4").expect("reviewer"), surviving_exploits: vec![known_ce] });
+    verify_intent_chain(&with_node(chain, idx, tight.clone()), true).unwrap_or_else(|e| panic!("{label}: valid tightness failed: {e:?}"));
+    let acceptance: Vec<Acceptance> = tight.witnesses.iter().filter_map(|w| match w.oracle() { Some(WitnessOracle::Test { name }) => Some(Acceptance::Test { name: name.clone() }), _ => None }).collect();
+    let cross = contract_intent_violations(&tight, &acceptance, Some("claude-sonnet-4-5"));
+    assert!(!cross.iter().any(|v| matches!(v, IntentViolation::SelfReviewedTightness { .. })), "{label}: cross-family tightness must pass: {cross:?}");
+    let producer = contract_intent_violations(&tight, &acceptance, Some("openai/gpt-4o"));
+    assert!(producer.iter().any(|v| matches!(v, IntentViolation::SelfReviewedTightness { actor_id, .. } if actor_id.as_str() == "gpt-4")), "{label}: producer-family reviewer must fail: {producer:?}");
+    let mut self_review = tight.clone();
+    self_review.tightness_checks[0].reviewer_id = Text::new("anthropic/claude-opus-4").expect("rv");
+    let errs = expect_violation(&with_node(chain, idx, self_review), &format!("{label}: self review"));
+    assert!(errs.iter().any(|v| matches!(v, IntentViolation::SelfReviewedTightness { .. })), "{label}: self review produced {errs:?}");
+    let mut unclosed = tight;
+    unclosed.tightness_checks[0].surviving_exploits = vec![Text::new("c_unknown_exploit").expect("exploit")];
+    let errs = expect_violation(&with_node(chain, idx, unclosed), &format!("{label}: unclosed exploit"));
+    assert!(errs.iter().any(|v| matches!(v, IntentViolation::UnclosedExploit { .. })), "{label}: unclosed exploit produced {errs:?}");
+    let missing_reviewer = "node t\n  must_hold: holds\n  must_not: fails\n  positive p1 oracle=check:fmt: ok\n  counterexample c1 oracle=check:fmt: bad\n  tightness adversarial_spec_gaming author=deepseek-v3\n";
+    let err = parse_intent_dsl(missing_reviewer).expect_err("tightness missing a reviewer field must be rejected at parse");
+    assert!(err.contains("tightness"), "{label}: {err}");
+}
+#[test]
+#[rustfmt::skip]
+fn phase7_early_specs_verify_and_anchor_every_rule() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let (real_fns, real_targets) = real_rust_test_names(&root);
+    let real_checks = real_check_names(&root);
+    let mut real_tests = real_fns; real_tests.extend(real_targets);
+    for spec in &EARLY_SPECS {
+        let chain = parse_chain(spec.source);
+        let receipt = verify_intent_chain(&chain, true).unwrap_or_else(|violations| panic!("{}: verify: {violations:?}", spec.label));
+        assert_eq!(receipt.node_count, chain.nodes.len(), "{}: node count", spec.label);
+        assert_eq!(receipt.edge_count, chain.edges.len(), "{}: edge count", spec.label);
+        let json = serde_json::to_vec(&chain).expect("intent chain json");
+        assert_eq!(parse_intent_document(&json).expect("json decode"), chain, "{}: JSON round-trip must preserve the chain", spec.label);
+        for node in chain.nodes.iter() {
+            let missing = early_missing_anchors(node, &real_tests, &real_checks);
+            assert!(missing.is_empty(), "{}: every witness must anchor a live oracle, missing {missing:?}", spec.label);
+            assert_rule_table(spec.label, node, early_rule_maps(spec.label, node.id.as_str()));
+        }
+    }
+}
+#[test]
+#[rustfmt::skip]
+fn phase7_early_specs_reject_adversarial_mutations_for_every_witness() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let (real_fns, real_targets) = real_rust_test_names(&root);
+    let real_checks = real_check_names(&root);
+    let mut real_tests = real_fns; real_tests.extend(real_targets);
+    for source in &EARLY_SPECS {
+        let chain = parse_chain(source.source);
+        assert_early_witness_mutations(source.label, &chain, &real_tests, &real_checks);
+        assert_early_boundary_mutations(source.label, &chain);
+        assert_early_tightness_mutations(source.label, &chain, 0);
     }
 }
 
