@@ -1,0 +1,20 @@
+# Spec 64: Scorecard review_job_ms friction parity and UI-eval mobile touch-target and full DOM overlap vetos
+# Anchors PR #1266: CLI scorecard history and Postgres scorecard_facts
+# derive wasted review friction from review_job_ms consistently, while
+# scripts/ui-eval.mjs enforces mobile touch-target vetoes and scans every
+# visible interactive pair for overlaps and FeatureMapView closes mobile vetos.
+
+node scorecard-friction-parity-and-ui-eval-dom-vetos
+  must_hold: scorecard history Record carries review_job_ms and Fold reviewed uses int(review_job_ms) clamped at zero milliseconds when present while falling back to the clamped anchor elapsed when absent
+  must_hold: postgres scorecard_facts projects review_job_ms for refused task.reviewed quality rejections from the latest agent remote job after the prior review and delivery using mission_task_stage_facts and spawn_events sequence bounds matching grading_frictions
+  must_hold: ui-eval domProbeFn sorts visible interactive elements by top without truncation breaks inner loops when b.r.top >= a.r.bottom - 6 scans full DOM overlaps into interactive_overlap veto and enforces mobile touchVeto below 28px width or height with 44px warn and mindmap zoom exemption
+  must_hold: FeatureMapView renders mobile view-mode controls in an overflow-x-auto data-allow-x-scroll group with shrink-0 chips pr-4 sm:pr-0 and an sm:hidden gradient fade so mobile touch targets and overlaps pass ui-eval
+  must_not: Compute CLI review friction without review_job_ms when available or omit review_job_ms from Postgres scorecard_facts diverging from grading_frictions remote job duration
+  must_not: Truncate the interactive element overlap scan slice skip overlap pairs or drop the mobile touch_target_below_28 veto 44px warning or FeatureMapView mobile scroll treatment
+  positive p_score_source oracle=test:scorecard_friction_source_contract: Source contract pins review_job_ms parity in history and postgres scorecard_facts and touch-target overlap vetoes including FeatureMapView
+  positive p_score_behavior oracle=test:scorecard_friction_behavior_oracle: Behavior oracle verifies review_job_ms selection parity and ui-eval full DOM overlap and touch veto expressions
+  positive p_score_cli_unit oracle=test:review_handoff_schema_reject_records_elapsed_wasted_secs_capped_at_day: Production CLI unit test pins review_job_ms 12_500ms wasted_secs 12 alongside anchor fallback and day cap
+  positive p_score_pg_unit oracle=test:grading_frictions_remote_agent_job_seconds_for_refused_review: Production PG test pins scorecard_facts review_job_ms 1_765_000 parity with grading_frictions
+  positive p_behavioral_oracle oracle=test:phase21_intent_spec_net_contract_oracle: Phase-21 contract oracle keeps multi-operator lease postgres hotpath atomic cost_price and scorecard friction ui-eval invariants
+  counterexample c_score_parity_bypass oracle=test:scorecard_friction_refusal_contract: Ignored review_job_ms missing Postgres projection or divergent friction durations must never pass
+  counterexample c_ui_veto_bypass oracle=test:scorecard_friction_refusal_contract: Truncated interactive overlap scan missing touch veto thresholds or broken mobile FeatureMapView treatment must never pass
