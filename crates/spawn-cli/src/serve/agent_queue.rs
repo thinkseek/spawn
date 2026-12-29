@@ -591,9 +591,11 @@ fn execute_claimed_dispatch(
                     &InterruptSend {
                         addr,
                         item_id: item.id,
-                        do_interrupt: !is_steer || snap.pty_busy(),
-                        expected_guard: is_steer.then_some(req.expected_guard).flatten(),
-                        force: req.force,
+                        plan: send_plan(
+                            !is_steer || snap.pty_busy(),
+                            is_steer.then_some(req.expected_guard).flatten(),
+                            req.force,
+                        ),
                         text,
                         label: if is_steer { "steered" } else { "interrupted" },
                     },
@@ -647,12 +649,25 @@ fn execute_or_requeue_if_busy(
     }
 }
 
+enum SendPlan {
+    Direct { policy: SendPolicy },
+    InterruptFirst { force: bool },
+}
+
+fn send_plan(interrupt: bool, guard: Option<ScreenGuard>, force: bool) -> SendPlan {
+    if interrupt {
+        SendPlan::InterruptFirst { force }
+    } else {
+        SendPlan::Direct {
+            policy: send_policy(guard, force, false),
+        }
+    }
+}
+
 struct InterruptSend<'a> {
     addr: &'a TerminalAddress,
     item_id: i64,
-    do_interrupt: bool,
-    expected_guard: Option<ScreenGuard>,
-    force: bool,
+    plan: SendPlan,
     text: &'a str,
     label: &'a str,
 }
@@ -667,21 +682,19 @@ fn execute_interrupt_and_send(
             .execute(spec.addr.as_str(), action)
             .map_err(|err| fail_delivery(access, spec.addr, spec.item_id, err))
     };
-    let interrupt = if spec.do_interrupt {
-        Some(run(&TuiAction::Interrupt {
-            timeout_ms: Some(5_000),
-        })?)
-    } else {
-        None
+    let (interrupt, policy) = match spec.plan {
+        SendPlan::Direct { policy } => (None, policy),
+        SendPlan::InterruptFirst { force } => (
+            Some(run(&TuiAction::Interrupt {
+                timeout_ms: Some(5_000),
+            })?),
+            send_policy(None, force, false),
+        ),
     };
-    let guard_after = interrupt.is_none().then_some(spec.expected_guard).flatten();
     let delivery = if spec.label == "interrupted" && spec.text.is_empty() {
         None
     } else {
-        Some(run(&send_text_action(
-            spec.text,
-            send_policy(guard_after, spec.force, false),
-        ))?)
+        Some(run(&send_text_action(spec.text, policy))?)
     };
     let done = complete_item(access, spec.addr, spec.item_id, spec.label)?;
     Ok(dispatch_outcome(done, false, delivery, interrupt))
@@ -723,9 +736,7 @@ pub(crate) fn promote_queue_item(
         &InterruptSend {
             addr: target.address,
             item_id: item.id,
-            do_interrupt: snap.pty_busy(),
-            expected_guard: req.expected_guard,
-            force: req.force,
+            plan: send_plan(snap.pty_busy(), req.expected_guard, req.force),
             text: &item.text,
             label: "steered",
         },

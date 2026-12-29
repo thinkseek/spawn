@@ -237,13 +237,32 @@ impl<T> TtlCache<T> {
         freshness: Freshness,
         load: impl FnOnce() -> Result<T, String>,
     ) -> Result<Arc<T>, String> {
+        self.get_for_target(super::reader_target(), freshness, load)
+    }
+
+    pub(super) fn get_for_target(
+        &self,
+        target: u64,
+        freshness: Freshness,
+        load: impl FnOnce() -> Result<T, String>,
+    ) -> Result<Arc<T>, String> {
         self.get_at(
-            super::reader_target(),
+            target,
             freshness,
             Instant::now,
             super::give_back_reader,
             load,
         )
+    }
+
+    pub(super) fn invalidate_all(&self) {
+        let mut state = lock(&self.state);
+        let generation = state.begin();
+        for slot in &mut state.slots {
+            slot.newest = generation;
+            slot.kept = None;
+            slot.flight = None;
+        }
     }
 
     fn get_at(
@@ -543,5 +562,38 @@ mod tests {
                 || Ok(1usize),
             );
         }
+    }
+
+    #[test]
+    fn ttl_cache_expiry_and_invalidate_all() {
+        let cache = TtlCache::new(TTL, 64, |v: &usize, _| *v);
+        let loads = AtomicUsize::new(0);
+        let start = Instant::now();
+        let load = || Ok(loads.fetch_add(1, Ordering::SeqCst) + 1);
+        assert_eq!(
+            *cache
+                .get_at(1, Freshness::Shared, || start, || {}, load)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            *cache
+                .get_at(1, Freshness::Shared, || start + TTL, || {}, load)
+                .unwrap(),
+            2
+        );
+        cache.invalidate_all();
+        assert_eq!(
+            *cache
+                .get_at(
+                    1,
+                    Freshness::Shared,
+                    || start + TTL + Duration::from_secs(1),
+                    || {},
+                    load,
+                )
+                .unwrap(),
+            3
+        );
     }
 }

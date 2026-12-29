@@ -337,9 +337,7 @@ impl UnitRun {
     }
 }
 
-pub(super) fn now_ms() -> i64 {
-    spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
-}
+pub(super) use spawn_core::time::now_ms;
 
 fn run_unit(runner: &Command, limit: Duration, directory: &Path) -> Result<Run, GateFailure> {
     use std::os::unix::process::ExitStatusExt as _;

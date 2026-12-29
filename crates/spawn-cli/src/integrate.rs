@@ -6598,9 +6598,7 @@ fn abort_unrecorded(env: &OutcomeEnv<'_>, reason: &str) -> Result<Option<&'stati
     )
 }
 
-fn now_ms() -> i64 {
-    spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
-}
+use spawn_core::time::now_ms;
 
 fn gate_wait(mission: &Mission, task: &Task) -> Option<(Wait, String)> {
     let now = mission.now_ms?;

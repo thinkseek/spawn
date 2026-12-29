@@ -23,11 +23,18 @@ pub(super) struct PreparedStart {
 
 pub(super) const MAX_TRUST_GUARD_RETRIES: usize = 3;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PromptStage {
+    #[default]
+    AwaitingStartup,
+    TrustAnswered,
+    PromptSeen,
+}
+
 pub(super) struct PromptProgress {
     pub(super) attempts: usize,
-    pub(super) answered_trust: bool,
+    pub(super) stage: PromptStage,
     pub(super) trust_guard_retries: usize,
-    pub(super) prompt_seen: bool,
     pub(super) dialog: Option<String>,
     pub(super) dialog_guard: Option<KeyGuard>,
     pub(super) last_state: ScreenState,
@@ -39,9 +46,8 @@ impl Default for PromptProgress {
     fn default() -> Self {
         Self {
             attempts: 0,
-            answered_trust: false,
+            stage: PromptStage::AwaitingStartup,
             trust_guard_retries: 0,
-            prompt_seen: false,
             dialog: None,
             dialog_guard: None,
             last_state: ScreenState::Unknown,

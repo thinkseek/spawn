@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use spawn_cas::{CasError, Digest, KEEP_SNAPSHOTS, Manifest, Store};
+use spawn_core::time::now_ms;
 use spawn_postgres::PostgresStore;
 use spawn_postgres::provenance::{
     ProvAttributionSource, ProvBoundary, ProvChangeInput, ProvChangeKind, ProvChangeRecord,
@@ -67,12 +68,6 @@ pub(crate) fn parse_digest(word: &str) -> Result<Digest, String> {
 
 fn empty_snapshot() -> Digest {
     Manifest::default().digest()
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 pub(crate) fn cas_dir(given: Option<&str>) -> Result<PathBuf, String> {
