@@ -257,7 +257,6 @@ function MissionsBody(
             mission={focus}
             holds={data.holds}
             readOnly={readOnly}
-            onOpenNewTask={p.onOpenNewTask}
             onNavigateHash={p.onNavigateHash}
           />
         )}
@@ -289,14 +288,30 @@ const STATE_TONE: Record<string, { dot: string; zh: string; en: string }> = {
   halted: { dot: "bg-warning", zh: "已中止", en: "halted" },
   paused: { dot: "bg-faint-foreground", zh: "已暂停", en: "paused" },
   done: { dot: "bg-info", zh: "已完成", en: "done" },
+  completed: { dot: "bg-info", zh: "已完成", en: "completed" },
+  closed: { dot: "bg-faint-foreground", zh: "已关闭", en: "closed" },
   dropped: { dot: "bg-faint-foreground", zh: "已取消", en: "dropped" },
+  cancelled: { dot: "bg-faint-foreground", zh: "已取消", en: "cancelled" },
+  aborted: { dot: "bg-destructive", zh: "已中止", en: "aborted" },
+  unknown: { dot: "bg-faint-foreground", zh: "未知", en: "unknown" },
 };
+const ORIGIN_ZH: Record<string, string> = {
+  owner: "所有者",
+  resident: "常驻",
+  supervisor: "主控",
+  system: "系统",
+};
+function displayMissionName(mission: Mission, locale: "zh" | "en"): string {
+  const name = missionName(mission);
+  if (locale !== "zh") return name;
+  const fallback = /^Mission(?:\s+#?(\d+))?$/i.exec(name.trim());
+  return fallback ? (fallback[1] ? `项目 #${fallback[1]}` : "项目") : name;
+}
 
 function MissionBar(p: {
   mission: Mission;
   holds: readonly SourceHold[];
   readOnly: boolean;
-  onOpenNewTask?: (missionId: number | null) => void;
   onNavigateHash?: (hash: string) => void;
 }) {
   const { mission, holds, readOnly } = p;
@@ -340,9 +355,10 @@ function MissionBar(p: {
     </button>
   );
 
+  const titleText = displayMissionName(mission, locale);
   return (
     <section
-      aria-label={t(`项目 ${missionName(mission)}`, `Project ${missionName(mission)}`)}
+      aria-label={t(`项目 ${titleText}`, `Project ${titleText}`)}
       className="rounded-card bg-surface shadow-card"
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
@@ -351,11 +367,11 @@ function MissionBar(p: {
             className="min-w-0 truncate text-label font-semibold text-foreground"
             title={mission.text ?? undefined}
           >
-            {missionName(mission)}
+            {titleText}
           </span>
           <span className="flex shrink-0 items-center gap-1.5 text-caption font-normal text-muted-foreground">
             <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")} />
-            {tone ? t(tone.zh, tone.en) : state}
+            {tone ? t(tone.zh, tone.en) : t("未知", state)}
           </span>
           <span className="tnum flex shrink-0 items-center gap-1.5 text-micro font-normal text-faint-foreground">
             <span>{t(`${inFlightCount} 进行中`, `${inFlightCount} active`)}</span>
@@ -368,17 +384,6 @@ function MissionBar(p: {
           </span>
         </h2>
         <div className="flex flex-wrap items-center gap-1.5">
-          {!readOnly && p.onOpenNewTask && (
-            <button
-              type="button"
-              data-testid="project-new-task"
-              onClick={() => p.onOpenNewTask?.(mission.id)}
-              className={cx(BTN_PRIMARY, "h-7 px-2.5 pointer-coarse:h-11", FOCUS_RING)}
-            >
-              <MessageSquarePlus size={12} aria-hidden="true" />
-              {t("下需求", "New request")}
-            </button>
-          )}
           <MissionQuickActions mission={mission} readOnly={readOnly} />
           <a
             href={evidenceHash}
@@ -470,7 +475,12 @@ function HoldPanel({ hold }: { hold: SourceHold }) {
 }
 
 function InfoPanel({ mission }: { mission: Mission }) {
-  const { t } = useLocale();
+  const { locale, t } = useLocale();
+  const originLabel = mission.origin
+    ? locale === "zh"
+      ? (ORIGIN_ZH[mission.origin.toLowerCase()] ?? mission.origin)
+      : mission.origin
+    : null;
   const accept =
     mission.accept === "gate"
       ? t("仅门禁", "gate alone")
@@ -489,7 +499,7 @@ function InfoPanel({ mission }: { mission: Mission }) {
   return (
     <div className="space-y-2.5 border-t border-surface-border px-3 py-2.5 text-caption">
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)_auto_minmax(0,1fr)]">
-        {mission.origin && <DetailFact label={t("来源", "Origin")}>{mission.origin}</DetailFact>}
+        {originLabel && <DetailFact label={t("来源", "Origin")}>{originLabel}</DetailFact>}
         <DetailFact label={t("创建", "Created")}>
           <Ago ms={mission.created_at_ms} />
         </DetailFact>

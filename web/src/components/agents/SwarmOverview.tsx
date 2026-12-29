@@ -625,6 +625,11 @@ export function deriveActiveSwarm(
     if (terminalAddress) seenAddresses.add(terminalAddress);
     const interactive =
       terminal !== null && terminal.state.state === "live" && !isObserveOnlyTerminal(terminal);
+    const rawLabel = agent.label?.trim() || "";
+    const localizedLabel =
+      rawLabel && !(locale === "zh" && /^(?:Supervisor|Worker|Resident)\b/i.test(rawLabel))
+        ? rawLabel
+        : "";
     const activity =
       terminal?.current_activity?.trim() ||
       agent.current_activity?.trim() ||
@@ -632,7 +637,7 @@ export function deriveActiveSwarm(
       terminal?.telemetry?.active_command?.trim() ||
       agent.remote?.task_title?.trim() ||
       agent.task_title?.trim() ||
-      agent.label?.trim() ||
+      localizedLabel ||
       words.reason;
     const screenPreview = pickPreviewLines(terminal?.screen_preview, agent.screen_preview);
     const engineHint = terminal?.agent ?? agent.engine ?? agent.remote?.engine ?? null;
@@ -884,6 +889,27 @@ export function SwarmOverview(p: SwarmOverviewProps) {
     () => filterSwarmItems(activeSwarm, p.statusFilter, activeNodeFilter, p.query),
     [activeSwarm, p.statusFilter, activeNodeFilter, p.query],
   );
+
+  const displayGuardians = useMemo(() => {
+    const rank = (card: NodeGuardianCardModel) =>
+      card.status === "attention" || card.status === "recovering"
+        ? 0
+        : card.status === "running"
+          ? 1
+          : card.liveAddress
+            ? 2
+            : card.nodeOnline
+              ? 3
+              : 4;
+    return [...filteredGuardians].sort((a, b) => rank(a) - rank(b));
+  }, [filteredGuardians]);
+
+  const promoteActiveAgents =
+    filteredSwarm.some((item) => item.bucket === "attention") ||
+    (filteredSwarm.some((item) => item.bucket === "working") &&
+      !filteredGuardians.some(
+        (g) => g.status === "attention" || g.status === "recovering" || g.status === "running",
+      ));
 
   const guardianPresence = useMemo(
     () =>
@@ -1178,13 +1204,15 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         </NoticeBanner>
       )}
 
-      {/* Tier 1 — Node Guardians Semantic Presence Wall */}
-      <section data-testid="swarm-node-guardians" aria-label={t("节点守护", "Node Guardians")} className="space-y-2">
+      {(() => {
+        const tiers = [
+      /* Tier 1 — Node Guardians Semantic Presence Wall */
+      <section key="guardians" data-testid="swarm-node-guardians" aria-label={t("节点守护", "Node Guardians")} className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <h2 className="flex items-center gap-1.5 text-label font-semibold text-foreground">
             <Server size={14} aria-hidden="true" className="text-muted-foreground" />
             <span>{t("节点守护", "Node Guardians")}</span>
-            <span className="tnum font-normal text-faint-foreground">({filteredGuardians.length})</span>
+            <span className="tnum font-normal text-faint-foreground">({displayGuardians.length})</span>
           </h2>
           <span className="text-micro text-faint-foreground">
             {t(
@@ -1194,18 +1222,19 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </span>
         </div>
 
-        {filteredGuardians.length === 0 ? (
+        {displayGuardians.length === 0 ? (
           <div className="rounded-card border border-dashed border-surface-border bg-surface/40 px-4 py-4 text-caption text-muted-foreground">
             {t("当前筛选下暂无匹配的节点守护", "No node guardians match this filter")}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-            {filteredGuardians.map((card) => {
+            {displayGuardians.map((card) => {
               const summoning = p.summoningNode === card.nodeName;
               const disabled = summoning || (!card.liveAddress && isReadOnly);
               const engineLabel = formatEngineLabel(card.engineHint);
               const coresLabel = formatCoresLabel(card.coresHint, locale);
               const presence = guardianPresence.get(card.nodeName)!;
+              const quietNode = presence.kind === "idle" || presence.kind === "offline";
               const stateCue = card.liveAddress
                 ? card.status === "recovering"
                   ? t("恢复中", "Recovering")
@@ -1229,7 +1258,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     : card.modelHint
                   : null,
                 card.fallbackReason ? card.fallbackReason : null,
-                poolMeta ? `pool ${poolMeta}` : null,
+                poolMeta ? t(`候选池 ${poolMeta}`, `pool ${poolMeta}`) : null,
               ]
                 .filter(Boolean)
                 .join(" · ");
@@ -1250,7 +1279,8 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     else p.onSummonGuardian(card.nodeName);
                   }}
                   className={cx(
-                    "presence-card group flex h-full min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
+                    "presence-card group flex h-full min-w-0 flex-col rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
+                    quietNode ? "gap-1.5" : "gap-2",
                     "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/35 disabled:cursor-not-allowed disabled:opacity-65",
                     FOCUS_RING,
                   )}
@@ -1280,8 +1310,27 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     </div>
                   )}
 
-                  {/* Body: Semantic Presence Stage (Zero Raw Terminal Boxes) */}
-                  <PresenceStage presence={presence} locale={locale} />
+                  {/* Body: condensed inline summary on idle/standby nodes; full semantic stage on active/attention nodes */}
+                  {presence.kind === "offline" ? (
+                    <p
+                      title={presence.detail}
+                      className="truncate px-0.5 text-[11px] leading-snug text-muted-foreground"
+                    >
+                      {presence.detail}
+                    </p>
+                  ) : presence.kind === "idle" ? (
+                    <div className="flex min-w-0 items-center gap-2 px-0.5 py-0.5">
+                      <AgentPresenceScene kind={presence.kind} size="sm" />
+                      <p
+                        title={presence.detail}
+                        className="min-w-0 flex-1 line-clamp-2 text-[11px] leading-snug text-muted-foreground"
+                      >
+                        {presence.detail}
+                      </p>
+                    </div>
+                  ) : (
+                    <PresenceStage presence={presence} locale={locale} />
+                  )}
 
                   {/* Footer: localized hardware spec + online cue + subtle terminal affordance */}
                   <div className="mt-auto flex min-w-0 items-center justify-between gap-1.5 px-0.5 text-micro">
@@ -1316,10 +1365,11 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             })}
           </div>
         )}
-      </section>
+      </section>,
 
-      {/* Tier 1.5 — Per-Mission Project Residents (Continuous Cross-Node Sessions) */}
+      /* Tier 1.5 — Per-Mission Project Residents (Continuous Cross-Node Sessions) */
       <ProjectResidentsBand
+        key="residents"
         locale={locale}
         residents={p.residents}
         missions={p.missions}
@@ -1328,10 +1378,10 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         query={p.query}
         onOpenAgent={p.onOpenAgent}
         onOpenMission={p.onOpenMission}
-      />
+      />,
 
-      {/* Tier 2 — Active Agents (Deduplicated Task Workers, Residents & Supervisor) */}
-      <section data-testid="swarm-active-list" data-swarm-density={density} aria-label={t("协作代理", "Active Agents")} className="space-y-2">
+      /* Tier 2 — Active Agents (Deduplicated Task Workers, Residents & Supervisor) */
+      <section key="active" data-testid="swarm-active-list" data-swarm-density={density} aria-label={t("协作代理", "Active Agents")} className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <h2 className="flex items-center gap-1.5 text-label font-semibold text-foreground">
             <SquareTerminal size={14} aria-hidden="true" className="text-muted-foreground" />
@@ -1523,7 +1573,10 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             })}
           </div>
         )}
-      </section>
+      </section>,
+        ];
+        return promoteActiveAgents ? [tiers[2], tiers[0], tiers[1]] : tiers;
+      })()}
 
       {p.recentSources}
 
