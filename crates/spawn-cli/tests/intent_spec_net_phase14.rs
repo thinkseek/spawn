@@ -589,7 +589,7 @@ fn assert_migrated_dml_source(root: &Path) {
         &read_normalized(root, rel),
         rel,
         &[
-            "fn in_migrated_tx<T>( &self, run: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T, StoreError>, ) -> Result<T, StoreError> { self.in_tx(|tx| { tx.execute(\"select spawn_lock_migrate_shared()\", &[]) .map_err(|error| backend(&error))?; run(tx) }) }",
+            "fn in_migrated_tx<T>( &self, mut run: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T, StoreError>, ) -> Result<T, StoreError> { retry_store_concurrency(|| { self.in_tx(|tx| { tx.execute(\"select spawn_lock_migrate_shared()\", &[]) .map_err(|error| backend(&error))?; run(tx) }) }) }",
             "fn execute_migrated(&self, sql: &str, params: &Params<'_>) -> Result<u64, StoreError> { self.in_migrated_tx(|tx| tx.execute(sql, params).map_err(|error| backend(&error))) }",
             "fn exec_void_migrated(&self, sql: &str, params: &Params<'_>) -> Result<(), StoreError> { self.execute_migrated(sql, params).map(|_| ()) }",
         ],
@@ -674,7 +674,14 @@ fn assert_session_counters_source() {
             "tool_calls = excluded.tool_calls, executions = excluded.executions;",
             "tool_calls = p.tool_calls + case when p_kind ->> 'name' = 'tool.started' then 1 else 0 end, executions = p.executions + case when p_kind ->> 'name' = 'execution.started' then 1 else 0 end",
             "create index if not exists spawn_events_control_type_seq on spawn_events ((kind -> 'detail' -> 'record' ->> 'type'), session_seq) where session_id = 'session_control' and event_name = 'control.recorded';",
-            "drop index if exists spawn_events_control_source_away, spawn_events_source_push, spawn_events_objective_solved, spawn_events_host_disk, spawn_events_host_envelope, spawn_events_admission, spawn_events_host_storage, spawn_events_host_core_lines, spawn_events_host_storage_bytes, spawn_events_landing, spawn_events_backup, spawn_events_alert, spawn_events_source_moved, spawn_events_gate_room, spawn_events_gate_host_fault, spawn_events_gate_base_disagrees;",
+            "create index if not exists spawn_events_host_storage on spawn_events (recorded_at_ms) where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' = 'host.storage';",
+            "create index if not exists spawn_events_host_core_lines on spawn_events (recorded_at_ms) where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' = 'host.core_lines';",
+            "create index if not exists spawn_events_admission on spawn_events (session_seq) where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' in ('admission.waiting', 'admission.admitted');",
+            "create index if not exists spawn_events_control_source_away on spawn_events (session_seq) where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' in ('alert.fired', 'alert.cleared') and kind -> 'detail' -> 'record' ->> 'kind' = 'source_away';",
+            "create index if not exists spawn_events_gate_room on spawn_events (session_seq) where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and kind -> 'detail' -> 'record' ->> 'verdict' = 'no_room' and kind -> 'detail' -> 'record' ->> 'escalate' = 'true';",
+            "create index if not exists spawn_events_gate_host_fault on spawn_events (session_seq) where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault' and kind -> 'detail' -> 'record' ->> 'escalate' = 'true';",
+            "create index if not exists spawn_events_gate_base_disagrees on spawn_events (session_seq) where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault' and kind -> 'detail' -> 'record' ->> 'evidence' = 'base_disagrees' and kind -> 'detail' -> 'record' ->> 'alert' = 'true';",
+            "drop index if exists spawn_events_source_push, spawn_events_objective_solved, spawn_events_host_disk, spawn_events_host_envelope, spawn_events_host_storage_bytes, spawn_events_landing, spawn_events_backup, spawn_events_alert, spawn_events_source_moved;",
         ],
     );
 }
@@ -752,10 +759,34 @@ fn postgres_topo_lock_migrated_dml_refusal_contract() {
     let end = fleet.find("pub(crate) const FLEET_HEALTH").expect("FLEET_HEALTH");
     assert!(!fleet[start..end].contains("from spawn_events e where e.session_id = s.session_id and e.event_name = 'tool.started'"));
     let schema = normalized_schema();
-    for retired in ["spawn_events_source_push", "spawn_events_host_disk", "spawn_events_objective_solved", "spawn_events_gate_base_disagrees"] {
+    for retired in [
+        "spawn_events_source_push",
+        "spawn_events_objective_solved",
+        "spawn_events_host_disk",
+        "spawn_events_host_envelope",
+        "spawn_events_host_storage_bytes",
+        "spawn_events_landing",
+        "spawn_events_backup",
+        "spawn_events_alert",
+        "spawn_events_source_moved",
+    ] {
         assert!(
             !schema.contains(&format!("create index if not exists {retired}")),
             "retired index {retired} must not be created"
+        );
+    }
+    for restored in [
+        "spawn_events_host_storage",
+        "spawn_events_host_core_lines",
+        "spawn_events_admission",
+        "spawn_events_control_source_away",
+        "spawn_events_gate_room",
+        "spawn_events_gate_host_fault",
+        "spawn_events_gate_base_disagrees",
+    ] {
+        assert!(
+            schema.contains(&format!("create index if not exists {restored}")),
+            "restored targeted partial index {restored} must be created"
         );
     }
     let rel = "crates/spawn-postgres/src/task_recovery.rs";
