@@ -1,0 +1,27 @@
+# Spec 31: Automations cancelled-run spend reset, outbound Sending lease with SendInFlight, and owner local-move rollback guard
+# Anchors PR #1211 (Audit 72): cancelled automation runs reset cost_usd_micros
+# to zero so REFRESH_SPEND never subtracts phantom uncounted estimates,
+# OUTBOUND_SEND_LEASE_MS plus OutboundDecision::SendInFlight prevents concurrent
+# re-claim of live Sending and bounds crash recovery, and integrate/owner
+# land_abort skips remote Graft rollback once local source main moved to candidate.
+
+node automations-cancel-spend-and-sending-lease
+  must_hold: Cancelling queued or running automation runs resets cost_usd_micros = 0 in SQL and Postgres cancel_inflight_runs and guardrail stop paths, so REFRESH_SPEND applies only positive ledger deltas and never subtracts an uncounted estimate from spent_usd_micros
+  must_hold: OUTBOUND_SEND_LEASE_MS 120_000 bounds OutboundState::Sending: decide_outbound_step returns OutboundDecision::SendInFlight while now_ms minus attempted_at_ms is under the lease and otherwise decides unknown with incremented verify_attempts
+  must_hold: step_outbound_delivery returns a fresh Sending claim unchanged without adapter.send, recovers an expired Sending claim as OutcomeUnknown through a fenced transition with incremented attempts, and apply_outbound_decision handles SendInFlight without sending while SendAuthorized is unreachable outside step_outbound_delivery
+  must_hold: integrate owner land_abort takes local_moved and skips remote Graft rollback_owner_to_graft when !graft_pushed or local_moved, where local_moved is true when the push lease or mirror update-ref already moved source main to candidate
+  must_not: Leave cancelled automation run cost_usd_micros nonzero so REFRESH_SPEND subtracts a phantom uncounted estimate from spent_usd_micros
+  must_not: Re-claim or re-send a Sending state still inside OUTBOUND_SEND_LEASE_MS, reset verify_attempts on lease recovery, send outside a fenced Sending claim, or treat SendAuthorized as applicable in apply_outbound_decision
+  must_not: Let step_outbound_delivery send on a fresh Sending claim or skip the fenced transition when recovering an expired Sending lease
+  must_not: Roll back remote Graft after local source main already moved to candidate, or skip rollback while Graft was pushed and local source main has not moved
+  positive p_cancel_spend_reset oracle=test:automation_cancelled_run_does_not_subtract_uncounted_estimate_from_spent: Test pins cancelled run cost_usd_micros reset and no phantom spend subtraction
+  positive p_guardrail_cancel_reset oracle=test:automation_guardrail_cancel_resets_uncounted_estimate: Test pins guardrail cancel resetting uncounted run cost
+  positive p_cancel_spend_source oracle=test:automations_cancel_spend_and_lease_contract: Source contract keeps cancelled cost reset, REFRESH_SPEND delta guard, Sending lease, and owner local_moved rollback guard
+  positive p_outbound_fresh_claim oracle=test:outbound_fresh_sending_claim_rejects_concurrent_reclaim: Test pins fresh Sending claim wait with zero sends and unchanged state
+  positive p_outbound_expired_lease oracle=test:outbound_expired_sending_lease_recovers_with_incremented_attempt: Test pins expired Sending lease recovery with incremented verify_attempts and fenced retry
+  positive p_outbound_send_in_flight oracle=test:outbound_retry_limit_requires_decision_after_preserved_attempts: Unit test pins SendInFlight under lease, authorization at expiry, and retry limit
+  positive p_owner_local_moved_abort oracle=test:land_abort_never_rolls_back_graft_after_local_source_main_moved: Test pins land_abort skipping Graft rollback after local source main moved
+  positive p_behavioral_oracle oracle=test:phase10_intent_spec_net_contract_oracle: Source and behavior contracts keep cancelled spend reset, Sending lease decisions, and owner local-move rollback guard
+  counterexample c_cancelled_spend_phantom oracle=test:automations_cancelled_spend_phantom_refusal_contract: Cancelled runs with nonzero cost_usd_micros or REFRESH_SPEND subtracting uncounted estimates must never pass
+  counterexample c_outbound_sending_reclaim oracle=test:automations_outbound_lease_reclaim_refusal_contract: Concurrent Sending re-claim inside the lease, sends on fresh claims, reset attempts, or apply_outbound_decision sends must never pass
+  counterexample c_owner_graft_rollback_after_move oracle=test:owner_graft_rollback_after_local_move_refusal_contract: Remote Graft rollback after local source main moved to candidate or skipped rollback while unmoved must never pass

@@ -2,7 +2,7 @@
 //! bridge-cursor-and-scoped-memory, host-cas-merkle-depth-and-gc-isolation,
 //! and cli-mission-push-and-scratch-fencing.
 //!
-//! Verifies all 28 workspace `.intent` specifications through the real
+//! Verifies all 31 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 28] = [
+const ALL_SPECS: [(&str, &str); 31] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -138,6 +138,18 @@ const ALL_SPECS: [(&str, &str); 28] = [
     (
         "spec/intent/cli-push-ssrf-and-archive-safety.intent",
         include_str!("../../../spec/intent/cli-push-ssrf-and-archive-safety.intent"),
+    ),
+    (
+        "spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent",
+        include_str!("../../../spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent"),
+    ),
+    (
+        "spec/intent/intent-signed-reviewer-and-env-hygiene.intent",
+        include_str!("../../../spec/intent/intent-signed-reviewer-and-env-hygiene.intent"),
+    ),
+    (
+        "spec/intent/automations-cancel-spend-and-sending-lease.intent",
+        include_str!("../../../spec/intent/automations-cancel-spend-and-sending-lease.intent"),
     ),
 ];
 
@@ -497,7 +509,7 @@ fn phase6_all_19_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 28);
+    assert_eq!(ALL_SPECS.len(), 31);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
