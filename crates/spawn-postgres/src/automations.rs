@@ -258,6 +258,9 @@ const SELECT_RUNS: &str = "select id, automation_id, mission_id, task_id, trigge
     order by started_at_ms asc, id asc \
     limit $3";
 
+const LOCK_AUTO_TX: &str = "select spawn_lock_migrate_shared(); \
+    select pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()))";
+
 fn lock_mission_tx(tx: &mut postgres::Transaction<'_>, mission_id: i64) -> Result<(), StoreError> {
     tx.execute(
         "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key($1))",
@@ -275,8 +278,7 @@ impl PostgresStore {
     ) -> Result<T, StoreError> {
         let mut client = self.lock();
         let mut tx = client.transaction().map_err(|e| backend(&e))?;
-        tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|e| backend(&e))?;
+        tx.batch_execute(LOCK_AUTO_TX).map_err(|e| backend(&e))?;
         match run(&mut tx)? {
             Some(val) => {
                 tx.commit().map_err(|e| backend(&e))?;
@@ -393,15 +395,14 @@ impl PostgresStore {
         )
     }
 
-    /// Atomically admit one automation run under `L0 -> L2 -> FOR UPDATE`.
+    /// Atomically admit one automation run under `L0 -> TOPO -> L2 -> FOR UPDATE`.
     pub fn admit_automation_run(
         &self,
         req: &AdmitRunRequest,
     ) -> Result<AdmitRunOutcome, StoreError> {
         let mut client = self.lock();
         let mut tx = client.transaction().map_err(|e| backend(&e))?;
-        tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|e| backend(&e))?;
+        tx.batch_execute(LOCK_AUTO_TX).map_err(|e| backend(&e))?;
         let Some(mid) = Self::lock_auto_mission(&mut tx, req.automation_id)? else {
             return Ok(AdmitRunOutcome::StaleOrInactive {
                 state: "missing".into(),
@@ -527,7 +528,7 @@ impl PostgresStore {
     }
 
     /// Stop an active automation due to a guardrail limit, cancelling in-flight runs.
-    /// Acquires L1 (`1399957337`) before L0 and L2 to match the SQL lock order.
+    /// Acquires L1 (`1399957337`) before L0, TOPO shared, and L2 to match the SQL lock order.
     pub fn stop_automation_guardrail(
         &self,
         automation_id: i64,
@@ -543,8 +544,7 @@ impl PostgresStore {
                 .map_err(|e| backend(&e))?,
             0,
         )?;
-        tx.batch_execute("select spawn_lock_migrate_shared()")
-            .map_err(|e| backend(&e))?;
+        tx.batch_execute(LOCK_AUTO_TX).map_err(|e| backend(&e))?;
         if Self::lock_auto_mission(&mut tx, automation_id)?.is_none() {
             return Ok(false);
         }

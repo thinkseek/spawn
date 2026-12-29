@@ -1663,8 +1663,7 @@ fn scan_body_events(scope: &str, tokens: &[Token], violations: &mut Vec<Violatio
         if let Some(dml) = try_parse_dml(tokens, i) {
             state.scan.events.push(BodyEvent::Dml(dml.clone()));
             state.scan.dmls.push(dml);
-        } else if !after_dot
-            && let Some(word) = tokens[i].as_word()
+        } else if let Some(word) = tokens[i].as_word()
             && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen))
         {
             state.scan.events.push(BodyEvent::Call {
@@ -1774,10 +1773,15 @@ fn try_parse_lock_call(
         .iter()
         .map(|tok| tok.kind.clone())
         .collect();
-    let numeric_key = first_arg.iter().find_map(|tok| match &tok.kind {
-        TokenKind::Number(num) => Some(num.as_str()),
+    let numeric_key = match first_arg {
+        [
+            Token {
+                kind: TokenKind::Number(num),
+                ..
+            },
+        ] => Some(num.as_str()),
         _ => None,
-    });
+    };
 
     match numeric_key {
         Some(RETIRED_GLOBAL_LOCK) => {
@@ -2233,6 +2237,7 @@ fn check_scope_cross_function(
             }
             BodyEvent::Lock(acq) => {
                 let excl = is_exclusive_strength(acq.strength);
+                st.check_acquire(scope, acq.tier, excl, acq.line, violations);
                 record_held(&mut st.may_held, acq.tier, excl, acq.line);
                 if acq.strength.is_blocking() && acq.scope == LockScope::Transaction {
                     record_held(&mut st.must_held, acq.tier, excl, acq.line);
@@ -4201,4 +4206,151 @@ end $$;"
         true,
     );
     audit_schema_sql(&ok).expect("hoisted TOPO shared must pass cross-function + trigger guard");
+}
+
+#[test]
+fn mutation_closes_cross_fn_direct_lock_schema_call_and_expr_arg_bypasses() {
+    let helper = r"
+create or replace function helper_l3() returns void language plpgsql as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
+end $$;
+create or replace function spawn_submit() returns void language plpgsql as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
+    perform pg_advisory_xact_lock(1399957401, hashtext('s'));
+end $$;";
+
+    // 1. Direct lock taken after a callee's L3 lock must be checked (L3 -> L2 inversion).
+    let after_callee = wrap_with_valid_bootstrap(
+        &format!(
+            "{helper}\n\
+create or replace function bad_direct_after_callee() returns void language plpgsql as $$\n\
+begin\n\
+    perform spawn_lock_migrate_shared();\n\
+    perform helper_l3();\n\
+    perform pg_advisory_xact_lock(1399957402, 1);\n\
+end $$;"
+        ),
+        true,
+    );
+    let err = audit_schema_sql(&after_callee).expect_err("direct L2 after callee L3 must fail");
+    assert!(
+        err.iter().any(|v| matches!(
+            v,
+            Violation::InvalidLockOrder {
+                prev: AdvisoryLockTier::L3Session,
+                next: AdvisoryLockTier::L2Control,
+                ..
+            }
+        )),
+        "expected L3 -> L2 violation, got {err:?}"
+    );
+
+    // 2. Schema-qualified callee (`public.spawn_submit()`) must not bypass cross-function checks.
+    let qualified = wrap_with_valid_bootstrap(
+        &format!(
+            "{helper}\n\
+create or replace function bad_qualified_call() returns void language plpgsql as $$\n\
+begin\n\
+    perform spawn_lock_migrate_shared();\n\
+    perform pg_advisory_xact_lock(1399957404, 1);\n\
+    perform public.spawn_submit();\n\
+end $$;"
+        ),
+        true,
+    );
+    let err = audit_schema_sql(&qualified).expect_err("schema-qualified SADM -> TOPO must fail");
+    assert!(
+        err.iter().any(|v| matches!(
+            v,
+            Violation::InvalidLockOrder {
+                prev: AdvisoryLockTier::L2SessionAdmission,
+                next: AdvisoryLockTier::L2TopologyShard,
+                ..
+            }
+        )),
+        "expected SADM -> TOPO violation on qualified call, got {err:?}"
+    );
+
+    // 3. Expression arg 1 (`1399957400 + 1`) must fail as UnknownAdvisoryLock, never L0.
+    let expr_arg = wrap_with_valid_bootstrap(
+        "create or replace function bad_expr_lock() returns void language plpgsql as $$\n\
+begin\n\
+    perform spawn_lock_migrate_shared();\n\
+    perform pg_advisory_xact_lock(1399957400 + 1, 0);\n\
+end $$;",
+        true,
+    );
+    let err = audit_schema_sql(&expr_arg).expect_err("expression lock arg must fail");
+    assert!(
+        err.iter()
+            .any(|v| matches!(v, Violation::UnknownAdvisoryLock { .. })),
+        "expected UnknownAdvisoryLock for expression arg, got {err:?}"
+    );
+}
+
+#[test]
+fn rust_multi_statement_tx_lock_orders_match_sql_hierarchy() {
+    let auto_src = include_str!("../src/automations.rs");
+    let topo = "pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()))";
+    assert!(
+        auto_src.contains(topo),
+        "automations must hoist TOPO shared"
+    );
+    for fn_name in ["fn admit_automation_run(", "fn stop_automation_guardrail("] {
+        let body = auto_src
+            .split(fn_name)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {fn_name}"));
+        let l0_topo = body.find("LOCK_AUTO_TX").expect("LOCK_AUTO_TX");
+        let l2 = body.find("lock_auto_mission").expect("lock_auto_mission");
+        assert!(
+            l0_topo < l2,
+            "{fn_name}: L0+TOPO must precede L2 mission lock"
+        );
+    }
+
+    let assign_src = include_str!("../src/coord_assign.rs");
+    let assign_body = assign_src
+        .split("fn assign_and_contract(")
+        .nth(1)
+        .expect("assign_and_contract");
+    let p_lock = assign_body
+        .find("LOCK_ASSIGN_AND_CONTRACT")
+        .expect("L0/TOPO/L2m");
+    let p_src = assign_body
+        .find("LOCK_CONTRACT_SOURCES")
+        .expect("L2(source)");
+    let p_assign = assign_body
+        .find("tx.query_one(sql, params)")
+        .expect("assign");
+    let p_contract = assign_body
+        .find("select spawn_task_contract($1)")
+        .expect("contract");
+    assert!(
+        p_lock < p_src && p_src < p_assign && p_assign < p_contract,
+        "assign_and_contract must lock L0/TOPO/L2(mission)/L2(source) before assign -> contract"
+    );
+
+    let rj_src = include_str!("../src/remote_jobs.rs");
+    let commit_body = rj_src
+        .split("pub fn remote_return_commit(")
+        .nth(1)
+        .expect("remote_return_commit");
+    let p_held = commit_body
+        .find("spawn_task_remote_return_held")
+        .expect("held");
+    let p_rep = commit_body
+        .find("spawn_task_reported_remote")
+        .expect("reported");
+    let p_app = commit_body
+        .find("crate::event_log::APPEND")
+        .expect("append");
+    assert!(
+        p_held < p_rep && p_rep < p_app,
+        "remote_return_commit must take L3(session_control) before L3(agent)"
+    );
 }

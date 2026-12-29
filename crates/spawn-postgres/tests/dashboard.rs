@@ -214,19 +214,22 @@ fn assert_halted_resume_and_intents(owner: &PostgresStore, db: &mut Client) {
 }
 
 const RETIRED_CONTROL_INDEXES: &[&str] = &[
-    "spawn_events_control_source_away",
     "spawn_events_source_push",
     "spawn_events_objective_solved",
     "spawn_events_host_disk",
     "spawn_events_host_envelope",
-    "spawn_events_admission",
-    "spawn_events_host_storage",
-    "spawn_events_host_core_lines",
     "spawn_events_host_storage_bytes",
     "spawn_events_landing",
     "spawn_events_backup",
     "spawn_events_alert",
     "spawn_events_source_moved",
+];
+
+const TARGETED_CONTROL_INDEXES: &[&str] = &[
+    "spawn_events_host_storage",
+    "spawn_events_host_core_lines",
+    "spawn_events_admission",
+    "spawn_events_control_source_away",
     "spawn_events_gate_room",
     "spawn_events_gate_host_fault",
     "spawn_events_gate_base_disagrees",
@@ -320,5 +323,17 @@ fn fleet_board_incremental_counters_and_consolidated_control_index() {
         )
         .unwrap()
         .get(0);
-    assert!(has_composite && retired_left == 0);
+    let targeted_present: i64 = db
+        .query_one(
+            "select count(*) from pg_indexes where schemaname = current_schema() \
+             and indexname = any($1)",
+            &[&TARGETED_CONTROL_INDEXES],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        has_composite
+            && retired_left == 0
+            && targeted_present == i64::try_from(TARGETED_CONTROL_INDEXES.len()).unwrap()
+    );
 }

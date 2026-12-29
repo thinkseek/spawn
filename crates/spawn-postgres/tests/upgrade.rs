@@ -307,3 +307,50 @@ fn assert_hazard_483_and_probe(owner: &PostgresStore) {
     assert!(t0.elapsed() < Duration::from_secs(10) && !format!("{fail:?}").contains("pr0besecret"));
     let _ = std::fs::remove_dir_all(&empty);
 }
+
+#[test]
+fn restored_partial_indexes_and_independent_session_state_backfill() {
+    let schema = common::Schema::new("audit153_idx_col");
+    let store = schema.store();
+    let mut db = common::admin(schema.name());
+
+    for idx in [
+        "spawn_events_host_storage",
+        "spawn_events_host_core_lines",
+        "spawn_events_admission",
+        "spawn_events_control_source_away",
+        "spawn_events_gate_room",
+        "spawn_events_gate_host_fault",
+        "spawn_events_gate_base_disagrees",
+    ] {
+        let present: bool = db
+            .query_one(
+                "select exists(select 1 from pg_indexes where schemaname = current_schema() and indexname = $1)",
+                &[&idx],
+            )
+            .unwrap()
+            .get(0);
+        assert!(present, "expected restored partial index {idx}");
+    }
+
+    // Seed one session with 1 execution.started + 1 tool.started, drop only `executions`,
+    // set tool_calls sentinel, and re-migrate: `executions` is added & backfilled independently.
+    db.batch_execute(
+        "select spawn_append('agent_t', 'session_t', 'exec_1', 'bridge', 'e1', \
+            '{\"name\":\"execution.started\",\"detail\":{\"engine\":\"claude\",\"model\":\"m\"}}'::jsonb); \
+         select spawn_append('agent_t', 'session_t', 'exec_1', 'bridge', 'e2', \
+            '{\"name\":\"tool.started\",\"detail\":{\"tool\":\"bash\",\"call_id\":\"c1\"}}'::jsonb); \
+         update spawn_session_state set tool_calls = 7 where session_id = 'session_t'; \
+         alter table spawn_session_state drop column executions;",
+    )
+    .unwrap();
+    store.migrate().unwrap();
+    let (tools, execs): (i64, i64) = db
+        .query_one(
+            "select tool_calls, executions from spawn_session_state where session_id = 'session_t'",
+            &[],
+        )
+        .map(|r| (r.get(0), r.get(1)))
+        .unwrap();
+    assert_eq!((tools, execs), (7, 1));
+}
