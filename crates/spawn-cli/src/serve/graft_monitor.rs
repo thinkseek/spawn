@@ -2,9 +2,12 @@
 //! for `GET|HEAD|POST /api/graft/monitor`.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(test)]
 use std::io::Write as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(test)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -212,7 +215,6 @@ pub(super) fn ingest_sample_into(
     let _guard = WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    fs::create_dir_all(dir).map_err(|e| format!("create dir: {e}"))?;
     let path = dir.join(format!("{}.jsonl", s.host));
     let mut lines: Vec<String> = fs::read_to_string(&path)
         .map(|raw| raw.lines().map(str::to_string).collect())
@@ -220,17 +222,9 @@ pub(super) fn ingest_sample_into(
     lines.push(serde_json::to_string(&s).map_err(|e| format!("encode: {e}"))?);
     let cap = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
     trim_history_lines(&mut lines, 2016, cap);
-    let tmp = dir.join(format!(".{}.{}.{at_ms}.tmp", s.host, std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true).mode(0o600);
-    let mut f = opts.open(&tmp).map_err(|e| format!("open tmp: {e}"))?;
-    f.write_all(format!("{}\n", lines.join("\n")).as_bytes())
-        .map_err(|e| format!("write: {e}"))?;
-    drop(f);
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename: {e}")
-    })?;
+    let body = format!("{}\n", lines.join("\n"));
+    super::hardware::write_atomic_0600(&path, body.as_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
     bump_ingest_epoch(dir);
     Ok(lines.len())
 }
@@ -592,3 +586,48 @@ fn cached_monitor_answer_at(
 #[cfg(test)]
 #[path = "graft_monitor_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod audit131_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn ingest_rejects_symlinked_log_and_ignores_preplanted_temp_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-gm-symlink-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let (at_ms, host) = (1_798_000_000_000_i64, "n252");
+        let tmp = dir.join(format!(".{host}.{}.{at_ms}.tmp", std::process::id()));
+        symlink(&victim, &tmp).unwrap();
+        let sample = WatchdogSample {
+            host: host.into(),
+            ts: "2026-12-22T15:30:00Z".into(),
+            at_ms,
+            commit: "0efd521623c0".into(),
+            active: true,
+            health_ok: true,
+            rss_mib: 27.5,
+            metrics_ms: 0.8,
+            unhealthy_peers: Vec::new(),
+            l1_actions: Vec::new(),
+            alerts: Vec::new(),
+            extra: Map::new(),
+        };
+        assert_eq!(ingest_sample_into(&dir, sample.clone(), at_ms).unwrap(), 1);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        let log = dir.join(format!("{host}.jsonl"));
+        assert!(fs::metadata(&log).unwrap().is_file());
+        fs::remove_file(&log).unwrap();
+        symlink(&victim, &log).unwrap();
+        assert!(ingest_sample_into(&dir, sample, at_ms).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
