@@ -97,6 +97,20 @@ interface ActiveRemoteJob {
 const agoText = (ms: number | null, locale: Locale): string =>
   ms === null || !Number.isFinite(ms) || ms <= 0 ? tr(locale, "从未上报", "never seen") : relativeTime(ms, locale);
 
+function SeenAgo({ ms, locale }: { ms: number | null; locale: Locale }) {
+  useNow(1_000);
+  return agoText(ms, locale);
+}
+
+function LiveHostPressureBanner(p: {
+  nodes: readonly HardwareNode[];
+  locale: Locale;
+  canMutate: boolean;
+}) {
+  const now = useNow(1_000);
+  return <HostPressureBanner nodes={p.nodes} now={now} locale={p.locale} canMutate={p.canMutate} />;
+}
+
 function readNodeFromHash(): string | null {
   try {
     if (typeof window === "undefined") return null;
@@ -451,7 +465,7 @@ function NodeCard(p: { node: HardwareNode; selected: boolean; onPick: () => void
 
       <div className="flex min-w-0 items-center justify-between gap-2 text-micro text-faint-foreground">
         <span className="truncate" title={absoluteTitle(node.last_seen_ms, locale)}>
-          {t("上报", "seen")} {agoText(node.last_seen_ms, locale)}
+          {t("上报", "seen")} <SeenAgo ms={node.last_seen_ms} locale={locale} />
         </span>
         <span className="tnum shrink-0">
           {t(`${node.samples_count} 个采样`, `${node.samples_count} sample${node.samples_count === 1 ? "" : "s"}`)}
@@ -551,7 +565,7 @@ function HardwareBootstrap(p: {
                   <div className="flex items-center justify-between text-micro text-faint-foreground">
                     <span>{node.kind === "control_plane" ? t("控制面", "Control plane") : t("工作节点", "Worker")}</span>
                     <span className="tnum">
-                      {t("心跳", "seen")} {agoText(node.last_seen_ms, locale)}
+                      {t("心跳", "seen")} <SeenAgo ms={node.last_seen_ms} locale={locale} />
                     </span>
                   </div>
                 </button>
@@ -576,7 +590,6 @@ export function HardwareView({
   readOnly = false,
 }: { initialNode?: string | null; onSelectNode?: (node: string | null) => void; readOnly?: boolean } = {}) {
   const { locale, t } = useLocale();
-  const now = useNow(1_000);
   const [windowSpan, setWindowSpan] = useState<HardwareWindow>("24h");
   const [selectedNode, setSelectedNode] = useState<string | null>(() => initialNode ?? readNodeFromHash());
   const prevInitialNodeRef = useRef<string | null | undefined>(initialNode);
@@ -729,7 +742,7 @@ export function HardwareView({
     >
       {data ? (
         <div aria-busy={switching} className="mx-auto flex max-w-[1440px] min-w-0 flex-col gap-4">
-          <HostPressureBanner nodes={data.nodes} now={now} locale={locale} canMutate={!readOnly} />
+          <LiveHostPressureBanner nodes={data.nodes} locale={locale} canMutate={!readOnly} />
           <div className="grid grid-cols-2 gap-3 xl:grid-cols-4 [&>*]:min-w-0">
             <StatTile
               icon={<Cpu size={12} />}
