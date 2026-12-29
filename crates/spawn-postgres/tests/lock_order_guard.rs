@@ -1,10 +1,10 @@
-//! Static CI guard for `sql/schema.sql`: enforces the 4-tier advisory lock
-//! hierarchy (`L1 -> L0 -> L2 -> L3`), zero occurrences of the retired global
-//! lock `1399957335`, mandatory unconditional `perform spawn_lock_migrate_shared();`
-//! before DML or inner locks in non-trigger functions, forbidden dynamic DML /
-//! advisory lock strings in `EXECUTE`, and unconditional transaction-scoped
-//! blocking `L3 + commit_xid` protection on every `spawn_events` write across
-//! **all** declared functions.
+//! Static CI guard for `sql/schema.sql` and `sql/admission.sql`: enforces the
+//! 4-tier advisory lock hierarchy (`L1 -> L0 -> L2 -> L3`), zero occurrences of
+//! the retired global lock `1399957335`, mandatory unconditional
+//! `perform spawn_lock_migrate_shared();` before DML or inner locks in
+//! non-trigger functions, forbidden dynamic DML / advisory lock strings in
+//! `EXECUTE`, and unconditional transaction-scoped blocking `L3 + commit_xid`
+//! protection on every `spawn_events` write across **all** declared functions.
 //!
 //! Scope boundaries and explicit assumptions:
 //! - **Intra-procedural order**: monotonic lock-order verification (`L1 -> L0 -> L2 -> L3`)
@@ -33,6 +33,7 @@
 use std::fmt;
 
 const SCHEMA_SQL: &str = spawn_postgres::SCHEMA;
+const ADMISSION_SQL: &str = spawn_postgres::ADMISSION_SCHEMA;
 
 const RETIRED_GLOBAL_LOCK: &str = "1399957335";
 const LOCK_L1_LANDING_HOLD: &str = "1399957337";
@@ -60,6 +61,28 @@ const LOCK_SESSION_ADMISSION: &str = "1399957404";
 /// verified proof; any name listed here that no longer exists or already calls
 /// `spawn_lock_migrate_shared()` fails the audit.
 const EXEMPT_DML_FUNCTIONS: &[&str] = &[];
+
+/// Every admission function that writes or reconciles budget state must take
+/// shared `L0` (`spawn_lock_migrate_shared()`) unconditionally before any DML
+/// or inner lock. `spawn_budget_reconcile` has no direct DML (it delegates to
+/// the settle/timeout mutators) so it is listed explicitly.
+const ADMISSION_MUTATING_FUNCTIONS: &[&str] = &[
+    "spawn_dispatch_policy_set",
+    "spawn_dispatch_grant_issue",
+    "spawn_dispatch_grant_revoke",
+    "spawn_budget_account_upsert",
+    "spawn_budget_reserve",
+    "spawn_budget_mark_outbound",
+    "spawn_budget_settle",
+    "spawn_budget_timeout",
+    "spawn_budget_late_debit",
+    "spawn_budget_cancel_before_outbound",
+    "spawn_dispatch_fence_claim",
+    "spawn_dispatch_fence_mark_outbound",
+    "spawn_dispatch_fence_cancel",
+    "spawn_dispatch_audit_record",
+    "spawn_budget_reconcile",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AdvisoryLockTier {
@@ -2059,20 +2082,26 @@ fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
     parts
 }
 
-fn audit_schema_sql(sql: &str) -> Result<AuditSummary, Vec<Violation>> {
-    let mut violations = Vec::new();
-    let mut retired_lock_hits = 0_usize;
+fn retired_lock_scan(sql: &str, violations: &mut Vec<Violation>) -> usize {
+    let mut hits = 0_usize;
     for (idx, raw_line) in sql.lines().enumerate() {
         if raw_line.contains(RETIRED_GLOBAL_LOCK) {
-            retired_lock_hits += 1;
+            hits += 1;
             violations.push(Violation::RetiredGlobalLock {
                 line: idx + 1,
                 snippet: raw_line.trim().to_string(),
             });
         }
     }
+    hits
+}
 
-    let extracted = extract_schema(sql, &mut violations);
+fn audit_extracted(
+    extracted: &ExtractedSchema,
+    mut violations: Vec<Violation>,
+    retired_lock_hits: usize,
+    require_bootstrap_l0: bool,
+) -> Result<AuditSummary, Vec<Violation>> {
     let all_functions: Vec<&ParsedFunction> = extracted.functions.iter().collect();
 
     let mut summary = AuditSummary {
@@ -2083,7 +2112,9 @@ fn audit_schema_sql(sql: &str) -> Result<AuditSummary, Vec<Violation>> {
         ..AuditSummary::default()
     };
 
-    check_bootstrap_l0(&extracted, &mut violations);
+    if require_bootstrap_l0 {
+        check_bootstrap_l0(extracted, &mut violations);
+    }
 
     for do_block in &extracted.do_blocks {
         let scope = format!("DO@L{}", do_block.line);
@@ -2113,6 +2144,89 @@ fn audit_schema_sql(sql: &str) -> Result<AuditSummary, Vec<Violation>> {
     } else {
         Err(violations)
     }
+}
+
+fn audit_schema_sql(sql: &str) -> Result<AuditSummary, Vec<Violation>> {
+    let mut violations = Vec::new();
+    let retired_lock_hits = retired_lock_scan(sql, &mut violations);
+    let extracted = extract_schema(sql, &mut violations);
+    audit_extracted(&extracted, violations, retired_lock_hits, true)
+}
+
+fn extract_admission_schema(sql: &str, violations: &mut Vec<Violation>) -> ExtractedSchema {
+    let tokens = lex_sql(sql, 1);
+    let mut extracted = ExtractedSchema::default();
+    let mut skipped_grant_blocks = 0_usize;
+    for stmt in split_statements(&tokens) {
+        if let DoBlockParse::Parsed(block) = parse_do_block(stmt) {
+            let body = &block.body_tokens;
+            let is_migration_grant_block = body.iter().any(|t| t.is_word("foreach"))
+                && body.iter().any(|t| t.is_word("execute"))
+                && body.iter().any(|t| t.is_word("spawn_login_role"));
+            if is_migration_grant_block {
+                skipped_grant_blocks += 1;
+                continue;
+            }
+        }
+        process_statement_stream(stmt, true, &mut extracted, violations);
+    }
+    if skipped_grant_blocks != 1 {
+        violations.push(Violation::UnparseableRoutine {
+            kind: "do",
+            name: "ADMISSION-GRANT-BLOCK".to_string(),
+            line: 1,
+            reason: format!(
+                "expected exactly one migration-time grant DO block to skip, found {skipped_grant_blocks}"
+            ),
+        });
+    }
+    extracted
+}
+
+fn check_admission_mutators(extracted: &ExtractedSchema, violations: &mut Vec<Violation>) {
+    for name in ADMISSION_MUTATING_FUNCTIONS {
+        let Some(func) = extracted.functions.iter().find(|f| f.name == *name) else {
+            violations.push(Violation::UnparseableRoutine {
+                kind: "admission function",
+                name: (*name).to_string(),
+                line: 0,
+                reason: "required mutating admission function is missing".to_string(),
+            });
+            continue;
+        };
+        let mut sink = Vec::new();
+        let scan = scan_body_events(&func.name, &func.body_tokens, &mut sink);
+        let l0 = scan.locks.first().copied().filter(|lock| {
+            lock.tier == AdvisoryLockTier::L0SchemaMigrate
+                && lock.strength == LockStrength::SharedBlocking
+                && lock.scope == LockScope::Transaction
+                && lock.cond_depth == 0
+        });
+        let Some(l0) = l0 else {
+            violations.push(Violation::MissingMigrateSharedLock {
+                function: func.name.clone(),
+                line: func.line,
+                reason: "mutating admission function must start with unconditional spawn_lock_migrate_shared()".to_string(),
+            });
+            continue;
+        };
+        if let Some(dml) = scan.dmls.first().filter(|dml| dml.token_idx < l0.token_idx) {
+            violations.push(Violation::MigrateSharedLockAfterDml {
+                function: func.name.clone(),
+                l0_line: l0.line,
+                dml_line: dml.line,
+                dml: format!("{} {}", dml.kind, dml.table),
+            });
+        }
+    }
+}
+
+fn audit_admission_sql(sql: &str) -> Result<AuditSummary, Vec<Violation>> {
+    let mut violations = Vec::new();
+    let retired_lock_hits = retired_lock_scan(sql, &mut violations);
+    let extracted = extract_admission_schema(sql, &mut violations);
+    check_admission_mutators(&extracted, &mut violations);
+    audit_extracted(&extracted, violations, retired_lock_hits, false)
 }
 
 fn check_bootstrap_l0(extracted: &ExtractedSchema, violations: &mut Vec<Violation>) {
@@ -2186,6 +2300,39 @@ fn schema_sql_satisfies_four_tier_lock_order_and_xid8_watermark_invariants() {
     );
     assert_eq!(summary.retired_lock_hits, 0);
     assert_eq!(summary.spawn_events_writers, vec!["spawn_append_trusted"]);
+}
+
+#[test]
+fn admission_sql_audits_mutating_functions_lock_order_and_grant_block() {
+    let summary = match audit_admission_sql(ADMISSION_SQL) {
+        Ok(summary) => summary,
+        Err(violations) => {
+            let report = violations
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n  ");
+            panic!(
+                "admission.sql violated {} lock-order invariant(s):\n  {report}",
+                violations.len()
+            );
+        }
+    };
+    assert!(
+        summary.total_functions > ADMISSION_MUTATING_FUNCTIONS.len(),
+        "expected every mutating admission function plus read-only summary, parsed {}",
+        summary.total_functions
+    );
+    assert!(
+        summary.dml_functions >= 14,
+        "expected >= 14 DML admission functions, parsed {}",
+        summary.dml_functions
+    );
+    assert_eq!(summary.retired_lock_hits, 0);
+    assert_eq!(
+        summary.do_blocks, 0,
+        "only the migration-time grant DO block may be skipped"
+    );
 }
 
 #[test]

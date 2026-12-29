@@ -190,14 +190,9 @@ impl PostgresStore {
         session: Option<&SessionId>,
     ) -> Result<(Timestamp, Vec<FollowUpRow>), StoreError> {
         let session_key: Option<&str> = session.map(SessionId::as_str);
-        let mut client = self.lock();
-        let now: i64 = client
-            .query_one("select spawn_now_ms()", &[])
-            .map_err(|e| crate::backend(&e))?
-            .get(0);
-        let listed = client
-            .query(LIST_ROWS_SQL, &[&session_key])
-            .map_err(|e| crate::backend(&e))?
+        let now: i64 = self.query_scalar("select spawn_now_ms()", &[])?;
+        let listed = self
+            .query(LIST_ROWS_SQL, &[&session_key])?
             .iter()
             .map(decode_follow_up_row)
             .collect::<Result<Vec<_>, StoreError>>()?;

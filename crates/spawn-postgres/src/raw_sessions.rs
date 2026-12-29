@@ -225,21 +225,18 @@ impl PostgresStore {
              order by node_name asc, session_key asc, generation asc, byte_offset asc, id asc \
              limit $7"
         );
-        let rows = self
-            .lock()
-            .query(
-                &sql,
-                &[
-                    &filter.node_name as &(dyn postgres::types::ToSql + Sync),
-                    &filter.source_kind,
-                    &filter.session_key,
-                    &filter.job_id,
-                    &filter.spawn_session_id,
-                    &filter.native_session_id,
-                    &limit,
-                ],
-            )
-            .map_err(|e| crate::backend(&e))?;
+        let rows = self.query(
+            &sql,
+            &[
+                &filter.node_name as &(dyn postgres::types::ToSql + Sync),
+                &filter.source_kind,
+                &filter.session_key,
+                &filter.job_id,
+                &filter.spawn_session_id,
+                &filter.native_session_id,
+                &limit,
+            ],
+        )?;
         Ok(rows.iter().map(row_to_segment).collect())
     }
 
@@ -249,58 +246,45 @@ impl PostgresStore {
         id: i64,
     ) -> Result<Option<RawSessionSegmentRow>, StoreError> {
         let sql = format!("select {SEGMENT_COLS} from spawn_raw_session_segments where id = $1");
-        let row = self
-            .lock()
-            .query_opt(&sql, &[&id])
-            .map_err(|e| crate::backend(&e))?;
-        Ok(row.as_ref().map(row_to_segment))
+        Ok(self.query_opt(&sql, &[&id])?.as_ref().map(row_to_segment))
     }
 
     /// Recent captures by device and source. A capture is not proof of a live turn.
     pub fn recent_raw_sources(&self, now_ms: i64) -> Result<Vec<serde_json::Value>, StoreError> {
-        self.lock()
-            .query(
-                "select jsonb_build_object('node', node_name, 'source', source_kind, \
-                        'streams', count(distinct (session_key, generation)), \
-                        'latest_ms', max(captured_at_ms)) \
-                   from spawn_raw_session_segments \
-                  where captured_at_ms between $1 and $2 \
-                  group by node_name, source_kind order by max(captured_at_ms) desc, 1",
-                &[&now_ms.saturating_sub(600_000), &now_ms],
-            )
-            .map(|rows| rows.iter().map(|r| r.get(0)).collect())
-            .map_err(|e| crate::backend(&e))
+        self.query_map(
+            "select jsonb_build_object('node', node_name, 'source', source_kind, \
+                    'streams', count(distinct (session_key, generation)), \
+                    'latest_ms', max(captured_at_ms)) \
+               from spawn_raw_session_segments \
+              where captured_at_ms between $1 and $2 \
+              group by node_name, source_kind order by max(captured_at_ms) desc, 1",
+            &[&now_ms.saturating_sub(600_000), &now_ms],
+            |r| r.get(0),
+        )
     }
 
     /// Returns fleet-wide totals and node/source breakdowns over `spawn_raw_session_segments`.
     pub fn raw_session_totals(&self) -> Result<RawSessionTotals, StoreError> {
-        let mut client = self.lock();
-        let top = client
-            .query_one(
-                "select count(distinct (node_name, session_key, generation)), count(*), \
-                        coalesce(sum(plain_bytes), 0)::bigint, \
-                        coalesce(sum(ciphertext_bytes), 0)::bigint, \
-                        coalesce(array_agg(distinct recipient_key_id order by recipient_key_id), '{}') \
-                   from spawn_raw_session_segments",
-                &[],
-            )
-            .map_err(|e| crate::backend(&e))?;
-        let by_node = client
-            .query(
-                "select node_name, count(distinct (node_name, session_key, generation)), \
-                        count(*), coalesce(sum(plain_bytes), 0)::bigint \
-                   from spawn_raw_session_segments group by node_name order by 4 desc, 1 asc",
-                &[],
-            )
-            .map_err(|e| crate::backend(&e))?;
-        let by_source = client
-            .query(
-                "select source_kind, count(distinct (node_name, session_key, generation)), \
-                        count(*), coalesce(sum(plain_bytes), 0)::bigint \
-                   from spawn_raw_session_segments group by source_kind order by 4 desc, 1 asc",
-                &[],
-            )
-            .map_err(|e| crate::backend(&e))?;
+        let top = self.query_one(
+            "select count(distinct (node_name, session_key, generation)), count(*), \
+                    coalesce(sum(plain_bytes), 0)::bigint, \
+                    coalesce(sum(ciphertext_bytes), 0)::bigint, \
+                    coalesce(array_agg(distinct recipient_key_id order by recipient_key_id), '{}') \
+               from spawn_raw_session_segments",
+            &[],
+        )?;
+        let by_node = self.query(
+            "select node_name, count(distinct (node_name, session_key, generation)), \
+                    count(*), coalesce(sum(plain_bytes), 0)::bigint \
+               from spawn_raw_session_segments group by node_name order by 4 desc, 1 asc",
+            &[],
+        )?;
+        let by_source = self.query(
+            "select source_kind, count(distinct (node_name, session_key, generation)), \
+                    count(*), coalesce(sum(plain_bytes), 0)::bigint \
+               from spawn_raw_session_segments group by source_kind order by 4 desc, 1 asc",
+            &[],
+        )?;
         Ok(RawSessionTotals {
             sessions: top.get(0),
             segments: top.get(1),
@@ -319,32 +303,29 @@ impl PostgresStore {
     ) -> Result<Vec<RawSessionSummaryRow>, StoreError> {
         let limit = filter.limit.clamp(1, 500);
         let q = filter.query.map(str::trim).filter(|s| !s.is_empty());
-        let rows = self
-            .lock()
-            .query(
-                "select node_name, min(source_kind), min(engine), min(artifact_kind), \
-                        session_key, max(logical_path), generation, max(job_id), \
-                        max(spawn_session_id), max(native_session_id), max(recipient_key_id), \
-                        count(*), sum(plain_bytes)::bigint, sum(ciphertext_bytes)::bigint, \
-                        min(captured_at_ms), max(captured_at_ms), max(ingested_at_ms) \
-                   from spawn_raw_session_segments \
-                  where ($1::text is null or node_name = $1) \
-                    and ($2::text is null or source_kind = $2) \
-                    and ($3::text is null or engine = $3) \
-                    and ($4::text is null or strpos(lower(concat_ws(' ', node_name, source_kind, \
-                          engine, logical_path, session_key, job_id, spawn_session_id, \
-                          native_session_id)), lower($4)) > 0) \
-                  group by node_name, session_key, generation \
-                  order by max(captured_at_ms) desc, node_name asc, session_key asc limit $5",
-                &[
-                    &filter.node_name as &(dyn postgres::types::ToSql + Sync),
-                    &filter.source_kind,
-                    &filter.engine,
-                    &q,
-                    &limit,
-                ],
-            )
-            .map_err(|e| crate::backend(&e))?;
+        let rows = self.query(
+            "select node_name, min(source_kind), min(engine), min(artifact_kind), \
+                    session_key, max(logical_path), generation, max(job_id), \
+                    max(spawn_session_id), max(native_session_id), max(recipient_key_id), \
+                    count(*), sum(plain_bytes)::bigint, sum(ciphertext_bytes)::bigint, \
+                    min(captured_at_ms), max(captured_at_ms), max(ingested_at_ms) \
+               from spawn_raw_session_segments \
+              where ($1::text is null or node_name = $1) \
+                and ($2::text is null or source_kind = $2) \
+                and ($3::text is null or engine = $3) \
+                and ($4::text is null or strpos(lower(concat_ws(' ', node_name, source_kind, \
+                      engine, logical_path, session_key, job_id, spawn_session_id, \
+                      native_session_id)), lower($4)) > 0) \
+              group by node_name, session_key, generation \
+              order by max(captured_at_ms) desc, node_name asc, session_key asc limit $5",
+            &[
+                &filter.node_name as &(dyn postgres::types::ToSql + Sync),
+                &filter.source_kind,
+                &filter.engine,
+                &q,
+                &limit,
+            ],
+        )?;
         Ok(rows
             .into_iter()
             .map(|r| RawSessionSummaryRow {
