@@ -4373,4 +4373,10 @@ fn rust_multi_statement_tx_lock_orders_match_sql_hierarchy() {
     let l3 = release.find("1399957401").unwrap();
     let row = release.find("for update").unwrap();
     assert!(topo < l2 && l2 < l3 && l3 < row, "task_release lock order");
+    assert!(
+        release.contains(
+            "pg_advisory_xact_lock(1399957402, spawn_mission_lock_key((select mission_id from mission_tasks where id = $1)))"
+        ),
+        "task_release must take L2 unconditionally via a scalar subquery"
+    );
 }

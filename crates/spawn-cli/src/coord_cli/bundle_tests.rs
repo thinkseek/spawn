@@ -232,9 +232,13 @@ fn bundle_pages_fit_and_decision_cas_pinning_matrix() {
             Err(StoreError::Backend("damaged".into()))
         }
     });
-    assert_eq!((err_it.next(), err_it.next()), (Some(Ok(1)), Some(Ok(2))));
+    assert!(matches!(
+        (err_it.next(), err_it.next()),
+        (Some(Ok(1)), Some(Ok(2)))
+    ));
     assert!(
-        matches!(err_it.next(), Some(Err(e)) if e.contains("damaged")) && err_it.next().is_none()
+        matches!(err_it.next(), Some(Err(e)) if e.to_string().contains("damaged"))
+            && err_it.next().is_none()
     );
 
     // 2. Full fit: keeps all decisions, sibling leases (excluding self), facts, through_event, and CAS keep + pin.

@@ -14,7 +14,7 @@ use spawn_core::coord::{
 };
 use spawn_core::event::{ArtifactRef, CheckpointReason, EventKind, NewEvent, Source};
 use spawn_core::id::{AgentId, BranchName, CommitId, SessionId};
-use spawn_core::port::EventLog;
+use spawn_core::port::{EventLog, StoreError};
 use spawn_postgres::{
     Assignment, ContextRecord, ReviewAttribution, TaskMerge, evidence_record_digest,
 };
@@ -626,4 +626,37 @@ fn contracted_assign_prelocks_source_and_works_for_supervisor() {
         )
         .unwrap();
     assert!(res.task > 0 && res.event > 0);
+}
+
+#[test]
+fn fold_bundle_retries_structured_store_concurrency_error_and_keeps_single_prefix() {
+    let (store, _schema) = store("coord_fold_retry");
+    let m = store
+        .mission_add("Fold retry", &json!([SRC]), "human")
+        .unwrap();
+    let t = store
+        .task_assign(m, "ephemeral", "w", "fold retry", "default")
+        .unwrap();
+    let attempts = std::cell::Cell::new(0u32);
+    let result = store
+        .fold_bundle(m, t, |_source| {
+            let attempt = attempts.get() + 1;
+            attempts.set(attempt);
+            if attempt == 1 {
+                Err(StoreError::BackendRetry {
+                    message: "deadlock detected (40P01)".into(),
+                    sqlstate: "40P01".into(),
+                })
+            } else {
+                Ok(attempt)
+            }
+        })
+        .expect("a structured BackendRetry must be retried inside fold_bundle");
+    assert_eq!(result, 2);
+    let message = store
+        .fold_bundle(m, t, |_source| {
+            Err::<(), StoreError>(StoreError::Backend("damaged bundle".into()))
+        })
+        .unwrap_err();
+    assert_eq!(message, "storage backend failure: damaged bundle");
 }

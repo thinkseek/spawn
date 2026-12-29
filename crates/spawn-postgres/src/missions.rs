@@ -2233,8 +2233,7 @@ impl PostgresStore {
             )
             .map_err(|e| backend(&e))?;
             tx.execute(
-                "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(mission_id))
-                   from mission_tasks where id = $1",
+                "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key((select mission_id from mission_tasks where id = $1)))",
                 &[&task as &(dyn postgres::types::ToSql + Sync)],
             )
             .map_err(|e| backend(&e))?;

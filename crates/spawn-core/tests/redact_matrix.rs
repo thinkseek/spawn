@@ -59,10 +59,7 @@ const TABLE: &[(&str, &str)] = &[
         "Proxy-Authorization: Bearer zzq",
         "Proxy-Authorization: Bearer [redacted]",
     ),
-    (
-        "Cookie: session=abc123; theme=dark",
-        "Cookie: [redacted]; theme=dark",
-    ),
+    ("Cookie: session=abc123; theme=dark", "Cookie: [redacted]"),
     ("X-Auth-Token: tok_123", "X-Auth-Token: [redacted]"),
     ("PRIVATE-KEY: abcdef", "PRIVATE-KEY: [redacted]"),
     ("x-client-secret: shh", "x-client-secret: [redacted]"),
@@ -480,4 +477,72 @@ fn discovered_terminal_redact_metadata_sanitizes_all_fields_and_preserves_valid_
         valid.labels.get("spawn_owner").map(String::as_str),
         Some("spawn")
     );
+}
+
+#[test]
+fn audit184_quoted_folded_cookie_and_flag_shapes() {
+    let cases = [
+        (
+            "Authorization: Bearer \"abcdefgh1234\"",
+            "Authorization: Bearer \"[redacted]\"",
+        ),
+        (
+            "Authorization: Basic \"dXNlcjpwYXNz\"",
+            "Authorization: Basic \"[redacted]\"",
+        ),
+        (
+            "Authorization: Bearer \"abc\\\"defgh1234\"",
+            "Authorization: Bearer \"[redacted]\"",
+        ),
+        (
+            "X-Api-Key: \"abcdefgh\\\"moretoken\"",
+            "X-Api-Key: \"[redacted]\"",
+        ),
+        (
+            "Authorization: Bearer\n abcdefgh12345678",
+            "Authorization: Bearer\n [redacted]",
+        ),
+        ("X-Api-Key: abcdefgh\n moretoken", "X-Api-Key: [redacted]"),
+        (
+            "Set-Cookie: sid=abc123; Path=/; HttpOnly",
+            "Set-Cookie: [redacted]",
+        ),
+        (
+            "Cookie: a=secret\n b=other\nNext: x",
+            "Cookie: [redacted]\nNext: x",
+        ),
+        ("API_TOKEN = abc123", "API_TOKEN = [redacted]"),
+        ("PASSWORD = \"hunter2\"", "PASSWORD = \"[redacted]\""),
+        (
+            "curl -uuser:pass https://x",
+            "curl -uuser:[redacted] https://x",
+        ),
+        (
+            "curl --proxy-user user:pass https://x",
+            "curl --proxy-user user:[redacted] https://x",
+        ),
+        (
+            "curl --oauth2-bearer tok123456 https://x",
+            "curl --oauth2-bearer [redacted] https://x",
+        ),
+        ("sshpass -psecret ssh host", "sshpass -p[redacted] ssh host"),
+        ("password: hunter2", "password: [redacted]"),
+        ("token: abc123", "token: [redacted]"),
+        ("secret: shh", "secret: [redacted]"),
+        ("api_key: abc123", "api_key: [redacted]"),
+        ("//user:pass@host/x", "//user:[redacted]@host/x"),
+        (
+            "https://user:pa://ss@host/path",
+            "https://user:[redacted]@host/path",
+        ),
+    ];
+    let mismatches: Vec<String> = cases
+        .iter()
+        .filter_map(|(input, expected)| {
+            let actual = redact(input);
+            (actual != *expected || redact(&actual) != actual)
+                .then(|| format!("in: {input:?}\n  got: {actual:?}\n  exp: {expected:?}"))
+        })
+        .collect();
+    assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
 }

@@ -490,11 +490,15 @@ impl PostgresStore {
     }
 
     /// Fold a context bundle for `(mission, task)` inside one `REPEATABLE READ` snapshot.
+    ///
+    /// The closure returns structured [`StoreError`]s so a deadlock or
+    /// serialization failure keeps its `BackendRetry` SQLSTATE and the
+    /// snapshot transaction is retried instead of flattened to text.
     pub fn fold_bundle<T>(
         &self,
         mission: i64,
         task: i64,
-        fold: impl FnOnce(&mut BundleSource<'_, '_>) -> Result<T, String> + Clone,
+        fold: impl FnOnce(&mut BundleSource<'_, '_>) -> Result<T, StoreError> + Clone,
     ) -> Result<T, String> {
         self.in_ro_tx(|tx| {
             let head = tx
@@ -519,13 +523,7 @@ impl PostgresStore {
                 task,
             };
             let attempt = fold.clone();
-            attempt(&mut source).map_err(|message| {
-                if crate::concurrency_failure_text(&message) {
-                    StoreError::Backend(message)
-                } else {
-                    StoreError::Rejected(message)
-                }
-            })
+            attempt(&mut source)
         })
         .map_err(|error| match error {
             StoreError::Rejected(message) => message,
