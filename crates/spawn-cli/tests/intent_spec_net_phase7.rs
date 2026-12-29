@@ -2,7 +2,7 @@
 //! web-security-and-pty-bounds, cli-credential-and-verify-isolation, and
 //! core-toml-producer-model-glob-and-lock-order.
 //!
-//! Verifies all 43 workspace `.intent` specifications through the real
+//! Verifies all 46 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -25,7 +25,7 @@ struct SpecSource {
 }
 
 #[rustfmt::skip]
-const ALL_SPECS: [(&str, &str); 43] = [
+const ALL_SPECS: [(&str, &str); 46] = [
     ("spec/intent/delivery-conservation.intent", include_str!("../../../spec/intent/delivery-conservation.intent")),
     ("spec/intent/task-lifecycle.intent", include_str!("../../../spec/intent/task-lifecycle.intent")),
     ("spec/intent/quota-routing.intent", include_str!("../../../spec/intent/quota-routing.intent")),
@@ -69,6 +69,9 @@ const ALL_SPECS: [(&str, &str); 43] = [
     ("spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent", include_str!("../../../spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent")),
     ("spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent", include_str!("../../../spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent")),
     ("spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent", include_str!("../../../spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent")),
+    ("spec/intent/checkpoint-handoff-work-evidence-preservation.intent", include_str!("../../../spec/intent/checkpoint-handoff-work-evidence-preservation.intent")),
+    ("spec/intent/ui-eval-origin-isolated-auth-and-commit-pinned-l15-ratchet.intent", include_str!("../../../spec/intent/ui-eval-origin-isolated-auth-and-commit-pinned-l15-ratchet.intent")),
+    ("spec/intent/web-agents-two-screen-and-readonly-settings-contract.intent", include_str!("../../../spec/intent/web-agents-two-screen-and-readonly-settings-contract.intent")),
 ];
 
 const NEW_SPECS: [SpecSource; 3] = [
@@ -669,7 +672,7 @@ fn phase7_all_22_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 43);
+    assert_eq!(ALL_SPECS.len(), 46);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

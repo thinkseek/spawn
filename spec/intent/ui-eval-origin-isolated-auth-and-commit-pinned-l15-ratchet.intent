@@ -1,0 +1,20 @@
+# Spec 45: UI eval origin-isolated auth, cookie scrubbing, commit-pinned L1.5 ratchet
+# Anchors PR #1223: scripts/ui-eval.mjs scopes cookies and localStorage injection
+# to the target origin, redacts cookie-file parse errors and registered secrets,
+# pins L1.5 overlays to the evaluated commit, enforces strict overlay boolean and
+# numeric types against anti-inflation caps, and ships X-Ray, L2 and screenshot drills.
+
+node ui-eval-origin-isolated-auth-and-commit-pinned-l15-ratchet
+  must_hold: loadEvalCookies applies only to project spawn, rejects missing cookie files and invalid target URLs with redacted urls, parses JSON cookie arrays with the exact redacted invalid JSON error, filters by domain matching host and rewrites to the target host, parses header pairs while skipping COOKIE_ATTRS names, and registers secret values
+  must_hold: projectConfig wraps localStorage injection in a location.origin check, expands 14 spawn routes with 4 dark routes and optional Linux chenllm route, resolveCommit prefers UI_EVAL_COMMIT_MAP per project then UI_EVAL_COMMIT then local git 12-char else live, and resolveL15 expires pins on live unverified commits and commit drift
+  must_hold: aggregateProject enforces caps 49 on L1 veto, 69 on L1 warn, 74 without L1.5 A/B, 79 without L2, 84 without L3 and 94 full, ignores non-boolean overlays and non-finite axes, clamps axes to 0..5, keeps exact UiEvalSnapshot keys, and exports parseArgs safeSlug evaluateViewL1 with --xray --l2 --screenshots and a main guard
+  must_not: Apply eval cookies outside spawn or matching hosts, expose raw cookie file parse errors or secrets, or drop the COOKIE_ATTRS header filter
+  must_not: Inject localStorage without an origin guard, trust L1.5 overlays from drifted or unverified live commits, accept string or numeric boolean overrides, or exceed the L1, L2 or L3 ratchet caps
+  must_not: Drop the exported test hooks or main import guard, let safeSlug keep traversal dots, or omit X-Ray, L2, screenshot, route or Linux include flags
+  positive p_ui_eval_behavior oracle=test:ui_eval_origin_isolated_auth_and_ratchet_behavior_oracle: Node behavior oracle pins cookie scoping error redaction commit pins caps and strict overlay types
+  positive p_ui_eval_source oracle=test:ui_eval_origin_and_ratchet_source_contract: Source contract pins cookie guards origin storage commit pin L1.5 ratchet strict types and CLI guard
+  positive p_ui_eval_schema oracle=test:ui_eval_snapshot_rust_schema_contract: Source contract pins UiEvalSnapshot Rust schema keys and validation caps
+  positive p_behavioral_oracle oracle=test:phase15_intent_spec_net_contract_oracle: Behavior contract keeps origin-isolated auth scrubbing and commit-pinned L1.5 ratchet
+  counterexample c_cookie_origin_bypass oracle=test:ui_eval_origin_and_ratchet_refusal_contract: Spawn cookies leaking to other projects or hosts or raw parse errors and secret leaks must never pass
+  counterexample c_commit_pin_bypass oracle=test:ui_eval_origin_and_ratchet_refusal_contract: Origin-unguarded storage or L1.5 overlays from drifted or live unverified commits must never pass
+  counterexample c_ratchet_overlay_bypass oracle=test:ui_eval_origin_and_ratchet_refusal_contract: String boolean overlays non-finite axes excessive caps or traversal slugs must never pass
