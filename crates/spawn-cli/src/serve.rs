@@ -52,8 +52,6 @@ mod transport;
 mod ui_eval;
 mod workers;
 
-use ui_eval::respond_ingest as ui_eval_ingest;
-
 use auth_token::AuthPrincipal;
 use input_cache::{Freshness, TtlCache};
 use serde_json::{Value, json};
@@ -2664,8 +2662,8 @@ fn handle_api_request(
     {
         return finish(guarded, graft_monitor::respond_ingest);
     }
-    if ui_eval::token_ingest(path, guarded.request()) {
-        return finish(guarded, ui_eval_ingest);
+    if let Some(handler) = ui_eval::pre_session_handler(path, guarded.request()) {
+        return finish(guarded, handler);
     }
     let dom = shared.cookie_domain.as_deref();
     let access = match access(
@@ -5090,6 +5088,7 @@ fn grading() -> Result<Value, String> {
         );
     }
     payload["ui_eval"] = ui_eval::snapshot_json();
+    payload["ui_telemetry"] = ui_eval::telemetry_summary_json();
     Ok(payload)
 }
 

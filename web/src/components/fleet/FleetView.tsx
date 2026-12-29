@@ -263,6 +263,7 @@ export function FleetView(p: FleetViewProps) {
                 <div className={`flex min-w-0 flex-col [&>*]:flex-1 ${hasActiveAgentsCard ? "lg:col-span-3" : "lg:col-span-4"}`}>
                   <SupervisorCard
                     supervisor={data.supervisor}
+                    bannerShown={urgent && hasPendingAction}
                     onOpenAgent={openAgent}
                     onOpenMaster={onOpenMaster}
                   />

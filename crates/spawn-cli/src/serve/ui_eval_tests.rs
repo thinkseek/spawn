@@ -149,3 +149,43 @@ fn upgrade_framed_ingest_is_refused_before_reading_declared_body() {
     let (status, _) = ingest_request(&mut request).expect_err("oversized ingest refused");
     assert_eq!(status, 413);
 }
+
+#[test]
+fn rum_telemetry_origin_bound_roundtrip_and_l3_thresholds() {
+    let dir = std::env::temp_dir().join(format!("ui-rum-test-{}", std::process::id()));
+    let path = dir.join("telemetry.json");
+    let ok_beacon = br#"{"project":"pa","route":"/","viewport":"mobile","lcp_ms":840,"cls_x1000":12,"inp_ms":48,"font_ms":210,"js_errors":0}"#;
+
+    // Foreign origin rejected.
+    let (status, _) = ingest_beacon_bytes(ok_beacon, "https://evil.example", &path).unwrap_err();
+    assert_eq!(status, 403);
+
+    // Cross-project spoofing rejected.
+    let (status, _) =
+        ingest_beacon_bytes(ok_beacon, "https://graft.chenllm.com", &path).unwrap_err();
+    assert_eq!(status, 403);
+
+    // Oversized payload rejected.
+    let huge = vec![b' '; MAX_BEACON_BYTES + 1];
+    let (status, _) = ingest_beacon_bytes(&huge, "https://pa.chenllm.com", &path).unwrap_err();
+    assert_eq!(status, 413);
+
+    // Valid beacon persists atomically and yields healthy L3 summary.
+    let summary = ingest_beacon_bytes(ok_beacon, "https://pa.chenllm.com", &path).unwrap();
+    assert_eq!(summary.project, "pa");
+    assert_eq!(summary.samples, 1);
+    assert_eq!(summary.p75_lcp_ms, Some(840));
+    assert_eq!(summary.p75_cls, Some(0.012));
+    assert!(summary.l3_telemetry_pass);
+
+    let full = telemetry_summary_json_from(&path);
+    assert_eq!(full["projects"]["pa"]["l3_telemetry_pass"], json!(true));
+    let mode = std::fs::metadata(&path).unwrap().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Degraded sample flips l3_telemetry_pass to false once p75 exceeds threshold.
+    let slow = br#"{"project":"chenllm.com","route":"/linux","viewport":"desktop","lcp_ms":4200,"cls_x1000":250,"inp_ms":350,"font_ms":900,"js_errors":1}"#;
+    let slow_sum = ingest_beacon_bytes(slow, "https://linux.chenllm.com", &path).unwrap();
+    assert!(!slow_sum.l3_telemetry_pass);
+    std::fs::remove_dir_all(&dir).ok();
+}

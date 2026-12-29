@@ -454,6 +454,12 @@ export interface UiEvalProject {
   axes: UiEvalAxes; top_bottleneck: string; next_upgrade: string;
 }
 export interface UiEvalSnapshot { generated_at_ms: number; evaluator_version: string; projects: UiEvalProject[]; }
+export interface UiTelemetryProject {
+  project: string; samples: number; p75_lcp_ms: number | null; p75_cls: number | null;
+  p75_inp_ms: number | null; p75_font_ms: number | null; error_rate: number;
+  last_seen_ms: number; l3_telemetry_pass: boolean;
+}
+export interface UiTelemetrySummary { updated_at_ms: number; projects: Record<string, UiTelemetryProject>; }
 const cap100 = (n: unknown) => Math.max(0, Math.min(100, readNum(n)));
 const cap5 = (n: unknown) => Math.max(0, Math.min(5, readNum(n)));
 const GRADE_IDS = ["L0_Broken", "L1_Functional", "L2_Clear", "L3_Crafted", "L4_Signature"];
@@ -477,6 +483,26 @@ export function normalizeUiEval(value: unknown): UiEvalSnapshot | null {
   return { generated_at_ms: readNum(value.generated_at_ms), evaluator_version: txt(value, "evaluator_version"), projects };
 }
 
+export function normalizeUiTelemetry(value: unknown): UiTelemetrySummary | null {
+  if (!isObject(value) || !isObject(value.projects)) return null;
+  const projects: Record<string, UiTelemetryProject> = {};
+  for (const [k, raw] of Object.entries(value.projects)) {
+    if (!isObject(raw)) continue;
+    projects[k] = {
+      project: optionalText(raw.project) ?? k,
+      samples: readNum(raw.samples),
+      p75_lcp_ms: optNum(raw.p75_lcp_ms),
+      p75_cls: optNum(raw.p75_cls),
+      p75_inp_ms: optNum(raw.p75_inp_ms),
+      p75_font_ms: optNum(raw.p75_font_ms),
+      error_rate: readNum(raw.error_rate),
+      last_seen_ms: readNum(raw.last_seen_ms),
+      l3_telemetry_pass: raw.l3_telemetry_pass === true,
+    };
+  }
+  return { updated_at_ms: readNum(value.updated_at_ms), projects };
+}
+
 export interface GradingCatalog {
   presets: GradingPreset[];
   profiles: string[];
@@ -485,6 +511,7 @@ export interface GradingCatalog {
   resourceRouting?: ResourceRoutingCatalog;
   evaluation?: EvaluationReport;
   uiEval: UiEvalSnapshot | null;
+  uiTelemetry?: UiTelemetrySummary | null;
 }
 
 export function normalizeGrading(raw: unknown): GradingCatalog {
@@ -510,6 +537,7 @@ export function normalizeGrading(raw: unknown): GradingCatalog {
     ...(resourceRouting ? { resourceRouting } : {}),
     ...(evaluation ? { evaluation } : {}),
     uiEval: normalizeUiEval(obj.ui_eval),
+    uiTelemetry: normalizeUiTelemetry(obj.ui_telemetry),
   };
 }
 

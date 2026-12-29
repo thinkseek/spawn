@@ -193,7 +193,7 @@ export function GradingView({
       ) : (
         <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
           <EvaluatorOverview catalog={data} />
-          <UiEvalPanel snapshot={data.uiEval} />
+          <UiEvalPanel snapshot={data.uiEval} telemetry={data.uiTelemetry} />
           {hasSystemFriction(data.systemFriction) && (
             <Card>
               <div className="px-4 py-3">
