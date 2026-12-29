@@ -159,11 +159,21 @@ test("TaskPanel drops late verification responses after switching tasks", async 
   t.after(() => root.unmount());
   const render = (id: number) => root.render(h(TaskPanel, { bar: bar(id), lane, now: 2, guards: null, reduceMotion: true, onClose: () => {}, onZoom: () => {} }));
   render(1); await miniSettle();
+  miniFire(container.find("revise open", (el) => el.tagName === "BUTTON" && el.textContent?.includes("Request changes")), "click");
+  await miniSettle();
+  const reviseInput = container.find("revise input", (el) => el.tagName === "INPUT");
+  reviseInput.value = "Fix A";
+  miniFire(reviseInput, "input", { target: reviseInput });
+  await miniSettle();
   miniFire(container.find("accept button", (el) => el.getAttribute("data-testid") === "task-accept-master"), "click");
   await miniSettle();
   assert.ok(resolveMaster);
   render(2); await miniSettle();
   assert.ok(container.textContent.includes("Task 2"));
+  assert.equal(container.querySelector('[placeholder="Describe what needs to be changed…"]'), null, "revise form resets on task switch");
+  miniFire(container.find("revise open 2", (el) => el.tagName === "BUTTON" && el.textContent?.includes("Request changes")), "click");
+  await miniSettle();
+  assert.equal(container.find("revise input", (el) => el.tagName === "INPUT").value, "", "revise reason resets on task switch");
   const accept2 = container.find("accept button", (el) => el.getAttribute("data-testid") === "task-accept-master");
   assert.equal(accept2.hasAttribute("disabled"), false);
   assert.equal(accept2.textContent?.includes("Sending"), false);
@@ -235,7 +245,13 @@ test("AutomationsView clears stale busy state when switching actions", async (t)
       paid_auth: { kind: "subscription_only" }, outbound_auth: { kind: "draft_only" }, state: { kind: "active" },
       generation: 1, auth_epoch: 1, rounds_completed: 0, spent_usd_micros: 0, next_due_ms: null,
     }],
-    timeline: [],
+    timeline: [{
+      run_id: 10, automation_id: 1, automation_name: "Nightly", mission_id: 7, task_id: null,
+      trigger_kind: "schedule", dedup_key: "slot", slot_label: null, status: "completed",
+      cost_usd_micros: 0, billing: "subscription", deliverable_ref: null,
+      outbound_state: { kind: "sending", idempotency_key: "k", channel: "c", recipient: "r", draft_ref: "d", attempted_at_ms: 5, verify_attempts: 1 },
+      decision_needed: null, started_at_ms: 1, finished_at_ms: 2,
+    }],
     summary: { total_runs: 0, completed_runs: 0, blocked_runs: 0, cancelled_runs: 0, total_cost_usd_micros: 0, paid_cost_usd_micros: 0, deliverables: [], decisions_needed: [{ automation_id: 1, run_id: 9, category: "draft_awaiting_publish", summary: "Draft ready", at_ms: 1 }] },
   };
   let acts = 0;
@@ -268,4 +284,5 @@ test("AutomationsView clears stale busy state when switching actions", async (t)
   assert.equal(approve().textContent?.trim(), "Approve publish");
   assert.equal(approve().hasAttribute("disabled"), false);
   assert.equal(pause().hasAttribute("disabled"), false);
+  assert.ok(container.textContent?.includes("sending"), "persisted sending outbound state renders its own label");
 });

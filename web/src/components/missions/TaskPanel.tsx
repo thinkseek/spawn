@@ -162,6 +162,8 @@ export function TaskPanel(p: {
     verifyIdentityRef.current = taskIdentity;
     verifyEpochRef.current += 1;
     setVerifyState({ kind: "idle" });
+    setReviseOpen(false);
+    setReviseReason("");
   }, [taskIdentity]);
 
   const sendVerification = async (op: "accept" | "revise") => {

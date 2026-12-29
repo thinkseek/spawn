@@ -155,8 +155,8 @@ test("LiveStream ignores stale chunks after stop and resumes fresh from stopped"
   stream.stop();
 });
 
-test("LiveStream stops processing frames when auth epoch changes mid-chunk", async () => {
-  let epoch = 0;
+test("LiveStream stops processing frames when auth epoch changes mid-chunk and cancels the reader", async () => {
+  let epoch = 0, cancels = 0;
   const events: number[] = [], urls: string[] = [];
   const stream = new LiveStream({
     authEpoch: () => epoch, headers: () => ({}), setTimer: () => 0, clearTimer: () => {}, document: null, online: null,
@@ -167,7 +167,7 @@ test("LiveStream stops processing frames when auth epoch changes mid-chunk", asy
       let sent = false;
       return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({
         read: async () => { if (!sent) { sent = true; return { done: false, value: chunk }; } return new Promise<{ done: boolean }>(() => {}); },
-        cancel: async () => {},
+        cancel: async () => { cancels += 1; },
       }) } });
     },
   } as never);
@@ -180,5 +180,6 @@ test("LiveStream stops processing frames when auth epoch changes mid-chunk", asy
   assert.equal(stream.lastEventId, null);
   assert.equal(urls.length, 2);
   assert.equal(urls[1], "/api/stream");
+  assert.ok(cancels >= 1, "auth-epoch advance must cancel the old reader");
   stream.stop();
 });

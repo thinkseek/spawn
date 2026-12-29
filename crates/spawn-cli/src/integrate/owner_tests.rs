@@ -73,6 +73,18 @@ fn owner_graft_push_rolls_back_with_expected_new_lease() {
 }
 
 #[test]
+fn moved_under_landing_names_the_lease_error_only_when_the_lease_failed() {
+    assert_eq!(
+        super::moved_under_landing("/s", "c1", None),
+        "main of /s moved to c1 under the owner's landing"
+    );
+    assert_eq!(
+        super::moved_under_landing("/s", "c1", Some("stale lease".into())),
+        "main of /s moved to c1 under the owner's landing: stale lease"
+    );
+}
+
+#[test]
 fn land_abort_never_rolls_back_graft_after_local_source_main_moved() {
     let schema = spawn_postgres::testing::TestSchema::new("owner_land_abort_moved");
     let store = schema.store();

@@ -208,3 +208,10 @@ test("automations board normalizer drops or defaults malformed items without thr
   assert.deepEqual(board.summary.deliverables[0].outbound_state, { kind: "not_required" });
   assert.deepEqual(board.summary.decisions_needed.map((d) => [d.automation_id, d.run_id]), [[1, 10], [1, null]]);
 });
+
+test("automations board normalizer preserves sending outbound state", () => {
+  const sending = { kind: "sending", idempotency_key: "k", channel: "c", recipient: "r", draft_ref: "d", attempted_at_ms: 7, verify_attempts: 2 };
+  const board = AU.normalizeAutomationsBoard({ timeline: [{ run_id: 12, outbound_state: sending }], summary: {} });
+  assert.equal(board.timeline.length, 1);
+  assert.deepEqual(board.timeline[0].outbound_state, sending);
+});

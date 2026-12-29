@@ -442,11 +442,15 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       return cached as ResourceSnapshot<T>;
     }
     if (this.missingSnapshots.size >= MAX_MISSING_SNAPSHOTS) {
+      let victim: string | undefined;
       for (const key of this.missingSnapshots.keys()) {
-        if (this.listeners.has(key)) continue;
-        this.missingSnapshots.delete(key);
-        break;
+        if (!this.listeners.has(key)) {
+          victim = key;
+          break;
+        }
       }
+      victim ??= this.missingSnapshots.keys().next().value;
+      if (victim !== undefined) this.missingSnapshots.delete(victim);
     }
     const missing: ResourceSnapshot<unknown> = {
       url,

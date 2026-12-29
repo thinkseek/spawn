@@ -1469,11 +1469,8 @@ impl super::Judge {
                 store,
                 ctx,
                 graft_pushed,
-                false,
-                format!(
-                    "main of {source} moved to {now} under the owner's landing: {}",
-                    lease.err().unwrap_or_default()
-                ),
+                moved,
+                moved_under_landing(source, &now, lease.err()),
                 true,
             );
         }
@@ -1534,6 +1531,11 @@ fn refuse_owner(store: &PostgresStore, request: &Request, reason: String, extra:
         Ok(_) => Judged::Refused(reason),
         Err(error) => Judged::NoVerdict(format!("record its refusal ({reason}): {error}")),
     }
+}
+
+fn moved_under_landing(source: &str, now: &str, lease_err: Option<String>) -> String {
+    let lease = lease_err.map_or_else(String::new, |err| format!(": {err}"));
+    format!("main of {source} moved to {now} under the owner's landing{lease}")
 }
 
 fn land_abort(

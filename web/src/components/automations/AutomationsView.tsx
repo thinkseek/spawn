@@ -61,6 +61,7 @@ const OUTBOUND_LABEL: Record<OutboundState["kind"], [string, string]> = {
   not_required: ["无需外发", "no outbound"],
   draft_ready: ["草稿就绪", "draft ready"],
   pending_publish: ["待发布", "pending publish"],
+  sending: ["发送中", "sending"],
   outcome_unknown: ["结果待确认", "outcome unknown"],
   verified_published: ["已验证发布", "published"],
   publish_blocked: ["发布受阻", "publish blocked"],

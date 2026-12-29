@@ -558,6 +558,7 @@ impl PostgresStore {
             return Ok(false);
         }
         cancel_inflight_runs(&mut tx, automation_id, &safe_reason, now_ms, landing_free)?;
+        refresh_automation_spend(&mut tx, automation_id)?;
         tx.commit().map_err(|e| backend(&e))?;
         Ok(true)
     }

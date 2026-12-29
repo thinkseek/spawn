@@ -116,6 +116,7 @@ test("useDeliverableMedia reloads after auth epoch advance and ignores stale res
     if (!url.includes("/api/deliverables")) return Response.json({});
     calls += 1;
     if (calls === 1) return new Promise<Response>((resolve) => { releaseStale = resolve; });
+    if (calls === 3) return new Promise<Response>(() => {});
     return Response.json({ items: [{ sha256: "d".repeat(64), mission_id: 7, task_id: null, kind: "screenshot", title: "Fresh Shot", caption: "", rel_path: "x.png", mime: "image/png", size_bytes: 1, created_at_ms: 0, url: "/api/deliverables/media/" + "d".repeat(64) }] });
   });
   const Probe = () => {
@@ -138,4 +139,43 @@ test("useDeliverableMedia reloads after auth epoch advance and ignores stale res
   await miniSettle();
   assert.ok(container.textContent.includes("Fresh Shot"));
   assert.equal(container.textContent.includes("Stale Shot"), false);
+  api.setServeToken("spw_test_deliverable_2");
+  await miniSettle();
+  assert.equal(calls, 3);
+  assert.equal(container.textContent.includes("Fresh Shot"), false, "auth epoch advance clears stale items immediately");
+});
+
+test("DeliverableShowcase clears stale media and lightbox on scope change", async (t) => {
+  const { installMiniDom, MiniElement, miniFire, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  for (const name of ["HTMLElement", "Element", "Node"]) Object.defineProperty(globalThis, name, { value: MiniElement, configurable: true, writable: true });
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {} });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  const [{ createElement: h }, { createRoot }, { DeliverableShowcase, useDeliverableMedia }] = await Promise.all([
+    import("react"), import("react-dom/client"), import("../src/components/missions/DeliverableShowcase.tsx"),
+  ]);
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (!url.includes("/api/deliverables")) return Response.json({});
+    if (url.includes("mission=7")) return Response.json({ items: [{ sha256: "f".repeat(64), mission_id: 7, task_id: null, kind: "screenshot", title: "Old Shot", caption: "", rel_path: "x.png", mime: "image/png", size_bytes: 1, created_at_ms: 0, url: "/api/deliverables/media/" + "f".repeat(64) }] });
+    return new Promise<Response>(() => {});
+  });
+  const Probe = ({ mission }: { mission: number }) => {
+    const media = useDeliverableMedia(mission, null);
+    const m = { id: mission, text: "M", state: "active", tasks: [] } as unknown as Mission;
+    return h(DeliverableShowcase, { mission: m, deliverables: [], media });
+  };
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => root.unmount());
+  root.render(h(Probe, { mission: 7 }));
+  await miniSettle();
+  assert.ok(container.textContent.includes("Old Shot"));
+  miniFire(container.find("thumbnail button", (el) => el.tagName === "BUTTON" && el.querySelector("img") !== null), "click");
+  await miniSettle();
+  assert.ok(container.querySelector('[role="dialog"]'));
+  root.render(h(Probe, { mission: 8 }));
+  await miniSettle();
+  assert.equal(container.textContent.includes("Old Shot"), false);
+  assert.equal(container.querySelector('[role="dialog"]'), null, "lightbox closes when media no longer contains active sha256");
 });

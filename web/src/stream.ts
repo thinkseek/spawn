@@ -894,6 +894,7 @@ export class LiveStream {
     }
     if (this.paused) return;
     if (this.authEpochValue() !== epoch) {
+      controller.abort();
       this.cursor = null;
       this.current = { ...this.current, last_event_id: null };
       this.reconnectNow = true;
@@ -915,15 +916,25 @@ export class LiveStream {
     const parser = new SseParser();
     const decoder = new TextDecoder();
     const stale = () => controller.signal.aborted || this.stopped || this.authEpochValue() !== epoch;
+    const abandon = () => {
+      void reader.cancel().catch(() => undefined);
+      controller.abort();
+    };
     controller.signal.addEventListener("abort", () => void reader.cancel().catch(() => undefined));
     for (;;) {
       const { done, value } = await reader.read();
-      if (stale()) return QUIET_FAILURE;
+      if (stale()) {
+        abandon();
+        return QUIET_FAILURE;
+      }
       if (done) return "the stream ended";
       this.lastByteAt = this.deps.now();
       this.chunksRead += 1;
       for (const frame of parser.feed(decoder.decode(value, { stream: true }))) {
-        if (stale()) return QUIET_FAILURE;
+        if (stale()) {
+          abandon();
+          return QUIET_FAILURE;
+        }
         if (frame.retry !== null) this.retryFloor = frame.retry;
         const { signal, cursor } = frameSignal(frame, this.cursor);
         this.cursor = cursor;

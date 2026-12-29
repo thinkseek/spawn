@@ -110,7 +110,7 @@ fn model_family_base(tok: &str) -> Option<&'static str> {
 }
 pub(super) fn model_family(raw: &str) -> String {
     fn tokens(part: &str) -> impl Iterator<Item = &str> {
-        part.split(|ch: char| matches!(ch, '-' | '_' | '.' | ':' | '/') || ch.is_whitespace())
+        part.split(|ch: char| !ch.is_ascii_alphanumeric())
             .filter(|tok| !tok.is_empty())
     }
     let canonical = canonical_principal(raw);

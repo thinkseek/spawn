@@ -629,6 +629,14 @@ fn outbound_fresh_sending_claim_rejects_concurrent_reclaim() {
         .find(|run| run.id == claimed_run.id)
         .unwrap();
     assert_eq!(unchanged.outbound_state, sending);
+    store
+        .human_automation("pause", &json!({ "id": auto.id, "reason": "hold" }))
+        .unwrap();
+    assert!(
+        step_outbound_delivery(&store, &auto, &claimed_run, &mut concurrent, claimed_at + 1,)
+            .is_err()
+    );
+    assert_eq!(concurrent.sends, 0);
 }
 
 #[test]
