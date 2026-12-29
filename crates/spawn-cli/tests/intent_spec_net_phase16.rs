@@ -3,7 +3,7 @@
 //! backup-r2-curl-utf8-shard-and-sync-dir-durability, and
 //! fleet-rollout-loopback-https-and-sync-node-redaction.
 //!
-//! Verifies all 61 workspace `.intent` specifications through the real
+//! Verifies all 64 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test oracle, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -63,7 +63,7 @@ fn stream_sha256(
     Ok((hex(&hasher.finalize()), total))
 }
 
-const ALL_SPECS: [&str; 61] = [
+const ALL_SPECS: [&str; 64] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -125,6 +125,9 @@ const ALL_SPECS: [&str; 61] = [
     "spec/intent/serve-attach-tokenless-owner-uid-guard.intent",
     "spec/intent/serve-answers-canonical-query-key-and-slot-cap.intent",
     "spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent",
+    "spec/intent/serve-multi-operator-control-lease-and-takeover.intent",
+    "spec/intent/postgres-hotpath-lock-order-and-cost-price-atomic.intent",
+    "spec/intent/scorecard-friction-parity-and-ui-eval-dom-vetos.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -429,7 +432,7 @@ fn phase16_all_49_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 61);
+    assert_eq!(ALL_SPECS.len(), 64);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

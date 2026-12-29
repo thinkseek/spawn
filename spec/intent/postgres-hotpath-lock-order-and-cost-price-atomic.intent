@@ -1,0 +1,23 @@
+# Spec 63: Postgres hot-path advisory lock order, concurrent control_record_task index, atomic cost_price grading, and recovery_spec handoff snapshot guard
+# Anchors PR #1261 (canonical L3/remote-job lock order, concurrent
+# control_record_task index, gate infra helper, hot-path index plans) and
+# PR #1267 (cost_price grading pre-validation, retry, compensation, and
+# recovery_spec.handoff snapshot guard).
+
+node postgres-hotpath-lock-order-and-cost-price-atomic
+  must_hold: schema canonicalizes L3 and remote-job lock order by ordering spawn_claim_core candidates by hashtext session_id then taking L3 1399957401 per distinct session taking shared TOPO 1399957405 on steady-state claim and taking session_control only for delegate runtime while nodes builds spawn_events_control_record_task concurrently
+  must_hold: model_prices cost_price prevalidates the masked grading record in a rolled-back transaction before committing the price then retries serialization failures and compensates by restoring the prior price or deleting the new row when grading fails
+  must_hold: checkpoints validates handoff snapshot digests for both top-level handoff and nested recovery_spec.handoff progress.snapshot_digest rejecting a mismatch with SQLSTATE 22023 before any branch event or recovery successor write
+  must_hold: fleet alerts grading nodes and hotpath_perf pin lateral top-1 gate fault queries shared spawn_is_gate_infra_reason reader search_path database_size log_bytes index plans for control_record_task gate node finished commands and unpriced backfill
+  must_not: Skew L3 hashing by unordered claim candidates take exclusive session_control in non-delegate runtime or beat block steady-state beat or claim on shared TOPO or build control_record_task non-concurrently
+  must_not: Commit a price without pre-validating grading swallow serialization retries skip compensation leaving stale price rows or skip recovery_spec.handoff snapshot validation allowing stale or corrupt handoff writes
+  positive p_pg_hotpath_source oracle=test:postgres_hotpath_source_contract: Source contract pins canonical lock order concurrent control_record_task index atomic cost_price retry compensation recovery_spec guard and hot query plans
+  positive p_pg_hotpath_behavior oracle=test:postgres_hotpath_behavior_oracle: Behavior oracle verifies lock ordering markers cost_price compensation paths recovery_spec SQL guard conditions and hotpath test anchors
+  positive p_pg_hotpath_lock_unit oracle=test:steady_state_claim_runtime_and_beat_do_not_block_on_contended_locks: Production PG test pins steady-state claim under shared TOPO lock and runtime beat under held session_control L3
+  positive p_pg_hotpath_plan_unit oracle=test:hot_query_index_plans_database_size_and_backfill_skip_priced: Production PG test pins hot query index plans database_size log_bytes and unpriced backfill skip
+  positive p_pg_gate_helper_unit oracle=test:gate_infra_reason_helper_handles_nulls_whitespace_and_reader_search_path: Production PG test pins spawn_is_gate_infra_reason null whitespace prefixes and empty search_path
+  positive p_pg_cost_unit oracle=test:failed_grading_restores_prior_price_and_removes_new_price: Production PG test pins prior price restoration new row removal and retry on serialization failure
+  positive p_pg_handoff_unit oracle=test:mismatched_recovery_spec_handoff_snapshot_is_rejected_at_write_time: Production PG test pins recovery_spec.handoff snapshot mismatch rejection before events or successors
+  positive p_behavioral_oracle oracle=test:phase21_intent_spec_net_contract_oracle: Phase-21 contract oracle keeps multi-operator lease postgres hotpath atomic cost_price and scorecard friction ui-eval invariants
+  counterexample c_pg_lock_bypass oracle=test:postgres_hotpath_refusal_contract: Unordered L3 hashing non-concurrent control_record_task missing shared TOPO fast path or contended non-delegate runtime must never pass
+  counterexample c_pg_atomicity_bypass oracle=test:postgres_hotpath_refusal_contract: Unvalidated price commit unretried serialization failure missing compensation or nested recovery_spec.handoff snapshot bypass must never pass

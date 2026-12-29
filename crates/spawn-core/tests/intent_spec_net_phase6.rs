@@ -2,7 +2,7 @@
 //! bridge-cursor-and-scoped-memory, host-cas-merkle-depth-and-gc-isolation,
 //! and cli-mission-push-and-scratch-fencing.
 //!
-//! Verifies all 61 workspace `.intent` specifications through the real
+//! Verifies all 64 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 61] = [
+const ALL_SPECS: [(&str, &str); 64] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -308,6 +308,20 @@ const ALL_SPECS: [(&str, &str); 61] = [
         include_str!(
             "../../../spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent"
         ),
+    ),
+    (
+        "spec/intent/serve-multi-operator-control-lease-and-takeover.intent",
+        include_str!("../../../spec/intent/serve-multi-operator-control-lease-and-takeover.intent"),
+    ),
+    (
+        "spec/intent/postgres-hotpath-lock-order-and-cost-price-atomic.intent",
+        include_str!(
+            "../../../spec/intent/postgres-hotpath-lock-order-and-cost-price-atomic.intent"
+        ),
+    ),
+    (
+        "spec/intent/scorecard-friction-parity-and-ui-eval-dom-vetos.intent",
+        include_str!("../../../spec/intent/scorecard-friction-parity-and-ui-eval-dom-vetos.intent"),
     ),
 ];
 
@@ -667,7 +681,7 @@ fn phase6_all_19_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 61);
+    assert_eq!(ALL_SPECS.len(), 64);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

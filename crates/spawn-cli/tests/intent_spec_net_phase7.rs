@@ -2,7 +2,7 @@
 //! web-security-and-pty-bounds, cli-credential-and-verify-isolation, and
 //! core-toml-producer-model-glob-and-lock-order.
 //!
-//! Verifies all 61 workspace `.intent` specifications through the real
+//! Verifies all 64 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -25,7 +25,7 @@ struct SpecSource {
 }
 
 #[rustfmt::skip]
-const ALL_SPECS: [(&str, &str); 61] = [
+const ALL_SPECS: [(&str, &str); 64] = [
     ("spec/intent/delivery-conservation.intent", include_str!("../../../spec/intent/delivery-conservation.intent")),
     ("spec/intent/task-lifecycle.intent", include_str!("../../../spec/intent/task-lifecycle.intent")),
     ("spec/intent/quota-routing.intent", include_str!("../../../spec/intent/quota-routing.intent")),
@@ -86,6 +86,9 @@ const ALL_SPECS: [(&str, &str); 61] = [
     ("spec/intent/serve-attach-tokenless-owner-uid-guard.intent", include_str!("../../../spec/intent/serve-attach-tokenless-owner-uid-guard.intent")),
     ("spec/intent/serve-answers-canonical-query-key-and-slot-cap.intent", include_str!("../../../spec/intent/serve-answers-canonical-query-key-and-slot-cap.intent")),
     ("spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent", include_str!("../../../spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent")),
+    ("spec/intent/serve-multi-operator-control-lease-and-takeover.intent", include_str!("../../../spec/intent/serve-multi-operator-control-lease-and-takeover.intent")),
+    ("spec/intent/postgres-hotpath-lock-order-and-cost-price-atomic.intent", include_str!("../../../spec/intent/postgres-hotpath-lock-order-and-cost-price-atomic.intent")),
+    ("spec/intent/scorecard-friction-parity-and-ui-eval-dom-vetos.intent", include_str!("../../../spec/intent/scorecard-friction-parity-and-ui-eval-dom-vetos.intent")),
 ];
 
 const NEW_SPECS: [SpecSource; 3] = [
@@ -686,7 +689,7 @@ fn phase7_all_22_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 61);
+    assert_eq!(ALL_SPECS.len(), 64);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

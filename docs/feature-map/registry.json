@@ -5755,7 +5755,11 @@
         "crates/spawn-cli/tests/intent_spec_net_phase20.rs",
         "spec/intent/serve-attach-tokenless-owner-uid-guard.intent",
         "spec/intent/serve-answers-canonical-query-key-and-slot-cap.intent",
-        "spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent"
+        "spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent",
+        "crates/spawn-cli/tests/intent_spec_net_phase21.rs",
+        "spec/intent/serve-multi-operator-control-lease-and-takeover.intent",
+        "spec/intent/postgres-hotpath-lock-order-and-cost-price-atomic.intent",
+        "spec/intent/scorecard-friction-parity-and-ui-eval-dom-vetos.intent"
       ],
       "relations": [
         {

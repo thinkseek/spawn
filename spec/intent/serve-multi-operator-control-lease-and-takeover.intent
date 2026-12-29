@@ -1,0 +1,22 @@
+# Spec 62: Serve multi-operator presence, single-holder control lease, 409 conflicts, and takeover
+# Anchors PR #1259: agent_lease.rs enforces read-only 403 on mutating lease
+# actions while allowing Heartbeat, returns 409 lease_held when another live
+# holder owns control, transfers control atomically on Takeover with sanitized
+# reason, and bounds tracked agents/viewers under TTL pruning.
+
+node serve-multi-operator-control-lease-and-takeover
+  must_hold: agent_lease apply_at rejects every non-Heartbeat action from a principal that cannot mutate with 403 READONLY_MUTATION_ERROR while Heartbeat records viewer presence without acquiring a lease
+  must_hold: agent_lease Acquire Renew Release return 409 code lease_held with holder and control_lease when a different live holder owns the lease while Takeover transfers the holder atomically with clean_reason trimmed to 120 chars with control chars replaced by spaces
+  must_hold: agent_lease bounds the map to MAX_TRACKED_AGENTS 512 and per-agent viewers to MAX_VIEWERS_PER_AGENT 32 by pruning expired entries then evicting oldest and expires leases after LEASE_TTL 1 min and presence after PRESENCE_TTL 45s
+  must_hold: serve guards POST lease routes with a readonly pre-gate exception and respond_agent_lease authorize_mutation_request plus action lease_guard while ipc routes reject Lease with 405 and web renders lease badges takeover release and state_conflict lease sync
+  must_not: Allow read-only viewers to Acquire Renew Release or Takeover block Heartbeat from read-only viewers or let another operator acquire renew or release a lease held by a different live holder without takeover
+  must_not: Transfer control on takeover without sanitizing the reason to 120 chars without control characters skip TTL or presence expiry pruning exceed 512 agents or 32 viewers or let IPC routes serve control leases
+  positive p_lease_source oracle=test:serve_lease_source_contract: Source contract pins readonly 403 lease_held 409 sanitized takeover caps TTLs serve routes IPC 405 and web lease controls
+  positive p_lease_behavior oracle=test:serve_lease_behavior_oracle: Behavior oracle runs the real AgentLeaseStore for readonly 403 lease_held 409 atomic takeover reason sanitization caps and TTL expiry
+  positive p_lease_rust_unit oracle=test:cross_operator_conflict_returns_409_and_takeover_transfers_atomically: Production unit test pins 409 lease_held takeover transfer sanitized reason and release transfer
+  positive p_lease_viewer_unit oracle=test:viewer_can_heartbeat_and_observe_but_is_refused_control_mutations: Production unit test pins read-only Heartbeat observation and 403 on Acquire Renew Release Takeover
+  positive p_lease_cap_unit oracle=test:capacity_bounds_prune_oldest_agents_and_viewers: Production unit test pins 32 viewer and 512 agent eviction bounds
+  positive p_lease_http_unit oracle=test:parse_agent_lease_route_and_http_roundtrip: Production HTTP roundtrip test pins lease route viewer 403 action 409 code lease_held takeover and GET view
+  positive p_behavioral_oracle oracle=test:phase21_intent_spec_net_contract_oracle: Phase-21 contract oracle keeps multi-operator lease postgres hotpath atomic cost_price and scorecard friction ui-eval invariants
+  counterexample c_lease_readonly_bypass oracle=test:serve_lease_refusal_contract: Read-only mutation acceptance missing 403 or blocked Heartbeat or missing 409 lease_held boundary must never pass
+  counterexample c_lease_takeover_bypass oracle=test:serve_lease_refusal_contract: Unsanitized takeover reason missing TTL expiry unbounded agent or viewer maps or IPC lease serving must never pass
