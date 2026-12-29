@@ -1034,3 +1034,127 @@ fn cost_archive_lookup_uses_agent_exec_started_index_and_drops_dead_indexes() {
         "expected spawn_events_agent_exec_started in earliest plan: {earliest_plan}"
     );
 }
+
+fn model_prices_grade_failure_trigger(schema: &str, condition: &str, sqlstate: &str) {
+    let mut client = admin(schema);
+    client
+        .batch_execute(&format!(
+            "create sequence {schema}.cost_price_grading_seq;
+             create function {schema}.cost_price_grading_fail() returns trigger
+             language plpgsql as $$
+             begin
+                 if nextval('{schema}.cost_price_grading_seq') {condition} then
+                     raise exception 'simulated grading rejection' using errcode = '{sqlstate}';
+                 end if;
+                 return new;
+             end $$;
+             create trigger cost_price_grading_fail before insert on {schema}.grading_presets
+                 for each row execute function {schema}.cost_price_grading_fail();"
+        ))
+        .unwrap();
+}
+
+fn model_price_row(client: &mut Client, model: &str) -> Option<(Value, String, i64)> {
+    client
+        .query_opt(
+            "select rates, source, updated_at_ms from spawn_model_prices where model = $1",
+            &[&model],
+        )
+        .unwrap()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+}
+
+fn model_price_registered(preset_id: &str, model: &str) -> Value {
+    json!({
+        "type": "preset.registered", "preset_id": preset_id, "engine_label": "claude",
+        "model_label": model, "model_profile": "default", "cost_rank": 1,
+    })
+}
+
+#[test]
+fn failed_grading_restores_prior_price_and_removes_new_price() {
+    let (store, schema) = store("model_prices_atomicity");
+    let mut client = admin(&schema);
+    let old_rates = json!({"input": 3.0, "output": 15.0, "cache_write": 3.75, "cache_read": 0.3});
+    client
+        .execute(
+            "insert into spawn_model_prices (model, rates, source, updated_at_ms)
+             values ('model-x', $1, 'builtin', 111)",
+            &[&old_rates],
+        )
+        .unwrap();
+    model_prices_grade_failure_trigger(&schema, "% 2 = 0", "22023");
+
+    let record = model_price_registered("atomic-existing", "model-x");
+    let err = store
+        .cost_price(
+            &json!({}),
+            "model-x",
+            &ModelPrice::Rates([9.0, 18.0, 4.0, 1.0]),
+            Some(&record),
+        )
+        .expect_err("grading rejection must fail");
+    assert!(
+        err.to_string().contains("simulated grading rejection"),
+        "{err}"
+    );
+    assert_eq!(
+        model_price_row(&mut client, "model-x"),
+        Some((old_rates, "builtin".to_string(), 111)),
+        "the prior price row must be restored"
+    );
+    let events: i64 = client
+        .query_one(
+            "select count(*) from spawn_events where event_name = 'grading.recorded'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(events, 0, "rolled-back grading must leave no event");
+
+    let fresh = model_price_registered("atomic-new", "new-model");
+    store
+        .cost_price(
+            &json!({}),
+            "new-model",
+            &ModelPrice::Rates([7.0, 14.0, 3.0, 0.5]),
+            Some(&fresh),
+        )
+        .expect_err("grading rejection must fail for a new model too");
+    assert_eq!(
+        model_price_row(&mut client, "new-model"),
+        None,
+        "a new price row must be removed on grading failure"
+    );
+}
+
+#[test]
+fn serialization_failure_recording_grading_retries_cleanly() {
+    let (store, schema) = store("model_prices_retry");
+    let mut client = admin(&schema);
+    model_prices_grade_failure_trigger(&schema, "= 2", "40001");
+    let record = model_price_registered("retry-preset", "retry-model");
+    let rates = json!({"input": 4.0, "output": 16.0, "cache_write": 4.0, "cache_read": 0.4});
+    let prices = json!({"retry-model": rates.clone()});
+    let (event, count) = store
+        .cost_price(
+            &prices,
+            "retry-model",
+            &ModelPrice::Rates([4.0, 16.0, 4.0, 0.4]),
+            Some(&record),
+        )
+        .expect("serialization failure must be retried");
+    assert!(event.unwrap() > 0);
+    assert_eq!(count, 0);
+    let stored = model_price_row(&mut client, "retry-model").unwrap();
+    assert_eq!((stored.0, stored.1.as_str()), (rates, "registered"));
+    assert!(stored.2 > 0);
+    let presets: i64 = client
+        .query_one(
+            "select count(*) from grading_presets where preset_id = 'retry-preset'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(presets, 1);
+}
