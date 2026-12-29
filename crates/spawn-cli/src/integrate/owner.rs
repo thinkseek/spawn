@@ -1459,15 +1459,17 @@ impl super::Judge {
             }
         };
         let lease = push_lease(&mirror_path, source, ctx.branch, ctx.main, ctx.candidate);
+        let moved = lease.is_ok();
         let now = match source_head(source) {
             Ok((_, now)) => now,
-            Err(error) => return land_abort(store, ctx, graft_pushed, error, false),
+            Err(error) => return land_abort(store, ctx, graft_pushed, moved, error, false),
         };
         if now != ctx.candidate {
             return land_abort(
                 store,
                 ctx,
                 graft_pushed,
+                false,
                 format!(
                     "main of {source} moved to {now} under the owner's landing: {}",
                     lease.err().unwrap_or_default()
@@ -1483,6 +1485,7 @@ impl super::Judge {
                 store,
                 ctx,
                 graft_pushed,
+                true,
                 format!("update the mirror's main to {}: {error}", ctx.candidate),
                 false,
             );
@@ -1492,6 +1495,7 @@ impl super::Judge {
                 store,
                 ctx,
                 graft_pushed,
+                true,
                 format!("record the move: {error}"),
                 true,
             );
@@ -1536,6 +1540,7 @@ fn land_abort(
     store: &PostgresStore,
     ctx: &OwnerCandidate<'_>,
     graft_pushed: bool,
+    local_moved: bool,
     error: String,
     again: bool,
 ) -> Judged {
@@ -1546,7 +1551,7 @@ fn land_abort(
             Judged::NoVerdict(why)
         }
     };
-    if !graft_pushed {
+    if !graft_pushed || local_moved {
         return verdict(error);
     }
     match super::upstream::rollback_owner_to_graft(

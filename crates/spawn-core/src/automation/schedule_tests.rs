@@ -199,6 +199,34 @@ fn outbound_retry_limit_requires_decision_after_preserved_attempts() {
             Some(&OutboundVerifyOutcome::ConfirmedNotDelivered {}),
             0,
         ),
+        OutboundDecision::SendInFlight { .. }
+    ));
+    assert!(matches!(
+        decide_outbound_step(
+            &auth,
+            &target,
+            &sending,
+            Some(&OutboundVerifyOutcome::ConfirmedNotDelivered {}),
+            OUTBOUND_SEND_LEASE_MS,
+        ),
         OutboundDecision::SendAuthorized { .. }
+    ));
+    let exhausted = OutboundState::Sending {
+        idempotency_key: "k".into(),
+        channel: "sandbox_sink".into(),
+        recipient: "a@example.invalid".into(),
+        draft_ref: "d".into(),
+        attempted_at_ms: 0,
+        verify_attempts: MAX_OUTBOUND_ATTEMPTS - 1,
+    };
+    assert!(matches!(
+        decide_outbound_step(
+            &auth,
+            &target,
+            &exhausted,
+            Some(&OutboundVerifyOutcome::ConfirmedNotDelivered {}),
+            OUTBOUND_SEND_LEASE_MS,
+        ),
+        OutboundDecision::NeedsDecision { .. }
     ));
 }
