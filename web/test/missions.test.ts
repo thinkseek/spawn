@@ -164,7 +164,108 @@ test("TaskPanel drops late verification responses after switching tasks", async 
   assert.ok(resolveMaster);
   render(2); await miniSettle();
   assert.ok(container.textContent.includes("Task 2"));
+  const accept2 = container.find("accept button", (el) => el.getAttribute("data-testid") === "task-accept-master");
+  assert.equal(accept2.hasAttribute("disabled"), false);
+  assert.equal(accept2.textContent?.includes("Sending"), false);
   resolveMaster!(Response.json({ command_id: 5 }, { status: 202 }));
   await miniSettle();
   assert.equal(container.textContent.includes("Sent acceptance decision to Master."), false);
+});
+
+
+test("TaskCheckpoints resets pending action feedback when taskId changes", async (t) => {
+  const { installMiniDom, MiniElement, miniFire, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  for (const name of ["HTMLElement", "Element", "Node"]) Object.defineProperty(globalThis, name, { value: MiniElement, configurable: true, writable: true });
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {} });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  if (typeof globalThis.ResizeObserver === "undefined") Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+  const [{ createElement: h }, { createRoot }, { TaskCheckpoints }, { ensureAppStoreBridge }, { setLocale }] = await Promise.all([
+    import("react"), import("react-dom/client"), import("../src/components/missions/TaskCheckpoints.tsx"), import("../src/appStore.ts"), import("../src/i18n.ts"),
+  ]);
+  ensureAppStoreBridge();
+  setLocale("en");
+  const view = (taskId: number) => ({
+    task_id: taskId, mission_id: 7, task_state: "reported", active_job: null,
+    sync: { last_sync_at_ms: 1, checkpoint_count: 1, unsynced_risk: "none", unsynced_reason: "", sync_age_ms: 1, recoverable_scope: { kind: "none" }, confirmed_only_guarantee: true },
+    checkpoints: [{ job_id: "job-1", lease_epoch: 1, turn_seq: 1, node_id: "n1", snapshot_digest: `sha256:${"a".repeat(64)}`, tree_digest: `sha256:${"b".repeat(64)}`, reason: "turn_end", summary: null, delta_bytes: null, recorded_at_ms: 1700000000000, snapshot_live: true }],
+  });
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/checkpoints/action")) return new Promise<Response>(() => {});
+    if (url.includes("/api/tasks/2/checkpoints")) return Response.json(view(2));
+    if (url.includes("/api/tasks/1/checkpoints")) return Response.json(view(1));
+    return Response.json({});
+  });
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => root.unmount());
+  root.render(h(TaskCheckpoints, { taskId: 1, settled: false }));
+  await miniSettle(); await miniSettle();
+  const forkButton = () => container.find("fork button", (el) => el.tagName === "BUTTON" && el.textContent?.trim() === "Fork");
+  miniFire(forkButton(), "click");
+  await miniSettle();
+  assert.equal(forkButton().hasAttribute("disabled"), true);
+  root.render(h(TaskCheckpoints, { taskId: 2, settled: false }));
+  await miniSettle(); await miniSettle();
+  assert.ok(container.textContent?.includes("job") || container.textContent?.includes("Fork"));
+  const fork2 = forkButton();
+  assert.equal(fork2.hasAttribute("disabled"), false);
+  assert.equal(fork2.getAttribute("data-loading"), null);
+});
+
+
+test("AutomationsView clears stale busy state when switching actions", async (t) => {
+  const { installMiniDom, MiniElement, miniFire, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  for (const name of ["HTMLElement", "Element", "Node"]) Object.defineProperty(globalThis, name, { value: MiniElement, configurable: true, writable: true });
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {} });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  if (typeof globalThis.ResizeObserver === "undefined") Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+  const [{ createElement: h }, { createRoot }, { AutomationsView }, { ensureAppStoreBridge }, { setLocale }] = await Promise.all([
+    import("react"), import("react-dom/client"), import("../src/components/automations/AutomationsView.tsx"), import("../src/appStore.ts"), import("../src/i18n.ts"),
+  ]);
+  ensureAppStoreBridge();
+  setLocale("en");
+  const board = {
+    automations: [{
+      id: 1, mission_id: 7, project_boundary: "m", name: "Nightly", brief: "b",
+      trigger_spec: { kind: "schedule", cron: "0 * * * *", timezone: "UTC", misfire: { kind: "skip" } },
+      timezone: "UTC", misfire_policy: { kind: "skip" }, delivery_target: { kind: "mission_report", location: "r" },
+      paid_auth: { kind: "subscription_only" }, outbound_auth: { kind: "draft_only" }, state: { kind: "active" },
+      generation: 1, auth_epoch: 1, rounds_completed: 0, spent_usd_micros: 0, next_due_ms: null,
+    }],
+    timeline: [],
+    summary: { total_runs: 0, completed_runs: 0, blocked_runs: 0, cancelled_runs: 0, total_cost_usd_micros: 0, paid_cost_usd_micros: 0, deliverables: [], decisions_needed: [{ automation_id: 1, run_id: 9, category: "draft_awaiting_publish", summary: "Draft ready", at_ms: 1 }] },
+  };
+  let acts = 0;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/automations/act")) {
+      acts += 1;
+      if (acts === 1) return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
+      });
+      return Response.json({ ok: true });
+    }
+    if (url.includes("/api/automations")) return Response.json(board);
+    if (url.includes("/api/home")) return Response.json({});
+    return Response.json({});
+  });
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => root.unmount());
+  root.render(h(AutomationsView, { canMutate: true }));
+  await miniSettle(); await miniSettle();
+  const approve = () => container.find("approve button", (el) => el.getAttribute("data-testid") === "approve-publish-9");
+  const pause = () => container.find("pause button", (el) => el.tagName === "BUTTON" && el.textContent?.trim() === "Pause");
+  miniFire(approve(), "click");
+  await miniSettle();
+  assert.equal(approve().textContent?.trim(), "Approving…");
+  miniFire(pause(), "click");
+  await miniSettle(); await miniSettle(); await miniSettle();
+  assert.equal(acts, 2);
+  assert.equal(approve().textContent?.trim(), "Approve publish");
+  assert.equal(approve().hasAttribute("disabled"), false);
+  assert.equal(pause().hasAttribute("disabled"), false);
 });

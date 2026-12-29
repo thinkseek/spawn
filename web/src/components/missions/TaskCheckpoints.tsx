@@ -57,6 +57,13 @@ export function TaskCheckpoints(p: {
   taskIdRef.current = taskId;
   const actionEpochRef = useRef(0);
   useEffect(() => () => { actionEpochRef.current += 1; }, []);
+  const feedbackTaskRef = useRef(taskId);
+  useEffect(() => {
+    if (feedbackTaskRef.current === taskId) return;
+    feedbackTaskRef.current = taskId;
+    actionEpochRef.current += 1;
+    setFeedback({ state: "idle" });
+  }, [taskId]);
   const sync = data?.sync ?? p.initialSync ?? null;
   const checkpoints = data?.checkpoints ?? [];
   if (

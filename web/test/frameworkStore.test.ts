@@ -22,3 +22,34 @@ test("ResourceStore bounds missing snapshots and clears them on reset and dispos
   store.dispose();
   assert.notEqual(store.getSnapshot("/api/after-dispose"), beforeDispose, "dispose clears missing snapshots");
 });
+
+
+test("ResourceStore keeps listener-backed missing snapshots stable and notifies on reset/dispose", () => {
+  const store = new ResourceStore();
+  let resetCalls = 0;
+  const unsub = store.subscribe(() => { resetCalls += 1; }, "/api/live-missing");
+  const live = store.getSnapshot("/api/live-missing");
+  for (let i = 0; i < MAX_MISSING_SNAPSHOTS; i += 1) store.getSnapshot(`/api/fill-${i}`);
+  assert.equal(store.getSnapshot("/api/live-missing"), live, "active listener snapshot survives eviction pressure");
+  store.resetData();
+  assert.equal(resetCalls, 1, "resetData notifies missing-url subscribers");
+  assert.notEqual(store.getSnapshot("/api/live-missing"), live);
+  unsub();
+  let disposeCalls = 0;
+  const unsubDispose = store.subscribe(() => { disposeCalls += 1; }, "/api/dispose-missing");
+  const beforeDispose = store.getSnapshot("/api/dispose-missing");
+  store.dispose();
+  assert.equal(disposeCalls, 1, "dispose notifies missing-url subscribers");
+  assert.notEqual(store.getSnapshot("/api/dispose-missing"), beforeDispose);
+  unsubDispose();
+});
+
+test("ResourceStore refreshes missing snapshot LRU recency on read", () => {
+  const store = new ResourceStore();
+  const hot = store.getSnapshot("/api/hot");
+  for (let i = 0; i < MAX_MISSING_SNAPSHOTS - 1; i += 1) store.getSnapshot(`/api/warm-${i}`);
+  assert.equal(store.getSnapshot("/api/hot"), hot);
+  store.getSnapshot("/api/overflow");
+  assert.equal(store.getSnapshot("/api/hot"), hot, "recently read missing snapshot is not evicted");
+  store.dispose();
+});

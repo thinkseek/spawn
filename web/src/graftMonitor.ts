@@ -46,9 +46,26 @@ const optBool = (v: unknown): boolean | null => (typeof v === "boolean" ? v : nu
 export const graftMonitorUrl = (w: GraftMonitorWindow = "24h"): string =>
   `/api/graft/monitor?window=${GRAFT_MONITOR_WINDOWS.includes(w) ? w : "24h"}`;
 
+const CONTROL_OR_WS = /[\u0000-\u0020\u007f]/;
+
+function pageOrigin(): string {
+  if (typeof window !== "undefined" && typeof window.location?.origin === "string" && window.location.origin !== "null")
+    return window.location.origin;
+  return "http://localhost";
+}
+
 export function safeConsoleUrl(raw: string | null | undefined): string {
   const value = (raw ?? "").trim();
-  if (value.startsWith("/") && !value.startsWith("//") && !value.startsWith("/\\")) return value;
+  if (CONTROL_OR_WS.test(value) || value.includes("\\")) return "/graft/";
+  if (value.startsWith("/") && !value.startsWith("//")) {
+    try {
+      const origin = pageOrigin();
+      const parsed = new URL(value, origin);
+      if (parsed.origin === origin) return value;
+    } catch {
+      /* malformed URL */
+    }
+  }
   if (/^https?:\/\//i.test(value)) {
     try {
       const parsed = new URL(value);
