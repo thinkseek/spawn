@@ -408,19 +408,19 @@ function MissionBar(p: {
         onNavigateHash={p.onNavigateHash}
       />
       {mission.halted && (
-        <p className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-warning">
+        <div className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-warning">
           <OctagonAlert size={13} className="mt-px shrink-0" aria-hidden="true" />
-          <span className="min-w-0 break-words">{localizeHaltReason(mission.halted, locale)}</span>
-        </p>
+          <span className="min-w-0 max-w-[68ch] break-words">{localizeHaltReason(mission.halted, locale)}</span>
+        </div>
       )}
       {mission.paused && !mission.halted && (
-        <p className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-muted-foreground">
+        <div className="flex items-start gap-2 border-t border-surface-border px-3 py-2 text-caption text-muted-foreground">
           <PauseCircle size={13} className="mt-px shrink-0" aria-hidden="true" />
-          <span className="min-w-0 break-words">
+          <span className="min-w-0 max-w-[68ch] break-words">
             {mission.paused.reason ?? t("所有者已暂停此任务", "Paused by the owner")}
           </span>
           {mission.id !== null && <CopyCommand command={`spawn mission resume --id ${mission.id}`} />}
-        </p>
+        </div>
       )}
       {panel === "hold" && hold && <HoldPanel hold={hold} />}
       {panel === "info" && <InfoPanel mission={mission} />}

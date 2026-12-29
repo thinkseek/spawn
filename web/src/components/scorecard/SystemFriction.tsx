@@ -55,7 +55,7 @@ export function SystemFrictionPanel({ friction }: { friction: SystemFriction }) 
                     <ProgressBar pct={Math.max(Math.round((total.incidents / busiest) * 100), 6)} trackClass="h-1.5 w-12 shrink-0 bg-muted sm:w-20" fillClass="bg-warning" />
                   </div>
                 </div>
-                {total.latest_sample && <p className="truncate font-mono text-micro text-faint-foreground" title={total.latest_sample}>{total.latest_sample}</p>}
+                {total.latest_sample && <div className="truncate font-mono text-micro text-faint-foreground" title={total.latest_sample}>{total.latest_sample}</div>}
               </li>
             );
           })}

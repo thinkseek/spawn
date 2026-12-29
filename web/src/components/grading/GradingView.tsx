@@ -477,7 +477,7 @@ function EpisodesTimelineSection(p: {
       />
 
       {error && !data && (
-        <p className="border-b border-surface-border px-4 py-2.5 text-caption text-faint-foreground">
+        <p className="max-w-[68ch] border-b border-surface-border px-4 py-2.5 text-caption text-faint-foreground">
           {t(
             `任务回放暂不可用（${error}），不影响评级目录展示。`,
             `Episode replay feed unavailable (${error}); grading catalog remains unaffected.`,
@@ -677,7 +677,7 @@ function EpisodeRow({
         </span>
       </div>
       {episode.brief && (
-        <p className="line-clamp-1 break-words text-caption text-muted-foreground">{episode.brief}</p>
+        <p className="line-clamp-1 max-w-[68ch] break-words text-caption text-muted-foreground" title={episode.brief}>{episode.brief}</p>
       )}
       {syncPoints.length > 0 && (
         <FoldSection title={t("评审与闸门", "Review & gate")} count={syncPoints.length}>
@@ -885,7 +885,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
               <NoticeBanner tone="warn" icon={<OctagonAlert size={15} />}>
                 <p className="font-semibold text-foreground">{t("无可用候选资源", "No eligible candidate")}</p>
                 {decision.zero_candidate_reason && (
-                  <p className="text-muted-foreground">{decision.zero_candidate_reason}</p>
+                  <p className="max-w-[68ch] text-muted-foreground">{decision.zero_candidate_reason}</p>
                 )}
               </NoticeBanner>
             )}

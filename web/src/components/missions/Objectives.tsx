@@ -139,7 +139,7 @@ function ObjectiveDetail({ mission, objective }: { mission: number; objective: R
   return (
     <div className="space-y-2.5 bg-page-canvas/50 px-3 pt-1 pb-3 pl-[3.25rem]">
       {prompt && (
-        <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-caption text-muted-foreground">
+        <p className="max-h-40 max-w-[68ch] overflow-y-auto whitespace-pre-wrap break-words text-caption text-muted-foreground">
           {prompt}
         </p>
       )}
