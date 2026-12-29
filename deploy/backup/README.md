@@ -30,6 +30,7 @@ hex>.tar.gpg` (UTC). Retention is enforced exclusively by R2 rules (`r2-lock-rul
 | `postgres/monthly/` | Legacy (no longer written) | legacy | 400 d | ages out |
 | `postgres/spawn-*` | Legacy flat layout | none | 15 d | ages out |
 | `locktest/` | Lock-policy probes | 1 d | 2 d | 0–1 |
+| `artifacts/sha256/` | Content-addressed RSI/node artifact cache | none | 14 d | ages out |
 
 Apply rules from the owner's machine (the host S3 key lacks account rights: locked `DELETE`/overwrite returns `409
 ObjectLockedByBucketPolicy`; lifecycle access returns `403`):

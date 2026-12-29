@@ -4,9 +4,12 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use flate2::bufread::GzDecoder;
+use flate2::{Compression, GzBuilder};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::digest::{SHA256, digest};
 use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
@@ -132,41 +135,81 @@ fn decode_key32(raw: &str, prefix: &str, label: &str) -> Result<[u8; 32], String
         .map_err(|_| format!("archive {label} key must be 32 bytes"))
 }
 
-/// Encrypts `plaintext` verbatim into an `SRW1` container for `recipient`.
+/// Encrypts `plaintext` into an `SRW1` container for `recipient`, applying
+/// RFC 1952 `gzip` (`SRW1_FLAG_GZIP`) only when it strictly shrinks the payload.
 pub fn seal(recipient: &ArchivePublicKey, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let mut encoder = GzBuilder::new().write(Vec::new(), Compression::default());
+    encoder
+        .write_all(plaintext)
+        .map_err(|e| format!("gzip compress failed: {e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("gzip finish failed: {e}"))?;
+    if compressed.len() < plaintext.len() {
+        seal_with_flags(recipient, &compressed, SRW1_FLAG_GZIP)
+    } else {
+        seal_raw(recipient, plaintext)
+    }
+}
+
+/// Encrypts `plaintext` verbatim (uncompressed, `flags = 0`) into an `SRW1` container.
+pub fn seal_raw(recipient: &ArchivePublicKey, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    seal_with_flags(recipient, plaintext, 0)
+}
+
+fn seal_with_flags(
+    recipient: &ArchivePublicKey,
+    payload: &[u8],
+    flags: u8,
+) -> Result<Vec<u8>, String> {
     let rng = SystemRandom::new();
     let (mut eph, mut prefix) = ([0u8; 32], [0u8; 4]);
     rng.fill(&mut eph)
         .and_then(|()| rng.fill(&mut prefix))
         .map_err(|_| "OS randomness failed")?;
-    let res = seal_deterministic(recipient, plaintext, eph, prefix);
+    let res = seal_with_flags_deterministic(recipient, payload, flags, eph, prefix);
     wipe_bytes(&mut eph);
     res
 }
 
-/// Deterministic `SRW1` sealer (exposed for cross-language golden vector tests).
+/// Deterministic uncompressed `SRW1` sealer (exposed for cross-language golden vector tests).
 pub fn seal_deterministic(
     recipient: &ArchivePublicKey,
     plaintext: &[u8],
     ephemeral_priv: [u8; 32],
     nonce_prefix: [u8; 4],
 ) -> Result<Vec<u8>, String> {
+    seal_with_flags_deterministic(recipient, plaintext, 0, ephemeral_priv, nonce_prefix)
+}
+
+/// Deterministic `SRW1` sealer with explicit header `flags` (exposed for golden vector tests).
+pub fn seal_with_flags_deterministic(
+    recipient: &ArchivePublicKey,
+    payload: &[u8],
+    flags: u8,
+    ephemeral_priv: [u8; 32],
+    nonce_prefix: [u8; 4],
+) -> Result<Vec<u8>, String> {
+    if (flags & !SRW1_KNOWN_FLAGS) != 0 {
+        return Err("unsupported SRW1 flags".into());
+    }
     let eph_pub = x25519(ephemeral_priv, BASEPOINT_U);
     let mut shared = x25519(ephemeral_priv, recipient.0);
     let key = make_aead_key(&mut shared, &eph_pub, &recipient.0)?;
     let mut header = [0u8; SRW1_HEADER_LEN];
     header[0..4].copy_from_slice(&SRW1_MAGIC);
+    header[4] = flags;
     header[8..16].copy_from_slice(&recipient.key_id_bytes());
     header[16..48].copy_from_slice(&eph_pub);
     header[48..52].copy_from_slice(&nonce_prefix);
-    let chunks = plaintext.len().div_ceil(SRW1_CHUNK_PLAIN_BYTES).max(1);
-    let mut out = Vec::with_capacity(SRW1_HEADER_LEN + plaintext.len() + chunks * (4 + TAG_LEN));
+    let chunks = payload.len().div_ceil(SRW1_CHUNK_PLAIN_BYTES).max(1);
+    let mut out = Vec::with_capacity(SRW1_HEADER_LEN + payload.len() + chunks * (4 + TAG_LEN));
     out.extend_from_slice(&header);
     for idx in 0..chunks {
         let start = idx * SRW1_CHUNK_PLAIN_BYTES;
-        let end = (start + SRW1_CHUNK_PLAIN_BYTES).min(plaintext.len());
+        let end = (start + SRW1_CHUNK_PLAIN_BYTES).min(payload.len());
         let mut buf = Vec::with_capacity((end - start) + TAG_LEN);
-        buf.extend_from_slice(&plaintext[start..end]);
+        buf.extend_from_slice(&payload[start..end]);
         let aad = chunk_aad(&header, idx as u64, u8::from(idx + 1 == chunks));
         key.seal_in_place_append_tag(
             chunk_nonce(nonce_prefix, idx as u64),
@@ -187,7 +230,8 @@ pub fn open(secret: &ArchiveSecretKey, ciphertext: &[u8]) -> Result<Vec<u8>, Str
         .get(..SRW1_HEADER_LEN)
         .and_then(|s| s.try_into().ok())
         .ok_or("SRW1 container shorter than 52-byte header")?;
-    if header[0..4] != SRW1_MAGIC || header[4..8] != [0; 4] {
+    if header[0..4] != SRW1_MAGIC || (header[4] & !SRW1_KNOWN_FLAGS) != 0 || header[5..8] != [0; 3]
+    {
         return Err("invalid SRW1 header magic or flags".into());
     }
     let rec_pub = secret.public_key();
@@ -206,7 +250,7 @@ pub fn open(secret: &ArchiveSecretKey, ciphertext: &[u8]) -> Result<Vec<u8>, Str
     if pos == ciphertext.len() {
         return Err("SRW1 container has no chunks".into());
     }
-    let mut plain = Vec::with_capacity(ciphertext.len().saturating_sub(SRW1_HEADER_LEN));
+    let mut payload = Vec::with_capacity(ciphertext.len().saturating_sub(SRW1_HEADER_LEN));
     let mut idx: u64 = 0;
     while pos < ciphertext.len() {
         let len_arr: [u8; 4] = ciphertext
@@ -226,11 +270,29 @@ pub fn open(secret: &ArchiveSecretKey, ciphertext: &[u8]) -> Result<Vec<u8>, Str
         let opened = key
             .open_in_place(chunk_nonce(prefix, idx), Aad::from(&aad), &mut buf)
             .map_err(|_| format!("SRW1 authentication failed at chunk {idx}"))?;
-        plain.extend_from_slice(opened);
+        payload.extend_from_slice(opened);
         pos += ct_len;
         idx += 1;
     }
-    Ok(plain)
+    if (header[4] & SRW1_FLAG_GZIP) != 0 {
+        let mut decoder = GzDecoder::new(payload.as_slice());
+        let mut plain = Vec::new();
+        let cap = MAX_SRW1_DECOMPRESSED_BYTES as u64;
+        decoder
+            .by_ref()
+            .take(cap + 1)
+            .read_to_end(&mut plain)
+            .map_err(|e| format!("SRW1 gzip decompress failed: {e}"))?;
+        if plain.len() > MAX_SRW1_DECOMPRESSED_BYTES {
+            return Err("SRW1 decompressed payload exceeds limit".into());
+        }
+        if !decoder.into_inner().is_empty() {
+            return Err("SRW1 trailing bytes after gzip stream".into());
+        }
+        Ok(plain)
+    } else {
+        Ok(payload)
+    }
 }
 
 struct KeyLen(usize);

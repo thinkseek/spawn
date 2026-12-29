@@ -169,16 +169,25 @@ impl Gateway {
                 }
             };
             let a = &called.answer;
+            let deduplicated = a["dedup"] == true;
+            let returned_backend = a["storage_backend"]
+                .as_str()
+                .unwrap_or(storage_backend)
+                .to_string();
+            let returned_key = a["storage_key"].as_str().unwrap_or(&object_key).to_string();
+            if deduplicated
+                && newly_written
+                && (returned_backend != storage_backend || returned_key != object_key)
+            {
+                self.cleanup_refused_segment(storage_backend, &object_key, newly_written);
+            }
             let answer = RawSessionSegmentAnswer {
                 v: VERSION,
                 server_time_ms: now,
                 segment_id: a["segment_id"].as_i64().unwrap_or(0),
-                deduplicated: a["dedup"] == true,
-                storage_backend: a["storage_backend"]
-                    .as_str()
-                    .unwrap_or(storage_backend)
-                    .to_string(),
-                storage_key: a["storage_key"].as_str().unwrap_or(&object_key).to_string(),
+                deduplicated,
+                storage_backend: returned_backend,
+                storage_key: returned_key,
             };
             Ok(self.signed(200, rid, now, json::to_vec(&answer)))
         });

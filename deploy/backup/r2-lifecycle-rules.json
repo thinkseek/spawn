@@ -8,5 +8,6 @@
   {"id": "bundles-full-expire-14d", "enabled": true, "conditions": {"prefix": "bundles/full/"}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 1209600}}},
   {"id": "bundles-incr-expire-14d", "enabled": true, "conditions": {"prefix": "bundles/incr/"}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 1209600}}},
   {"id": "postgres-top-level-expire-15d", "enabled": true, "conditions": {"prefix": "postgres/spawn-"}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 1296000}}},
-  {"id": "locktest-expire-2d", "enabled": true, "conditions": {"prefix": "locktest/"}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 172800}}}
+  {"id": "locktest-expire-2d", "enabled": true, "conditions": {"prefix": "locktest/"}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 172800}}},
+  {"id": "artifacts-sha256-expire-14d", "enabled": true, "conditions": {"prefix": "artifacts/sha256/"}, "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 1209600}}}
 ]
