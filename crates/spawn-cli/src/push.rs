@@ -244,7 +244,7 @@ fn push_refspec_held(
     command
         .arg("--git-dir")
         .arg(mirror)
-        .args(["push", "--porcelain"])
+        .args(["push", "--no-verify", "--porcelain"])
         .args(extra_args)
         .args(["--", source, refspec]);
     let output = match timeout {

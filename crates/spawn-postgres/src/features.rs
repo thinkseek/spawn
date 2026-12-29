@@ -119,7 +119,7 @@ impl PostgresStore {
         }
         /// Upsert `mission`'s signed baseline `statement` at `commit` for `signer`.
         pub fn feature_attestation_upsert_for_signer(&self, mission: i64, commit: &str, signer: &str, statement: &str, signature: &str) -> Result<u64, StoreError> {
-            execute(
+            execute_migrated(
                 "insert into mission_feature_attestations (mission_id, commit, signer, statement, signature, at_ms) \
                  values ($1, $2, $3, $4, $5, spawn_now_ms()) \
                  on conflict (mission_id, commit, signer) do update set (statement, signature, at_ms) \
@@ -166,7 +166,7 @@ impl PostgresStore {
         }
         /// Upsert one online runtime probe observation.
         pub fn feature_runtime_probe_upsert(&self, probe: &FeatureRuntimeProbe<'_>) -> Result<u64, StoreError> {
-            execute(
+            execute_migrated(
                 "insert into mission_feature_runtime_probes \
                  (mission_id, target_kind, target, commit, status, source, detail, observed_at_ms, expires_at_ms) \
                  values ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
@@ -206,7 +206,7 @@ impl PostgresStore {
         }
         /// Set `mission`'s sync head, pending task, and attempts.
         pub fn feature_map_sync_mark(&self, mission: i64, commit: Option<&str>, task: Option<i64>, attempts: i32) -> Result<u64, StoreError> {
-            execute(
+            execute_migrated(
                 "update mission_feature_maps set (sync_commit, sync_task, sync_attempts) = ($2, $3, $4) where mission_id = $1",
                 &mission, &commit, &task, &attempts
             )
@@ -215,7 +215,7 @@ impl PostgresStore {
 
     /// Store one mission's feature-map snapshot (`FEATURE_MAP_UPSERT`).
     pub fn feature_map_upsert(&self, map: &crate::FeatureMapUpsert<'_>) -> Result<u64, StoreError> {
-        self.execute(
+        self.execute_migrated(
             FEATURE_MAP_UPSERT,
             &[
                 &map.mission,

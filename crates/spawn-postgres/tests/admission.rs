@@ -170,7 +170,13 @@ fn holds_pause_duplicates_cancelled_reissue_restart_steal_and_stalls() {
 
     store.mission_pause(m, Some("wait")).unwrap();
     assert!(!store.mission_board(50).unwrap()["missions"][0]["paused"].is_null());
-    assert_eq!(store.mission_pauses().unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(
+        store.work_bundle().unwrap()["pauses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     store.mission_resume(m).unwrap();
     assert!(store.mission_board(50).unwrap()["missions"][0]["paused"].is_null());
 
@@ -211,7 +217,7 @@ fn holds_pause_duplicates_cancelled_reissue_restart_steal_and_stalls() {
     store.task_restart(reissued, Some("stuck")).unwrap();
     assert!(!store.stall_facts().unwrap().is_null());
     assert!(store.task_activity().unwrap().is_object());
-    assert!(store.cancelled_deliveries().unwrap().is_array());
+    assert!(store.work_bundle().unwrap()["cancelled"].is_array());
 }
 
 #[test]
@@ -1358,7 +1364,7 @@ fn mission_pause_resumed_requires_succeeded_and_fleet_retains_retry_keys() {
     )
     .unwrap();
     let resumed = |store: &PostgresStore| -> bool {
-        store.mission_pauses().unwrap()[0]["sessions"][0]["resumed"]
+        store.work_bundle().unwrap()["pauses"][0]["sessions"][0]["resumed"]
             .as_bool()
             .unwrap()
     };

@@ -30,6 +30,7 @@
 //!   remain an explicit static boundary unless string literals in those arguments
 //!   themselves contain forbidden DML/advisory-lock keywords.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 const SCHEMA_SQL: &str = spawn_postgres::SCHEMA;
@@ -84,7 +85,7 @@ const ADMISSION_MUTATING_FUNCTIONS: &[&str] = &[
     "spawn_budget_reconcile",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AdvisoryLockTier {
     L1LandingHold,
     L0SchemaMigrate,
@@ -162,7 +163,14 @@ impl AdvisoryLockTier {
             Self::L2CostFold => next == Self::L2CostFold,
             Self::L2D6Ref => next == Self::L2D6Ref,
             Self::L2NodeName => matches!(next, Self::L2NodeName | Self::L3Session),
-            Self::L2TopologyShard => matches!(next, Self::L2TopologyShard | Self::L3Session),
+            Self::L2TopologyShard => matches!(
+                next,
+                Self::L2TopologyShard
+                    | Self::L2Control
+                    | Self::L2SessionAdmission
+                    | Self::L2NodeName
+                    | Self::L3Session
+            ),
             Self::L3Session => next == Self::L3Session,
         }
     }
@@ -184,7 +192,7 @@ impl fmt::Display for AdvisoryLockTier {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DmlKind {
     Insert,
     Update,
@@ -654,10 +662,18 @@ struct ParsedDoBlock {
     body_tokens: Vec<Token>,
 }
 
+#[derive(Debug, Clone)]
+struct ParsedTrigger {
+    table: String,
+    events: Vec<DmlKind>,
+    function: String,
+}
+
 #[derive(Debug, Default)]
 struct ExtractedSchema {
     functions: Vec<ParsedFunction>,
     do_blocks: Vec<ParsedDoBlock>,
+    triggers: Vec<ParsedTrigger>,
     first_create_table_offset: Option<usize>,
     spawn_events_has_xid_default: bool,
     saw_alter_default: bool,
@@ -709,6 +725,7 @@ fn process_statement_stream(
             match parse_do_block(stmt) {
                 DoBlockParse::Parsed(do_block) => {
                     inspect_table_defaults_in_tokens(&do_block.body_tokens, extracted);
+                    collect_triggers_in_tokens(&do_block.body_tokens, extracted);
                     collect_nested_dollar_functions(&do_block.body_tokens, extracted, violations);
                     extracted.do_blocks.push(do_block);
                     continue;
@@ -724,6 +741,10 @@ fn process_statement_stream(
                 }
                 DoBlockParse::NotADo => {}
             }
+        }
+        if let Some(trigger) = parse_trigger(stmt) {
+            extracted.triggers.push(trigger);
+            continue;
         }
         inspect_table_default_stmt(stmt, extracted);
         if top_level
@@ -759,6 +780,79 @@ fn inspect_table_defaults_in_tokens(tokens: &[Token], extracted: &mut ExtractedS
     for stmt in split_statements(tokens) {
         inspect_table_default_stmt(stmt, extracted);
     }
+}
+
+fn collect_triggers_in_tokens(tokens: &[Token], extracted: &mut ExtractedSchema) {
+    for stmt in split_statements(tokens) {
+        if let Some(pos) = stmt.windows(2).position(|w| {
+            w[0].is_word("create")
+                && (w[1].is_word("trigger") || w[1].is_word("or") || w[1].is_word("constraint"))
+        }) && let Some(trigger) = parse_trigger(&stmt[pos..])
+        {
+            extracted.triggers.push(trigger);
+        }
+    }
+}
+
+fn parse_trigger(stmt: &[Token]) -> Option<ParsedTrigger> {
+    let mut idx = 0;
+    if !stmt.get(idx)?.is_word("create") {
+        return None;
+    }
+    idx += 1;
+    if stmt.get(idx).is_some_and(|t| t.is_word("or"))
+        && stmt.get(idx + 1).is_some_and(|t| t.is_word("replace"))
+    {
+        idx += 2;
+    }
+    if stmt.get(idx).is_some_and(|t| t.is_word("constraint")) {
+        idx += 1;
+    }
+    if !stmt.get(idx)?.is_word("trigger") {
+        return None;
+    }
+    let on_pos = stmt[idx..].iter().position(|t| t.is_word("on"))? + idx;
+    let mut events = Vec::new();
+    for tok in &stmt[idx + 2..on_pos] {
+        let kind = if tok.is_word("insert") {
+            Some(DmlKind::Insert)
+        } else if tok.is_word("update") {
+            Some(DmlKind::Update)
+        } else if tok.is_word("delete") {
+            Some(DmlKind::Delete)
+        } else if tok.is_word("truncate") {
+            Some(DmlKind::Truncate)
+        } else {
+            None
+        };
+        if let Some(k) = kind
+            && !events.contains(&k)
+        {
+            events.push(k);
+        }
+    }
+    if events.is_empty() {
+        return None;
+    }
+    let table_idx = skip_schema_prefix(stmt, on_pos + 1);
+    let table = stmt.get(table_idx)?.as_word()?.to_string();
+    let exec_pos = stmt[table_idx..]
+        .iter()
+        .position(|t| t.is_word("execute"))?
+        + table_idx;
+    if !stmt
+        .get(exec_pos + 1)
+        .is_some_and(|t| t.is_word("function") || t.is_word("procedure"))
+    {
+        return None;
+    }
+    let fn_idx = skip_schema_prefix(stmt, exec_pos + 2);
+    let function = stmt.get(fn_idx)?.as_word()?.to_string();
+    Some(ParsedTrigger {
+        table,
+        events,
+        function,
+    })
 }
 
 fn skip_schema_prefix(stmt: &[Token], mut idx: usize) -> usize {
@@ -1084,10 +1178,21 @@ struct DmlSite {
     table: String,
 }
 
+#[derive(Debug, Clone)]
+enum BodyEvent {
+    Lock(LockAcquisition),
+    Call { name: String, line: usize },
+    Dml(DmlSite),
+    BranchStart,
+    BranchAlt,
+    BranchEnd,
+}
+
 #[derive(Debug, Default)]
 struct BodyScan {
     locks: Vec<LockAcquisition>,
     dmls: Vec<DmlSite>,
+    events: Vec<BodyEvent>,
     unconditional_l3_ready_at: Vec<usize>,
 }
 
@@ -1335,6 +1440,7 @@ fn handle_end_keyword(
     let line = tokens[i].line;
     let next = tokens.get(i + 1);
     if next.is_some_and(|t| t.is_word("if")) {
+        state.scan.events.push(BodyEvent::BranchEnd);
         match state.stack.pop() {
             Some(ScopeFrame::TryLockL3Fallback {
                 state: TryLockFallbackState::Acquired,
@@ -1350,6 +1456,7 @@ fn handle_end_keyword(
         return i + 2;
     }
     if next.is_some_and(|t| t.is_word("case")) {
+        state.scan.events.push(BodyEvent::BranchEnd);
         match state.stack.pop() {
             Some(ScopeFrame::CaseStmt) => {}
             other => violations.push(Violation::UnbalancedControlFlow {
@@ -1449,9 +1556,11 @@ fn handle_control_word(
                 ScopeFrame::If
             };
             state.stack.push(frame);
+            state.scan.events.push(BodyEvent::BranchStart);
             state.at_stmt_start = false;
         }
         "elsif" | "elseif" if stmt_start => {
+            state.scan.events.push(BodyEvent::BranchAlt);
             if let Some(ScopeFrame::TryLockL3Fallback {
                 state: fallback, ..
             }) = state.stack.last_mut()
@@ -1461,11 +1570,16 @@ fn handle_control_word(
             state.at_stmt_start = false;
         }
         "case" => {
-            state.stack.push(if stmt_start {
-                ScopeFrame::CaseStmt
+            if stmt_start {
+                state.stack.push(ScopeFrame::CaseStmt);
+                state.scan.events.push(BodyEvent::BranchStart);
             } else {
-                ScopeFrame::CaseExpr
-            });
+                state.stack.push(ScopeFrame::CaseExpr);
+            }
+            state.at_stmt_start = false;
+        }
+        "when" if matches!(state.stack.last(), Some(ScopeFrame::CaseStmt)) => {
+            state.scan.events.push(BodyEvent::BranchAlt);
             state.at_stmt_start = false;
         }
         "loop" => {
@@ -1484,6 +1598,12 @@ fn handle_control_word(
             );
         }
         "else" => {
+            if matches!(
+                state.stack.last(),
+                Some(ScopeFrame::If | ScopeFrame::TryLockL3Fallback { .. } | ScopeFrame::CaseStmt)
+            ) {
+                state.scan.events.push(BodyEvent::BranchAlt);
+            }
             if let Some(ScopeFrame::TryLockL3Fallback {
                 state: fallback, ..
             }) = state.stack.last_mut()
@@ -1535,12 +1655,22 @@ fn scan_body_events(scope: &str, tokens: &[Token], violations: &mut Vec<Violatio
                 record_trylock_fallback_hit(&mut state.stack, acq, &second_arg);
             }
             state.scan.locks.push(acq);
+            state.scan.events.push(BodyEvent::Lock(acq));
             state.at_stmt_start = false;
             i = next_i;
             continue;
         }
         if let Some(dml) = try_parse_dml(tokens, i) {
+            state.scan.events.push(BodyEvent::Dml(dml.clone()));
             state.scan.dmls.push(dml);
+        } else if !after_dot
+            && let Some(word) = tokens[i].as_word()
+            && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen))
+        {
+            state.scan.events.push(BodyEvent::Call {
+                name: word.to_string(),
+                line: tokens[i].line,
+            });
         }
         if after_dot {
             state.at_stmt_start = false;
@@ -1826,7 +1956,7 @@ fn audit_function(
     spawn_events_has_xid_default: bool,
     summary: &mut AuditSummary,
     violations: &mut Vec<Violation>,
-) {
+) -> BodyScan {
     let scan = scan_body_events(&func.name, &func.body_tokens, violations);
     check_monotonic_locks(&func.name, &scan.locks, violations);
 
@@ -1844,6 +1974,315 @@ fn audit_function(
             summary.spawn_events_writers.push(func.name.clone());
             check_spawn_events_write(func, dml, &scan, spawn_events_has_xid_default, violations);
         }
+    }
+    scan
+}
+
+fn is_exclusive_strength(strength: LockStrength) -> bool {
+    matches!(
+        strength,
+        LockStrength::ExclusiveBlocking | LockStrength::TryExclusive
+    )
+}
+
+type TransitiveLockMap = BTreeMap<String, BTreeMap<AdvisoryLockTier, (bool, String)>>;
+
+fn compute_transitive_locks(
+    fn_scans: &[(String, BodyScan)],
+    triggers: &[ParsedTrigger],
+) -> TransitiveLockMap {
+    let declared: BTreeSet<&str> = fn_scans.iter().map(|(n, _)| n.as_str()).collect();
+    let mut trigger_map: BTreeMap<(&str, DmlKind), Vec<&str>> = BTreeMap::new();
+    for trig in triggers {
+        if declared.contains(trig.function.as_str()) {
+            for &ev in &trig.events {
+                trigger_map
+                    .entry((trig.table.as_str(), ev))
+                    .or_default()
+                    .push(trig.function.as_str());
+            }
+        }
+    }
+
+    let mut trans: TransitiveLockMap = BTreeMap::new();
+    for (name, scan) in fn_scans {
+        let entry = trans.entry(name.clone()).or_default();
+        for lock in &scan.locks {
+            if lock.tier == AdvisoryLockTier::L0SchemaMigrate {
+                continue;
+            }
+            let excl = is_exclusive_strength(lock.strength);
+            entry
+                .entry(lock.tier)
+                .and_modify(|(prev_excl, _)| *prev_excl |= excl)
+                .or_insert_with(|| (excl, name.clone()));
+        }
+    }
+
+    for _ in 0..=fn_scans.len() {
+        let mut changed = false;
+        for (name, scan) in fn_scans {
+            let mut updates: Vec<(AdvisoryLockTier, bool, String)> = Vec::new();
+            for event in &scan.events {
+                match event {
+                    BodyEvent::Call { name: callee, .. } if declared.contains(callee.as_str()) => {
+                        if let Some(callee_locks) = trans.get(callee) {
+                            for (&tier, (excl, chain)) in callee_locks {
+                                updates.push((tier, *excl, format!("{name} -> {chain}")));
+                            }
+                        }
+                    }
+                    BodyEvent::Dml(dml) => {
+                        if let Some(tfns) = trigger_map.get(&(dml.table.as_str(), dml.kind)) {
+                            for &tfn in tfns {
+                                if let Some(t_locks) = trans.get(tfn) {
+                                    for (&tier, (excl, chain)) in t_locks {
+                                        updates.push((
+                                            tier,
+                                            *excl,
+                                            format!("{name} [trigger {}] -> {chain}", dml.table),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let entry = trans.entry(name.clone()).or_default();
+            for (tier, excl, chain) in updates {
+                if let Some((prev_excl, _)) = entry.get_mut(&tier) {
+                    if excl && !*prev_excl {
+                        *prev_excl = true;
+                        changed = true;
+                    }
+                } else {
+                    entry.insert(tier, (excl, chain));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    trans
+}
+
+type HeldMap = BTreeMap<AdvisoryLockTier, (bool, usize)>;
+
+fn merge_held(dst: &mut HeldMap, src: &HeldMap) {
+    for (&tier, &(excl, line)) in src {
+        dst.entry(tier)
+            .and_modify(|(prev_excl, prev_line)| {
+                *prev_excl |= excl;
+                *prev_line = (*prev_line).min(line);
+            })
+            .or_insert((excl, line));
+    }
+}
+
+fn intersect_held(a: &HeldMap, b: &HeldMap) -> HeldMap {
+    let mut out = HeldMap::new();
+    for (&tier, &(excl_a, line_a)) in a {
+        if let Some(&(excl_b, line_b)) = b.get(&tier) {
+            out.insert(tier, (excl_a && excl_b, line_a.min(line_b)));
+        }
+    }
+    out
+}
+
+fn unconditional_callee_locks(fn_scans: &[(String, BodyScan)]) -> BTreeMap<String, HeldMap> {
+    let mut out: BTreeMap<String, HeldMap> = BTreeMap::new();
+    for (name, scan) in fn_scans {
+        let mut held = HeldMap::new();
+        for lock in &scan.locks {
+            if lock.tier != AdvisoryLockTier::L0SchemaMigrate
+                && lock.cond_depth == 0
+                && lock.strength.is_blocking()
+                && lock.scope == LockScope::Transaction
+            {
+                let excl = is_exclusive_strength(lock.strength);
+                held.entry(lock.tier)
+                    .and_modify(|(prev_excl, _)| *prev_excl |= excl)
+                    .or_insert((excl, lock.line));
+            }
+        }
+        out.entry(name.clone())
+            .and_modify(|existing| *existing = intersect_held(existing, &held))
+            .or_insert(held);
+    }
+    out
+}
+
+struct CrossFunctionContext<'a> {
+    declared: BTreeSet<&'a str>,
+    trigger_map: BTreeMap<(&'a str, DmlKind), Vec<&'a str>>,
+    trans: TransitiveLockMap,
+    uncond_callee: BTreeMap<String, HeldMap>,
+}
+
+#[derive(Default)]
+struct CrossFunctionState {
+    must_held: HeldMap,
+    may_held: HeldMap,
+    branches: Vec<(HeldMap, Vec<HeldMap>, HeldMap, Vec<HeldMap>)>,
+    reported: BTreeSet<(AdvisoryLockTier, AdvisoryLockTier, usize)>,
+}
+
+fn record_held(dst: &mut HeldMap, tier: AdvisoryLockTier, excl: bool, line: usize) {
+    if tier != AdvisoryLockTier::L0SchemaMigrate {
+        dst.entry(tier)
+            .and_modify(|(prev_excl, _)| *prev_excl |= excl)
+            .or_insert((excl, line));
+    }
+}
+
+impl CrossFunctionState {
+    fn check_acquire(
+        &mut self,
+        target_chain: &str,
+        tier: AdvisoryLockTier,
+        req_excl: bool,
+        line: usize,
+        violations: &mut Vec<Violation>,
+    ) {
+        if tier == AdvisoryLockTier::L0SchemaMigrate
+            || matches!(self.must_held.get(&tier), Some(&(held_excl, _)) if held_excl || !req_excl)
+        {
+            return;
+        }
+        for (&prev_tier, &(prev_excl, prev_line)) in &self.may_held {
+            let upgrade = prev_tier == tier && !prev_excl && req_excl;
+            if (upgrade || !prev_tier.compatible_next(tier))
+                && self.reported.insert((prev_tier, tier, line))
+            {
+                violations.push(Violation::InvalidLockOrder {
+                    scope: target_chain.to_string(),
+                    prev: prev_tier,
+                    prev_line,
+                    next: tier,
+                    next_line: line,
+                });
+            }
+        }
+    }
+
+    fn apply_callee(
+        &mut self,
+        prefix: &str,
+        callee: &str,
+        line: usize,
+        ctx: &CrossFunctionContext<'_>,
+        propagate_must: bool,
+        violations: &mut Vec<Violation>,
+    ) {
+        if let Some(callee_locks) = ctx.trans.get(callee) {
+            for (&tier, (excl, chain)) in callee_locks {
+                self.check_acquire(
+                    &format!("{prefix} -> {chain}"),
+                    tier,
+                    *excl,
+                    line,
+                    violations,
+                );
+            }
+            for (&tier, &(excl, _)) in callee_locks {
+                record_held(&mut self.may_held, tier, excl, line);
+            }
+        }
+        if propagate_must && let Some(guaranteed) = ctx.uncond_callee.get(callee) {
+            for (&tier, &(excl, _)) in guaranteed {
+                record_held(&mut self.must_held, tier, excl, line);
+            }
+        }
+    }
+}
+
+fn check_scope_cross_function(
+    scope: &str,
+    scan: &BodyScan,
+    ctx: &CrossFunctionContext<'_>,
+    violations: &mut Vec<Violation>,
+) {
+    let mut st = CrossFunctionState::default();
+    for event in &scan.events {
+        match event {
+            BodyEvent::BranchStart => st.branches.push((
+                st.must_held.clone(),
+                Vec::new(),
+                st.may_held.clone(),
+                Vec::new(),
+            )),
+            BodyEvent::BranchAlt => {
+                if let Some((base_must, comp_must, base_may, comp_may)) = st.branches.last_mut() {
+                    comp_must.push(std::mem::replace(&mut st.must_held, base_must.clone()));
+                    comp_may.push(std::mem::replace(&mut st.may_held, base_may.clone()));
+                }
+            }
+            BodyEvent::BranchEnd => {
+                if let Some((base_must, _, base_may, mut comp_may)) = st.branches.pop() {
+                    st.must_held = base_must;
+                    comp_may.push(st.may_held);
+                    st.may_held = base_may;
+                    for branch in comp_may {
+                        merge_held(&mut st.may_held, &branch);
+                    }
+                }
+            }
+            BodyEvent::Lock(acq) => {
+                let excl = is_exclusive_strength(acq.strength);
+                record_held(&mut st.may_held, acq.tier, excl, acq.line);
+                if acq.strength.is_blocking() && acq.scope == LockScope::Transaction {
+                    record_held(&mut st.must_held, acq.tier, excl, acq.line);
+                }
+            }
+            BodyEvent::Call { name, line } if ctx.declared.contains(name.as_str()) => {
+                st.apply_callee(scope, name, *line, ctx, true, violations);
+            }
+            BodyEvent::Dml(dml) => {
+                if let Some(tfns) = ctx.trigger_map.get(&(dml.table.as_str(), dml.kind)) {
+                    let prefix = format!("{scope} [trigger {}]", dml.table);
+                    for &tfn in tfns {
+                        st.apply_callee(&prefix, tfn, dml.line, ctx, false, violations);
+                    }
+                }
+            }
+            BodyEvent::Call { .. } => {}
+        }
+    }
+}
+
+fn check_cross_function_locks(
+    fn_scans: &[(String, BodyScan)],
+    do_scans: &[(String, BodyScan)],
+    triggers: &[ParsedTrigger],
+    violations: &mut Vec<Violation>,
+) {
+    let declared: BTreeSet<&str> = fn_scans.iter().map(|(n, _)| n.as_str()).collect();
+    let mut trigger_map: BTreeMap<(&str, DmlKind), Vec<&str>> = BTreeMap::new();
+    for trig in triggers {
+        if declared.contains(trig.function.as_str()) {
+            for &ev in &trig.events {
+                trigger_map
+                    .entry((trig.table.as_str(), ev))
+                    .or_default()
+                    .push(trig.function.as_str());
+            }
+        }
+    }
+    let ctx = CrossFunctionContext {
+        declared,
+        trigger_map,
+        trans: compute_transitive_locks(fn_scans, triggers),
+        uncond_callee: unconditional_callee_locks(fn_scans),
+    };
+    for (scope, scan) in do_scans {
+        check_scope_cross_function(scope, scan, &ctx, violations);
+    }
+    for (scope, scan) in fn_scans {
+        check_scope_cross_function(scope, scan, &ctx, violations);
     }
 }
 
@@ -2116,20 +2555,26 @@ fn audit_extracted(
         check_bootstrap_l0(extracted, &mut violations);
     }
 
+    let mut do_scans = Vec::with_capacity(extracted.do_blocks.len());
     for do_block in &extracted.do_blocks {
         let scope = format!("DO@L{}", do_block.line);
         let scan = scan_body_events(&scope, &do_block.body_tokens, &mut violations);
         check_monotonic_locks(&scope, &scan.locks, &mut violations);
+        do_scans.push((scope, scan));
     }
 
+    let mut fn_scans = Vec::with_capacity(all_functions.len());
     for func in &all_functions {
-        audit_function(
+        let scan = audit_function(
             func,
             extracted.spawn_events_has_xid_default,
             &mut summary,
             &mut violations,
         );
+        fn_scans.push((func.name.clone(), scan));
     }
+
+    check_cross_function_locks(&fn_scans, &do_scans, &extracted.triggers, &mut violations);
 
     for exempt in EXEMPT_DML_FUNCTIONS {
         if !all_functions.iter().any(|f| f.name == *exempt) {
@@ -3657,4 +4102,103 @@ fn human_master_message_takes_topology_shard_shared_before_session_l3() {
         .find("perform pg_advisory_xact_lock(1399957401, hashtext(v_session));")
         .expect("l3");
     assert!(l0 < shard && shard < l3, "L0 {l0}, shard {shard}, L3 {l3}");
+}
+
+#[test]
+fn mutation_rejects_cross_function_and_trigger_topology_shard_inversions() {
+    let base_submit = r"
+create or replace function spawn_submit() returns void language plpgsql as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
+    perform pg_advisory_xact_lock(1399957401, hashtext('s'));
+end $$;
+create or replace function spawn_notify_child() returns void language plpgsql as $$
+begin
+    perform spawn_lock_migrate_shared();
+    perform spawn_submit();
+end $$;
+create or replace function spawn_child_finished() returns trigger language plpgsql as $$
+begin
+    perform spawn_notify_child();
+    return new;
+end $$;
+create trigger spawn_child_finished after update of state on mission_tasks
+    for each row execute function spawn_child_finished();
+";
+
+    // Direct call inversion: SADM -> spawn_submit (TOPO) without hoisted TOPO must fail.
+    let bad_direct = wrap_with_valid_bootstrap(
+        &format!(
+            "{base_submit}\
+create or replace function bad_local_submit() returns void language plpgsql as $$\n\
+begin\n\
+    perform spawn_lock_migrate_shared();\n\
+    perform pg_advisory_xact_lock(1399957404, 1);\n\
+    perform spawn_submit();\n\
+end $$;"
+        ),
+        true,
+    );
+    let err = audit_schema_sql(&bad_direct).expect_err("SADM -> TOPO call must fail");
+    assert!(
+        err.iter().any(|v| matches!(
+            v,
+            Violation::InvalidLockOrder {
+                prev: AdvisoryLockTier::L2SessionAdmission,
+                next: AdvisoryLockTier::L2TopologyShard,
+                ..
+            }
+        )),
+        "expected SADM -> TOPO violation, got {err:?}"
+    );
+
+    // Trigger inversion: L2 -> UPDATE mission_tasks -> spawn_child_finished -> spawn_notify_child -> spawn_submit (TOPO).
+    let bad_trigger = wrap_with_valid_bootstrap(
+        &format!(
+            "{base_submit}\
+create or replace function bad_control_apply() returns void language plpgsql as $$\n\
+begin\n\
+    perform spawn_lock_migrate_shared();\n\
+    perform pg_advisory_xact_lock(1399957402, 1);\n\
+    update mission_tasks set state = 'reported' where id = 1;\n\
+end $$;"
+        ),
+        true,
+    );
+    let err = audit_schema_sql(&bad_trigger).expect_err("L2 -> trigger -> TOPO must fail");
+    assert!(
+        err.iter().any(|v| matches!(
+            v,
+            Violation::InvalidLockOrder {
+                prev: AdvisoryLockTier::L2Control,
+                next: AdvisoryLockTier::L2TopologyShard,
+                ..
+            }
+        )),
+        "expected L2 -> TOPO trigger violation, got {err:?}"
+    );
+
+    // Hoisting TOPO shared right after L0 makes both direct and trigger paths pass.
+    let ok = wrap_with_valid_bootstrap(
+        &format!(
+            "{base_submit}\
+create or replace function ok_local_submit() returns void language plpgsql as $$\n\
+begin\n\
+    perform spawn_lock_migrate_shared();\n\
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));\n\
+    perform pg_advisory_xact_lock(1399957404, 1);\n\
+    perform spawn_submit();\n\
+end $$;\n\
+create or replace function ok_control_apply() returns void language plpgsql as $$\n\
+begin\n\
+    perform spawn_lock_migrate_shared();\n\
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));\n\
+    perform pg_advisory_xact_lock(1399957402, 1);\n\
+    update mission_tasks set state = 'reported' where id = 1;\n\
+end $$;"
+        ),
+        true,
+    );
+    audit_schema_sql(&ok).expect("hoisted TOPO shared must pass cross-function + trigger guard");
 }

@@ -94,13 +94,15 @@ export function SessionsView(p: SessionsViewProps) {
                 </button>
               </div>
               {!archiveMode && (
-                <SessionPicker
-                  sessions={sessions}
-                  selectedId={selectedId}
-                  title={sessionName ?? agentId ?? sessionId ?? t("选择会话", "Choose a session")}
-                  nameOf={nameOf}
-                  onSelect={onSelectSession}
-                />
+                <div className="min-w-0 pointer-coarse:[&_h1>button]:min-h-11 pointer-coarse:[&_h1>button]:min-w-11 pointer-coarse:[&_h1>button]:h-auto">
+                  <SessionPicker
+                    sessions={sessions}
+                    selectedId={selectedId}
+                    title={sessionName ?? agentId ?? sessionId ?? t("选择会话", "Choose a session")}
+                    nameOf={nameOf}
+                    onSelect={onSelectSession}
+                  />
+                </div>
               )}
               {!archiveMode && sessionId && (sessionName || agentId) && (
                 <span
@@ -176,7 +178,7 @@ export function SessionsView(p: SessionsViewProps) {
               width="max-w-sm"
               onClose={closeRail}
               header={
-                <h2 className="min-w-0 truncate text-title-sm font-semibold text-foreground">
+                <h2 className="min-w-0 truncate text-title-sm font-semibold text-foreground" title={t("会话详情", "Session details")}>
                   {t("会话详情", "Session details")}
                 </h2>
               }

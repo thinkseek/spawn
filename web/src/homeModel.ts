@@ -54,6 +54,18 @@ const ALWAYS_ON_ROLES = ["supervisor", "resident"] as const;
 const BUCKETS = ["running", "queued", "waiting_human", "idle", "unreachable"] as const;
 const ACTION_TONES = ["act", "know"] as const;
 const CHOICE_ACTIONS = ["allow", "allow_always", "deny", "keys"] as const;
+const TOPOLOGY_KINDS = ["single_host", "cluster", "unknown"] as const;
+const NOT_STARTED_KINDS = ["not_configured", "no_session", "ended"] as const;
+const SUP_STATE_KINDS = ["active", "idle", "needs_human", "unreachable", "not_started"] as const;
+const UNREACHABLE_REASONS = ["not_watched"] as const;
+const RESIDENT_KINDS = ["idle", "working", "waiting", "down"] as const;
+const ROLE_KINDS = ["supervisor", "resident", "worker"] as const;
+const DOING_KINDS = ["tool", "job", "task_step", "status"] as const;
+const MISSION_STATUS_KINDS = ["halted", "active", "paused", "idle"] as const;
+const CAPABILITY_KINDS = ["choices", "inline_text", "resume_mission", "read_only", "info_only"] as const;
+const ATTENTION_KINDS = ["active", "snoozed", "settled"] as const;
+const LIFECYCLE_KINDS = ["pending", "trial_prepared", "committed", "rolled_back", "rollback_failed"] as const;
+const ROLLOUT_STATES = ["current", "upgrading", "rolled_back", "behind"] as const;
 
 export type SystemHealthTone = (typeof TONES)[number];
 export type OpsHandler = (typeof OPS_HANDLERS)[number];
@@ -65,7 +77,10 @@ export type NodeAvailabilityClass =
   | { readonly kind: "intermittent" };
 export type BadgeTone = "success" | "info" | "warning" | "danger" | "neutral";
 
+const readSource = S.oneOf(SOURCES);
+const readAsk = S.oneOf(ASKS);
 const readAlertRef = S.obj({ key: "s", kind: "s", subject: "s" });
+const readMissionRef = S.obj({ id: "n", name: "s" });
 const readAutoHandledAlert = S.obj({
   key: "s",
   kind: "s",
@@ -76,6 +91,10 @@ const readAutoHandledAlert = S.obj({
 });
 const readCapacity = S.obj({ available_bytes: "n", total_bytes: "n", low: "b" });
 const readDisk = S.obj({ available_bytes: "n", total_bytes: "n", low: "b", label: "s" });
+const readHostResources = S.obj({
+  memory: S.nullable(readCapacity),
+  disk: S.nullable(readDisk),
+});
 
 const REASON_KINDS = [
   "outage_alert",
@@ -104,7 +123,7 @@ function readReason(v: unknown, p: string) {
     case "node_degraded":
       return { kind, nodes: r.strs("nodes") };
     case "mission_halted":
-      return { kind, missions: r.arr("missions", S.obj({ id: "n", name: "s" })) };
+      return { kind, missions: r.arr("missions", readMissionRef) };
     case "supervisor_down":
       return { kind, cause: r.oneOf("cause", DOWN_CAUSES) };
     case "disk_full":
@@ -119,7 +138,7 @@ function readReason(v: unknown, p: string) {
     case "low_disk":
       return { kind, ...r.fields({ label: "s", free_bytes: "n", warn_bytes: "n" }) };
     case "freshness_stale":
-      return { kind, sources: r.arr("sources", S.oneOf(SOURCES)) };
+      return { kind, sources: r.arr("sources", readSource) };
     default:
       return unknownKind(p, kind);
   }
@@ -131,16 +150,13 @@ const readSystemStatus = (v: unknown, p: string) => {
     tone: s.oneOf("tone", TONES),
     reasons: s.arr("reasons", readReason),
     ops_handling: s.o.ops_handling === undefined ? [] : s.arr("ops_handling", readAutoHandledAlert),
-    host_resources: S.obj({
-      memory: S.nullable(readCapacity),
-      disk: S.nullable(readDisk),
-    })(s.o.host_resources, `${p}.host_resources`),
+    host_resources: readHostResources(s.o.host_resources, `${p}.host_resources`),
   };
 };
 
 const readTopology = (v: unknown, p: string) => {
   const t = R(v, p);
-  const kind = t.oneOf("kind", ["single_host", "cluster", "unknown"] as const);
+  const kind = t.oneOf("kind", TOPOLOGY_KINDS);
   if (kind === "single_host") return { kind };
   if (kind === "unknown") return { kind };
   return {
@@ -155,13 +171,16 @@ const readTopology = (v: unknown, p: string) => {
   };
 };
 
+const readNodeKind = S.oneOf(NODE_KINDS);
+const readNodeState = S.oneOf(NODE_STATES);
+
 const readHomeNode = (v: unknown, p: string) => {
   const n = R(v, p);
   return {
     ...n.fields({
       name: "s",
-      kind: S.oneOf(NODE_KINDS),
-      state: S.oneOf(NODE_STATES),
+      kind: readNodeKind,
+      state: readNodeState,
       last_seen_ms: "n?",
     }),
     always_on: n.o.always_on === undefined ? true : n.bool("always_on"),
@@ -172,7 +191,7 @@ const readCluster = S.obj({ topology: readTopology, nodes: S.arr(readHomeNode) }
 
 const readNotStartedReason = (v: unknown, p: string) => {
   const r = R(v, p);
-  const kind = r.oneOf("kind", ["not_configured", "no_session", "ended"] as const);
+  const kind = r.oneOf("kind", NOT_STARTED_KINDS);
   if (kind === "not_configured") return { kind };
   if (kind === "no_session") return { kind };
   return { kind, ...r.fields({ how: "s", at_ms: "n?" }) };
@@ -180,10 +199,7 @@ const readNotStartedReason = (v: unknown, p: string) => {
 
 function readSupervisorState(v: unknown, p: string) {
   const r = R(v, p);
-  const kind = r.oneOf(
-    "kind",
-    ["active", "idle", "needs_human", "unreachable", "not_started"] as const,
-  );
+  const kind = r.oneOf("kind", SUP_STATE_KINDS);
   if (kind === "not_started") return { kind, reason: readNotStartedReason(r.o.reason, `${p}.reason`) };
   const seen = r.fields({ session_id: "s", agent_id: "s", host: "s", last_seen_ms: "n?" });
   switch (kind) {
@@ -195,10 +211,10 @@ function readSupervisorState(v: unknown, p: string) {
       return {
         ...seen,
         kind,
-        ...r.fields({ since_ms: "n?", question: "s?", summary: "s?", reason_code: S.oneOf(ASKS) }),
+        ...r.fields({ since_ms: "n?", question: "s?", summary: "s?", reason_code: readAsk }),
       };
     case "unreachable":
-      return { ...seen, kind, reason: r.oneOf("reason", ["not_watched"] as const) };
+      return { ...seen, kind, reason: r.oneOf("reason", UNREACHABLE_REASONS) };
     default:
       return unknownKind(p, kind);
   }
@@ -220,7 +236,7 @@ const readSupervisor = S.obj({
 
 function readResidentState(v: unknown, p: string) {
   const r = R(v, p);
-  const kind = r.oneOf("kind", ["idle", "working", "waiting", "down"] as const);
+  const kind = r.oneOf("kind", RESIDENT_KINDS);
   if (kind === "idle") return { kind };
   if (kind === "working") return { kind, task: r.num("task") };
   if (kind === "waiting") return { kind, children: r.nums("children") };
@@ -246,7 +262,7 @@ const readAlwaysOn = S.obj({
 
 const readAgentRole = (v: unknown, p: string) => {
   const r = R(v, p);
-  const kind = r.oneOf("kind", ["supervisor", "resident", "worker"] as const);
+  const kind = r.oneOf("kind", ROLE_KINDS);
   if (kind === "supervisor") return { kind };
   if (kind === "worker") return { kind };
   return { kind, name: r.str("name") };
@@ -254,7 +270,7 @@ const readAgentRole = (v: unknown, p: string) => {
 
 const readDoing = (v: unknown, p: string) => {
   const r = R(v, p);
-  const kind = r.oneOf("kind", ["tool", "job", "task_step", "status"] as const);
+  const kind = r.oneOf("kind", DOING_KINDS);
   if (kind === "tool") return { kind, ...r.fields({ tool: "s", summary: "s?" }) };
   if (kind === "job") return { kind, job_kind: r.str("job_kind") };
   if (kind === "task_step") return { kind, state_label: r.str("state_label") };
@@ -297,6 +313,7 @@ const readHomeAgent = S.obj({
   label: "s?",
   remote: S.opt(readRemote),
 });
+const readHomeAgents = S.arr(readHomeAgent);
 
 const readAgents = (v: unknown, p: string) => {
   const r = R(v, p);
@@ -307,7 +324,7 @@ const readAgents = (v: unknown, p: string) => {
       waiting_human: "n",
       unreachable: "n",
       total: "n",
-      items: S.arr(readHomeAgent),
+      items: readHomeAgents,
     }),
     queued: r.optNum("queued") ?? 0,
   };
@@ -315,7 +332,7 @@ const readAgents = (v: unknown, p: string) => {
 
 const readMissionStatus = (v: unknown, p: string) => {
   const r = R(v, p);
-  const kind = r.oneOf("kind", ["halted", "active", "paused", "idle"] as const);
+  const kind = r.oneOf("kind", MISSION_STATUS_KINDS);
   if (kind === "halted")
     return { kind, ...r.fields({ reason: "s", at_ms: "n?", halt_event: "n?", gone: "s[]" }) };
   if (kind === "paused") return { kind, reason: r.optStr("reason") };
@@ -462,19 +479,14 @@ const readChoiceOption = S.obj({
   danger: "b",
   action: S.oneOf(CHOICE_ACTIONS),
 });
+const readChoiceOptions = S.arr(readChoiceOption);
 
 function readCapability(v: unknown, p: string) {
   const r = R(v, p);
-  const kind = r.oneOf(
-    "kind",
-    ["choices", "inline_text", "resume_mission", "read_only", "info_only"] as const,
-  );
+  const kind = r.oneOf("kind", CAPABILITY_KINDS);
   switch (kind) {
     case "choices":
-      return {
-        kind,
-        ...r.fields({ approval_id: "s", session_id: "s", options: S.arr(readChoiceOption) }),
-      };
+      return { kind, ...r.fields({ approval_id: "s", session_id: "s", options: readChoiceOptions }) };
     case "inline_text":
       return { kind, ...r.fields({ session_id: "s", command: "s?" }) };
     case "resume_mission":
@@ -491,7 +503,7 @@ function readCapability(v: unknown, p: string) {
 function readAttentionBucket(v: unknown, p: string): AttentionBucket {
   if (v === undefined) return { kind: "active" };
   const r = R(v, p);
-  const kind = r.oneOf("kind", ["active", "snoozed", "settled"] as const);
+  const kind = r.oneOf("kind", ATTENTION_KINDS);
   if (kind === "snoozed") return { kind, wake_at_ms: r.num("wake_at_ms") };
   if (kind === "settled") return { kind, settled_at_ms: r.num("settled_at_ms") };
   return { kind };
@@ -516,10 +528,7 @@ const readActionRequired = S.obj({
 
 function readLifecycle(v: unknown, p: string): UpgradeLifecycle {
   const r = R(v, p);
-  const kind = r.oneOf(
-    "kind",
-    ["pending", "trial_prepared", "committed", "rolled_back", "rollback_failed"] as const,
-  );
+  const kind = r.oneOf("kind", LIFECYCLE_KINDS);
   const update_id = r.str("update_id");
   switch (kind) {
     case "pending":
@@ -542,7 +551,7 @@ function readLifecycle(v: unknown, p: string): UpgradeLifecycle {
 
 const readRollout = (v: unknown, p: string): NodeRolloutStatus => {
   const ro = R(v, p);
-  const state = ro.oneOf("state", ["current", "upgrading", "rolled_back", "behind"] as const);
+  const state = ro.oneOf("state", ROLLOUT_STATES);
   return state === "upgrading"
     ? { state, tag: ro.optStr("tag") }
     : { state, tag: ro.str("tag") };
@@ -634,18 +643,22 @@ const names = (list: readonly string[], locale: Locale, shown = 3): string => {
 const nodeHref = (nodes: readonly string[]) =>
   nodes[0] ? `#/hardware?node=${encodeURIComponent(nodes[0])}` : "#/hardware";
 
-export function diagnosticHref(kind: string): string {
-  if (["credential_health", "model_auth"].includes(kind)) return "#/settings/subscriptions";
-  if (kind === "cost_budget") return "#/cost";
-  if (kind === "unverified_landings") return "#/features";
-  if (["source_main_red", "validator_defect", "feature_map_sync_stuck", "frontier_planner_stuck"].includes(kind))
-    return "#/missions";
-  if (["graft_watchdog_stale", "graft_host_alert"].includes(kind)) return "#/graft";
-  if (["disk_low", "memory_low", "tmpfs_high", "load_high", "node_lost", "archive_failed", "backup_stale",
-       "backup_budget", "drill_failed", "graft_unhealthy", "database_size", "gate_degradation",
-       "gate_toolchain_unhealthy"].includes(kind)) return "#/hardware";
-  return "#/fleet";
+const DIAGNOSTIC_ROUTES: Record<string, string> = {};
+for (const [href, kinds] of [
+  ["#/settings/subscriptions", "credential_health model_auth"],
+  ["#/cost", "cost_budget"],
+  ["#/features", "unverified_landings"],
+  ["#/missions", "source_main_red validator_defect feature_map_sync_stuck frontier_planner_stuck"],
+  ["#/graft", "graft_watchdog_stale graft_host_alert"],
+  [
+    "#/hardware",
+    "disk_low memory_low tmpfs_high load_high node_lost archive_failed backup_stale backup_budget drill_failed graft_unhealthy database_size gate_degradation gate_toolchain_unhealthy",
+  ],
+] as const) {
+  for (const k of kinds.split(" ")) DIAGNOSTIC_ROUTES[k] = href;
 }
+
+export const diagnosticHref = (kind: string): string => DIAGNOSTIC_ROUTES[kind] ?? "#/fleet";
 
 export function opsHandlerLabel(handler: OpsHandler, locale: Locale): string {
   return handler === "ops_resident"
@@ -665,72 +678,54 @@ export function reasonWords(
       const list = reason.alerts.map((a) => alertTitle(a, null, locale));
       return { text: `${title} · ${names(list, locale, 2)}`, href: diagnosticHref(reason.alerts[0]?.kind ?? "") };
     }
-    case "node_offline":
-      return {
-        text: t(`节点离线：${names(reason.nodes, "zh")}`, `Node offline: ${names(reason.nodes, "en")}`),
-        href: nodeHref(reason.nodes),
-      };
+    case "node_offline": {
+      const list = names(reason.nodes, locale);
+      return { text: t(`节点离线：${list}`, `Node offline: ${list}`), href: nodeHref(reason.nodes) };
+    }
     case "mission_halted": {
-      const ms = reason.missions.map((m) => `#${m.id} ${m.name}`);
+      const list = names(reason.missions.map((m) => `#${m.id} ${m.name}`), locale, 2);
       return {
-        text: t(`任务阻断：${names(ms, "zh", 2)}`, `Mission halted: ${names(ms, "en", 2)}`),
+        text: t(`任务阻断：${list}`, `Mission halted: ${list}`),
         href: reason.missions[0] ? `#/missions?mission=${reason.missions[0].id}` : "#/missions",
       };
     }
     case "supervisor_down":
       return { text: t(...DOWN_WORDS[reason.cause]), href: "#/fleet/session_supervisor" };
-    case "disk_full":
+    case "disk_full": {
+      const free = gib(reason.free_bytes);
       return {
-        text: t(
-          `磁盘 ${reason.label} 将满 · 剩 ${gib(reason.free_bytes)}，已停止新执行`,
-          `Disk ${reason.label} full · ${gib(reason.free_bytes)} free, no new executions`,
-        ),
+        text: t(`磁盘 ${reason.label} 将满 · 剩 ${free}，已停止新执行`, `Disk ${reason.label} full · ${free} free, no new executions`),
         href: "#/hardware",
       };
-    case "resident_missing":
-      return {
-        text: t(`常驻未运行：${names(reason.residents, "zh")}`, `Not running: ${names(reason.residents, "en")}`),
-        href: "#/agents",
-      };
-    case "node_degraded":
-      return {
-        text: t(`节点降级：${names(reason.nodes, "zh")}`, `Node degraded: ${names(reason.nodes, "en")}`),
-        href: nodeHref(reason.nodes),
-      };
+    }
+    case "resident_missing": {
+      const list = names(reason.residents, locale);
+      return { text: t(`常驻未运行：${list}`, `Not running: ${list}`), href: "#/agents" };
+    }
+    case "node_degraded": {
+      const list = names(reason.nodes, locale);
+      return { text: t(`节点降级：${list}`, `Node degraded: ${list}`), href: nodeHref(reason.nodes) };
+    }
     case "agents_unreachable":
       return {
-        text: t(
-          `${reason.count} 个执行者失联`,
-          `${reason.count} worker${reason.count === 1 ? "" : "s"} unreachable`,
-        ),
+        text: t(`${reason.count} 个执行者失联`, `${reason.count} worker${reason.count === 1 ? "" : "s"} unreachable`),
         href: "#/agents",
       };
     case "human_action_needed":
-      return {
-        text: t(`${reason.count} 项待你处理`, `${reason.count} to act on`),
-        href: "#/inbox",
-      };
-    case "low_memory":
-      return {
-        text: t(`内存不足 · 剩 ${gib(reason.available_bytes)}`, `Low memory · ${gib(reason.available_bytes)} free`),
-        href: "#/hardware",
-      };
-    case "low_disk":
-      return {
-        text: t(
-          `磁盘 ${reason.label} 不足 · 剩 ${gib(reason.free_bytes)}`,
-          `Low disk ${reason.label} · ${gib(reason.free_bytes)} free`,
-        ),
-        href: "#/hardware",
-      };
-    case "freshness_stale":
-      return {
-        text: t(
-          `部分数据未读到：${reason.sources.map((s) => SOURCE_WORDS[s][0]).join("、")}`,
-          `Not read now: ${reason.sources.map((s) => SOURCE_WORDS[s][1]).join(", ")}`,
-        ),
-        href: "#/hardware",
-      };
+      return { text: t(`${reason.count} 项待你处理`, `${reason.count} to act on`), href: "#/inbox" };
+    case "low_memory": {
+      const free = gib(reason.available_bytes);
+      return { text: t(`内存不足 · 剩 ${free}`, `Low memory · ${free} free`), href: "#/hardware" };
+    }
+    case "low_disk": {
+      const free = gib(reason.free_bytes);
+      return { text: t(`磁盘 ${reason.label} 不足 · 剩 ${free}`, `Low disk ${reason.label} · ${free} free`), href: "#/hardware" };
+    }
+    case "freshness_stale": {
+      const idx = locale === "zh" ? 0 : 1;
+      const list = reason.sources.map((s) => SOURCE_WORDS[s][idx]).join(locale === "zh" ? "、" : ", ");
+      return { text: t(`部分数据未读到：${list}`, `Not read now: ${list}`), href: "#/hardware" };
+    }
     default:
       return unknownKind("reason", reason);
   }
@@ -802,6 +797,12 @@ export function supervisorBadge(
   return { label: tr(locale, zh, en), tone };
 }
 
+const ASK_WORDS: Record<Exclude<(typeof ASKS)[number], "question">, [string, string]> = {
+  permission: ["等你批准一个权限确认", "Waiting for you to approve a permission prompt"],
+  end_stalled: ["退出一直失败，需要你处理", "Its end keeps failing: settle it"],
+  blocked: ["遇到接口故障或交互确认，已暂停等待处理", "Blocked on an API error or interactive prompt"],
+};
+
 export function supervisorLine(state: SupervisorState, locale: Locale, now: number): string {
   const t = (zh: string, en: string) => tr(locale, zh, en);
   switch (state.kind) {
@@ -810,12 +811,10 @@ export function supervisorLine(state: SupervisorState, locale: Locale, now: numb
     case "idle":
       return state.summary ?? t("本轮已结束，等待下一条输入", "Its turn ended; waiting for the next input");
     case "needs_human":
-      if (state.reason_code === "permission")
-        return t("等你批准一个权限确认", "Waiting for you to approve a permission prompt");
-      if (state.reason_code === "end_stalled")
-        return t("退出一直失败，需要你处理", "Its end keeps failing: settle it");
+      if (state.reason_code === "permission" || state.reason_code === "end_stalled")
+        return t(...ASK_WORDS[state.reason_code]);
       if (state.reason_code === "blocked")
-        return state.question ?? t("遇到接口故障或交互确认，已暂停等待处理", "Blocked on an API error or interactive prompt");
+        return state.question ?? t(...ASK_WORDS.blocked);
       return state.question === null
         ? t("它向你提了一个问题", "It asked you a question")
         : t(`向你提问：${state.question}`, `Asks you: ${state.question}`);
@@ -824,15 +823,17 @@ export function supervisorLine(state: SupervisorState, locale: Locale, now: numb
         "没有 Bridge 在看它：工厂循环停了，或主机断了",
         "No Bridge watches it: the factory loop is down or its host is cut off",
       );
-    case "not_started":
+    case "not_started": {
       if (state.reason.kind === "not_configured")
         return t("本机未配置主控（SPAWN_SUPERVISOR）", "This host runs no supervisor (SPAWN_SUPERVISOR)");
       if (state.reason.kind === "no_session")
         return t("主控应当运行，但从未启动过会话", "Expected to run, but it has never started a session");
+      const age = state.reason.at_ms !== null ? ageText(now - state.reason.at_ms, locale) : null;
       return t(
-        `会话已结束（${state.reason.how}）${state.reason.at_ms !== null ? `，${ageText(now - state.reason.at_ms, "zh")}前` : ""}`,
-        `Its session ended (${state.reason.how})${state.reason.at_ms !== null ? `, ${ageText(now - state.reason.at_ms)} ago` : ""}`,
+        `会话已结束（${state.reason.how}）${age ? `，${age}前` : ""}`,
+        `Its session ended (${state.reason.how})${age ? `, ${age} ago` : ""}`,
       );
+    }
     default:
       return unknownKind("supervisor.state", state);
   }
@@ -967,13 +968,11 @@ export function subjectWords(
       };
     case "agent_waiting": {
       const asked =
-        s.ask === "permission"
-          ? t("等你批准一个权限确认", "Waiting for you to approve a permission prompt")
-          : s.ask === "end_stalled"
-            ? t("退出一直失败，需要你处理", "Its end keeps failing: settle it")
-            : s.ask === "blocked"
-              ? (s.text ?? t("遇到接口故障或交互确认，已暂停等待处理", "Blocked on an API error or interactive prompt"))
-              : (s.text ??
+        s.ask === "permission" || s.ask === "end_stalled"
+          ? t(...ASK_WORDS[s.ask])
+          : s.ask === "blocked"
+            ? (s.text ?? t(...ASK_WORDS.blocked))
+            : (s.text ??
               (s.ask === null && s.label.trim()
                 ? labelWords(s.label, locale)
                 : t("它在等你回复", "It waits for your reply")));

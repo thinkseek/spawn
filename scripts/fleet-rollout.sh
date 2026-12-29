@@ -54,6 +54,17 @@ fi
 if [[ "$home_url" == *"/api/home"* ]]; then agents_url="${home_url/\/api\/home/\/api\/agents}"
 elif [[ "$truth_url" == *"/api/features/truth"* ]]; then agents_url="${truth_url/\/api\/features\/truth/\/api\/agents}"
 else agents_url="http://127.0.0.1:8787/api/agents"; fi
+is_loopback_http() { [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])([:/]|$) ]]; }
+require_https_url() {
+  local label=$1 url=$2
+  [[ "$url" == https://* ]] && return 0
+  [[ "$label" != release-base-url ]] && is_loopback_http "$url" && return 0
+  die_usage "$label must use https://: $(redact_url "$url")"
+}
+require_https_url truth-url "$truth_url"
+require_https_url home-url "$home_url"
+require_https_url agents-url "$agents_url"
+require_https_url release-base-url "$release_base_url"
 
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{8}$ ]] || die_usage "tag must look like v<major>.<minor>.<rev>-<8 lowercase hex>, got '$tag'"
 [[ "$anchor" =~ ^[0-9a-f]{4,40}$ ]] || die_usage "--anchor must be a hex git SHA prefix, got '$anchor'"
@@ -114,8 +125,8 @@ tag="__TAG__" rsi="__RSI_DIR__" artifact_dir="__ARTIFACT_DIR__" release_base="__
 stage="$rsi/.fleet-stage-$tag" rel="$rsi/releases/$tag"; mkdir -p "$stage" "$rel"
 if [ -n "$artifact_dir" ]; then cp -- "$artifact_dir/spawn-linux-aarch64.tar.gz" "$artifact_dir/SHA256SUMS.aarch64" "$stage/"
 else
-  curl -fsSL --retry 3 --max-time 600 --speed-limit 32768 --speed-time 60 -o "$stage/spawn-linux-aarch64.tar.gz" "$release_base/$tag/spawn-linux-aarch64.tar.gz"
-  curl -fsSL --retry 3 --max-time 120 --speed-limit 32768 --speed-time 60 -o "$stage/SHA256SUMS.aarch64" "$release_base/$tag/SHA256SUMS.aarch64"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --retry 3 --max-time 600 --speed-limit 32768 --speed-time 60 -o "$stage/spawn-linux-aarch64.tar.gz" "$release_base/$tag/spawn-linux-aarch64.tar.gz"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --retry 3 --max-time 120 --speed-limit 32768 --speed-time 60 -o "$stage/SHA256SUMS.aarch64" "$release_base/$tag/SHA256SUMS.aarch64"
 fi
 (cd "$stage" && sha256sum -c --strict SHA256SUMS.aarch64)
 tar --no-same-owner --no-same-permissions -xzf "$stage/spawn-linux-aarch64.tar.gz" -C "$rel"
@@ -189,9 +200,11 @@ if [ -f "$token_file" ] && [ ! -L "$token_file" ]; then
   else tok=$(tr -d '\r\n' <"$token_file"); fi
 fi
 body=$(mktemp "${TMPDIR:-/tmp}/fleet-align.XXXXXX"); trap 'rm -f -- "$body"' EXIT
+proto_for() { [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])([:/]|$) ]] && printf '=https,http' || printf '=https'; }
 curl_get() {
-  if [ -n "$tok" ]; then printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -sS --connect-timeout 5 --max-time 15 -K - -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true
-  else curl -sS --connect-timeout 5 --max-time 15 -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true; fi
+  local proto; proto=$(proto_for "$1")
+  if [ -n "$tok" ]; then printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -q -sS --proto "$proto" --proto-redir '=https' --max-redirs 3 --connect-timeout 5 --max-time 15 -K - -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true
+  else curl -q -sS --proto "$proto" --proto-redir '=https' --max-redirs 3 --connect-timeout 5 --max-time 15 -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true; fi
 }
 code=$(curl_get "$url"); [ "$code" = "200" ] || { echo "truth alignment: HTTP $code" >&2; exit 1; }
 snap=$(jq -r '.snapshot_head // empty' "$body" 2>/dev/null || true) clean=$(jq -r '.purity.clean // empty' "$body" 2>/dev/null || true)

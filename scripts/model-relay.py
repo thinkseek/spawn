@@ -31,6 +31,10 @@ STREAM_BACKOFF = (2, 4, 8, 16)
 STREAM_TAIL = CHUNK + 64
 SERVER_ERRORS = {429, 500, 502, 503, 504, 529}
 FAILOVER_ERRORS = {402, 429, 500, 502, 503, 504, 529}
+
+
+def is_failover_status(status, has_model):
+    return status in FAILOVER_ERRORS or (status == 404 and has_model)
 DEEPSEEK_SILENCE = 60
 STREAM_BUDGET = 120
 CREDENTIAL = "deepseek.api-key"
@@ -313,7 +317,7 @@ def handler(settings):
                             raise
                     if response is not None:
                         status = response.status if hasattr(response, "status") else response.code
-                        if can_failover and not self._started and status in FAILOVER_ERRORS:
+                        if can_failover and not self._started and is_failover_status(status, bool(sent_as)):
                             try:
                                 self._error_head = response.read(300)
                             except OSError as read_err:
@@ -431,7 +435,7 @@ def handler(settings):
                     if start is not None:
                         return self._pass_live(response, start)
                 elif response is not None and status not in SERVER_ERRORS:
-                    if allow_failover and status in FAILOVER_ERRORS:
+                    if allow_failover and is_failover_status(status, True):
                         try:
                             self._error_head = response.read(300)
                         except OSError as read_err:

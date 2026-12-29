@@ -17,17 +17,35 @@ as live vendor, Keep, node, or production proof.
 
 ## Run
 
-Build the binaries from the exact repository HEAD first:
+From a clean checkout, build both executables into a **new external target**
+(the `mkdir` without `-p` deliberately refuses an existing target). Stamp the
+full HEAD into `spawn version` and capture the two binary hashes at build time:
 
 ```sh
+set -eu
+test -z "$(git status --porcelain)"
+head=$(git rev-parse HEAD)
 export PATH="$HOME/.cargo/bin:/data00/spawn-gate-toolchain/current/bin:$PATH"
 export CARGO_TARGET_DIR=/data01/autoprogram/w5-target/w5-1
 export TMPDIR=/data01/autoprogram/w5-tmp/w5-1
-cargo build --locked --bin spawn --bin spawn-hc
+mkdir -p "$(dirname "$CARGO_TARGET_DIR")" "$TMPDIR"
+mkdir "$CARGO_TARGET_DIR"
+SPAWN_BUILD_SHA="$head" cargo build --locked --bin spawn --bin spawn-hc
+test "$(git rev-parse HEAD)" = "$head"
+test -z "$(git status --porcelain)"
+(cd "$CARGO_TARGET_DIR/debug" && { printf '%s\n' "$head"; sha256sum spawn spawn-hc; } > epic-727.build)
 
 python3 -I evals/epic-727/run_scenarios.py \
+  --cargo-target-dir "$CARGO_TARGET_DIR" \
   --out /data01/autoprogram/artifacts/wave5/epic-727-scorecard.json
 ```
+
+To reuse a trusted build, keep `spawn`, its sibling `spawn-hc`, and the original
+`epic-727.build` together; pass `--spawn-bin /path/to/spawn`. Do not regenerate
+a receipt for an unknown binary. Before database setup the harness compares the
+receipt's commit and both hashes, and independently requires the full compiled
+SHA from `spawn version` to equal checkout HEAD. `spawn-hc` does not expose a
+Spawn commit; its provenance comes from the same-build receipt, not its version.
 
 The script:
 
@@ -56,8 +74,10 @@ leaves it in place, and records the refusal in
 `isolation.teardown_errors` in the scorecard. The serve log file handle is
 closed when `spawn serve` stops.
 
-Ambient `SPAWN_DATABASE_URL` is removed from child environments. The scorecard
-never contains the database password, URL userinfo, signing key material, or
+The runtime uses an allowlisted environment: neither ambient `SPAWN_DATABASE_URL`
+nor `SPAWN_SERVE_DATABASE_URL` can select a database. Before migration, the
+harness checks the server's port and data directory and reads its actual version.
+The scorecard never contains the database password, URL userinfo, signing key material, or
 raw credential values. Every account identifier — including all
 `observed.audit` rows and any string nested in evidence — is masked with the
 same first-character/`***@domain` form used by the subscription pool view, and
@@ -69,7 +89,7 @@ a recursive email/secret redactor runs over the whole scorecard.
 | --- | --- | --- |
 | S1 | 接入即用 | `policy account/grant/dispatch`, task creation, `/api/subscriptions`, `/api/tasks`, `/api/home`, revocation |
 | S2 | 单账号耗尽 | locked-account wait; lock refuses a fallback candidate **before** it is cleared; authorized independent bounded pool; real outbound receipt; same-idempotency-key paid replay blocked at the reservation boundary and subscription replay blocked by the dedicated `spawn_dispatch_idempotency` fence. S2 executes **2 total isolated vendor calls — 1 metered paid fallback + 1 subscription** — and both are strictly once-only on replay (`vendor_calls == 2` for the scenario, `1` per boundary); masked audit |
-| S3 | 所有订阅耗尽 | subscription denial, `paid_not_authorized` with the isolated vendor URL configured, zero outbound calls, durable recovery event, serve restart |
+| S3 | 所有订阅耗尽 | subscription and unauthorized PAYG denials with a vendor URL configured; zero outbound calls; `/api/missions` folds a SQL-seeded `retry_scheduled` event into one pending attempt with the same deadline across a **serve** restart. The supervisor does not produce the event, consume a wake or enqueue a successor. |
 | S4 | 节点中断 | checkpoint API **body** digest/field assertions, remote-agent enqueue/recover, lease fencing, stale result rejection, recovery onto a distinct replacement node `w5-node-s4-b`; failed recovery is a hard FAIL |
 | S5 | 模型交接 | cross-project 403 refusal, approved handoff, persisted `spec->'handoff'` goal/constraints/progress/attribution fields, CLI recovery, target-model persistence, asserted `grade route` JSON |
 | S6 | 离线一夜 | interval misfire skip/catch-up, event deduplication, automation reconciliation, draft-only outbound block |
@@ -88,6 +108,13 @@ fallback make zero calls). Production vendor quota timing, Keep leases, and
 signed receipts remain live-only boundaries; the harness makes no real
 production-host claim.
 
+S5 checks the CLI successor against two distinct inputs: its goal is the
+original enqueued prompt, while its progress summary comes from the checkpoint.
+It must also carry the approved envelope's completed and pending items and its
+fixture test result. A successor rebuilt with empty work lists or only a digest
+check **fails** S5, even if its snapshot and model match. This is a product
+coverage gap, not evidence that a real model consumed the handoff.
+
 ## Status meanings
 
 Per-scenario statuses:
@@ -101,7 +128,7 @@ Per-scenario statuses:
 
 `overall_status` is computed from **all eight** scenarios being present:
 
-- `FAILED`: any scenario is `FAIL`, or fewer than eight scenarios ran;
+- `FAILED`: any scenario is `FAIL`, fewer than eight scenarios ran, or teardown recorded an error;
 - `ALL_VERIFIED_ISOLATED`: all eight scenarios are `VERIFIED_ISOLATED`;
 - `ISOLATED_PARTIAL_EVIDENCE_NO_FAILURES`: 8/8 scenarios ran with zero FAIL
   and at least one `PARTIAL_ISOLATED`, with explicit `live_only_checkboxes`.

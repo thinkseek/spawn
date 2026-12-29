@@ -2,9 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use rustix::fs::OFlags;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -69,9 +72,25 @@ pub(super) fn take(run: &Run) -> Part {
 pub(super) fn write_local(root: &Path, bytes: &[u8]) -> Result<(), String> {
     let path = root.join(LOCAL_MANIFEST);
     let part = root.join(format!("{LOCAL_MANIFEST}.part"));
-    fs::write(&part, bytes)
-        .and_then(|()| fs::rename(&part, &path))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed();
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(&part)
+        .map_err(|e| format!("{}: {e}", part.display()))?;
+    let write = (|| -> std::io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = write.and_then(|()| fs::rename(&part, &path)) {
+        let _ = fs::remove_file(&part);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 type Walked = (Vec<(String, PathBuf)>, Vec<String>);
@@ -550,6 +569,20 @@ mod tests {
         }
         std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o700))
             .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_dir_write_local_refuses_symlink_part() {
+        let root = std::env::temp_dir().join(format!("spawn-sync-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, root.join(format!("{LOCAL_MANIFEST}.part"))).unwrap();
+        assert!(write_local(&root, b"new").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(!root.join(LOCAL_MANIFEST).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

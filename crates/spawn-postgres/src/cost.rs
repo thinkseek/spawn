@@ -936,22 +936,26 @@ impl PostgresStore {
     /// Replace `agent`'s counted archive file marks.
     pub fn cost_archive_mark(&self, agent: &str, files: &[ArchiveFile]) -> Result<(), StoreError> {
         let files = to_json_arg("the files", files)?;
-        self.exec_void(
-            "with given as (
-                 select x.* from jsonb_to_recordset($2::jsonb)
-                     as x(file text, length bigint, modified_ms bigint)
-             ), gone as (
-                 delete from spawn_cost_archive_files f
-                  where f.agent_id = $1 and f.file not in (select file from given)
-             )
-             insert into spawn_cost_archive_files as f
-                 (agent_id, file, length, modified_ms, counted_at_ms)
-             select $1, g.file, g.length, g.modified_ms, spawn_now_ms() from given g
-             on conflict (agent_id, file) do update
-                 set length = excluded.length, modified_ms = excluded.modified_ms,
-                     counted_at_ms = excluded.counted_at_ms",
-            &[&agent, &files],
-        )
+        self.in_cost_write_tx(|tx| {
+            tx.execute(
+                "with given as (
+                     select x.* from jsonb_to_recordset($2::jsonb)
+                         as x(file text, length bigint, modified_ms bigint)
+                 ), gone as (
+                     delete from spawn_cost_archive_files f
+                      where f.agent_id = $1 and f.file not in (select file from given)
+                 )
+                 insert into spawn_cost_archive_files as f
+                     (agent_id, file, length, modified_ms, counted_at_ms)
+                 select $1, g.file, g.length, g.modified_ms, spawn_now_ms() from given g
+                 on conflict (agent_id, file) do update
+                     set length = excluded.length, modified_ms = excluded.modified_ms,
+                         counted_at_ms = excluded.counted_at_ms",
+                &[&agent, &files],
+            )
+            .map_err(|e| crate::backend(&e))?;
+            Ok(((), false))
+        })
     }
 
     /// Read-only `REPEATABLE READ` bill-reconciliation and attestation view over `[since_ms, until_ms)`.

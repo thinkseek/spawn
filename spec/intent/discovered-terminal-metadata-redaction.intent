@@ -1,0 +1,19 @@
+# Spec 39: Discovered terminal metadata redaction across CLI, Herdr, and bridge
+# Anchors PR #1226 (Audit 120 P2-10): DiscoveredTerminal::redact_metadata redacts
+# credentials across every metadata field and sanitizes display text, and CLI
+# agent ls, local Herdr discovery, and node bridge listing all call it.
+
+node discovered-terminal-metadata-redaction
+  must_hold: DiscoveredTerminal::redact_metadata redacts driver_kind cwd argv labels origin owner_session terminal_name workspace exit Lost reason session path native_session_id cwd telemetry active_command and ReadFailed reason while sanitizing name title agent 120-char current_activity and screen_preview
+  must_hold: agent_cmd run_ls_command calls terminal.redact_metadata for every discovered terminal instead of inline title agent activity and preview sanitization
+  must_hold: spawn-host herdr_global local discovery and spawn-node-proto NodeTerminalSummary::to_discovered in terminal_bridge call redact_metadata before returning discovered terminals
+  must_not: Leak embedded credentials such as API keys bearer tokens or URL userinfo from argv labels cwd origin session telemetry exit reasons or display text
+  must_not: Keep per-field inline sanitization in agent ls that omits credential redaction of driver_kind cwd argv labels origin session and telemetry
+  must_not: Return local Herdr or bridged node discovered terminals without invoking redact_metadata on the assembled record
+  positive p_redact_metadata_secrets oracle=test:discovered_terminal_metadata_redacts_embedded_secrets: Protocol test pins secret redaction across root node bridge discovery metadata
+  positive p_cli_ls_redacts oracle=test:discovered_terminal_metadata_redaction_source_contract: Source contract pins redact_metadata fields and CLI ls invocation
+  positive p_host_and_bridge_redact oracle=test:discovered_terminal_metadata_discovery_source_contract: Source contract pins Herdr global and bridge to_discovered redaction calls
+  positive p_behavioral_oracle oracle=test:phase13_intent_spec_net_contract_oracle: Behavior contract redacts a discovered terminal with secrets in every metadata field
+  counterexample c_secret_leak oracle=test:discovered_terminal_metadata_redaction_refusal_contract: Unredacted argv labels cwd origin session telemetry or display secrets must never pass
+  counterexample c_inline_sanitize oracle=test:discovered_terminal_metadata_redaction_refusal_contract: Inline agent ls sanitization without redact_metadata must never pass
+  counterexample c_unredacted_discovery oracle=test:discovered_terminal_metadata_redaction_refusal_contract: Herdr global or bridge returning discovered terminals without redact_metadata must never pass

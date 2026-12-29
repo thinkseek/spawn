@@ -1,0 +1,21 @@
+# Spec 40: IPC pool zero-I/O idle probe, home store reuse, and preflight fsmonitor hardening
+# Anchors PR #1227 (Audit 137) serve IPC pool zero-I/O is_closed drop eviction,
+# IdleConn returned_at tracking, 30s IDLE_VERIFY_AFTER probe and forced probe retry,
+# and home read_core store reuse; and PR #1214 preflight git capture with
+# core.fsmonitor=false bounded pipes plus deliver seal nofollow regular-file reads.
+
+node pool-idle-probe-home-store-reuse-and-preflight-fsmonitor
+  must_hold: serve/ipc PoolSlot::drop evicts with zero-I/O PostgresStore::is_closed, idle entries track returned_at and idle_for, checkout_verified probes reused connections only after IDLE_VERIFY_AFTER 30s, and with_read retries through checkout_probed
+  must_hold: serve/home read_core reuses its opened store for merged_nodes and alerts active_window filtered by retain_active_alerts instead of reopening nodes or alerts after dropping the store
+  must_hold: coord_cli git_capture_bounded runs controller_git with core.fsmonitor=false core.hooksPath=/dev/null core.attributesFile=/dev/null and capped stdout that kills over-budget git, preflight git_capture uses it with --no-ext-diff, and deliver seal preflight_file reads through O_NOFOLLOW regular-file capped reads
+  must_not: Run a backend_pid query inside PoolSlot::drop or probe every reused idle connection instead of only when aged past IDLE_VERIFY_AFTER
+  must_not: Reopen the home store for nodes or active alerts after read_core already holds it or drop the retain_active_alerts filter
+  must_not: Run repo-local fsmonitor hooks during preflight git capture or follow symlinks and non-regular files when reading handoff preflight input
+  positive p_pool_zero_io_evict oracle=test:ipc_pool_zero_io_return_idle_probe_and_dead_eviction: Integration test pins zero-I/O drop eviction reuse retry and 30s idle probe replacement
+  positive p_home_store_reuse oracle=test:pool_home_preflight_fsmonitor_source_contract: Source contract pins read_core store reuse for nodes and alerts
+  positive p_preflight_fsmonitor oracle=test:preflight_git_ignores_repo_fsmonitor_hook: Unit test pins preflight ignoring a repo-local fsmonitor hook
+  positive p_handoff_nofollow oracle=test:preflight_file_rejects_symlink_and_non_regular: Unit test pins handoff preflight rejecting symlinks and non-regular files
+  positive p_behavioral_oracle oracle=test:phase13_intent_spec_net_contract_oracle: Behavior contract keeps store reuse and fsmonitor or symlink hardening contracts
+  counterexample c_pool_drop_probe oracle=test:pool_home_preflight_fsmonitor_refusal_contract: backend_pid queries in PoolSlot::drop or unconditional idle probes must never pass
+  counterexample c_home_reopen oracle=test:pool_home_preflight_fsmonitor_refusal_contract: Reopening nodes or alerts after dropping the read_core store must never pass
+  counterexample c_fsmonitor_or_symlink oracle=test:pool_home_preflight_fsmonitor_refusal_contract: Repo-local fsmonitor execution or symlink-following handoff reads must never pass

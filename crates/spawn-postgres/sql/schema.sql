@@ -219,7 +219,27 @@ create table if not exists spawn_session_state (
     observation          jsonb,
     observation_seq      bigint,
     observation_event_id bigint,
-    observation_at_ms    bigint);
+    observation_at_ms    bigint,
+    tool_calls           bigint not null default 0,
+    executions           bigint not null default 0);
+do $$ begin
+    if not exists (select 1 from pg_attribute
+                    where attrelid = 'spawn_session_state'::regclass and attname = 'tool_calls' and not attisdropped) then
+        alter table spawn_session_state
+            add column tool_calls bigint not null default 0,
+            add column executions bigint not null default 0;
+        update spawn_session_state p
+           set tool_calls = coalesce(c.tool_calls, 0),
+               executions = coalesce(c.executions, 0)
+          from (select session_id,
+                       count(*) filter (where event_name = 'tool.started') as tool_calls,
+                       count(*) filter (where event_name = 'execution.started') as executions
+                  from spawn_events
+                 where event_name in ('tool.started', 'execution.started')
+                 group by session_id) c
+         where p.session_id = c.session_id;
+    end if;
+end $$;
 
 -- Control and terminal audit streams are log-only. A managed start promotes even a prefixed session and refolds its entire history.
 create or replace function spawn_projects_session(p_session text) returns boolean language sql stable as $$
@@ -237,11 +257,15 @@ begin
     perform spawn_lock_migrate_shared();
     perform pg_advisory_xact_lock(1399957401, hashtext(p_session));
     insert into spawn_session_state
+        (session_id, agent_id, last_session_seq, last_event_id, last_event_at_ms, event_count,
+         observation, observation_seq, observation_event_id, observation_at_ms, tool_calls, executions)
     select f.session_id, a.agent_id, f.last_session_seq, f.last_event_id, f.last_event_at_ms, f.event_count,
-           o.observation, o.session_seq, o.id, o.recorded_at_ms
+           o.observation, o.session_seq, o.id, o.recorded_at_ms, f.tool_calls, f.executions
     from (
         select e.session_id, max(e.session_seq) as last_session_seq, max(e.id) as last_event_id,
-               max(e.recorded_at_ms) as last_event_at_ms, count(*) as event_count
+               max(e.recorded_at_ms) as last_event_at_ms, count(*) as event_count,
+               count(*) filter (where e.event_name = 'tool.started') as tool_calls,
+               count(*) filter (where e.event_name = 'execution.started') as executions
         from spawn_events e
         -- The control stream belongs to no agent (§10.1).
         where e.session_id = p_session and p_session <> 'session_control' group by e.session_id) f
@@ -257,7 +281,8 @@ begin
         last_session_seq     = excluded.last_session_seq, last_event_id        = excluded.last_event_id,
         last_event_at_ms     = excluded.last_event_at_ms, event_count          = excluded.event_count,
         observation          = excluded.observation, observation_seq      = excluded.observation_seq,
-        observation_event_id = excluded.observation_event_id, observation_at_ms    = excluded.observation_at_ms;
+        observation_event_id = excluded.observation_event_id, observation_at_ms    = excluded.observation_at_ms,
+        tool_calls           = excluded.tool_calls, executions           = excluded.executions;
 end $$;
 
 -- One session per agent, one agent per session.
@@ -374,7 +399,9 @@ begin
             observation          = case when v_obs then p_kind -> 'detail' -> 'observation' else p.observation end,
             observation_seq      = case when v_obs then v_seq else p.observation_seq end,
             observation_event_id = case when v_obs then v_id else p.observation_event_id end,
-            observation_at_ms    = case when v_obs then v_at else p.observation_at_ms end
+            observation_at_ms    = case when v_obs then v_at else p.observation_at_ms end,
+            tool_calls           = p.tool_calls + case when p_kind ->> 'name' = 'tool.started' then 1 else 0 end,
+            executions           = p.executions + case when p_kind ->> 'name' = 'execution.started' then 1 else 0 end
         where p.session_id = p_session and p.last_session_seq = v_seq - 1;
         if not found then
             perform spawn_session_fold(p_session);
@@ -3212,6 +3239,7 @@ declare
     v_at bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select a.out_id, a.out_at into v_id, v_at
       from spawn_append_trusted('agent_control', 'session_control', null, 'control', null,
                                 jsonb_build_object('name', 'control.recorded',
@@ -3265,6 +3293,7 @@ declare
     v_event record;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     delete from mission_task_stage_facts;
@@ -3306,6 +3335,7 @@ declare
     v_source jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if v_caller is null then
         raise exception '% may not add missions', session_user using errcode = '42501';
@@ -3366,6 +3396,7 @@ begin
         perform pg_advisory_xact_lock(1399957337);
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if spawn_mission_caller() is null then
         raise exception '% may not close missions', session_user using errcode = '42501';
@@ -3419,6 +3450,7 @@ declare
     v_preset grading_presets%rowtype;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if v_caller is null then
         raise exception '% may not assign tasks', session_user using errcode = '42501';
@@ -3533,6 +3565,7 @@ declare
     v_session text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id, session_id into v_lock_mission, v_session
       from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
@@ -3596,6 +3629,7 @@ declare
     v_id bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || p_session));
@@ -3636,6 +3670,7 @@ declare
     v_id bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || p_session));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not send commands to sessions', session_user using errcode = '42501';
@@ -3742,6 +3777,7 @@ declare
     v_latest_contract_digest text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     perform pg_advisory_xact_lock(1399957404, hashtext(current_schema() || '/' || p_session));
@@ -3813,6 +3849,7 @@ declare
     v_lock_mission bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is distinct from 'owner' then
@@ -4083,6 +4120,7 @@ declare
     v_note text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is distinct from 'owner' then
@@ -4129,6 +4167,7 @@ declare
     v_inserted boolean;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select a.out_id, a.out_at, a.out_inserted into v_id, v_at, v_inserted
       from spawn_append_trusted('agent_control', 'session_control', null, 'control', p_key,
                                 jsonb_build_object('name', 'control.recorded',
@@ -4687,6 +4726,7 @@ declare
     v_state text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     v_contract := spawn_coord_record_json(p_contract, 'contract');
     if spawn_coord_canonical_contract(v_contract) collate "C" <> p_contract collate "C" then
         raise exception 'a contract is its canonical spawn-context-v1 text: fields in order, sets sorted, no whitespace'
@@ -4761,6 +4801,7 @@ declare
     v_superseded_by text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is null then
         raise exception '% may not record decisions', session_user using errcode = '42501';
@@ -4809,6 +4850,7 @@ declare
     v_sibling mission_tasks;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record drifts', session_user using errcode = '42501';
     end if;
@@ -4879,6 +4921,7 @@ declare
     v_lock_mission bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is distinct from 'owner' then
@@ -4902,6 +4945,7 @@ declare
     v_first bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is distinct from 'owner' then
@@ -4938,6 +4982,7 @@ declare
     v_record jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is null then
@@ -5029,6 +5074,7 @@ declare
     v_record jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is null then
@@ -5335,6 +5381,7 @@ declare
     v_restart jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
@@ -5406,6 +5453,7 @@ declare
     v_lock_mission bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is null then
@@ -5442,6 +5490,7 @@ begin
         raise exception 'task % landing push is in flight; retry after landing hold clears', p_task using errcode = '55P03';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if not exists (
@@ -5469,6 +5518,7 @@ declare
     v_contract jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     if spawn_mission_caller() is distinct from 'owner' then
@@ -5548,6 +5598,7 @@ declare
     v_job_kind text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     select * into v_task from mission_tasks where id = p_task;
@@ -5618,6 +5669,7 @@ declare
     v_contract_digest text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_lock_mission));
     select * into v_old from mission_tasks where id = p_task;
@@ -5728,6 +5780,7 @@ begin
     end if;
     v_norm_reason := nullif(btrim(coalesce(p_reason, '')), '');
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     -- Global L2(0) strictly precedes per-mission L2 in restart_as / reassign_as.
     perform pg_advisory_xact_lock(1399957402, 0);
     select e.id, e.kind -> 'detail' -> 'record' as r into v_first
@@ -5809,6 +5862,7 @@ declare
     v_repo text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     select mission_id into v_lock_mission from mission_tasks where id = p_task;
     if v_lock_mission is not null then
@@ -5912,6 +5966,7 @@ declare
     v_caller text := spawn_mission_caller();
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if v_caller is null then
         raise exception '% may not propose residents', session_user using errcode = '42501';
@@ -5937,6 +5992,7 @@ end $$;
 create or replace function spawn_resident_approve(p_name text) returns void language plpgsql security definer as $$
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only a human approves a resident' using errcode = '42501';
@@ -5953,6 +6009,7 @@ declare
     v_lock_key integer;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     for v_lock_key in
         select distinct spawn_mission_lock_key(k.mission_id) as lock_key
@@ -5998,6 +6055,7 @@ declare
     v_collision text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only a human sets a mission''s gate' using errcode = '42501';
@@ -6107,6 +6165,7 @@ declare
     v_key text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only a human sets a mission''s gate' using errcode = '42501';
@@ -6226,6 +6285,7 @@ declare
     v_carried boolean := false;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not assign objectives', session_user using errcode = '42501';
@@ -6354,6 +6414,7 @@ declare
     v_pause bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only a human resumes a halted or paused mission' using errcode = '42501';
@@ -6407,6 +6468,7 @@ declare
     v_pause bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner (a human) pauses a mission; % may not', session_user using errcode = '42501';
@@ -6445,6 +6507,7 @@ begin
         raise exception 'a resume names its mission and the halt it resumes' using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     -- Serialize resumes for this mission under L2(p_mission).
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     select e.id, e.kind -> 'detail' -> 'record' as r into v_first
@@ -6492,6 +6555,7 @@ begin
         raise exception 'a pause''s reason is at most 500 characters' using errcode = '22023';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(p_mission));
     if p_key is not null then
         if p_key = '' or octet_length(p_key) > 256 or p_key ~ '[[:cntrl:]]' then
@@ -6533,6 +6597,7 @@ declare
     v_cleared jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     if spawn_mission_caller() is distinct from 'owner' then
@@ -6568,6 +6633,7 @@ create or replace function spawn_source_push_request(p_source text, p_commit tex
 returns bigint language plpgsql security definer as $$
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner lands on a source' using errcode = '42501';
@@ -6622,6 +6688,7 @@ declare
     v_lock_mission bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     -- The mission lock of the record's mission: a task's records name the task by `id`, a halt and an `objective.solved` the mission.
     if v_rec_type = 'task.landed' then
         perform pg_advisory_xact_lock(1399957402, 0);
@@ -7182,6 +7249,7 @@ begin
         raise exception '% may not land work', session_user using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     if exists (select 1 from mission_tasks k where k.id = p_task and k.state = 'landing')
        and spawn_task_may_move(p_task, 'landing') then
         return true;
@@ -7258,6 +7326,7 @@ declare
     v_id bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner holds a source' using errcode = '42501';
@@ -7295,6 +7364,7 @@ declare
     v_waiting jsonb;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception 'only the owner releases a source' using errcode = '42501';
@@ -7330,27 +7400,22 @@ create index if not exists spawn_events_control_task_gated_verdict
     on spawn_events ((kind -> 'detail' -> 'record' ->> 'verdict'), recorded_at_ms, session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded'
       and (kind -> 'detail' -> 'record' ->> 'type') = 'task.gated';
-create index if not exists spawn_events_control_source_away
-    on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and (kind -> 'detail' -> 'record' ->> 'type') in ('alert.fired', 'alert.cleared')
-      and (kind -> 'detail' -> 'record' ->> 'kind') = 'source_away';
 create index if not exists spawn_events_control_model_finals
     on spawn_events (id)
     where session_id = 'session_control' and event_name = 'control.recorded'
       and (kind -> 'detail' -> 'record' ->> 'type') = 'execution.interrupted'
       and (kind -> 'detail' -> 'record' ->> 'path') = 'final'
       and (kind -> 'detail' -> 'record' ->> 'cause') in ('model_error', 'model_unavailable');
-
--- The owner's landing requests and the records that can be their outcome, found without reading the rest of the stream.
-create index if not exists spawn_events_source_push on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type'
-          in ('source.push_requested', 'source.push_refused', 'source.moved');
-
--- The objectives that closed solved on the base, found without reading the rest of the stream.
-create index if not exists spawn_events_objective_solved on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'objective.solved';
+-- Consolidated control-record index by `(type, session_seq)` replacing 16 redundant single/few-type partial indexes.
+create index if not exists spawn_events_control_type_seq
+    on spawn_events ((kind -> 'detail' -> 'record' ->> 'type'), session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded';
+drop index if exists
+    spawn_events_control_source_away, spawn_events_source_push, spawn_events_objective_solved,
+    spawn_events_host_disk, spawn_events_host_envelope, spawn_events_admission,
+    spawn_events_host_storage, spawn_events_host_core_lines, spawn_events_host_storage_bytes,
+    spawn_events_landing, spawn_events_backup, spawn_events_alert, spawn_events_source_moved,
+    spawn_events_gate_room, spawn_events_gate_host_fault, spawn_events_gate_base_disagrees;
 
 -- The loop's own records, owner only, folded into no table.
 create or replace function spawn_host_record(p_record jsonb) returns bigint language plpgsql security definer as $$
@@ -7360,6 +7425,7 @@ declare
     v_path text := p_record ->> 'path';
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record host facts', session_user using errcode = '42501';
@@ -7531,35 +7597,6 @@ create index if not exists spawn_events_recovery
     on spawn_events ((kind -> 'detail' -> 'record' ->> 'execution_id'), session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type'
           in ('execution.interrupted', 'execution.cleared');
-
--- The `host.disk` records, found without reading the rest of the stream.
-create index if not exists spawn_events_host_disk on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'host.disk';
-
--- The `host.envelope` and `admission.*` records (objective 029).
-create index if not exists spawn_events_host_envelope on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'host.envelope';
-
-create index if not exists spawn_events_admission on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' in ('admission.waiting', 'admission.admitted');
-
--- The `host.storage` samples, found without reading the rest of the stream.
-create index if not exists spawn_events_host_storage on spawn_events (recorded_at_ms)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'host.storage';
-
--- The `host.core_lines` samples (objective 090), found without reading the rest of the stream.
-create index if not exists spawn_events_host_core_lines on spawn_events (recorded_at_ms)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'host.core_lines';
-
--- The daily `host.storage_bytes` readings (objective 180), found without reading the rest of the stream.
-create index if not exists spawn_events_host_storage_bytes on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'host.storage_bytes';
 
 -- The nodes (multi-host P1; docs/fleet-architecture.md §1.2): the machines Spawn may use and whether they answer.
 
@@ -11392,6 +11429,7 @@ declare
     v_mission bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     select j.mission_id into v_mission
       from spawn_remote_jobs j join mission_tasks t on t.id=j.task_id
      where j.kind='agent' and j.node_id=p_node and j.boot_id=p_boot and j.state='leased'
@@ -11537,6 +11575,7 @@ declare
     v_type text := p_record ->> 'type';
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record alerts', session_user using errcode = '42501';
@@ -11743,6 +11782,7 @@ revoke execute on function spawn_command_message(bigint, text, jsonb, text, bool
 create or replace function spawn_backup_record(p_record jsonb) returns bigint language plpgsql security definer as $$
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record backups', session_user using errcode = '42501';
@@ -11898,6 +11938,7 @@ end $$;
 create or replace function spawn_deploy_record(p_record jsonb) returns bigint language plpgsql security definer as $$
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record deploys', session_user using errcode = '42501';
@@ -11925,6 +11966,7 @@ declare
     v_objective integer;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(case when jsonb_typeof(p_record -> 'mission') = 'number'
                       and (p_record ->> 'mission') ~ '^[0-9]{1,9}$' then (p_record ->> 'mission')::bigint end));
     if spawn_mission_caller() is distinct from 'owner' then
@@ -12018,6 +12060,7 @@ begin
         raise exception 'a retirement record''s reason is 1 to 500 characters, not blank';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     v_mission := (p_record ->> 'id')::numeric::bigint;
     v_objective := (p_record ->> 'objective')::numeric::integer;
     v_kind := p_record ->> 'kind';
@@ -12102,44 +12145,6 @@ begin
         'kind', v_kind, 'by', p_record ->> 'by', 'reason', p_record ->> 'reason', 'caller', v_caller));
 end $$;
 
--- The landings and the deploy records, found without reading the rest of the stream.
-create index if not exists spawn_events_landing on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' in ('task.landed', 'source.moved', 'deploy.finished');
-
--- The backup records, found without reading the rest of the stream.
-create index if not exists spawn_events_backup on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded' and kind -> 'detail' -> 'record' ->> 'type'
-          in ('backup.dumped', 'backup.bundled', 'backup.verified');
-
--- The alert transitions, found without reading the rest of the stream.
-create index if not exists spawn_events_alert on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' in ('alert.fired', 'alert.cleared');
-
--- The `source.moved` records (deploys), found without reading the rest of the stream.
-create index if not exists spawn_events_source_moved on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'source.moved';
-
--- The `no_room` gate records that escalate, found without reading the rest of the stream (the dispatcher reads them on every step).
-create index if not exists spawn_events_gate_room on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and kind -> 'detail' -> 'record' ->> 'verdict' = 'no_room'
-      and kind -> 'detail' -> 'record' ->> 'escalate' = 'true';
-
--- The `host_fault` gate records that escalate (the second host fault in a row), found the same way.
-create index if not exists spawn_events_gate_host_fault on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
-      and kind -> 'detail' -> 'record' ->> 'escalate' = 'true';
-
--- The `host_fault` gate records whose base disagreed with itself and that carry `alert` (the mission's third in a row, objective 033).
-create index if not exists spawn_events_gate_base_disagrees on spawn_events (session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' and kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
-      and kind -> 'detail' -> 'record' ->> 'evidence' = 'base_disagrees' and kind -> 'detail' -> 'record' ->> 'alert' = 'true';
-
 -- A task's stages, oldest first: `[{stage, verdict?, at_ms, took_ms?}]`.
 create or replace function spawn_task_stages(p_task bigint) returns jsonb language sql stable security definer as $$
     -- Compact fold, not detoasted full task.* JSONB; strip nulls on the base BEFORE `|| binding` so an explicit null in a binding key survives.
@@ -12161,6 +12166,7 @@ begin
     if not exists (select 1 from mission_missions union all select 1 from mission_residents) then
         return;
     end if;
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     if exists (select 1 from spawn_events where session_id = 'session_control') then
@@ -12193,6 +12199,7 @@ declare
     v_task bigint;
 begin
     if not exists (select 1 from mission_tasks) then return; end if;
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     for v_task in
@@ -12212,6 +12219,7 @@ declare
     v_task bigint;
 begin
     if not exists (select 1 from mission_tasks) then return; end if;
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     for v_task in

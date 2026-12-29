@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use spawn_cas::Store;
 use spawn_core::node_proto::handoff::{
@@ -100,6 +101,7 @@ fn handoff_goal(inputs: &Value, summary: Option<&str>) -> String {
 
 pub(super) fn build_and_validate_handoff(
     old_job: &RemoteJob,
+    approved_event: Option<&Value>,
     ckpt: &RemoteCheckpointRow,
     destination: &NodeV1,
     target_engine: &str,
@@ -137,7 +139,11 @@ pub(super) fn build_and_validate_handoff(
         },
         native_session_id: ckpt.native_session_id.as_deref(),
     });
-    let (progress, evidence) = ckpt_progress_and_evidence(ckpt);
+    if ckpt.job_id != old_job.job_id {
+        return Err("selected checkpoint belongs to a different job".into());
+    }
+    let (progress, evidence) =
+        ckpt_progress_and_evidence(ckpt, approved_event, old_job.spec.get("handoff"))?;
     let handoff = CrossModelHandoff {
         version: 1,
         goal,
@@ -180,20 +186,48 @@ pub(super) fn build_and_validate_handoff(
 
 fn ckpt_progress_and_evidence(
     ckpt: &RemoteCheckpointRow,
-) -> (HandoffProgress, Vec<HandoffEvidence>) {
-    let mut evidence = vec![HandoffEvidence::Check {
+    event: Option<&Value>,
+    spec_handoff: Option<&Value>,
+) -> Result<(HandoffProgress, Vec<HandoffEvidence>), String> {
+    let matches_source = |h: &Value| {
+        h["progress"]["snapshot_digest"].as_str() == Some(&ckpt.snapshot_digest)
+            && h["attribution"]["predecessor_job_id"].as_str() == Some(&ckpt.job_id)
+    };
+    if event.is_some_and(|h| !matches_source(h)) {
+        return Err("approved handoff does not match the selected job and snapshot".into());
+    }
+    // A predecessor spec can describe an earlier hop; it is not approval for this one.
+    let approved = event.or_else(|| spec_handoff.filter(|h| matches_source(h)));
+    let (completed_items, pending_items, mut evidence) = if let Some(approved) = approved {
+        let h = CrossModelHandoff::deserialize(approved)
+            .map_err(|e| format!("invalid approved handoff: {e}"))?;
+        (
+            h.progress.completed_items,
+            h.progress.pending_items,
+            h.evidence,
+        )
+    } else {
+        Default::default()
+    };
+    let confirmed = HandoffEvidence::Check {
         name: "checkpoint_digest_confirmed".to_string(),
         passed: true,
         summary: format!(
             "turn {} snapshot {} confirmed at {}",
             ckpt.turn_seq, ckpt.snapshot_digest, ckpt.recorded_at_ms
         ),
-    }];
+    };
+    if !evidence.contains(&confirmed) {
+        evidence.push(confirmed);
+    }
     if let Some(ctx) = ckpt.context_bundle_digest.as_deref() {
-        evidence.push(HandoffEvidence::Blob {
+        let blob = HandoffEvidence::Blob {
             path: ".spawn/checkpoint-context.json".to_string(),
             digest: ctx.to_string(),
-        });
+        };
+        if !evidence.contains(&blob) {
+            evidence.push(blob);
+        }
     }
     let progress = HandoffProgress {
         checkpoint_turn_seq: u64::try_from(ckpt.turn_seq).unwrap_or(1),
@@ -205,10 +239,10 @@ fn ckpt_progress_and_evidence(
             .summary
             .clone()
             .unwrap_or_else(|| format!("Confirmed checkpoint turn {}", ckpt.turn_seq)),
-        completed_items: Vec::new(),
-        pending_items: Vec::new(),
+        completed_items,
+        pending_items,
     };
-    (progress, evidence)
+    Ok((progress, evidence))
 }
 
 fn build_target_auth(

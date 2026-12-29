@@ -2,7 +2,7 @@
 //! serve-transport-ipc-rbac-gateway-bounds, drift-unpause-producer-model-protected-boundaries,
 //! and ops-deploy-secret-scrub-relay-checkers.
 //!
-//! Verifies all 37 workspace `.intent` specifications through the real
+//! Verifies all 43 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[rustfmt::skip]
-const ALL_SPECS: [&str; 37] = [
+const ALL_SPECS: [&str; 43] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -49,7 +49,8 @@ const ALL_SPECS: [&str; 37] = [
     "spec/intent/cli-push-ssrf-and-archive-safety.intent",
     "spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent",
     "spec/intent/intent-signed-reviewer-and-env-hygiene.intent",
-    "spec/intent/automations-cancel-spend-and-sending-lease.intent", "spec/intent/postgres-pgpass-lock-order-and-retry.intent", "spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent", "spec/intent/deploy-heredoc-git-config-and-push-hardening.intent", "spec/intent/serve-web-device-auth-upgrade-deadline-and-resize-clamp.intent", "spec/intent/model-family-owner-automation-and-web-guard-invariants.intent", "spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent",
+    "spec/intent/automations-cancel-spend-and-sending-lease.intent", "spec/intent/postgres-pgpass-lock-order-and-retry.intent", "spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent", "spec/intent/deploy-heredoc-git-config-and-push-hardening.intent", "spec/intent/serve-web-device-auth-upgrade-deadline-and-resize-clamp.intent", "spec/intent/model-family-owner-automation-and-web-guard-invariants.intent", "spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent", "spec/intent/boundary-matcher-slash-normalization-and-wildcard-precedence.intent", "spec/intent/discovered-terminal-metadata-redaction.intent", "spec/intent/pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.intent",
+    "spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent", "spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent", "spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -396,7 +397,7 @@ fn phase8_all_25_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 37);
+    assert_eq!(ALL_SPECS.len(), 43);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

@@ -457,19 +457,29 @@ impl PostgresStore {
 
     /// Return tasks currently in [`RecoveryPhase::ScheduledRetry`] joined with live mission/task state.
     pub fn scheduled_recovery_tasks(&self) -> Result<Vec<ScheduledRecoveryTask>, StoreError> {
-        let mut result = Vec::new();
-        for (task_id, state) in self.task_recovery_states()? {
-            if !matches!(state.phase, RecoveryPhase::ScheduledRetry { .. }) {
-                continue;
-            }
-            if let Some(row) = self.query_opt(
-                "select k.mission_id, k.state as task_state, k.revisions, k.preset_id, \
-                        (m.state in ('open', 'active') and m.pause_event is null and m.halted is null) as mission_active_unpaused, \
-                        spawn_task_remote_job(k.id) as remote_job \
-                   from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = $1",
-                &[&task_id],
-            )? {
-                result.push(ScheduledRecoveryTask {
+        let mut scheduled: BTreeMap<i64, TaskRecoveryState> = self
+            .task_recovery_states()?
+            .into_iter()
+            .filter(|(_, state)| matches!(state.phase, RecoveryPhase::ScheduledRetry { .. }))
+            .collect();
+        if scheduled.is_empty() {
+            return Ok(Vec::new());
+        }
+        let task_ids: Vec<i64> = scheduled.keys().copied().collect();
+        let rows = self.query(
+            "select k.id, k.mission_id, k.state as task_state, k.revisions, k.preset_id, \
+                    (m.state in ('open', 'active') and m.pause_event is null and m.halted is null) as mission_active_unpaused, \
+                    spawn_task_remote_job(k.id) as remote_job \
+               from mission_tasks k join mission_missions m on m.id = k.mission_id \
+              where k.id = any($1) order by k.id asc",
+            &[&task_ids],
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let task_id: i64 = row.get("id");
+                let state = scheduled.remove(&task_id)?;
+                Some(ScheduledRecoveryTask {
                     task_id,
                     mission_id: row.get("mission_id"),
                     task_state: row.get("task_state"),
@@ -478,10 +488,9 @@ impl PostgresStore {
                     preset_id: row.get("preset_id"),
                     remote_job: row.get("remote_job"),
                     state,
-                });
-            }
-        }
-        Ok(result)
+                })
+            })
+            .collect())
     }
 
     /// Count queued/leased/running agent jobs by their task's current preset.

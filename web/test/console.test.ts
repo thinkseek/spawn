@@ -1706,3 +1706,38 @@ test("deriveAgentPresence redacts URLs and credentials in target chips", () => {
   assert.ok(edit.target, "editing target");
   assert.doesNotMatch(edit.target, /sk-[A-Za-z0-9_-]{8,}/);
 });
+
+test("deriveActiveSwarm localizes role label prefixes in zh without dropping activity or search text", () => {
+  const mkEntry = (id: string, role: string, label: string) => ({
+    agent: {
+      session_id: id,
+      agent_id: id,
+      role,
+      label,
+      live: true,
+      status: { kind: "idle" },
+      activity: { last_event_at_ms: 100, tool: null },
+    },
+    terminal: null,
+  });
+  const roster = [
+    mkEntry("agent_sup", "supervisor", "supervisor · reviewing 1 report (mission 4)"),
+    mkEntry("agent_wrk", "worker", "Worker: running cargo test"),
+    mkEntry("agent_res", "worker", "Resident - ops"),
+    mkEntry("agent_bare", "supervisor", "Supervisor"),
+  ] as never;
+
+  const zh = deriveActiveSwarm(roster, [], "zh");
+  const en = deriveActiveSwarm(roster, [], "en");
+
+  assert.equal(zh.find((i) => i.fullId === "agent_sup")?.activity, "主控 · reviewing 1 report (mission 4)");
+  assert.equal(en.find((i) => i.fullId === "agent_sup")?.activity, "supervisor · reviewing 1 report (mission 4)");
+  assert.equal(zh.find((i) => i.fullId === "agent_wrk")?.activity, "代理: running cargo test");
+  assert.equal(zh.find((i) => i.fullId === "agent_res")?.activity, "常驻 - ops");
+  const bareActivity = zh.find((i) => i.fullId === "agent_bare")?.activity ?? "";
+  assert.ok(bareActivity.length > 0 && bareActivity !== "Supervisor" && bareActivity !== "主控");
+
+  assert.equal(filterSwarmItems(zh, "all", "all", "mission 4").length, 1);
+  assert.equal(filterSwarmItems(zh, "all", "all", "主控").length, 2);
+  assert.equal(filterSwarmItems(zh, "all", "all", "supervisor").length, 2);
+});

@@ -652,6 +652,33 @@ test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read
   i18n.setLocale("en");
 });
 
+test("NewChatDialog preserves null initialMissionId instead of defaulting to first closed mission", () => {
+  const closed10 = { ...missionFixture(10, []), state: "closed" };
+  const open4 = { ...missionFixture(4, []), state: "open" };
+  const open5 = { ...missionFixture(5, []), state: "open" };
+  const list = [closed10, open4, open5];
+
+  const noneHtml = renderAt("zh", NewChatDialog, {
+    missions: list,
+    initialMissionId: null,
+    catalog: null,
+    role: { kind: "operator" },
+    onClose: noop,
+  });
+  hasAll(noneHtml, ['<option value="" selected="">未绑定项目（使用全局默认策略）</option>']);
+  lacksAll(noneHtml, ['<option value="10" selected="">']);
+
+  const pickedHtml = renderAt("zh", NewChatDialog, {
+    missions: list,
+    initialMissionId: 4,
+    catalog: null,
+    role: { kind: "operator" },
+    onClose: noop,
+  });
+  hasAll(pickedHtml, ['<option value="4" selected="">']);
+  i18n.setLocale("en");
+});
+
 test("SwarmOverview renders anonymized production dirty payloads across all 3 engines and states without leaks", () => {
   const mkNode = (
     name: string,
@@ -1109,4 +1136,95 @@ test("ProjectResidentsBand humanizes canonical session_resident_rsi ids and pres
   );
   hasAll(boundHtml, ['data-resident-session="session_resident_rsi"']);
   lacksAll(boundHtml, [">session_resident_rsi<", "专属常驻会话 · 待绑定项目"]);
+});
+
+test("MissionCompletionCard, AgentsNowCard, RootIntentBar, and FeatureMindMap render partitioned models cleanly", async () => {
+  const { MissionCompletionCard, AgentsNowCard } = await import("../src/components/home/Home.tsx");
+  const { RootIntentBar } = await import("../src/components/features/RootIntentBar.tsx");
+  const { FeatureMindMap } = await import("../src/components/features/FeatureMindMap.tsx");
+  const { normalizeFeatureMap } = await import("../src/features.ts");
+  const { buildFeatureMindMapTree, buildRelationIndex } = await import("../src/featuresGraph.ts");
+
+  const missionsModel = {
+    active: 1, halted: 0, paused: 1, idle: 1, completed: 2, total: 3,
+    tasks: { total: 5, completed: 2, in_flight: 3, blocked: 0, landed_today: 1, completion_pct: 40 },
+    items: [
+      {
+        id: 1, name: "Core", status: { kind: "active" as const },
+        total_tasks: 5, completed_tasks: 2, in_flight_tasks: 3, blocked_tasks: 0, completion_pct: 40, landed_today: 1,
+        in_flight: [
+          { task_id: 11, title: "Sync index", state_label: "running", since_ms: T0, conflicts: 0, earlier_conflicts: 0 },
+          { task_id: 12, title: "Sync index", state_label: "running", since_ms: T0 - 5000, conflicts: 0, earlier_conflicts: 0 },
+          { task_id: 13, title: "Ship UI", state_label: "in review", since_ms: T0, conflicts: 0, earlier_conflicts: 0 },
+        ],
+        last_rejection: null,
+      },
+      {
+        id: 2, name: "PausedOne", status: { kind: "paused" as const, reason: null },
+        total_tasks: 0, completed_tasks: 0, in_flight_tasks: 0, blocked_tasks: 0, completion_pct: null, landed_today: 0,
+        in_flight: [], last_rejection: null,
+      },
+    ],
+  };
+  const mcHtml = renderAt("en", MissionCompletionCard, { model: missionsModel, onShowMissions: noop });
+  hasAll(mcHtml, ['data-testid="home-ready-deliverables"', "1 ready to verify", "T13", "×2", "T11·T12", "Idle: #2 PausedOne (paused)", "2 closed"]);
+
+  const agentsModel = {
+    running: 1, queued: 0, idle: 1, waiting_human: 0, unreachable: 1, total: 3,
+    items: [
+      {
+        session_id: "s-sup", agent_id: "agent_supervisor", role: { kind: "supervisor" as const },
+        bucket: "running" as const, since_ms: T0, task: null, doing: { kind: "status" as const }, label: "sup", remote: null,
+      },
+      {
+        session_id: "s-w1", agent_id: "agent_w1", role: { kind: "worker" as const },
+        bucket: "running" as const, since_ms: T0,
+        task: { mission_id: 1, mission_name: "Core", task_id: 11, title: "Sync index", state_label: "running" },
+        doing: { kind: "tool" as const, tool: "bash", summary: "cargo" }, label: null,
+        remote: { job_id: "j1", node: "n252", engine: "codex", model: "m1", task_id: 11, mission_id: 1, resident_name: null, since_ms: T0, state: "leased" },
+      },
+      {
+        session_id: "s-idle", agent_id: "agent_idle", role: { kind: "resident" as const, name: "ops" },
+        bucket: "idle" as const, since_ms: T0, task: null, doing: { kind: "status" as const }, label: null, remote: null,
+      },
+      {
+        session_id: "s-lost", agent_id: "agent_lost", role: { kind: "worker" as const },
+        bucket: "unreachable" as const, since_ms: T0, task: null, doing: { kind: "status" as const }, label: null, remote: null,
+      },
+    ],
+  };
+  const agHtml = renderAt("en", AgentsNowCard, { model: agentsModel, excludeSessionId: "s-sup", onOpenAgent: noop });
+  hasAll(agHtml, ["worker · Core T11", "n252 · codex/m1", "Idle: ", "resident · ops", "Unreachable: ", "agent_lost"]);
+  lacksAll(agHtml, ["agent_supervisor"]);
+
+  const map = normalizeFeatureMap({
+    generated_at_ms: T0,
+    missions: [{
+      id: 4, text: "Perf Map",
+      intent: [
+        { id: "c1", statement: "Clause One", examples: [], counterexamples: [] },
+        { id: "c2", statement: "Clause Two", examples: [], counterexamples: [] },
+      ],
+      graph: { single_truth_counts: { undefined: 0, unproven: 1, verified: 1, live: 1, unverified_live_drift: 0 } },
+      features: [
+        { id: "f1", title: "Alpha", kind: "capability", derives_from: ["c1", "c2"], single_truth: { kind: "live", commit: "aaaa1111", proof_hash: "sha256:1", deploy_event: 5 }, relations: [{ kind: "depends_on", target: "f2" }] },
+        { id: "f2", title: "Beta", kind: "capability", derives_from: ["c1"], single_truth: { kind: "verified", commit: "bbbb2222", proof_hash: "sha256:2" } },
+        { id: "f3", title: "Gamma", kind: "capability", derives_from: ["c2"], single_truth: { kind: "unproven", reason: "missing proof" } },
+      ],
+    }],
+  });
+  const mission = map.missions[0];
+  const barHtml = renderAt("en", RootIntentBar, {
+    inDrawer: true, intent: mission.intent, features: mission.features,
+    selected: { kind: "all" }, onSelect: noop, onFocusCapability: noop,
+  });
+  hasAll(barHtml, ["2 capabilities · 1 verified · 1 live", "2 capabilities · 0 verified · 1 live"]);
+
+  const tree = buildFeatureMindMapTree(mission);
+  const relationIndex = buildRelationIndex(mission.features);
+  const mmHtml = renderAt("en", FeatureMindMap, {
+    mission, tree, relationIndex, groupingMode: "auto", onGroupingModeChange: noop,
+    selectedNodeId: "f1", onSelectNode: noop, focusTrigger: 0, fullscreen: false, onToggleFullscreen: noop,
+  });
+  hasAll(mmHtml, ['data-mindmap-root="true"', 'data-single-truth="live"', 'data-single-truth="verified"', 'data-mindmap-focus-summary="true"', "1 out · 0 in"]);
 });

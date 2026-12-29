@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import http.server
 import json
 import os
@@ -39,7 +40,7 @@ DEFAULT_OUT = pathlib.Path(
     "/data01/autoprogram/artifacts/wave5/epic-727-scorecard.json"
 )
 TOOLCHAIN = "/data00/spawn-gate-toolchain/current/bin"
-HOME_CARGO = pathlib.Path.home() / ".cargo" / "bin"
+INITIAL_PROMPT = "isolated checkpoint continuation"
 ISSUE = "thinkseek/spawn#727"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -242,9 +243,8 @@ class Environment:
         self.work = args.work_dir
         self.pg_root = args.pg_root
         self.out = args.out
-        self.bin_dir = pathlib.Path(args.cargo_target_dir) / "debug"
-        self.spawn = pathlib.Path(args.spawn_bin) if args.spawn_bin else self.bin_dir / "spawn"
-        self.spawn_hc = self.bin_dir / "spawn-hc"
+        self.spawn = (args.spawn_bin or args.cargo_target_dir / "debug" / "spawn").resolve()
+        self.spawn_hc = self.spawn.with_name("spawn-hc")
         self.psql = pathlib.Path(TOOLCHAIN) / "psql"
         self.pg_ctl = pathlib.Path(TOOLCHAIN) / "pg_ctl"
         self.initdb = pathlib.Path(TOOLCHAIN) / "initdb"
@@ -254,14 +254,15 @@ class Environment:
         self.db_url = (
             f"postgres://owner:{self.password}@127.0.0.1:{self.pg_port}/postgres"
         )
-        self.base_env = os.environ.copy()
-        path_prepend = [str(HOME_CARGO), TOOLCHAIN]
-        self.base_env["PATH"] = ":".join(path_prepend) + ":" + self.base_env.get("PATH", "")
-        self.base_env["TMPDIR"] = str(self.work)
-        self.base_env["HOME"] = str(self.work / "home")
-        self.base_env.pop("SPAWN_DATABASE_URL", None)
-        self.base_env["SPAWN_DATABASE_URL"] = self.db_url
-        self.base_env.pop("SPAWN_TRUST_ANCHORS_FILE", None)
+        # No ambient Spawn/PG overrides: serve derives its reader URL from this owner.
+        self.base_env = {
+            "PATH": TOOLCHAIN + os.pathsep + os.defpath,
+            "HOME": str(self.work / "home"),
+            "TMPDIR": str(self.work),
+            "SPAWN_DATABASE_URL": self.db_url,
+            "SPAWN_HERDR_CORE_PROGRAM": str(self.spawn_hc),
+        }
+        self.repo_head = self.git(["rev-parse", "HEAD"], REPO_ROOT)
         self.keep = KeepState()
         self.vendor = VendorState()
         self.vendor_server: http.server.ThreadingHTTPServer | None = None
@@ -290,6 +291,15 @@ class Environment:
         self._write_pg_owner_marker()
         self.pg_start()
         self.wait_pg()
+        info = self.sql_json(
+            "select json_build_object('port', inet_server_port(), "
+            "'root', current_setting('data_directory'), 'version', current_setting('server_version'))"
+        )
+        assert_true(
+            info["port"] == self.pg_port and pathlib.Path(info["root"]).resolve() == self.pg_root.resolve(),
+            "connected database is not the harness postmaster",
+        )
+        self.postgres_version = info["version"]
         self.cli(["init-db"], check=True, timeout=120)
         self.start_vendor()
         self.start_keep()
@@ -465,9 +475,6 @@ class Environment:
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = self.base_env.copy()
-        # The host shell may inject the PG toolchain lib dir after PATH export;
-        # that ABI mismatches the system curl spawn invokes for outbound guards.
-        env.pop("LD_LIBRARY_PATH", None)
         if extra_env:
             env.update(extra_env)
         proc = subprocess.run(
@@ -526,7 +533,6 @@ class Environment:
         if self.serve_proc is not None:
             self.stop_serve()
         env = self.base_env.copy()
-        env.pop("LD_LIBRARY_PATH", None)
         env["SPAWN_KEEP_AGENT_SOCKET"] = str(self.keep_sock)
         if trust_file is not None:
             env["SPAWN_TRUST_ANCHORS_FILE"] = str(trust_file)
@@ -595,7 +601,7 @@ class Environment:
     ) -> tuple[int, Any]:
         url = f"http://127.0.0.1:{self.http_port}{path}"
         data = None
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "Cache-Control": "no-cache"}
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode()
             headers["Content-Type"] = "application/json"
@@ -782,21 +788,33 @@ class Environment:
             raise RuntimeError(f"policy set failed: {err}")
 
     def version_info(self) -> dict[str, Any]:
-        spawn_version = self.cli(["version"], check=False).stdout.strip()
-        head = self.git(["rev-parse", "HEAD"], REPO_ROOT)
-        pg = subprocess.run(
-            [str(pathlib.Path(TOOLCHAIN) / "postgres"), "--version"],
-            capture_output=True,
-            text=True,
-            env=self.base_env,
-            timeout=10,
-        ).stdout.strip()
+        # spawn-hc has no Spawn build-SHA command. Bind both exact files to the
+        # receipt emitted alongside them by the clean build (see README).
+        receipt = self.spawn.parent / "epic-727.build"
+        if not receipt.is_file():
+            raise ScenarioFailure("missing epic-727.build; follow the README build steps")
+        hashes = {}
+        for name, path in (("spawn", self.spawn), ("spawn-hc", self.spawn_hc)):
+            assert_true(os.access(path, os.X_OK), f"missing executable: {path}")
+            with path.open("rb") as binary:
+                digest = hashlib.sha256()
+                for block in iter(lambda: binary.read(1024 * 1024), b""):
+                    digest.update(block)
+            hashes[name] = digest.hexdigest()
+        manifest = receipt.read_text().splitlines()
+        assert_true(manifest and manifest[0] == self.repo_head, "build receipt does not match checkout HEAD")
+        assert_true(manifest[1:] == [f"{digest}  {name}" for name, digest in hashes.items()],
+                    "binary hashes do not match build receipt")
+        version = self.cli(["version"]).stdout.strip()
+        match = re.fullmatch(r"spawn \S+ \(([0-9a-f]{40})\)", version)
+        assert_true(match is not None and match[1] == self.repo_head, "spawn version lacks the full matching HEAD SHA")
         return {
-            "repo_head": head,
-            "spawn_version": spawn_version,
-            "spawn_hc_present": self.spawn_hc.exists(),
-            "postgres_version": pg,
-            "build_target_dir": str(self.bin_dir),
+            "repo_head": self.repo_head,
+            "spawn_version": version,
+            "spawn_build_sha": match[1],
+            "spawn_hc_receipt_build_sha": manifest[0],
+            "binary_sha256": hashes,
+            "build_target_dir": str(self.spawn.parent),
         }
 
     def cleanup(self) -> None:
@@ -942,6 +960,12 @@ def scenario_s1(env: Environment) -> dict[str, Any]:
 
     status, subscriptions = env.http("GET", "/api/subscriptions")
     assert_true(status == 200, f"subscriptions status {status}")
+    keep = subscriptions["keep"]
+    assert_true(subscriptions.get("read_only") is True and keep.get("available") is True
+                and keep.get("mode") == "connected" and keep.get("node") == env.keep.node,
+                "subscription view did not report the connected fixture Keep node")
+    assert_true([lease["entry_id"] for lease in keep["leases"]] == [entry_id],
+                "subscription view did not report the fixture lease")
     pool = pool_by_id(subscriptions, pool_id)
     assert_true(pool is not None, f"missing merged pool {pool_id}")
     assert_true(pool.get("source") == "keep+budget", f"source={pool.get('source')}")
@@ -970,6 +994,8 @@ def scenario_s1(env: Environment) -> dict[str, Any]:
     )
     env.keep.set_leases([])
     status, after_revoke = env.http("GET", "/api/subscriptions")
+    assert_true(status == 200 and after_revoke["keep"]["available"] is True
+                and after_revoke["keep"]["leases"] == [], "Keep did not report lease removal")
     revoked_pool = pool_by_id(after_revoke, pool_id)
     assert_true(revoked_pool is not None, "revoked pool disappeared from view")
     assert_true(revoked_pool.get("available") is False, f"revoked pool still available: {revoked_pool}")
@@ -981,8 +1007,6 @@ def scenario_s1(env: Environment) -> dict[str, Any]:
     )
     assert_true(rc == 2 and denied.get("reason_code") == "account_revoked", f"revocation not enforced: {denied} {err}")
 
-    auth_proc = env.cli(["auth", "list", "--json"], check=False)
-    auth_list = auth_proc.stdout.strip()[:1200]
     return {
         "status": "PARTIAL_ISOLATED",
         "expected": "Supported login/account source, allowed scope, task creation, and revocation are visible without editing server config.",
@@ -999,7 +1023,8 @@ def scenario_s1(env: Environment) -> dict[str, Any]:
             "revoked_available": revoked_pool.get("available"),
             "revoked_reason": revoked_pool.get("unavailable_reason"),
             "post_revocation_code": denied.get("reason_code"),
-            "auth_list_excerpt": auth_list,
+            "keep_mode": keep["mode"],
+            "keep_leases_before_after": [len(keep["leases"]), len(after_revoke["keep"]["leases"])],
         },
         "live_only_boundary": (
             "Cannot prove a real vendor OAuth login, browser click-through, Keep-agent socket on "
@@ -1347,10 +1372,11 @@ def scenario_s3(env: Environment) -> dict[str, Any]:
     assert_true(rc == 2 and paid_denied.get("reason_code") == "paid_not_authorized", f"paid not blocked: {paid_denied} {err}")
     assert_true(len(env.vendor.calls) == before, "unauthorized paid call reached vendor")
 
-    # Persist a bounded recheck/wake record through the real control event log.
+    # Simulate the fault producer; read its event back through the product's typed fold.
     until = now_ms() + 1_800_000
     job_id = env.next_id("agent-s3")
     record = {
+        "kind": "retry_scheduled",
         "task_id": tid,
         "record": {
             "attempt": 1,
@@ -1393,18 +1419,23 @@ def scenario_s3(env: Environment) -> dict[str, Any]:
         + "::jsonb)"
     )
     assert_true(duplicate.stdout.strip() == "f", "duplicate recovery event was not deduped")
-    before_restart = env.sql_json(
-        f"""select kind->'detail'->'metadata'->>'next_retry_at_ms' from spawn_events
-            where source_event_id={sql_literal(key)} order by id limit 1"""
-    )
 
-    # Restart the real HTTP process and prove the schedule survives.
+    def recovery_view() -> dict[str, Any]:
+        status, board = env.http("GET", "/api/missions")
+        assert_true(status == 200, f"mission board unavailable: {status}")
+        matches = [task.get("recovery") for mission in board["missions"] if mission["id"] == mid
+                   for task in mission["tasks"] if task["id"] == tid]
+        assert_true(len(matches) == 1 and isinstance(matches[0], dict), "task lacks typed recovery state")
+        return matches[0]
+
+    before_restart = recovery_view()
+    phase = before_restart["phase"]
+    assert_true(phase["kind"] == "scheduled_retry" and phase["next_retry_at_ms"] == until
+                and phase["wake_seq"] == record["wake_seq"] and phase["fault"] == record["fault"]
+                and before_restart["attempts"] == [record["record"]], "wrong pending recovery record")
     env.restart_serve()
-    after_restart = env.sql_json(
-        f"""select kind->'detail'->'metadata'->>'next_retry_at_ms' from spawn_events
-            where source_event_id={sql_literal(key)} order by id limit 1"""
-    )
-    assert_true(str(before_restart) == str(after_restart) == str(until), "recheck time changed across restart")
+    after_restart = recovery_view()
+    assert_true(after_restart == before_restart, "typed pending recovery changed across serve restart")
     status, subs = env.http("GET", "/api/subscriptions")
     assert_true(status == 200, "subscriptions unavailable after restart")
     unavailable = [p for p in subs.get("pools", []) if p.get("available") is False]
@@ -1412,21 +1443,22 @@ def scenario_s3(env: Environment) -> dict[str, Any]:
     env.policy_set_global({})
     return {
         "status": "PARTIAL_ISOLATED",
-        "expected": "No unauthorized PAYG call; recheck time persists across restart and duplicate wake records are fenced.",
+        "expected": "No unauthorized PAYG call; a seeded retry folds into one pending attempt and survives a serve restart.",
         "observed": {
             "subscription_code": sub_denied.get("reason_code"),
             "paid_code": paid_denied.get("reason_code"),
             "outbound_url_configured": f"http://127.0.0.1:{env.vendor_port}/call",
             "vendor_calls": len(env.vendor.calls) - before,
             "recheck_at_ms": until,
-            "restart_survived": str(before_restart) == str(after_restart),
+            "pending_recovery": after_restart,
+            "restart_survived": after_restart == before_restart,
             "duplicate_event_inserted": duplicate.stdout.strip(),
             "unavailable_pools": [p.get("id") for p in unavailable],
         },
         "live_only_boundary": (
-            "Does not wait through a real vendor reset or run the production supervisor's wake "
-            "loop overnight. Persistence and event idempotency are proven; actual scheduler wake "
-            "dispatch is left to live verification."
+            "The harness marks pools unavailable and inserts RetryScheduled via SQL; the typed "
+            "read model and serve restart are real. No supervisor produces the fault, consumes "
+            "a due wake, or enqueues a replacement job; no real vendor quota resets."
         ),
         "live_only_checkboxes": [
             "real vendor quota reset and timed recovery",
@@ -1469,7 +1501,7 @@ def seed_node(env: Environment, name: str, engine: str = "claude", model: str = 
 
 
 def enqueue_agent_job(env: Environment, mission_id: int, task_id: int) -> str:
-    sha = env.version_info()["repo_head"]
+    sha = env.repo_head
     rc, data, err = env.cli_json(
         [
             "remote-agent",
@@ -1479,7 +1511,7 @@ def enqueue_agent_job(env: Environment, mission_id: int, task_id: int) -> str:
             "--base-commit",
             sha,
             "--prompt",
-            "isolated checkpoint continuation",
+            INITIAL_PROMPT,
             "--json",
         ]
     )
@@ -1672,7 +1704,7 @@ def handoff_envelope(
 ) -> dict[str, Any]:
     return {
         "version": 1,
-        "goal": "Continue isolated model handoff",
+        "goal": INITIAL_PROMPT,
         "constraints": ["Preserve task goal and acceptance evidence"],
         "data_boundary": {
             "cell_id": "c0",
@@ -1689,7 +1721,7 @@ def handoff_envelope(
             "completed_items": ["requirement captured"],
             "pending_items": ["implementation"],
         },
-        "evidence": [],
+        "evidence": [{"kind": "test", "name": "isolated-requirement-check", "passed": True}],
         "native_session": {
             "kind": "portable_handoff_required",
             "reason": {"reason": "model_changed"},
@@ -1753,6 +1785,13 @@ def scenario_s5(env: Environment) -> dict[str, Any]:
         "POST", f"/api/tasks/{tid}/checkpoints/action", allowed_body
     )
     assert_true(status == 200 and allowed.get("ok") is True, f"handoff failed: {status} {allowed}")
+    approval = env.sql_json(
+        f"""select kind #> '{{detail,record}}' from spawn_events where session_id='session_control'
+        and source='control' and event_name='node.recorded'
+        and source_event_id={sql_literal(f'checkpoint_action:{tid}:handoff-ok-{job_id}')}"""
+    )
+    assert_true(approval.get("type") == "checkpoint.action" and approval.get("handoff") == allowed_body["handoff"],
+                "checkpoint action did not record the approved handoff")
 
     # The approved handoff must also survive loss of the old node/lease before
     # the CLI creates the portable successor on the destination model.
@@ -1797,13 +1836,7 @@ def scenario_s5(env: Environment) -> dict[str, Any]:
     # Assert the real persisted handoff envelope fields (goal/constraints/
     # progress/target model), not only the inputs.model JSON path.
     assert_true(isinstance(handoff, dict), f"new job missing spec.handoff: {handoff}")
-    # The CLI rebuilds the envelope from the confirmed checkpoint (it reads
-    # inputs.prompt, which enqueue stores as initial_prompt); the checkpoint
-    # summary therefore becomes the preserved goal.
-    assert_true(
-        handoff.get("goal") == digests["summary"],
-        f"handoff goal not preserved from checkpoint: {handoff.get('goal')!r} != {digests['summary']!r}",
-    )
+    assert_true(handoff.get("goal") == INITIAL_PROMPT, "successor goal differs from enqueued initial_prompt")
     constraints = handoff.get("constraints")
     assert_true(
         isinstance(constraints, list)
@@ -1818,6 +1851,12 @@ def scenario_s5(env: Environment) -> dict[str, Any]:
         and progress.get("summary") == digests["summary"],
         f"handoff progress did not carry confirmed checkpoint: {progress}",
     )
+    supplied = allowed_body["handoff"]
+    lost = [field for field in ("completed_items", "pending_items")
+            if progress.get(field) != supplied["progress"][field]]
+    if not all(item in handoff.get("evidence", []) for item in supplied["evidence"]):
+        lost.append("verification evidence")
+    assert_true(not lost, f"successor lost approved handoff fields: {', '.join(lost)}")
     attribution = handoff.get("attribution") or {}
     assert_true(
         attribution.get("target_model") == "sim-codex-model"
@@ -1838,7 +1877,7 @@ def scenario_s5(env: Environment) -> dict[str, Any]:
     )
     return {
         "status": "PARTIAL_ISOLATED",
-        "expected": "Goal, constraints, progress digests and attribution survive model switch; cross-project migration is refused with the real 403 status; target model and handoff envelope are persisted; grade route returns a decision.",
+        "expected": "The successor retains the original goal, checkpoint summary, completed/pending work and verification evidence; cross-project handoff is refused and grade route returns a decision.",
         "observed": {
             "mission_id": mid,
             "task_id": tid,
@@ -1996,7 +2035,7 @@ def scenario_s6(env: Environment) -> dict[str, Any]:
 
 def seed_cost_sample(env: Environment, mission_id: int) -> dict[str, Any]:
     now = now_ms()
-    repo_head = env.version_info()["repo_head"]
+    repo_head = env.repo_head
     assert_true(SHA40_RE.match(repo_head), f"repo_head is not a 40-hex SHA: {repo_head}")
     jobs: list[str] = []
     for idx in range(1, 18):
@@ -2030,7 +2069,7 @@ def seed_cost_sample(env: Environment, mission_id: int) -> dict[str, Any]:
 def scenario_s7(env: Environment) -> dict[str, Any]:
     mid = env.mission("S7 single reconciliation")
     sample = seed_cost_sample(env, mid)
-    repo_head = env.version_info()["repo_head"]
+    repo_head = env.repo_head
     cost_path = f"/api/cost?window=24h&mission={mid}"
     status, cost1 = env.http("GET", cost_path)
     assert_true(status == 200, f"cost API {status}")
@@ -2324,21 +2363,29 @@ def generate_signing_key(env: Environment) -> tuple[pathlib.Path, str]:
     pem = env.work / "s8-signing.pem"
     key_hex = env.work / "s8-signing.key"
     pub_der = env.work / "s8-public.der"
-    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(pem)], check=True, capture_output=True)
+    openssl_env = {"PATH": os.defpath}
+    subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(pem)],
+                   env=openssl_env, check=True, capture_output=True)
     der = subprocess.run(
         ["openssl", "pkey", "-in", str(pem), "-outform", "DER"],
-        check=True, capture_output=True,
+        env=openssl_env, check=True, capture_output=True,
     ).stdout
     seed = der[-32:].hex()
     key_hex.write_text(seed, encoding="utf-8")
     key_hex.chmod(0o600)
     pub = subprocess.run(
         ["openssl", "pkey", "-in", str(pem), "-pubout", "-outform", "DER"],
-        check=True, capture_output=True,
+        env=openssl_env, check=True, capture_output=True,
     ).stdout[-32:]
     public_b64u = base64.urlsafe_b64encode(pub).decode().rstrip("=")
     pub_der.write_bytes(pub)
     return key_hex, public_b64u
+
+
+def require_zero_live(mission: dict[str, Any]) -> int:
+    count = mission["release_evidence"]["verification"]["counts"]["live"]
+    assert_true(type(count) is int and count == 0, f"expected integer live count 0, got {count!r}")
+    return count
 
 
 def scenario_s8(env: Environment) -> dict[str, Any]:
@@ -2415,10 +2462,7 @@ def scenario_s8(env: Environment) -> dict[str, Any]:
     assert_true(mission_map is not None, "fixture mission missing from feature API")
     feature_row = next((f for f in mission_map.get("features", []) if f.get("id") == "w5-isolated-feature"), None)
     assert_true(feature_row is not None, "feature card missing")
-    assert_true(
-        mission_map.get("release_evidence", {}).get("verification", {}).get("counts", {}).get("live", 0) == 0,
-        "feature incorrectly promoted to Live without matching deployment proof",
-    )
+    deploy_live_count = require_zero_live(mission_map)
 
     # Replace the signature with a syntactically valid but wrong Ed25519
     # signature. CA proof resolution must refuse to reuse/promote it.
@@ -2455,9 +2499,10 @@ def scenario_s8(env: Environment) -> dict[str, Any]:
     )
     assert_true(rc == 0, f"re-sign failed: {err}")
     status, late_features = env.http("GET", "/api/features")
-    late_mission = next((m for m in late_features.get("missions", []) if m.get("id") == mid), None)
-    live_count = late_mission.get("release_evidence", {}).get("verification", {}).get("counts", {}).get("live", 0)
-    assert_true(live_count == 0, f"old attestation promoted new deployment: {live_count}")
+    assert_true(status == 200, f"late features API {status}")
+    late_mission = next((m for m in late_features["missions"] if m.get("id") == mid), None)
+    assert_true(late_mission is not None, "fixture mission missing after late attestation")
+    live_count = require_zero_live(late_mission)
     probe_rows = env.sql_json(
         f"""select jsonb_agg(jsonb_build_object('target',target,'status',status,'source',source))
         from mission_feature_runtime_probes where mission_id={mid}"""
@@ -2475,7 +2520,8 @@ def scenario_s8(env: Environment) -> dict[str, Any]:
             "live_anchor_head": live_anchor.get("head"),
             "feature_id": feature_row.get("id"),
             "feature_single_truth": feature_row.get("single_truth", {}).get("kind"),
-            "live_count_after_new_deploy": live_count,
+            "live_count_after_new_deploy": deploy_live_count,
+            "live_count_after_late_attestation": live_count,
             "valid_reuse_stderr": reuse_err[-500:],
             "tampered_reuse_stderr": tamper_err[-500:],
             "tampered_verify_rc": rc,
@@ -2522,9 +2568,10 @@ def main() -> int:
 
     env = Environment(args)
     results: list[dict[str, Any]] = []
+    version = env.version_info()  # Reject stale/unattributed binaries before touching PG.
     try:
         env.setup()
-        version = env.version_info()
+        version["postgres_version"] = env.postgres_version
         started = now_ms()
         selected = set(args.only or [sid for sid, _, _ in SCENARIOS])
         for scenario_id, name, runner in SCENARIOS:
@@ -2579,7 +2626,7 @@ def main() -> int:
     # scenarios ran. Any failure or missing scenario is FAILED; all-verified is
     # ALL_VERIFIED_ISOLATED; eight clean runs with partial live boundaries is
     # ISOLATED_PARTIAL_EVIDENCE_NO_FAILURES.
-    if counts["FAIL"] > 0 or missing_ids or len(present_ids) < len(expected_ids):
+    if env.teardown_errors or counts["FAIL"] > 0 or missing_ids or len(present_ids) < len(expected_ids):
         overall_status = "FAILED"
     elif all(r["status"] == "VERIFIED_ISOLATED" for r in results):
         overall_status = "ALL_VERIFIED_ISOLATED"
@@ -2626,7 +2673,8 @@ def main() -> int:
             "protected_ports": sorted(PROTECTED_PORTS),
             "spawn_http_port": env.http_port,
             "spawn_database": "postgres",
-            "ambient_spawn_database_url": "unset for child processes",
+            "ambient_spawn_database_url": "replaced with disposable owner URL",
+            "ambient_spawn_serve_database_url": "not inherited",
             "vendor_simulation": "local HTTP receiver implemented by this harness",
             "keep_simulation": "local Unix-socket HTTP state implemented by this harness",
             "node_simulation": "database-backed node/job protocol fixture; no real spawn-node binary",

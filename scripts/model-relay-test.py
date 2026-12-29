@@ -54,6 +54,9 @@ class Upstream:
 
             def do_GET(self):
                 self._rec()
+                if self.path == "/v1/unknown":
+                    self._json(404, {"type": "error", "error": {"type": "not_found"}})
+                    return
                 self._json(200, {"data": [{"id": "fake-model"}], "from": up.name})
 
             def do_POST(self):
@@ -450,6 +453,32 @@ class RelayTest(unittest.TestCase):
         backup.requests.clear()
         st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "unauthorized": True}, srv=fb_srv)
         self.assertEqual(st, 401)
+        self.assertEqual(backup.requests, [])
+
+        # 5. Primary upstream 404 model_not_found on model-routed request -> failover to backup.
+        self.gateway.requests.clear(); backup.requests.clear()
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "retired-model", "fail_on": "gateway", "fail_status": 404}, srv=fb_srv)
+        self.assertEqual(st, 200)
+        got = json.loads(pay)
+        self.assertEqual((got["from"], got["model"]), ("backup", "passthrough/deepseek-v4-1-flash-261214"))
+        self.assertEqual(len(self.gateway.requests), 1)
+        self.assertEqual(len(backup.requests), 1)
+
+        # 6. Primary deepseek stream 404 -> immediate failover to backup without retrying.
+        self.deepseek.requests.clear(); backup.requests.clear()
+        self.deepseek.failures, self.deepseek.failure_status = 1, 404
+        c, r = self.stream({"model": "deepseek-retired", "stream": True}, srv=fb_srv)
+        raw = r.read(); c.close()
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"message_stop", raw)
+        self.assertEqual(len(self.deepseek.requests), 1)
+        self.assertEqual(json.loads(backup.requests[0]["body"])["model"], "passthrough/deepseek-v4-1-flash-261214")
+
+        # 7. Non-model GET /v1/unknown returning 404 must NOT fail over.
+        self.gateway.requests.clear(); backup.requests.clear()
+        st, _, _ = self.req("GET", "/v1/unknown", srv=fb_srv)
+        self.assertEqual(st, 404)
+        self.assertEqual(len(self.gateway.requests), 1)
         self.assertEqual(backup.requests, [])
 
     def test_credentials_subprocess_config_and_not_dumpable(self):

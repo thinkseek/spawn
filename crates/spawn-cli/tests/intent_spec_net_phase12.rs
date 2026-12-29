@@ -3,7 +3,7 @@
 //! model-family-owner-automation-and-web-guard-invariants, and
 //! web-storepoll-stable-clocks-and-slim-decoders.
 //!
-//! Verifies all 37 workspace `.intent` specifications through the real
+//! Verifies all 43 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test oracle, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALL_SPECS: [&str; 37] = [
+const ALL_SPECS: [&str; 43] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -59,6 +59,12 @@ const ALL_SPECS: [&str; 37] = [
     "spec/intent/serve-web-device-auth-upgrade-deadline-and-resize-clamp.intent",
     "spec/intent/model-family-owner-automation-and-web-guard-invariants.intent",
     "spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent",
+    "spec/intent/boundary-matcher-slash-normalization-and-wildcard-precedence.intent",
+    "spec/intent/discovered-terminal-metadata-redaction.intent",
+    "spec/intent/pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.intent",
+    "spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent",
+    "spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent",
+    "spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -363,7 +369,7 @@ fn phase12_all_37_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 37);
+    assert_eq!(ALL_SPECS.len(), 43);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
@@ -665,7 +671,7 @@ fn assert_isolated_clocks(root: &Path) {
     assert_contains_packed(
         &read_normalized(root, rel),
         rel,
-        "function SinceAge({ ms, locale }: { ms: number; locale: Locale }) { useNow(1_000); return sinceText(ms, locale); }\u{1f}function HandlerBadge({ disp }: { disp: { label: string; tone: \"ok\" | \"info\" | \"wait\" | \"fail\" } }) {\u{1f}function AutoRetryHandlerBadge({ handler, locale, }: { handler: Extract<HandlerKind, { kind: \"auto_retry\" }>; locale: Locale; }) { return <HandlerBadge disp={handlerDisplay(handler, locale, useNow(1_000))} />; }\u{1f}<AutoRetryHandlerBadge handler={task.handler} locale={locale} />\u{1f}<HandlerBadge disp={handlerDisplay(task.handler, locale, 0)} />\u{1f}<SinceAge ms={oldestMs} locale={locale} />\u{1f}<SinceAge ms={task.since_ms} locale={locale} />",
+        "function SinceAge({ ms, locale }: { ms: number; locale: Locale }) { useNow(1_000); return sinceText(ms, locale); }\u{1f}const HandlerBadge = ({ disp }: { disp: { label: string; tone: \"ok\" | \"info\" | \"wait\" | \"fail\" } }) => ( <span className={cx(\"inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-micro font-medium ring-1 ring-inset\", recoveryToneClass(disp.tone))}> {disp.label} </span> );\u{1f}const AutoRetryHandlerBadge = ({ handler, locale }: { handler: Extract<HandlerKind, { kind: \"auto_retry\" }>; locale: Locale }) => ( <HandlerBadge disp={handlerDisplay(handler, locale, useNow(1_000))} /> );\u{1f}<AutoRetryHandlerBadge handler={task.handler} locale={locale} />\u{1f}<HandlerBadge disp={handlerDisplay(task.handler, locale, 0)} />\u{1f}<SinceAge ms={oldestMs} locale={locale} />\u{1f}<SinceAge ms={task.since_ms} locale={locale} />",
     );
 }
 #[rustfmt::skip]

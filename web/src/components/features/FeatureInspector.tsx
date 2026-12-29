@@ -14,7 +14,7 @@ import {
   ShieldCheck,
   UserRoundX,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 
 import {
   categoryLabel,
@@ -93,7 +93,30 @@ import {
   useLocale,
   verdictLabel,
 } from "../ui";
-import { TruthBadge } from "./ActiveSpineView";
+
+function TruthBadge({ feature, locale }: { feature: Feature; locale: FeatureLocale }) {
+  const { kind } = feature.single_truth;
+  const info = TRUTH_INFO[kind];
+  return (
+    <span
+      data-single-truth-badge={kind}
+      title={featureTruthBlurb(kind, locale)}
+      className={cx(
+        "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
+        info.badge,
+      )}
+    >
+      {kind === "unverified_live_drift" ? (
+        <ShieldAlert size={10} aria-hidden="true" />
+      ) : kind === "verified" || kind === "live" ? (
+        <ShieldCheck size={10} aria-hidden="true" />
+      ) : (
+        <span className={cx("size-1.5 rounded-full", info.dot)} />
+      )}
+      {featureTruthLabel(kind, locale)}
+    </span>
+  );
+}
 
 export interface FeatureInspectorProps {
   mission: FeatureMission;
@@ -120,11 +143,14 @@ const Section = (p: { title: string; icon?: ReactNode; children: ReactNode }) =>
   </section>
 );
 
-export function FeatureInspector(p: FeatureInspectorProps) {
+export const FeatureInspector = memo(function FeatureInspector(p: FeatureInspectorProps) {
   const { mission, node, tree, fileIndex, relationIndex, truth = null, abRollup = null, wideAt = "lg", overlay = false } = p;
   const { locale, t } = useLocale();
   const feature = node.feature;
-  const truthSummary = feature ? featureTruthSummaryFor(truth, feature.id) : null;
+  const truthSummary = useMemo(
+    () => (feature ? featureTruthSummaryFor(truth, feature.id) : null),
+    [truth, feature],
+  );
   const title = mindMapNodeTitle(node, locale, missionText(mission, locale));
   const issueCount = truthSummary
     ? truthSummary.truthErrors +
@@ -153,12 +179,7 @@ export function FeatureInspector(p: FeatureInspectorProps) {
           <div className="flex flex-wrap items-center gap-1.5">
             {feature ? (
               <>
-                <TruthBadge
-                  feature={feature}
-                  locale={locale}
-                  title={featureTruthBlurb(feature.single_truth.kind, locale)}
-                  badgeAttr="data-single-truth-badge"
-                />
+                <TruthBadge feature={feature} locale={locale} />
                 {feature.priority && (
                   <>
                     <span
@@ -255,7 +276,20 @@ export function FeatureInspector(p: FeatureInspectorProps) {
       </div>
     </aside>
   );
-}
+});
+
+const SEV_LABEL: Record<string, readonly [string, string]> = {
+  error: ["阻断", "error"],
+  warn: ["警告", "warn"],
+  info: ["提示", "info"],
+};
+
+const OBJ_STATUS: Record<string, readonly [string, string]> = {
+  open: ["进行中", "open"],
+  met: ["已达成", "met"],
+  dropped: ["已放弃", "dropped"],
+  superseded: ["已替代", "superseded"],
+};
 
 function FeatureDetailBody(p: {
   feature: Feature;
@@ -270,20 +304,63 @@ function FeatureDetailBody(p: {
 }) {
   const { feature, mission, tree, fileIndex, relationIndex, truthSummary, abRollup, onSelectNode, onOpenSession } = p;
   const { locale, t } = useLocale();
-  const outgoing = (relationIndex.outgoing[feature.id] ?? []).filter(
-    (r) => !isHierarchyRedundantRelation(tree, feature.id, r),
+  const links = useMemo(() => {
+    const outgoing = (relationIndex.outgoing[feature.id] ?? []).filter(
+      (r) => !isHierarchyRedundantRelation(tree, feature.id, r),
+    );
+    const incoming = (relationIndex.incoming[feature.id] ?? []).filter(
+      (r) => !isHierarchyRedundantRelation(tree, r.source, { kind: r.kind, target: feature.id }),
+    );
+    return [
+      ...outgoing.map((r) => ({
+        key: `out:${r.kind}:${r.target}`,
+        out: true,
+        badge: RELATION_META[r.kind].badgeClass,
+        label: relationLabel(r.kind, locale),
+        target: r.targetFeature,
+        fallback: r.target,
+        note: r.label,
+        id: r.target,
+      })),
+      ...incoming.map((r) => ({
+        key: `in:${r.kind}:${r.source}`,
+        out: false,
+        badge: RELATION_META[r.kind].badgeClass,
+        label: relationLabel(r.kind, locale, true),
+        target: r.sourceFeature,
+        fallback: r.source,
+        note: null,
+        id: r.source,
+      })),
+    ];
+  }, [relationIndex, tree, feature.id, locale]);
+
+  const { newest, recentTasks, gateGapTasks } = useMemo(() => {
+    const tasks = feature.evidence.tasks;
+    let best: FeatureTask | null = null;
+    for (const item of tasks) {
+      if (!best || (item.updated_at_ms ?? 0) > (best.updated_at_ms ?? 0)) best = item;
+    }
+    const recent = [...tasks]
+      .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0) || (b.id ?? 0) - (a.id ?? 0))
+      .slice(0, 4);
+    return { newest: best, recentTasks: recent, gateGapTasks: recent.filter((tk) => tk.gate_gap?.missing) };
+  }, [feature.evidence.tasks]);
+
+  const intentById = useMemo(
+    () => (feature.derives_from.length > 0 ? new Map(mission.intent.map((c) => [c.id, c])) : null),
+    [mission.intent, feature.derives_from.length > 0],
   );
-  const incoming = (relationIndex.incoming[feature.id] ?? []).filter(
-    (r) => !isHierarchyRedundantRelation(tree, r.source, { kind: r.kind, target: feature.id }),
+  const recentAb = useMemo(
+    () => (abRollup && abRollup.experiments.length > 0 ? abRollup.experiments.slice(-4).reverse() : []),
+    [abRollup],
   );
-  const newest = feature.evidence.tasks.reduce<FeatureTask | null>(
-    (best, item) => (!best || (item.updated_at_ms ?? 0) > (best.updated_at_ms ?? 0) ? item : best),
-    null,
+  const fileRows = useMemo(
+    () => feature.files.map((fp) => ({ fp, coOwners: getSharedCoOwners(fileIndex, fp, feature.id) })),
+    [fileIndex, feature.files, feature.id],
   );
-  const recentTasks = [...feature.evidence.tasks]
-    .sort((a, b) => (b.updated_at_ms ?? 0) - (a.updated_at_ms ?? 0) || (b.id ?? 0) - (a.id ?? 0))
-    .slice(0, 4);
-  const gateGapTasks = recentTasks.filter((tk) => tk.gate_gap?.missing);
+  const landedText = useMemo(() => landingText(feature, locale), [feature, locale]);
+
   const parentNode = feature.parent ? tree.nodes[feature.parent] : null;
   const childIds = tree.nodes[feature.id]?.children ?? [];
   const summary = featureSummary(feature, locale);
@@ -293,7 +370,6 @@ function FeatureDetailBody(p: {
   const truthCount = truthSummary
     ? truthSummary.truthFindings.length + truthSummary.purityFindings.length
     : 0;
-  const intentById = new Map(mission.intent.map((c) => [c.id, c]));
   const ownerSession = feature.owner?.session_id ?? feature.last_owner?.session_id ?? null;
   const ownerLabel =
     ownerText(feature.owner) ??
@@ -304,7 +380,7 @@ function FeatureDetailBody(p: {
       on: feature.implemented,
       dot: feature.implemented ? "bg-info" : "bg-surface-border",
       label: t("落地", "Landed"),
-      body: landingText(feature, locale),
+      body: landedText,
     },
     {
       key: "verified",
@@ -338,28 +414,6 @@ function FeatureDetailBody(p: {
         </>
       ),
     },
-  ];
-  const links = [
-    ...outgoing.map((r) => ({
-      key: `out:${r.kind}:${r.target}`,
-      out: true,
-      badge: RELATION_META[r.kind].badgeClass,
-      label: relationLabel(r.kind, locale),
-      target: r.targetFeature,
-      fallback: r.target,
-      note: r.label,
-      id: r.target,
-    })),
-    ...incoming.map((r) => ({
-      key: `in:${r.kind}:${r.source}`,
-      out: false,
-      badge: RELATION_META[r.kind].badgeClass,
-      label: relationLabel(r.kind, locale, true),
-      target: r.sourceFeature,
-      fallback: r.source,
-      note: null,
-      id: r.source,
-    })),
   ];
 
   return (
@@ -575,7 +629,7 @@ function FeatureDetailBody(p: {
         <Section title={t("根意图（Rule ①）", "Root intent (Rule ①)")} icon={<Crosshair size={12} />}>
           <ul className="flex flex-col gap-1">
             {feature.derives_from.map((cid) => {
-              const c = intentById.get(cid);
+              const c = intentById?.get(cid);
               const detail = c
                 ? [
                     c.examples.length ? `${t("示例", "Examples")}: ${c.examples.join("; ")}` : "",
@@ -726,7 +780,7 @@ function FeatureDetailBody(p: {
               </span>
             </div>
             <ul className="divide-y divide-surface-border">
-              {[...abRollup.experiments].reverse().slice(0, 4).map((e, i) => (
+              {recentAb.map((e, i) => (
                 <li key={`${e.seq}-${i}`} data-ab-trace-row="true" className="flex items-center justify-between gap-2 py-1 text-micro">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
@@ -778,15 +832,7 @@ function FeatureDetailBody(p: {
                   </span>
                   {o.status && (
                     <span className={cx("shrink-0", CHIP_MUTED)}>
-                      {o.status === "open"
-                        ? t("进行中", "open")
-                        : o.status === "met"
-                          ? t("已达成", "met")
-                          : o.status === "dropped"
-                            ? t("已放弃", "dropped")
-                            : o.status === "superseded"
-                              ? t("已替代", "superseded")
-                              : o.status}
+                      {OBJ_STATUS[o.status] ? t(OBJ_STATUS[o.status][0], OBJ_STATUS[o.status][1]) : o.status}
                     </span>
                   )}
                 </div>
@@ -797,46 +843,43 @@ function FeatureDetailBody(p: {
         </Section>
       )}
 
-      {feature.files.length > 0 && (
+      {fileRows.length > 0 && (
         <FoldSection
-          title={t(`关联文件（${feature.files.length}）`, `Files (${feature.files.length})`)}
+          title={t(`关联文件（${fileRows.length}）`, `Files (${fileRows.length})`)}
           icon={<FileCode size={12} />}
-          defaultOpen={feature.files.length <= 5}
+          defaultOpen={fileRows.length <= 5}
         >
           <ul className="flex flex-col gap-1.5">
-            {feature.files.map((fp) => {
-              const coOwners = getSharedCoOwners(fileIndex, fp, feature.id);
-              return (
-                <li
-                  key={fp}
-                  className={cx(
-                    "rounded-control border px-2.5 py-1.5",
-                    coOwners.length ? "border-info/30 bg-info-tint/35" : "border-surface-border bg-page-canvas",
-                  )}
-                >
-                  <StartTruncatedPath path={fp} className="font-mono text-micro text-foreground" />
-                  {coOwners.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                      <span className="text-micro text-faint-foreground">{t("同时属于：", "Also in:")}</span>
-                      {coOwners.map((co) => (
-                        <button
-                          key={co.id}
-                          type="button"
-                          onClick={() => onSelectNode(co.id)}
-                          className={cx(
-                            "inline-flex max-w-full items-center gap-1 rounded-chip bg-surface px-1.5 py-px text-micro text-info shadow-hairline hover:bg-surface-hover hover:underline",
-                            FOCUS_RING,
-                          )}
-                        >
-                          <span className={cx("size-1.5 shrink-0 rounded-full", TRUTH_INFO[co.single_truth.kind].dot)} />
-                          <span className="truncate">{nameOf(tree.nodes[co.id], co.title)}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
+            {fileRows.map(({ fp, coOwners }) => (
+              <li
+                key={fp}
+                className={cx(
+                  "rounded-control border px-2.5 py-1.5",
+                  coOwners.length ? "border-info/30 bg-info-tint/35" : "border-surface-border bg-page-canvas",
+                )}
+              >
+                <StartTruncatedPath path={fp} className="font-mono text-micro text-foreground" />
+                {coOwners.length > 0 && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                    <span className="text-micro text-faint-foreground">{t("同时属于：", "Also in:")}</span>
+                    {coOwners.map((co) => (
+                      <button
+                        key={co.id}
+                        type="button"
+                        onClick={() => onSelectNode(co.id)}
+                        className={cx(
+                          "inline-flex max-w-full items-center gap-1 rounded-chip bg-surface px-1.5 py-px text-micro text-info shadow-hairline hover:bg-surface-hover hover:underline",
+                          FOCUS_RING,
+                        )}
+                      >
+                        <span className={cx("size-1.5 shrink-0 rounded-full", TRUTH_INFO[co.single_truth.kind].dot)} />
+                        <span className="truncate">{nameOf(tree.nodes[co.id], co.title)}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </li>
+            ))}
           </ul>
         </FoldSection>
       )}
@@ -891,7 +934,7 @@ function FeatureDetailBody(p: {
               <li key={`${f.code}:${idx}`} className={INSET_BOX}>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <ToneChip tone={f.severity === "error" ? "fail" : f.severity === "warn" ? "warn" : "info"}>
-                    {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
+                    {t(SEV_LABEL[f.severity][0], SEV_LABEL[f.severity][1])}
                   </ToneChip>
                   <span className="font-mono text-foreground">{f.code}</span>
                   {f.waived && <span className="text-faint-foreground">{t("（已豁免）", "(waived)")}</span>}
@@ -907,9 +950,7 @@ function FeatureDetailBody(p: {
             {truthSummary.purityFindings.map((f, idx) => (
               <li key={`${f.code}:purity:${idx}`} className="rounded-control border border-destructive/30 bg-fail-tint/40 px-2.5 py-1.5">
                 <div className="flex items-center gap-1.5">
-                  <ToneChip tone="fail">
-                    {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
-                  </ToneChip>
+                  <ToneChip tone="fail">{t(SEV_LABEL[f.severity][0], SEV_LABEL[f.severity][1])}</ToneChip>
                   <span className="font-mono text-foreground">{purityCodeLabel(f.code)}</span>
                 </div>
                 <p className="mt-1 text-muted-foreground">{f.detail}</p>
@@ -1027,12 +1068,7 @@ function SingleTruthPanel(p: {
         )}
       >
         <div className="flex flex-wrap items-center gap-2">
-          <TruthBadge
-            feature={feature}
-            locale={locale}
-            title={featureTruthBlurb(truth.kind, locale)}
-            badgeAttr="data-single-truth-badge"
-          />
+          <TruthBadge feature={feature} locale={locale} />
           {(truth.kind === "live" || (truth.kind === "unverified_live_drift" && truth.deploy_event > 0)) && (
             <span className={cx("tnum font-mono text-micro", truth.kind === "live" ? "text-success" : "text-warning")}>
               deploy #{truth.deploy_event}
