@@ -132,22 +132,30 @@ impl PostgresStore {
                 in_m.bytes.len()
             )));
         }
-        let rows = self.query(
-            "insert into spawn_deliverable_media \
-             (sha256, mission_id, task_id, kind, title, caption, rel_path, mime, bytes, created_at_ms) \
-             values (encode(sha256($8), 'hex'), $1, $2, $3, $4, $5, $6, $7, $8, spawn_now_ms()) \
-             on conflict (sha256) do update set \
-               task_id = coalesce(excluded.task_id, spawn_deliverable_media.task_id), \
-               title = excluded.title, caption = excluded.caption, rel_path = excluded.rel_path \
-             returning sha256, mission_id, task_id, kind, title, caption, rel_path, mime, \
-               octet_length(bytes)::bigint, created_at_ms",
-            &[
-                &in_m.mission_id, &in_m.task_id, &in_m.kind, &in_m.title,
-                &in_m.caption, &in_m.rel_path, &in_m.mime, &in_m.bytes,
-            ],
-        )?;
-        rows.first()
-            .map(meta_from_row)
-            .ok_or_else(|| StoreError::Corrupt("missing returning row".into()))
+        self.in_migrated_tx(|tx| {
+            let row = tx
+                .query_one(
+                    "insert into spawn_deliverable_media \
+                     (sha256, mission_id, task_id, kind, title, caption, rel_path, mime, bytes, created_at_ms) \
+                     values (encode(sha256($8), 'hex'), $1, $2, $3, $4, $5, $6, $7, $8, spawn_now_ms()) \
+                     on conflict (sha256) do update set \
+                       task_id = coalesce(excluded.task_id, spawn_deliverable_media.task_id), \
+                       title = excluded.title, caption = excluded.caption, rel_path = excluded.rel_path \
+                     returning sha256, mission_id, task_id, kind, title, caption, rel_path, mime, \
+                       octet_length(bytes)::bigint, created_at_ms",
+                    &[
+                        &in_m.mission_id,
+                        &in_m.task_id,
+                        &in_m.kind,
+                        &in_m.title,
+                        &in_m.caption,
+                        &in_m.rel_path,
+                        &in_m.mime,
+                        &in_m.bytes,
+                    ],
+                )
+                .map_err(|e| crate::backend(&e))?;
+            Ok(meta_from_row(&row))
+        })
     }
 }

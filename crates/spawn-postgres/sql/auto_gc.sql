@@ -25,6 +25,7 @@ begin
         raise exception '% may not run spawn_gc_sweep', session_user using errcode = '42501';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     if p_policy is null or jsonb_typeof(p_policy) is distinct from 'object' then
         raise exception 'gc policy must be a JSON object' using errcode = '22023';
     end if;

@@ -123,16 +123,24 @@ impl PostgresStore {
         }
         let lock_key: i32 = row.get("lock_key");
         let (shard_index, shard_total) = (i32::from(index), i32::from(total));
+        let expire_leases = |client: &mut Client| -> Result<u64, StoreError> {
+            let mut tx = client.transaction().map_err(|e| crate::backend(&e))?;
+            tx.execute("select spawn_lock_migrate_shared()", &[])
+                .map_err(|e| crate::backend(&e))?;
+            let n = tx
+                .execute(EXPIRE_LEASES, &[&worker])
+                .map_err(|e| crate::backend(&e))?;
+            tx.commit().map_err(|e| crate::backend(&e))?;
+            Ok(n)
+        };
         let registered = self
             .with_statement(client, REGISTER, |client, statement| {
                 client.query(statement, &[&worker, &shard_index, &shard_total, &lock_key])
             })
             .map_err(|error| error.during(&step("register its shard")))
             .and_then(|_| {
-                self.with_statement(client, EXPIRE_LEASES, |client, statement| {
-                    client.execute(statement, &[&worker])
-                })
-                .map_err(|error| error.during(&step("make its leases claimable")))
+                expire_leases(client)
+                    .map_err(|error| error.during(&step("make its leases claimable")))
             });
         match registered {
             Ok(recovered) => Ok(Taken::Owned(recovered)),
@@ -250,7 +258,7 @@ impl CommandQueue for PostgresStore {
             .iter()
             .map(spawn_core::id::ExecutionId::as_str)
             .collect();
-        self.exec_void(
+        self.exec_void_migrated(
             "update spawn_bridge_shards set checked_ms = spawn_now_ms(), checked_pid = pg_backend_pid(), \
              checked_backend_start = (select a.backend_start from pg_stat_activity a where a.pid = pg_backend_pid()), \
              checked_executions = $2 where worker = $1",

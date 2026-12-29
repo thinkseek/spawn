@@ -212,3 +212,113 @@ fn assert_halted_resume_and_intents(owner: &PostgresStore, db: &mut Client) {
     let win: Value = owner.interventions_window(0, 300_000).unwrap();
     assert_eq!(win["items"].as_array().unwrap().len(), 1);
 }
+
+const RETIRED_CONTROL_INDEXES: &[&str] = &[
+    "spawn_events_control_source_away",
+    "spawn_events_source_push",
+    "spawn_events_objective_solved",
+    "spawn_events_host_disk",
+    "spawn_events_host_envelope",
+    "spawn_events_admission",
+    "spawn_events_host_storage",
+    "spawn_events_host_core_lines",
+    "spawn_events_host_storage_bytes",
+    "spawn_events_landing",
+    "spawn_events_backup",
+    "spawn_events_alert",
+    "spawn_events_source_moved",
+    "spawn_events_gate_room",
+    "spawn_events_gate_host_fault",
+    "spawn_events_gate_base_disagrees",
+];
+
+#[test]
+fn fleet_board_incremental_counters_and_consolidated_control_index() {
+    let (owner, schema) = store("dash_counters_idx");
+    let mut db = admin(&schema);
+    let (ag, ss) = (
+        AgentId::new("agent_worker_c1").unwrap(),
+        SessionId::new("session_worker_c1").unwrap(),
+    );
+    let events = [
+        (
+            "e1",
+            Source::Bridge,
+            EventKind::ExecutionStarted {
+                engine: ENGINE.into(),
+                workspace: WorkspaceId::new("1:/ws/c1").unwrap(),
+                command_id: CommandId(1),
+                fork: None,
+                model: ModelProfile::Default,
+                transcript_from: None,
+                launch: None,
+            },
+        ),
+        (
+            "t1",
+            Source::Claude,
+            EventKind::ToolStarted {
+                tool_use_id: "tu_1".into(),
+                tool_name: "bash".into(),
+                summary: None,
+                summary_whole: false,
+            },
+        ),
+        (
+            "t2",
+            Source::Claude,
+            EventKind::ToolStarted {
+                tool_use_id: "tu_2".into(),
+                tool_name: "read".into(),
+                summary: None,
+                summary_whole: false,
+            },
+        ),
+    ];
+    for (key, source, kind) in events {
+        owner
+            .append(NewEvent {
+                agent_id: ag.clone(),
+                session_id: ss.clone(),
+                execution_id: Some(ExecutionId::new("exec_c1").unwrap()),
+                source,
+                source_event_id: Some(key.into()),
+                kind,
+            })
+            .unwrap();
+    }
+    let check_board = || {
+        let board = owner.fleet_board().unwrap();
+        let row = board
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["session_id"] == "session_worker_c1")
+            .expect("session row");
+        assert_eq!(row["activity"]["executions"], json!(1));
+        assert_eq!(row["activity"]["tool_calls"], json!(2));
+        assert_eq!(row["activity"]["event_count"], json!(3));
+    };
+    check_board();
+    db.execute("select spawn_session_fold('session_worker_c1')", &[])
+        .unwrap();
+    check_board();
+
+    let has_composite: bool = db
+        .query_one(
+            "select exists (select 1 from pg_indexes where schemaname = current_schema() \
+             and indexname = 'spawn_events_control_type_seq')",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let retired_left: i64 = db
+        .query_one(
+            "select count(*) from pg_indexes where schemaname = current_schema() \
+             and indexname = any($1)",
+            &[&RETIRED_CONTROL_INDEXES],
+        )
+        .unwrap()
+        .get(0);
+    assert!(has_composite && retired_left == 0);
+}

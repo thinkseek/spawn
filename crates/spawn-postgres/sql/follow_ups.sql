@@ -46,6 +46,7 @@ declare
     v_open_count bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if v_caller is null then
         raise exception '% may not set follow-ups', session_user using errcode = '42501';
@@ -111,6 +112,7 @@ declare
     v_status text;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if v_caller is null then
         raise exception '% may not cancel follow-ups', session_user using errcode = '42501';
@@ -142,6 +144,7 @@ declare
     v_existing_command bigint;
 begin
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
     perform pg_advisory_xact_lock(1399957402, 0);
     if v_caller is distinct from 'owner' then
         raise exception 'only the owner may mark a follow-up told' using errcode = '42501';

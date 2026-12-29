@@ -26,19 +26,25 @@ impl PostgresStore {
 
     /// Refresh only managed defaults, preserving explicit registrations.
     pub fn cost_seed(&self, builtin: &Value, effective: &Value) -> Result<(), StoreError> {
-        self.exec_void(
-            "with locked as materialized (select pg_advisory_xact_lock(1399957341)),
-                  removed as (delete from spawn_model_prices using locked
+        let db = |e| crate::backend(&e);
+        self.in_migrated_tx(|tx| {
+            tx.execute("select pg_advisory_xact_lock(1399957341)", &[])
+                .map_err(db)?;
+            tx.execute(
+                "with removed as (delete from spawn_model_prices
                     where source <> 'registered' and not ($2::jsonb ? model))
-             insert into spawn_model_prices as p (model, rates, source, updated_at_ms)
-             select key, value, case when $1::jsonb -> key = value then 'builtin' else 'override' end,
-                    spawn_now_ms()
-               from locked, jsonb_each($2::jsonb)
-             on conflict (model) do update set rates=excluded.rates, source=excluded.source,
-                 updated_at_ms=spawn_now_ms()
-               where p.source <> 'registered' and (p.rates,p.source) <> (excluded.rates,excluded.source)",
-            &[builtin, effective],
-        )
+                 insert into spawn_model_prices as p (model, rates, source, updated_at_ms)
+                 select key, value, case when $1::jsonb -> key = value then 'builtin' else 'override' end,
+                        spawn_now_ms()
+                   from jsonb_each($2::jsonb)
+                 on conflict (model) do update set rates=excluded.rates, source=excluded.source,
+                     updated_at_ms=spawn_now_ms()
+                   where p.source <> 'registered' and (p.rates,p.source) <> (excluded.rates,excluded.source)",
+                &[builtin, effective],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
     }
 
     /// Resolve a registration or set an explicit price, optionally recording a preset and backfilling.

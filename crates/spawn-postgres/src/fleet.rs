@@ -149,10 +149,8 @@ from (
       'turn_at_ms', case when s.remote_job_id is not null then s.started_at_ms else t.recorded_at_ms end,
       'turn_seq', t.session_seq,
       'event_count', coalesce(p.event_count, 0),
-      'tool_calls', (select count(*) from spawn_events e
-                      where e.session_id = s.session_id and e.event_name = 'tool.started'),
-      'executions', (select count(*) from spawn_events e
-                      where e.session_id = s.session_id and e.event_name = 'execution.started')
+      'tool_calls', coalesce(p.tool_calls, 0),
+      'executions', coalesce(p.executions, 0)
     ) as activity
   from spawn_agent_runtime s
   left join spawn_session_state p on p.session_id = s.session_id and s.remote_job_id is null

@@ -31,7 +31,7 @@ impl SessionFoldSnapshotStore for PostgresStore {
     }
 
     fn discard_corrupt_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
-        self.exec_void(
+        self.exec_void_migrated(
             "delete from spawn_session_fold_snapshots \
              where session_id = $1 and fold_version = $2 and last_event_id = $3 and payload = $4",
             &[
@@ -44,7 +44,7 @@ impl SessionFoldSnapshotStore for PostgresStore {
     }
 
     fn upsert_fold_snapshot(&self, row: &FoldSnapshotRow) -> Result<(), StoreError> {
-        self.exec_void(
+        self.exec_void_migrated(
             UPSERT_SNAPSHOT,
             &[
                 &row.session_id,
