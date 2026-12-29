@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  cacheControlFor, FRESH, formatBytes, markFresh, isCut, pageHidden,
-  SHARED_FOR, utf8Bytes, Validated, type FetchLike,
+  cacheControlFor, FRESH, formatBytes, markFresh, markRevalidate, isCut, pageHidden,
+  readCacheModeOf, SHARED_FOR, utf8Bytes, Validated, type FetchLike, type ReadCacheMode,
 } from "../src/validated.ts";
 
 interface Seen {
@@ -124,18 +124,42 @@ test("a hidden page is one whose visibility says hidden", () => {
   assert.equal(pageHidden(undefined), false);
 });
 
-test("a live-triggered read asks for a fresh answer, a periodic one shares", async () => {
-  const { seen, fetcher } = server([{ body: { n: 1 } }]);
+test("manual fresh reads send no-cache while SSE revalidate and periodic reads send max-age=1", async () => {
+  const { seen, fetcher } = server([
+    { body: { n: 1 }, etag: 'W/"1"' },
+    { body: { n: 2 }, etag: 'W/"2"' },
+    { body: { n: 3 }, etag: 'W/"3"' },
+  ]);
   const reads = new Validated(fetcher);
   await reads.read("/api/fleet", (r) => r, options());
-  const live = { ...options(), signal: markFresh(new AbortController().signal) };
-  await reads.read("/api/fleet", (r) => r, live);
-  await reads.read("/api/attention", (r) => r, live);
-  assert.deepEqual(seen.map((r) => r.headers["Cache-Control"]), [SHARED_FOR, FRESH, FRESH]);
+
+  // Revalidate bypasses a local boot-warm fresh window while still sending max-age=1 for server coalescing.
+  reads.markFreshFor("/api/fleet", 5_000);
+  const revalidateSignal = markRevalidate(new AbortController().signal);
+  const revalidated = await reads.read("/api/fleet", (r) => r, { ...options(), signal: revalidateSignal });
+  assert.deepEqual(revalidated, { n: 2 });
+
+  // Manual force-refresh bypasses both local warm window and server cache via no-cache.
+  reads.markFreshFor("/api/fleet", 5_000);
+  const freshSignal = markFresh(new AbortController().signal);
+  markRevalidate(freshSignal); // must not downgrade fresh
+  const forced = await reads.read("/api/fleet", (r) => r, { ...options(), signal: freshSignal });
+  assert.deepEqual(forced, { n: 3 });
+
+  assert.deepEqual(seen.map((r) => r.headers["Cache-Control"]), [SHARED_FOR, SHARED_FOR, FRESH]);
   assert.equal(FRESH, "no-cache");
   assert.equal(SHARED_FOR, "max-age=1");
+  const modes: ReadCacheMode[] = [
+    readCacheModeOf(undefined),
+    readCacheModeOf(new AbortController().signal),
+    readCacheModeOf(revalidateSignal),
+    readCacheModeOf(freshSignal),
+  ];
+  assert.deepEqual(modes, ["shared", "shared", "revalidate", "fresh"]);
   assert.equal(cacheControlFor(undefined), SHARED_FOR);
   assert.equal(cacheControlFor(new AbortController().signal), SHARED_FOR);
+  assert.equal(cacheControlFor(revalidateSignal), SHARED_FOR);
+  assert.equal(cacheControlFor(freshSignal), FRESH);
 });
 
 test("clear forgets kept ETags so the next read omits If-None-Match", async () => {

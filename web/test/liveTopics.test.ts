@@ -9,7 +9,7 @@ import {
 } from "../src/framework/store.ts";
 import {
   STREAM_URL, BACKOFF_MIN_MS, BACKOFF_MAX_MS, STALE_MS, transportHealth, transportUp, backoffMs,
-  streamUrl, streamHeaders, ALL_TOPICS, EVENT_NAMES, recordDomain, eventDomain, recordType, topicsOf,
+  streamUrl, streamHeaders, ALL_TOPICS, BOARD_READS, EVENT_NAMES, recordDomain, eventDomain, recordType, topicsOf,
   LiveStream,
 } from "../src/stream.ts";
 
@@ -51,6 +51,7 @@ test("stream constants and URL/header grammar", () => {
   assert.equal(streamUrl("http://h/api/stream?x=1", 7), "http://h/api/stream?x=1&after=7");
   const hdr = streamHeaders({ Authorization: "Bearer t" }, 9);
   assert.equal(hdr.Accept, "text/event-stream");
+  assert.equal(hdr["Cache-Control"], "no-cache");
   assert.equal(hdr["Last-Event-ID"], "9");
   assert.equal(hdr.Authorization, "Bearer t");
   assert.equal(streamHeaders({}, null)["Last-Event-ID"], undefined);
@@ -85,6 +86,67 @@ test("topic/domain classification and event vocabulary", () => {
   const sig = { kind: "status" } as never;
   assert.deepEqual(topicsOf(sig), []);
   assert.ok(topicsOf({ kind: "resync" } as never).length >= ALL_TOPICS.length);
+});
+
+test("high-frequency engine_output events do not invalidate dashboard-wide topics while state transitions do", () => {
+  const highFreqEvents = [
+    "tool.started",
+    "tool.completed",
+    "tool.failed",
+    "model.usage",
+    "turn.stopped",
+    "job.started",
+    "job.ended",
+  ] as const;
+  const dashboardTopics = ["overview", "fleet", "attention", "approvals", "missions"] as const;
+
+  for (const topic of dashboardTopics) {
+    assert.equal(
+      BOARD_READS[topic].includes("engine_output"),
+      false,
+      `${topic} must not subscribe to high-frequency engine_output`,
+    );
+  }
+  for (const name of highFreqEvents) {
+    assert.equal(eventDomain(name, {}), "engine_output", `${name} stays classified as engine_output`);
+    assert.deepEqual(topicsOf({ kind: "event", id: 1, name, data: {} }), []);
+  }
+
+  // Burst proof: 100 high-frequency engine_output events produce 0 dashboard topic invalidations.
+  let burstInvalidations = 0;
+  for (let i = 0; i < 100; i += 1) {
+    const name = highFreqEvents[i % highFreqEvents.length];
+    burstInvalidations += topicsOf({ kind: "event", id: i + 1, name, data: {} }).length;
+  }
+  assert.equal(burstInvalidations, 0);
+
+  // Genuine state-transition events still invalidate the dashboard-wide topics.
+  assert.deepEqual(topicsOf({ kind: "event", id: 101, name: "execution.started", data: {} }), [
+    "fleet", "overview", "attention", "approvals",
+  ]);
+  assert.deepEqual(topicsOf({ kind: "event", id: 102, name: "execution.ended", data: {} }), [
+    "fleet", "overview", "attention", "approvals",
+  ]);
+  assert.equal(eventDomain("turn.failed", {}), "session");
+  assert.deepEqual(topicsOf({ kind: "event", id: 103, name: "turn.failed", data: {} }), [
+    "fleet", "overview", "attention", "approvals",
+  ]);
+  assert.deepEqual(
+    topicsOf({
+      kind: "event",
+      id: 104,
+      name: "control.recorded",
+      data: { detail: { record: { type: "task.landed" } } },
+    }),
+    ["fleet", "overview", "attention", "missions", "approvals"],
+  );
+  assert.deepEqual(topicsOf({ kind: "event", id: 105, name: "command.finished", data: {} }), [
+    "fleet", "overview", "attention", "approvals",
+  ]);
+  assert.deepEqual(topicsOf({ kind: "event", id: 106, name: "grading.recorded", data: {} }), [
+    "missions", "approvals",
+  ]);
+  assert.deepEqual(topicsOf({ kind: "event", id: 107, name: "unknown.future_event", data: {} }), ALL_TOPICS);
 });
 
 test("liveTopics standalone release contract has zero node_modules/react imports", () => {
