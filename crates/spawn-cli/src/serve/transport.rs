@@ -1466,8 +1466,9 @@ impl Open {
     fn awaiting_request_bytes(&self) -> bool {
         match &self.framing {
             ClientFraming::Headers { buf } => !buf.is_empty(),
-            ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true,
-            ClientFraming::Passthrough => false,
+            ClientFraming::FixedBody { .. }
+            | ClientFraming::Chunked(_)
+            | ClientFraming::Passthrough => true,
         }
     }
 
@@ -2716,7 +2717,8 @@ impl Relay {
     }
 
     fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> {
-        let open = up.open;
+        let mut open = up.open;
+        open.request_read_deadline = None;
         let Open {
             client,
             up: pending_up,

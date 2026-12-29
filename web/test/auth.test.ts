@@ -520,3 +520,40 @@ test("auth refresh isolates background updates and auto-bind uses a single epoch
   for (const re of [/useAuthReset/, /etagRef\.current = null/, /setEpData\(null\)/, /getAuthEpoch\(\) !== ep/]) assert.match(grading, re);
   setServeToken(null);
 });
+
+test("degraded auth session forces read-only role and write gates", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /const isReadOnly = authSessionError !== null \|\| baseRole\.kind === "viewer"/);
+  assert.match(app, /resolveSessionRole\(baseRole, isReadOnly\)/);
+  for (const gate of [
+    "newChatOpen && !isReadOnly",
+    "masterOpen && !isReadOnly",
+    "onOpenMaster: isReadOnly ? undefined : openMaster",
+    "onOpenNewTask={isReadOnly ? undefined : openNewChat}",
+    "readOnly={isReadOnly}",
+  ]) assert.ok(app.includes(gate), gate);
+  assert.match(app, /<DeviceAuthModal[\s\S]*?readOnly=\{isReadOnly\}/);
+});
+
+test("DeviceAuthModal rename is aborted and epoch-guarded on stale auth", () => {
+  const modal = readFileSync(
+    new URL("../src/components/DeviceAuthModal.tsx", import.meta.url),
+    "utf8",
+  );
+  const start = modal.indexOf("const handleSaveRename = async");
+  const end = modal.indexOf("const handleRevoke = async", start);
+  assert.ok(start >= 0 && end > start, "handleSaveRename block");
+  const body = modal.slice(start, end);
+  for (const re of [
+    /getAuthEpoch\(\)/,
+    /getAuthSyncEpoch\(\)/,
+    /mountedRef\.current/,
+    /new AbortController\(\)/,
+    /renameBoundDevice\(deviceId, trimmed, controller\.signal\)/,
+    /authSame\(epochBefore, syncBefore\)/,
+    /finally \{/,
+  ]) assert.match(body, re);
+  assert.match(modal, /renameAbortRef\.current\?\.abort\(\)/);
+  assert.match(modal, /renameAbortRef\.current = null/);
+  assert.match(modal, /const canMutate = Boolean\(session\?\.can_mutate\) && !readOnly;/);
+});

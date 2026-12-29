@@ -713,7 +713,7 @@ fn assert_serve_transport_passthrough(root: &Path) {
     assert_contains_packed(
         &transport,
         rel,
-        "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true, ClientFraming::Passthrough => false,\u{1f}fn update_request_read_deadline(&mut self, now: Instant) { if !self.awaiting_request_bytes() { self.request_read_deadline = None; } else if self.request_read_deadline.is_none() { self.request_read_deadline = Some(now.checked_add(self.request_read_timeout).unwrap_or(now)); } }\u{1f}fn request_read_expired(&self, now: Instant) -> bool { self.request_read_deadline.is_some_and(|at| now >= at) }\u{1f}fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> { let open = up.open; let Open {\u{1f}|| o.request_read_expired(now) || o.down_stall_deadline.is_some_and(|at| now >= at) || o.idle_deadline.is_some_and(|at| now >= at)",
+        "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) | ClientFraming::Passthrough => true,\u{1f}fn update_request_read_deadline(&mut self, now: Instant) { if !self.awaiting_request_bytes() { self.request_read_deadline = None; } else if self.request_read_deadline.is_none() { self.request_read_deadline = Some(now.checked_add(self.request_read_timeout).unwrap_or(now)); } }\u{1f}fn request_read_expired(&self, now: Instant) -> bool { self.request_read_deadline.is_some_and(|at| now >= at) }\u{1f}fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> { let mut open = up.open; open.request_read_deadline = None;\u{1f}|| o.request_read_expired(now) || o.down_stall_deadline.is_some_and(|at| now >= at) || o.idle_deadline.is_some_and(|at| now >= at)",
     );
     assert_contains_packed(
         &transport,
@@ -733,10 +733,14 @@ fn assert_serve_transport_passthrough(root: &Path) {
     assert_absent(
         &transport,
         rel,
-        &[
-            "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) | ClientFraming::Passthrough => true,",
-            "open.request_read_deadline = None;",
-        ],
+        &["ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true,"],
+    );
+    assert_eq!(
+        transport
+            .matches("open.request_read_deadline = None;")
+            .count(),
+        1,
+        "upgrade_grant must be the sole clearer of the Passthrough read deadline"
     );
     let stall = parse_duration_secs_const(&transport, "DOWNSTREAM_STALL_TIMEOUT", rel);
     let idle = parse_duration_secs_const(&transport, "IDLE_KEEPALIVE_TIMEOUT", rel);
@@ -754,7 +758,7 @@ fn assert_serve_transport_passthrough(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn upgrade_passthrough_clears_request_read_deadline_before_grant() {\u{1f}assert!(matches!(open.framing, ClientFraming::Passthrough));\u{1f}assert_eq!(open.request_read_deadline, None);\u{1f}assert!(relay.connections.contains_key(&0));\u{1f}fn pipelined_request_head_after_prior_body_resets_response_state() {\u{1f}assert_eq!(open.response_state, ResponseState::Pending);\u{1f}fn downstream_write_stall_and_idle_keepalive_deadlines_are_bounded() {\u{1f}assert_eq!(open.idle_deadline, Some(base + IDLE_KEEPALIVE_TIMEOUT));",
+        "fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {\u{1f}assert!(matches!(open.framing, ClientFraming::Passthrough));\u{1f}assert_eq!( open.request_read_deadline, Some(base + Duration::from_millis(50)) );\u{1f}fn pipelined_request_head_after_prior_body_resets_response_state() {\u{1f}assert_eq!(open.response_state, ResponseState::Pending);\u{1f}fn downstream_write_stall_and_idle_keepalive_deadlines_are_bounded() {\u{1f}assert_eq!(open.idle_deadline, Some(base + IDLE_KEEPALIVE_TIMEOUT));",
     );
     assert_contains_packed(
         &tests,
@@ -1040,7 +1044,7 @@ fn assert_terminal_bridge(root: &Path) {
     assert_contains_packed(
         &runtime,
         rel,
-        "pub(super) fn listener_alive(&self) -> bool { let state = lock(&self.listener); matches!(&*state, ListenerState::Running(t) if !t.is_finished()) }\u{1f}pub(super) fn listen(self: &Arc<Self>) -> Option<bool> {\u{1f}ListenerState::Starting => None,\u{1f}*state = ListenerState::Starting;\u{1f}wait = cv.wait(wait).unwrap_or_else(PoisonError::into_inner);\u{1f}if matches!(&*state, ListenerState::Starting) { *state = ListenerState::None; }\u{1f}*lock(&self.listener) = ListenerState::Running(handle);\u{1f}return ok.then_some(true);",
+        "pub(super) fn listener_alive(&self) -> bool { let state = lock(&self.listener); matches!(&*state, ListenerState::Running(t) if !t.is_finished()) }\u{1f}pub(super) fn listen(self: &Arc<Self>) -> Option<bool> {\u{1f}ListenerState::Starting => None,\u{1f}*state = ListenerState::Starting;\u{1f}let (guard, _) = cv .wait_timeout(wait, left) .unwrap_or_else(PoisonError::into_inner);\u{1f}*lock(self.listener) = ListenerState::None;\u{1f}*lock(&self.listener) = ListenerState::Running(handle);\u{1f}return ok.then_some(true);\u{1f}.name(\"bridge-rt-listen\".into()) .spawn(move || {\u{1f}wait.completed = self.mine; wait.succeeded = succeeded;",
     );
     assert_absent_packed(
         &runtime,
@@ -1578,7 +1582,7 @@ fn assert_code_health_backup_upgrade(root: &Path) {
     assert_contains_packed(
         &health,
         rel,
-        "WATCH_EXT = (\".rs\", \".sql\", \".sh\", \".bash\", \".py\", \".ts\", \".tsx\")\u{1f}SHELL_COMMENT_RE = re.compile(\u{1f}code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in \"'\\\"\" else \"\", raw)\u{1f}(\"shell-rm-rf-unsafe\", re.compile(\u{1f}--recursive",
+        "WATCH_EXT = (\".rs\", \".sql\", \".sh\", \".bash\", \".py\", \".ts\", \".tsx\")\u{1f}SHELL_COMMENT_RE = re.compile(\u{1f}code = raw if \"#\" not in raw else SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in \"'\\\"\" else \"\", raw)\u{1f}def _shlex_tokens(line: str) -> list[str]:\u{1f}def _heredoc_ops(tokens: list[str]) -> list[tuple[int, str, bool]]:\u{1f}def _heredoc_is_shell(tokens: list[str], op_idx: int) -> bool:\u{1f}heredocs.append((delim, strip_tabs, _heredoc_is_shell(tokens, op_idx)))\u{1f}for pln, praw, pcode in pending: out.append((pln, praw, pcode, False))\u{1f}(\"shell-rm-rf-unsafe\", re.compile(\u{1f}--recursive",
     );
     assert_contains_packed(
         &health,
@@ -1688,28 +1692,20 @@ fn serve_transport_passthrough_deadline_refusal_contract() {
     assert_serve_transport_passthrough(&root);
     let rel = "crates/spawn-cli/src/serve/transport.rs";
     let transport = read_normalized(&root, rel);
-    let awaiting = offset_of(
-        &transport,
-        "fn awaiting_request_bytes(&self) -> bool {",
-        "awaiting_request_bytes",
-    );
+    let grant = offset_of(&transport, "fn upgrade_grant(", "upgrade_grant");
     let clear = offset_of(
         &transport,
-        "self.request_read_deadline = None;",
-        "Passthrough clears deadline",
+        "open.request_read_deadline = None;",
+        "upgrade_grant clears deadline",
     );
-    let grant = offset_of(&transport, "fn upgrade_grant(", "upgrade_grant");
     assert!(
-        awaiting < clear && clear < grant,
-        "deadline must clear from awaiting_request_bytes before upgrade_grant"
+        grant < clear,
+        "deadline must clear only inside upgrade_grant"
     );
     assert_absent(
         &transport,
         rel,
-        &[
-            "open.request_read_deadline = None;",
-            "ClientFraming::Passthrough => true",
-        ],
+        &["ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true,"],
     );
 }
 #[test]

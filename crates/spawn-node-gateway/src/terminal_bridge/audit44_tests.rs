@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -154,4 +154,69 @@ fn concurrent_listen_waiters_observe_real_startup_failure() {
     assert_eq!(first.join().unwrap(), None);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert!(!inner.listener_alive());
+}
+
+#[test]
+fn listener_startup_guard_resets_state_and_wakes_waiters_on_panic() {
+    let startup = Arc::new((
+        Mutex::new(super::runtime::ListenerStartup {
+            generation: 1,
+            completed: 0,
+            succeeded: true,
+        }),
+        Condvar::new(),
+    ));
+    let listener = Mutex::new(ListenerState::Starting);
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = super::runtime::ListenerStartupGuard {
+            startup: Arc::clone(&startup),
+            listener: &listener,
+            mine: 1,
+            committed: false,
+        };
+        panic!("simulated listener startup panic");
+    }));
+    assert!(panic.is_err());
+    let wait = lock(&startup.0);
+    assert_eq!((wait.completed, wait.succeeded), (1, false));
+    assert!(matches!(*lock(&listener), ListenerState::None));
+}
+
+#[test]
+fn listener_startup_wait_is_bounded_and_wakes_on_completion() {
+    let startup = Arc::new((
+        Mutex::new(super::runtime::ListenerStartup {
+            generation: 1,
+            completed: 0,
+            succeeded: false,
+        }),
+        Condvar::new(),
+    ));
+    let started = Instant::now();
+    assert!(
+        super::runtime::wait_for_listener_start(
+            lock(&startup.0),
+            &startup.1,
+            1,
+            Duration::from_millis(25)
+        )
+        .is_none()
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let waker_startup = Arc::clone(&startup);
+    let waker = thread::spawn(move || {
+        let mut wait = lock(&waker_startup.0);
+        wait.completed = 1;
+        wait.succeeded = true;
+        waker_startup.1.notify_all();
+    });
+    let done = super::runtime::wait_for_listener_start(
+        lock(&startup.0),
+        &startup.1,
+        1,
+        Duration::from_secs(2),
+    )
+    .expect("waiters must wake when startup completes");
+    assert!(done.succeeded);
+    waker.join().unwrap();
 }

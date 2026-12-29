@@ -2,12 +2,13 @@
 //! streams `SRW1` source-encrypted verbatim session segments to S3/R2 or local immutable storage
 //! and records metadata-only index rows in `spawn_raw_session_segments`.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use rustix::fs::OFlags;
 use serde_json::Value;
@@ -23,17 +24,52 @@ use crate::gateway::{Answer, BAD, Call, Flow, Gateway};
 use crate::http::Request;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static SEGMENT_WRITE_LOCKS: LazyLock<[Mutex<()>; 64]> =
-    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(())));
+static SEGMENT_WRITE_LOCKS: LazyLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Serializes storage+ledger+cleanup per key so refusal cannot delete a concurrent upload.
-fn segment_write_lock(object_key: &str) -> std::sync::MutexGuard<'static, ()> {
-    let hash = object_key.bytes().fold(0usize, |h, b| {
-        h.wrapping_mul(31).wrapping_add(usize::from(b))
-    });
-    SEGMENT_WRITE_LOCKS[hash % SEGMENT_WRITE_LOCKS.len()]
+struct SegmentLockRelease {
+    key: String,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Drop for SegmentLockRelease {
+    fn drop(&mut self) {
+        let mut map = SEGMENT_WRITE_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&self.key)
+            .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&self.lock)))
+            && Arc::strong_count(&self.lock) <= 2
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// Serializes storage+ledger+cleanup per object key without unrelated keys contending.
+fn with_segment_write_lock<T>(object_key: &str, run: impl FnOnce() -> T) -> T {
+    let lock = {
+        let mut map = SEGMENT_WRITE_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(object_key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(()));
+            map.insert(object_key.to_owned(), Arc::downgrade(&created));
+            created
+        }
+    };
+    let _release = SegmentLockRelease {
+        key: object_key.to_owned(),
+        lock: Arc::clone(&lock),
+    };
+    let _guard = lock
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    run()
 }
 
 /// Only verified definitive refusals remove a segment; transient/ambiguous keep it.
@@ -111,55 +147,67 @@ impl Gateway {
             return Err(BAD);
         }
 
-        let _segment_lock = segment_write_lock(&object_key);
-        let (storage_backend, newly_written) = if let Some(s3) = self.raw_sessions_s3() {
+        let flow = with_segment_write_lock(&object_key, || {
+            let (storage_backend, newly_written) =
+                self.store_raw_segment(&object_key, &meta, &tmp_path)?;
+
+            let mut db_meta: Value = serde_json::to_value(&meta).map_err(|_| BAD)?;
+            db_meta["storage_backend"] = Value::String(storage_backend.to_string());
+            db_meta["storage_key"] = Value::String(object_key.clone());
+
+            let cached_key = self.cached_key(&checked.envelope.node_id);
+            let env = &checked.envelope;
+            let (called, _) = match self.verified_ledger_call(checked, cached_key, false, |l, c| {
+                l.node_gw_raw_session_segment(&env.node_id, &env.boot_id, &db_meta, c)
+            }) {
+                Ok(called) => called,
+                Err((verified, err)) => {
+                    if refused_cleanup_allowed(verified, &err) {
+                        self.cleanup_refused_segment(storage_backend, &object_key, newly_written);
+                    }
+                    return Err(err);
+                }
+            };
+            let a = &called.answer;
+            let answer = RawSessionSegmentAnswer {
+                v: VERSION,
+                server_time_ms: now,
+                segment_id: a["segment_id"].as_i64().unwrap_or(0),
+                deduplicated: a["dedup"] == true,
+                storage_backend: a["storage_backend"]
+                    .as_str()
+                    .unwrap_or(storage_backend)
+                    .to_string(),
+                storage_key: a["storage_key"].as_str().unwrap_or(&object_key).to_string(),
+            };
+            Ok(self.signed(200, rid, now, json::to_vec(&answer)))
+        });
+        drop(cleanup);
+        flow
+    }
+
+    fn store_raw_segment(
+        &self,
+        object_key: &str,
+        meta: &RawSessionSegmentMeta,
+        tmp_path: &Path,
+    ) -> Result<(&'static str, bool), Answer> {
+        if let Some(s3) = self.raw_sessions_s3() {
             let created = s3
-                .put_raw_object(&object_key, &tmp_path, &meta.ciphertext_sha256)
+                .put_raw_object(object_key, tmp_path, &meta.ciphertext_sha256)
                 .map_err(|err| {
                     eprintln!("spawn-node-gateway: raw-sessions s3 put {object_key}: {err}");
                     Answer::Refuse(Refusal::Unavailable)
                 })?;
-            ("s3", created)
+            Ok(("s3", created))
         } else {
             let root = self.raw_sessions_dir().ok_or(BAD)?;
-            let created = persist_local_immutable(root, &object_key, &tmp_path).map_err(|err| {
+            let created = persist_local_immutable(root, object_key, tmp_path).map_err(|err| {
                 eprintln!("spawn-node-gateway: raw-sessions local store {object_key}: {err}");
                 Answer::Refuse(Refusal::Unavailable)
             })?;
-            ("local", created)
-        };
-        drop(cleanup);
-
-        let mut db_meta: Value = serde_json::to_value(&meta).map_err(|_| BAD)?;
-        db_meta["storage_backend"] = Value::String(storage_backend.to_string());
-        db_meta["storage_key"] = Value::String(object_key.clone());
-
-        let cached_key = self.cached_key(&checked.envelope.node_id);
-        let env = &checked.envelope;
-        let (called, _) = match self.verified_ledger_call(checked, cached_key, false, |l, c| {
-            l.node_gw_raw_session_segment(&env.node_id, &env.boot_id, &db_meta, c)
-        }) {
-            Ok(called) => called,
-            Err((verified, err)) => {
-                if refused_cleanup_allowed(verified, &err) {
-                    self.cleanup_refused_segment(storage_backend, &object_key, newly_written);
-                }
-                return Err(err);
-            }
-        };
-        let a = &called.answer;
-        let answer = RawSessionSegmentAnswer {
-            v: VERSION,
-            server_time_ms: now,
-            segment_id: a["segment_id"].as_i64().unwrap_or(0),
-            deduplicated: a["dedup"] == true,
-            storage_backend: a["storage_backend"]
-                .as_str()
-                .unwrap_or(storage_backend)
-                .to_string(),
-            storage_key: a["storage_key"].as_str().unwrap_or(&object_key).to_string(),
-        };
-        Ok(self.signed(200, rid, now, json::to_vec(&answer)))
+            Ok(("local", created))
+        }
     }
 
     fn cleanup_refused_segment(&self, backend: &str, object_key: &str, newly_written: bool) {

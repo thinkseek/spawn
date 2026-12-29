@@ -262,17 +262,31 @@ pub(super) fn has_valid_ingest_token(request: &Request) -> bool {
 }
 
 pub(super) fn ingest_request(request: &mut Request) -> Result<(u16, Value), (u16, String)> {
+    if super::request_connection_upgrade(request) {
+        return Err((
+            400,
+            format!("{BAD_REQUEST}an upgrade request cannot carry an input body"),
+        ));
+    }
+    let too_big = || {
+        (
+            413,
+            format!("{BAD_REQUEST}ui-eval report exceeds {MAX_FILE_BYTES} bytes"),
+        )
+    };
+    let limit = match request.body_length() {
+        Some(len) if len > MAX_FILE_BYTES => return Err(too_big()),
+        Some(len) => u64::try_from(len).unwrap_or(u64::MAX),
+        None => u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX) + 1,
+    };
     let mut body = Vec::new();
     request
         .as_reader()
-        .take(MAX_FILE_BYTES as u64 + 1)
+        .take(limit)
         .read_to_end(&mut body)
         .map_err(|e| (400, format!("{BAD_REQUEST}read body: {e}")))?;
     if body.len() > MAX_FILE_BYTES {
-        return Err((
-            413,
-            format!("{BAD_REQUEST}ui-eval report exceeds {MAX_FILE_BYTES} bytes"),
-        ));
+        return Err(too_big());
     }
     let snap = ingest_bytes(&body, &report_path())
         .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;

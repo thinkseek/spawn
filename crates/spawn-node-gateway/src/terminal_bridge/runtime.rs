@@ -19,6 +19,7 @@ const SHARD_QUEUE_CAP: usize = 64;
 const DISPATCH_WORKERS: usize = 4;
 const DISPATCH_QUEUE_CAP: usize = 64;
 const MAX_RETRY_TIMERS: usize = 256;
+const LISTENER_STARTUP_WAIT: Duration = Duration::from_secs(10);
 
 enum Submission {
     Input(String),
@@ -55,10 +56,59 @@ struct RetryQueue {
 }
 
 #[derive(Default)]
-struct ListenerStartup {
-    generation: u64,
-    completed: u64,
-    succeeded: bool,
+pub(super) struct ListenerStartup {
+    pub(super) generation: u64,
+    pub(super) completed: u64,
+    pub(super) succeeded: bool,
+}
+
+pub(super) struct ListenerStartupGuard<'a> {
+    pub(super) startup: Arc<(Mutex<ListenerStartup>, Condvar)>,
+    pub(super) listener: &'a Mutex<ListenerState>,
+    pub(super) mine: u64,
+    pub(super) committed: bool,
+}
+
+impl ListenerStartupGuard<'_> {
+    fn settle(&mut self, succeeded: bool) {
+        let (mu, cv) = &*self.startup;
+        let mut wait = lock(mu);
+        if !succeeded {
+            *lock(self.listener) = ListenerState::None;
+        }
+        wait.completed = self.mine;
+        wait.succeeded = succeeded;
+        self.committed = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for ListenerStartupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.settle(false);
+        }
+    }
+}
+
+pub(super) fn wait_for_listener_start<'a>(
+    mut wait: std::sync::MutexGuard<'a, ListenerStartup>,
+    cv: &Condvar,
+    target: u64,
+    timeout: Duration,
+) -> Option<std::sync::MutexGuard<'a, ListenerStartup>> {
+    let deadline = Instant::now() + timeout;
+    while wait.completed < target {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let (guard, _) = cv
+            .wait_timeout(wait, left)
+            .unwrap_or_else(PoisonError::into_inner);
+        wait = guard;
+    }
+    Some(wait)
 }
 
 pub(super) struct RuntimePool {
@@ -348,45 +398,47 @@ impl BridgeInner {
             };
             let Some(mine) = mine else {
                 let target = wait.generation;
-                while wait.completed < target {
-                    wait = cv.wait(wait).unwrap_or_else(PoisonError::into_inner);
-                }
+                wait = wait_for_listener_start(wait, cv, target, LISTENER_STARTUP_WAIT)?;
                 if wait.completed == target {
                     return wait.succeeded.then_some(false);
                 }
                 continue;
             };
+            let mut guard = ListenerStartupGuard {
+                startup: Arc::clone(&startup),
+                listener: &self.listener,
+                mine,
+                committed: false,
+            };
             drop(wait);
-            let acquired = pool
+            let spawned = pool
                 .acquire()
                 .ok()
-                .and_then(|db| db.get().listen_runtime().ok());
-            let mut wait = lock(mu);
-            let ok = if let Some(mut events) = acquired {
-                let weak = Arc::downgrade(self);
-                let handle = thread::spawn(move || {
-                    while weak.strong_count() > 0 {
-                        let Ok(notice) = events.next_session(Duration::from_secs(2)) else {
-                            break;
-                        };
-                        let (Some(sid), Some(inner)) = (notice, weak.upgrade()) else {
-                            continue;
-                        };
-                        inner.enqueue_dispatch(sid, false);
-                    }
+                .and_then(|db| db.get().listen_runtime().ok())
+                .map(|mut events| {
+                    let weak = Arc::downgrade(self);
+                    thread::Builder::new()
+                        .name("bridge-rt-listen".into())
+                        .spawn(move || {
+                            while weak.strong_count() > 0 {
+                                let Ok(notice) = events.next_session(Duration::from_secs(2)) else {
+                                    break;
+                                };
+                                let (Some(sid), Some(inner)) = (notice, weak.upgrade()) else {
+                                    continue;
+                                };
+                                inner.enqueue_dispatch(sid, false);
+                            }
+                        })
                 });
-                *lock(&self.listener) = ListenerState::Running(handle);
-                true
-            } else {
-                let mut state = lock(&self.listener);
-                if matches!(&*state, ListenerState::Starting) {
-                    *state = ListenerState::None;
+            let ok = match spawned {
+                Some(Ok(handle)) => {
+                    *lock(&self.listener) = ListenerState::Running(handle);
+                    true
                 }
-                false
+                Some(Err(_)) | None => false,
             };
-            wait.completed = mine;
-            wait.succeeded = ok;
-            cv.notify_all();
+            guard.settle(ok);
             return ok.then_some(true);
         }
     }

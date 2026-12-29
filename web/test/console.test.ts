@@ -1682,3 +1682,27 @@ test("deriveAgentPresence redacts URLs and credentials in API-error and CLI-moda
   assert.equal(urlModal.kind, "attention");
   assert.doesNotMatch(urlModal.detail, /https?:\/\/|token=/i);
 });
+
+test("deriveAgentPresence redacts URLs and credentials in target chips", () => {
+  const bash = deriveAgentPresence(
+    { bucket: "working", activity: "Bash(cat sk-abcdef0123456789ABCDEF)" },
+    "en",
+  );
+  assert.equal(bash.kind, "running");
+  assert.ok(bash.target, "running target");
+  assert.doesNotMatch(bash.target, /sk-[A-Za-z0-9_-]{8,}/);
+  const token = deriveAgentPresence(
+    { bucket: "working", screenPreview: ["Bash(curl --token=spw_secret123 localhost)"] },
+    "en",
+  );
+  assert.equal(token.kind, "running");
+  assert.ok(token.target, "token target");
+  assert.doesNotMatch(token.target, /spw_secret123|token=/i);
+  const edit = deriveAgentPresence(
+    { bucket: "working", screenPreview: ["Edit(secrets/sk-abcdef0123456789ABCDEF.txt)"] },
+    "en",
+  );
+  assert.equal(edit.kind, "editing");
+  assert.ok(edit.target, "editing target");
+  assert.doesNotMatch(edit.target, /sk-[A-Za-z0-9_-]{8,}/);
+});

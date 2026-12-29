@@ -207,9 +207,10 @@ impl PostgresStore {
     }
 
     fn listen_channels(&self, channels: &[&str]) -> Result<Listener, StoreError> {
-        let config =
+        let mut config =
             crate::passfile::config(self.url.expose_secret(), self.options.passfile.as_deref())
                 .map_err(|error| crate::passfile_store_error(&error))?;
+        config.connect_timeout(Duration::from_secs(5));
         let mut client = config.connect(NoTls).map_err(|error| backend(&error))?;
         for channel in channels {
             client

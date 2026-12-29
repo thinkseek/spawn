@@ -57,6 +57,7 @@ import {
   FORBIDDEN_HOST_OR_ORIGIN_MESSAGE,
   authStateFromProbe,
   authStateOnUnauthorized,
+  resolveSessionRole,
   type AuthGateState,
   type AuthProbeResult,
   type SessionRole,
@@ -654,11 +655,12 @@ function useShellAuth(hasStoredToken: boolean): ShellAuth {
   const currentAuthEpoch = getAuthEpoch();
   const authSession =
     authSessionState !== null && authSessionState.epoch === currentAuthEpoch ? authSessionState.info : null;
-  const tokenRole = useMemo<SessionRole>(
+  const baseRole = useMemo<SessionRole>(
     () => sessionRoleForVerifiedSession(authSession, getServeToken()),
     [authSession, hasStoredToken, sessionRefreshSeq, currentAuthEpoch],
   );
-  const isReadOnly = tokenRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
+  const isReadOnly = authSessionError !== null || baseRole.kind === "viewer" || (authSession !== null && !authSession.can_mutate);
+  const tokenRole = useMemo<SessionRole>(() => resolveSessionRole(baseRole, isReadOnly), [baseRole, isReadOnly]);
   const readOnlyRef = useLatestRef(isReadOnly);
 
   const refreshIdentity = useCallback(() => {
@@ -1475,6 +1477,7 @@ function DashboardShellBody(p: {
             session={authSession}
             hasStoredToken={hasStoredToken}
             appSigningOut={signingOut}
+            readOnly={isReadOnly}
             onClose={() => setDevicesOpen(false)}
             onSessionChanged={p.auth.refresh}
             onSignOut={onSignOut}
