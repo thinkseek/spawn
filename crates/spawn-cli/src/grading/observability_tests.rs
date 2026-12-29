@@ -72,6 +72,45 @@ fn ep(id: i64, p: &str, diff: &str, secs: i64, closed: i64, rej: u32) -> TaskEpi
     .expect("valid test episode")
 }
 
+fn assert_loss_attr_fields(attr: &serde_json::Value, since: i64) {
+    assert_eq!(
+        (
+            &attr["system_friction"],
+            &attr["system_friction_tasks"],
+            &attr["system_friction_24h"],
+            &attr["system_friction_tasks_24h"],
+            &attr["window_since_ms"],
+            &attr["primary_bottleneck"]
+        ),
+        (
+            &json!(3),
+            &json!(1),
+            &json!(0),
+            &json!(0),
+            &json!(since),
+            &json!("model_capability_or_speed")
+        )
+    );
+    assert_eq!(
+        (
+            &attr["router_misclassification_tasks"],
+            &attr["router_misclassification_tasks_24h"],
+            &attr["model_capability_or_speed_tasks"],
+            &attr["model_capability_or_speed_tasks_24h"],
+            &attr["harness_compat_tasks"],
+            &attr["harness_compat_tasks_24h"],
+        ),
+        (
+            &attr["router_misclassification"],
+            &attr["router_misclassification_24h"],
+            &attr["model_capability_or_speed"],
+            &attr["model_capability_or_speed_24h"],
+            &attr["harness_compat"],
+            &attr["harness_compat_24h"],
+        )
+    );
+}
+
 #[test]
 fn timed_friction_view_exposes_24h_recency_samples_and_task_primary_bottleneck() {
     let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
@@ -132,43 +171,7 @@ fn timed_friction_view_exposes_24h_recency_samples_and_task_primary_bottleneck()
         (&rep["reprobe_interval_secs"], &rep["classifier_status"]),
         (&json!(3600), &cls)
     );
-    let attr = &rep["loss_attribution"];
-    assert_eq!(
-        (
-            &attr["system_friction"],
-            &attr["system_friction_tasks"],
-            &attr["system_friction_24h"],
-            &attr["system_friction_tasks_24h"],
-            &attr["window_since_ms"],
-            &attr["primary_bottleneck"]
-        ),
-        (
-            &json!(3),
-            &json!(1),
-            &json!(0),
-            &json!(0),
-            &json!(since),
-            &json!("model_capability_or_speed")
-        )
-    );
-    assert_eq!(
-        (
-            &attr["router_misclassification_tasks"],
-            &attr["router_misclassification_tasks_24h"],
-            &attr["model_capability_or_speed_tasks"],
-            &attr["model_capability_or_speed_tasks_24h"],
-            &attr["harness_compat_tasks"],
-            &attr["harness_compat_tasks_24h"],
-        ),
-        (
-            &attr["router_misclassification"],
-            &attr["router_misclassification_24h"],
-            &attr["model_capability_or_speed"],
-            &attr["model_capability_or_speed_24h"],
-            &attr["harness_compat"],
-            &attr["harness_compat_24h"],
-        )
-    );
+    assert_loss_attr_fields(&rep["loss_attribution"], since);
     let row = rep["model_harness_leaderboard"]
         .as_array()
         .unwrap()

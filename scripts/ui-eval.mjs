@@ -315,18 +315,12 @@ function domProbeFn(isMobile) {
   const gp = (s, k) => (s.getPropertyValue(k) || s[k] || "").trim();
   const ds = document.documentElement ? getComputedStyle(document.documentElement) : null;
   const bs = document.body ? getComputedStyle(document.body) : null;
-  const clipped = [], escaped = [], codeOverflow = [], codeTaBad = [], truncNoTitle = [], occluded = [];
-  const narrowFlex = [], interOverlap = [], codeHyphenWrap = [];
+  const clipped = [], escaped = [], codeOverflow = [], codeTaBad = [], truncNoTitle = [], occluded = [], narrowFlex = [], interOverlap = [], codeHyphenWrap = [];
   const clippedRect = (el) => {
-    const r = el.getBoundingClientRect();
-    let l = r.left, t = r.top, ri = r.right, b = r.bottom;
+    const r = el.getBoundingClientRect(); let l = r.left, t = r.top, ri = r.right, b = r.bottom;
     for (let c = el.parentElement; c && c.nodeType === 1; c = c.parentElement) {
-      const s = getComputedStyle(c);
-      if (["hidden", "clip", "auto", "scroll"].includes(s.overflowX) || ["hidden", "clip", "auto", "scroll"].includes(s.overflowY)) {
-        const cr = c.getBoundingClientRect();
-        l = Math.max(l, cr.left); t = Math.max(t, cr.top); ri = Math.min(ri, cr.right); b = Math.min(b, cr.bottom);
-        if (ri - l <= 0 || b - t <= 0) return null;
-      }
+      const s = getComputedStyle(c); if (!["hidden", "clip", "auto", "scroll"].includes(s.overflowX) && !["hidden", "clip", "auto", "scroll"].includes(s.overflowY)) continue;
+      const cr = c.getBoundingClientRect(); l = Math.max(l, cr.left); t = Math.max(t, cr.top); ri = Math.min(ri, cr.right); b = Math.min(b, cr.bottom); if (ri <= l || b <= t) return null;
     }
     return { left: l, top: t, right: ri, bottom: b };
   };
@@ -341,12 +335,9 @@ function domProbeFn(isMobile) {
     if (!["auto", "scroll", "hidden", "clip"].includes(getComputedStyle(c).overflowX)) {
       for (const ch of c.querySelectorAll("table, pre, code, aside, section, dl, p, button, a, li, dd, span")) {
         if (ch.closest(".sr-only, .overflow-x-auto, [data-allow-x-scroll], pre") || !vis(ch)) continue;
-        const chr = ch.getBoundingClientRect();
-        if (chr.right > cr.right + 3) { escaped.push(`${ch.tagName.toLowerCase()}+${Math.round(chr.right - cr.right)}px`); continue; }
-        const cs = getComputedStyle(ch);
-        if (["LI", "DD", "DL", "SECTION"].includes(ch.tagName) && cs.overflowX === "visible" && cs.textOverflow !== "ellipsis" && ch.clientWidth >= 20 && ch.scrollWidth > ch.clientWidth + 4) {
-          escaped.push(`${ch.tagName.toLowerCase()}:${ch.scrollWidth}>${ch.clientWidth}`);
-        }
+        const chr = ch.getBoundingClientRect(), cs = getComputedStyle(ch);
+        if (chr.right > cr.right + 3) escaped.push(`${ch.tagName.toLowerCase()}+${Math.round(chr.right - cr.right)}px`);
+        else if (["LI", "DD", "DL", "SECTION"].includes(ch.tagName) && cs.overflowX === "visible" && cs.textOverflow !== "ellipsis" && ch.clientWidth >= 20 && ch.scrollWidth > ch.clientWidth + 4) escaped.push(`${ch.tagName.toLowerCase()}:${ch.scrollWidth}>${ch.clientWidth}`);
       }
     }
   }
@@ -360,60 +351,26 @@ function domProbeFn(isMobile) {
     }
   }
   for (const el of document.querySelectorAll("span, p")) {
-    if (!vis(el) || el.closest(".sr-only, svg, .overflow-x-auto, [data-allow-x-scroll]")) continue;
-    const p = el.parentElement;
-    if (!p || !["flex", "inline-flex"].includes(getComputedStyle(p).display)) continue;
-    const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join(" ").trim();
-    const r = el.getBoundingClientRect();
-    if (own.length >= 16 && el.clientWidth > 0 && el.clientWidth < 48 && r.height > el.clientWidth * 2.5) {
-      narrowFlex.push(`${own.slice(0, 18)}(${el.clientWidth}x${Math.round(r.height)})`);
-    }
+    if (!vis(el) || el.closest(".sr-only, svg, .overflow-x-auto, [data-allow-x-scroll]") || !["flex", "inline-flex"].includes(getComputedStyle(el.parentElement || el).display)) continue;
+    const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join(" ").trim(), r = el.getBoundingClientRect();
+    if (own.length >= 16 && el.clientWidth > 0 && el.clientWidth < 48 && r.height > el.clientWidth * 2.5) narrowFlex.push(`${own.slice(0, 18)}(${el.clientWidth}x${Math.round(r.height)})`);
   }
-  const interEls = [...document.querySelectorAll("a, button, input, select, [role=button]")]
-    .filter((el) => vis(el) && !el.closest(".sr-only, [aria-hidden='true']"))
-    .map((el) => ({ el, r: clippedRect(el) }))
-    .filter((x) => x.r !== null && x.r.right - x.r.left > 4 && x.r.bottom - x.r.top > 4)
-    .slice(0, 180);
-  for (let i = 0; i < interEls.length; i += 1) {
-    const a = interEls[i];
-    for (let j = i + 1; j < interEls.length; j += 1) {
-      const b = interEls[j];
-      if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
-      const ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
-      const iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
-      if (ix > 6 && iy > 6) {
-        const la = (a.el.innerText || a.el.getAttribute("aria-label") || a.el.tagName).trim().slice(0, 12);
-        const lb = (b.el.innerText || b.el.getAttribute("aria-label") || b.el.tagName).trim().slice(0, 12);
-        interOverlap.push(`${la}<>${lb}(${Math.round(ix)}x${Math.round(iy)})`);
-        if (interOverlap.length >= 5) break;
-      }
-    }
-    if (interOverlap.length >= 5) break;
+  const interEls = [...document.querySelectorAll("a, button, input, select, [role=button]")].filter((el) => vis(el) && !el.closest(".sr-only, [aria-hidden='true']")).map((el) => ({ el, r: clippedRect(el) })).filter((x) => x.r && x.r.right - x.r.left > 4 && x.r.bottom - x.r.top > 4).slice(0, 180);
+  for (let i = 0; i < interEls.length && interOverlap.length < 5; i += 1) for (let j = i + 1; j < interEls.length && interOverlap.length < 5; j += 1) {
+    const a = interEls[i], b = interEls[j], ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left), iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+    if (!a.el.contains(b.el) && !b.el.contains(a.el) && ix > 6 && iy > 6) interOverlap.push(`${(a.el.innerText || a.el.getAttribute("aria-label") || a.el.tagName).trim().slice(0, 12)}<>${(b.el.innerText || b.el.getAttribute("aria-label") || b.el.tagName).trim().slice(0, 12)}(${Math.round(ix)}x${Math.round(iy)})`);
   }
   for (const el of document.querySelectorAll("code, pre, .mono")) {
     if (!vis(el)) continue;
-    const cs = getComputedStyle(el);
-    const ta = gp(cs, "text-autospace");
+    const cs = getComputedStyle(el), ta = gp(cs, "text-autospace");
     if (ta && ta !== "no-autospace") codeTaBad.push(`${el.tagName.toLowerCase()}:${ta}`);
     if (el.tagName === "CODE" && !el.closest("pre") && !el.closest("[data-allow-x-scroll]") && el.parentElement && el.getBoundingClientRect().right > el.parentElement.getBoundingClientRect().right + 3) codeOverflow.push((el.textContent || "").trim().slice(0, 24));
     if (el.tagName === "CODE" && !el.closest("pre") && cs.whiteSpace !== "nowrap" && typeof document.createRange === "function") {
-      const walker = document.createTreeWalker(el, 4);
-      let node;
-      while ((node = walker.nextNode())) {
-        const txtNode = node.nodeValue || "";
-        const re = /--[a-z0-9][a-z0-9-]*/gi;
-        let m;
-        while ((m = re.exec(txtNode))) {
-          const range = document.createRange();
-          range.setStart(node, m.index);
-          range.setEnd(node, m.index + m[0].length);
-          const rects = [...range.getClientRects()].filter((rc) => rc.width > 0 && rc.height > 0);
-          if (rects.length > 1 && Math.max(...rects.map((rc) => rc.top)) - Math.min(...rects.map((rc) => rc.top)) > 4) {
-            codeHyphenWrap.push(m[0].slice(0, 20));
-            break;
-          }
-        }
-        if (codeHyphenWrap.length >= 5) break;
+      const w = document.createTreeWalker(el, 4); let n, m;
+      while ((n = w.nextNode()) && codeHyphenWrap.length < 5) for (const re = /--[a-z0-9][a-z0-9-]*/gi; (m = re.exec(n.nodeValue || ""));) {
+        const rg = document.createRange(); rg.setStart(n, m.index); rg.setEnd(n, m.index + m[0].length);
+        const rcs = [...rg.getClientRects()].filter((rc) => rc.width > 0 && rc.height > 0);
+        if (rcs.length > 1 && Math.max(...rcs.map((rc) => rc.top)) - Math.min(...rcs.map((rc) => rc.top)) > 4) { codeHyphenWrap.push(m[0].slice(0, 20)); break; }
       }
     }
   }

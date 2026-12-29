@@ -297,37 +297,21 @@ function normalizeEvaluation(value: unknown) {
     evidence_coverage_score: readNum(sc.evidence_coverage_score),
     pool_readiness_score: readNum(sc.pool_readiness_score),
   };
-  const loss_attribution = isObject(value.loss_attribution)
+  const la = isObject(value.loss_attribution) ? value.loss_attribution : null;
+  const loss_attribution = la
     ? {
-        router_misclassification: readNum(
-          value.loss_attribution.router_misclassification_tasks ??
-            value.loss_attribution.router_misclassification,
-        ),
-        router_misclassification_24h: optNum(
-          value.loss_attribution.router_misclassification_tasks_24h ??
-            value.loss_attribution.router_misclassification_24h,
-        ),
-        model_capability_or_speed: readNum(
-          value.loss_attribution.model_capability_or_speed_tasks ??
-            value.loss_attribution.model_capability_or_speed,
-        ),
-        model_capability_or_speed_24h: optNum(
-          value.loss_attribution.model_capability_or_speed_tasks_24h ??
-            value.loss_attribution.model_capability_or_speed_24h,
-        ),
-        harness_compat: readNum(
-          value.loss_attribution.harness_compat_tasks ?? value.loss_attribution.harness_compat,
-        ),
-        harness_compat_24h: optNum(
-          value.loss_attribution.harness_compat_tasks_24h ??
-            value.loss_attribution.harness_compat_24h,
-        ),
-        system_friction: readNum(value.loss_attribution.system_friction),
-        system_friction_tasks: optNum(value.loss_attribution.system_friction_tasks),
-        system_friction_24h: optNum(value.loss_attribution.system_friction_24h),
-        system_friction_tasks_24h: optNum(value.loss_attribution.system_friction_tasks_24h),
-        window_since_ms: optNum(value.loss_attribution.window_since_ms),
-        primary_bottleneck: optionalText(value.loss_attribution.primary_bottleneck) ?? "none",
+        router_misclassification: readNum(la.router_misclassification_tasks ?? la.router_misclassification),
+        router_misclassification_24h: optNum(la.router_misclassification_tasks_24h ?? la.router_misclassification_24h),
+        model_capability_or_speed: readNum(la.model_capability_or_speed_tasks ?? la.model_capability_or_speed),
+        model_capability_or_speed_24h: optNum(la.model_capability_or_speed_tasks_24h ?? la.model_capability_or_speed_24h),
+        harness_compat: readNum(la.harness_compat_tasks ?? la.harness_compat),
+        harness_compat_24h: optNum(la.harness_compat_tasks_24h ?? la.harness_compat_24h),
+        system_friction: readNum(la.system_friction),
+        system_friction_tasks: optNum(la.system_friction_tasks),
+        system_friction_24h: optNum(la.system_friction_24h),
+        system_friction_tasks_24h: optNum(la.system_friction_tasks_24h),
+        window_since_ms: optNum(la.window_since_ms),
+        primary_bottleneck: optionalText(la.primary_bottleneck) ?? "none",
       }
     : null;
   const parseByDifficulty = (raw: unknown): Record<string, { judged_samples: number; clean_pass_bps: number; p80_exec_secs: number }> => {

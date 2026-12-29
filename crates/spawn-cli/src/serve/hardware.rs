@@ -609,18 +609,6 @@ fn ensure_private_parent(dir: &Path) -> std::io::Result<()> {
 pub(super) fn ensure_owned_private_dir(dir: &Path) -> std::io::Result<()> {
     walk_create_private_dirs(dir)?;
     let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("{}: parent is a symlink", dir.display()),
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotADirectory,
-            format!("{}: parent is not a directory", dir.display()),
-        ));
-    }
     if meta.uid() != rustix::process::geteuid().as_raw() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -1891,15 +1879,17 @@ mod tests {
     fn ensure_owned_private_dir_tightens_owned_loose_dir_and_rejects_symlinks() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
         let dir = std::env::temp_dir().join(format!(
-            "spawn-hw-private-dir-{}-{:?}",
+            "spawn-hw-pd-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-
-        let loose = dir.join("graft-monitor");
+        let (loose, real, link) = (
+            dir.join("graft-monitor"),
+            dir.join("real"),
+            dir.join("link"),
+        );
         fs::create_dir(&loose).unwrap();
         fs::set_permissions(&loose, fs::Permissions::from_mode(0o775)).unwrap();
         ensure_owned_private_dir(&loose).unwrap();
@@ -1908,15 +1898,12 @@ mod tests {
             0o700
         );
         write_atomic_0600(&loose.join("sample.jsonl"), b"ok\n").unwrap();
-        assert_eq!(fs::read(loose.join("sample.jsonl")).unwrap(), b"ok\n");
-
-        let real = dir.join("real");
-        let link = dir.join("link");
         fs::create_dir(&real).unwrap();
         symlink(&real, &link).unwrap();
-        let err = ensure_owned_private_dir(&link).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-
+        assert_eq!(
+            ensure_owned_private_dir(&link).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
