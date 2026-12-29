@@ -163,6 +163,7 @@ begin
     end if;
 
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
 
     if p_payload is null or jsonb_typeof(p_payload) <> 'object' then
         raise exception 'automation payload must be a JSON object' using errcode = '22023';

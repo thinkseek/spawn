@@ -1883,6 +1883,22 @@ impl PostgresStore {
         tx.commit().map_err(|error| backend(&error))?;
         Ok(result)
     }
+    fn in_migrated_tx<T>(
+        &self,
+        run: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.in_tx(|tx| {
+            tx.execute("select spawn_lock_migrate_shared()", &[])
+                .map_err(|error| backend(&error))?;
+            run(tx)
+        })
+    }
+    fn execute_migrated(&self, sql: &str, params: &Params<'_>) -> Result<u64, StoreError> {
+        self.in_migrated_tx(|tx| tx.execute(sql, params).map_err(|error| backend(&error)))
+    }
+    fn exec_void_migrated(&self, sql: &str, params: &Params<'_>) -> Result<(), StoreError> {
+        self.execute_migrated(sql, params).map(|_| ())
+    }
     /// Run a read-only repeatable-read transaction, re-running the whole
     /// transaction after a deadlock/serialization race.
     ///

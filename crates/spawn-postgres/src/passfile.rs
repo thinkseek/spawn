@@ -75,7 +75,7 @@ pub(crate) fn config_with_default_user(
     {
         config.user(user);
     }
-    if config.get_password().is_none()
+    if config.get_password().is_none_or(<[u8]>::is_empty)
         && let Some(path) = passfile
     {
         fill_from(&mut config, path, resolved_user.as_deref())?;
@@ -143,7 +143,55 @@ impl Target {
 
 const PASSFILE_MAX_BYTES: u64 = 64 * 1024;
 
+#[cfg(unix)]
+fn reject_symlink_ancestors(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let mut prefix = PathBuf::new();
+    for component in parent.components() {
+        prefix.push(component.as_os_str());
+        if matches!(
+            component,
+            std::path::Component::RootDir | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&prefix)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("passfile parent {} is a symlink", prefix.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn effective_uid() -> std::io::Result<u32> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    parse_effective_uid(&status).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing effective Uid in /proc/self/status",
+        )
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_effective_uid(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    })
+}
+
 fn open_passfile(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    reject_symlink_ancestors(path)?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -176,6 +224,17 @@ fn lookup(path: &Path, target: &Target) -> Result<Option<SecretString>, Passfile
         if mode != 0o400 && mode != 0o600 {
             refused(path);
             return Ok(None);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = effective_uid().map_err(|error| fail(error.to_string()))?;
+        if meta.uid() != euid {
+            return Err(fail(format!(
+                "passfile owner uid {} does not match effective uid {euid}",
+                meta.uid()
+            )));
         }
     }
     let mut bytes = Vec::new();
@@ -340,6 +399,70 @@ mod tests {
             Err(super::PassfileConfigError::PassfileRead { .. })
         ));
         let _ = std::fs::remove_file(&big);
+    }
+
+    #[test]
+    fn passfile_empty_url_password_symlink_parent_and_effective_uid_contract() {
+        let ep = temp_file(
+            "empty_pw",
+            b"db.example:5432:alice:alice:from_pgpass\n",
+            0o600,
+        );
+        for url in [
+            "postgres://alice:@db.example/alice",
+            "host=db.example user=alice dbname=alice password=''",
+        ] {
+            let cfg = super::config(url, Some(&ep)).expect("consult pgpass on empty password");
+            assert_eq!(cfg.get_password(), Some(&b"from_pgpass"[..]), "{url}");
+        }
+        let explicit = super::config("postgres://alice:inline@db.example/alice", Some(&ep))
+            .expect("preserve non-empty password");
+        assert_eq!(explicit.get_password(), Some(&b"inline"[..]));
+        let _ = std::fs::remove_file(&ep);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "spawn-passfile-anc-{}-{nanos:x}",
+            std::process::id()
+        ));
+        let (real_dir, link_dir) = (base.join("real"), base.join("link"));
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        let inside = real_dir.join(".pgpass");
+        std::fs::write(&inside, b"*:*:*:*:pw\n").expect("write");
+        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+        assert!(
+            lookup(&inside, &target("h", false))
+                .expect("real ancestor ok")
+                .is_some()
+        );
+        assert!(matches!(
+            lookup(&link_dir.join(".pgpass"), &target("h", false)),
+            Err(super::PassfileConfigError::PassfileRead { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(
+            super::parse_effective_uid("Name:\tspawn\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\n"),
+            Some(1001)
+        );
+        assert_eq!(super::parse_effective_uid("Name:\tspawn\n"), None);
+        assert_eq!(super::parse_effective_uid("Uid:\t1000\n"), None);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let owned = temp_file("uid_ok", b"*:*:*:*:pw\n", 0o600);
+            let euid = super::effective_uid().expect("linux effective_uid");
+            assert_eq!(std::fs::metadata(&owned).expect("meta").uid(), euid);
+            assert!(
+                lookup(&owned, &target("h", false))
+                    .expect("owned ok")
+                    .is_some()
+            );
+            let _ = std::fs::remove_file(&owned);
+        }
     }
 
     fn escaped(value: &str) -> String {

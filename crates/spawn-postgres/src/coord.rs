@@ -42,7 +42,7 @@ impl PostgresStore {
         bundle: &serde_json::Value,
     ) -> Result<(), StoreError> {
         let sealed_at_ms = self.now_ms()?;
-        self.exec_void(
+        self.exec_void_migrated(
             "insert into coord_chain_bundles (task, chain_digest, bundle, sealed_at_ms) \
              values ($1, $2, $3, $4) on conflict (task) do update set \
              chain_digest = excluded.chain_digest, bundle = excluded.bundle, sealed_at_ms = excluded.sealed_at_ms",

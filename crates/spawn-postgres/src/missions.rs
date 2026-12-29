@@ -128,8 +128,6 @@ select coalesce((select jsonb_build_object('id', e.id, 'at_ms', e.recorded_at_ms
     };
 }
 
-pub(crate) const LATEST_SOURCE_MOVED: &str = latest_source_moved_body!();
-
 pub(crate) const SOURCE_OWNER_LANDED: &str = r"
 select spawn_commit_now(e.kind #>> '{detail,record,to}')
   from spawn_events e
@@ -277,8 +275,6 @@ select coalesce(jsonb_agg(jsonb_build_object(
     };
 }
 
-pub(crate) const MISSION_PAUSES: &str = mission_pauses_body!();
-
 macro_rules! cancelled_deliveries_body {
     () => {
         r"
@@ -348,8 +344,6 @@ from (
 ) t"
     };
 }
-
-pub(crate) const CANCELLED_DELIVERIES: &str = cancelled_deliveries_body!();
 
 pub(crate) const STALL_FACTS: &str = r"
 with now as (select spawn_now_ms() as ms),
@@ -528,8 +522,6 @@ macro_rules! mission_news_body {
 )"
     };
 }
-
-pub(crate) const MISSION_NEWS: &str = concat!(supervisor_told_cte!(), mission_news_body!());
 
 macro_rules! active_holds {
     () => {
@@ -2082,8 +2074,6 @@ impl PostgresStore {
         pub fn task_texts(&self, task: i64) -> Result<Option<Value>, StoreError> { query_scalar(TASK_TEXTS, &task) }
         /// Tasks the dispatcher has to deliver, watch, or wind down.
         pub fn delivery_rows(&self) -> Result<Value, StoreError> { query_json(DELIVERY_TASKS) }
-        /// Latest `source.moved` record, or null.
-        pub fn latest_source_moved(&self) -> Result<Value, StoreError> { query_json(LATEST_SOURCE_MOVED) }
         /// Latest owner-landed commit on `source`, if any.
         pub fn source_owner_landed(&self, source: &str) -> Result<Option<String>, StoreError> { query_opt_nullable(SOURCE_OWNER_LANDED, &source) }
         /// Deploy-on-landing decision snapshot for `source`.
@@ -2094,18 +2084,12 @@ impl PostgresStore {
         pub fn deploy_record(&self, record: &Value) -> Result<i64, StoreError> {
             query_scalar("select spawn_deploy_record($1)", &crate::control_mask::masked(record))
         }
-        /// Mission pauses and unpauses for the dispatcher.
-        pub fn mission_pauses(&self) -> Result<Value, StoreError> { query_json(MISSION_PAUSES) }
-        /// Residents whose latest delivered task is cancelled.
-        pub fn cancelled_deliveries(&self) -> Result<Value, StoreError> { query_json(CANCELLED_DELIVERIES) }
         /// Facts the dispatcher measures stalls from.
         pub fn stall_facts(&self) -> Result<Value, StoreError> { query_json(STALL_FACTS) }
         /// All twelve dispatcher record feeds in one round trip.
         pub fn dispatch_records(&self) -> Result<Value, StoreError> { query_json(DISPATCH_RECORDS) }
         /// Delivery planner bundle in one round trip.
         pub fn work_bundle(&self) -> Result<Value, StoreError> { query_json(WORK_BUNDLE) }
-        /// Missions, reports, approvals, and human messages for the digest.
-        pub fn mission_news(&self) -> Result<Value, StoreError> { query_json(MISSION_NEWS) }
         /// Record that a task's delivery command was submitted.
         pub fn task_delivered(&self, task: i64, command: i64) -> Result<(), StoreError> {
             exec_void("select spawn_task_delivered($1, $2)", &task, &command)
@@ -3436,10 +3420,16 @@ mod tests {
         for (key, individual) in [
             ("residents", store.resident_roster()),
             ("tasks", store.delivery_rows()),
-            ("cancelled", store.cancelled_deliveries()),
-            ("news", store.mission_news()),
-            ("moved", store.latest_source_moved()),
-            ("pauses", store.mission_pauses()),
+            (
+                "cancelled",
+                store.query_json(cancelled_deliveries_body!(), &[]),
+            ),
+            (
+                "news",
+                store.query_json(concat!(supervisor_told_cte!(), mission_news_body!()), &[]),
+            ),
+            ("moved", store.query_json(latest_source_moved_body!(), &[])),
+            ("pauses", store.query_json(mission_pauses_body!(), &[])),
         ] {
             assert_eq!(bundled[key], individual.expect(key), "parity {key}");
         }
