@@ -13305,6 +13305,7 @@ begin
         raise exception 'proxy usage rows must be a JSON array of at most 2048 objects';
     end if;
     perform spawn_lock_migrate_shared();
+    perform pg_advisory_xact_lock(1399957341);
     v_catalog := spawn_cost_catalog(coalesce(case when jsonb_typeof(p_prices) = 'object' then p_prices end, '{}'::jsonb));
     for v_row in select value from jsonb_array_elements(p_rows) loop
         if jsonb_typeof(v_row) is distinct from 'object' then v_skipped := v_skipped + 1; continue; end if;

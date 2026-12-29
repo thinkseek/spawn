@@ -649,8 +649,69 @@ fn value_end(bytes: &[u8], start: usize, stops: &[u8]) -> usize {
     })
 }
 
-fn header_value_end(bytes: &[u8], start: usize) -> usize {
-    let mut end = value_end(bytes, start, b"\"',;}");
+fn obs_fold_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+    at += usize::from(bytes.get(at) == Some(&b'\r'));
+    if bytes.get(at) != Some(&b'\n') {
+        return None;
+    }
+    let indent = skip_while(bytes, at + 1, |b| b == b' ' || b == b'\t');
+    (indent > at + 1).then_some(indent)
+}
+
+fn skip_hspace_fold(bytes: &[u8], mut at: usize) -> usize {
+    loop {
+        at = skip_hspace(bytes, at);
+        match obs_fold_end(bytes, at) {
+            Some(next) => at = next,
+            None => return at,
+        }
+    }
+}
+
+fn scan_quoted_end(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut end = start;
+    while end < bytes.len() && bytes[end] != quote && !matches!(bytes[end], b'\r' | b'\n') {
+        end += if bytes[end] == b'\\'
+            && end + 1 < bytes.len()
+            && !matches!(bytes[end + 1], b'\r' | b'\n')
+        {
+            2
+        } else {
+            1
+        };
+    }
+    end
+}
+
+fn header_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        let byte = bytes[end];
+        if matches!(byte, b'\r' | b'\n') {
+            if let Some(next) = obs_fold_end(bytes, end) {
+                end = next;
+                continue;
+            }
+            break;
+        }
+        match opening_quote {
+            Some(quote) => {
+                if byte == b'\\'
+                    && end + 1 < bytes.len()
+                    && !matches!(bytes[end + 1], b'\r' | b'\n')
+                {
+                    end += 2;
+                    continue;
+                }
+                if byte == quote {
+                    break;
+                }
+            }
+            None if byte.is_ascii_whitespace() || b"\"',;}".contains(&byte) => break,
+            None => {}
+        }
+        end += 1;
+    }
     let (mut open_p, mut close_p, mut open_b, mut close_b) = (0usize, 0usize, 0usize, 0usize);
     for &byte in &bytes[start..end] {
         match byte {
@@ -795,6 +856,11 @@ fn adjacent_assignment(
 }
 
 fn assignment_ident_suffix(lhs: &[u8]) -> &[u8] {
+    let end = lhs
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(0, |last| last + 1);
+    let lhs = &lhs[..end];
     let start = lhs
         .iter()
         .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
@@ -840,8 +906,18 @@ fn next_header_marker(bytes: &[u8], second_end: usize, second_tok: &[u8]) -> boo
 }
 
 fn is_credential_flag(tok: &[u8]) -> bool {
-    const KNOWN: [&[u8]; 4] = [b"-u", b"--user", b"--password", b"--passwd"];
+    const KNOWN: [&[u8]; 6] = [
+        b"-u",
+        b"--user",
+        b"--password",
+        b"--passwd",
+        b"--proxy-user",
+        b"--oauth2-bearer",
+    ];
     if KNOWN.contains(&tok) {
+        return true;
+    }
+    if tok.starts_with(b"-u") && !tok.starts_with(b"--") && tok[2..].contains(&b':') {
         return true;
     }
     if tok.starts_with(b"-")
@@ -870,9 +946,16 @@ fn scheme_credential_is_boundary(
             || credential_name_assignment(bytes, cred_end, cred_tok, opening_quote))
 }
 
+#[derive(Clone, Copy)]
 enum CredentialHeader {
     SchemeCarrying,
     BareValue,
+    BareKey,
+    CookieValue,
+}
+
+fn is_cookie_header(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"cookie") || name.eq_ignore_ascii_case(b"set-cookie")
 }
 
 fn classify_credential_header(name: impl AsRef<[u8]>) -> Option<CredentialHeader> {
@@ -881,15 +964,33 @@ fn classify_credential_header(name: impl AsRef<[u8]>) -> Option<CredentialHeader
         || name.eq_ignore_ascii_case(b"proxy-authorization")
     {
         Some(CredentialHeader::SchemeCarrying)
-    } else if name.eq_ignore_ascii_case(b"cookie")
-        || [b"-token".as_slice(), b"-key", b"-secret", b"-password"]
-            .iter()
-            .any(|suffix| ends_with_ignore_ascii_case(name, suffix))
+    } else if is_cookie_header(name) {
+        Some(CredentialHeader::CookieValue)
+    } else if [b"-token".as_slice(), b"-key", b"-secret", b"-password"]
+        .iter()
+        .any(|suffix| ends_with_ignore_ascii_case(name, suffix))
     {
         Some(CredentialHeader::BareValue)
+    } else if secret_name(name) {
+        Some(CredentialHeader::BareKey)
     } else {
         None
     }
+}
+
+fn line_value_end(bytes: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while end < bytes.len() {
+        if matches!(bytes[end], b'\r' | b'\n') {
+            match obs_fold_end(bytes, end) {
+                Some(next) => end = next,
+                None => break,
+            }
+        } else {
+            end += 1;
+        }
+    }
+    end
 }
 
 fn is_bare_next_token(byte: u8) -> bool {
@@ -897,7 +998,7 @@ fn is_bare_next_token(byte: u8) -> bool {
 }
 
 fn bare_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usize {
-    let first_end = header_value_end(bytes, start);
+    let first_end = header_value_end(bytes, start, opening_quote);
     let all_letters =
         first_end > start && bytes[start..first_end].iter().all(u8::is_ascii_alphabetic);
     let second_start = skip_hspace(bytes, first_end);
@@ -909,7 +1010,7 @@ fn bare_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usiz
     {
         return first_end;
     }
-    let second_end = header_value_end(bytes, second_start);
+    let second_end = header_value_end(bytes, second_start, None);
     let second_tok = &bytes[second_start..second_end];
     if adjacent_assignment(bytes, second_end, second_tok, opening_quote) {
         return first_end;
@@ -923,7 +1024,7 @@ fn bare_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usiz
             return first_end;
         }
         if bytes.get(after).is_some_and(|&b| is_bare_next_token(b)) {
-            let third_end = header_value_end(bytes, after);
+            let third_end = header_value_end(bytes, after, None);
             let third_tok = &bytes[after..third_end];
             if !adjacent_assignment(bytes, third_end, third_tok, opening_quote)
                 && !next_header_marker(bytes, third_end, third_tok)
@@ -945,13 +1046,17 @@ fn headers<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
         return Cow::Borrowed(text);
     }
     let mut authority_host_start: Option<usize> = None;
-    let trigger = |b: u8| b == b':' || b == b'-' || b.is_ascii_alphanumeric();
+    let trigger = |b: u8| b == b':' || b == b'-' || b == b'_' || b.is_ascii_alphanumeric();
     rewrite_bytes(text, "credential-header", trace, trigger, |bytes, at| {
         if let Some(host_start) = authority_host_start_at(bytes, at) {
             authority_host_start = Some(host_start);
         }
-        let name_len = skip_while(bytes, at, |b| b.is_ascii_alphanumeric() || b == b'-') - at;
-        let kind = (word_boundary(bytes, at) && name_len > 0)
+        let name_len = skip_while(bytes, at, |b| {
+            b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+        }) - at;
+        let quoted_json_key =
+            at > 0 && bytes[at - 1] == b'"' && bytes.get(at + name_len) == Some(&b'"');
+        let kind = (word_boundary(bytes, at) && name_len > 0 && !quoted_json_key)
             .then(|| classify_credential_header(&bytes[at..at + name_len]))
             .flatten();
         if let Some(kind) = kind {
@@ -961,7 +1066,12 @@ fn headers<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
             let glued = sep == Some(b':')
                 && !spaced
                 && glued_credential_colon_ok(bytes, at, start, authority_host_start);
-            if sep == Some(b'=') || (sep == Some(b':') && (spaced || glued)) {
+            let colon = sep == Some(b':') && (spaced || glued);
+            let allowed = match kind {
+                CredentialHeader::BareKey => colon,
+                _ => sep == Some(b'=') || colon,
+            };
+            if allowed {
                 start += 1;
                 let mut opening_quote = None;
                 while let Some(&byte) = bytes.get(start) {
@@ -977,9 +1087,10 @@ fn headers<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
                     CredentialHeader::SchemeCarrying => {
                         scheme_carrying_span(bytes, start, opening_quote)
                     }
-                    CredentialHeader::BareValue => {
+                    CredentialHeader::BareValue | CredentialHeader::BareKey => {
                         (start, bare_value_end(bytes, start, opening_quote))
                     }
+                    CredentialHeader::CookieValue => (start, line_value_end(bytes, start)),
                 };
                 if let Some(span) = redact_span(bytes, s, e) {
                     return Ok(span);
@@ -991,7 +1102,7 @@ fn headers<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
 }
 
 fn scan_auth_param_end(bytes: &[u8], pos: usize, opening_quote: Option<u8>) -> usize {
-    let end = header_value_end(bytes, pos);
+    let end = header_value_end(bytes, pos, opening_quote);
     if end >= pos + 2
         && bytes[end - 2] == b'='
         && bytes[end - 1] == b'\\'
@@ -1114,21 +1225,29 @@ fn scheme_carrying_span(
         b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
     });
     if scheme_end > start && is_recognized_auth_scheme(&bytes[start..scheme_end]) {
-        let cred_start = skip_hspace(bytes, scheme_end);
-        if cred_start > scheme_end
-            && bytes
+        let cred_start = skip_hspace_fold(bytes, scheme_end);
+        if cred_start > scheme_end {
+            if let Some(&quote @ (b'"' | b'\'')) = bytes.get(cred_start) {
+                let inner_start = cred_start + 1;
+                let inner_end = scan_quoted_end(bytes, inner_start, quote);
+                if inner_end > inner_start && !is_credential_flag(&bytes[inner_start..inner_end]) {
+                    return (inner_start, inner_end);
+                }
+            }
+            if bytes
                 .get(cred_start)
                 .is_some_and(|b| !b.is_ascii_whitespace() && !b"\"',;})]".contains(b))
-        {
-            let cred_end = header_value_end(bytes, cred_start);
-            if !scheme_credential_is_boundary(
-                bytes,
-                cred_end,
-                &bytes[cred_start..cred_end],
-                opening_quote,
-            ) {
-                start = cred_start;
-                has_scheme = true;
+            {
+                let cred_end = header_value_end(bytes, cred_start, opening_quote);
+                if !scheme_credential_is_boundary(
+                    bytes,
+                    cred_end,
+                    &bytes[cred_start..cred_end],
+                    opening_quote,
+                ) {
+                    start = cred_start;
+                    has_scheme = true;
+                }
             }
         }
     }
@@ -1149,7 +1268,7 @@ fn userinfo_token_end(bytes: &[u8], start: usize) -> usize {
         seen_at |= byte == b'@';
         let hard = byte.is_ascii_whitespace()
             || b"?#\"'<>`".contains(&byte)
-            || bytes[end..].starts_with(b"://");
+            || (seen_at && bytes[end..].starts_with(b"://"));
         if hard || (seen_at && b",;})]".contains(&byte)) {
             break;
         }
@@ -1162,19 +1281,26 @@ fn userinfo<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
     if !text.as_bytes().contains(&b'@') {
         return Cow::Borrowed(text);
     }
-    let trigger = |b| b == b':';
+    let trigger = |b| b == b':' || b == b'/';
     rewrite_bytes(text, "url-userinfo", trace, trigger, |bytes, at| {
-        if bytes[at..].starts_with(b"://") {
-            let start = at + 3;
-            let token = &bytes[start..userinfo_token_end(bytes, start)];
-            if let Some(last_at) = token.iter().rposition(|&b| b == b'@')
-                && let Some(colon) = token[..last_at].iter().position(|&b| b == b':')
-                && !token[..colon].contains(&b'/')
-                && !is_path_delimited_port(&token[colon + 1..last_at])
-                && let Some(span) = redact_span(bytes, start + colon + 1, start + last_at)
-            {
-                return Ok(span);
-            }
+        let start = if bytes[at..].starts_with(b"://") {
+            at + 3
+        } else if bytes[at..].starts_with(b"//")
+            && (at == 0
+                || (!word_byte(bytes[at - 1]) && !matches!(bytes[at - 1], b'/' | b':' | b'.')))
+        {
+            at + 2
+        } else {
+            return Err(1);
+        };
+        let token = &bytes[start..userinfo_token_end(bytes, start)];
+        if let Some(last_at) = token.iter().rposition(|&b| b == b'@')
+            && let Some(colon) = token[..last_at].iter().position(|&b| b == b':')
+            && !token[..colon].contains(&b'/')
+            && !is_path_delimited_port(&token[colon + 1..last_at])
+            && let Some(span) = redact_span(bytes, start + colon + 1, start + last_at)
+        {
+            return Ok(span);
         }
         Err(1)
     })
@@ -1323,17 +1449,49 @@ fn scan_flag_arg(bytes: &[u8], line_start: usize, raw: usize) -> Option<(usize, 
     (end > raw).then_some((raw, end))
 }
 
+fn user_pass_secret(bytes: &[u8], s: usize, e: usize) -> Option<(usize, usize)> {
+    let colon = bytes[s..e].iter().position(|&b| b == b':')?;
+    let secret = s + colon + 1;
+    if bytes[secret..e].iter().any(|b| *b == b'"' || *b == b'\'') {
+        return Some((s, e));
+    }
+    (secret < e).then_some((secret, e))
+}
+
 fn flags<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
     let trigger = |b| b == b'-';
     let mut scanned = 0usize;
     let mut line_start = 0usize;
+    let mut seen_mysql = false;
+    let mut seen_mariadb = false;
     rewrite_bytes(text, "credential-flag", trace, trigger, |bytes, at| {
         if at < scanned {
             scanned = 0;
             line_start = 0;
+            seen_mysql = false;
+            seen_mariadb = false;
         }
-        if let Some(eol) = bytes[scanned..at].iter().rposition(|&b| b == b'\n') {
-            line_start = scanned + eol + 1;
+        let mut from = scanned;
+        while from < at {
+            let seg_end = bytes[from..at]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(at, |offset| from + offset);
+            let overlap = from.saturating_sub(6).max(line_start);
+            let segment = &bytes[overlap..seg_end];
+            if !seen_mysql && contains_ignore_ascii_case(segment, b"mysql") {
+                seen_mysql = true;
+            }
+            if !seen_mariadb && contains_ignore_ascii_case(segment, b"mariadb") {
+                seen_mariadb = true;
+            }
+            if seg_end == at {
+                break;
+            }
+            line_start = seg_end + 1;
+            seen_mysql = false;
+            seen_mariadb = false;
+            from = seg_end + 1;
         }
         scanned = at;
         if at == 0 || bytes[at - 1].is_ascii_whitespace() {
@@ -1348,32 +1506,23 @@ fn flags<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
                 (raw > flag_end).then_some(())?;
                 scan_flag_arg(bytes, line_start, raw)
             };
-            let line = &bytes[line_start..at];
+            let sshpass = |end: usize| {
+                ends_with_ignore_ascii_case(text[line_start..end].trim_end().as_bytes(), b"sshpass")
+            };
             let secret = match flag {
-                b"-u" | b"--user" => next().and_then(|(s, e)| {
-                    let colon = bytes[s..e].iter().position(|&b| b == b':')?;
-                    if bytes[s + colon + 1..e]
-                        .iter()
-                        .any(|b| b == &b'"' || b == &b'\'')
-                    {
-                        return Some((s, e));
-                    }
-                    (s + colon + 1 < e).then_some((s + colon + 1, e))
-                }),
-                b"--password" | b"--passwd" => next(),
-                b"-p"
-                    if ends_with_ignore_ascii_case(
-                        text[line_start..at].trim_end().as_bytes(),
-                        b"sshpass",
-                    ) =>
-                {
-                    next()
+                b"-u" | b"--user" | b"--proxy-user" => {
+                    next().and_then(|(s, e)| user_pass_secret(bytes, s, e))
                 }
-                _ if (flag.len() > 2 || (flag == b"-p" && bytes.get(flag_end) == Some(&b'=')))
-                    && flag.starts_with(b"-p")
+                b"--password" | b"--passwd" | b"--oauth2-bearer" => next(),
+                b"-p" if sshpass(at) => next(),
+                _ if flag.starts_with(b"-u") && !flag.starts_with(b"--") && flag.len() > 2 => {
+                    scan_flag_arg(bytes, line_start, at + 2)
+                        .and_then(|(s, e)| user_pass_secret(bytes, s, e))
+                }
+                _ if flag.starts_with(b"-p")
                     && !flag.starts_with(b"--")
-                    && (contains_ignore_ascii_case(line, b"mysql")
-                        || contains_ignore_ascii_case(line, b"mariadb")) =>
+                    && (flag.len() > 2 || bytes.get(flag_end) == Some(&b'='))
+                    && (seen_mysql || seen_mariadb || (flag.len() > 2 && sshpass(at))) =>
                 {
                     scan_flag_arg(bytes, line_start, at + 2)
                 }
@@ -1394,8 +1543,9 @@ fn assignments<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
     rewrite_bytes(text, "secret-assignment", trace, trigger, |bytes, at| {
         let name = assignment_ident_suffix(&bytes[..at]);
         if !name.is_empty() && secret_name(name) {
-            let quote = bytes.get(at + 1).copied().filter(|b| b"\"'".contains(b));
-            let start = at + 1 + usize::from(quote.is_some());
+            let sep = skip_hspace(bytes, at + 1);
+            let quote = bytes.get(sep).copied().filter(|b| b"\"'".contains(b));
+            let start = sep + usize::from(quote.is_some());
             let end = match quote {
                 Some(b'"') => scan_double_quoted_end(bytes, start),
                 Some(q) => skip_while(bytes, start, |b| b != q && !matches!(b, b'\n' | b'\r')),

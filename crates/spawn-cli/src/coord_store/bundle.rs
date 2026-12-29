@@ -119,10 +119,10 @@ enum Filled {
 struct Room(usize);
 
 impl Room {
-    fn left_by(bundle: &ContextBundle) -> Result<Self, String> {
+    fn left_by(bundle: &ContextBundle) -> Result<Self, StoreError> {
         let used = bundle
             .encode()
-            .map_err(|e| format!("the bundle without its lists: {e}"))?
+            .map_err(|e| StoreError::Rejected(format!("the bundle without its lists: {e}")))?
             .len();
         Ok(Self(RECORD_CAP - used))
     }
@@ -130,13 +130,13 @@ impl Room {
     fn fill<T, S: Serialize + ?Sized>(
         &mut self,
         list: &mut impl Extend<T>,
-        items: impl Iterator<Item = Result<T, String>>,
+        items: impl Iterator<Item = Result<T, StoreError>>,
         shown: impl Fn(&T) -> &S,
-    ) -> Result<Filled, String> {
+    ) -> Result<Filled, StoreError> {
         for (held, item) in items.enumerate() {
             let item = item?;
             let bytes = serde_json::to_vec(shown(&item))
-                .map_err(|e| format!("a bundle item: {e}"))?
+                .map_err(|e| StoreError::Rejected(format!("a bundle item: {e}")))?
                 .len()
                 + usize::from(held > 0);
             let Some(left) = self.0.checked_sub(bytes) else {
@@ -152,7 +152,7 @@ impl Room {
 pub(crate) fn pages<T>(
     size: usize,
     mut page: impl FnMut(usize, usize) -> Result<Vec<T>, StoreError>,
-) -> impl Iterator<Item = Result<T, String>> {
+) -> impl Iterator<Item = Result<T, StoreError>> {
     let mut next = Some(0);
     let mut rows = Vec::new().into_iter();
     std::iter::from_fn(move || {
@@ -168,7 +168,7 @@ pub(crate) fn pages<T>(
                 }
                 Err(error) => {
                     next = None;
-                    return Some(Err(error.to_string()));
+                    return Some(Err(error));
                 }
             }
         }
@@ -176,14 +176,16 @@ pub(crate) fn pages<T>(
 }
 
 fn ranked(
-    handoffs: impl Iterator<Item = Result<HandoffPacket, String>>,
-) -> impl Iterator<Item = Result<(Sha256, Fact), String>> {
+    handoffs: impl Iterator<Item = Result<HandoffPacket, StoreError>>,
+) -> impl Iterator<Item = Result<(Sha256, Fact), StoreError>> {
     let mut seen = BTreeSet::new();
     handoffs.flat_map(move |handoff| {
         match handoff.and_then(|packet| {
             let mut fresh = BTreeMap::new();
             for fact in packet.facts {
-                let digest = fact.digest().map_err(|e| e.to_string())?;
+                let digest = fact
+                    .digest()
+                    .map_err(|e| StoreError::Rejected(e.to_string()))?;
                 if !seen.contains(&digest) {
                     fresh.insert(digest, fact);
                 }

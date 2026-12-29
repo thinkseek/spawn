@@ -1541,10 +1541,7 @@ fn the_supervisor_fold_bundle_can_call_coord_task_open() {
     let () = supervisor_store
         .fold_bundle(mission, task, |source| {
             // HANDOFF_PAGE embeds the same `latest_handoffs` CTE.
-            source
-                .handoffs(0, 10)
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            source.handoffs(0, 10).map(|_| ())
         })
         .expect("the supervisor folds BUNDLE_HEAD and HANDOFF_PAGE");
 
