@@ -57,6 +57,7 @@ pub use claude::{
 pub use config::{
     BACKSTOPS_PER_PASS, BridgeConfig, ClaudeView, END_ATTEMPTS, END_RETRY_MS, ENGINE_UNAVAILABLE,
     EngineViewPolicy, LaunchEnvironment, LeaseRecovery, ModelRelay, TrustDialog,
+    resolve_host_addresses,
 };
 pub use deny::CREDENTIAL_DENY;
 pub use files::transcript_path;

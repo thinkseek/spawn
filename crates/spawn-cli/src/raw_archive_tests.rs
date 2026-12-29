@@ -236,3 +236,132 @@ fn audit60_export_and_decrypt_are_private_and_reject_symlinks() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn audit87_s3_reader_env_requires_private_regular_file() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let sc = crate::test_scratch::TestScratch::new("raw-archive", "s3-env");
+    let env = sc.path().join("r2.env");
+    let body =
+        "R2_ENDPOINT=https://r2.example\nR2_BUCKET=b\nR2_ACCESS_KEY_ID=a\nR2_SECRET_ACCESS_KEY=s\n";
+    let write = |mode: u32| {
+        fs::write(&env, body).unwrap();
+        fs::set_permissions(&env, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    write(0o644);
+    assert!(S3Reader::load(&env, None).is_err(), "0644 must be rejected");
+    write(0o600);
+    assert!(S3Reader::load(&env, None).is_ok());
+    let link = sc.path().join("link.env");
+    symlink(&env, &link).unwrap();
+    assert!(
+        S3Reader::load(&link, None).is_err(),
+        "symlink must be rejected"
+    );
+    let big = sc.path().join("big.env");
+    fs::write(
+        &big,
+        "x".repeat(usize::try_from(MAX_KEY_BYTES).unwrap() + 1),
+    )
+    .unwrap();
+    fs::set_permissions(&big, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        S3Reader::load(&big, None).is_err(),
+        "oversized must be rejected"
+    );
+}
+
+#[test]
+fn audit87_export_rejects_symlinked_ancestors_and_segment_links() {
+    use std::os::unix::fs::symlink;
+    let sc = crate::test_scratch::TestScratch::new("raw-archive", "symlink");
+    let base = sc.path();
+    let local_store = base.join("store");
+    let out_dir = base.join("out");
+    fs::create_dir_all(&local_store).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+    let sk = ArchiveSecretKey::generate().unwrap();
+    let pk = sk.public_key();
+    let seg = b"ancestor-symlink-segment\n";
+    let ct = seal(&pk, seg).unwrap();
+    let key = format!("raw-sessions/v1/n1/t3_code/aa/{}.srw1", sha256_hex(&ct));
+    let src = local_store.join(&key);
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(&src, &ct).unwrap();
+    let row = RawSessionSegmentRow {
+        id: 1,
+        node_id: "a".repeat(64),
+        node_name: "n1".into(),
+        cell_id: "c0".into(),
+        source_kind: "t3_code".into(),
+        engine: "claude".into(),
+        artifact_kind: "native_transcript".into(),
+        session_key: "t3:proj:s1".into(),
+        logical_path: "t3/proj/s1.jsonl".into(),
+        job_id: None,
+        lease_epoch: None,
+        spawn_session_id: None,
+        native_session_id: Some("s1".into()),
+        generation: 0,
+        byte_offset: 0,
+        plain_bytes: i64::try_from(seg.len()).unwrap(),
+        plain_sha256: sha256_hex(seg),
+        ciphertext_bytes: i64::try_from(ct.len()).unwrap(),
+        ciphertext_sha256: sha256_hex(&ct),
+        recipient_key_id: pk.key_id(),
+        storage_backend: "local".into(),
+        storage_key: key,
+        captured_at_ms: 1,
+        ingested_at_ms: 2,
+    };
+    let victim = base.join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    symlink(&victim, out_dir.join("n1")).unwrap();
+    let err = reassemble_rows(
+        &sk,
+        std::slice::from_ref(&row),
+        &out_dir,
+        Some(&local_store),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(!victim.join("gen-0").exists());
+
+    let real_src = local_store.join("real.srw1");
+    fs::write(&real_src, &ct).unwrap();
+    fs::remove_file(&src).unwrap();
+    symlink(&real_src, &src).unwrap();
+    let fresh_out = base.join("fresh-out");
+    let err = reassemble_rows(&sk, &[row], &fresh_out, Some(&local_store), None).unwrap_err();
+    assert!(!err.is_empty());
+}
+
+#[test]
+fn audit87_decrypt_rejects_oversized_and_linked_inputs() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let sc = crate::test_scratch::TestScratch::new("raw-archive", "decrypt-cap");
+    let key = sc.path().join("seed.key");
+    fs::write(&key, "deterministic-test-seed\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let big = sc.path().join("big.srw1");
+    let f = fs::File::create(&big).unwrap();
+    f.set_len(MAX_CIPHERTEXT_BYTES as u64 + 1).unwrap();
+    let out = sc.path().join("plain.out");
+    let err = decrypt_file(&[
+        "--key".into(),
+        key.to_string_lossy().into_owned(),
+        "--in".into(),
+        big.to_string_lossy().into_owned(),
+        "--out".into(),
+        out.to_string_lossy().into_owned(),
+    ])
+    .unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+    let link = sc.path().join("link.srw1");
+    symlink(&big, &link).unwrap();
+    assert!(
+        read_local_segment(&link).is_err(),
+        "O_NOFOLLOW rejects symlink"
+    );
+}

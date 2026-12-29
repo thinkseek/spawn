@@ -527,6 +527,7 @@ impl PostgresStore {
     }
 
     /// Stop an active automation due to a guardrail limit, cancelling in-flight runs.
+    /// Acquires L1 (`1399957337`) before L0 and L2 to match the SQL lock order.
     pub fn stop_automation_guardrail(
         &self,
         automation_id: i64,
@@ -535,25 +536,30 @@ impl PostgresStore {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         let safe_reason = redact(reason);
-        self.in_automation_tx(
-            |tx| {
-                if Self::lock_auto_mission(tx, automation_id)?.is_none() {
-                    return Ok(None);
-                }
-                let changed = tx
-                    .execute(
-                        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4",
-                        &[&automation_id, &safe_reason, &now_ms, &expected_generation],
-                    )
-                    .map_err(|e| backend(&e))?;
-                if changed == 0 {
-                    return Ok(None);
-                }
-                cancel_inflight_runs(tx, automation_id, &safe_reason, now_ms)?;
-                Ok(Some(true))
-            },
-            || false,
-        )
+        let mut client = self.lock();
+        let mut tx = client.transaction().map_err(|e| backend(&e))?;
+        let landing_free: bool = row::get(
+            &tx.query_one("select pg_try_advisory_xact_lock(1399957337)", &[])
+                .map_err(|e| backend(&e))?,
+            0,
+        )?;
+        tx.batch_execute("select spawn_lock_migrate_shared()")
+            .map_err(|e| backend(&e))?;
+        if Self::lock_auto_mission(&mut tx, automation_id)?.is_none() {
+            return Ok(false);
+        }
+        let changed = tx
+            .execute(
+                "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4",
+                &[&automation_id, &safe_reason, &now_ms, &expected_generation],
+            )
+            .map_err(|e| backend(&e))?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        cancel_inflight_runs(&mut tx, automation_id, &safe_reason, now_ms, landing_free)?;
+        tx.commit().map_err(|e| backend(&e))?;
+        Ok(true)
     }
 
     /// Finalize an automation run, updating spend/rounds and outbound state.
@@ -859,12 +865,8 @@ fn cancel_inflight_runs(
     automation_id: i64,
     reason: &str,
     now_ms: i64,
+    landing_free: bool,
 ) -> Result<(), StoreError> {
-    let landing_free: bool = row::get(
-        &tx.query_one("select pg_try_advisory_xact_lock(1399957337)", &[])
-            .map_err(|error| backend(&error))?,
-        0,
-    )?;
     let rows = tx
         .query(
             "select id, task_id from spawn_automation_runs \

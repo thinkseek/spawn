@@ -137,3 +137,12 @@ fn gpg_uses_the_validated_key_fd_and_rejects_symlinked_keys() {
     let err = encrypt_with(&linked, &raw, &dir.join("linked.gpg")).unwrap_err();
     assert!(err.contains("link.key"), "{err}");
 }
+
+#[test]
+fn stamp_parse_skips_non_ascii_byte_boundaries_without_panicking() {
+    assert_eq!(super::Stamp::parse("éééééééé"), None);
+    assert_eq!(
+        super::Stamp::parse("ééé20260102-030405éé").map(|s| s.text()),
+        Some("20260102-030405".to_string())
+    );
+}

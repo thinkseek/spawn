@@ -12,7 +12,10 @@ use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use serde_json::{Value, json};
 use spawn_postgres::{PostgresStore, PushClaim};
 
-use super::push::{VapidKey, b64url, ensure_vapid, validate_endpoint, validate_push_keys};
+use super::push::{
+    VapidKey, b64url, blocked_ip, endpoint_host_port, ensure_vapid, validate_endpoint,
+    validate_push_keys,
+};
 
 const TTL_SECS: u64 = 2_419_200;
 const VAPID_SUB: &str = "mailto:spawn-vapid@localhost";
@@ -178,39 +181,73 @@ impl CurlTransport {
     }
 }
 
+fn resolve_arg(host: &str, port: u16, ip: core::net::IpAddr) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let ip = match ip {
+        core::net::IpAddr::V4(v4) => v4.to_string(),
+        core::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!("{host}:{port}:{ip}")
+}
+
+fn verify_resolved(addrs: &[core::net::IpAddr]) -> Result<core::net::IpAddr, String> {
+    if addrs.iter().any(|ip| blocked_ip(*ip)) {
+        return Err("push endpoint resolves to a blocked address".to_owned());
+    }
+    addrs
+        .first()
+        .copied()
+        .ok_or_else(|| "push endpoint resolved to no address".to_owned())
+}
+
+fn curl_args(endpoint: &str, resolve: &str, authorization: &str) -> Vec<String> {
+    vec![
+        "-sS".into(),
+        "--proto".into(),
+        "=https".into(),
+        "--noproxy".into(),
+        "*".into(),
+        "--resolve".into(),
+        resolve.into(),
+        "-o".into(),
+        "/dev/null".into(),
+        "-w".into(),
+        "%{http_code}".into(),
+        "--max-time".into(),
+        "30".into(),
+        "-X".into(),
+        "POST".into(),
+        "-H".into(),
+        format!("Authorization: {authorization}"),
+        "-H".into(),
+        format!("TTL: {TTL_SECS}"),
+        "-H".into(),
+        "Content-Type: application/octet-stream".into(),
+        "-H".into(),
+        "Content-Encoding: aes128gcm".into(),
+        "--data-binary".into(),
+        "@-".into(),
+        "--".into(),
+        endpoint.into(),
+    ]
+}
+
 impl PushTransport for CurlTransport {
     fn send(&self, request: &PushRequest) -> Result<SendStatus, String> {
-        validate_endpoint(&request.endpoint)?;
         validate_push_keys(&request.p256dh, &request.auth)?;
+        let (host, port) = endpoint_host_port(&request.endpoint)?;
+        let ip = verify_resolved(&spawn_core::bridge::resolve_host_addresses(&host, port)?)?;
+        let resolve = resolve_arg(&host, port, ip);
         let body = encrypt(request)?;
         let jwt = vapid_jwt(&self.vapid, &origin_of(&request.endpoint)?)?;
         let authorization = format!("vapid t={jwt}, k={}", self.vapid.public_b64);
+        let args = curl_args(&request.endpoint, &resolve, &authorization);
         let mut child = Command::new("curl")
-            .args([
-                "-sS",
-                "--proto",
-                "=https",
-                "-o",
-                "/dev/null",
-                "-w",
-                "%{http_code}",
-                "--max-time",
-                "30",
-                "-X",
-                "POST",
-                "-H",
-                &format!("Authorization: {authorization}"),
-                "-H",
-                &format!("TTL: {TTL_SECS}"),
-                "-H",
-                "Content-Type: application/octet-stream",
-                "-H",
-                "Content-Encoding: aes128gcm",
-                "--data-binary",
-                "@-",
-                "--",
-                &request.endpoint,
-            ])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

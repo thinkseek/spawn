@@ -479,7 +479,7 @@ fn validate_mutations(mutations: &[TreeMutation]) -> Result<(), CasError> {
             }
             TreeMutation::Remove { path } => (path.as_slice(), false),
         };
-        if path.len() > MAX_TREE_DEPTH {
+        if path.len() > MAX_TREE_DEPTH + 1 {
             return Err(CasError::BadFormat(
                 "mutation path exceeds maximum tree depth",
             ));
