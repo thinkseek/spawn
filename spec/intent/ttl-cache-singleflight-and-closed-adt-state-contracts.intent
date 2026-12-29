@@ -1,0 +1,20 @@
+# Spec 52: Shared TTL cache singleflight, generation ordering, capped accounting, and closed ADT state contracts
+# Anchors PR #1237 (Audit 137): TtlCache shared/now freshness singleflight generation
+# invalidation weight caps and json byte accounting, AttestationCache mission-group
+# dedup, FreshnessState, SendPlan, and PromptStage closed ADTs replace state booleans.
+
+node ttl-cache-singleflight-and-closed-adt-state-contracts
+  must_hold: TtlCache Freshness Shared serves kept values inside TTL and coalesces concurrent misses through one Flight condvar so one loader runs while Freshness Now always reloads with a new generation and failed or panicking loads notify waiters with an error without caching
+  must_hold: TtlCache keep rejects stale generation landings after invalidate_all bumps newest clears kept and flight drop_expired enforces TTL handoff falls back on newer kept or waited load past TTL weight above max_bytes is not kept sweep prunes idle slots beyond TARGETS_KEPT 8 and json_bytes_capped stops at cap returning cap plus one
+  must_hold: AttestationCache group_key sorts and dedups mission ids cached_opt clones cached hits without caching errors FreshnessState Fresh Stale and NotMeasuredYet stay a closed enum across aged and figure_json SendPlan separates Direct policy from InterruptFirst force and PromptStage moves AwaitingStartup to TrustAnswered or PromptSeen without bool state flags
+  must_not: Run duplicate concurrent loads for one target serve expired kept entries cache load errors or panics leave waiters blocked after panic or overwrite newer kept values with stale generation landings
+  must_not: Cache values heavier than max_bytes skip TTL expiry invalidation weight caps or idle slot sweep or exceed the json byte cap accounting
+  must_not: Reintroduce not_measured_yet stale answered_trust or prompt_seen bool fields in place of FreshnessState SendPlan and PromptStage or skip attestation cache hit cloning and error non-caching
+  positive p_ttl_behavior oracle=test:ttl_cache_singleflight_generation_and_cap_behavior: Behavior pins singleflight coalescing freshness now reload failure and panic release generation invalidation TTL expiry and weight cap
+  positive p_ttl_unit oracle=test:ttl_cache_freshness_coalescing_eviction_and_size_cap: Unit test pins cache freshness coalescing eviction and size cap accounting
+  positive p_ttl_source oracle=test:ttl_cache_and_closed_adt_source_contract: Source contract pins Flight wait keep generation checks invalidate_all drop expiry sweep json cap and closed ADT contracts
+  positive p_attestation_unit oracle=test:cached_opt_deduplicates_hits_and_normalizes_mission_group_key: Unit test pins attestation cached_opt hit cloning error non-caching and sorted dedup group keys
+  positive p_closed_adt_unit oracle=test:core_lines_ranges_states_and_parts_timing_matrix: Unit test pins FreshnessState stale and not_measured_yet serialization states
+  positive p_behavioral_oracle oracle=test:phase17_intent_spec_net_contract_oracle: Behavior contract keeps TTL cache singleflight and closed ADT state contracts
+  counterexample c_ttl_bypass oracle=test:ttl_cache_and_closed_adt_refusal_contract: Duplicate loads cached errors stale landings expired entries oversize values or unbounded byte accounting must never pass
+  counterexample c_closed_adt_bool_bypass oracle=test:ttl_cache_and_closed_adt_refusal_contract: Reintroduced state bools skipped cache hit cloning cached errors or missing closed ADT variants must never pass

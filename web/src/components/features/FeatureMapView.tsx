@@ -565,7 +565,7 @@ export function FeatureMapView({
         repeatsNav
         singleRowMobile
         title={
-          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
+          <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
             {tr(locale, "能力地图", "Feature map")}
           </h1>
         }

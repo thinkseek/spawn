@@ -192,15 +192,22 @@ export function AttentionEntryBanner(p: {
     <section
       aria-label={t("待处理事项提醒", "Pending actions reminder")}
       data-testid="home-attention-banner"
-      className="flex flex-wrap items-center gap-2.5 rounded-card border border-warning/30 bg-wait-tint/70 px-3.5 py-2.5 shadow-card sm:px-4"
+      className="flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-card border border-warning/30 bg-wait-tint/70 px-3.5 py-2.5 shadow-card sm:flex-nowrap sm:px-4"
     >
-      <CircleAlert size={15} className="shrink-0 text-warning" aria-hidden="true" />
-      <span className="tnum shrink-0 text-label font-semibold text-foreground">
-        {t(`${count} 项待你处理`, `${count} item${count === 1 ? "" : "s"} waiting on you`)}
+      <span
+        className={cx(
+          "inline-flex shrink-0 items-center gap-1.5 rounded-chip px-2 py-0.5 text-caption font-semibold ring-1 ring-inset ring-warning/25",
+          TONE_CHIP.warn,
+        )}
+      >
+        <CircleAlert size={13} className="shrink-0" aria-hidden="true" />
+        <span className="tnum">
+          {t(`${count} 项待你处理`, `${count} item${count === 1 ? "" : "s"} waiting on you`)}
+        </span>
       </span>
       {summary && (
         <span
-          className="min-w-0 flex-1 truncate text-caption text-muted-foreground"
+          className="order-3 block w-full min-w-0 break-words text-body font-medium text-foreground sm:order-none sm:w-auto sm:flex-1 sm:truncate"
           title={summary}
         >
           {summary}
@@ -216,7 +223,7 @@ export function AttentionEntryBanner(p: {
           FOCUS_RING,
         )}
       >
-        <span>{t("去待处理中心", "Open Inbox")}</span>
+        <span>{supQuestion ? t("去回复", "Reply") : t("去待处理中心", "Open Inbox")}</span>
         <ArrowRight size={12} aria-hidden="true" />
       </button>
     </section>
@@ -317,6 +324,7 @@ function OpsHandlingPanel({ items }: { items: readonly AutoHandledAlert[] }) {
 
 export function SystemStatusHero(p: {
   compact?: boolean;
+  bannerShown?: boolean;
   status: HomeSystemStatus;
   cluster: ClusterNodesSummary;
   alwaysOn: AlwaysOnSummary;
@@ -328,7 +336,7 @@ export function SystemStatusHero(p: {
   onShowMissions: () => void;
   onShowAgents: () => void;
 }) {
-  const { compact = false, status, cluster, alwaysOn, agents, missions, freshness = null, freshnessLabel = "", error = null, onShowMissions, onShowAgents } = p;
+  const { compact = false, bannerShown = false, status, cluster, alwaysOn, agents, missions, freshness = null, freshnessLabel = "", error = null, onShowMissions, onShowAgents } = p;
   const { locale, t } = useLocale();
   const [opsOpen, setOpsOpen] = useState(false);
   const linkHealth = useLinkHealth();
@@ -336,12 +344,14 @@ export function SystemStatusHero(p: {
   const opsHandling = status.ops_handling ?? [];
   const expandedReasons = useMemo(
     () =>
-      status.reasons.flatMap((reason) =>
-        reason.kind === "ops_alert" || reason.kind === "outage_alert"
-          ? reason.alerts.map((alert) => ({ ...reason, alerts: [alert] }))
-          : [reason],
-      ),
-    [status.reasons],
+      status.reasons
+        .filter((reason) => !(bannerShown && reason.kind === "human_action_needed"))
+        .flatMap((reason) =>
+          reason.kind === "ops_alert" || reason.kind === "outage_alert"
+            ? reason.alerts.map((alert) => ({ ...reason, alerts: [alert] }))
+            : [reason],
+        ),
+    [status.reasons, bannerShown],
   );
   const toneMeta = SYSTEM_TONE_META[status.tone] ?? SYSTEM_TONE_META.healthy;
   const nodes = clusterWords(cluster.topology, locale);
@@ -433,8 +443,8 @@ export function SystemStatusHero(p: {
     >
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          <Activity size={15} className="shrink-0 text-muted-foreground" aria-hidden="true" />
-          <h2 className="text-body font-semibold text-foreground">{t("系统状态", "System Status")}</h2>
+          <Activity size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
+          <h2 className="text-title font-semibold tracking-tight text-foreground">{t("系统状态", "System Status")}</h2>
           <span
             data-testid="system-tone"
             className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
@@ -490,7 +500,7 @@ export function SystemStatusHero(p: {
       {opsHandling.length > 0 && (
         <div className="mt-2">
           {opsToggle(
-            status.reasons.length > 0
+            expandedReasons.length > 0
               ? t(`另有 ${opsHandling.length} 项运维自愈中`, `${opsHandling.length} more auto-handling`)
               : t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`),
           )}

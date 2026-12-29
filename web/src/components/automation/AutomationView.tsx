@@ -105,7 +105,7 @@ export function AutomationView(p: {
   return (
     <PageShell
       repeatsNav
-      title={<h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">{t("自动化", "Automation")}</h1>}
+      title={<h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">{t("自动化", "Automation")}</h1>}
       bodyClassName="p-4 sm:p-5"
       actions={
         <>

@@ -353,6 +353,28 @@ test("InboxView renders calm empty state on inbox zero and error banner on failu
   hasAll(renderAt("zh", AttentionEntryBanner, { items: [alertItemFixture()], actCount: 1, supervisor: supIdle, onOpenInbox: noop }), [
     'data-testid="home-attention-banner"', "1 项待你处理", "去待处理中心",
   ]);
+  const supAsking = {
+    ...supIdle,
+    state: { kind: "needs_human", session_id: "session_worker_w1_7", question: "是否继续发布？" },
+  };
+  hasAll(renderAt("zh", AttentionEntryBanner, { items: [alertItemFixture()], actCount: 1, supervisor: supAsking, onOpenInbox: noop }), [
+    "是否继续发布？", "去回复",
+  ]);
+  hasAll(renderAt("en", AttentionEntryBanner, { items: [alertItemFixture()], actCount: 1, supervisor: supAsking, onOpenInbox: noop }), [
+    "是否继续发布？", "Reply",
+  ]);
+  const home = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
+  const statusWithHuman = {
+    ...home.system_status,
+    tone: "attention",
+    reasons: [{ kind: "human_action_needed", count: 1 }],
+    ops_handling: [],
+  };
+  const deduped = renderAt("zh", SystemStatusHero, { ...home, bannerShown: true, status: statusWithHuman, alwaysOn: home.always_on, onShowAgents: noop, onShowMissions: noop });
+  lacksAll(deduped, ['data-testid="system-reasons"', "1 项待你处理"]);
+  hasAll(renderAt("zh", SystemStatusHero, { ...home, bannerShown: false, status: statusWithHuman, alwaysOn: home.always_on, onShowAgents: noop, onShowMissions: noop }), [
+    'data-testid="system-reasons"', "1 项待你处理",
+  ]);
   hasAll(renderAt("zh", InboxView, { items: [], actCount: 0, error: null, onOpenAgent: noop }), ["所有待处理事项已清空"]);
   const errProps = { items: [], actCount: 0, error: "smoke-boom", onOpenAgent: noop };
   const errorEn = renderAt("en", InboxView, errProps);

@@ -867,7 +867,7 @@ export function InboxView(p: InboxViewProps) {
       hideHeader
       title={
         <div className="flex min-w-0 items-center gap-2">
-          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
+          <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
             {t("待处理中心", "Action Inbox")}
           </h1>
         </div>
