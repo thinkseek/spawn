@@ -1,0 +1,35 @@
+# Spec 23: Serve transport deadlines, IPC RBAC and caps, gateway body progress, and raw-session/terminal-bridge bounds
+# Anchors PR #1192 (Audit 44): Passthrough upgrade deadline retention, upgrade body
+# Content-Length refusal, central IPC viewer RBAC and connection/line caps, bounded
+# gateway body progress and lease ordering, and raw-session/terminal-bridge hardening.
+
+node serve-transport-ipc-rbac-gateway-bounds
+  must_hold: The request_read_deadline stays armed across ClientFraming::Passthrough until upgrade_grant clears it, Passthrough keeps awaiting_request_bytes true, and read_body rejects upgrade-framed requests without a declared Content-Length with HTTP 400 before reading any body
+  must_hold: IPC dispatch enforces viewer versus owner RBAC centrally in dispatch_buffered so read-only viewers get 403 READONLY_MUTATION_ERROR on every non-GET or HEAD /api/ mutation except /api/auth/logout, while GET and HEAD remain allowed and owner principals can mutate
+  must_hold: IPC admission caps concurrent connections at MAX_IPC_CONNECTIONS 128 with RAII ConnectionLease release and bounds read_crlf_line reads to max_len plus one byte
+  must_hold: Gateway TimedStream enforces a body progress deadline of body_base plus received_bytes divided by body_min_rate, arms a fixed head deadline for meta-line prefixes then rearms progress for the rest, and CAS batch lease authorization runs before batch decoding
+  must_hold: Raw-session ingest refuses requests lacking an archive key id or storage backend before parsing, scopes object keys, and deletes newly written blobs after ledger refusal, while the terminal bridge drains back-to-back admin frames without cap trips and keeps listener_alive non-blocking through Starting and Running states
+  must_not: Clear the request read deadline on entering Passthrough, wait indefinitely on an upgrade-framed body without Content-Length, or accept an undeclared upgrade body length
+  must_not: Let a read-only viewer POST any /api/ mutation, bypass the central RBAC gate through agent or guardian routes, or block read-only GET and HEAD requests
+  must_not: Admit unbounded IPC connections, leak connection slots, or let read_crlf_line buffer an unbounded line
+  must_not: Hold a gateway worker indefinitely for a declared-length slowloris body or partial meta line, use the declared body deadline for the meta-line prefix, or decode a CAS batch before lease authorization
+  must_not: Write raw-session blobs without a key or backend, keep a newly written blob after ledger refusal, trip the admin rx cap on back-to-back max input frames, or block listener_alive during slow listener startup
+  positive p_passthrough_read_deadline oracle=test:serve_transport_passthrough_read_deadline_contract: Passthrough keeps the request read deadline armed until upgrade_grant clears it
+  positive p_upgrade_body_length oracle=test:serve_upgrade_framed_body_requires_content_length_contract: Upgrade-framed requests without Content-Length are refused with 400 before any body wait
+  positive p_ipc_rbac oracle=test:serve_ipc_rbac_contract: Viewer tokens are refused 403 on all non-logout API mutations while GET and HEAD and owner mutations stay allowed
+  positive p_ipc_caps oracle=test:serve_ipc_connection_and_crlf_caps_contract: IPC connections cap at 128 with RAII leases and CRLF line reads are bounded to max_len plus one
+  positive p_gateway_body_progress oracle=test:gateway_body_progress_and_cas_lease_order_contract: Gateway body progress deadlines and meta-line head deadlines are bounded and CAS lease authorization precedes batch decoding
+  positive p_raw_session_hardening oracle=test:gateway_raw_session_hardening_contract: Raw-session ingest requires key and backend before parsing and cleans newly written blobs on ledger refusal
+  positive p_terminal_bridge_hardening oracle=test:terminal_bridge_framing_and_listener_state_contract: Terminal bridge drains back-to-back admin frames and reports listener_alive without blocking during startup
+  positive p_unit_transport_deadline oracle=test:upgrade_passthrough_keeps_request_read_deadline_until_grant: Unit test pins Passthrough request read deadline retention until upgrade grant
+  positive p_unit_ipc_viewer oracle=test:ipc_viewer_role_cannot_post_api_mutations: Unit test pins viewer 403 on API mutations while GET and logout keep their existing responses
+  positive p_unit_gateway_slowloris oracle=test:pre_auth_body_progress_deadline_rejects_declared_length_slowloris: Unit test pins prompt rejection of declared-length slowloris bodies
+  positive p_unit_raw_session oracle=test:raw_session_refused_without_recipient_key_or_backend_and_cleans_blob_on_ledger_refusal: Unit test pins raw-session key/backend refusal and blob cleanup on ledger refusal
+  positive p_unit_bridge_listener oracle=test:listener_alive_does_not_block_during_slow_listener_startup: Unit test pins non-blocking listener_alive during slow listener startup
+  positive p_behavioral_oracle oracle=test:phase8_intent_spec_net_contract_oracle: Source and behavior contracts keep all Audit 44 serve, IPC, gateway, raw-session, and terminal-bridge bounds
+  counterexample c_passthrough_deadline_cleared oracle=test:serve_transport_passthrough_deadline_refusal_contract: Passthrough must never clear the request read deadline before grant or wait forever on an undeclared upgrade body
+  counterexample c_ipc_viewer_mutation oracle=test:serve_ipc_viewer_mutation_refusal_contract: Viewer mutations across generic, agent, and guardian routes must never bypass 403 except logout
+  counterexample c_ipc_connection_line_leak oracle=test:serve_ipc_connection_and_crlf_caps_contract: IPC connections beyond 128 or CRLF lines past max_len must never be accepted or buffered
+  counterexample c_gateway_slowloris_batch_order oracle=test:gateway_slow_body_and_lease_order_refusal_contract: Slowloris bodies, partial meta lines, and unauthenticated CAS batches must never consume a worker or decode before lease authorization
+  counterexample c_raw_session_blob_leak oracle=test:gateway_raw_session_refusal_contract: Raw-session requests without key or backend and ledger-refused writes must never leave blobs behind
+  counterexample c_bridge_stall oracle=test:terminal_bridge_framing_and_listener_state_contract: Back-to-back admin frames must never trip the cap and listener_alive must never block on slow startup

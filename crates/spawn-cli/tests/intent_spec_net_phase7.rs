@@ -2,7 +2,7 @@
 //! web-security-and-pty-bounds, cli-credential-and-verify-isolation, and
 //! core-toml-producer-model-glob-and-lock-order.
 //!
-//! Verifies all 22 workspace `.intent` specifications through the real
+//! Verifies all 25 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 22] = [
+const ALL_SPECS: [(&str, &str); 25] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -112,6 +112,20 @@ const ALL_SPECS: [(&str, &str); 22] = [
     (
         "spec/intent/core-toml-producer-model-glob-and-lock-order.intent",
         include_str!("../../../spec/intent/core-toml-producer-model-glob-and-lock-order.intent"),
+    ),
+    (
+        "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent",
+        include_str!("../../../spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent"),
+    ),
+    (
+        "spec/intent/drift-unpause-producer-model-protected-boundaries.intent",
+        include_str!(
+            "../../../spec/intent/drift-unpause-producer-model-protected-boundaries.intent"
+        ),
+    ),
+    (
+        "spec/intent/ops-deploy-secret-scrub-relay-checkers.intent",
+        include_str!("../../../spec/intent/ops-deploy-secret-scrub-relay-checkers.intent"),
     ),
 ];
 
@@ -549,7 +563,7 @@ fn phase7_all_22_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 22);
+    assert_eq!(ALL_SPECS.len(), 25);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
@@ -873,6 +887,8 @@ fn assert_web_auth_contract(root: &Path) {
         rel,
         &[
             "export const AUTH_SESSION_RETRY_MAX = 5;",
+            "export const AUTH_SESSION_TIMEOUT_MS = 10_000;",
+            "export const AUTH_SESSION_SLOW_RETRY_MS = 30_000;",
             "export function isTransientAuthSessionError(status: number, code?: string): boolean { return code === \"invalid_payload\" || status === 0 || status === 408 || status === 425 || status === 429 || status >= 500; }",
             "export function authSessionRetryDelayMs(retry: number): number | null { return Number.isInteger(retry) && retry >= 0 && retry < AUTH_SESSION_RETRY_MAX ? Math.min(8_000, 500 * 2 ** retry) : null; }",
         ],
@@ -902,6 +918,10 @@ fn assert_web_auth_contract(root: &Path) {
             "[401, undefined]",
             "[403, \"forbidden\"]",
             "invalid_payload",
+            "auth refresh isolates background updates and auto-bind uses a single epoch",
+            "AUTH_SESSION_TIMEOUT_MS > 0 && AUTH_SESSION_SLOW_RETRY_MS > 0",
+            "advanceEpoch: false",
+            "authSessionError",
         ],
     );
 
@@ -912,13 +932,32 @@ fn assert_web_auth_contract(root: &Path) {
         rel,
         &[
             "const [authSessionPending, setAuthSessionPending] = useState(true);",
+            "const [authSessionError, setAuthSessionError] = useState<string | null>(null);",
             "setAuthSessionPending(true);",
-            "const delay = status !== 401 && isTransientAuthSessionError(status, code) ? authSessionRetryDelayMs(retries) : null;",
+            "const scheduleSlowRetry = () => {",
+            "}, AUTH_SESSION_SLOW_RETRY_MS);",
+            "const transient = status !== 401 && isTransientAuthSessionError(status, code);",
+            "const delay = transient ? authSessionRetryDelayMs(retries) : null;",
+            "if (delay === null) { settledRef.current = true; setAuthSessionPending(false);",
+            "setAuthSessionError(message);",
+            "if (!verifiedRef.current) setAuthSessionState(null);",
+            "scheduleSlowRetry();",
+            "setAuthSessionError(null);",
+            "const timeout = window.setTimeout(abortAttempt, AUTH_SESSION_TIMEOUT_MS);",
             "retryTimer = window.setTimeout(() => { retryTimer = null; if (!stale()) void run(); }, delay);",
             "if (retryTimer !== null) window.clearTimeout(retryTimer);",
             "window.addEventListener(\"online\", onOnline);",
             "document.addEventListener(\"visibilitychange\", onVisible);",
+            "refreshBackground",
             "data-terminal-auth-pending",
+            "data-auth-session-degraded",
+        ],
+    );
+    assert_absent(
+        &app,
+        rel,
+        &[
+            "const delay = status !== 401 && isTransientAuthSessionError(status, code) ? authSessionRetryDelayMs(retries) : null;",
         ],
     );
 }
