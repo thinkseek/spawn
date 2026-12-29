@@ -2,7 +2,7 @@
 //! web-security-and-pty-bounds, cli-credential-and-verify-isolation, and
 //! core-toml-producer-model-glob-and-lock-order.
 //!
-//! Verifies all 34 workspace `.intent` specifications through the real
+//! Verifies all 37 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -25,7 +25,7 @@ struct SpecSource {
 }
 
 #[rustfmt::skip]
-const ALL_SPECS: [(&str, &str); 34] = [
+const ALL_SPECS: [(&str, &str); 37] = [
     ("spec/intent/delivery-conservation.intent", include_str!("../../../spec/intent/delivery-conservation.intent")),
     ("spec/intent/task-lifecycle.intent", include_str!("../../../spec/intent/task-lifecycle.intent")),
     ("spec/intent/quota-routing.intent", include_str!("../../../spec/intent/quota-routing.intent")),
@@ -60,6 +60,9 @@ const ALL_SPECS: [(&str, &str); 34] = [
     ("spec/intent/postgres-pgpass-lock-order-and-retry.intent", include_str!("../../../spec/intent/postgres-pgpass-lock-order-and-retry.intent")),
     ("spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent", include_str!("../../../spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent")),
     ("spec/intent/deploy-heredoc-git-config-and-push-hardening.intent", include_str!("../../../spec/intent/deploy-heredoc-git-config-and-push-hardening.intent")),
+    ("spec/intent/serve-web-device-auth-upgrade-deadline-and-resize-clamp.intent", include_str!("../../../spec/intent/serve-web-device-auth-upgrade-deadline-and-resize-clamp.intent")),
+    ("spec/intent/model-family-owner-automation-and-web-guard-invariants.intent", include_str!("../../../spec/intent/model-family-owner-automation-and-web-guard-invariants.intent")),
+    ("spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent", include_str!("../../../spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent")),
 ];
 
 const NEW_SPECS: [SpecSource; 3] = [
@@ -660,7 +663,7 @@ fn phase7_all_22_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 34);
+    assert_eq!(ALL_SPECS.len(), 37);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
