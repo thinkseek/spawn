@@ -3,7 +3,7 @@
 //! ipc-pool-write-probe-and-terminal-metadata-sanitization, and
 //! ttl-cache-singleflight-and-closed-adt-state-contracts.
 //!
-//! Verifies all 52 workspace `.intent` specifications through the real
+//! Verifies all 55 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test oracle, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -54,7 +54,7 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
-const ALL_SPECS: [&str; 52] = [
+const ALL_SPECS: [&str; 55] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -107,6 +107,9 @@ const ALL_SPECS: [&str; 52] = [
     "spec/intent/model-family-and-probe-segment-fail-closed-matching.intent",
     "spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent",
     "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent",
+    "spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent",
+    "spec/intent/feature-priority-fatality-heat-blast-scoring.intent",
+    "spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -412,7 +415,7 @@ fn phase17_all_52_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 52);
+    assert_eq!(ALL_SPECS.len(), 55);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

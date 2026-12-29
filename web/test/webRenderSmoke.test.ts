@@ -1305,3 +1305,21 @@ test("MissionCompletionCard, AgentsNowCard, RootIntentBar, and FeatureMindMap re
   });
   hasAll(mmHtml, ['data-mindmap-root="true"', 'data-single-truth="live"', 'data-single-truth="verified"', 'data-mindmap-focus-summary="true"', "1 out · 0 in"]);
 });
+
+test("T3 panel, fleet decisions and UI labels ignore Object.prototype keys", async () => {
+  const [{ serializeQuestionAnswers, localizeT3Mode, localizeT3Status }, { FleetDecisions }, { verdictLabel, taskStateLabel }] = await Promise.all([import("../src/components/agents/T3ThreadPanel.tsx"), import("../src/components/scorecard/FleetDecisions.tsx"), import("../src/components/ui.tsx")]);
+  for (const key of ["constructor", "toString", "__proto__", "valueOf"]) {
+    const question = { id: key, header: "Q", question: "Q", multi_select: false, options: [], allow_custom_answer: true };
+    assert.deepEqual(serializeQuestionAnswers([question] as never, {}, false), {}); const answers = serializeQuestionAnswers([question] as never, { [key]: { selected: [], customText: "yes" } }, false);
+    assert.equal(Object.hasOwn(answers, key) && answers[key] === "yes", true);
+    assert.equal(localizeT3Mode(key, "en") === key && localizeT3Status(key, "zh") === key && verdictLabel(key, "en") === key && taskStateLabel(key, "zh") === key, true);
+    const decisions = {
+      judgements: { window: key, total: 0, rules: 0, jev: 0, other: 0, jevShare: null, unavailable: 0, disagreed: 0, jevP50Ms: null },
+      ladder: { window: key, counts: { rules: 0, model: 0, dispatcher: 0, supervisor: 0, human: 0, liveness: 0 }, extra: [], total: 0, humanPerAgentHour: 0, agentHours: 1, failuresPerHour: 0 },
+      interventionsByKind: JSON.parse(`{"${key}":1}`),
+      idleHoursByMission: [{ mission: 1, text: "M", hours: 2, idleHours: 1, pausedHours: 0, idle: false, ownerWork: false }],
+    };
+    const html = renderAt("zh", FleetDecisions, { decisions, mission: null });
+    hasAll(html, [key]); assert.equal(html.includes("function"), false);
+  }
+});

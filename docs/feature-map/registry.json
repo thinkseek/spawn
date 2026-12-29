@@ -3714,6 +3714,8 @@
         "crates/spawn-cli/src/nodes/power.rs",
         "crates/spawn-cli/src/nodes/rollout.rs",
         "crates/spawn-cli/src/serve.rs",
+        "crates/spawn-cli/src/serve/agent_lease.rs",
+        "crates/spawn-cli/src/serve/agent_lease_tests.rs",
         "crates/spawn-cli/src/serve/agent_queue.rs",
         "crates/spawn-cli/src/serve/agent_status.rs",
         "crates/spawn-cli/src/serve/answers.rs",
@@ -5737,7 +5739,11 @@
         "crates/spawn-cli/tests/intent_spec_net_phase17.rs",
         "spec/intent/model-family-and-probe-segment-fail-closed-matching.intent",
         "spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent",
-        "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent"
+        "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent",
+        "crates/spawn-cli/tests/intent_spec_net_phase18.rs",
+        "spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent",
+        "spec/intent/feature-priority-fatality-heat-blast-scoring.intent",
+        "spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent"
       ],
       "relations": [
         {

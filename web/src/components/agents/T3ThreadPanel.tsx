@@ -66,17 +66,17 @@ export function serializeQuestionAnswers(
 ): Record<string, T3RespondAnswerValue> {
   const out: Record<string, T3RespondAnswerValue> = {};
   for (const q of questions) {
-    const draft = drafts[q.id];
+    const draft = Object.hasOwn(drafts, q.id) ? drafts[q.id] : undefined;
     if (!draft) continue;
     if (q.multi_select) {
       const trimmedCustom = draft.customText.trim();
       const items = trimmedCustom ? [...draft.selected, trimmedCustom] : [...draft.selected];
       if (items.length === 0) continue;
-      out[q.id] = supportsMultiSelectAnswers ? items : items.join("\n");
+      Object.defineProperty(out, q.id, { value: supportsMultiSelectAnswers ? items : items.join("\n"), enumerable: true, configurable: true, writable: true });
     } else {
       const value = draft.customText.trim() || draft.selected[0] || "";
       if (!value) continue;
-      out[q.id] = value;
+      Object.defineProperty(out, q.id, { value, enumerable: true, configurable: true, writable: true });
     }
   }
   return out;
@@ -86,7 +86,7 @@ const WORK_ICONS: Record<string, typeof Terminal> = {
   command_execution: Terminal, file_change: FileDiff, file_search: Search,
   web_search: Globe, reasoning: Sparkles, subagent: Bot, error: AlertTriangle,
 };
-const workIcon = (type: string) => WORK_ICONS[type] ?? Wrench;
+const workIcon = (type: string) => (Object.hasOwn(WORK_ICONS, type) ? WORK_ICONS[type] : Wrench);
 const workSummary = (item: T3WorkItem) => item.title || item.command || item.file_path || item.tool_name || item.type;
 const parseIsoMs = (iso?: string): number | null => {
   const ms = iso ? Date.parse(iso) : NaN;
@@ -122,7 +122,7 @@ const SYSTEM_KIND_LABELS: Record<T3MessageKind, [string, string]> = {
   scheduled: ["定时触发", "Scheduled"], system_trigger: ["系统事件", "System event"],
 };
 const mapLabel = (table: Record<string, [string, string]>, v: string | undefined, locale: Locale): string | null =>
-  v ? (table[v.toLowerCase()] ? tr(locale, table[v.toLowerCase()][0], table[v.toLowerCase()][1]) : v) : null;
+  v ? (Object.hasOwn(table, v.toLowerCase()) ? tr(locale, table[v.toLowerCase()][0], table[v.toLowerCase()][1]) : v) : null;
 export const localizeT3Mode = (mode: string | undefined, locale: Locale) => mapLabel(T3_MODE_LABELS, mode, locale);
 export const localizeT3Status = (status: string | undefined, locale: Locale) => mapLabel(T3_STATUS_LABELS, status, locale);
 const normalizeMatchText = (s: string): string => s.replace(/\s+/g, " ").trim();
@@ -322,7 +322,7 @@ function PlanCard({ plan, locale }: { plan: T3Plan; locale: Locale }) {
         <span className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground">{plan.title || tr(locale, "执行计划", "Proposed Plan")}</span>
         {plan.status && (
           <Badge tone="info" size="sm">
-            {PLAN_STATUS_LABELS[plan.status] ? tr(locale, PLAN_STATUS_LABELS[plan.status][0], PLAN_STATUS_LABELS[plan.status][1]) : plan.status}
+            {Object.hasOwn(PLAN_STATUS_LABELS, plan.status) ? tr(locale, PLAN_STATUS_LABELS[plan.status][0], PLAN_STATUS_LABELS[plan.status][1]) : plan.status}
           </Badge>
         )}
       </div>
@@ -360,7 +360,7 @@ function TurnDiffSummary({ diff, locale }: { diff: T3TurnDiff; locale: Locale })
 
 function SystemEventRow({ message, locale }: { message: T3ProjectionMessage; locale: Locale }) {
   const [open, setOpen] = useState(false);
-  const labelPair = message.kind ? SYSTEM_KIND_LABELS[message.kind] : SYSTEM_KIND_LABELS.system_trigger;
+  const labelPair = message.kind && Object.hasOwn(SYSTEM_KIND_LABELS, message.kind) ? SYSTEM_KIND_LABELS[message.kind] : SYSTEM_KIND_LABELS.system_trigger;
   const firstLine = formatSystemSummary(message, locale);
   const rawBody = message.text.trim();
   const hasMore = rawBody.length > 0 && (rawBody !== (message.title || "").trim() || rawBody.includes("\n")) && rawBody !== firstLine;
@@ -641,7 +641,7 @@ function PendingRequestCard({ req, locale, onRespond, supportsMultiSelectAnswers
             <QuestionBlock
               key={q.id}
               question={q}
-              draft={drafts[q.id] ?? EMPTY_QUESTION_DRAFT}
+              draft={Object.hasOwn(drafts, q.id) ? drafts[q.id] : EMPTY_QUESTION_DRAFT}
               onChange={(next) => setDrafts((prev) => ({ ...prev, [q.id]: next }))}
               locale={locale}
             />

@@ -31,6 +31,7 @@ fn test_shared(server: &BoundServer) -> Shared {
         local_open: false,
         herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
         device_cache: Arc::new(super::device_auth::DeviceAuthCache::new()),
+        agent_leases: Arc::new(super::agent_lease::AgentLeaseStore::default()),
         test_devices: None,
         gateway_bridge: None,
         cookie_domain: None,

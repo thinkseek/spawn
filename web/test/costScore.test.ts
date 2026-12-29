@@ -6,6 +6,7 @@ import * as G from "../src/grading.ts";
 import * as S from "../src/scorecardFormat.ts";
 import * as SC from "../src/scorecard.ts";
 import * as C from "../src/cost.ts";
+import * as FD from "../src/fleetDecisions.ts";
 import * as M from "../src/master.ts";
 
 test("scorecard decimal/cost/title formatting", () => {
@@ -129,8 +130,11 @@ test("grading vocab/normalizers/money/tier grouping", () => {
       classifier_status: { mode: "auto", effective_method: "llm-two-axis", configured_endpoints: 2, cooling_endpoints: 1, primary_model: "model_api/test" },
       loss_attribution: {
         router_misclassification: 3, router_misclassification_24h: 0,
+        router_misclassification_tasks: 3, router_misclassification_tasks_24h: 0,
         model_capability_or_speed: 1, model_capability_or_speed_24h: 0,
+        model_capability_or_speed_tasks: 1, model_capability_or_speed_tasks_24h: 0,
         harness_compat: 0, harness_compat_24h: 0,
+        harness_compat_tasks: 0, harness_compat_tasks_24h: 0,
         system_friction: 2,
         system_friction_tasks: 1, system_friction_24h: 0, system_friction_tasks_24h: 0, window_since_ms: 1797652853305,
         primary_bottleneck: "router_misclassification",
@@ -229,4 +233,14 @@ test("node usage status labels and 4-tier billing split summary", () => {
   assert.equal(rows[1]?.amount, "$12.50");
   assert.equal(rows[2]?.amount, "$0.00");
   assert.equal(rows[3]?.amount, "$5.00");
+});
+
+test("cost, scorecard and fleet decisions ignore Object.prototype keys", () => {
+  for (const key of ["constructor", "toString", "__proto__", "valueOf"]) {
+    const folded = C.fold([0, 2], key, 1, "zh"); assert.ok(folded && folded.text.includes(key) && !folded.text.includes("function"));
+    assert.equal(FD.windowWords(key), key); assert.equal(SC.partLabel(key, "zh"), key.replace(/_/g, " "));
+    assert.equal(C.reconciliationView({ reconciliation: { summary: { status: key, unreconciled_reasons: [] }, executions: [], documents: [], total: 0 } } as never, "zh")?.status_label, "未对账");
+  }
+  const decisions = FD.decisionsFromApi({ interventions: { by_kind: JSON.parse('{"__proto__":1,"constructor":2}') } });
+  assert.equal(decisions.interventionsByKind?.__proto__, 1); assert.equal(decisions.interventionsByKind?.constructor, 2);
 });

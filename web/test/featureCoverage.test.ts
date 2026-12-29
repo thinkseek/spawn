@@ -84,6 +84,14 @@ test("file/feature association indexes", () => {
   assert.deepEqual(fileAssociatedFeatures(report, "nope.ts"), []);
 });
 
+test("coverage indexes ignore Object.prototype keys", () => {
+  const report = { bidirectional_index: { file_to_features: { "a.ts": ["cap-a"] }, feature_to_files: { "cap-a": ["a.ts"] } }, counts: { covered: 1, unassociated_wild: 0, in_scope: 1, explicit_exclusions: 1, total_seen: 2, stale_references: 0 }, unassociated_files: [], stale_references: [], excluded_files: [{ path: "constructor" }] } as never;
+  for (const key of ["constructor", "toString", "__proto__", "valueOf"]) {
+    assert.deepEqual(fileAssociatedFeatures(report, key), []); assert.deepEqual(featureAssociatedFiles(report, key), []);
+  }
+  assert.equal(accountingIdentitiesHold(report), true);
+});
+
 test("truth/purity filters and code labels are total", () => {
   const truth = parseFeatureTruthResponse(fixture.truth_response);
   assert.ok(Array.isArray(filterTruthFindings(truth.findings ?? [], "enforced")));

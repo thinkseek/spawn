@@ -47,6 +47,16 @@ test("timeline empty-state guards, filters and labels", () => {
   assert.equal(TL.LANE_DAY_MS, 86_400_000);
 });
 
+test("timeline, automation and causal lookups ignore Object.prototype keys", async () => {
+  const [AUTO, CT] = await Promise.all([import("../src/automations.ts"), import("../src/causalTrace.ts")]);
+  for (const key of ["constructor", "toString", "__proto__", "valueOf"]) {
+    assert.equal(TL.verdictColor(key), "var(--muted-foreground)"); assert.equal(CT.verdictTone(key), "muted");
+    const staged = TL.taskBar({ id: 1, state: "running", created_at_ms: 0, updated_at_ms: 2, revisions: 0, stages: [{ stage: key, at_ms: 1, verdict: null }], review_note: null, last_gate: null } as never, { gate: { kind: "open" } as never, accept: "gate", halted: false } as never); assert.equal(staged?.outcome, "open");
+    const legacy = TL.taskBar({ id: 2, state: key, created_at_ms: 0, updated_at_ms: 5, revisions: 0, stages: [], review_note: null, last_gate: null } as never, { gate: null, accept: "gate", halted: false } as never); assert.equal(legacy?.segments[0].phase, "working");
+    const trigger = AUTO.describeTrigger({ kind: "schedule", cron: "* * * * *", timezone: "UTC", misfire: { kind: key } } as never, "zh"); assert.ok(trigger.includes(key) && !trigger.includes("function"));
+  }
+});
+
 test("task activity liveness words", () => {
   assert.equal(ACT.QUIET_MS, 600_000);
   assert.equal(ACT.spanWords(60_000), "1m");

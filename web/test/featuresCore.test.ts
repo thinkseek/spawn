@@ -65,6 +65,7 @@ test("pure text helpers and source classification", () => {
   assert.equal(F.isExternal({ native: false, url: "https://x" } as never), true);
   assert.equal(F.isExternal({ native: true, url: null } as never), false);
   assert.ok(F.sourceLabel({ ref: "docs/a.md", native: true, url: null } as never).includes("docs/a.md"));
+  for (const key of ["constructor", "toString", "__proto__", "valueOf"]) assert.equal(F.sourceLabel({ kind: key, ref: `${key}:x`, native: true, url: null } as never), `${key} x`);
   assert.equal(F.objectiveName(3, 5), "3/005");
   assert.equal(F.objectiveName(3, null), "objective ?");
   assert.match(F.gapText({ kind: "unverified", objectives: [1, 2], detail: null } as never, 4, "en"), /4\/001/);

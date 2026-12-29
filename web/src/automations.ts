@@ -250,7 +250,7 @@ const MISFIRE_POLICY_ZH: Record<string, string> = {
   allow: "并行允许",
 };
 const misfirePolicyText = (kind: string, zh: boolean): string =>
-  zh ? (MISFIRE_POLICY_ZH[kind] ?? kind) : kind;
+  zh ? (Object.hasOwn(MISFIRE_POLICY_ZH, kind) ? MISFIRE_POLICY_ZH[kind] : kind) : kind;
 
 export function describeTrigger(spec: TriggerSpec, locale: "zh" | "en" = "en"): string {
   const zh = locale === "zh";

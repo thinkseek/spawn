@@ -25,7 +25,7 @@ export const trKey = <K extends string>(
   locale: Locale,
   table: Record<K, readonly [string, string]>,
   key: K,
-): string => tr(locale, table[key][0], table[key][1]);
+): string => (Object.hasOwn(table, key) ? tr(locale, table[key][0], table[key][1]) : key);
 
 export function getLocale(): Locale {
   return (currentLocale ??= normalizeLocale(readStoredText(browserStorage(), LOCALE_KEY), DEFAULT_LOCALE));
@@ -93,6 +93,6 @@ const NAV_LABELS: Record<string, readonly [string, string]> = {
 };
 
 export function navLabel(id: string, locale: Locale): string {
-  const entry = NAV_LABELS[id];
+  const entry = Object.hasOwn(NAV_LABELS, id) ? NAV_LABELS[id] : undefined;
   return entry ? tr(locale, entry[0], entry[1]) : id;
 }

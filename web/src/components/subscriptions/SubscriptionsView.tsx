@@ -537,7 +537,7 @@ export function SubscriptionsView() {
                   data-testid="subscriptions-ops-details"
                   className="group rounded-card border border-surface-border bg-surface"
                 >
-                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-caption font-medium text-foreground select-none hover:bg-surface-hover">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-caption font-medium text-foreground select-none hover:bg-surface-hover pointer-coarse:min-h-11">
                     <span className="flex items-center gap-2">
                       <ChevronDown size={14} className="text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
                       {t("运维明细（Keep 拓扑 · 原始节点探针 · 额度池 · 预算账本 · 预设）", "Operational diagnostics (Keep topology · raw node probes · pools · budgets · presets)")}
@@ -862,7 +862,7 @@ export function SubscriptionsView() {
                   <a
                     href="#/grading"
                     className={cx(
-                      "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                      "inline-flex min-h-7 items-center gap-1 rounded-chip px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2.5",
                       FOCUS_RING,
                     )}
                   >

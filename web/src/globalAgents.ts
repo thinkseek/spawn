@@ -7,7 +7,8 @@ import {
   subscribeAuthSync,
 } from "./api.ts";
 import { fetchAgentsWithFetch } from "./agent-runtime/http.ts";
-import { parseAgentsListResponse } from "./agent-runtime/validators.ts";
+import { parseAgentsListResponse, parseControlLease, type AgentControlLease } from "./agent-runtime/validators.ts";
+export type { AgentControlLease };
 import type {
   AgentEtagEntry,
   AgentFetch,
@@ -371,57 +372,52 @@ interface AgentActionResponse {
   outcome?: string;
 }
 
-async function postAgentAction(
-  address: string,
+async function postAgentJson(
+  url: string,
   payload: Record<string, unknown>,
   signal?: AbortSignal,
-): Promise<AgentResult<AgentActionResponse>> {
-  const trimmed = address.trim();
-  if (!trimmed) {
-    return { ok: false, error: { kind: "bad_request", message: "empty terminal address" } };
-  }
+): Promise<AgentResult<unknown>> {
   const { isCurrent, onUnauthorized } = epochGuards(getAuthEpoch(), signal);
   if (!isCurrent()) throw abortError();
-  const headers = { ...apiHeaders(), "Content-Type": "application/json" };
   let res: Awaited<ReturnType<typeof browserFetch>>;
   try {
-    res = await browserFetch(`/api/agents/${encodeURIComponent(trimmed)}/action`, {
+    res = await browserFetch(url, {
       method: "POST",
-      headers,
+      headers: { ...apiHeaders(), "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       signal,
     });
   } catch (cause) {
     if (isAbortError(cause)) throw cause;
-    return {
-      ok: false,
-      error: { kind: "network", message: cause instanceof Error ? cause.message : String(cause) },
-    };
+    return { ok: false, error: { kind: "network", message: cause instanceof Error ? cause.message : String(cause) } };
   }
   if (!isCurrent()) throw abortError();
-  let body: unknown = null;
-  try {
-    body = await res.json();
-  } catch {
-    body = null;
-  }
-  const errMsg =
-    body && typeof body === "object" && typeof (body as { error?: unknown }).error === "string"
-      ? String((body as { error: string }).error)
-      : `HTTP ${res.status}`;
+  const body = await res.json().catch(() => null);
+  const errMsg = body && typeof body === "object" && typeof (body as { error?: unknown }).error === "string"
+    ? String((body as { error: string }).error)
+    : `HTTP ${res.status}`;
   if (!res.ok) {
-    if (res.status === 401) {
-      onUnauthorized();
-      return { ok: false, error: { kind: "unauthorized", message: errMsg } };
-    }
+    if (res.status === 401) { onUnauthorized(); return { ok: false, error: { kind: "unauthorized", message: errMsg } }; }
     if (res.status === 403) return { ok: false, error: { kind: "forbidden_readonly", message: errMsg } };
     if (res.status === 400) return { ok: false, error: { kind: "bad_request", message: errMsg } };
     if (res.status === 404) return { ok: false, error: { kind: "not_found", message: errMsg } };
     if (res.status === 409) return { ok: false, error: { kind: "state_conflict", message: errMsg } };
     return { ok: false, error: { kind: "unavailable", message: errMsg } };
   }
-  const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
   warmAgentsFreshUntilMs = 0;
+  return { ok: true, data: body };
+}
+
+async function postAgentAction(
+  address: string,
+  payload: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<AgentResult<AgentActionResponse>> {
+  const trimmed = address.trim();
+  if (!trimmed) return { ok: false, error: { kind: "bad_request", message: "empty terminal address" } };
+  const res = await postAgentJson(`/api/agents/${encodeURIComponent(trimmed)}/action`, payload, signal);
+  if (!res.ok) return res;
+  const rec = res.data && typeof res.data === "object" ? (res.data as Record<string, unknown>) : {};
   return {
     ok: true,
     data: {
@@ -465,4 +461,18 @@ export function postAgentRespondRequest(
   if (req.feedback) payload.feedback = req.feedback;
   if (req.answers && Object.keys(req.answers).length > 0) payload.answers = req.answers;
   return postAgentAction(address, payload, signal);
+}
+
+export async function postAgentLease(
+  address: string,
+  action: "acquire" | "renew" | "release" | "takeover" | "heartbeat",
+  reason?: string,
+  signal?: AbortSignal,
+): Promise<AgentResult<AgentControlLease>> {
+  const trimmed = address.trim();
+  if (!trimmed) return { ok: false, error: { kind: "bad_request", message: "empty terminal address" } };
+  const res = await postAgentJson(`/api/agents/${encodeURIComponent(trimmed)}/lease`, reason ? { action, reason } : { action }, signal);
+  if (!res.ok) return res;
+  const parsed = parseControlLease(res.data);
+  return parsed ? { ok: true, data: parsed } : { ok: false, error: { kind: "unavailable", message: "invalid lease payload" } };
 }

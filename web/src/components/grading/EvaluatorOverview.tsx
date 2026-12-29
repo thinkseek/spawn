@@ -394,15 +394,19 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                       <span className="text-micro text-faint-foreground">{d.category}</span>
                     </div>
                     <p className="text-caption text-foreground/90">{d.finding}</p>
-                    <p className="min-w-0 break-words text-micro text-muted-foreground">
-                      {d.recommended_action ? `${t("建议动作：", "Action: ")}${d.recommended_action} · ` : ""}
-                      <code className="font-mono break-words text-foreground/85 select-all">{d.rsi_command}</code>
-                    </p>
+                    {d.recommended_action && (
+                      <p className="min-w-0 break-words text-micro text-muted-foreground">
+                        {`${t("建议动作：", "Action: ")}${d.recommended_action}`}
+                      </p>
+                    )}
+                    <code data-allow-x-scroll="true" className="block max-w-full overflow-x-auto whitespace-nowrap rounded bg-inset/60 px-1.5 py-0.5 font-mono text-micro text-foreground/85 select-all">
+                      {d.rsi_command}
+                    </code>
                   </div>
                   <button
                     type="button"
                     onClick={() => openMasterWithContext({ kind: "alert", id: d.id, severity: `${d.severity} · ${d.finding} -> ${d.rsi_command}` })}
-                    className={cx("inline-flex shrink-0 self-start items-center gap-1 rounded-md border border-surface-border bg-surface px-2.5 py-1.5 text-micro font-medium text-foreground hover:bg-surface-hover", FOCUS_RING)}
+                    className={cx("inline-flex shrink-0 self-start items-center gap-1 rounded-md border border-surface-border bg-surface px-2.5 py-1.5 text-micro font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-11", FOCUS_RING)}
                   >
                     <MessageSquareText size={12} />
                     <span>{t("交给主控 RSI 升级", "Send to Master RSI")}</span>

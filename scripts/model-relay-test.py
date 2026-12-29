@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -32,7 +33,7 @@ STOP_TEXT = 'if not ends_whole(tail):  # no "event: message_stop" line\nevent: m
 
 class Upstream:
     def __init__(self, name):
-        self.name, self.requests = name, []
+        self.name, self.requests, self.conns = name, [], 0
         self.release, self.finished = threading.Event(), threading.Event()
         self.cuts, self.plan = [], []
         self.failures, self.failure_status, self.failure_delay = 0, 500, 0
@@ -41,6 +42,10 @@ class Upstream:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                up.conns += 1
+                super().setup()
 
             def _rec(self):
                 n = int(self.headers.get("Content-Length") or 0)
@@ -74,6 +79,14 @@ class Upstream:
                     self._json(401, {"type": "error", "error": {"type": "authentication_error"}})
                 elif req.get("fail_on") == up.name:
                     self._json(req.get("fail_status", 503), {"type": "error", "error": {"type": "no_account"}})
+                elif req.get("partial_body"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"short")
+                    self.wfile.flush()
+                    self.close_connection = True
                 elif req.get("hang_up"):
                     self.close_connection = True
                 elif req.get("stream") and up.plan:
@@ -304,8 +317,8 @@ class RelayTest(unittest.TestCase):
             self.deepseek.cuts = [cut]
             with self.relay_log() as log:
                 c, r = self.stream(); ev = r.read(); c.close()
+                line = self.logged(log, "-> deepseek")
                 if cut == "rst":
-                    line = self.logged(log, "-> deepseek")
                     self.assertIn("CUT deepseek cut: ConnectionResetError", line)
                     self.assertNotIn("client gone", line)
             self.assertEqual(r.status, 200)
@@ -480,6 +493,220 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(st, 404)
         self.assertEqual(len(self.gateway.requests), 1)
         self.assertEqual(backup.requests, [])
+
+    def test_keepalive_reuse_discard_on_error_and_pool_bounds(self):
+        # 5 sequential POSTs reuse 1 persistent HTTP keep-alive connection.
+        self.gateway.conns = 0
+        for i in range(5):
+            st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "n": i})
+            self.assertEqual(st, 200)
+        self.assertEqual(self.gateway.conns, 1)
+
+        # Partial Content-Length body discards the socket instead of reusing it.
+        c = self.connect()
+        try:
+            c.request(
+                "POST", "/v1/messages",
+                body=json.dumps({"model": "claude-opus-5-5", "partial_body": True}).encode(),
+                headers={"Content-Type": "application/json", "Authorization": CLIENT_TOKEN},
+            )
+            r = c.getresponse()
+            with self.assertRaises(http.client.IncompleteRead):
+                r.read()
+        finally:
+            c.close()
+        before_next = self.gateway.conns
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"})
+        self.assertEqual(st, 200)
+        self.assertGreater(self.gateway.conns, before_next)
+
+        # Stream cut without message_stop discards the socket immediately.
+        self.deepseek.conns = 0
+        self.deepseek.cuts = ["end"]
+        c, r = self.stream({"model": "deepseek-flash", "stream": True})
+        ev = r.read(); c.close()
+        self.assertIn(b"overloaded_error", ev)
+        before_next = self.deepseek.conns
+        self.deepseek.release.set()
+        c, r = self.stream({"model": "deepseek-flash", "stream": True})
+        self.assertEqual(r.read(), WHOLE); c.close()
+        self.assertGreater(self.deepseek.conns, before_next)
+
+        # Bounded idle count & TTL eviction in ConnectionPool.
+        pool = relay.ConnectionPool(max_idle=2, idle_ttl=0.05)
+        self.addCleanup(pool.close_all)
+        key = ("http", "127.0.0.1", self.gateway.server.server_port)
+        conns = []
+        for _ in range(3):
+            conn = pool._make(key, 5)
+            conn.connect()
+            conns.append(conn)
+            pool.release(key, conn)
+        self.assertEqual(len(pool._idle[key]), 2)
+        self.assertIsNone(conns[0].sock)
+        time.sleep(0.08)
+        acquired, reused = pool._acquire(key, 5)
+        self.assertFalse(reused)
+        acquired.close()
+        self.assertEqual(pool._idle, {})
+
+        # Stale closed idle socket triggers one transparent reconnect.
+        self.gateway.conns = 0
+        self.assertEqual(self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"})[0], 200)
+        gw_key = ("http", "127.0.0.1", self.gateway.server.server_port)
+        for c_idle, _ in self.relay.pool._idle.get(gw_key, ()):
+            c_idle.sock.close()
+        self.assertEqual(self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"})[0], 200)
+
+    def test_single_pass_json_parse(self):
+        orig_json = relay.json
+        orig_loads = orig_json.loads
+        calls = 0
+
+        def counting_loads(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_loads(*args, **kwargs)
+
+        self.addCleanup(setattr, relay, "json", orig_json)
+        relay.json = types.SimpleNamespace(loads=counting_loads, dumps=orig_json.dumps)
+
+        # Direct deepseek non-stream: 1 parse (not 2x routed_model + wants_stream).
+        calls = 0
+        self.assertEqual(self.req("POST", "/v1/messages", {"model": "deepseek-flash", "stream": False})[0], 200)
+        self.assertEqual(calls, 1)
+
+        # every_model_as + failover: 1 parse (not 4x), and fallback keeps un-mended content.
+        backup = Upstream("backup")
+        self.addCleanup(backup.close)
+        ov = self.start_relay(
+            self.gateway.url,
+            self.deepseek.url + "/anthropic",
+            every_model_as="deepseek-v4-pro",
+            fallback_upstream=backup.url,
+            fallback_model="passthrough/fb",
+        )
+        self.deepseek.requests.clear(); backup.requests.clear()
+        calls = 0
+        payload = {
+            "model": "claude-opus-5-5",
+            "stream": False,
+            "fail_on": "deepseek",
+            "fail_status": 503,
+            "messages": [{"role": "assistant", "content": "plain"}],
+        }
+        st, _, _ = self.req("POST", "/v1/messages", payload, srv=ov)
+        self.assertEqual(st, 200)
+        self.assertEqual(calls, 1)
+        ds_msg = orig_loads(self.deepseek.requests[0]["body"])["messages"][0]["content"]
+        fb_msg = orig_loads(backup.requests[0]["body"])["messages"][0]["content"]
+        self.assertIsInstance(ds_msg, list)
+        self.assertEqual(fb_msg, "plain")
+
+    def test_circuit_breaker_transitions_and_failover(self):
+        now = [100.0]
+        cb = relay.CircuitBreaker(threshold=2, cooldown=60.0, clock=lambda: now[0])
+        k = ("upstream", "http://primary")
+        self.assertEqual(cb.allow(k), (True, False))
+        self.assertFalse(cb.record_failure(k))
+        self.assertEqual(cb.state(k), "closed")
+        cb.record_success(k)
+        self.assertFalse(cb.record_failure(k))
+        self.assertTrue(cb.record_failure(k))
+        self.assertEqual(cb.state(k), "open")
+        self.assertEqual(cb.allow(k), (False, False))
+        now[0] += 59.0
+        self.assertEqual(cb.allow(k), (False, False))
+        now[0] += 1.0
+        self.assertEqual(cb.allow(k), (True, True))
+        self.assertEqual(cb.allow(k), (False, False))
+        self.assertTrue(cb.record_failure(k, is_probe=True))
+        self.assertEqual(cb.state(k), "open")
+        now[0] += 60.0
+        self.assertEqual(cb.allow(k), (True, True))
+        cb.record_success(k)
+        self.assertEqual(cb.state(k), "closed")
+        self.assertEqual(cb.allow(k), (True, False))
+
+        # release_probe re-opens half_open and is a no-op when closed.
+        cb.release_probe(k)
+        self.assertEqual(cb.state(k), "closed")
+        cb.record_failure(k)
+        cb.record_failure(k)
+        self.assertEqual(cb.state(k), "open")
+        now[0] += 60.0
+        self.assertEqual(cb.allow(k), (True, True))
+        self.assertEqual(cb.state(k), "half_open")
+        cb.release_probe(k)
+        self.assertEqual(cb.state(k), "open")
+        self.assertEqual(cb.allow(k), (False, False))
+
+        # Integration: 2 consecutive 429s trip straight to fallback; probe closes after cooldown.
+        backup = Upstream("backup")
+        self.addCleanup(backup.close)
+        clock = [1000.0]
+        srv = self.start_relay(
+            self.gateway.url,
+            self.deepseek.url + "/anthropic",
+            fallback_upstream=backup.url,
+            fallback_model="passthrough/fb",
+        )
+        srv.breaker._clock = lambda: clock[0]
+
+        # 402 fails over immediately with zero retry.
+        self.gateway.requests.clear(); backup.requests.clear()
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 402}, srv=srv)
+        self.assertEqual((st, len(self.gateway.requests), len(backup.requests)), (200, 1, 1))
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "closed")
+
+        # 2 consecutive 429s open the circuit; 3rd request skips primary entirely.
+        self.gateway.requests.clear(); backup.requests.clear()
+        for _ in range(2):
+            st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 429}, srv=srv)
+            self.assertEqual(st, 200)
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "open")
+        self.assertEqual((len(self.gateway.requests), len(backup.requests)), (2, 2))
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"}, srv=srv)
+        self.assertEqual((st, len(self.gateway.requests), len(backup.requests)), (200, 2, 3))
+
+        # After 60s cooldown, 1 half-open probe succeeds and closes the circuit.
+        clock[0] += 60.0
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"}, srv=srv)
+        self.assertEqual((st, json.loads(pay)["from"]), (200, "gateway"))
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "closed")
+        self.assertEqual((len(self.gateway.requests), len(backup.requests)), (3, 3))
+
+        # Half-open non-stream probe returning out-of-set 501 passes 501 through and re-opens (never wedges).
+        for _ in range(2):
+            st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 429}, srv=srv)
+            self.assertEqual(st, 200)
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "open")
+        clock[0] += 60.0
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 501}, srv=srv)
+        self.assertEqual(st, 501)
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "open")
+        clock[0] += 60.0
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"}, srv=srv)
+        self.assertEqual((st, json.loads(pay)["from"]), (200, "gateway"))
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "closed")
+
+        # DeepSeek stream: 2 consecutive 529s trip circuit immediately without full backoff.
+        self.patch("STREAM_BACKOFF", (0, 0, 0, 0))
+        self.deepseek.requests.clear(); backup.requests.clear()
+        self.deepseek.failures, self.deepseek.failure_status = 2, 529
+        backup.release.set()
+        c, r = self.stream({"model": "deepseek-v4-flash", "stream": True}, srv=srv)
+        raw = r.read(); c.close()
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"message_stop", raw)
+        self.assertEqual((len(self.deepseek.requests), len(backup.requests)), (2, 1))
+        self.assertEqual(srv.breaker.state(("deepseek", self.deepseek.url + "/anthropic")), "open")
+
+        # Single-upstream relay (no fallback) never trips circuit breaker on repeated 429s.
+        for _ in range(3):
+            st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 429})
+            self.assertEqual(st, 429)
+        self.assertEqual(self.relay.breaker.state(("upstream", self.gateway.url)), "closed")
 
     def test_credentials_subprocess_config_and_not_dumpable(self):
         env_key, cred_key = "ds-env-sentinel", "ds-keep-cred"

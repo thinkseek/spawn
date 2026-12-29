@@ -199,6 +199,10 @@ pub(super) fn ingest_bytes(bytes: &[u8], path: &Path) -> Result<UiEvalSnapshot, 
     let _guard = WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        super::hardware::ensure_owned_private_dir(parent)
+            .map_err(|e| format!("prepare ui-eval dir: {e}"))?;
+    }
     super::hardware::write_atomic_0600(path, &encoded)
         .map_err(|e| format!("write ui-eval report: {e}"))?;
     super::answers::ANSWERS.forget("/api/grading");

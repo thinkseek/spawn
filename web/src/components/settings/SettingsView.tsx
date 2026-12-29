@@ -75,7 +75,7 @@ export function SettingsView(p: {
             <button
               type="button"
               onClick={onOpenDevices}
-              className={cx(BTN_SUBTLE, "h-8 gap-1.5 bg-inset px-3 text-foreground pointer-coarse:h-10", FOCUS_RING)}
+              className={cx(BTN_SUBTLE, "h-8 gap-1.5 bg-inset px-3 text-foreground pointer-coarse:min-h-11", FOCUS_RING)}
             >
               <KeyRound size={13} aria-hidden="true" />
               {t("设备与访问", "Devices & access")}
@@ -131,7 +131,7 @@ export function SettingsView(p: {
                         href={projectHash}
                         onClick={(e) => handleHashLinkClick(e, projectHash, onNavigateHash)}
                         className={cx(
-                          "rounded-chip text-label font-semibold text-foreground hover:underline",
+                          "inline-flex items-center rounded-chip text-label font-semibold text-foreground hover:underline pointer-coarse:min-h-11 pointer-coarse:py-2",
                           FOCUS_RING,
                         )}
                       >

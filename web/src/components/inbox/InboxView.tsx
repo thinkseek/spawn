@@ -483,7 +483,7 @@ function SessionLiveContext(p: {
             </h3>
             {latestJudgement?.confidence != null && (
               <span className="tnum rounded-chip bg-judge-tint px-2 py-0.5 text-micro font-medium text-jev">
-                {t(`Jev 置信度 ${Math.round(latestJudgement.confidence * 100)}%`, `Jev ${Math.round(latestJudgement.confidence * 100)}%`)}
+                {t(`模型判断置信度 ${Math.round(latestJudgement.confidence * 100)}%`, `Model judge ${Math.round(latestJudgement.confidence * 100)}%`)}
               </span>
             )}
             {latestJudgement?.needs_human != null && (

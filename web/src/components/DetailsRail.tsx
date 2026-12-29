@@ -178,7 +178,7 @@ export function RailContent(p: Omit<DetailsRailProps, "className"> & { withExecu
         <Card>
           <CardHeader
             icon={<GitBranch size={14} />}
-            title={t(`RSI · 任务 #${residentRsi.mission}`, `RSI · mission #${residentRsi.mission}`)}
+            title={t(`自研迭代 · 任务 #${residentRsi.mission}`, `Self-iteration · mission #${residentRsi.mission}`)}
           />
           <div className="space-y-2 p-4">
             <RowField

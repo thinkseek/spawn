@@ -5,6 +5,8 @@ import { useLocale, verdictLabel } from "../ui";
 import type { Stage, StageAgent } from "../../show";
 import {
   COLUMNS,
+  COLUMN_DIVIDER_Y,
+  COLUMN_FLOW_X,
   COLUMN_Y,
   GITHUB_RADIUS,
   HEIGHT,
@@ -23,7 +25,7 @@ import type { SceneMark } from "./useShowFeed";
 const INK = "var(--ink)";
 const MUTED = "var(--ink-2)";
 const FAINT = "var(--ink-3)";
-const GUIDE = "color-mix(in oklch, var(--ink-2) 24%, transparent)";
+const GUIDE = "color-mix(in oklch, var(--ink-2) 52%, var(--page))";
 const GUIDES = [
   ["supervisor", "gateway"],
   ["gateway", "dispatcher"],
@@ -63,17 +65,27 @@ export function Scene(p: {
               height={col.zone.height}
               rx={16}
               fill="var(--surface)"
-              fillOpacity={0.45}
+              fillOpacity={0.74}
+              stroke="var(--line-strong)"
+              strokeOpacity={0.55}
+              strokeWidth={1}
+            />
+            <line
+              x1={col.zone.x + 18}
+              y1={COLUMN_DIVIDER_Y}
+              x2={col.zone.x + col.zone.width - 18}
+              y2={COLUMN_DIVIDER_Y}
               stroke="var(--line)"
-              strokeOpacity={0.45}
+              strokeOpacity={0.65}
               strokeWidth={1}
             />
             <text
               x={col.x}
               y={COLUMN_Y}
               textAnchor="middle"
-              fill={FAINT}
-              fontSize={12}
+              fill={MUTED}
+              fontSize={12.5}
+              fontWeight={600}
               letterSpacing="0.14em"
               style={{ textTransform: "uppercase" }}
             >
@@ -81,7 +93,12 @@ export function Scene(p: {
             </text>
           </g>
         ))}
-        <g fill="none" stroke={GUIDE} strokeWidth={1}>
+        <g stroke={MUTED} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" opacity={0.75}>
+          {COLUMN_FLOW_X.map((fx) => (
+            <path key={fx} d={`M ${fx - 7} ${COLUMN_Y - 4} H ${fx + 7} M ${fx + 2} ${COLUMN_Y - 8.5} L ${fx + 7} ${COLUMN_Y - 4} L ${fx + 2} ${COLUMN_Y + 0.5}`} fill="none" />
+          ))}
+        </g>
+        <g fill="none" stroke={GUIDE} strokeWidth={1.5} strokeLinecap="round">
           {GUIDES.map(([from, to]) => {
             const d = routePath([from, to], stage);
             return d ? <path key={`${from}-${to}`} d={d} /> : null;
@@ -93,10 +110,10 @@ export function Scene(p: {
             cy={SOURCES.y}
             r={GITHUB_RADIUS}
             fill="none"
-            stroke="color-mix(in oklch, var(--ink-3) 16%, transparent)"
-            strokeDasharray="2 6"
+            stroke="color-mix(in oklch, var(--ink-3) 45%, transparent)"
+            strokeDasharray="3 5"
           />
-          <text x={SOURCES.x} y={SOURCES.y - GITHUB_RADIUS - 10} textAnchor="middle" fill={FAINT} fontSize={12}>
+          <text x={SOURCES.x} y={SOURCES.y - GITHUB_RADIUS - 10} textAnchor="middle" fill={MUTED} fontSize={12} fontWeight={500}>
             GitHub
           </text>
         </g>
@@ -122,28 +139,30 @@ function PlaceNode({ place }: { place: PlaceSpec }) {
   return (
     <g>
       {place.shape === "control" ? (
-        <circle cx={place.x} cy={place.y} r={7} fill="none" stroke={MUTED} strokeWidth={1.5} />
+        <circle cx={place.x} cy={place.y} r={7.5} fill="var(--surface)" stroke={MUTED} strokeWidth={1.75} />
       ) : (
         <rect
-          x={place.x - (big ? 13 : 7)}
-          y={place.y - (big ? 13 : 7)}
-          width={big ? 26 : 14}
-          height={big ? 26 : 14}
-          rx={big ? 5 : 3}
-          fill={big ? "var(--selected)" : "var(--hover)"}
-          stroke={big ? MUTED : "none"}
-          strokeOpacity={0.35}
+          x={place.x - (big ? 13 : 7.5)}
+          y={place.y - (big ? 13 : 7.5)}
+          width={big ? 26 : 15}
+          height={big ? 26 : 15}
+          rx={big ? 5 : 3.5}
+          fill={big ? "var(--selected)" : "var(--surface)"}
+          stroke={MUTED}
+          strokeWidth={big ? 1.75 : 1.5}
+          strokeOpacity={big ? 0.85 : 0.7}
         />
       )}
       <text
         x={place.x}
-        y={place.y + (big ? 34 : 26)}
+        y={place.y + (big ? 33 : 26)}
         textAnchor="middle"
-        fill={MUTED}
+        fill={big ? INK : MUTED}
         fontSize={13}
+        fontWeight={500}
         paintOrder="stroke"
-        stroke="var(--canvas)"
-        strokeWidth={5}
+        stroke="var(--surface)"
+        strokeWidth={6}
         strokeLinejoin="round"
       >
         {t(place.labelZh, place.label)}
@@ -188,10 +207,11 @@ function AgentNode({ agent, stage, reduced }: { agent: StageAgent; stage: Stage;
         y={at.y + radius + 18}
         textAnchor="middle"
         fill={agent.running ? INK : FAINT}
-        fontSize={agent.role === "worker" ? 11 : 13}
+        fontSize={agent.role === "worker" ? 11.5 : 13}
+        fontWeight={agent.running ? 500 : 400}
         paintOrder="stroke"
-        stroke="var(--canvas)"
-        strokeWidth={5}
+        stroke="var(--surface)"
+        strokeWidth={6}
         strokeLinejoin="round"
       >
         {localizeShowAgentLabel(agent, locale)}

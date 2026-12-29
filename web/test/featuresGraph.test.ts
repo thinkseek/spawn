@@ -220,3 +220,15 @@ test("real registry graph builds without throwing", () => {
   const layout = layoutMindMap(buildFeatureMindMapTree(mission), { width: 1400, height: 900 });
   assert.ok(layout.nodes.length > 0);
 });
+
+test("graph indexes and spine labels ignore Object.prototype keys", () => {
+  for (const key of ["constructor", "toString", "__proto__", "valueOf"]) {
+    const mission = makeMission([feat(key, { files: [key, "shared.ts"], relations: [{ kind: "depends_on", target: `${key}-b` }] }), feat(`${key}-b`, { files: [key] })]);
+    const idx = buildFileIndex(mission.features); const rel = buildRelationIndex(mission.features);
+    assert.deepEqual(idx.fileToFeatures[key].map((f) => f.id), [key, `${key}-b`]); assert.deepEqual(getSharedCoOwners(idx, key, key).map((f) => f.id), [`${key}-b`]);
+    assert.equal(rel.outgoing[key].length, 1); assert.equal(rel.incoming[`${key}-b`].length, 1);
+    const owner = spineWorkSignalText({ kind: "active_owner", taskId: 1, agentId: "a", sessionId: null, taskState: key, activeTaskCount: 1 }, "zh"); assert.ok(owner.includes(key) && !owner.includes("function"));
+    assert.ok(spineWorkSignalText({ kind: "recent_owner", taskId: 1, agentId: "a", sessionId: null, taskState: key }, "zh").includes(key));
+    assert.equal(mindMapNodeTitle({ nodeKind: "cluster", title: "C", feature: null, clusterState: key } as never, "zh"), "C"); assert.equal(mindMapNodeTitle({ nodeKind: "cluster", title: "C", feature: null, clusterState: key } as never, "en"), "C");
+  }
+});
