@@ -4279,18 +4279,79 @@ fn cargo_lock_sha256(controller: &Path) -> Option<String> {
         .flatten()
 }
 
+/// Temporary `CARGO_HOME` view exposing only `registry/` and `git/` (the exact
+/// subtrees `registry_manifest` packs for remote gate nodes), omitting any host
+/// `config.toml` mirror replacement such as `rsproxy.cn` so both the offline
+/// check and online refresh operate against canonical `crates.io`.
+pub(super) struct ConfiglessCargoHome {
+    dir: PathBuf,
+}
+
+impl ConfiglessCargoHome {
+    pub(super) fn for_home(cargo_home: &Path) -> std::io::Result<Self> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let abs = if cargo_home.is_absolute() {
+            cargo_home.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(cargo_home)
+        };
+        std::fs::create_dir_all(abs.join("registry"))?;
+        std::fs::create_dir_all(abs.join("git"))?;
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let dir = loop {
+            let n = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = base.join(format!("spawn-cargo-home-{pid}-{n}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        };
+        let guard = Self { dir };
+        for sub in ["registry", "git"] {
+            std::os::unix::fs::symlink(abs.join(sub), guard.dir.join(sub))?;
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for ConfiglessCargoHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+pub(super) fn cargo_fetch_command(manifest: &Path, cargo_home: &Path, offline: bool) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["fetch", "--locked"]);
+    if offline {
+        cmd.arg("--offline");
+    }
+    cmd.arg("--manifest-path")
+        .arg(manifest)
+        .env("CARGO_HOME", cargo_home)
+        .env_remove("CARGO_NET_OFFLINE")
+        .env_remove("CARGO_SOURCE_CRATES_IO_REPLACE_WITH")
+        .stdin(Stdio::null());
+    cmd
+}
+
 fn ensure_cargo_registry_fresh(
     controller: &Path,
     cargo_home: &Path,
     stopped: Stopped<'_>,
 ) -> Result<(), String> {
     let manifest = controller.join("Cargo.toml");
-    let offline = Command::new("cargo")
-        .args(["fetch", "--locked", "--offline", "--manifest-path"])
-        .arg(&manifest)
-        .env("CARGO_HOME", cargo_home)
-        .stdin(Stdio::null())
-        .output();
+    let clean_home = ConfiglessCargoHome::for_home(cargo_home).ok();
+    let effective_home = clean_home
+        .as_ref()
+        .map_or(cargo_home, ConfiglessCargoHome::path);
+    let offline = cargo_fetch_command(&manifest, effective_home, true).output();
     match offline {
         Ok(out) if out.status.success() => return Ok(()),
         Err(_) => return Ok(()),
@@ -4299,13 +4360,7 @@ fn ensure_cargo_registry_fresh(
     if stopped() {
         return Err(STOPPED.to_string());
     }
-    match Command::new("cargo")
-        .args(["fetch", "--locked", "--manifest-path"])
-        .arg(&manifest)
-        .env("CARGO_HOME", cargo_home)
-        .stdin(Stdio::null())
-        .output()
-    {
+    match cargo_fetch_command(&manifest, effective_home, false).output() {
         Ok(out) if out.status.success() => {
             eprintln!(
                 "integrate: refreshed cargo registry {} for updated Cargo.lock",

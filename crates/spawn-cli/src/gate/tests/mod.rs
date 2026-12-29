@@ -1017,6 +1017,37 @@ exit 6
 }
 
 #[test]
+fn bare_cannot_judge_with_offline_locked_version_selection_gap_reclassifies_as_base_host_fault() {
+    let body = r#"cat <<'GATELOG'
+| metadata: error: failed to select a version for the requirement `flate2 = "^1"` (locked to 1.2.0)
+| metadata: candidate versions found which didn't match: 1.1.11
+| metadata: location searched: crates.io index
+| metadata: required by package `spawn-node-proto v0.1.0 (/tmp/candidate/crates/spawn-node-proto)`
+| metadata: As a reminder, you're using offline mode (--offline) which can sometimes cause surprising resolution failures, if this error is too confusing you may wish to retry without `--offline`.
+GATELOG
+echo '{"v":1,"cannot_judge":true,"scenario":"dependencies","runs":"1"}' >"$SPAWN_GATE_VERDICT"
+exit 6
+"#;
+    let Err(GateFailure::HostFault {
+        scenario,
+        on,
+        runs,
+        reason,
+        log,
+        ..
+    }) = FakeGate::new(body).judge(&path_only())
+    else {
+        panic!("bare cannot_judge with offline locked-version selection gap must reclassify")
+    };
+    assert_eq!(scenario, "dependencies");
+    assert_eq!(on, "base");
+    assert_eq!(runs, "1");
+    assert!(reason.contains("flate2 v1.2.0"), "reason: {reason}");
+    assert!(reason.contains("cargo fetch --locked"), "reason: {reason}");
+    assert!(log.contains("locked to 1.2.0"));
+}
+
+#[test]
 fn bare_cannot_judge_with_unrelated_offline_output_stays_cannot_judge() {
     // An offline cargo failure that does not name a missing downloaded crate
     // (e.g. a malformed manifest) must keep the conservative cannot_judge

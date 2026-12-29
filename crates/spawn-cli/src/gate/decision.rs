@@ -620,41 +620,55 @@ struct CargoRegistryGap {
 /// control plane prefixes stderr with `! `), so matching is line-oriented and
 /// prefix-tolerant. The offline marker is required so an ordinary network or
 /// parse failure keeps its original verdict.
+fn valid_crate_and_version(name: &str, version: &str) -> Option<CargoRegistryGap> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !version.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(CargoRegistryGap {
+        name: name.to_string(),
+        version: version.trim_start_matches('v').to_string(),
+    })
+}
+
+fn parse_offline_registry_gap_line(line: &str) -> Option<CargoRegistryGap> {
+    if let Some(rest) = line.split("failed to download `").nth(1)
+        && let Some(spec) = rest.split('`').next()
+    {
+        let mut parts = spec.split_whitespace();
+        if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
+            return valid_crate_and_version(name, version);
+        }
+    }
+    if let Some(rest) = line
+        .split("failed to select a version for the requirement `")
+        .nth(1)
+        && let Some((req_spec, after_tick)) = rest.split_once('`')
+        && let Some(locked_rest) = after_tick.split("(locked to ").nth(1)
+        && let Some(version) = locked_rest.split(')').next()
+    {
+        let name = req_spec.split([' ', '=']).next().unwrap_or_default().trim();
+        return valid_crate_and_version(name, version.trim());
+    }
+    None
+}
+
 fn cargo_offline_registry_gap(log: &str) -> Option<CargoRegistryGap> {
     let offline = log.lines().any(|line| {
         line.contains("--offline was specified")
             || line.contains("you are in the offline mode")
             || line.contains("in offline mode")
+            || line.contains("using offline mode (--offline)")
             || line.contains("CARGO_NET_OFFLINE")
     });
     if !offline {
         return None;
     }
-    for line in log.lines() {
-        let Some(rest) = line.split("failed to download `").nth(1) else {
-            continue;
-        };
-        let Some(spec) = rest.split('`').next() else {
-            continue;
-        };
-        let mut parts = spec.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let Some(version) = parts.next() else {
-            continue;
-        };
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            || !version.chars().any(|c| c.is_ascii_digit())
-        {
-            continue;
-        }
-        return Some(CargoRegistryGap {
-            name: name.to_string(),
-            version: version.trim_start_matches('v').to_string(),
-        });
-    }
-    None
+    log.lines().find_map(parse_offline_registry_gap_line)
 }
 
 /// Human-facing host-fault reason naming the missing crate and the refresh
