@@ -477,6 +477,9 @@ impl HardwareTelemetryStore {
             (path.clone(), persisted)
         };
         if let Ok(bytes) = serde_json::to_vec(&payload.1) {
+            if let Some(parent) = payload.0.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = ensure_owned_private_dir(parent);
+            }
             let _ = write_atomic_0600(&payload.0, &bytes);
         }
     }
@@ -558,7 +561,7 @@ impl HardwareTelemetryStore {
     }
 }
 
-fn ensure_private_parent(dir: &Path) -> std::io::Result<()> {
+fn walk_create_private_dirs(dir: &Path) -> std::io::Result<()> {
     let mut cur = PathBuf::new();
     for comp in dir.components() {
         cur.push(comp.as_os_str());
@@ -582,6 +585,11 @@ fn ensure_private_parent(dir: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+    Ok(())
+}
+
+fn ensure_private_parent(dir: &Path) -> std::io::Result<()> {
+    walk_create_private_dirs(dir)?;
     let meta = fs::symlink_metadata(dir)?;
     if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(std::io::Error::new(
@@ -591,6 +599,24 @@ fn ensure_private_parent(dir: &Path) -> std::io::Result<()> {
                 dir.display()
             ),
         ));
+    }
+    Ok(())
+}
+
+/// Prepare a state directory owned by the current user and tighten loose mode
+/// bits (`0o077`) in place to `0o700`. Symlinks, non-directories, and foreign
+/// owners are rejected.
+pub(super) fn ensure_owned_private_dir(dir: &Path) -> std::io::Result<()> {
+    walk_create_private_dirs(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{}: parent is not owned by this user", dir.display()),
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -1846,6 +1872,38 @@ mod tests {
             0o700
         );
         assert_eq!(fs::read(nested.join("f")).unwrap(), b"ok");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_owned_private_dir_tightens_owned_loose_dir_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-hw-pd-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (loose, real, link) = (
+            dir.join("graft-monitor"),
+            dir.join("real"),
+            dir.join("link"),
+        );
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o775)).unwrap();
+        ensure_owned_private_dir(&loose).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        write_atomic_0600(&loose.join("sample.jsonl"), b"ok\n").unwrap();
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        assert_eq!(
+            ensure_owned_private_dir(&link).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

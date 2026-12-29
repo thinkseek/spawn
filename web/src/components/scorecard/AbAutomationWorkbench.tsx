@@ -110,7 +110,7 @@ export function AbAutomationWorkbench(p: {
           <EmptyState icon={<FlaskConical size={18} />} title={t("当前筛选下暂无 A/B 实验", "No A/B experiments match")} hint={t("当 Spawn 或 PA 等项目的门禁产出配对基准、指标或交付记录时，来时的每一步都会自动呈现在此。", "Paired A/B benchmarks, metric gates, and landed runs appear here automatically.")} />
         ) : (
           <div className="grid min-w-0 grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_300px]">
-            <div data-allow-x-scroll="true" className="min-w-0 max-h-[380px] overflow-x-auto overflow-y-auto rounded-control border border-surface-border">
+            <div data-allow-x-scroll="true" className="relative min-w-0 max-h-[380px] overflow-x-auto overflow-y-auto rounded-control border border-surface-border">
               <table className="w-full border-collapse text-left text-caption">
                 <thead className="sticky top-0 bg-surface">
                   <tr className="border-b border-surface-border">
@@ -235,7 +235,7 @@ function ExperimentDetail(p: { exp: AbExperiment; featureId: string | null; feat
         {exp.anchor_ref && <><dt className="text-faint-foreground">{t("裸锚对账", "Bare anchor")}</dt><dd className="tnum truncate text-right text-warning" title={exp.anchor_ref}>{exp.anchor_ref}{eta !== null ? ` (η ${(eta * 100).toFixed(0)}%)` : ""}</dd></>}
         {exp.candidate && <><dt className="text-faint-foreground">{t("候选提交", "Commit")}</dt><dd className="inline-flex min-w-0 items-center justify-end gap-1 text-foreground" title={exp.candidate}><GitCommitHorizontal size={11} className="shrink-0" /><span className="truncate" title={exp.candidate}>{exp.candidate}</span></dd></>}
       </dl>
-      <div className="mt-auto flex flex-wrap gap-1.5 border-t border-surface-border pt-2">
+      <div className="mt-auto flex flex-wrap gap-2 border-t border-surface-border pt-2">
         {p.featureId && (
           <a href={featureHref} onClick={(e) => handleHashLinkClick(e, featureHref, p.onNavigateHash)} className={cx("inline-flex max-w-full items-center gap-1 truncate rounded-control bg-info-tint px-2 py-1 text-micro font-medium text-info hover:underline pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)} title={p.featureTitle ?? p.featureId}>
             <Network size={11} className="shrink-0" /><span className="truncate" title={p.featureTitle ?? p.featureId}>{p.featureId}</span><ArrowUpRight size={11} className="shrink-0" />

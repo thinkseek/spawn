@@ -466,7 +466,7 @@ export function FeatureMapView({
       data-mindmap-details="true"
       onClick={() => setMapInfoOpen(true)}
       className={cx(
-        "tnum inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
+        "tnum inline-flex h-7 shrink-0 items-center gap-1 rounded-control px-1.5 text-caption transition-colors hover:bg-surface-hover sm:gap-1.5 sm:px-2 pointer-coarse:min-h-11",
         intentFilter.kind === "clause"
           ? "bg-info-tint text-info"
           : "bg-surface text-muted-foreground shadow-hairline hover:text-foreground",
@@ -571,6 +571,7 @@ export function FeatureMapView({
         }
         leading={
           <div
+            data-allow-x-scroll="true"
             className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
             role="group"
             aria-label={t("能力地图视图模式", "Feature map view mode")}
@@ -587,9 +588,9 @@ export function FeatureMapView({
                 type="button"
                 onClick={() => showMap(mode)}
                 aria-pressed={!coverage && viewMode === mode}
-                className={cx(chip(!coverage && viewMode === mode), "shrink-0", FOCUS_RING)}
+                className={cx(chip(!coverage && viewMode === mode), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
               >
-                <Icon size={13} />
+                <Icon size={12} className="shrink-0" />
                 {label}
               </button>
             ))}
@@ -597,9 +598,9 @@ export function FeatureMapView({
               type="button"
               onClick={onOpenCoverage}
               aria-pressed={coverage}
-              className={cx(chip(coverage), "shrink-0", FOCUS_RING)}
+              className={cx(chip(coverage), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
             >
-              <FileSearch size={13} />
+              <FileSearch size={12} className="shrink-0" />
               {t("覆盖", "Coverage")}
             </button>
           </div>
