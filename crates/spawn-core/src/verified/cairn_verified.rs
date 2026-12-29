@@ -203,4 +203,3 @@ pub fn spawn_task_lifecycle_step(cur: SpawnTaskLifecycleTaskStep, ev: SpawnTaskL
     }
     cur
 }
-

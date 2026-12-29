@@ -238,9 +238,11 @@ pub fn spawn_cas_gc_fence_proto_sweep(s: SpawnCasGcFenceCasGcProtoState, grace_m
     if s.lifecycle == SpawnCasGcFenceLifecycle::Deleted {
         return s;
     }
-    let step: SpawnCasGcFenceUnreachStepOut = spawn_cas_gc_fence_step_unreach(SpawnCasGcFenceUnreachStepInput { tracking: s.tracking, prev_first_ms: s.first_unreachable_ms, prev_rounds: s.consecutive_rounds, mtime_ms: s.mtime_ms, mtime_ns_advanced: mtime_ns_advanced, now_ms: s.now_ms, grace_ms: grace_ms });
+    let now_ms: i64 = s.now_ms;
+    let mtime_ms: i64 = s.mtime_ms;
+    let step: SpawnCasGcFenceUnreachStepOut = spawn_cas_gc_fence_step_unreach(SpawnCasGcFenceUnreachStepInput { tracking: s.tracking, prev_first_ms: s.first_unreachable_ms, prev_rounds: s.consecutive_rounds, mtime_ms: mtime_ms, mtime_ns_advanced: mtime_ns_advanced, now_ms: now_ms, grace_ms: grace_ms });
     let action: SpawnCasGcFenceGcAction = spawn_cas_gc_fence_decide_gc_action(s.protection, step.disposition, mtime_exact_grace_ok);
-    let mtime_advanced: bool = s.tracking == SpawnCasGcFenceTrackingState::Tracked && (s.mtime_ms > s.first_unreachable_ms || mtime_ns_advanced);
+    let mtime_advanced: bool = s.tracking == SpawnCasGcFenceTrackingState::Tracked && (mtime_ms > s.first_unreachable_ms || mtime_ns_advanced);
     let mut next_violation: SpawnCasGcFenceSafetyViolation = s.violation;
     if next_violation == SpawnCasGcFenceSafetyViolation::None && mtime_advanced && (step.disposition != SpawnCasGcFenceStepDisposition::Reset || step.consecutive_rounds != 1i32) {
         next_violation = SpawnCasGcFenceSafetyViolation::MtimeAdvanceMissedReset;
@@ -259,10 +261,10 @@ pub fn spawn_cas_gc_fence_proto_sweep(s: SpawnCasGcFenceCasGcProtoState, grace_m
             if next_violation == SpawnCasGcFenceSafetyViolation::None && step.consecutive_rounds < 2i32 {
                 next_violation = SpawnCasGcFenceSafetyViolation::DeletedUnderTwoRounds;
             }
-            if next_violation == SpawnCasGcFenceSafetyViolation::None && (grace_ms < 0i64 || s.now_ms < step.first_unreachable_ms || s.now_ms.wrapping_sub(step.first_unreachable_ms) < grace_ms) {
+            if next_violation == SpawnCasGcFenceSafetyViolation::None && (grace_ms < 0i64 || now_ms < step.first_unreachable_ms || now_ms.wrapping_sub(step.first_unreachable_ms) < grace_ms) {
                 next_violation = SpawnCasGcFenceSafetyViolation::DeletedBeforeStateGrace;
             }
-            if next_violation == SpawnCasGcFenceSafetyViolation::None && (grace_ms < 0i64 || s.now_ms < s.mtime_ms || s.now_ms.wrapping_sub(s.mtime_ms) < grace_ms || !mtime_exact_grace_ok) {
+            if next_violation == SpawnCasGcFenceSafetyViolation::None && (grace_ms < 0i64 || now_ms < mtime_ms || now_ms.wrapping_sub(mtime_ms) < grace_ms || !mtime_exact_grace_ok) {
                 next_violation = SpawnCasGcFenceSafetyViolation::DeletedBeforeMtimeGrace;
             }
             SpawnCasGcFenceCasGcProtoState { lifecycle: SpawnCasGcFenceLifecycle::Deleted, protection: s.protection, tracking: SpawnCasGcFenceTrackingState::Untracked, first_unreachable_ms: 0i64, consecutive_rounds: 0i32, now_ms: s.now_ms, mtime_ms: s.mtime_ms, violation: next_violation }

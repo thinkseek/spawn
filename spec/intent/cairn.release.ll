@@ -23,17 +23,33 @@ then_0:
   ret i32 1
 merge_2:
   %t1 = load i1, ptr %slot_paired_required
+  br label %sc_lhs_3
+sc_lhs_3:
+  br i1 %t1, label %sc_rhs_4, label %sc_merge_6
+sc_rhs_4:
   %t2 = load i32, ptr %slot_prod_net_loc
   %t3 = load i32, ptr %slot_loc_cap
   %t4 = icmp sgt i32 %t2, %t3
-  %t5 = and i1 %t1, %t4
+  br label %sc_rhs_end_5
+sc_rhs_end_5:
+  br label %sc_merge_6
+sc_merge_6:
+  %t5 = phi i1 [ false, %sc_lhs_3 ], [ %t4, %sc_rhs_end_5 ]
+  br label %sc_lhs_7
+sc_lhs_7:
+  br i1 %t5, label %sc_rhs_8, label %sc_merge_10
+sc_rhs_8:
   %t6 = load i1, ptr %slot_improved
   %t7 = xor i1 %t6, true
-  %t8 = and i1 %t5, %t7
-  br i1 %t8, label %then_3, label %merge_5
-then_3:
+  br label %sc_rhs_end_9
+sc_rhs_end_9:
+  br label %sc_merge_10
+sc_merge_10:
+  %t8 = phi i1 [ false, %sc_lhs_7 ], [ %t7, %sc_rhs_end_9 ]
+  br i1 %t8, label %then_11, label %merge_13
+then_11:
   ret i32 2
-merge_5:
+merge_13:
   ret i32 0
 }
 
@@ -90,24 +106,32 @@ entry:
   %slot_has_free_slot = alloca i1
   store i1 %p_has_free_slot, ptr %slot_has_free_slot
   %t0 = load i1, ptr %slot_disabled
+  br label %sc_lhs_0
+sc_lhs_0:
+  br i1 %t0, label %sc_merge_3, label %sc_rhs_1
+sc_rhs_1:
   %t1 = load i32, ptr %slot_remaining_pct
   %t2 = icmp sle i32 %t1, 0
-  %t3 = or i1 %t0, %t2
-  br i1 %t3, label %then_0, label %merge_2
-then_0:
+  br label %sc_rhs_end_2
+sc_rhs_end_2:
+  br label %sc_merge_3
+sc_merge_3:
+  %t3 = phi i1 [ true, %sc_lhs_0 ], [ %t2, %sc_rhs_end_2 ]
+  br i1 %t3, label %then_4, label %merge_6
+then_4:
   %t4 = load i1, ptr %slot_reset_in_future
-  br i1 %t4, label %then_3, label %merge_5
-then_3:
+  br i1 %t4, label %then_7, label %merge_9
+then_7:
   ret i32 1
-merge_5:
+merge_9:
   ret i32 2
-merge_2:
+merge_6:
   %t5 = load i1, ptr %slot_has_free_slot
-  %t6 = icmp eq i1 %t5, false
-  br i1 %t6, label %then_6, label %merge_8
-then_6:
+  %t6 = xor i1 %t5, true
+  br i1 %t6, label %then_10, label %merge_12
+then_10:
   ret i32 3
-merge_8:
+merge_12:
   ret i32 0
 }
 
@@ -121,84 +145,172 @@ entry:
   store i1 %p_gate_accepted, ptr %slot_gate_accepted
   %t0 = load i32, ptr %slot_cur
   %t1 = icmp eq i32 %t0, 4
+  br label %sc_lhs_0
+sc_lhs_0:
+  br i1 %t1, label %sc_merge_3, label %sc_rhs_1
+sc_rhs_1:
   %t2 = load i32, ptr %slot_cur
   %t3 = icmp eq i32 %t2, 6
-  %t4 = or i1 %t1, %t3
-  br i1 %t4, label %then_0, label %merge_2
-then_0:
+  br label %sc_rhs_end_2
+sc_rhs_end_2:
+  br label %sc_merge_3
+sc_merge_3:
+  %t4 = phi i1 [ true, %sc_lhs_0 ], [ %t3, %sc_rhs_end_2 ]
+  br i1 %t4, label %then_4, label %merge_6
+then_4:
   %t5 = load i32, ptr %slot_cur
   ret i32 %t5
-merge_2:
+merge_6:
   %t6 = load i32, ptr %slot_ev
   %t7 = icmp eq i32 %t6, 6
-  br i1 %t7, label %then_3, label %merge_5
-then_3:
+  br i1 %t7, label %then_7, label %merge_9
+then_7:
   ret i32 6
-merge_5:
+merge_9:
   %t8 = load i32, ptr %slot_ev
   %t9 = icmp eq i32 %t8, 0
+  br label %sc_lhs_10
+sc_lhs_10:
+  br i1 %t9, label %sc_rhs_11, label %sc_merge_13
+sc_rhs_11:
   %t10 = load i32, ptr %slot_cur
   %t11 = icmp eq i32 %t10, 0
+  br label %sc_lhs_14
+sc_lhs_14:
+  br i1 %t11, label %sc_merge_17, label %sc_rhs_15
+sc_rhs_15:
   %t12 = load i32, ptr %slot_cur
   %t13 = icmp eq i32 %t12, 5
-  %t14 = or i1 %t11, %t13
-  %t15 = and i1 %t9, %t14
-  br i1 %t15, label %then_6, label %merge_8
-then_6:
+  br label %sc_rhs_end_16
+sc_rhs_end_16:
+  br label %sc_merge_17
+sc_merge_17:
+  %t14 = phi i1 [ true, %sc_lhs_14 ], [ %t13, %sc_rhs_end_16 ]
+  br label %sc_rhs_end_12
+sc_rhs_end_12:
+  br label %sc_merge_13
+sc_merge_13:
+  %t15 = phi i1 [ false, %sc_lhs_10 ], [ %t14, %sc_rhs_end_12 ]
+  br i1 %t15, label %then_18, label %merge_20
+then_18:
   ret i32 1
-merge_8:
+merge_20:
   %t16 = load i32, ptr %slot_ev
   %t17 = icmp eq i32 %t16, 1
+  br label %sc_lhs_21
+sc_lhs_21:
+  br i1 %t17, label %sc_rhs_22, label %sc_merge_24
+sc_rhs_22:
   %t18 = load i32, ptr %slot_cur
   %t19 = icmp eq i32 %t18, 1
-  %t20 = and i1 %t17, %t19
-  br i1 %t20, label %then_9, label %merge_11
-then_9:
+  br label %sc_rhs_end_23
+sc_rhs_end_23:
+  br label %sc_merge_24
+sc_merge_24:
+  %t20 = phi i1 [ false, %sc_lhs_21 ], [ %t19, %sc_rhs_end_23 ]
+  br i1 %t20, label %then_25, label %merge_27
+then_25:
   ret i32 2
-merge_11:
+merge_27:
   %t21 = load i32, ptr %slot_ev
   %t22 = icmp eq i32 %t21, 2
+  br label %sc_lhs_28
+sc_lhs_28:
+  br i1 %t22, label %sc_rhs_29, label %sc_merge_31
+sc_rhs_29:
   %t23 = load i32, ptr %slot_cur
   %t24 = icmp eq i32 %t23, 1
+  br label %sc_lhs_32
+sc_lhs_32:
+  br i1 %t24, label %sc_merge_35, label %sc_rhs_33
+sc_rhs_33:
   %t25 = load i32, ptr %slot_cur
   %t26 = icmp eq i32 %t25, 2
-  %t27 = or i1 %t24, %t26
-  %t28 = and i1 %t22, %t27
-  br i1 %t28, label %then_12, label %merge_14
-then_12:
+  br label %sc_rhs_end_34
+sc_rhs_end_34:
+  br label %sc_merge_35
+sc_merge_35:
+  %t27 = phi i1 [ true, %sc_lhs_32 ], [ %t26, %sc_rhs_end_34 ]
+  br label %sc_rhs_end_30
+sc_rhs_end_30:
+  br label %sc_merge_31
+sc_merge_31:
+  %t28 = phi i1 [ false, %sc_lhs_28 ], [ %t27, %sc_rhs_end_30 ]
+  br i1 %t28, label %then_36, label %merge_38
+then_36:
   ret i32 5
-merge_14:
+merge_38:
   %t29 = load i32, ptr %slot_ev
   %t30 = icmp eq i32 %t29, 3
+  br label %sc_lhs_39
+sc_lhs_39:
+  br i1 %t30, label %sc_rhs_40, label %sc_merge_42
+sc_rhs_40:
   %t31 = load i32, ptr %slot_cur
   %t32 = icmp eq i32 %t31, 2
-  %t33 = and i1 %t30, %t32
+  br label %sc_rhs_end_41
+sc_rhs_end_41:
+  br label %sc_merge_42
+sc_merge_42:
+  %t33 = phi i1 [ false, %sc_lhs_39 ], [ %t32, %sc_rhs_end_41 ]
+  br label %sc_lhs_43
+sc_lhs_43:
+  br i1 %t33, label %sc_rhs_44, label %sc_merge_46
+sc_rhs_44:
   %t34 = load i1, ptr %slot_gate_accepted
-  %t35 = and i1 %t33, %t34
-  br i1 %t35, label %then_15, label %merge_17
-then_15:
+  br label %sc_rhs_end_45
+sc_rhs_end_45:
+  br label %sc_merge_46
+sc_merge_46:
+  %t35 = phi i1 [ false, %sc_lhs_43 ], [ %t34, %sc_rhs_end_45 ]
+  br i1 %t35, label %then_47, label %merge_49
+then_47:
   ret i32 3
-merge_17:
+merge_49:
   %t36 = load i32, ptr %slot_ev
   %t37 = icmp eq i32 %t36, 4
+  br label %sc_lhs_50
+sc_lhs_50:
+  br i1 %t37, label %sc_rhs_51, label %sc_merge_53
+sc_rhs_51:
   %t38 = load i32, ptr %slot_cur
   %t39 = icmp eq i32 %t38, 3
-  %t40 = and i1 %t37, %t39
+  br label %sc_rhs_end_52
+sc_rhs_end_52:
+  br label %sc_merge_53
+sc_merge_53:
+  %t40 = phi i1 [ false, %sc_lhs_50 ], [ %t39, %sc_rhs_end_52 ]
+  br label %sc_lhs_54
+sc_lhs_54:
+  br i1 %t40, label %sc_rhs_55, label %sc_merge_57
+sc_rhs_55:
   %t41 = load i1, ptr %slot_gate_accepted
-  %t42 = and i1 %t40, %t41
-  br i1 %t42, label %then_18, label %merge_20
-then_18:
+  br label %sc_rhs_end_56
+sc_rhs_end_56:
+  br label %sc_merge_57
+sc_merge_57:
+  %t42 = phi i1 [ false, %sc_lhs_54 ], [ %t41, %sc_rhs_end_56 ]
+  br i1 %t42, label %then_58, label %merge_60
+then_58:
   ret i32 4
-merge_20:
+merge_60:
   %t43 = load i32, ptr %slot_ev
   %t44 = icmp eq i32 %t43, 5
+  br label %sc_lhs_61
+sc_lhs_61:
+  br i1 %t44, label %sc_rhs_62, label %sc_merge_64
+sc_rhs_62:
   %t45 = load i32, ptr %slot_cur
   %t46 = icmp eq i32 %t45, 3
-  %t47 = and i1 %t44, %t46
-  br i1 %t47, label %then_21, label %merge_23
-then_21:
+  br label %sc_rhs_end_63
+sc_rhs_end_63:
+  br label %sc_merge_64
+sc_merge_64:
+  %t47 = phi i1 [ false, %sc_lhs_61 ], [ %t46, %sc_rhs_end_63 ]
+  br i1 %t47, label %then_65, label %merge_67
+then_65:
   ret i32 5
-merge_23:
+merge_67:
   %t48 = load i32, ptr %slot_cur
   ret i32 %t48
 }

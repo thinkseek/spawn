@@ -227,13 +227,15 @@ op proto_sweep(
   if s.lifecycle == Lifecycle.Deleted {
     return s;
   }
+  let now_ms: i64 = s.now_ms;
+  let mtime_ms: i64 = s.mtime_ms;
   let step: UnreachStepOut = step_unreach(UnreachStepInput {
     tracking: s.tracking,
     prev_first_ms: s.first_unreachable_ms,
     prev_rounds: s.consecutive_rounds,
-    mtime_ms: s.mtime_ms,
+    mtime_ms: mtime_ms,
     mtime_ns_advanced: mtime_ns_advanced,
-    now_ms: s.now_ms,
+    now_ms: now_ms,
     grace_ms: grace_ms
   });
   let action: GcAction = decide_gc_action(
@@ -242,7 +244,7 @@ op proto_sweep(
     mtime_exact_grace_ok
   );
   let mtime_advanced: bool = s.tracking == TrackingState.Tracked
-    && (s.mtime_ms > s.first_unreachable_ms || mtime_ns_advanced);
+    && (mtime_ms > s.first_unreachable_ms || mtime_ns_advanced);
   let next_violation: SafetyViolation = s.violation;
   if next_violation == SafetyViolation.None
     && mtime_advanced
@@ -254,25 +256,21 @@ op proto_sweep(
     GcAction.Keep => {
       return CasGcProtoState {
         lifecycle: Lifecycle.Live,
-        protection: s.protection,
         tracking: TrackingState.Untracked,
         first_unreachable_ms: 0i64,
         consecutive_rounds: 0,
-        now_ms: s.now_ms,
-        mtime_ms: s.mtime_ms,
-        violation: next_violation
+        violation: next_violation,
+        ..s
       };
     }
     GcAction.Defer => {
       return CasGcProtoState {
         lifecycle: Lifecycle.Live,
-        protection: s.protection,
         tracking: TrackingState.Tracked,
         first_unreachable_ms: step.first_unreachable_ms,
         consecutive_rounds: step.consecutive_rounds,
-        now_ms: s.now_ms,
-        mtime_ms: s.mtime_ms,
-        violation: next_violation
+        violation: next_violation,
+        ..s
       };
     }
     GcAction.Delete => {
@@ -283,24 +281,22 @@ op proto_sweep(
         next_violation = SafetyViolation.DeletedUnderTwoRounds;
       }
       if next_violation == SafetyViolation.None
-        && (grace_ms < 0i64 || s.now_ms < step.first_unreachable_ms || (s.now_ms - step.first_unreachable_ms) < grace_ms)
+        && (grace_ms < 0i64 || now_ms < step.first_unreachable_ms || (now_ms - step.first_unreachable_ms) < grace_ms)
       {
         next_violation = SafetyViolation.DeletedBeforeStateGrace;
       }
       if next_violation == SafetyViolation.None
-        && (grace_ms < 0i64 || s.now_ms < s.mtime_ms || (s.now_ms - s.mtime_ms) < grace_ms || !mtime_exact_grace_ok)
+        && (grace_ms < 0i64 || now_ms < mtime_ms || (now_ms - mtime_ms) < grace_ms || !mtime_exact_grace_ok)
       {
         next_violation = SafetyViolation.DeletedBeforeMtimeGrace;
       }
       return CasGcProtoState {
         lifecycle: Lifecycle.Deleted,
-        protection: s.protection,
         tracking: TrackingState.Untracked,
         first_unreachable_ms: 0i64,
         consecutive_rounds: 0,
-        now_ms: s.now_ms,
-        mtime_ms: s.mtime_ms,
-        violation: next_violation
+        violation: next_violation,
+        ..s
       };
     }
   }

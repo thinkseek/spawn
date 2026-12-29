@@ -24,7 +24,7 @@ op admit_node_quota(remaining_pct: i32, disabled: bool, reset_in_future: bool, h
     }
     return RejectExhausted;
   }
-  if has_free_slot == false {
+  if !has_free_slot {
     return DeferBusy;
   }
   return Admit;

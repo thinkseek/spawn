@@ -104,7 +104,7 @@ fn real_sealed_tree_reports_four_units_four_ops_and_gate_policy() {
     assert_eq!(summary["ops_count"], json!(4));
     assert_eq!(
         summary["ir_sha256"],
-        json!("cfd0231b7b39381adcd5ba6164b4c8d07920126d55bb9915255c284c27070edb")
+        json!("433d8390b5b58a33bb9102b97f7b0a37d68914116b5fe5134f85699414ed9a4b")
     );
     assert_eq!(summary["verified_cases"], json!(1588));
     let names: Vec<&str> = summary["unit_names"]

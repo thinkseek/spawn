@@ -5,17 +5,19 @@
   "sources": [
     {"path": "gate_policy.ca", "sha256": "b845f2f8620933fe9291dbb246971709fbe3d746e8ba371aff5071dc715100d3"},
     {"path": "node_upgrade.ca", "sha256": "3099db53e48a8f96a2cdda76176c96ea2a4fbb04711372b97a97394f7d91f1b1"},
-    {"path": "quota_routing.ca", "sha256": "ce51db268523a1155bd0942abbc410f7e822420f197c8e59e53798b9024d9ec8"},
+    {"path": "quota_routing.ca", "sha256": "82da0b19de85180c52cfe3f091a8a629efaedddb63ac2a9347227a29616a8b7b"},
     {"path": "task_lifecycle.ca", "sha256": "675a18b7876dbd226a69f533d30db1a60e71977188cc8972573fa3676dd89f4f"}
   ],
-  "canonical_ir_sha256": "cfd0231b7b39381adcd5ba6164b4c8d07920126d55bb9915255c284c27070edb",
-  "verify_llvm_ir_sha256": "962364f2156e2f6a692d21c993833719c7ae202a1327b0d66aca2c0cf8c04582",
-  "release_llvm_ir_sha256": "5e8b8a5ae82a304895c2fe10a8f8750e125b902dd8c6af8aaf6a303b68136111",
+  "canonical_ir_sha256": "433d8390b5b58a33bb9102b97f7b0a37d68914116b5fe5134f85699414ed9a4b",
+  "verify_llvm_ir_sha256": "4c2791a3666fb9b6312cd2db40b639903802774370bd10139db2aec78341c1de",
+  "release_llvm_ir_sha256": "8b48d81d5b0cf4488d7ad39fa9f11cb4df60344f4fd9cb18c07e454615bebcae",
   "header_sha256": "2526b99ec4573b31af65abdb6333769257f6236d10e5e9649311af3ea6e61401",
-  "rust_sha256": "ff341e3874dffc26d4194aa5b7f37cff1fde5e05ee0721daad642c250ea44151",
-  "native_archive_sha256": "2ddfa0e5e6aa914c0778d6654563da80ee0ab9db5f2fb0aed5740a8b96bc918b",
+  "emitted_targets": ["rust"],
+  "rust_sha256": "f6793be2c910e356f47c06ce379a19e9afca3f22916b818e7dce7a1427fcc80e",
+  "native_archive_sha256": "f6f8be7abcd9cd8e4acbc0b5d3fe29dd5a9b4dcc720437573a4fcff2b0ae80f6",
   "verified_cases": 1588,
   "extern_policy": "require_real",
   "extern_stubbed": [],
+  "extern_inputs": [],
   "extern_bindings": []
 }
