@@ -766,8 +766,23 @@ pub const SCREEN_PREVIEW_MAX_LINE_CHARS: usize = 120;
 /// Maximum character count of a sanitized terminal title.
 pub const MAX_TUI_TITLE_CHARS: usize = 256;
 
+/// Whether `c` is a Unicode bidi override/isolate or invisible display-format control.
+fn is_display_format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
 fn clean_preview_line(stripped: &str) -> String {
-    let clean: String = stripped.chars().filter(|ch| !ch.is_control()).collect();
+    let clean: String = stripped
+        .chars()
+        .filter(|ch| !ch.is_control() && !is_display_format_control(*ch))
+        .collect();
     crate::redact::redact(&clean)
         .trim_end()
         .chars()
@@ -1489,7 +1504,7 @@ impl<'de> Deserialize<'de> for TuiSnapshot {
 fn clean_plain_line(raw: &str) -> String {
     strip_ansi(raw)
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| !ch.is_control() && !is_display_format_control(*ch))
         .collect()
 }
 
@@ -1840,10 +1855,7 @@ fn canonicalize_styled_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     scan_ansi(raw, |ev| match ev {
         AnsiEvent::Sgr(params) => {
-            if params
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
-            {
+            if crate::screen::is_valid_sgr_params(params) {
                 out.push_str("\x1b[");
                 out.push_str(params);
                 out.push('m');
@@ -2472,5 +2484,37 @@ impl<'de> Deserialize<'de> for AgentStatus {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let word = String::deserialize(deserializer)?;
         Ok(Self::from_herdr(&word))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        canonicalize_styled_line, extract_screen_preview, sanitize_screen_preview, sanitize_title,
+    };
+
+    #[test]
+    fn display_format_controls_are_stripped_from_title_and_preview() {
+        assert_eq!(sanitize_title("safe\u{202e}txt.exe"), "safetxt.exe");
+        assert_eq!(
+            sanitize_title("a\u{200b}\u{2066}b\u{202a}c\u{2069}d\u{061c}\u{200e}\u{200f}\u{feff}e"),
+            "abcde"
+        );
+        assert_eq!(
+            extract_screen_preview("safe\u{202e}txt.exe\n\u{2066}ok\u{200b}\n"),
+            Some(vec!["safetxt.exe".to_string(), "ok".to_string()])
+        );
+        assert_eq!(
+            sanitize_screen_preview(&["x\u{202d}y\u{feff}z".to_string()]),
+            Some(vec!["xyz".to_string()])
+        );
+    }
+
+    #[test]
+    fn canonicalize_styled_line_drops_malformed_sgr_controls() {
+        assert_eq!(
+            canonicalize_styled_line("x\x1b[31\x1b\x07my\x1b[32mz\x1b[0m"),
+            "xy\x1b[32mz\x1b[0m"
+        );
     }
 }

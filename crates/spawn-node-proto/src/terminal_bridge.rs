@@ -1369,3 +1369,125 @@ pub fn verify_upgrade_response(
     )?;
     Ok(server_time_ms)
 }
+
+#[cfg(test)]
+mod audit115_tests {
+    use super::*;
+
+    fn osc() -> BridgeOscStatus {
+        BridgeOscStatus {
+            state: "working".to_string(),
+            kind: Some("approval".to_string()),
+            progress: Some(50),
+            app: "claude".to_string(),
+            title: "Title".to_string(),
+            msg: "Message".to_string(),
+        }
+    }
+
+    fn summary() -> NodeTerminalSummary {
+        NodeTerminalSummary {
+            structured_driver: false,
+            driver_kind: Some("pty".to_string()),
+            local: "t1".to_string(),
+            name: Some("agent".to_string()),
+            origin: TerminalOrigin::External {},
+            state: TerminalLiveState::Live { pid: Some(7) },
+            cwd: "/tmp/ws".to_string(),
+            title: "Title".to_string(),
+            argv: vec!["claude".to_string()],
+            labels: BTreeMap::from([("spawn.carrier".to_string(), "t3_code".to_string())]),
+            cols: 80,
+            rows: 24,
+            agent: Some("claude".to_string()),
+            agent_status: AgentStatus::Idle,
+            current_activity: Some("idle".to_string()),
+            screen_preview: Some(vec!["ok".to_string()]),
+            session: None,
+            telemetry: None,
+            turn: 0,
+            keep: false,
+        }
+    }
+
+    fn snapshot() -> RemoteRawSnapshot {
+        RemoteRawSnapshot {
+            local: "t1".to_string(),
+            origin: TerminalOrigin::External {},
+            state: TerminalLiveState::Live { pid: Some(7) },
+            cols: 80,
+            rows: 24,
+            title: None,
+            raw_vt: None,
+            raw_text: None,
+            how: Some("screen".to_string()),
+            complete: true,
+            why: None,
+            osc_status: None,
+            agent: Some("claude".to_string()),
+            agent_status: AgentStatus::Idle,
+            turn: 0,
+            t3_json: None,
+        }
+    }
+
+    #[test]
+    fn telemetry_display_fields_reject_terminal_controls() {
+        assert!(osc().validate().is_ok());
+        assert!(summary().validate().is_ok());
+        assert!(snapshot().validate().is_ok());
+        for bad in [
+            "\x1b]8;;https://evil\x07click",
+            "esc\u{1b}[31m",
+            "c1\u{9b}31m",
+            "del\u{7f}",
+            "nul\0x",
+            "tab\tx",
+        ] {
+            let mut o = osc();
+            o.state = bad.to_string();
+            assert!(o.validate().is_err());
+            o = osc();
+            o.kind = Some(bad.to_string());
+            assert!(o.validate().is_err());
+            o = osc();
+            o.app = bad.to_string();
+            assert!(o.validate().is_err());
+            o = osc();
+            o.msg = bad.to_string();
+            assert!(o.validate().is_err());
+
+            let mut s = summary();
+            s.name = Some(bad.to_string());
+            assert!(s.validate().is_err());
+            s = summary();
+            s.driver_kind = Some(bad.to_string());
+            assert!(s.validate().is_err());
+            s = summary();
+            s.cwd = bad.to_string();
+            assert!(s.validate().is_err());
+            s = summary();
+            s.agent = Some(bad.to_string());
+            assert!(s.validate().is_err());
+            s = summary();
+            s.argv.push(bad.to_string());
+            assert!(s.validate().is_err());
+            s = summary();
+            s.labels.insert("k".to_string(), bad.to_string());
+            assert!(s.validate().is_err());
+            s = summary();
+            s.labels.insert(bad.to_string(), "v".to_string());
+            assert!(s.validate().is_err());
+
+            let mut r = snapshot();
+            r.how = Some(bad.to_string());
+            assert!(r.validate().is_err());
+            r = snapshot();
+            r.why = Some(bad.to_string());
+            assert!(r.validate().is_err());
+            r = snapshot();
+            r.agent = Some(bad.to_string());
+            assert!(r.validate().is_err());
+        }
+    }
+}

@@ -242,8 +242,13 @@ fn skip_rust_item(src: &str, mut i: usize) -> usize {
         match u {
             U::P(b'(' | b'[' | b'{') => depth += 1,
             U::P(b')' | b']') => depth = depth.saturating_sub(1),
-            U::P(b'}' | b';') if depth == 0 => return i,
-            U::P(b'}') => depth -= 1,
+            U::P(b'}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            U::P(b';') if depth == 0 => return i,
             _ => {}
         }
     }
@@ -388,4 +393,37 @@ fn first_test_env_token(text: &str) -> Option<String> {
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         })
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_test_env_in_production;
+    use crate::coord::RepoPath;
+
+    #[test]
+    fn braced_cfg_test_module_does_not_hide_following_production_env_ref() {
+        let src = "#[cfg(test)]\n\
+mod tests {\n\
+    const KEY: &str = \"SPAWN_GATE_TEST_PG_FAIL\";\n\
+    fn braces() { let _ = \"}\"; }\n\
+}\n\
+pub fn run() { let _ = std::env::var(\"SPAWN_GATE_TEST_PG_FAIL\"); }\n";
+        let path = RepoPath::new("crates/spawn-cli/src/integrate.rs").expect("path");
+        assert_eq!(
+            find_test_env_in_production(&path, src).as_deref(),
+            Some("SPAWN_GATE_TEST_PG_FAIL")
+        );
+    }
+
+    #[test]
+    fn cfg_test_module_containing_only_test_refs_stays_clean() {
+        let src = "pub fn run() -> bool { true }\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    const KEY: &str = \"SPAWN_GATE_TEST_PG_FAIL\";\n\
+    mod nested { const OTHER: &str = \"SPAWN_OTHER_TEST_DB\"; }\n\
+}\n";
+        let path = RepoPath::new("crates/spawn-cli/src/integrate.rs").expect("path");
+        assert_eq!(find_test_env_in_production(&path, src), None);
+    }
 }
