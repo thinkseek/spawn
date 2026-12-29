@@ -3,7 +3,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type ComponentType } from "react";
 
-import { readApi } from "../../api";
+import { getAuthEpoch, readApi, subscribeAuthEpoch } from "../../api";
 import { relativeTime } from "../../format";
 import type { Mission, MissionTask } from "../../missions";
 import { handleHashLinkClick, withRouteContext } from "../../navigation";
@@ -25,9 +25,34 @@ interface DeliverableMediaItem {
   url: string;
 }
 
+const CONTROL_OR_WS = /[\u0000-\u0020\u007f]/;
+
+function pageOrigin(): string {
+  if (typeof window !== "undefined" && typeof window.location?.origin === "string" && window.location.origin !== "null")
+    return window.location.origin;
+  return "http://localhost";
+}
+
 export function safeDeliverableMediaUrl(raw: string): string | null {
   const url = raw.trim();
-  if (url.startsWith("/api/deliverables/") && !url.includes("..") && !url.includes("\\")) return url;
+  if (CONTROL_OR_WS.test(url) || url.includes("\\")) return null;
+  if (url.startsWith("/api/deliverables/")) {
+    try {
+      const origin = pageOrigin();
+      const parsed = new URL(url, origin);
+      if (parsed.origin !== origin || !parsed.pathname.startsWith("/api/deliverables/")) return null;
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(parsed.pathname);
+      } catch {
+        return null;
+      }
+      if (decoded.includes("\\") || decoded.split("/").some((seg) => seg === "." || seg === "..")) return null;
+      return url;
+    } catch {
+      return null;
+    }
+  }
   if (/^https?:\/\//i.test(url)) {
     try {
       const parsed = new URL(url);
@@ -66,14 +91,25 @@ function normalizeMediaList(raw: unknown): DeliverableMediaItem[] {
 
 export function useDeliverableMedia(missionId?: number | null, taskId?: number | null): DeliverableMediaItem[] {
   const [items, setItems] = useState<DeliverableMediaItem[]>([]);
+  const [authEpoch, setAuthEpoch] = useState(getAuthEpoch);
+  useEffect(() => subscribeAuthEpoch(() => setAuthEpoch(getAuthEpoch())), []);
   useEffect(() => {
     const params = new URLSearchParams({ limit: taskId ? "16" : "24" });
     if (typeof missionId === "number") params.set("mission", String(missionId));
     if (typeof taskId === "number") params.set("task", String(taskId));
     const ctrl = new AbortController();
-    readApi(`/api/deliverables?${params}`, ctrl.signal, normalizeMediaList).then(setItems).catch(() => {});
-    return () => ctrl.abort();
-  }, [missionId, taskId]);
+    const epoch = getAuthEpoch();
+    let active = true;
+    readApi(`/api/deliverables?${params}`, ctrl.signal, normalizeMediaList)
+      .then((next) => {
+        if (active && !ctrl.signal.aborted && getAuthEpoch() === epoch) setItems(next);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      ctrl.abort();
+    };
+  }, [missionId, taskId, authEpoch]);
   return items;
 }
 

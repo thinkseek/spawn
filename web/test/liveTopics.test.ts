@@ -123,3 +123,62 @@ test("LiveStream clears its cursor on stop and reconnects fresh with the new aut
   stream.stop();
   assert.deepEqual([stream.lastEventId, stream.status.last_event_id], [null, null]);
 });
+
+
+test("LiveStream ignores stale chunks after stop and resumes fresh from stopped", async () => {
+  const epoch = 0, events: number[] = [], urls: string[] = [];
+  let resolveRead: ((r: { done: boolean; value?: Uint8Array }) => void) | null = null;
+  const stream = new LiveStream({
+    authEpoch: () => epoch, headers: () => ({}), setTimer: () => 0, clearTimer: () => {}, document: null, online: null,
+    fetch: (url: string) => {
+      urls.push(url);
+      let first = urls.length === 1;
+      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({
+        read: () => {
+          if (first) { first = false; return new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => { resolveRead = resolve; }); }
+          return new Promise<{ done: boolean }>(() => {});
+        },
+        cancel: async () => {},
+      }) } });
+    },
+  } as never);
+  stream.subscribe((s: { kind: string; id?: number }) => { if (s.kind === "event" && typeof s.id === "number") events.push(s.id); });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  stream.start(); await tick();
+  assert.equal(urls.length, 1); assert.ok(resolveRead);
+  stream.stop();
+  resolveRead!({ done: false, value: new TextEncoder().encode('id: 9\nevent: task.assigned\ndata: {"type":"mission.added"}\n\n') });
+  await tick();
+  assert.deepEqual([events, stream.lastEventId, stream.status.last_event_id], [[], null, null]);
+  stream.start(); await tick();
+  assert.deepEqual([urls[1], stream.lastEventId, stream.status.last_event_id], ["/api/stream", null, null]);
+  stream.stop();
+});
+
+test("LiveStream stops processing frames when auth epoch changes mid-chunk", async () => {
+  let epoch = 0;
+  const events: number[] = [], urls: string[] = [];
+  const stream = new LiveStream({
+    authEpoch: () => epoch, headers: () => ({}), setTimer: () => 0, clearTimer: () => {}, document: null, online: null,
+    fetch: (url: string) => {
+      urls.push(url);
+      if (urls.length > 1) return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise<{ done: boolean }>(() => {}), cancel: async () => {} }) } });
+      const chunk = new TextEncoder().encode('id: 1\nevent: task.assigned\ndata: {"type":"mission.added"}\n\nid: 2\nevent: task.assigned\ndata: {"type":"mission.added"}\n\n');
+      let sent = false;
+      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({
+        read: async () => { if (!sent) { sent = true; return { done: false, value: chunk }; } return new Promise<{ done: boolean }>(() => {}); },
+        cancel: async () => {},
+      }) } });
+    },
+  } as never);
+  stream.subscribe((s: { kind: string; id?: number }) => {
+    if (s.kind === "event" && typeof s.id === "number") { events.push(s.id); epoch = 1; }
+  });
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  stream.start(); await tick(); await tick();
+  assert.deepEqual(events, [1]);
+  assert.equal(stream.lastEventId, null);
+  assert.equal(urls.length, 2);
+  assert.equal(urls[1], "/api/stream");
+  stream.stop();
+});

@@ -88,7 +88,7 @@ test("DeliverableShowcase renders screenshot gallery and rich non-screenshot out
   assert.match(html, /Hybrid Compute Medium UI/);
   assert.match(html, /\+18% throughput/);
   assert.match(html, /4cec662/);
-  for (const [url, ok] of [["/api/deliverables/media/abc", true], ["https://cdn.example/x.png", true], ["http://127.0.0.1:8787/x", true], ["javascript:alert(1)", false], ["//evil.example/x.png", false], ["/api/deliverables/../secret", false]] as const)
+  for (const [url, ok] of [["/api/deliverables/media/abc", true], ["https://cdn.example/x.png", true], ["http://127.0.0.1:8787/x", true], ["javascript:alert(1)", false], ["//evil.example/x.png", false], ["/api/deliverables/../secret", false], ["/api/deliverables/%2e%2e/%2e%2e/api/secret", false], ["/api/deliverables/%2E%2e/secret", false], ["/api/deliverables/media/a%2f%2e%2e/b", false], ["/api/deliverables/\t/x", false], ["/api/deliverables/\n/x", false], ["/api/deliverables/\r/x", false], ["/api/deliverables\\x", false], ["https://cdn.example/a\tb.png", false]] as const)
     assert.equal(safeDeliverableMediaUrl(url) !== null, ok, url);
   const media = (url: string) => ({ sha256: "c".repeat(64), mission_id: 7, task_id: 1701, kind: "screenshot", title: "Shot", caption: "", rel_path: "x.png", mime: "image/png", size_bytes: 1, created_at_ms: 0, url });
   const mixed = renderToStaticMarkup(createElement(DeliverableShowcase, {
@@ -97,4 +97,45 @@ test("DeliverableShowcase renders screenshot gallery and rich non-screenshot out
   }));
   assert.doesNotMatch(mixed, /javascript:|evil\.example/);
   assert.match(mixed, /https:\/\/cdn\.example\/ok\.png/);
+});
+
+
+test("useDeliverableMedia reloads after auth epoch advance and ignores stale responses", async (t) => {
+  const { installMiniDom, MiniElement, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  for (const name of ["HTMLElement", "Element", "Node"]) Object.defineProperty(globalThis, name, { value: MiniElement, configurable: true, writable: true });
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {} });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  const [{ createElement: h }, { createRoot }, { useDeliverableMedia }, api] = await Promise.all([
+    import("react"), import("react-dom/client"), import("../src/components/missions/DeliverableShowcase.tsx"), import("../src/api.ts"),
+  ]);
+  let calls = 0;
+  let releaseStale: ((r: Response) => void) | null = null;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (!url.includes("/api/deliverables")) return Response.json({});
+    calls += 1;
+    if (calls === 1) return new Promise<Response>((resolve) => { releaseStale = resolve; });
+    return Response.json({ items: [{ sha256: "d".repeat(64), mission_id: 7, task_id: null, kind: "screenshot", title: "Fresh Shot", caption: "", rel_path: "x.png", mime: "image/png", size_bytes: 1, created_at_ms: 0, url: "/api/deliverables/media/" + "d".repeat(64) }] });
+  });
+  const Probe = () => {
+    const media = useDeliverableMedia(7, null);
+    return h("div", null, media.map((m) => h("span", { key: m.sha256 }, m.title)));
+  };
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => { root.unmount(); api.setServeToken(null); });
+  root.render(h(Probe));
+  await miniSettle();
+  assert.equal(calls, 1);
+  assert.ok(releaseStale);
+  assert.equal(container.textContent, "");
+  api.setServeToken("spw_test_deliverable");
+  await miniSettle();
+  assert.equal(calls, 2);
+  assert.ok(container.textContent.includes("Fresh Shot"));
+  releaseStale!(Response.json({ items: [{ sha256: "e".repeat(64), mission_id: 7, task_id: null, kind: "screenshot", title: "Stale Shot", caption: "", rel_path: "x.png", mime: "image/png", size_bytes: 1, created_at_ms: 0, url: "/api/deliverables/media/" + "e".repeat(64) }] }));
+  await miniSettle();
+  assert.ok(container.textContent.includes("Fresh Shot"));
+  assert.equal(container.textContent.includes("Stale Shot"), false);
 });

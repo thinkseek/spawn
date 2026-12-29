@@ -156,6 +156,13 @@ export function TaskPanel(p: {
   identityRef.current = taskIdentity;
   const verifyEpochRef = useRef(0);
   useEffect(() => () => { verifyEpochRef.current += 1; }, []);
+  const verifyIdentityRef = useRef(taskIdentity);
+  useEffect(() => {
+    if (verifyIdentityRef.current === taskIdentity) return;
+    verifyIdentityRef.current = taskIdentity;
+    verifyEpochRef.current += 1;
+    setVerifyState({ kind: "idle" });
+  }, [taskIdentity]);
 
   const sendVerification = async (op: "accept" | "revise") => {
     if (readOnly || verifyState.kind === "sending") return;

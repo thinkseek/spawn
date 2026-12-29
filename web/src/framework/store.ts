@@ -435,23 +435,29 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   getSnapshot<T>(url: string): ResourceSnapshot<T> {
     const entry = this.entries.get(url);
     if (entry) return entry.snapshot as ResourceSnapshot<T>;
-    let missing = this.missingSnapshots.get(url);
-    if (!missing) {
-      if (this.missingSnapshots.size >= MAX_MISSING_SNAPSHOTS) {
-        const oldest = this.missingSnapshots.keys().next().value;
-        if (oldest !== undefined) this.missingSnapshots.delete(oldest);
-      }
-      missing = {
-        url,
-        data: null,
-        status: "idle",
-        error: null,
-        etag: null,
-        updatedAt: null,
-        revision: 0,
-      };
-      this.missingSnapshots.set(url, missing);
+    const cached = this.missingSnapshots.get(url);
+    if (cached) {
+      this.missingSnapshots.delete(url);
+      this.missingSnapshots.set(url, cached);
+      return cached as ResourceSnapshot<T>;
     }
+    if (this.missingSnapshots.size >= MAX_MISSING_SNAPSHOTS) {
+      for (const key of this.missingSnapshots.keys()) {
+        if (this.listeners.has(key)) continue;
+        this.missingSnapshots.delete(key);
+        break;
+      }
+    }
+    const missing: ResourceSnapshot<unknown> = {
+      url,
+      data: null,
+      status: "idle",
+      error: null,
+      etag: null,
+      updatedAt: null,
+      revision: 0,
+    };
+    this.missingSnapshots.set(url, missing);
     return missing as ResourceSnapshot<T>;
   }
 
@@ -586,7 +592,9 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (this.disposed) return;
     this.disposed = true;
     for (const entry of this.entries.values()) this.stopEntry(entry, true);
+    const missingUrls = [...this.missingSnapshots.keys()];
     this.missingSnapshots.clear();
+    for (const url of missingUrls) if (!this.entries.has(url)) this.notifyListeners(url);
     this.listeners.clear();
     this.legacyListeners.clear();
     this.resetListeners.clear();
@@ -596,6 +604,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     const revalidate = options?.revalidate ?? true;
     this._resetCount += 1;
     this.suspended = !revalidate;
+    const missingUrls = [...this.missingSnapshots.keys()];
     this.missingSnapshots.clear();
     for (const entry of this.entries.values()) {
       const hadPaintSeed = entry.load !== null && !entry.hasServer && entry.server !== undefined;
@@ -627,6 +636,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       }
     }
     for (const url of this.entries.keys()) this.notifyListeners(url);
+    for (const url of missingUrls) if (!this.entries.has(url)) this.notifyListeners(url);
     for (const listener of [...this.resetListeners]) listener();
   }
 

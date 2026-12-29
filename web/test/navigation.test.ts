@@ -25,7 +25,7 @@ test("navigation entrypoint vocabulary", () => {
 
 test("graft console_url allows only same-origin paths or http(s) URLs", () => {
   for (const ok of ["/graft/", "https://console.example/graft", "http://127.0.0.1:8787/graft"]) assert.equal(safeConsoleUrl(ok), ok);
-  for (const bad of ["javascript:alert(1)", "//evil.example/graft", "/\\evil.example", "data:text/html,x", ""]) assert.equal(safeConsoleUrl(bad), "/graft/", bad);
+  for (const bad of ["javascript:alert(1)", "//evil.example/graft", "/\\evil.example", "data:text/html,x", "", "/\t/evil.com", "/\n/evil.com", "/\r/evil.com", "/\t\\evil.com"]) assert.equal(safeConsoleUrl(bad), "/graft/", bad);
   const normalized = normalizeGraftMonitor({ generated_at_ms: 1, window: "24h", summary: { status: "healthy", hosts_total: 1, hosts_healthy: 1, console_url: "javascript:alert(1)" }, live_primary: { configured: true, healthy: true, repos: [] }, hosts: [], guardians: [], alerts: [] });
   assert.equal(normalized.summary.console_url, "/graft/");
 });

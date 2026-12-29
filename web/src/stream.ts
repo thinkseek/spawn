@@ -582,7 +582,11 @@ export class LiveStream {
   }
 
   start(): void {
-    this.stopped = false;
+    if (this.stopped) {
+      this.stopped = false;
+      this.cursor = null;
+      this.current = { ...this.current, last_event_id: null };
+    }
     if (this.started) {
       this.paused = false;
       this.attempt = 0;
@@ -874,7 +878,7 @@ export class LiveStream {
       } else if (!res.ok || res.body === null) {
         failure = `HTTP ${res.status}`;
       } else {
-        failure = await this.read(res.body.getReader(), controller);
+        failure = await this.read(res.body.getReader(), controller, epoch);
         if (controller.signal.aborted) failure = QUIET_FAILURE;
       }
     } catch (cause) {
@@ -906,16 +910,20 @@ export class LiveStream {
   private async read(
     reader: { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<void> },
     controller: AbortController,
+    epoch: number,
   ): Promise<string> {
     const parser = new SseParser();
     const decoder = new TextDecoder();
+    const stale = () => controller.signal.aborted || this.stopped || this.authEpochValue() !== epoch;
     controller.signal.addEventListener("abort", () => void reader.cancel().catch(() => undefined));
     for (;;) {
       const { done, value } = await reader.read();
+      if (stale()) return QUIET_FAILURE;
       if (done) return "the stream ended";
       this.lastByteAt = this.deps.now();
       this.chunksRead += 1;
       for (const frame of parser.feed(decoder.decode(value, { stream: true }))) {
+        if (stale()) return QUIET_FAILURE;
         if (frame.retry !== null) this.retryFloor = frame.retry;
         const { signal, cursor } = frameSignal(frame, this.cursor);
         this.cursor = cursor;

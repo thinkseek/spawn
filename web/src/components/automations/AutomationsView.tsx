@@ -82,11 +82,16 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
   const [busyRunId, setBusyRunId] = useState<number | null>(null);
   const [actError, setActError] = useState<string | null>(null);
   const actionAbortRef = useRef<AbortController | null>(null);
-  useEffect(() => () => actionAbortRef.current?.abort(), []);
+  useEffect(() => () => {
+    actionAbortRef.current?.abort();
+    actionAbortRef.current = null;
+  }, []);
   const beginAction = () => {
     actionAbortRef.current?.abort();
     const controller = new AbortController();
     actionAbortRef.current = controller;
+    setBusyId(null);
+    setBusyRunId(null);
     return controller;
   };
   const board = useStorePoll<AutomationsBoard>(
@@ -106,7 +111,10 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
     } catch (err) {
       if (!controller.signal.aborted) setActError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!controller.signal.aborted) setBusyId(null);
+      if (actionAbortRef.current === controller) {
+        setBusyId(null);
+        setBusyRunId(null);
+      }
     }
   };
 
@@ -120,7 +128,10 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
     } catch (err) {
       if (!controller.signal.aborted) setActError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (!controller.signal.aborted) setBusyRunId(null);
+      if (actionAbortRef.current === controller) {
+        setBusyId(null);
+        setBusyRunId(null);
+      }
     }
   };
 
