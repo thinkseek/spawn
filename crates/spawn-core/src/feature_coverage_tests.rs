@@ -203,3 +203,63 @@ fn glob_matches_handles_double_slash_before_trailing_double_star() {
     assert!(glob_matches("a//**", "a"));
     assert!(!glob_matches("a//**", "b"));
 }
+
+fn boundary_with(patterns: &[&str]) -> BoundaryPolicy {
+    let mut policy = BoundaryPolicy::default_generic_boundary("test");
+    policy.exclusions = patterns
+        .iter()
+        .enumerate()
+        .map(|(index, pattern)| ExclusionRule {
+            id: format!("rule-{index}"),
+            pattern: (*pattern).to_string(),
+            category: "test".to_string(),
+            reason: "test".to_string(),
+        })
+        .collect();
+    policy
+}
+
+#[test]
+fn compiled_and_free_boundary_matchers_agree_on_normalized_patterns_and_paths() {
+    let patterns = [
+        "a//**", "a/**/b", "**/x", "**/x/**", "**/*", "**/?", "a/**", "a/b", "/a/**", "a/",
+    ];
+    let paths = [
+        "a", "a/b", "a/x", "a/x/b", "a//b", "/a/b/", "a/b/c", "x", "**", "a/**", "",
+    ];
+    for pattern in patterns {
+        let policy = boundary_with(&[pattern]);
+        let compiled = CompiledBoundary::new(&policy);
+        for path in paths {
+            assert_eq!(
+                compiled.match_exclusion(path).map(|rule| rule.id.as_str()),
+                match_exclusion(&policy, path).map(|rule| rule.id.as_str()),
+                "pattern {pattern:?} path {path:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn boundary_matchers_normalize_slashes_and_reject_empty_segment_rules() {
+    let invalid = boundary_with(&["a//**"]);
+    let compiled = CompiledBoundary::new(&invalid);
+    for path in ["a", "a/x", "/a/x/"] {
+        assert!(compiled.match_exclusion(path).is_none());
+        assert!(match_exclusion(&invalid, path).is_none());
+    }
+    assert!(glob_matches("a//**", "a") && glob_matches("a//**", "a/x"));
+    assert!(glob_matches("**/*", "a/**"));
+
+    let valid = boundary_with(&["a/**/b", "**/x"]);
+    let compiled = CompiledBoundary::new(&valid);
+    for path in ["a/b", "a/x/b", "a//x/b", "/a/x/b/", "x", "/x/", "a/x"] {
+        let compiled_rule = compiled.match_exclusion(path).expect("compiled match");
+        let free_rule = match_exclusion(&valid, path).expect("free match");
+        assert_eq!(compiled_rule.id, free_rule.id, "path {path:?}");
+    }
+    assert!(compiled.match_exclusion("a/y/c").is_none());
+    assert!(match_exclusion(&valid, "a/y/c").is_none());
+    assert!(compiled.match_exclusion("a/x/c").is_none());
+    assert!(match_exclusion(&valid, "a/x/c").is_none());
+}

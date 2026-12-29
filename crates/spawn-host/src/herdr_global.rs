@@ -562,7 +562,7 @@ impl HerdrGlobalClient {
             engine_hint.as_ref(),
         );
 
-        Ok(Some(DiscoveredTerminal {
+        let mut discovered = DiscoveredTerminal {
             structured_driver: false,
             driver_kind: None,
             address,
@@ -593,7 +593,9 @@ impl HerdrGlobalClient {
             telemetry,
             turn: item["turn"].as_u64().unwrap_or(0),
             keep: item["keep"].as_bool().unwrap_or(false),
-        }))
+        };
+        discovered.redact_metadata();
+        Ok(Some(discovered))
     }
 
     /// Captures a structured [`TuiSnapshot`] across any local or federated terminal.
