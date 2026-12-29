@@ -524,7 +524,12 @@ test("FeatureInspector and ActiveSpineView render all 5 FeatureTruth variants an
             { kind: "link", ref: "link:data", url: "data:text/html,hi", native: false, linked: true },
             { kind: "link", ref: "link:proto", url: "//evil.example", native: false, linked: true },
           ],
-          objective_rows: [{ id: 12, title: "Live objective", status: "open", adt_contract: { summary: "One closed enum", types: ["enum Kind"], invariants: ["No duplicate rows"] } }],
+          objective_rows: [
+            { id: 12, title: "Live objective", status: "open", adt_contract: { summary: "One closed enum", types: ["enum Kind"], invariants: ["No duplicate rows"] } },
+            { id: 13, title: "Constructor status", status: "constructor" },
+            { id: 14, title: "ToString status", status: "toString" },
+            { id: 15, title: "Proto status", status: "__proto__" },
+          ],
         },
         {
           id: "cap-drift", title: "Drifted Cap", kind: "capability",
@@ -558,6 +563,7 @@ test("FeatureInspector and ActiveSpineView render all 5 FeatureTruth variants an
   hasAll(inspect("cap-live"), [
     commitA, proofA, "deploy #77", rootProof, "Root intent (Rule ①)", "intent-live",
     "Claims of live state derive from objective proof.", "ADT contract", "One closed enum", "enum Kind", "No duplicate rows",
+    "constructor", "toString", "__proto__",
   ]);
   const liveSourceHtml = inspect("cap-live");
   hasAll(liveSourceHtml, ['href="https://spawn.example/docs"', 'target="_blank"', 'rel="noopener noreferrer"', "link safe", "link js"]);
@@ -577,6 +583,42 @@ test("FeatureInspector and ActiveSpineView render all 5 FeatureTruth variants an
     mission, model: buildActiveSpineModel(mission, relationIndex, null),
     selectedNodeId: null, onSelectFeature: noop, onResetFocus: noop, onOpenSession: noop,
   }), ['data-single-truth="unverified_live_drift"', 'data-single-truth="verified"']);
+});
+
+test("TruthMiniBar segments keep the canonical live→verified→unproven→drift→undefined order", async () => {
+  const { normalizeFeatureMap } = await import("../src/features.ts");
+  const { buildFeatureMindMapTree, buildRelationIndex } = await import("../src/featuresGraph.ts");
+  const { FeatureMindMap } = await import("../src/components/features/FeatureMindMap.tsx");
+  const commit = "a".repeat(40);
+  const proof = "sha256:" + "b".repeat(64);
+  const map = normalizeFeatureMap({
+    generated_at_ms: T0,
+    missions: [{
+      id: 12, text: "Truth Bar Order",
+      features: [
+        { id: "cap-undefined", title: "Undefined", kind: "capability", single_truth: { kind: "undefined" } },
+        { id: "cap-unproven", title: "Unproven", kind: "capability", single_truth: { kind: "unproven", reason: "pending" } },
+        { id: "cap-verified", title: "Verified", kind: "capability", single_truth: { kind: "verified", commit, proof_hash: proof } },
+        { id: "cap-live", title: "Live", kind: "capability", single_truth: { kind: "live", commit, proof_hash: proof, deploy_event: 1 } },
+        { id: "cap-drift", title: "Drift", kind: "capability", single_truth: { kind: "unverified_live_drift", deploy_event: 2, reason: "no proof" } },
+      ],
+    }],
+  });
+  const mission = map.missions[0];
+  const tree = buildFeatureMindMapTree(mission);
+  const html = renderAt("en", FeatureMindMap, {
+    mission, tree, relationIndex: buildRelationIndex(mission.features),
+    groupingMode: "auto", onGroupingModeChange: noop, selectedNodeId: null, onSelectNode: noop,
+    focusTrigger: 0, fullscreen: false, onToggleFullscreen: noop,
+  });
+  const ordered = [
+    '<span style="[^"]*" class="bg-ok-mark"></span>',
+    '<span style="[^"]*" class="bg-info"></span>',
+    '<span style="[^"]*" class="bg-wait-mark"></span>',
+    '<span style="[^"]*" class="bg-fail-mark"></span>',
+    '<span style="[^"]*" class="bg-line-strong"></span>',
+  ].join("");
+  assert.match(html, new RegExp(ordered), "TruthMiniBar segments must follow canonical display order");
 });
 
 test("issue #622: with the live stream up, a board's failed read is that board's alone; the sidebar stays online", async (t) => {

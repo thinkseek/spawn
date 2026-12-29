@@ -832,7 +832,9 @@ function FeatureDetailBody(p: {
                   </span>
                   {o.status && (
                     <span className={cx("shrink-0", CHIP_MUTED)}>
-                      {OBJ_STATUS[o.status] ? t(OBJ_STATUS[o.status][0], OBJ_STATUS[o.status][1]) : o.status}
+                      {Object.hasOwn(OBJ_STATUS, o.status)
+                        ? t(OBJ_STATUS[o.status][0], OBJ_STATUS[o.status][1])
+                        : o.status}
                     </span>
                   )}
                 </div>
