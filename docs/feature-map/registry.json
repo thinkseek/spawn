@@ -2174,6 +2174,7 @@
         "crates/spawn-core/src/coord/protected.rs",
         "crates/spawn-core/src/coord/tests/chain.rs",
         "crates/spawn-core/src/coord/tests/intent.rs",
+        "crates/spawn-core/src/coord/tests/intent_semantics.rs",
         "crates/spawn-core/src/coord/tests/mod.rs",
         "crates/spawn-core/src/coord/tests/samples.rs",
         "crates/spawn-core/src/coord/text.rs",

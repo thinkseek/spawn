@@ -607,6 +607,37 @@ fn real_check_names(root: &std::path::Path) -> BTreeSet<String> {
 }
 
 #[test]
+fn intent_check_reports_semantic_ambiguity_violations() {
+    let dsl = r"
+node ambiguous
+  must_hold: Keep Ledger Clean.
+  must_hold: keep ledger clean!
+  must_not: ---
+  positive p1 oracle=conservation:wall_gap_ms:0: Same claim
+  counterexample c1 oracle=conservation:wall_gap_ms:0: same claim.
+";
+    let (code, body) = check_bytes(dsl.as_bytes(), false).expect("check");
+    assert_eq!(code, 1);
+    let types: Vec<&str> = body["violations"]
+        .as_array()
+        .expect("violations")
+        .iter()
+        .filter_map(|v| v["type"].as_str())
+        .collect();
+    for expected in [
+        "empty_normalized_clause",
+        "duplicate_clause",
+        "contradictory_witness_claim",
+        "duplicate_conservation_metric",
+    ] {
+        assert!(
+            types.contains(&expected),
+            "missing {expected} in {types:?}: {body}"
+        );
+    }
+}
+
+#[test]
 fn workspace_intent_specs_verify_and_anchor_real_tests() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let real_tests = real_rust_test_names(&root);

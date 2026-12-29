@@ -15,7 +15,7 @@ doc_enums! {
     #[doc = "Machine-checkable oracle anchoring a [`Witness`]."] #[derive(Hash)] "kind" WitnessOracle { Check { name: Text<200> }, Test { name: Text<200> }, Scenario { name: Text<200> }, Conservation { metric: Text<120>, max_violation: u64 } };
     #[doc = "Falsifiable witness pinning the positive or negative boundary of an [`IntentSpec`]."] "polarity" Witness { Positive { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> }, Counterexample { id: Text<64>, claim: Text<400>, #[serde(default, skip_serializing_if = "Option::is_none")] oracle: Option<WitnessOracle> } };
     #[doc = "Independent cross-model tightness audit kind."] #[derive(Copy)] "kind" TightnessCheckKind { AdversarialSpecGaming {}, BlindRoundTrip {} };
-    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, InvalidConservationMetric { node_id: Text<120>, witness_id: Text<64>, metric: Text<120> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, DuplicateRefinementEdge { parent_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentMustHoldUncovered { parent_id: Text<120>, must_hold: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, UnknownCoverWitness { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessClaimDrifted { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, DisconnectedNode { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, ReceiptEncoding { reason: String }, StructuralLimit { scope: String, count: usize, limit: usize } };
+    #[doc = "Closed set of mechanical intent clarity and refinement violations."] "type" IntentViolation { DuplicateNodeId { node_id: Text<120> }, MissingPositiveWitness { node_id: Text<120> }, MissingCounterexampleWitness { node_id: Text<120> }, DuplicateWitnessId { node_id: Text<120>, witness_id: Text<64> }, EmptyNormalizedClause { node_id: Text<120>, field: Text<32>, raw: Text<400> }, DuplicateClause { node_id: Text<120>, field: Text<32>, clause: Text<400> }, ContradictoryWitnessClaim { node_id: Text<120>, positive_id: Text<64>, counterexample_id: Text<64>, claim: Text<400> }, DuplicateConservationMetric { node_id: Text<120>, metric: Text<120> }, BoundaryOverlap { node_id: Text<120>, claim: Text<400> }, UnanchoredWitness { node_id: Text<120>, witness_id: Text<64> }, InvalidConservationMetric { node_id: Text<120>, witness_id: Text<64>, metric: Text<120> }, SelfReviewedTightness { node_id: Text<120>, actor_id: Text<120> }, UnclosedExploit { node_id: Text<120>, exploit_id: Text<64> }, MissingNode { node_id: Text<120> }, DuplicateChild { parent_id: Text<120>, child_id: Text<120> }, DuplicateRefinementEdge { parent_id: Text<120> }, SelfRefinement { node_id: Text<120> }, ParentMustNotDropped { parent_id: Text<120>, child_id: Text<120>, must_not: Text<400> }, ParentMustHoldUncovered { parent_id: Text<120>, must_hold: Text<400> }, ParentWitnessUncovered { parent_id: Text<120>, witness_id: Text<64> }, UnknownCoverWitness { parent_id: Text<120>, witness_id: Text<64> }, ChildMissingMappedWitness { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessClaimDrifted { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, WitnessOracleDowngraded { parent_id: Text<120>, child_id: Text<120>, witness_id: Text<64> }, OrphanChildNode { parent_id: Text<120>, child_id: Text<120> }, SiblingSemanticDuplicate { parent_id: Text<120>, left_child: Text<120>, right_child: Text<120> }, RefinementCycle { node_id: Text<120> }, DisconnectedNode { node_id: Text<120> }, WitnessAcceptanceUnmatched { node_id: Text<120>, witness_id: Text<64>, oracle: WitnessOracle }, ReceiptEncoding { reason: String }, StructuralLimit { scope: String, count: usize, limit: usize } };
 }
 doc_structs! {
     #[doc = "Cross-model tightness audit record on an [`IntentSpec`]."] TightnessCheck { kind: TightnessCheckKind, author_id: Text<120>, reviewer_id: Text<120>, #[serde(default, skip_serializing_if = "Vec::is_empty")] surviving_exploits: Vec<Text<64>> };
@@ -65,14 +65,77 @@ const MAX_DSL_BYTES: usize = 1 << 20;
 const MAX_DSL_LINES: usize = 16_384;
 const MAX_DSL_LINE_BYTES: usize = 8192;
 const MAX_DSL_TOKENS: usize = 65_536;
+#[inline]
+fn norm_text_unicode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    let mut has_capital_sigma = false;
+    for ch in raw.chars() {
+        if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if ch == 'Σ' {
+            has_capital_sigma = true;
+            out.push(ch);
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    if has_capital_sigma {
+        // Final-sigma context depends on the next character of the whole string.
+        out.to_lowercase()
+    } else {
+        out
+    }
+}
+#[inline]
+fn norm_text_append(raw: &str, out: &mut String) {
+    if raw.is_ascii() {
+        let start = out.len();
+        let mut pending_space = false;
+        for &b in raw.as_bytes() {
+            if matches!(b, b'.' | b',' | b';' | b':' | b'!' | b'?') {
+                continue;
+            }
+            if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+                if out.len() > start {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        out.push_str(&norm_text_unicode(raw));
+    }
+}
+#[inline]
 pub(super) fn norm_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|ch| !matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'))
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(raw.len());
+    norm_text_append(raw, &mut out);
+    out
+}
+#[inline]
+fn vacuous_norm(norm: &str) -> bool {
+    if norm.is_ascii() {
+        !norm.bytes().any(|b| b.is_ascii_alphanumeric())
+    } else {
+        !norm.chars().any(char::is_alphanumeric)
+    }
 }
 fn valid_metric(raw: &str) -> bool {
     !raw.is_empty()
@@ -340,7 +403,7 @@ struct RawNode {
     id: Text<120>,
     holds: Vec<Text<400>>,
     nots: Vec<Text<400>>,
-    not_norm: Set<String>,
+    not_norm: Option<Set<String>>,
     wits: Vec<Witness>,
     tightness: Vec<TightnessCheck>,
 }
@@ -367,7 +430,7 @@ pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
                 if raw.len() >= MAX_CHAIN_NODES { return Err(format!("line {ln}: node limit {MAX_CHAIN_NODES} exceeded")); }
                 let id = txt(arg, ln)?;
                 index.entry(id.as_str().to_owned()).or_insert(raw.len());
-                raw.push(RawNode { id, holds: Vec::new(), nots: Vec::new(), not_norm: Set::new(), wits: Vec::new(), tightness: Vec::new() });
+                raw.push(RawNode { id, holds: Vec::new(), nots: Vec::new(), not_norm: None, wits: Vec::new(), tightness: Vec::new() });
                 in_edge = false;
             }
             (_, "refine") => {
@@ -395,12 +458,14 @@ pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
                 let idx = *index.get(pid.as_str()).ok_or_else(bad)?;
                 let inherited = raw[idx].nots.clone();
                 let nd = raw.last_mut().ok_or_else(bad)?;
+                let RawNode { nots, not_norm, .. } = nd;
+                let norms = not_norm.get_or_insert_with(|| nots.iter().map(|c| norm_text(c.as_str())).collect());
                 for mn in inherited {
-                    if nd.not_norm.insert(norm_text(mn.as_str())) {
-                        if nd.nots.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_not limit {MAX_CLAUSES} exceeded")); }
+                    if norms.insert(norm_text(mn.as_str())) {
+                        if nots.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_not limit {MAX_CLAUSES} exceeded")); }
                         total_clauses += 1;
                         if total_clauses > MAX_TOTAL_CLAUSES { return Err(format!("line {ln}: total clause limit {MAX_TOTAL_CLAUSES} exceeded")); }
-                        nd.nots.push(mn);
+                        nots.push(mn);
                     }
                 }
             }
@@ -418,7 +483,9 @@ pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
                         total_clauses += 1;
                         if total_clauses > MAX_TOTAL_CLAUSES { return Err(format!("line {ln}: total clause limit {MAX_TOTAL_CLAUSES} exceeded")); }
                         let clause: Text<400> = txt(arg, ln)?;
-                        nd.not_norm.insert(norm_text(clause.as_str()));
+                        if let Some(norms) = nd.not_norm.as_mut() {
+                            norms.insert(norm_text(clause.as_str()));
+                        }
                         nd.nots.push(clause);
                     }
                     "positive" | "counterexample" => {
@@ -459,22 +526,139 @@ pub fn verify_intent_node(node: &IntentSpec, require_oracles: bool) -> Vec<Inten
     verify_node(node, require_oracles, None)
 }
 #[rustfmt::skip]
+fn clause_field(name: &str) -> Text<32> { Text::new(name).expect("static field") }
+struct NodeNorms<'a> {
+    node: &'a IntentSpec,
+    norm: String,
+    holds: Vec<(&'a Text<400>, (usize, usize))>,
+    nots: Vec<(&'a Text<400>, (usize, usize))>,
+    claims: Vec<(usize, usize)>,
+}
+impl<'a> NodeNorms<'a> {
+    fn new(node: &'a IntentSpec) -> Self {
+        let capacity = node
+            .must_hold
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.as_str().len()))
+            .saturating_add(
+                node.must_not
+                    .iter()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.as_str().len())),
+            )
+            .saturating_add(node.witnesses.iter().fold(0usize, |acc, w| {
+                acc.saturating_add(w.claim().as_str().len())
+            }));
+        let mut norm = String::with_capacity(capacity);
+        let mut holds = Vec::with_capacity(node.must_hold.len());
+        for clause in node.must_hold.iter() {
+            let start = norm.len();
+            norm_text_append(clause.as_str(), &mut norm);
+            holds.push((clause, (start, norm.len())));
+        }
+        let mut nots = Vec::with_capacity(node.must_not.len());
+        for clause in node.must_not.iter() {
+            let start = norm.len();
+            norm_text_append(clause.as_str(), &mut norm);
+            nots.push((clause, (start, norm.len())));
+        }
+        let mut claims = Vec::with_capacity(node.witnesses.len());
+        for witness in node.witnesses.iter() {
+            let start = norm.len();
+            norm_text_append(witness.claim().as_str(), &mut norm);
+            claims.push((start, norm.len()));
+        }
+        Self {
+            node,
+            norm,
+            holds,
+            nots,
+            claims,
+        }
+    }
+    fn slice(&self, range: (usize, usize)) -> &str {
+        &self.norm[range.0..range.1]
+    }
+}
+fn node_norms_bounded(node: &IntentSpec) -> bool {
+    node.must_hold.len() <= MAX_CLAUSES
+        && node.must_not.len() <= MAX_CLAUSES
+        && node.witnesses.len() <= MAX_WITNESSES
+}
+#[rustfmt::skip]
+fn unique_norm(clauses: &[Text<400>]) -> Vec<(&Text<400>, String)> {
+    let mut seen = Set::new();
+    clauses.iter().filter_map(|clause| { let norm = norm_text(clause.as_str()); seen.insert(norm.clone()).then_some((clause, norm)) }).collect()
+}
+#[derive(Default)]
+struct ClaimState {
+    positive: Option<usize>,
+    counterexample: Option<usize>,
+    reported: bool,
+}
+#[rustfmt::skip]
 fn verify_node(node: &IntentSpec, require_oracles: bool, producer: Option<&str>) -> Vec<IntentViolation> {
+    verify_node_norms(node, None, require_oracles, producer)
+}
+#[rustfmt::skip]
+fn verify_node_norms<'a>(node: &'a IntentSpec, norms: Option<&NodeNorms<'a>>, require_oracles: bool, producer: Option<&str>) -> Vec<IntentViolation> {
     for (scope, count, limit) in [("must_hold", node.must_hold.len(), MAX_CLAUSES), ("must_not", node.must_not.len(), MAX_CLAUSES), ("witnesses", node.witnesses.len(), MAX_WITNESSES), ("tightness_checks", node.tightness_checks.len(), MAX_TIGHTNESS)] {
         if count > limit { return vec![IntentViolation::StructuralLimit { scope: scope.into(), count, limit }]; }
     }
-    let (id, mut out, mut seen, mut ce_ids) = (&node.id, Vec::new(), Set::new(), Set::new());
-    for wt in node.witnesses.iter() {
-        emit!(!seen.insert(wt.id().as_str()) => out, DuplicateWitnessId { node_id: id.clone(), witness_id: wt.id().clone() });
-        if !wt.is_positive() { ce_ids.insert(wt.id().as_str()); }
+    let owned;
+    let norms = if let Some(n) = norms { n } else { owned = NodeNorms::new(node); &owned };
+    let (id, mut out) = (&node.id, Vec::new());
+    let (mut seen_ids, mut claim_states, mut seen_metrics): (Map<&str, u8>, Map<&str, ClaimState>, Set<&str>) = (Map::new(), Map::new(), Set::new());
+    let (mut has_positive, mut has_counterexample) = (false, false);
+    for (wi, wt) in node.witnesses.iter().enumerate() {
+        let norm = norms.slice(norms.claims[wi]);
+        emit!(vacuous_norm(norm) => out, EmptyNormalizedClause { node_id: id.clone(), field: clause_field("claim"), raw: wt.claim().clone() });
+        let positive = wt.is_positive();
+        let flag = if positive { 1u8 } else { 2u8 };
+        let existed = { let slot = seen_ids.entry(wt.id().as_str()).or_insert(0); let existed = *slot != 0; *slot |= flag; existed };
+        emit!(existed => out, DuplicateWitnessId { node_id: id.clone(), witness_id: wt.id().clone() });
+        if positive { has_positive = true; } else { has_counterexample = true; }
+        let state = claim_states.entry(norm).or_default();
+        if positive {
+            if let Some(ci) = state.counterexample && !state.reported {
+                state.reported = true;
+                emit!(out => ContradictoryWitnessClaim { node_id: id.clone(), positive_id: wt.id().clone(), counterexample_id: node.witnesses[ci].id().clone(), claim: wt.claim().clone() });
+            }
+            state.positive.get_or_insert(wi);
+        } else {
+            if let Some(pi) = state.positive && !state.reported {
+                state.reported = true;
+                emit!(out => ContradictoryWitnessClaim { node_id: id.clone(), positive_id: node.witnesses[pi].id().clone(), counterexample_id: wt.id().clone(), claim: wt.claim().clone() });
+            }
+            state.counterexample.get_or_insert(wi);
+        }
         emit!(require_oracles && wt.oracle().is_none() => out, UnanchoredWitness { node_id: id.clone(), witness_id: wt.id().clone() });
-        if let Some(WitnessOracle::Conservation { metric, .. }) = wt.oracle() { emit!(!valid_metric(metric.as_str()) => out, InvalidConservationMetric { node_id: id.clone(), witness_id: wt.id().clone(), metric: metric.clone() }); }
+        if let Some(WitnessOracle::Conservation { metric, .. }) = wt.oracle() {
+            emit!(!valid_metric(metric.as_str()) => out, InvalidConservationMetric { node_id: id.clone(), witness_id: wt.id().clone(), metric: metric.clone() });
+            emit!(!seen_metrics.insert(metric.as_str()) => out, DuplicateConservationMetric { node_id: id.clone(), metric: metric.clone() });
+        }
         if over_budget(&mut out) { return out; }
     }
-    emit!(!node.witnesses.iter().any(Witness::is_positive) => out, MissingPositiveWitness { node_id: id.clone() });
-    emit!(ce_ids.is_empty() => out, MissingCounterexampleWitness { node_id: id.clone() });
-    let holds: Set<_> = node.must_hold.iter().map(|x| norm_text(x.as_str())).collect();
-    for mn in node.must_not.iter() { emit!(holds.contains(&norm_text(mn.as_str())) => out, BoundaryOverlap { node_id: id.clone(), claim: mn.clone() }); }
+    emit!(!has_positive => out, MissingPositiveWitness { node_id: id.clone() });
+    emit!(!has_counterexample => out, MissingCounterexampleWitness { node_id: id.clone() });
+    let mut holds: Set<&str> = Set::new();
+    for (clause, range) in &norms.holds {
+        let norm = norms.slice(*range);
+        emit!(vacuous_norm(norm) => out, EmptyNormalizedClause { node_id: id.clone(), field: clause_field("must_hold"), raw: (*clause).clone() });
+        emit!(!holds.insert(norm) => out, DuplicateClause { node_id: id.clone(), field: clause_field("must_hold"), clause: (*clause).clone() });
+        if over_budget(&mut out) { return out; }
+    }
+    let mut nots_seen: Set<&str> = Set::new();
+    for (clause, range) in &norms.nots {
+        let norm = norms.slice(*range);
+        emit!(vacuous_norm(norm) => out, EmptyNormalizedClause { node_id: id.clone(), field: clause_field("must_not"), raw: (*clause).clone() });
+        emit!(!nots_seen.insert(norm) => out, DuplicateClause { node_id: id.clone(), field: clause_field("must_not"), clause: (*clause).clone() });
+        if over_budget(&mut out) { return out; }
+    }
+    for (mn, range) in &norms.nots {
+        let norm = norms.slice(*range);
+        emit!(holds.contains(norm) => out, BoundaryOverlap { node_id: id.clone(), claim: (*mn).clone() });
+        if over_budget(&mut out) { return out; }
+    }
     for tc in &node.tightness_checks {
         if tc.surviving_exploits.len() > MAX_WITNESSES { return vec![IntentViolation::StructuralLimit { scope: "exploits".into(), count: tc.surviving_exploits.len(), limit: MAX_WITNESSES }]; }
         let actors_same = same_model_family(tc.author_id.as_str(), tc.reviewer_id.as_str());
@@ -482,7 +666,7 @@ fn verify_node(node: &IntentSpec, require_oracles: bool, producer: Option<&str>)
         emit!(actors_same || !parseable_identity(tc.author_id.as_str()) => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.author_id.clone() });
         emit!(producer_review || !parseable_identity(tc.reviewer_id.as_str()) => out, SelfReviewedTightness { node_id: id.clone(), actor_id: tc.reviewer_id.clone() });
         for ex in &tc.surviving_exploits {
-            emit!(!ce_ids.contains(ex.as_str()) => out, UnclosedExploit { node_id: id.clone(), exploit_id: ex.clone() });
+            emit!(seen_ids.get(ex.as_str()).is_none_or(|flags| flags & 2 == 0) => out, UnclosedExploit { node_id: id.clone(), exploit_id: ex.clone() });
             if over_budget(&mut out) { return out; }
         }
         if over_budget(&mut out) { return out; }
@@ -490,13 +674,20 @@ fn verify_node(node: &IntentSpec, require_oracles: bool, producer: Option<&str>)
     out
 }
 #[rustfmt::skip]
-fn unique_norm(clauses: &[Text<400>]) -> Vec<(&Text<400>, String)> {
-    let mut seen = Set::new();
-    clauses.iter().filter_map(|clause| { let norm = norm_text(clause.as_str()); seen.insert(norm.clone()).then_some((clause, norm)) }).collect()
+fn build_norms<'a>(nodes: &Nodes<'a>) -> Map<&'a str, NodeNorms<'a>> {
+    let mut out = Map::new();
+    for (&id, &node) in nodes {
+        if node_norms_bounded(node) { out.insert(id, NodeNorms::new(node)); }
+    }
+    out
 }
 /// Verify monotone `must_not` inheritance, witness sufficiency/oracle preservation, and child necessity.
 #[rustfmt::skip]
-pub fn verify_refinement_edge<'a>(edge: &RefinementEdge, nodes: &Nodes<'a>) -> Vec<IntentViolation> {
+pub fn verify_refinement_edge(edge: &RefinementEdge, nodes: &Nodes<'_>) -> Vec<IntentViolation> {
+    verify_refinement_edge_norms(edge, nodes, &build_norms(nodes))
+}
+#[rustfmt::skip]
+fn verify_refinement_edge_norms<'a>(edge: &RefinementEdge, nodes: &Nodes<'a>, norms_by_id: &Map<&'a str, NodeNorms<'a>>) -> Vec<IntentViolation> {
     if edge.child_ids.len() > MAX_EDGE_CHILDREN { return vec![IntentViolation::StructuralLimit { scope: "children".into(), count: edge.child_ids.len(), limit: MAX_EDGE_CHILDREN }]; }
     if edge.witness_map.len() > MAX_COVER_KEYS { return vec![IntentViolation::StructuralLimit { scope: "cover_witnesses".into(), count: edge.witness_map.len(), limit: MAX_COVER_KEYS }]; }
     let max_targets = edge.witness_map.values().map(|v| v.len()).max().unwrap_or(0);
@@ -522,11 +713,12 @@ pub fn verify_refinement_edge<'a>(edge: &RefinementEdge, nodes: &Nodes<'a>) -> V
             if count > limit { return vec![IntentViolation::StructuralLimit { scope: scope.into(), count, limit }]; }
         }
     }
+    let pn = norms_by_id.get(pid.as_str()).expect("parent norms");
     let known: Set<_> = parent.witnesses.iter().map(|w| w.id().as_str()).collect();
     for wid in edge.witness_map.keys() { emit!(!known.contains(wid.as_str()) => out, UnknownCoverWitness { parent_id: pid.clone(), witness_id: wid.clone() }); }
     let mut covered = Set::new();
     let mut wit_idx: Map<&'a str, Map<(&'a str, bool), &'a Witness>> = Map::new();
-    for pw in parent.witnesses.iter() {
+    for (pi, pw) in parent.witnesses.iter().enumerate() {
         let Some(targets) = edge.witness_map.get(pw.id()) else {
             emit!(out => ParentWitnessUncovered { parent_id: pid.clone(), witness_id: pw.id().clone() });
             if over_budget(&mut out) { return out; }
@@ -542,6 +734,7 @@ pub fn verify_refinement_edge<'a>(edge: &RefinementEdge, nodes: &Nodes<'a>) -> V
             }
             covered.insert(cid.as_str());
             let Some(&ch) = nodes.get(cid.as_str()) else { continue; };
+            let ch_norms = norms_by_id.get(cid.as_str()).expect("child norms");
             let idx = wit_idx.entry(ch.id.as_str()).or_insert_with(|| ch.witnesses.iter().map(|w| ((w.id().as_str(), w.is_positive()), w)).collect());
             let Some(&cw) = idx.get(&(pw.id().as_str(), pw.is_positive())) else {
                 emit!(out => ChildMissingMappedWitness { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
@@ -554,25 +747,27 @@ pub fn verify_refinement_edge<'a>(edge: &RefinementEdge, nodes: &Nodes<'a>) -> V
                 (None, _) => true,
             };
             emit!(!oracle_ok => out, WitnessOracleDowngraded { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
-            emit!(norm_text(cw.claim().as_str()) != norm_text(pw.claim().as_str()) => out, WitnessClaimDrifted { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
+            let ci = ch.witnesses.iter().position(|w| std::ptr::eq(w, cw)).expect("witness index");
+            emit!(ch_norms.slice(ch_norms.claims[ci]) != pn.slice(pn.claims[pi]) => out, WitnessClaimDrifted { parent_id: pid.clone(), child_id: cid.clone(), witness_id: pw.id().clone() });
             if over_budget(&mut out) { return out; }
         }
     }
     let parent_not = unique_norm(parent.must_not.as_slice());
     let parent_hold = unique_norm(parent.must_hold.as_slice());
-    let mut seen_holds: Map<Set<String>, usize> = Map::new();
-    let mut union: Set<String> = Set::new();
+    let mut seen_holds: Map<Set<&str>, usize> = Map::new();
+    let mut union: Set<&str> = Set::new();
     for (idx, &ch) in res.iter().enumerate() {
         emit!(!covered.contains(ch.id.as_str()) => out, OrphanChildNode { parent_id: pid.clone(), child_id: ch.id.clone() });
-        let cmn: Set<_> = ch.must_not.iter().map(|x| norm_text(x.as_str())).collect();
+        let ch_norms = norms_by_id.get(ch.id.as_str()).expect("child norms");
+        let cmn: Set<&str> = ch_norms.nots.iter().map(|(_, range)| ch_norms.slice(*range)).collect();
         for (mn, norm) in &parent_not {
             emit!(!cmn.contains(norm.as_str()) => out, ParentMustNotDropped { parent_id: pid.clone(), child_id: ch.id.clone(), must_not: (*mn).clone() });
             if over_budget(&mut out) { return out; }
         }
-        let hs: Set<String> = ch.must_hold.iter().map(|x| norm_text(x.as_str())).collect();
+        let hs: Set<&str> = ch_norms.holds.iter().map(|(_, range)| ch_norms.slice(*range)).collect();
         if let Some(&prev) = seen_holds.get(&hs) { emit!(out => SiblingSemanticDuplicate { parent_id: pid.clone(), left_child: res[prev].id.clone(), right_child: ch.id.clone() }); }
         else { seen_holds.insert(hs.clone(), idx); }
-        union.extend(hs);
+        union.extend(hs.iter().copied());
     }
     for (mh, norm) in &parent_hold {
         emit!(!union.contains(norm.as_str()) => out, ParentMustHoldUncovered { parent_id: pid.clone(), must_hold: (*mh).clone() });
@@ -599,13 +794,15 @@ pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes 
         let linked: Set<_> = chain.edges.iter().flat_map(|ed| std::iter::once(ed.parent_id.as_str()).chain(ed.child_ids.iter().map(Text::as_str))).collect();
         for nd in chain.nodes.iter() { emit!(!linked.contains(nd.id.as_str()) => out, DisconnectedNode { node_id: nd.id.clone() }); }
     }
+    let norms = if chain.edges.is_empty() { Map::new() } else { build_norms(&nodes) };
     for nd in chain.nodes.iter() {
         let leaf = leaf_oracles && !adj.contains_key(&nd.id);
-        out.extend(verify_intent_node(nd, leaf));
+        let cached = norms.get(nd.id.as_str()).filter(|norms| std::ptr::eq(norms.node, nd));
+        out.extend(verify_node_norms(nd, cached, leaf, None));
         if over_budget(&mut out) { return Err(out); }
     }
     for ed in &chain.edges {
-        out.extend(verify_refinement_edge(ed, &nodes));
+        out.extend(verify_refinement_edge_norms(ed, &nodes, &norms));
         if over_budget(&mut out) { return Err(out); }
     }
     if !out.is_empty() { return Err(out); }

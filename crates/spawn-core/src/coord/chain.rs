@@ -1419,15 +1419,25 @@ fn is_ignorable_format_char(ch: char) -> bool {
 }
 
 pub(super) fn canonical_principal(raw: &str) -> String {
-    let stripped: String = raw
-        .chars()
-        .filter(|&ch| !ch.is_control() && !is_ignorable_format_char(ch))
-        .collect();
-    stripped
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || is_ignorable_format_char(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
 }
 
 struct AttestationCtx<'a, F> {

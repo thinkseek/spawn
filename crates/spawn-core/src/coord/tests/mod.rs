@@ -4,4 +4,5 @@
 
 mod chain;
 mod intent;
+mod intent_semantics;
 mod samples;
