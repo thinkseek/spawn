@@ -801,3 +801,81 @@ fn automation_cancel_ops_clear_gated_accepted_and_landing_tasks() {
         .get(0);
     assert_eq!(stop_epoch, 2);
 }
+
+#[test]
+fn complete_cancelled_run_charges_only_ledger_cost_not_estimate() {
+    let (store, schema) = store("auto_complete_cancel_cost");
+    let mut db = admin(&schema);
+    let mission_id = store
+        .mission_add(
+            "External cancel cost",
+            &json!(["/repo/ext-cancel"]),
+            "owner",
+        )
+        .unwrap();
+    let auto_id = make_event_auto(&store, mission_id, "ext-cancel", 500_000);
+
+    // Case 1: zero ledger rows -> estimate (40_000) must NOT be charged on Cancelled.
+    let req1 = admit_event(
+        auto_id,
+        event_dedup_key("github", "ec-1"),
+        ("github", "ec-1"),
+        1_000,
+        40_000,
+    );
+    let AdmitRunOutcome::Admitted { run_id: run1, .. } = store.admit_automation_run(&req1).unwrap()
+    else {
+        panic!("run1 admitted");
+    };
+    store
+        .complete_automation_run(&CompleteRunRequest {
+            run_id: run1,
+            status: RunStatus::Cancelled,
+            cost_usd_micros: 40_000,
+            deliverable_ref: None,
+            outbound_state: OutboundState::NotRequired {},
+            decision_needed: None,
+            finished_at_ms: 2_000,
+        })
+        .unwrap();
+    let r1 = runs(&store, auto_id)
+        .into_iter()
+        .find(|r| r.id == run1)
+        .unwrap();
+    assert_eq!((r1.status, r1.cost_usd_micros), (RunStatus::Cancelled, 0));
+    assert_eq!(spent_usd(&store, mission_id), 0);
+
+    // Case 2: partial ledger row -> charges strictly ledger_cost (256), not estimate (40_000).
+    let req2 = admit_event(
+        auto_id,
+        event_dedup_key("github", "ec-2"),
+        ("github", "ec-2"),
+        3_000,
+        40_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id: run2,
+        task_id: Some(task2),
+    } = store.admit_automation_run(&req2).unwrap()
+    else {
+        panic!("run2 admitted");
+    };
+    insert_cost(&mut db, "ec-cost-2", task2, mission_id, "0.000256");
+    store
+        .complete_automation_run(&CompleteRunRequest {
+            run_id: run2,
+            status: RunStatus::Cancelled,
+            cost_usd_micros: 40_000,
+            deliverable_ref: None,
+            outbound_state: OutboundState::NotRequired {},
+            decision_needed: None,
+            finished_at_ms: 4_000,
+        })
+        .unwrap();
+    let r2 = runs(&store, auto_id)
+        .into_iter()
+        .find(|r| r.id == run2)
+        .unwrap();
+    assert_eq!((r2.status, r2.cost_usd_micros), (RunStatus::Cancelled, 256));
+    assert_eq!(spent_usd(&store, mission_id), 256);
+}

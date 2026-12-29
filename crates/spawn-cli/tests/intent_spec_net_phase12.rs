@@ -728,7 +728,8 @@ fn model_family_owner_automation_and_web_guard_source_contract() {
     for (a, b) in [("claude-opus-4", "claude@opus-4"), ("claude-opus-4", "claude+sonnet-4"), ("gpt-5", "gpt=5")] {
         assert!(same_model_family(a, b), "{a} vs {b} must share a family");
     }
-    assert!(!same_model_family("claude-sonnet-4", "claude/gemini-3-pro"));
+    assert!(same_model_family("claude-sonnet-4", "claude/gemini-3-pro"));
+    assert!(!same_model_family("claude-sonnet-4", "google/gemini-3-pro"));
     let auth = OutboundAuth::PublishAuthorized { channel: "sandbox_sink".into(), allowed_recipients: vec!["a@example.invalid".into()], grant_id: "g".into(), expires_at_ms: None };
     let target = DeliveryTarget::OutboundChannel { channel: "sandbox_sink".into(), recipient: "a@example.invalid".into() };
     let sending = OutboundState::Sending { idempotency_key: "k".into(), channel: "sandbox_sink".into(), recipient: "a@example.invalid".into(), draft_ref: "d".into(), attempted_at_ms: 1_000, verify_attempts: 0 };

@@ -85,7 +85,7 @@ fn model_family_base(tok: &str) -> Option<&'static str> {
         "claude", "gpt", "gemini", "deepseek", "seed", "qwen", "llama", "o1", "o3", "o4", "grok",
         "kimi", "glm", "phi", "command",
     ];
-    const ALIASES: [(&str, &str); 7] = [
+    const ALIASES: [(&str, &str); 10] = [
         ("mistral", "mistral"),
         ("mixtral", "mistral"),
         ("codestral", "mistral"),
@@ -93,6 +93,9 @@ fn model_family_base(tok: &str) -> Option<&'static str> {
         ("sonnet", "claude"),
         ("opus", "claude"),
         ("haiku", "claude"),
+        ("nova", "nova"),
+        ("openai", "gpt"),
+        ("anthropic", "claude"),
     ];
     let with_version = |name: &str| {
         tok == name
@@ -164,14 +167,51 @@ pub(super) fn model_family(raw: &str) -> String {
                 | "large"
         )
     };
+    let is_size_or_rev = |tok: &str| {
+        let bytes = tok.as_bytes();
+        if let Some((&last, prefix)) = bytes.split_last()
+            && matches!(last, b'b' | b'k' | b'm')
+            && !prefix.is_empty()
+            && prefix.iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+        if let Some(rest) = tok.strip_prefix("rev")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        matches!(
+            tok,
+            "lite" | "micro" | "premier" | "ultra" | "air" | "base" | "chat"
+        )
+    };
     let mut end = toks.len();
-    while end > 1 && (is_version(toks[end - 1]) || is_effort(toks[end - 1])) {
+    while end > 1
+        && (is_version(toks[end - 1]) || is_effort(toks[end - 1]) || is_size_or_rev(toks[end - 1]))
+    {
         end -= 1;
     }
     toks[..end].join("-")
 }
+fn recognized_families(raw: &str) -> Set<&'static str> {
+    let canonical = canonical_principal(raw);
+    canonical
+        .split('/')
+        .flat_map(|part| {
+            part.split(|ch: char| !ch.is_ascii_alphanumeric())
+                .filter(|tok| !tok.is_empty())
+        })
+        .filter_map(model_family_base)
+        .collect()
+}
 /// Whether two principal or model identifiers belong to the same model family.
 pub fn same_model_family(a: &str, b: &str) -> bool {
+    let (ra, rb) = (recognized_families(a), recognized_families(b));
+    if !ra.is_empty() && !rb.is_empty() {
+        return !ra.is_disjoint(&rb);
+    }
     let (fa, fb) = (model_family(a), model_family(b));
     if fa.is_empty() || fb.is_empty() {
         canonical_principal(a) == canonical_principal(b)

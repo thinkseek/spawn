@@ -263,3 +263,23 @@ fn boundary_matchers_normalize_slashes_and_reject_empty_segment_rules() {
     assert!(compiled.match_exclusion("a/x/c").is_none());
     assert!(match_exclusion(&valid, "a/x/c").is_none());
 }
+
+#[test]
+fn probe_named_any_segment_dir_rule_does_not_match_every_directory() {
+    let policy = boundary_with(&["**/__probe__/**"]);
+    let compiled = CompiledBoundary::new(&policy);
+    assert!(compiled.match_directory_exclusion("src").is_none());
+    assert!(
+        compiled
+            .match_directory_exclusion("crates/spawn-core")
+            .is_none()
+    );
+    assert!(
+        compiled
+            .match_directory_exclusion("src/__probe__")
+            .is_some()
+    );
+    assert!(compiled.match_directory_exclusion("__probe__").is_some());
+    assert!(compiled.match_exclusion("src/__probe__/a.rs").is_some());
+    assert!(compiled.match_exclusion("src/a.rs").is_none());
+}

@@ -104,6 +104,7 @@ const OWNER_RUNS_FROM: &str = "select min(e.recorded_at_ms) from spawn_events e 
 
 const OVERLAP: i64 = 256;
 const FULL_EVERY_MS: i64 = 3_600_000;
+const MAX_KEPT_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mark {
@@ -126,6 +127,8 @@ impl Mark {
 }
 
 struct Kept {
+    generation: u64,
+    last_used: u64,
     until: i64,
     full_until: i64,
     mark: Option<Mark>,
@@ -155,12 +158,124 @@ impl Kept {
     }
 }
 
-static KEPT: Mutex<BTreeMap<(u64, String), Kept>> = Mutex::new(BTreeMap::new());
+struct KeptCache {
+    next_gen: u64,
+    access_tick: u64,
+    entries: BTreeMap<(u64, String), Kept>,
+}
+
+impl KeptCache {
+    const fn new() -> Self {
+        Self {
+            next_gen: 1,
+            access_tick: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn bump_gen(&mut self) -> u64 {
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.saturating_add(1);
+        generation
+    }
+
+    fn touch(&mut self) -> u64 {
+        self.access_tick = self.access_tick.saturating_add(1);
+        self.access_tick
+    }
+
+    fn plan_facts(&mut self, key: &(u64, String), until_ms: i64, overlap: i64) -> FactsPlan {
+        let overlap = overlap.max(0);
+        let tick = self.touch();
+        let Some(kept) = self.entries.get_mut(key) else {
+            return FactsPlan::Whole { expected_gen: None };
+        };
+        kept.last_used = tick;
+        if until_ms < kept.until {
+            return FactsPlan::Historical;
+        }
+        if until_ms.saturating_sub(kept.full_until) >= FULL_EVERY_MS {
+            return FactsPlan::Whole {
+                expected_gen: Some(kept.generation),
+            };
+        }
+        let Some(mark) = kept.mark.clone() else {
+            return FactsPlan::Whole {
+                expected_gen: Some(kept.generation),
+            };
+        };
+        FactsPlan::Since {
+            expected_gen: kept.generation,
+            kept_until: kept.until,
+            since_seq: kept
+                .control
+                .keys()
+                .next_back()
+                .map_or(i64::MIN, |s| s.saturating_sub(overlap)),
+            since_id: kept
+                .commands
+                .keys()
+                .next_back()
+                .map_or(i64::MIN, |id| id.saturating_sub(overlap)),
+            mark,
+        }
+    }
+
+    fn store_whole(&mut self, key: (u64, String), mut whole: Kept, expected_gen: Option<u64>) {
+        if self.entries.get(&key).map(|cur| cur.generation) != expected_gen {
+            return;
+        }
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= MAX_KEPT_ENTRIES
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, kept)| kept.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        whole.generation = self.bump_gen();
+        whole.last_used = self.touch();
+        self.entries.insert(key, whole);
+    }
+
+    fn merge_since(
+        &mut self,
+        key: &(u64, String),
+        expected_gen: u64,
+        kept_until: i64,
+        mark: &Mark,
+        until_ms: i64,
+        read: &Value,
+    ) -> Option<Value> {
+        let next_gen = self.bump_gen();
+        let tick = self.touch();
+        let kept = self.entries.get_mut(key)?;
+        if kept.generation != expected_gen
+            || kept.until != kept_until
+            || kept.mark.as_ref() != Some(mark)
+        {
+            return None;
+        }
+        kept.merge(read);
+        kept.mark = Mark::of(read);
+        kept.until = until_ms;
+        kept.generation = next_gen;
+        kept.last_used = tick;
+        Some(kept.answer())
+    }
+}
+
+static KEPT: Mutex<KeptCache> = Mutex::new(KeptCache::new());
 
 enum FactsPlan {
     Historical,
-    Whole,
+    Whole {
+        expected_gen: Option<u64>,
+    },
     Since {
+        expected_gen: u64,
         kept_until: i64,
         since_seq: i64,
         since_id: i64,
@@ -168,68 +283,9 @@ enum FactsPlan {
     },
 }
 
-fn lock_kept() -> std::sync::MutexGuard<'static, BTreeMap<(u64, String), Kept>> {
+fn lock_kept() -> std::sync::MutexGuard<'static, KeptCache> {
     KEPT.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn plan_facts(key: &(u64, String), until_ms: i64, overlap: i64) -> FactsPlan {
-    let all = lock_kept();
-    let Some(kept) = all.get(key) else {
-        return FactsPlan::Whole;
-    };
-    if until_ms < kept.until {
-        return FactsPlan::Historical;
-    }
-    if until_ms.saturating_sub(kept.full_until) >= FULL_EVERY_MS {
-        return FactsPlan::Whole;
-    }
-    let Some(mark) = kept.mark.clone() else {
-        return FactsPlan::Whole;
-    };
-    FactsPlan::Since {
-        kept_until: kept.until,
-        since_seq: kept
-            .control
-            .keys()
-            .next_back()
-            .map_or(i64::MIN, |s| s - overlap),
-        since_id: kept
-            .commands
-            .keys()
-            .next_back()
-            .map_or(i64::MIN, |id| id - overlap),
-        mark,
-    }
-}
-
-fn store_whole(key: (u64, String), whole: Kept, force_replace: bool) {
-    let mut all = lock_kept();
-    let keep_existing = !force_replace
-        && all.get(&key).is_some_and(|cur| {
-            cur.until > whole.until && whole.until.saturating_sub(cur.full_until) < FULL_EVERY_MS
-        });
-    if !keep_existing {
-        all.insert(key, whole);
-    }
-}
-
-fn merge_since(
-    key: &(u64, String),
-    kept_until: i64,
-    mark: &Mark,
-    until_ms: i64,
-    read: &Value,
-) -> Option<Value> {
-    let mut all = lock_kept();
-    let kept = all.get_mut(key)?;
-    if kept.until != kept_until || kept.mark.as_ref() != Some(mark) {
-        return None;
-    }
-    kept.merge(read);
-    kept.mark = Mark::of(read);
-    kept.until = until_ms;
-    Some(kept.answer())
 }
 
 impl PostgresStore {
@@ -261,14 +317,16 @@ impl PostgresStore {
         overlap: i64,
     ) -> Result<Value, StoreError> {
         let key = self.facts_key()?;
-        let mut facts = match plan_facts(&key, until_ms, overlap) {
+        let plan = lock_kept().plan_facts(&key, until_ms, overlap);
+        let mut facts = match plan {
             FactsPlan::Historical => self.query_json(FACTS, &[&until_ms])?,
-            FactsPlan::Whole => {
+            FactsPlan::Whole { expected_gen } => {
                 let (read, whole) = self.facts_whole(until_ms)?;
-                store_whole(key, whole, false);
+                lock_kept().store_whole(key, whole, expected_gen);
                 read
             }
             FactsPlan::Since {
+                expected_gen,
                 kept_until,
                 since_seq,
                 since_id,
@@ -289,9 +347,11 @@ impl PostgresStore {
                 )?;
                 if read["still"] != true {
                     let (read, whole) = self.facts_whole(until_ms)?;
-                    store_whole(key, whole, true);
+                    lock_kept().store_whole(key, whole, Some(expected_gen));
                     read
-                } else if let Some(merged) = merge_since(&key, kept_until, &mark, until_ms, &read) {
+                } else if let Some(merged) =
+                    lock_kept().merge_since(&key, expected_gen, kept_until, &mark, until_ms, &read)
+                {
                     merged
                 } else {
                     self.query_json(FACTS, &[&until_ms])?
@@ -327,6 +387,8 @@ impl PostgresStore {
     fn facts_whole(&self, until_ms: i64) -> Result<(Value, Kept), StoreError> {
         let read = self.query_json(FACTS, &[&until_ms])?;
         let mut kept = Kept {
+            generation: 0,
+            last_used: 0,
             until: until_ms,
             full_until: until_ms,
             mark: Mark::of(&read),
@@ -348,5 +410,43 @@ impl PostgresStore {
             &[],
         )?;
         Ok((hasher.finish(), place))
+    }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*;
+    fn sample_kept(until: i64, id: i64, seq: i64) -> Kept {
+        Kept {
+            generation: 0, last_used: 0, until, full_until: until,
+            mark: Some(Mark { id, at: until, session: "session_control".into(), seq }),
+            control: BTreeMap::from([(seq, serde_json::json!({"seq": seq, "id": id}))]),
+            commands: BTreeMap::new(),
+        }
+    }
+    #[test]
+    fn kept_generation_cap_lru_and_saturating_overlap() {
+        let mut cache = KeptCache::new();
+        let key = (1_u64, "db.1.s1".to_string());
+        assert!(matches!(cache.plan_facts(&key, 1_000, 0), FactsPlan::Whole { expected_gen: None }));
+        cache.store_whole(key.clone(), sample_kept(1_000, 10, 1), None);
+        let FactsPlan::Since { expected_gen: g1, kept_until: ku1, mark: m1, .. } = cache.plan_facts(&key, 2_000, 0) else { panic!("expected Since") };
+        cache.store_whole(key.clone(), sample_kept(2_500, 99, 2), Some(g1));
+        cache.store_whole(key.clone(), sample_kept(2_000, 10, 1), Some(g1));
+        assert_eq!(cache.entries[&key].mark.as_ref().unwrap().id, 99);
+        assert!(cache.merge_since(&key, g1, ku1, &m1, 2_000, &serde_json::json!({})).is_none());
+        let FactsPlan::Since { expected_gen: g2, kept_until: ku2, mark: m2, .. } = cache.plan_facts(&key, 3_000, 0) else { panic!("expected Since") };
+        assert!(cache.merge_since(&key, g2, ku2, &m2, 3_000, &serde_json::json!({"mark": {"id": 100, "at": 3_000, "session": "session_control", "seq": 3}, "control": [{"seq": 3, "id": 100}], "commands": []})).is_some());
+        cache.store_whole(key.clone(), sample_kept(2_900, 50, 1), Some(g2));
+        assert_eq!(cache.entries[&key].mark.as_ref().unwrap().id, 100);
+        let mut bounded = KeptCache::new();
+        for i in 0..MAX_KEPT_ENTRIES { bounded.store_whole((i as u64, format!("db.{i}.s")), sample_kept(1_000, i64::try_from(i).unwrap(), 5), None); }
+        let k0 = (0_u64, "db.0.s".to_string());
+        assert!(matches!(bounded.plan_facts(&k0, 2_000, i64::MAX), FactsPlan::Since { since_seq, since_id: i64::MIN, .. } if since_seq == 5_i64.saturating_sub(i64::MAX)));
+        assert!(matches!(bounded.plan_facts(&k0, 2_000, i64::MIN), FactsPlan::Since { since_seq: 5, .. }));
+        bounded.store_whole((999_u64, "db.999.s".into()), sample_kept(1_000, 999, 1), None);
+        assert_eq!(bounded.entries.len(), MAX_KEPT_ENTRIES);
+        assert!(bounded.entries.contains_key(&k0) && !bounded.entries.contains_key(&(1_u64, "db.1.s".into())));
     }
 }

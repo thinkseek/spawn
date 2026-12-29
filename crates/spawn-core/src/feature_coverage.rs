@@ -939,7 +939,6 @@ impl<'a> CompiledPattern<'a> {
             && !segment.contains('/')
             && !segment.contains('*')
             && !segment.contains('?')
-            && segment != "__probe__"
         {
             return Some(Self::AnySegmentDir(segment));
         }

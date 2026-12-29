@@ -347,3 +347,136 @@ fn redact_strings_redacts_json_keys_and_keeps_collisions() {
         .count();
     assert_eq!(redacted_keys, 2, "{collided}");
 }
+
+fn sample_dirty_terminal() -> spawn_core::tui::DiscoveredTerminal {
+    use spawn_core::agent_events::{
+        DiscoveryConfidence, SessionAttachment, SessionDiscoveryMethod, SessionDiscoveryStatus,
+        SessionFileFormat, TerminalTelemetrySummary,
+    };
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{DiscoveredTerminal, ExitCause, TerminalLiveState, TerminalOrigin};
+    use std::collections::BTreeMap;
+
+    DiscoveredTerminal {
+        structured_driver: true,
+        driver_kind: Some("t3\x1b[31m_code\x07".into()),
+        address: "https://alice:s3cr3t@node1/t1\x1b[32m\x00".into(),
+        machine: Some("https://bob:hunter2@n252\u{202e}\x07".into()),
+        name: Some("main\x1b[0m".into()),
+        origin: TerminalOrigin::SpawnManaged {
+            owner_session: "spawn\x07".into(),
+            terminal_name: "term-\x1b[31m1".into(),
+            workspace: Some("/ws/Authorization: Bearer tok_secret\x07".into()),
+        },
+        state: TerminalLiveState::Exited {
+            cause: ExitCause::Lost {
+                reason: Some("killed\x1b[31m PGPASSWORD=hunter2\r\n".into()),
+            },
+        },
+        cwd: "/tmp/\x1b]0;pwn\x07work\x00/repo".into(),
+        title: "title".into(),
+        argv: vec![
+            "curl\x07".into(),
+            "-H".into(),
+            "Authorization: Bearer \x1b[31meyJsecret123\x07".into(),
+            "x".repeat(5000),
+        ],
+        labels: BTreeMap::from([("k\x07".into(), "v\x1b[31m PGPASSWORD=pw\x00".into())]),
+        cols: 80,
+        rows: 24,
+        agent: Some("claude".into()),
+        agent_status: AgentStatus::Idle,
+        current_activity: None,
+        screen_preview: None,
+        session: Some(SessionAttachment {
+            path: "/home/u/\x1b[31mseg.jsonl\x07".into(),
+            format: SessionFileFormat::ClaudeJsonl,
+            method: SessionDiscoveryMethod::ProcessOpenFd,
+            confidence: DiscoveryConfidence::ExactFd,
+            native_session_id: Some("sid\x07-1".into()),
+            cwd: Some("/tmp/s\x07cwd".into()),
+        }),
+        telemetry: Some(TerminalTelemetrySummary {
+            process_count: 1,
+            child_count: 0,
+            total_rss_kib: 100,
+            active_command: Some("cmd\x1b[31m --password hunter2\x07".into()),
+            discovery_status: SessionDiscoveryStatus::ReadFailed {
+                reason: "err\x07 PGPASSWORD=pw".into(),
+            },
+            session_bytes: None,
+            session_mtime_ms: None,
+        }),
+        turn: 1,
+        keep: false,
+    }
+}
+
+#[test]
+fn discovered_terminal_redact_metadata_sanitizes_all_fields_and_preserves_valid_values() {
+    use spawn_core::agent_events::SessionDiscoveryStatus;
+    use spawn_core::tui::{DiscoveredTerminal, ExitCause, TerminalLiveState, TerminalOrigin};
+    use std::collections::BTreeMap;
+
+    let mut term = sample_dirty_terminal();
+    term.redact_metadata();
+
+    assert_eq!(term.driver_kind.as_deref(), Some("t3_code"));
+    assert_eq!(term.address, "https://alice:[redacted]@node1/t1");
+    assert_eq!(term.machine.as_deref(), Some("https://bob:[redacted]@n252"));
+    assert_eq!(term.cwd, "/tmp/work/repo");
+    assert_eq!(term.argv[0], "curl");
+    assert_eq!(term.argv[2], "Authorization: Bearer [redacted]");
+    assert!(term.argv[3].chars().count() <= 4096);
+    assert_eq!(
+        term.labels.get("k").map(String::as_str),
+        Some("v PGPASSWORD=[redacted]")
+    );
+    assert!(matches!(
+        &term.origin,
+        TerminalOrigin::SpawnManaged {
+            owner_session,
+            terminal_name,
+            workspace: Some(ws),
+        } if owner_session == "spawn"
+            && terminal_name == "term-1"
+            && ws == "/ws/Authorization: Bearer [redacted]"
+    ));
+    assert!(matches!(
+        &term.state,
+        TerminalLiveState::Exited {
+            cause: ExitCause::Lost { reason: Some(r) }
+        } if r == "killed PGPASSWORD=[redacted]"
+    ));
+    let sess = term.session.as_ref().unwrap();
+    assert_eq!(sess.path, "/home/u/seg.jsonl");
+    assert_eq!(sess.native_session_id.as_deref(), Some("sid-1"));
+    assert_eq!(sess.cwd.as_deref(), Some("/tmp/scwd"));
+    let tel = term.telemetry.as_ref().unwrap();
+    assert_eq!(
+        tel.active_command.as_deref(),
+        Some("cmd --password [redacted]")
+    );
+    assert!(matches!(
+        &tel.discovery_status,
+        SessionDiscoveryStatus::ReadFailed { reason } if reason == "err PGPASSWORD=[redacted]"
+    ));
+
+    let mut valid = DiscoveredTerminal {
+        address: "n252/t1".into(),
+        machine: Some("n252".into()),
+        cwd: "/data01/projects/spawn".into(),
+        argv: vec!["claude".into(), "--resume".into(), "sess-42".into()],
+        labels: BTreeMap::from([("spawn_owner".into(), "spawn".into())]),
+        ..term
+    };
+    valid.redact_metadata();
+    assert_eq!(valid.address, "n252/t1");
+    assert_eq!(valid.machine.as_deref(), Some("n252"));
+    assert_eq!(valid.cwd, "/data01/projects/spawn");
+    assert_eq!(valid.argv, vec!["claude", "--resume", "sess-42"]);
+    assert_eq!(
+        valid.labels.get("spawn_owner").map(String::as_str),
+        Some("spawn")
+    );
+}
