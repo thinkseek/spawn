@@ -18,8 +18,8 @@ use super::{
     IDLE_KEEPALIVE_TIMEOUT, MAX_ABORT_DEADLINES, MAX_RELAY_CONNECTIONS, MAX_RELAY_CONTENT_LENGTH,
     MAX_RELAY_HEADER_BYTES, MAX_RELAY_PER_PEER, NEXT_ABORT_TOKEN, Open, PeerTable, Pending, Relay,
     RequestLineInfo, RequestLineProtocol, ResponseState, SCRATCH, SentinelFilter, Step,
-    StreamDeadline, TransportAbort, UpgradeGrantFilter, UpgradeRefused, admit_within_caps,
-    closing_deadline_passed, mint_close_sentinel, parse_header_routing,
+    StreamDeadline, TransportAbort, UPGRADE_PREP_TIMEOUT, UpgradeGrantFilter, UpgradeRefused,
+    admit_within_caps, closing_deadline_passed, mint_close_sentinel, parse_header_routing,
     tiny_http_connection_closes,
 };
 
@@ -89,6 +89,7 @@ fn relayed(deadline: StreamDeadline, queued: &[u8]) -> (Open, TcpStream, TcpStre
         deadline,
         request_read_deadline: None,
         request_read_timeout: super::REQUEST_READ_TIMEOUT,
+        response_probe: Some(Vec::new()),
         abort_deadlines: Vec::new(),
         framing: ClientFraming::Passthrough,
         bridge_used: false,
@@ -692,7 +693,7 @@ fn request_read_deadline_arms_for_partial_requests_and_closes_both_sockets() {
         (&b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"[..], None),
         (
             &b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
-            Some(base + Duration::from_millis(50)),
+            Some(base + UPGRADE_PREP_TIMEOUT),
         ),
     ] {
         let (mut open, mut peer, _backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -770,13 +771,110 @@ fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {
     assert!(matches!(open.framing, ClientFraming::Passthrough));
     assert_eq!(
         open.request_read_deadline,
-        Some(base + Duration::from_millis(50))
+        Some(base + UPGRADE_PREP_TIMEOUT)
     );
+    let deadline = base + UPGRADE_PREP_TIMEOUT;
     let gate = Arc::clone(&open.gate);
     let mut relay = relay_of(open);
-    relay.expire(base + Duration::from_millis(51));
+    relay.expire(deadline.checked_sub(Duration::from_millis(1)).unwrap());
+    assert!(relay.connections.contains_key(&0));
+    relay.expire(deadline + Duration::from_millis(1));
     assert!(!relay.connections.contains_key(&0));
     assert!(gate.severed());
+}
+
+#[test]
+fn upgrade_prep_deadline_survives_bridge_budget_then_expires() {
+    let base = Instant::now();
+    let at_three = base + Duration::from_secs(3);
+    let now = std::cell::Cell::new(base);
+    let mut clock = || Clocks {
+        monotonic: now.get(),
+        wall_ms: None,
+    };
+    let mut scratch = vec![0u8; SCRATCH];
+    let (mut open, mut page, _backend) = relayed(StreamDeadline::Unbounded, b"");
+    open.framing = ClientFraming::new();
+    open.request_read_deadline = Some(base + super::REQUEST_READ_TIMEOUT);
+    now.set(at_three);
+    page.write_all(
+        b"GET /api/agents/n1/t1/attach HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        open.turn(true, false, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert!(matches!(open.framing, ClientFraming::Passthrough));
+    let deadline = at_three + UPGRADE_PREP_TIMEOUT;
+    assert_eq!(open.request_read_deadline, Some(deadline));
+    let gate = Arc::clone(&open.gate);
+    let mut relay = relay_of(open);
+    relay.expire(base + Duration::from_secs(11));
+    assert!(relay.connections.contains_key(&0));
+    relay.expire(deadline.checked_sub(Duration::from_millis(1)).unwrap());
+    assert!(relay.connections.contains_key(&0));
+    relay.expire(deadline + Duration::from_millis(1));
+    assert!(!relay.connections.contains_key(&0));
+    assert!(gate.severed());
+}
+
+#[test]
+fn non_101_upgrade_response_clears_prep_deadline() {
+    let base = Instant::now();
+    let mut scratch = vec![0u8; SCRATCH];
+    let mut clock = || Clocks {
+        monotonic: base,
+        wall_ms: None,
+    };
+    let (mut open, _page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    open.framing = ClientFraming::Passthrough;
+    open.request_read_deadline = Some(base + UPGRADE_PREP_TIMEOUT);
+    backend
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+        .unwrap();
+    assert!(matches!(
+        open.turn(false, true, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert_eq!(open.request_read_deadline, None);
+    let mut relay = relay_of(open);
+    relay.expire(base + UPGRADE_PREP_TIMEOUT + Duration::from_mins(1));
+    assert!(relay.connections.contains_key(&0));
+
+    let (mut fragmented, _page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    fragmented.framing = ClientFraming::Passthrough;
+    fragmented.request_read_deadline = Some(base + UPGRADE_PREP_TIMEOUT);
+    backend.write_all(b"HTTP/1.1 20").unwrap();
+    assert!(matches!(
+        fragmented.turn(false, true, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert_eq!(
+        fragmented.request_read_deadline,
+        Some(base + UPGRADE_PREP_TIMEOUT)
+    );
+    backend.write_all(b"0 OK\r\n\r\n").unwrap();
+    assert!(matches!(
+        fragmented.turn(false, true, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert_eq!(fragmented.request_read_deadline, None);
+
+    let (mut switching, _page, mut backend) = relayed(StreamDeadline::Unbounded, b"");
+    switching.framing = ClientFraming::Passthrough;
+    switching.request_read_deadline = Some(base + UPGRADE_PREP_TIMEOUT);
+    backend
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\r\n")
+        .unwrap();
+    assert!(matches!(
+        switching.turn(false, true, &mut scratch, &mut clock),
+        Step::Keep
+    ));
+    assert_eq!(
+        switching.request_read_deadline,
+        Some(base + UPGRADE_PREP_TIMEOUT)
+    );
 }
 
 #[test]

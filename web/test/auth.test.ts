@@ -557,3 +557,10 @@ test("DeviceAuthModal rename is aborted and epoch-guarded on stale auth", () => 
   assert.match(modal, /renameAbortRef\.current = null/);
   assert.match(modal, /const canMutate = Boolean\(session\?\.can_mutate\) && !readOnly;/);
 });
+
+test("DeviceAuthModal bind panel and handlers enforce canMutate and abort stale binds", () => {
+  const modal = readFileSync(new URL("../src/components/DeviceAuthModal.tsx", import.meta.url), "utf8");
+  assert.ok(modal.includes("{canMutate && session && !session.cookie_bound && session.principal !== \"local_owner\" && ("), "bind panel gated by canMutate");
+  assert.ok(!modal.includes("session && session.can_mutate"), "no bare session.can_mutate gate");
+  for (const re of [/if \(bindingBrowser \|\| !canMutate\) return;/, /if \(revokingId \|\| signOutBusy \|\| !canMutate\) return;/, /new AbortController\(\)/, /bindCurrentDeviceCookie\([\s\S]*?controller\.signal/, /mountedRef\.current && !controller\.signal\.aborted/, /authSame\(epochBefore, syncBefore\)/]) assert.match(modal, re);
+});

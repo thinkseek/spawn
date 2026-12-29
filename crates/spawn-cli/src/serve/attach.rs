@@ -395,6 +395,13 @@ enum RawClientControl {
     Resize { cols: u16, rows: u16 },
 }
 
+fn clamp_resize_dims(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(MIN_RESIZE_COLS, MAX_RESIZE_COLS),
+        rows.clamp(MIN_RESIZE_ROWS, MAX_RESIZE_ROWS),
+    )
+}
+
 fn parse_client_control(bytes: &[u8], mode: AttachMode) -> Result<ClientControl, &'static str> {
     let raw: RawClientControl =
         serde_json::from_slice(bytes).map_err(|_| "invalid attach control frame")?;
@@ -3800,10 +3807,13 @@ impl SessionState<'_> {
     }
 
     fn send_ready(&mut self) -> bool {
+        let (cols, rows) = clamp_resize_dims(self.grid.cols, self.grid.rows);
+        self.grid.cols = cols;
+        self.grid.rows = rows;
         self.grid.ready_sent = true;
         self.out.push_text_json(&json!({
             "type": "ready", "mode": self.spec.mode.wire(), "address": self.spec.address,
-            "cols": self.grid.cols, "rows": self.grid.rows,
+            "cols": cols, "rows": rows,
         }))
     }
 
@@ -3815,6 +3825,7 @@ impl SessionState<'_> {
         'pull: loop {
             match self.herdr.stream.poll_frame() {
                 Ok(Some(HerdrAttachFrame::Resize { cols, rows })) => {
+                    let (cols, rows) = clamp_resize_dims(cols, rows);
                     self.grid.cols = cols;
                     self.grid.rows = rows;
                     let queued = if self.grid.ready_sent {
@@ -5138,6 +5149,12 @@ mod tests {
             close_queued: false,
             mode,
         }
+    }
+
+    #[test]
+    fn resize_dims_clamp_to_client_bounds() {
+        assert_eq!(clamp_resize_dims(65535, 65535), (500, 200));
+        assert_eq!(clamp_resize_dims(0, 0), (2, 2));
     }
 
     #[test]
