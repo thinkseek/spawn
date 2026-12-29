@@ -643,6 +643,13 @@ fn offset_of(haystack: &str, needle: &str, label: &str) -> usize {
         .find(needle)
         .unwrap_or_else(|| panic!("missing ordered anchor: {label} ({needle})"))
 }
+fn assert_in_order(haystack: &str, anchors: &[&str]) {
+    let mut at = 0;
+    for needle in anchors {
+        let pos = offset_of(&haystack[at..], needle, needle) + at;
+        at = pos + needle.len();
+    }
+}
 fn parse_const_value<'a>(source: &'a str, name: &str, ty: &str, rel: &str) -> &'a str {
     let marker = format!("const {name}: {ty} = ");
     source
@@ -1046,14 +1053,33 @@ fn assert_cancel_gated_landing(root: &Path) {
     assert_contains_packed(
         &sql,
         rel,
-        "update spawn_automations set state = 'paused', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, updated_at_ms = v_now\u{1f}update spawn_automations set state = 'cancelled', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = v_now\u{1f}v_landing_free := pg_try_advisory_xact_lock(1399957337);\u{1f}select k.id, k.state into v_task_id, v_task_state from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = v_run.task_id and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) and (k.state in ('assigned', 'delivered', 'reported', 'revise') or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and v_landing_free));\u{1f}'from_landing', case when v_task_state = 'landing' then true end, 'reason', case when v_task_state = 'landing' then v_reason end)));",
+        "update spawn_automations set state = 'paused', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, updated_at_ms = v_now\u{1f}update spawn_automations set state = 'cancelled', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = v_now\u{1f}if p_op in ('pause', 'cancel', 'revoke_auth') then v_landing_free := pg_try_advisory_xact_lock(1399957337); end if; perform spawn_lock_migrate_shared();\u{1f}select k.id, k.state into v_task_id, v_task_state from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = v_run.task_id and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) and (k.state in ('assigned', 'delivered', 'reported', 'revise') or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and v_landing_free));\u{1f}'from_landing', case when v_task_state = 'landing' then true end, 'reason', case when v_task_state = 'landing' then v_reason end)));",
+    );
+    assert_in_order(
+        &sql,
+        &[
+            "v_landing_free := pg_try_advisory_xact_lock(1399957337);",
+            "perform spawn_lock_migrate_shared();",
+            "select * into v_auto from spawn_automations where id = v_id for update;",
+            "for v_run in select * from spawn_automation_runs",
+        ],
     );
     let rel = "crates/spawn-postgres/src/automations.rs";
     let pg = read_normalized(root, rel);
     assert_contains_packed(
         &pg,
         rel,
-        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4\u{1f}fn cancel_inflight_runs( tx: &mut postgres::Transaction<'_>, automation_id: i64, reason: &str, now_ms: i64, ) -> Result<(), StoreError> { let landing_free: bool = row::get( &tx.query_one(\"select pg_try_advisory_xact_lock(1399957337)\", &[])\u{1f}or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))\", &[&tid, &landing_free], )\u{1f}if state == \"landing\" { rec[\"from_landing\"] = json!(true); rec[\"reason\"] = json!(reason); }",
+        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4\u{1f}fn cancel_inflight_runs( tx: &mut postgres::Transaction<'_>, automation_id: i64, reason: &str, now_ms: i64, landing_free: bool, ) -> Result<(), StoreError> { let rows = tx .query(\u{1f}or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))\", &[&tid, &landing_free], )\u{1f}if state == \"landing\" { rec[\"from_landing\"] = json!(true); rec[\"reason\"] = json!(reason); }",
+    );
+    let stop = offset_of(&pg, "pub fn stop_automation_guardrail(", "stop guardrail");
+    assert_in_order(
+        &pg[stop..],
+        &[
+            "select pg_try_advisory_xact_lock(1399957337)",
+            "spawn_lock_migrate_shared()",
+            "Self::lock_auto_mission(&mut tx, automation_id)?",
+            "cancel_inflight_runs(&mut tx, automation_id, &safe_reason, now_ms, landing_free)?;",
+        ],
     );
     let rel = "crates/spawn-postgres/tests/automations_redteam.rs";
     let tests = read_normalized(root, rel);
@@ -1286,15 +1312,25 @@ fn automations_cancel_gated_landing_refusal_contract() {
     );
     let rel = "crates/spawn-postgres/src/automations.rs";
     let pg = read_normalized(&root, rel);
-    assert_absent(
+    assert_absent_packed(
         &pg,
         rel,
-        &["select exists( select 1 from mission_tasks k where k.id = $1"],
+        "select exists( select 1 from mission_tasks k where k.id = $1\u{1f}fn cancel_inflight_runs( tx: &mut postgres::Transaction<'_>, automation_id: i64, reason: &str, now_ms: i64, ) -> Result<(), StoreError> {",
     );
     assert_contains_packed(
         &pg,
         rel,
-        "or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))\u{1f}rec[\"from_landing\"] = json!(true); rec[\"reason\"] = json!(reason);",
+        "or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))\u{1f}rec[\"from_landing\"] = json!(true); rec[\"reason\"] = json!(reason);\u{1f}fn cancel_inflight_runs( tx: &mut postgres::Transaction<'_>, automation_id: i64, reason: &str, now_ms: i64, landing_free: bool, ) -> Result<(), StoreError> {",
+    );
+    let cancel_start = offset_of(&pg, "fn cancel_inflight_runs(", "cancel fn");
+    let next_fn = offset_of(
+        &pg[cancel_start..],
+        "fn decode_automation_row(",
+        "cancel end",
+    );
+    assert!(
+        !pg[cancel_start..cancel_start + next_fn].contains("pg_try_advisory_xact_lock"),
+        "cancel_inflight_runs must receive landing_free from the outer L1 lock, not re-acquire it"
     );
 }
 #[test]
@@ -1401,12 +1437,12 @@ fn assert_push_ssrf(root: &Path) {
     assert_contains_packed(
         &push,
         rel,
-        "fn blocked_ipv4(ip: core::net::Ipv4Addr) -> bool { let [a, b, ..] = ip.octets(); matches!(a, 0 | 10 | 127) || ((a == 100 && (64..=127).contains(&b)) || (a == 169 && b == 254)) || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)) || a >= 224 }\u{1f}fn blocked_host(host: &str) -> bool { let h = host.trim_end_matches('.').to_ascii_lowercase(); let is_local = |s: &str| h == s || h.ends_with(&format!(\".{s}\")); if is_local(\"localhost\") || is_local(\"local\") { return true; } if let Ok(v6) = h.parse::<core::net::Ipv6Addr>() { return v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local() || v6.is_multicast() || v6.to_ipv4_mapped().is_some_and(blocked_ipv4); } if let Ok(v4) = h.parse::<core::net::Ipv4Addr>() { return blocked_ipv4(v4); } let odd = |l: &str| !l.is_empty() && (l.bytes().all(|b| b.is_ascii_digit()) || l.starts_with(\"0x\")); h.split('.').all(odd) }",
+        "fn blocked_ipv4(ip: core::net::Ipv4Addr) -> bool { let [a, b, c, d] = ip.octets(); matches!(a, 0 | 10 | 127) || (a == 100 && (64..=127).contains(&b)) || (a == 169 && b == 254) || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 0 && c == 0) || (a == 192 && b == 168) || (a == 192 && b == 88 && c == 99) || (a == 198 && matches!(b, 18 | 19)) || [168, 63, 129, 16] == [a, b, c, d] || a >= 224 }\u{1f}fn blocked_ipv6(ip: core::net::Ipv6Addr) -> bool { let s = ip.segments(); (ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_multicast()) || (s[0] & 0xffc0) == 0xfec0 || s[0] == 0x2002 || (s[0] == 0x2001 && s[1] == 0) || (s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 1 || s[2..6].iter().all(|&x| x == 0))) || s[..6].iter().all(|&x| x == 0) || (s[..5].iter().all(|&x| x == 0) && s[5] == 0xffff) || (s[..4].iter().all(|&x| x == 0) && s[4] == 0xffff && s[5] == 0) }\u{1f}pub(crate) fn blocked_ip(ip: core::net::IpAddr) -> bool { match ip { core::net::IpAddr::V4(v4) => blocked_ipv4(v4), core::net::IpAddr::V6(v6) => blocked_ipv6(v6), } }\u{1f}fn blocked_host(host: &str) -> bool { let h = host.trim_end_matches('.').to_ascii_lowercase(); let is_local = |s: &str| h == s || h.ends_with(&format!(\".{s}\")); if is_local(\"localhost\") || is_local(\"local\") { return true; } if let Ok(v6) = h.parse::<core::net::Ipv6Addr>() { return blocked_ipv6(v6); } if let Ok(v4) = h.parse::<core::net::Ipv4Addr>() { return blocked_ipv4(v4); } let odd = |l: &str| !l.is_empty() && (l.bytes().all(|b| b.is_ascii_digit()) || l.starts_with(\"0x\")); h.split('.').all(odd) }",
     );
     assert_contains_packed(
         &push,
         rel,
-        "if endpoint.is_empty() || endpoint.len() > MAX_ENDPOINT_LEN || !endpoint.starts_with(\"https://\") || endpoint.starts_with('-') || !endpoint .chars() .all(|c| !c.is_control() && !c.is_whitespace()) || endpoint.contains(['@', '#', '\\\\'])\u{1f}let auth = endpoint[8..].split(['/', '?']).next().unwrap_or(\"\");\u{1f}if port.is_some_and(|p| { p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() }) || host.is_empty() || (!bracketed && host.contains(':')) || !host .bytes() .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':')) || blocked_host(host) { return Err(bad()); }",
+        "fn endpoint_authority(endpoint: &str) -> Result<(&str, u16), String> { let bad = || \"invalid push endpoint\".to_owned(); if endpoint.is_empty() || endpoint.len() > MAX_ENDPOINT_LEN || !endpoint.starts_with(\"https://\") || endpoint.starts_with('-') || !endpoint .chars() .all(|c| !c.is_control() && !c.is_whitespace()) || endpoint.contains(['@', '#', '\\\\']) { return Err(bad()); }\u{1f}let auth = endpoint[8..].split(['/', '?']).next().unwrap_or(\"\");\u{1f}let port = match port { Some(p) if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) => return Err(bad()), Some(p) => p.parse::<u16>().map_err(|_| bad())?, None => 443, };\u{1f}if host.is_empty() || (!bracketed && host.contains(':')) || !host .bytes() .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':')) || blocked_host(host) { return Err(bad()); } Ok((host, port)) }\u{1f}pub(crate) fn endpoint_host_port(endpoint: &str) -> Result<(String, u16), String> { endpoint_authority(endpoint).map(|(host, port)| (host.to_owned(), port)) }\u{1f}pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), String> { endpoint_authority(endpoint).map(|_| ()) }",
     );
     assert_contains_packed(
         &push,
@@ -1428,12 +1464,12 @@ fn assert_push_ssrf(root: &Path) {
     assert_contains_packed(
         &transport,
         rel,
-        "fn origin_of(endpoint: &str) -> Result<String, String> { validate_endpoint(endpoint)?; let host = endpoint .strip_prefix(\"https://\") .and_then(|rest| rest.split(['/', '?']).next()) .filter(|h| !h.is_empty()) .ok_or_else(|| \"push endpoint has no https origin\".to_owned())?; Ok(format!(\"https://{host}\")) }\u{1f}validate_endpoint(&request.endpoint)?; validate_push_keys(&request.p256dh, &request.auth)?; let body = encrypt(request)?; let jwt = vapid_jwt(&self.vapid, &origin_of(&request.endpoint)?)?;\u{1f}\"--proto\", \"=https\",\u{1f}\"--data-binary\", \"@-\", \"--\", &request.endpoint,",
+        "fn origin_of(endpoint: &str) -> Result<String, String> { validate_endpoint(endpoint)?; let host = endpoint .strip_prefix(\"https://\") .and_then(|rest| rest.split(['/', '?']).next()) .filter(|h| !h.is_empty()) .ok_or_else(|| \"push endpoint has no https origin\".to_owned())?; Ok(format!(\"https://{host}\")) }\u{1f}fn resolve_arg(host: &str, port: u16, ip: core::net::IpAddr) -> String { let host = if host.contains(':') && !host.starts_with('[') { format!(\"[{host}]\") } else { host.to_owned() }; let ip = match ip { core::net::IpAddr::V4(v4) => v4.to_string(), core::net::IpAddr::V6(v6) => format!(\"[{v6}]\"), }; format!(\"{host}:{port}:{ip}\") }\u{1f}fn verify_resolved(addrs: &[core::net::IpAddr]) -> Result<core::net::IpAddr, String> { if addrs.iter().any(|ip| blocked_ip(*ip)) { return Err(\"push endpoint resolves to a blocked address\".to_owned()); } addrs .first() .copied() .ok_or_else(|| \"push endpoint resolved to no address\".to_owned()) }\u{1f}fn curl_args(endpoint: &str, resolve: &str, authorization: &str) -> Vec<String> { vec![ \"-sS\".into(), \"--proto\".into(), \"=https\".into(), \"--noproxy\".into(), \"*\".into(), \"--resolve\".into(), resolve.into(),\u{1f}\"--data-binary\".into(), \"@-\".into(), \"--\".into(), endpoint.into(), ] }\u{1f}impl PushTransport for CurlTransport { fn send(&self, request: &PushRequest) -> Result<SendStatus, String> { validate_push_keys(&request.p256dh, &request.auth)?; let (host, port) = endpoint_host_port(&request.endpoint)?; let ip = verify_resolved(&spawn_core::bridge::resolve_host_addresses(&host, port)?)?; let resolve = resolve_arg(&host, port, ip); let body = encrypt(request)?; let jwt = vapid_jwt(&self.vapid, &origin_of(&request.endpoint)?)?; let authorization = format!(\"vapid t={jwt}, k={}\", self.vapid.public_b64); let args = curl_args(&request.endpoint, &resolve, &authorization); let mut child = Command::new(\"curl\") .args(&args)",
     );
     assert_absent_packed(
         &transport,
         rel,
-        "fn origin_of(endpoint: &str) -> String {\u{1f}\"-X\", \"POST\", &request.endpoint,",
+        "fn origin_of(endpoint: &str) -> String {\u{1f}validate_endpoint(&request.endpoint)?;\u{1f}\"-X\", \"POST\", &request.endpoint,",
     );
     let rel = "crates/spawn-cli/src/ops/credential_health.rs";
     let health = read_normalized(root, rel);
@@ -1447,7 +1483,7 @@ fn assert_push_ssrf(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn audit60_push_endpoint_validation_blocks_ssrf_and_option_injection() {\u{1f}\"https://[2001:db8::1]:443/x\",\u{1f}let overlong = format!(\"https://push.example/{}\", \"a\".repeat(2048));\u{1f}\"https://2130706433/a\",\u{1f}\"https://0x7f000001/a\",\u{1f}assert!(validate_push_keys(&\"A\".repeat(87), &\"B\".repeat(22)).is_ok());\u{1f}assert!(validate_push_keys(&\"A\".repeat(257), &\"B\".repeat(22)).is_err());\u{1f}assert_eq!( origin_of(\"https://push.example/a/b?x=1\").unwrap(), \"https://push.example\" );\u{1f}assert!(transport.send(&request).is_err());",
+        "fn audit60_push_endpoint_validation_blocks_ssrf_and_option_injection() {\u{1f}\"https://[2001:db8::1]:443/x\",\u{1f}let overlong = format!(\"https://push.example/{}\", \"a\".repeat(2048));\u{1f}\"https://2130706433/a\",\u{1f}\"https://0x7f000001/a\",\u{1f}assert!(validate_push_keys(&\"A\".repeat(87), &\"B\".repeat(22)).is_ok());\u{1f}assert!(validate_push_keys(&\"A\".repeat(257), &\"B\".repeat(22)).is_err());\u{1f}assert_eq!( origin_of(\"https://push.example/a/b?x=1\").unwrap(), \"https://push.example\" );\u{1f}assert!(transport.send(&request).is_err());\u{1f}fn audit87_push_blocks_extended_ipv6_ipv4_and_resolution() {\u{1f}use super::{curl_args, resolve_arg, verify_resolved};\u{1f}use crate::serve::push::{blocked_ip, validate_endpoint};\u{1f}\"https://[64:ff9b::7f00:1]/a\",\u{1f}\"https://[fec0::1]/a\",\u{1f}\"https://198.18.0.1/a\",\u{1f}assert!( verify_resolved(&[public, blocked]).is_err(), \"ANY blocked IP rejects\" );\u{1f}assert_eq!( resolve_arg(\"push.example\", 443, public), \"push.example:443:203.0.113.10\" );\u{1f}assert_eq!(pair(\"--resolve\"), Some(\"push.example:443:203.0.113.10\"));\u{1f}assert_eq!(pair(\"--noproxy\"), Some(\"*\"));\u{1f}assert_eq!( args.last().map(String::as_str), Some(\"https://push.example/a\") );",
     );
     let rel = "crates/spawn-cli/src/ops/upgrade_tests.rs";
     let tests = read_normalized(root, rel);
@@ -1467,7 +1503,7 @@ fn assert_raw_archive(root: &Path) {
     assert_contains_packed(
         &raw,
         rel,
-        "fn ensure_parent(path: &Path) -> Result<(), String> { if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) { fs::DirBuilder::new() .recursive(true) .mode(0o700) .create(parent) .map_err(|e| format!(\"{}: {e}\", parent.display()))?; } Ok(()) }\u{1f}fn write_private_file(dest: &Path, data: &[u8]) -> Result<(), String> { ensure_parent(dest)?;\u{1f}let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed(); let attempt = (|| { let mut f = OpenOptions::new() .write(true) .create_new(true) .mode(0o600) .custom_flags(flags) .open(&tmp)?; f.set_permissions(fs::Permissions::from_mode(0o600))?; f.write_all(data)?; f.sync_all()?; fs::rename(&tmp, dest) })(); if let Err(e) = attempt { let _ = fs::remove_file(&tmp); return Err(format!(\"{}: {e}\", dest.display())); } Ok(()) }",
+        "fn ensure_parent(path: &Path) -> Result<(), String> { let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { return Ok(()); }; let mut cur = PathBuf::new(); for comp in parent.components() { cur.push(comp.as_os_str()); match fs::symlink_metadata(&cur) { Ok(meta) if meta.file_type().is_symlink() => { return Err(format!(\"{}: ancestor is a symlink\", cur.display())); } Ok(meta) if !meta.file_type().is_dir() => { return Err(format!(\"{}: ancestor is not a directory\", cur.display())); } Ok(_) => {} Err(e) if e.kind() == std::io::ErrorKind::NotFound => { fs::DirBuilder::new() .mode(0o700) .create(&cur) .map_err(|e| format!(\"{}: {e}\", cur.display()))?; } Err(e) => return Err(format!(\"{}: {e}\", cur.display())), } } Ok(()) }\u{1f}fn write_private_file(dest: &Path, data: &[u8]) -> Result<(), String> { ensure_parent(dest)?;\u{1f}let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed(); let attempt = (|| { let mut f = OpenOptions::new() .write(true) .create_new(true) .mode(0o600) .custom_flags(flags) .open(&tmp)?; f.set_permissions(fs::Permissions::from_mode(0o600))?; f.write_all(data)?; f.sync_all()?; fs::rename(&tmp, dest) })(); if let Err(e) = attempt { let _ = fs::remove_file(&tmp); return Err(format!(\"{}: {e}\", dest.display())); } Ok(()) }\u{1f}const MAX_CIPHERTEXT_BYTES: usize = spawn_node_proto::raw_archive::MAX_RAW_SESSION_CIPHERTEXT_BYTES;\u{1f}fn read_local_segment(path: &Path) -> Result<Vec<u8>, String> { let fail = |e: std::io::Error| format!(\"{}: {e}\", path.display()); let too_big = || format!(\"{}: exceeds {MAX_CIPHERTEXT_BYTES} bytes\", path.display()); let flags = (OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC) .bits() .cast_signed(); let file = OpenOptions::new() .read(true) .custom_flags(flags) .open(path) .map_err(&fail)?; let meta = file.metadata().map_err(&fail)?; if !meta.file_type().is_file() { return Err(format!(\"{}: must be a regular file\", path.display())); } if meta.len() > MAX_CIPHERTEXT_BYTES as u64 { return Err(too_big()); } let mut bytes = Vec::new(); file.take(MAX_CIPHERTEXT_BYTES as u64 + 1) .read_to_end(&mut bytes) .map_err(&fail)?; if bytes.len() > MAX_CIPHERTEXT_BYTES { return Err(too_big()); } Ok(bytes) }\u{1f}let plain = open(&sk, &read_local_segment(&in_p)?)?;\u{1f}let path = safe_local_storage_path(root, &row.storage_key)?; return read_local_segment(&path);\u{1f}let (_, mut file) = crate::config::open_credential_file(env_file.parent(), name)? .ok_or_else(|| format!(\"{}: not found\", env_file.display()))?; let bytes = crate::config::read_capped(&mut file, &format!(\"{}\", env_file.display()))?;",
     );
     assert_contains_packed(
         &raw,
@@ -1494,7 +1530,7 @@ fn assert_raw_archive(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn load_secret_key_derives_deterministically_from_existing_backup_key_file() {\u{1f}fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap(); assert!(load_secret_key(path.to_str().unwrap()).is_err());\u{1f}symlink(&path, &link).unwrap(); assert!(load_secret_key(link.to_str().unwrap()).is_err());",
+        "fn load_secret_key_derives_deterministically_from_existing_backup_key_file() {\u{1f}fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap(); assert!(load_secret_key(path.to_str().unwrap()).is_err());\u{1f}symlink(&path, &link).unwrap(); assert!(load_secret_key(link.to_str().unwrap()).is_err());\u{1f}fn audit87_s3_reader_env_requires_private_regular_file() {\u{1f}write(0o644); assert!(S3Reader::load(&env, None).is_err(), \"0644 must be rejected\");\u{1f}assert!( S3Reader::load(&link, None).is_err(), \"symlink must be rejected\" );\u{1f}fn audit87_export_rejects_symlinked_ancestors_and_segment_links() {\u{1f}assert!(err.contains(\"symlink\"), \"{err}\");\u{1f}fn audit87_decrypt_rejects_oversized_and_linked_inputs() {\u{1f}assert!(err.contains(\"exceeds\"), \"{err}\");\u{1f}assert!( read_local_segment(&link).is_err(), \"O_NOFOLLOW rejects symlink\" );",
     );
 }
 fn assert_utf8_boundaries(root: &Path) {
@@ -1821,19 +1857,23 @@ fn push_ssrf_and_curl_option_refusal_contract() {
         rel,
         &["fn origin_of(endpoint: &str) -> String {"],
     );
-    let check = offset_of(
+    assert_absent(&transport, rel, &["validate_endpoint(&request.endpoint)?;"]);
+    assert_in_order(
         &transport,
-        "validate_endpoint(&request.endpoint)?;",
-        "send endpoint validation",
+        &[
+            "validate_push_keys(&request.p256dh, &request.auth)?;",
+            "let (host, port) = endpoint_host_port(&request.endpoint)?;",
+            "let ip = verify_resolved(&spawn_core::bridge::resolve_host_addresses(&host, port)?)?;",
+            "let body = encrypt(request)?;",
+            "let args = curl_args(&request.endpoint, &resolve, &authorization);",
+        ],
     );
-    let encrypt = offset_of(&transport, "let body = encrypt(request)?;", "send encrypt");
-    let proto = offset_of(&transport, "\"--proto\", \"=https\",", "curl https proto");
-    let end_of_opts = offset_of(
+    assert_contains_packed(
         &transport,
-        "\"--data-binary\", \"@-\", \"--\", &request.endpoint,",
-        "curl end of options",
+        rel,
+        "\"--proto\".into(), \"=https\".into(), \"--noproxy\".into(), \"*\".into(), \"--resolve\".into(), resolve.into(),\u{1f}\"--data-binary\".into(), \"@-\".into(), \"--\".into(), endpoint.into(),\u{1f}let mut child = Command::new(\"curl\") .args(&args)",
     );
-    assert!(check < encrypt && encrypt < proto && proto < end_of_opts);
+    assert_absent(&transport, rel, &["\"-X\", \"POST\","]);
     let rel = "crates/spawn-cli/src/ops/credential_health.rs";
     let health = read_normalized(&root, rel);
     assert_absent(
@@ -1852,12 +1892,12 @@ fn raw_archive_traversal_and_symlink_refusal_contract() {
     assert_absent_packed(
         &raw,
         rel,
-        "fs::create_dir_all(parent).map_err(|e| format!(\"{}: {e}\", parent.display()))?\u{1f}fs::write(&out_p, &plain).map_err(|e| format!(\"{}: {e}\", out_p.display()))?\u{1f}let path = root.join(&row.storage_key);",
+        "fs::create_dir_all(parent).map_err(|e| format!(\"{}: {e}\", parent.display()))?\u{1f}fs::write(&out_p, &plain).map_err(|e| format!(\"{}: {e}\", out_p.display()))?\u{1f}let path = root.join(&row.storage_key);\u{1f}fs::DirBuilder::new() .recursive(true) .mode(0o700) .create(parent)\u{1f}let plain = open( &sk, &fs::read(&in_p).map_err(|e| format!(\"{}: {e}\", in_p.display()))?, )?;",
     );
     assert_contains_packed(
         &raw,
         rel,
-        "if meta.permissions().mode() & 0o077 != 0 { return Err(format!(\"{spec}: insecure key permissions\")); }\u{1f}OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC\u{1f}if files_touched.insert(dest.clone()) { f.set_len(0)",
+        "if meta.permissions().mode() & 0o077 != 0 { return Err(format!(\"{spec}: insecure key permissions\")); }\u{1f}OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC\u{1f}if files_touched.insert(dest.clone()) { f.set_len(0)\u{1f}ancestor is a symlink\u{1f}ancestor is not a directory\u{1f}read_local_segment(&in_p)?",
     );
 }
 #[test]
