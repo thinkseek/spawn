@@ -158,13 +158,24 @@ begin
     end if;
 
     -- Fail closed before any branch or recovery mutation when an approved
-    -- handoff is bound to a different snapshot than this checkpoint.
-    if v_kind = 'handoff' and p_action ? 'handoff'
-       and (p_action #>> '{handoff,progress,snapshot_digest}') is distinct from v_ckpt.snapshot_digest then
-        raise exception 'handoff progress.snapshot_digest % does not match confirmed checkpoint snapshot_digest %',
-            coalesce(p_action #>> '{handoff,progress,snapshot_digest}', '<missing>'),
-            v_ckpt.snapshot_digest
-            using errcode = '22023';
+    -- handoff, at top level or under recovery_spec, is bound to a different
+    -- snapshot than this checkpoint.
+    if v_kind = 'handoff' then
+        if p_action ? 'handoff'
+           and (p_action #>> '{handoff,progress,snapshot_digest}') is distinct from v_ckpt.snapshot_digest then
+            raise exception 'handoff progress.snapshot_digest % does not match confirmed checkpoint snapshot_digest %',
+                coalesce(p_action #>> '{handoff,progress,snapshot_digest}', '<missing>'),
+                v_ckpt.snapshot_digest
+                using errcode = '22023';
+        end if;
+        if jsonb_typeof(p_action -> 'recovery_spec') = 'object'
+           and (p_action -> 'recovery_spec') ? 'handoff'
+           and (p_action #>> '{recovery_spec,handoff,progress,snapshot_digest}') is distinct from v_ckpt.snapshot_digest then
+            raise exception 'recovery_spec.handoff progress.snapshot_digest % does not match confirmed checkpoint snapshot_digest %',
+                coalesce(p_action #>> '{recovery_spec,handoff,progress,snapshot_digest}', '<missing>'),
+                v_ckpt.snapshot_digest
+                using errcode = '22023';
+        end if;
     end if;
 
     if p_action ? 'skipped_damaged_count'
