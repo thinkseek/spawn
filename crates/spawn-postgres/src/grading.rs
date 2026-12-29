@@ -66,44 +66,41 @@ with ev as (
         and e.recorded_at_ms >= $1 and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
         and (e.kind -> 'detail' -> 'record' ->> 'verdict') = v.verdict
         and (v.verdict <> 'rejected' or e.kind -> 'detail' -> 'record' ->> 'refusal_kind' = 'landing_infra'
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'verify_chain refused')
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'verify_chain: ')
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'graft quarantine rejected')
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'reason', ''), E' \t\r\n'), 'base does not build')
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'verify_chain refused')
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'verify_chain: ')
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'graft quarantine rejected')
-             or starts_with(ltrim(coalesce(e.kind -> 'detail' -> 'record' ->> 'note', ''), E' \t\r\n'), 'base does not build'))
+             or spawn_is_gate_infra_reason(e.kind -> 'detail' -> 'record' ->> 'reason',
+                                           e.kind -> 'detail' -> 'record' ->> 'note'))
       offset 0) e
   union all
   select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
     from spawn_events e
    where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms >= $1
-     and (((e.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed'
-           and coalesce(e.kind -> 'detail' -> 'record' ->> 'accepted', '') <> 'true'
-           and ((e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb
-                or ((e.kind -> 'detail' -> 'record' ->> 'quality') is null
-                    and e.kind -> 'detail' -> 'record' ->> 'by' = 'remote-report-refused')))
-          or ((e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'
-              and coalesce(e.kind -> 'detail' -> 'record' -> 'action' ->> 'type', '') <> 'refresh_facts'))), history as materialized (
-  select session_seq, recorded_at_ms,
-         kind -> 'detail' -> 'record' ->> 'id' as task_key,
-         kind -> 'detail' -> 'record' ->> 'type' as event_type,
-         kind -> 'detail' -> 'record' ->> 'remote_job' as remote_job
-    from spawn_events
-   where session_id = 'session_control' and event_name = 'control.recorded'
-     and (kind -> 'detail' -> 'record' ->> 'type') in ('task.gated', 'task.reported', 'task.reviewed', 'task.delivered')
-), prior as (
+     and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.reviewed'
+     and coalesce(e.kind -> 'detail' -> 'record' ->> 'accepted', '') <> 'true'
+     and ((e.kind -> 'detail' -> 'record' -> 'quality') = 'false'::jsonb
+          or ((e.kind -> 'detail' -> 'record' ->> 'quality') is null
+              and e.kind -> 'detail' -> 'record' ->> 'by' = 'remote-report-refused'))
+  union all
+  select e.session_seq, e.recorded_at_ms, e.kind -> 'detail' -> 'record' as r
+    from spawn_events e
+   where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.recorded_at_ms >= $1
+     and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.drifted'
+     and coalesce(e.kind -> 'detail' -> 'record' -> 'action' ->> 'type', '') <> 'refresh_facts'), prior as (
   select e.session_seq,
-         max(p.recorded_at_ms) filter (where p.event_type in ('task.gated', 'task.reported')) as prev_gate_ms,
-         max(p.recorded_at_ms) filter (where p.event_type = 'task.reviewed') as prev_review_ms,
-         max(p.recorded_at_ms) filter (where p.event_type = 'task.delivered') as prev_deliver_ms,
+         max(pe.recorded_at_ms) filter (where f.event_type in ('task.gated', 'task.reported')) as prev_gate_ms,
+         max(pe.recorded_at_ms) filter (where f.event_type = 'task.reviewed') as prev_review_ms,
+         max(pe.recorded_at_ms) filter (where f.event_type = 'task.delivered') as prev_deliver_ms,
          -- The delivery job follows sequence order, even when timestamps are out of order.
-         (array_agg(p.remote_job order by p.session_seq desc) filter (where p.event_type = 'task.delivered'))[1] as prev_deliver_job,
-         max(p.recorded_at_ms) filter (where p.event_type in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
+         (array_agg(case when f.event_type = 'task.delivered' then pe.kind -> 'detail' -> 'record' ->> 'remote_job' end
+                    order by f.session_seq desc) filter (where f.event_type = 'task.delivered'))[1] as prev_deliver_job,
+         max(pe.recorded_at_ms) filter (where f.event_type in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
     from ev e
-    join history p on p.task_key = (e.r ->> 'id')
-     and p.session_seq < e.session_seq and p.recorded_at_ms <= e.recorded_at_ms
+    join mission_task_stage_facts f
+      on f.task_id = case when (e.r ->> 'id') ~ '^[0-9]{1,18}$' then (e.r ->> 'id')::bigint end
+     and f.session_seq < e.session_seq
+     and f.event_type in ('task.gated', 'task.reported', 'task.reviewed', 'task.delivered')
+    join spawn_events pe
+      on pe.session_id = 'session_control'
+     and pe.session_seq = f.session_seq
+     and pe.recorded_at_ms <= e.recorded_at_ms
    where (e.r ->> 'type') in ('task.gated', 'task.reviewed') and (e.r ->> 'id') ~ '^[0-9]+$'
    group by e.session_seq
 )

@@ -568,6 +568,9 @@ create index if not exists spawn_commands_principal_idem_pattern on spawn_comman
     where idempotency_key is not null;
 create index if not exists spawn_commands_human_intent on spawn_commands (created_at_ms, id)
     where principal in ('human', 'spawn');
+create index if not exists spawn_commands_session_user_task on spawn_commands (session_id, id desc)
+    where principal not in ('spawn-dispatch', 'spawn-liveness')
+      and coalesce(action ->> 'prompt', action ->> 'text') is not null;
 
 -- A grant either lets a principal read an agent's views (`read`) or also submit commands for it (`all`).
 create table if not exists spawn_grants (
@@ -678,23 +681,13 @@ declare
     v_inserted     integer;
 begin
     perform spawn_lock_migrate_shared();
-    perform pg_advisory_xact_lock(1399957405, hashtext(current_schema()));
-    -- #381: bound poison-command re-claims before leasing the next one.
-    perform spawn_claim_dead_letter(p_max_attempts, p_shard_total, p_shard_index);
     select t.shard_total into v_active_total from spawn_shard_topology t where t.singleton;
-    if v_active_total is not null and v_active_total <> v_target_total then
-        raise exception 'Bridge claim shard total % conflicts with active shard topology %', v_target_total, v_active_total
-            using errcode = '23P01';
-    end if;
     if v_active_total is null then
+        perform pg_advisory_xact_lock(1399957405, hashtext(current_schema()));
         insert into spawn_shard_topology (singleton, shard_total, updated_at_ms) values (true, v_target_total, spawn_now_ms())
         on conflict (singleton) do nothing;
         get diagnostics v_inserted = row_count;
         select t.shard_total into v_active_total from spawn_shard_topology t where t.singleton for update;
-        if v_active_total is distinct from v_target_total then
-            raise exception 'Bridge claim shard total % conflicts with active shard topology %', v_target_total, v_active_total
-                using errcode = '23P01';
-        end if;
         if v_inserted > 0 then
             update spawn_commands c
                set shard_total = v_target_total,
@@ -703,7 +696,16 @@ begin
                and (c.shard_total is distinct from v_target_total
                     or c.shard_index is distinct from case when v_target_total = 1 then 0 else spawn_fnv1a_shard_index(c.session_id, v_target_total) end);
         end if;
+    else
+        perform pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()));
+        select t.shard_total into v_active_total from spawn_shard_topology t where t.singleton;
     end if;
+    if v_active_total is distinct from v_target_total then
+        raise exception 'Bridge claim shard total % conflicts with active shard topology %', v_target_total, v_active_total
+            using errcode = '23P01';
+    end if;
+    -- #381: bound poison-command re-claims before leasing the next one.
+    perform spawn_claim_dead_letter(p_max_attempts, p_shard_total, p_shard_index);
     -- One command per session at a time.
     return query
     with candidate as (
@@ -2285,14 +2287,16 @@ begin
          where c.ctid = p.ctid and p.rates is not null
         returning 1)
     select count(*) into v_messages from updated;
-    with picks as (
-        select c.ctid as ctid, spawn_cost_price_lookup(p_prices, c.model) as rates
-          from spawn_node_usage_buckets c), updated as (
-        update spawn_node_usage_buckets c set rates = p.rates, usd = spawn_cost_usd(p.rates, c.input_tokens, c.output_tokens,
+    with stale as materialized (
+        select distinct m.model, r.rates
+          from (select distinct model, rates, (usd is null) as missing_usd from spawn_node_usage_buckets offset 0) m
+         cross join lateral (select spawn_cost_price_lookup(p_prices, m.model) as rates) r
+         where r.rates is not null and (m.missing_usd or m.rates is distinct from r.rates)),
+    updated as (
+        update spawn_node_usage_buckets c set rates = s.rates, usd = spawn_cost_usd(s.rates, c.input_tokens, c.output_tokens,
                                     c.cache_write_tokens, c.cache_read_tokens)
-          from picks p
-         where c.ctid = p.ctid and p.rates is not null
-           and (c.usd is null or c.rates is distinct from p.rates)
+          from stale s
+         where c.model = s.model and (c.usd is null or c.rates is distinct from s.rates)
         returning 1)
     select count(*) into v_node_buckets from updated;
     if v_messages + v_node_buckets > 0 then
@@ -2592,6 +2596,17 @@ begin
     end if;
 end
 $$;
+create or replace function spawn_is_gate_infra_reason(p_reason text, p_note text)
+returns boolean language sql immutable parallel safe set search_path = '' as $$
+    select exists (
+        select 1 from (values (pg_catalog.ltrim(coalesce(p_reason, ''), E' \t\r\n')),
+                              (pg_catalog.ltrim(coalesce(p_note, ''), E' \t\r\n'))) t(s)
+         where pg_catalog.starts_with(t.s, 'verify_chain refused')
+            or pg_catalog.starts_with(t.s, 'verify_chain: ')
+            or pg_catalog.starts_with(t.s, 'graft quarantine rejected')
+            or pg_catalog.starts_with(t.s, 'base does not build'))
+$$;
+
 drop function if exists spawn_control_apply(jsonb, bigint);
 create or replace function spawn_control_apply(p_record jsonb, p_at bigint, p_event bigint) returns void language plpgsql as $$
 declare
@@ -2822,14 +2837,7 @@ begin
                -- Agent grading: only a quality rejection, never a conflict, incompatible head, or landing/verifier/base-build infra refusal.
                quality_rejections = quality_rejections + case when v_verdict = 'rejected'
                    and coalesce(p_record ->> 'refusal_kind', '') <> 'landing_infra'
-                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'verify_chain refused')
-                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'verify_chain: ')
-                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'graft quarantine rejected')
-                   and not starts_with(ltrim(coalesce(p_record ->> 'reason', ''), E' \t\r\n'), 'base does not build')
-                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'verify_chain refused')
-                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'verify_chain: ')
-                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'graft quarantine rejected')
-                   and not starts_with(ltrim(coalesce(p_record ->> 'note', ''), E' \t\r\n'), 'base does not build')
+                   and not spawn_is_gate_infra_reason(p_record ->> 'reason', p_record ->> 'note')
                    then 1 else 0 end,
                -- The load-sensitive bound.
                gate_load_sensitive_pushed = case
@@ -3599,7 +3607,10 @@ end $$;
 create or replace function spawn_task_local_delivery_claimed(p_task bigint) returns boolean language sql stable as $$
     select exists (
         select 1 from spawn_commands c join mission_tasks k on k.id = p_task
-         where c.idempotency_key ~ ('^deliver-' || p_task || '-' || k.revisions || '(-retry-[0-9]+)?(-moved-[0-9]+)?$')
+         where c.principal = 'spawn-dispatch'
+           and c.idempotency_key ~>=~ ('deliver-' || p_task || '-' || k.revisions)
+           and c.idempotency_key ~<~ ('deliver-' || p_task || '-' || k.revisions || '.')
+           and c.idempotency_key ~ ('^deliver-' || p_task || '-' || k.revisions || '(-retry-[0-9]+)?(-moved-[0-9]+)?$')
            and ((c.state not in ('failed', 'cancelled') and c.succeeded is distinct from false) or (c.state <> 'cancelled'
                     and strpos(coalesce(c.error, ''), 'may have been typed and the log cannot tell; it is not typed again')
                         > 0)))
@@ -5892,7 +5903,10 @@ begin
         raise exception 'task % is not queued (revised)', p_task;
     end if;
     if exists (select 1 from spawn_commands
-                where idempotency_key like 'deliver-' || p_task || '-%') then
+                where principal = 'spawn-dispatch'
+                  and idempotency_key ~>=~ ('deliver-' || p_task || '-')
+                  and idempotency_key ~<~ ('deliver-' || p_task || '.')
+                  and idempotency_key like 'deliver-' || p_task || '-%') then
         raise exception 'task % is not queued (a delivery command exists)', p_task;
     end if;
     select * into v_worker from mission_residents where agent_id = v_task.agent_id;
@@ -7392,6 +7406,11 @@ create index if not exists spawn_events_hold_end on spawn_events ((kind -> 'deta
 -- A task's (or a mission's) records in the control stream, found without reading the rest.
 create index if not exists spawn_events_control_record on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded';
+create index if not exists spawn_events_control_record_task
+    on spawn_events ((kind -> 'detail' -> 'record' ->> 'task'), session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and (kind -> 'detail' -> 'record' ->> 'id') is null
+      and (kind -> 'detail' -> 'record' ->> 'task') is not null;
 create index if not exists spawn_events_control_record_id_type
     on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), (kind -> 'detail' -> 'record' ->> 'type'), session_seq desc)
     where session_id = 'session_control' and event_name = 'control.recorded';
@@ -8149,6 +8168,9 @@ create index if not exists spawn_remote_jobs_held on spawn_remote_jobs (node_id)
 drop index if exists spawn_remote_jobs_judging;
 create index if not exists spawn_remote_jobs_agent_finished on spawn_remote_jobs (finished_at_ms)
     where kind = 'agent' and finished_at_ms is not null;
+create index if not exists spawn_remote_jobs_gate_node_finished
+    on spawn_remote_jobs (node_id, finished_at_ms desc, job_id desc)
+    where kind in ('gate', 'gate_shadow') and node_id is not null and finished_at_ms is not null;
 create index if not exists spawn_remote_jobs_task on spawn_remote_jobs (task_id, enqueued_at_ms desc)
     where task_id is not null;
 -- R2-5 (PR#400): one recovery successor per old job.
@@ -8996,8 +9018,8 @@ declare
     v_lost_jobs text[] := '{}';
     v_dropped_jobs text[] := '{}';
     c_max_grant_lost_per_node constant integer := 3;
-    v_renewed jsonb;
-    v_fenced jsonb;
+    v_renewed jsonb := '[]'::jsonb;
+    v_fenced jsonb := '[]'::jsonb;
     v_acked jsonb;
     v_need_spec boolean;
     v_avail jsonb;
@@ -9048,10 +9070,78 @@ declare
     v_tc_offer jsonb;
 begin
     perform spawn_lock_migrate_shared();
-    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select coalesce(p.lease_ttl_ms, 30000), coalesce(p.grace_ms, 30000) into v_ttl_ms, v_grace_ms
       from (values (1)) as d(id)
       left join spawn_node_failover_policy p on p.id = d.id;
+    -- Steady-state fast path: skip global session_control L3 when no control event,
+    -- grant, fence, release offer, strike decay, or toolchain update is needed.
+    if p_boot_id ~ '^[0-9a-f]{32}$' and p_seq >= 1 and jsonb_typeof(p_beat) = 'object' and spawn_node_beat_valid(p_beat)
+       and coalesce(jsonb_array_length(case when jsonb_typeof(p_beat -> 'lease_results_pending') = 'array'
+                                            then p_beat -> 'lease_results_pending' end), 0) = 0 then
+        v_held := case when jsonb_typeof(p_beat -> 'leases') = 'array' then p_beat -> 'leases' else '[]'::jsonb end;
+        select * into v_n from spawn_node_state where node_id = p_node_id;
+        if found and v_n.status = 'active' and v_n.boot_id = p_boot_id and p_seq > v_n.beat_seq
+           and not v_n.lost_recorded and v_n.spec_sha256 is not distinct from (p_beat ->> 'spec_sha256')
+           and coalesce(v_n.beat -> 'unready_reasons', '[]'::jsonb) is not distinct from coalesce(p_beat -> 'unready_reasons', '[]'::jsonb)
+           and (coalesce(v_n.beat ->> 'state', '') = 'draining') is not distinct from (coalesce(p_beat ->> 'state', '') = 'draining')
+           and (v_n.drained or v_n.degraded or not spawn_node_ready(p_beat)
+                or (((v_n.host_fault_strikes = 0 or (v_n.host_fault_strike_at_ms is not null and v_now - v_n.host_fault_strike_at_ms < c_strike_decay_ms))
+                     and (v_n.gate_fault_strikes = 0 or (v_n.gate_fault_strike_at_ms is not null and v_now - v_n.gate_fault_strike_at_ms < c_strike_decay_ms)))
+                    and not exists (select 1 from spawn_remote_jobs j where j.state = 'queued' and j.cell_id = v_n.cell_id)))
+           and not exists (select 1 from spawn_remote_jobs j
+                where j.node_id = p_node_id and j.state in ('leased', 'result_pending')
+                  and not (j.state = 'leased' and exists (select 1 from jsonb_array_elements(v_held) r
+                                where r ->> 'job_id' = j.job_id and r ->> 'lease_epoch' = j.lease_epoch::text))) then
+            select * into v_rel from spawn_node_release r where r.id = 1;
+            v_tc_platform := spawn_node_platform(v_n.spec -> 'labels');
+            select * into v_tc from spawn_node_gate_toolchain where id = 1;
+            if (v_rel.id is null or (v_rel.offer_node_id is distinct from p_node_id
+                    and coalesce(p_beat -> 'upgrade' ->> 'state', '') not in ('upgrading', 'rolled_back')
+                    and spawn_build_sha_same(p_beat ->> 'build_sha', v_rel.build_sha)
+                    and (v_rel.offer_node_id is null or v_rel.offer_seq is distinct from v_rel.seq
+                         or v_rel.offer_at_ms is null or v_now - v_rel.offer_at_ms < c_offer_ttl_ms)))
+               and (v_tc_platform is null or v_tc.id is null or not (v_tc.assets ? v_tc_platform)
+                    or (case when (v_n.spec -> 'capacities_total' ->> 'gate_sandbox') ~ '^[0-9]{1,18}$'
+                             then (v_n.spec -> 'capacities_total' ->> 'gate_sandbox')::bigint else 0 end) <= 0
+                    or (spawn_node_tc_healthy(p_beat, v_tc.version, v_tc.assets -> v_tc_platform ->> 'sha256')
+                        and spawn_node_tc_healthy(v_n.beat, v_tc.version, v_tc.assets -> v_tc_platform ->> 'sha256')
+                        and not (v_tc.backoff ? p_node_id))) then
+                v_warm := coalesce(array(select jsonb_array_elements_text(case when jsonb_typeof(p_beat -> 'warm_bases') = 'array'
+                                   then p_beat -> 'warm_bases' else '[]'::jsonb end)), '{}');
+                update spawn_node_state
+                   set beat_seq = p_seq, seq_hi = greatest(seq_hi, p_seq), last_beat_ms = v_now, beat = p_beat, warm_bases = v_warm
+                 where name = v_n.name and node_id = p_node_id and status = 'active' and boot_id = p_boot_id and beat_seq = v_n.beat_seq
+                   and not lost_recorded and spec_sha256 is not distinct from (p_beat ->> 'spec_sha256')
+                   and drained = v_n.drained and degraded = v_n.degraded
+                   and host_fault_strikes = v_n.host_fault_strikes and gate_fault_strikes = v_n.gate_fault_strikes;
+                if found then
+                    if jsonb_array_length(v_held) > 0 then
+                        with renewed as (
+                            update spawn_remote_jobs j
+                               set state = 'leased', lease_expires_ms = v_now + v_ttl_ms, grace_until_ms = null,
+                                   grant_seq = null, grant_lost_counts = j.grant_lost_counts - p_node_id
+                             where j.node_id = p_node_id
+                               and (j.state = 'leased' or (j.state = 'result_pending' and j.boot_id = p_boot_id
+                                    and (j.grace_until_ms is null or j.grace_until_ms >= v_now)))
+                               and exists (select 1 from jsonb_array_elements(v_held) r
+                                            where r ->> 'job_id' = j.job_id and r ->> 'lease_epoch' = j.lease_epoch::text)
+                            returning j.job_id, j.lease_epoch)
+                        select coalesce(jsonb_agg(jsonb_build_object('job_id', job_id, 'lease_epoch', lease_epoch) order by job_id), '[]'::jsonb)
+                          into v_renewed from renewed;
+                        select coalesce(jsonb_agg(jsonb_build_object('job_id', r ->> 'job_id', 'lease_epoch', r -> 'lease_epoch', 'reason', 'not_held')), '[]'::jsonb)
+                          into v_fenced from jsonb_array_elements(v_held) r
+                         where not exists (select 1 from spawn_remote_jobs j where j.job_id = r ->> 'job_id'
+                              and j.node_id = p_node_id and j.lease_epoch::text = r ->> 'lease_epoch' and j.state = 'leased');
+                    end if;
+                    return jsonb_build_object('ok', true, 'pubkey', encode(v_n.pubkey, 'base64'), 'name', v_n.name,
+                        'server_time_ms', v_now, 'next_beat_ms', 5000, 'lease_ttl_s', v_ttl_ms / 1000, 'need_spec', false,
+                        'need_sync', '{}'::jsonb, 'renewed', v_renewed, 'fenced', v_fenced, 'acked_results', '[]'::jsonb,
+                        'grants', '[]'::jsonb, 'drain', v_n.drained);
+                end if;
+            end if;
+        end if;
+    end if;
+    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
     select * into v_auth
       from spawn_node_gw_auth_boot(p_node_id, p_boot_id, v_now, true, false,
                p_boot_id is null or p_boot_id !~ '^[0-9a-f]{32}$' or p_seq is null or p_seq < 1
@@ -11472,7 +11562,9 @@ begin
      limit 1;
     if not found then raise exception 'unbound runtime session'; end if;
     perform pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(v_mission));
-    perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
+    if op = 'mcp.request' and tool = 'spawn_delegate_task' then
+        perform pg_advisory_xact_lock(1399957401, hashtext('session_control'));
+    end if;
     perform 1 from spawn_node_state where node_id=p_node and boot_id=p_boot and status='active' and not lost_recorded for share;
     if not found then raise exception 'stale runtime node'; end if;
     select j.* into job from spawn_remote_jobs j join mission_tasks t on t.id=j.task_id
@@ -13178,6 +13270,8 @@ create table if not exists spawn_node_usage_buckets (
 create index if not exists spawn_node_usage_buckets_time on spawn_node_usage_buckets (bucket_ms);
 create index if not exists spawn_node_usage_buckets_unpriced on spawn_node_usage_buckets (model)
     where usd is null and rates is null;
+create index if not exists spawn_node_usage_buckets_model_rates
+    on spawn_node_usage_buckets (model, rates) include (usd);
 do $$ begin
     if not exists (select 1 from pg_constraint where conrelid = 'spawn_node_usage_buckets'::regclass
                       and conname = 'spawn_node_usage_buckets_source_check'
