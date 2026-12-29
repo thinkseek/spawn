@@ -72,7 +72,7 @@ function GateOutcomeStrip(p: {
           <span className="inline-flex items-center gap-1"><span className="size-2 rounded-full bg-destructive" />{t("拒绝", "Rejected")}</span>
         </span>
       </div>
-      <div className="flex h-20 items-end gap-1.5" role="group" aria-label={t("按天门禁通过拒绝分布", "Daily gate accepted vs rejected bars")}>
+      <div data-allow-x-scroll="true" className="flex h-20 items-end gap-1.5 overflow-x-auto" role="group" aria-label={t("按天门禁通过拒绝分布", "Daily gate accepted vs rejected bars")}>
         {list.map((b, i) => {
           const total = b.accepted + b.rejected;
           const totalPct = Math.max(12, Math.round((total / maxTotal) * 100));
@@ -85,13 +85,13 @@ function GateOutcomeStrip(p: {
               onMouseLeave={() => setHovered(null)}
               onClick={() => p.onSelect(b.latest)}
               title={`${b.day}: ${t(`通过 ${b.accepted} · 拒绝 ${b.rejected}`, `${b.accepted} accepted · ${b.rejected} rejected`)}`}
-              className={cx("group flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1 rounded-sm", FOCUS_RING)}
+              className={cx("group flex h-full min-w-0 flex-1 flex-col items-center justify-end gap-1 rounded-sm pointer-coarse:min-w-11", FOCUS_RING)}
             >
               <div className="flex w-full max-w-10 flex-col justify-end overflow-hidden rounded-t-sm bg-inset" style={{ height: `${totalPct}%` }}>
                 {b.rejected > 0 && <div className="w-full bg-destructive/80" style={{ height: `${100 - accPct}%` }} />}
                 {b.accepted > 0 && <div className="w-full bg-success/80" style={{ height: `${accPct}%` }} />}
               </div>
-              <span className="tnum truncate text-[10px] text-faint-foreground group-hover:text-foreground">{b.day}</span>
+              <span className="tnum truncate text-[10px] text-faint-foreground group-hover:text-foreground" title={b.day}>{b.day}</span>
             </button>
           );
         })}
@@ -99,7 +99,7 @@ function GateOutcomeStrip(p: {
       {active && (
         <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-surface-border pt-1.5 text-micro text-muted-foreground">
           <span className="shrink-0 font-mono text-foreground">{active.task_id ? `#${active.task_id}` : `seq ${active.seq}`}</span>
-          <span className="min-w-0 flex-1 truncate font-medium text-foreground">{active.stage_id ?? active.title}</span>
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={stageTooltip(active)}>{active.stage_id ?? active.title}</span>
           <span className="shrink-0">{categoryLabel(active.category, locale)}</span>
           <span className="shrink-0">{verdictLabel(active.bench_verdict ?? active.gate_verdict, locale)}</span>
           <span className="tnum shrink-0">{relativeTime(active.at_ms, locale)}</span>
@@ -107,6 +107,11 @@ function GateOutcomeStrip(p: {
       )}
     </div>
   );
+}
+
+function stageTooltip(exp: Pick<AbExperiment, "stage_id" | "title">): string | undefined {
+  if (exp.stage_id && exp.title && exp.stage_id !== exp.title) return `${exp.stage_id} — ${exp.title}`;
+  return (exp.stage_id ?? exp.title) || undefined;
 }
 
 export function AbJourneyChart(p: {
@@ -200,7 +205,9 @@ export function AbJourneyChart(p: {
       {active && (
         <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-surface-border pt-1.5 text-micro text-muted-foreground">
           <span className="shrink-0 font-mono text-foreground">{active.exp.task_id ? `#${active.exp.task_id}` : `seq ${active.exp.seq}`}</span>
-          <span className="min-w-0 flex-1 truncate font-medium text-foreground">{active.exp.stage_id ?? active.exp.title}</span>
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={stageTooltip(active.exp)}>
+            {active.exp.stage_id ?? active.exp.title}
+          </span>
           <span className="shrink-0">{categoryLabel(active.exp.category, locale)}</span>
           <span className="tnum shrink-0">{t("单步", "Step")} {formatSpeedup(active.exp.speedup)}</span>
           <span className="tnum shrink-0 font-medium text-success">{t("累积 E2E", "Chained E2E")} {formatSpeedup(active.exp.chained_e2e_speedup)}</span>

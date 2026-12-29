@@ -1,5 +1,5 @@
 import { ArrowLeft } from "lucide-react";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import type { Mission } from "../missions";
 import { handleHashLinkClick, withRouteContext, type RouteContext } from "../navigation";
@@ -19,30 +19,53 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
   const navRef = useRef<HTMLElement | null>(null);
   const activeRef = useRef<HTMLAnchorElement | null>(null);
   const activeId = p.tabs.find((t) => t.active)?.id ?? null;
+  const [fade, setFade] = useState({ left: false, right: false });
+
+  const syncFade = useCallback(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const left = nav.scrollLeft > 2;
+    const right = nav.scrollWidth - nav.clientWidth - nav.scrollLeft > 2;
+    setFade((cur) => (cur.left === left && cur.right === right ? cur : { left, right }));
+  }, []);
+
+  const tabSig = p.tabs.map((tab) => `${tab.id}:${tab.label}:${tab.badge ?? ""}`).join("|");
 
   useEffect(() => {
     const nav = navRef.current;
     if (!nav) return;
     const syncScroll = () => {
       const active = activeRef.current;
-      if (!active || nav.scrollWidth <= nav.clientWidth) return;
-      const nr = nav.getBoundingClientRect();
-      const er = active.getBoundingClientRect();
-      if (er.right > nr.right) nav.scrollLeft += Math.ceil(er.right - nr.right);
-      else if (er.left < nr.left) nav.scrollLeft -= Math.ceil(nr.left - er.left);
+      if (active && nav.scrollWidth > nav.clientWidth) {
+        const nr = nav.getBoundingClientRect();
+        const er = active.getBoundingClientRect();
+        if (er.right > nr.right) nav.scrollLeft += Math.ceil(er.right - nr.right);
+        else if (er.left < nr.left) nav.scrollLeft -= Math.ceil(nr.left - er.left);
+      }
+      syncFade();
     };
     syncScroll();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(syncScroll);
     ro.observe(nav);
+    for (const child of Array.from(nav.children)) ro.observe(child);
     return () => ro.disconnect();
-  }, [p.label, activeId]);
+  }, [p.label, activeId, tabSig, syncFade]);
+
+  const fadeMask =
+    fade.left || fade.right
+      ? `linear-gradient(to right, ${fade.left ? "transparent, #000 20px" : "#000 0px"}, #000 ${fade.right ? "calc(100% - 28px), transparent" : "100%"})`
+      : undefined;
 
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-4 py-2 sm:px-5">
       <nav
         ref={navRef}
         aria-label={p.label}
+        onScroll={syncFade}
+        data-fade-left={fade.left || undefined}
+        data-fade-right={fade.right || undefined}
+        style={fadeMask ? { WebkitMaskImage: fadeMask, maskImage: fadeMask } : undefined}
         className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {p.tabs.map((tab) => (
@@ -53,7 +76,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
-              "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
+              "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center",
               tab.active
                 ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -106,7 +129,7 @@ export function ProjectContextBar(p: {
         href={backHash}
         onClick={(e) => handleHashLinkClick(e, backHash, onNavigateHash)}
         className={cx(
-          "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-8",
+          "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-11",
           FOCUS_RING,
         )}
       >

@@ -90,7 +90,7 @@ import {
   type RouteContext,
 } from "./navigation";
 import { ProjectContextBar, WorkspaceSubnav } from "./components/WorkspaceChrome";
-import { fleetContext } from "./ordering";
+import { fleetContext, projectsNewRequestMissionId } from "./ordering";
 import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
 import { runSpeculativePreload } from "./chunkReloadGuard";
@@ -979,9 +979,11 @@ function DashboardShellBody(p: {
   );
 
   const openNewChat = useCallback(
-    (missionId: number | null = null) => {
+    (missionId?: number | null) => {
       if (readOnlyRef.current) return;
-      setNewChatMissionId(missionId ?? routeContext.missionId ?? activeProjectId);
+      setNewChatMissionId(
+        missionId === undefined ? (routeContext.missionId ?? activeProjectId) : missionId,
+      );
       setNewChatOpen(true);
     },
     [routeContext.missionId, activeProjectId, readOnlyRef],
@@ -1214,6 +1216,12 @@ function DashboardShellBody(p: {
         {t(zh, en)}
       </button>
     );
+  const focusedProjectId = projectsNewRequestMissionId(
+    view,
+    missions.data?.missions,
+    routeContext,
+    activeProjectId,
+  );
   const primaryEntry = primaryEntryOf(view);
   const subnavConfig =
     primaryEntry === "home"
@@ -1238,7 +1246,7 @@ function DashboardShellBody(p: {
             "下需求",
             "New request",
             cx(BTN_SUBTLE, "gap-1.5 bg-inset text-foreground"),
-            activeProjectId,
+            focusedProjectId,
           ),
         }
       : primaryEntry === "chat"

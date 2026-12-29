@@ -5,9 +5,9 @@ import { useStorePoll, type PollResult } from "../../storePoll";
 import type { Fleet } from "../../fleet";
 import { clockTime } from "../../format";
 import { focusObjective, fetchDashboard, peekDashboard, type RsiMission } from "../../rsi";
-import { REPLAY_HOURS, REPLAY_SPEEDS, missionLastLanding, type Mode, type Tone } from "../../show";
+import { REPLAY_HOURS, REPLAY_SPEEDS, missionLastLanding, type Mode, type Stage, type Tone } from "../../show";
 import { FilterChips, cx, tr, useLocale, type Locale } from "../ui";
-import { TONE_COLOR, TONE_LABEL } from "./layout";
+import { COLUMNS, PLACE_SPECS, TONE_COLOR, TONE_LABEL } from "./layout";
 import { Scene } from "./Scene";
 import { useShowFeed, type ShowFeed, type ShowNumbers } from "./useShowFeed";
 
@@ -23,17 +23,20 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
 
   return (
     <MotionConfig reducedMotion="user">
-      <main className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-page-canvas">
-        <Scene stage={feed.stage} marks={feed.marks} reduced={reduced} onMarkDone={feed.removeMark} />
+      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto bg-page-canvas sm:block sm:overflow-hidden">
+        <div className="show-topology-stage absolute inset-0 hidden sm:block">
+          <Scene stage={feed.stage} marks={feed.marks} reduced={reduced} onMarkDone={feed.removeMark} />
+        </div>
         <Numbers numbers={feed.numbers} />
+        <MobileTopology stage={feed.stage} />
         <div
           className={cx(
-            "pointer-events-none absolute inset-x-4 bottom-4 flex flex-col gap-3 sm:inset-x-6 sm:bottom-5 lg:flex-row lg:items-end lg:justify-between",
+            "flex flex-col gap-3 px-4 pb-5 sm:pointer-events-none sm:absolute sm:inset-x-6 sm:bottom-5 sm:px-0 sm:pb-0 lg:flex-row lg:items-end lg:justify-between",
             present && "opacity-60 hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100",
           )}
         >
           <Missions missions={missions.data?.missions ?? []} numbers={feed.numbers} />
-          <div className="pointer-events-auto flex min-w-0 flex-col items-end gap-2 lg:ml-auto">
+          <div className="pointer-events-auto flex min-w-0 flex-col items-start gap-2 sm:items-end lg:ml-auto">
             <Key />
             <TimeControl
               feed={feed}
@@ -51,6 +54,85 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
   );
 }
 
+function MobileTopology({ stage }: { stage: Stage }) {
+  const { t } = useLocale();
+  const agents = Object.values(stage.agents);
+  const supervisor = agents.find((a) => a.role === "supervisor") ?? null;
+  const computeAgents = agents
+    .filter((a) => a.role !== "supervisor")
+    .sort((a, b) => Number(b.running) - Number(a.running) || a.label.localeCompare(b.label));
+  const controlPlaces = Object.values(PLACE_SPECS).filter((p) => p.shape === "control");
+  const storagePlaces = Object.values(PLACE_SPECS).filter((p) => p.shape === "storage");
+  const groups = [
+    {
+      key: COLUMNS[0].label,
+      title: t(COLUMNS[0].labelZh, COLUMNS[0].label),
+      items: [
+        ...(supervisor
+          ? [{ id: supervisor.agentId, label: t("主控", supervisor.label), running: supervisor.running }]
+          : []),
+        ...controlPlaces.map((p) => ({ id: p.label, label: t(p.labelZh, p.label), running: null as boolean | null })),
+      ],
+    },
+    {
+      key: COLUMNS[1].label,
+      title: t(COLUMNS[1].labelZh, COLUMNS[1].label),
+      items: computeAgents.map((a) => ({ id: a.agentId, label: a.label, running: a.running })),
+    },
+    {
+      key: COLUMNS[2].label,
+      title: t(COLUMNS[2].labelZh, COLUMNS[2].label),
+      items: storagePlaces.map((p) => ({ id: p.label, label: t(p.labelZh, p.label), running: null as boolean | null })),
+    },
+  ];
+  return (
+    <section
+      data-testid="show-mobile-topology"
+      aria-label={t("Spawn 实时拓扑", "Spawn live topology")}
+      className="flex flex-col gap-2.5 px-4 sm:hidden"
+    >
+      {groups.map((g) => (
+        <div key={g.key} className="rounded-card border border-surface-border bg-surface p-3 shadow-hairline">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h2 className="text-caption font-semibold text-foreground">{g.title}</h2>
+            <span className="tnum text-micro text-faint-foreground">{g.items.length}</span>
+          </div>
+          {g.items.length === 0 ? (
+            <p className="text-caption text-faint-foreground">{t("暂无活跃节点", "No active nodes")}</p>
+          ) : (
+            <ul className="flex flex-wrap gap-1.5">
+              {g.items.map((item) => (
+                <li
+                  key={item.id}
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-chip border border-surface-border bg-inset px-2 py-1 text-caption text-foreground"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cx(
+                      "size-2 shrink-0 rounded-full",
+                      item.running === true
+                        ? "bg-success"
+                        : item.running === false
+                          ? "bg-idle-mark"
+                          : "bg-info",
+                    )}
+                  />
+                  <span className="truncate">{item.label}</span>
+                  {item.running !== null && (
+                    <span className="shrink-0 text-micro text-muted-foreground">
+                      {item.running ? t("运行中", "live") : t("待命", "idle")}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ))}
+    </section>
+  );
+}
+
 function Numbers({ numbers }: { numbers: ShowNumbers }) {
   const { t } = useLocale();
   const rate = numbers.passRate === null ? "—" : `${Math.round(numbers.passRate * 100)}%`;
@@ -61,7 +143,7 @@ function Numbers({ numbers }: { numbers: ShowNumbers }) {
     [rate, t("门禁通过率", "gate pass rate")],
   ];
   return (
-    <dl className="pointer-events-none absolute top-6 left-6 grid grid-cols-2 gap-x-8 gap-y-4 sm:left-8 sm:flex sm:flex-wrap sm:gap-x-14">
+    <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 pt-4 sm:pointer-events-none sm:absolute sm:top-6 sm:left-8 sm:flex sm:flex-wrap sm:gap-x-14 sm:gap-y-4 sm:p-0">
       {items.map(([value, label]) => (
         <div key={label} className="flex flex-col-reverse">
           <dt className="mt-1 text-caption text-muted-foreground">{label}</dt>
@@ -132,7 +214,7 @@ const SPEED_OPTS = REPLAY_SPEEDS.map((s) => ({ id: s, label: `${s}×` }));
 function Key() {
   const { t } = useLocale();
   return (
-    <ul className="flex flex-wrap justify-end gap-x-4 gap-y-1 text-micro text-faint-foreground">
+    <ul className="flex flex-wrap justify-start gap-x-4 gap-y-1 text-micro text-faint-foreground sm:justify-end">
       {KEY_TONES.map((tone) => (
         <li key={tone} className="flex items-center gap-1.5">
           <span className="size-2 rounded-full" style={{ background: TONE_COLOR[tone] }} />
@@ -179,8 +261,8 @@ function TimeControl(p: {
         ? t("事件日志暂不可达", "event log unreachable")
         : null;
   return (
-    <div className="flex max-w-full flex-col items-end gap-1.5">
-      <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
+    <div className="flex max-w-full flex-col items-start gap-1.5 sm:items-end">
+      <div className="flex flex-wrap items-center justify-start gap-2 sm:justify-end sm:gap-3">
         <span className="tnum text-micro text-faint-foreground">
           {status ?? `${modeLabel} · ${clockTime(now)}`}
         </span>

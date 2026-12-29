@@ -36,9 +36,7 @@ export function NewChatDialog(p: {
     () => missions.filter((e): e is Mission & { id: number } => e.id !== null),
     [missions],
   );
-  const [selectedMissionId, setSelectedMissionId] = useState<number | null>(
-    () => initialMissionId ?? selectable[0]?.id ?? null,
-  );
+  const [selectedMissionId, setSelectedMissionId] = useState<number | null>(initialMissionId);
   const activeMission = useMemo(
     () => selectable.find((e) => e.id === selectedMissionId) ?? null,
     [selectable, selectedMissionId],
@@ -72,7 +70,7 @@ export function NewChatDialog(p: {
       if (verdict.state === "sent") {
         setDelivered({ woke: verdict.woke });
         setPrompt("");
-        onDispatched?.(selectedMissionId);
+        onDispatched?.(activeMission?.id ?? null);
       } else {
         setSubmitError(verdict.error);
       }
@@ -105,7 +103,7 @@ export function NewChatDialog(p: {
           </label>
           <select
             id="new-chat-project"
-            value={selectedMissionId ?? ""}
+            value={activeMission?.id ?? ""}
             onChange={(e) => {
               setSelectedMissionId(e.target.value ? Number(e.target.value) : null);
               setDelivered(null);

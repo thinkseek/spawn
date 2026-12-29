@@ -91,7 +91,7 @@ import {
   useTimelineAxis,
   useWidth,
 } from "../timeaxis/useTimeWindow";
-import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, FilterChips, chip, cx, useLocale, useNow, verdictLabel } from "../ui";
+import { EmptyState, FOCUS_RING, FOCUS_RING_INSET, FilterChips, chip, cx, tr, useLocale, useNow, verdictLabel, type Locale } from "../ui";
 import { useStoredChoice } from "../ViewToggle";
 import { TaskPanel } from "./TaskPanel";
 import type { HaltGuards } from "./TaskGate";
@@ -152,13 +152,54 @@ const LANE_STATE: Record<Lane["state"], [string, string, string, string]> = {
   done: ["done", "已完成", "bg-faint-foreground", "text-muted-foreground"],
   closed: ["closed", "已关闭", "bg-faint-foreground", "text-muted-foreground"],
 };
-const OUTCOME_ICON: Record<TaskBar["outcome"], ReactNode> = {
-  landed: <Check size={12} className="text-success" aria-label="landed" />,
-  accepted: <Check size={12} className="text-success" aria-label="accepted" />,
-  cancelled: <Ban size={11} className="text-faint-foreground" aria-label="cancelled" />,
-  aborted: <OctagonAlert size={12} className="text-destructive" aria-label="aborted" />,
-  open: null,
+const ATTEMPT_OUTCOME_ZH: Record<string, string> = {
+  "aborted at budget": "超预算中止",
+  "waiting for its worker": "等待执行代理",
+  "in work": "执行中",
+  "in review": "评审中",
+  gating: "门禁中",
+  accepted: "已通过",
+  landed: "已落地",
+  "sent back": "已退回",
+  cancelled: "已取消",
+  rejected: "被拒",
+  conflict: "冲突",
+  incompatible: "基线冲突",
+  unknown: "未知",
 };
+function localizeAttemptOutcome(outcome: string | null, locale: Locale): string | null {
+  if (!outcome || locale !== "zh") return outcome;
+  const trimmed = outcome.trim();
+  if (trimmed.endsWith(", then cancelled")) {
+    const head = trimmed.slice(0, -", then cancelled".length);
+    return `${ATTEMPT_OUTCOME_ZH[head] ?? verdictLabel(head, locale)}后取消`;
+  }
+  return ATTEMPT_OUTCOME_ZH[trimmed] ?? verdictLabel(trimmed, locale);
+}
+function localizeObjectiveTitle(title: string | null, locale: Locale): string | null {
+  if (!title || locale !== "zh") return title;
+  const m = /^objective\s+#?(\d+)$/i.exec(title.trim());
+  return m ? `目标 #${m[1]}` : title;
+}
+function localizeMissionName(name: string, locale: Locale): string {
+  if (locale !== "zh") return name;
+  const m = /^Mission(?:\s+#?(\d+))?$/i.exec(name.trim());
+  return m ? (m[1] ? `项目 #${m[1]}` : "项目") : name;
+}
+function outcomeIcon(outcome: TaskBar["outcome"], locale: Locale): ReactNode {
+  switch (outcome) {
+    case "landed":
+      return <Check size={12} className="text-success" aria-label={tr(locale, "已落地", "landed")} />;
+    case "accepted":
+      return <Check size={12} className="text-success" aria-label={tr(locale, "已通过", "accepted")} />;
+    case "cancelled":
+      return <Ban size={11} className="text-faint-foreground" aria-label={tr(locale, "已取消", "cancelled")} />;
+    case "aborted":
+      return <OctagonAlert size={12} className="text-destructive" aria-label={tr(locale, "已中止", "aborted")} />;
+    case "open":
+      return null;
+  }
+}
 const LEGEND_DOTS = [
   { color: "var(--success)", zh: "通过", en: "accepted" },
   { color: "var(--destructive)", zh: "拒绝", en: "rejected" },
@@ -924,10 +965,29 @@ function LaneLabel(p: {
   const [enState, zhState, dotCls, textCls] = LANE_STATE[lane.state];
   const stateWord = locale === "zh" ? zhState : enState;
   const day = laneToday(whole, now);
-  const today = laneTodayText(day, now, locale);
-  const lifetime = laneLifetimeText(lane.counts);
+  const rawToday = laneTodayText(day, now, locale);
+  const today =
+    locale === "zh" && day.lastBack
+      ? rawToday.replace(` ${day.lastBack.verdict}（`, ` ${verdictLabel(day.lastBack.verdict, locale)}（`)
+      : rawToday;
+  const lifetime =
+    locale === "zh"
+      ? [
+          `共 ${lane.counts.total} 个任务`,
+          lane.counts.landed > 0 ? `${lane.counts.landed} 已落地` : null,
+          lane.counts.open > 0 ? `${lane.counts.open} 在途` : null,
+          lane.counts.sentBack > 0 ? `${lane.counts.sentBack} 退回` : null,
+          lane.counts.cancelled > 0 ? `${lane.counts.cancelled} 取消` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : laneLifetimeText(lane.counts);
   const resident = lane.mission.objectives?.resident?.trim();
-  const acceptBy = lane.mission.gate ? (lane.mission.accept === "gate" ? "the gate" : "review, then the gate") : "review";
+  const acceptBy = lane.mission.gate
+    ? lane.mission.accept === "gate"
+      ? t("仅门禁", "the gate")
+      : t("评审后门禁", "review, then the gate")
+    : t("评审", "review");
   return (
     <TreeFoldRow
       level={1}
@@ -940,7 +1000,7 @@ function LaneLabel(p: {
       onToggle={p.onToggle}
     >
       <span className="tnum shrink-0 font-mono text-caption text-faint-foreground">#{lane.mission.id ?? "?"}</span>
-      <span className="min-w-[4rem] max-w-[24rem] truncate text-label font-semibold text-foreground">{lane.name}</span>
+      <span className="min-w-[4rem] max-w-[24rem] truncate text-label font-semibold text-foreground">{localizeMissionName(lane.name, locale)}</span>
       {resident ? (
         <span className="max-w-36 truncate text-caption text-muted-foreground" title={resident}>
           {t("常驻", "Resident")} · {resident}
@@ -966,7 +1026,7 @@ function LaneLabel(p: {
       )}
       <span
         className="tnum hidden min-w-0 flex-1 truncate text-caption text-muted-foreground sm:inline"
-        title={`${today}${day.lastBack?.reason ? `\n\n${titleReason(day.lastBack.reason)}\n` : ""}\n${lifetime}\naccepted by ${acceptBy}`}
+        title={`${today}${day.lastBack?.reason ? `\n\n${titleReason(day.lastBack.reason)}\n` : ""}\n${lifetime}\n${t(`验收方式：${acceptBy}`, `accepted by ${acceptBy}`)}`}
       >
         {today}
       </span>
@@ -997,16 +1057,33 @@ function TaskLabel(p: {
   const agent = taskAgent(task, locale);
   const evidence = output == null ? "" : t(` · 最近输出 ${clockTime(output)}`, ` · Last output ${clockTime(output)}`);
   const nested = row.depth === 1;
-  const labelText = row.title ? `${bar.label} · ${row.title}` : row.outcome ? `${bar.label} · ${row.outcome}` : bar.label;
+  const localizedOutcome = localizeAttemptOutcome(row.outcome, locale);
+  const localizedTitle = localizeObjectiveTitle(row.title, locale);
+  const fallbackObjective =
+    task.objective !== null ? t(`目标 #${task.objective}`, `objective ${task.objective}`) : "";
+  const labelText = localizedTitle
+    ? `${bar.label} · ${localizedTitle}`
+    : localizedOutcome
+      ? `${bar.label} · ${localizedOutcome}`
+      : fallbackObjective
+        ? `${bar.label} · ${fallbackObjective}`
+        : bar.label;
   const retried = nested ? 0 : row.retries - 1;
   const sentBack = bar.attempts - 1;
   const again = retried + sentBack;
   const againTitle = [
-    retried > 0 ? `attempt ${row.retries} at objective ${task.objective ?? "?"}` : null,
-    sentBack > 0 ? `sent back ${sentBack} time${sentBack === 1 ? "" : "s"}` : null,
+    retried > 0
+      ? t(
+          `目标 #${task.objective ?? "?"} 第 ${row.retries} 次尝试`,
+          `attempt ${row.retries} at objective ${task.objective ?? "?"}`,
+        )
+      : null,
+    sentBack > 0
+      ? t(`退回 ${sentBack} 次`, `sent back ${sentBack} time${sentBack === 1 ? "" : "s"}`)
+      : null,
   ]
     .filter(Boolean)
-    .join("; ");
+    .join(locale === "zh" ? "；" : "; ");
 
   return (
     <div
@@ -1057,7 +1134,7 @@ function TaskLabel(p: {
                     : "flex-1 text-caption text-foreground",
                 )}
               >
-                {nested ? row.outcome : (row.title ?? (task.objective !== null ? `objective ${task.objective}` : ""))}
+                {nested ? localizedOutcome : (localizedTitle ?? fallbackObjective)}
               </span>
             )}
           </span>
@@ -1072,7 +1149,7 @@ function TaskLabel(p: {
             {again}
           </span>
         )}
-        <span className={cx("flex shrink-0 items-center", !nested && "ml-auto")}>{OUTCOME_ICON[bar.outcome]}</span>
+        <span className={cx("flex shrink-0 items-center", !nested && "ml-auto")}>{outcomeIcon(bar.outcome, locale)}</span>
       </button>
     </div>
   );

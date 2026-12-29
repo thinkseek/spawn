@@ -22,7 +22,7 @@ const SRCS: ReadonlyArray<{ id: AbSourceKind | "all"; zh: string; en: string }> 
 const VERDICTS: ReadonlyArray<{ id: AbFilter["verdict"]; zh: string; en: string }> = [
   { id: "all", zh: "全部结论", en: "All" }, { id: "accepted", zh: "通过", en: "Accepted" }, { id: "rejected", zh: "拒绝", en: "Rejected" },
 ];
-const pill = (on: boolean) => cx("rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-10 pointer-coarse:px-2.5", on ? "bg-primary text-primary-foreground" : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
+const pill = (on: boolean) => cx("inline-flex items-center justify-center rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5", on ? "bg-primary text-primary-foreground" : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
 const vTone = (e: AbExperiment): "ok" | "fail" | "idle" =>
   e.gate_verdict !== "accepted" || e.bench_verdict === "regressed" ? "fail" : e.bench_verdict === "improved" || (e.speedup !== null && e.speedup > 1.05) ? "ok" : "idle";
 
@@ -97,13 +97,13 @@ export function AbAutomationWorkbench(p: {
           <span className="hidden h-3.5 w-px bg-surface-border sm:block" aria-hidden="true" />
           <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("结论筛选", "Filter by verdict")}>{VERDICTS.map((o) => <button key={o.id} type="button" aria-pressed={verdict === o.id} onClick={() => setVerdict(o.id)} className={pill(verdict === o.id)}>{t(o.zh, o.en)}</button>)}</div>
           {activeFeature && (
-            <button type="button" onClick={() => { setFeatureFilter(null); p.onClearFeatureParam?.(); }} className={cx("inline-flex items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 font-mono text-micro text-info pointer-coarse:min-h-10", FOCUS_RING)}>
+            <button type="button" onClick={() => { setFeatureFilter(null); p.onClearFeatureParam?.(); }} className={cx("inline-flex items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 font-mono text-micro text-info pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)}>
               <Network size={11} />{activeFeature}<X size={11} />
             </button>
           )}
           <label className="relative ml-auto min-w-[160px] flex-1 sm:max-w-[230px]">
             <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-faint-foreground" aria-hidden="true" />
-            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("筛选阶段、提交或能力", "Filter stage, commit, or feature")} placeholder={t("筛选阶段 / 提交 / 能力…", "Filter stage / SHA / feature…")} className={cx("h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:h-10", FOCUS_RING)} />
+            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("筛选阶段、提交或能力", "Filter stage, commit, or feature")} placeholder={t("筛选阶段 / 提交 / 能力…", "Filter stage / SHA / feature…")} className={cx("h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:h-11", FOCUS_RING)} />
           </label>
         </div>
         {filtered.length === 0 ? (
@@ -131,6 +131,10 @@ export function AbAutomationWorkbench(p: {
                     const mid = exp.mission_id ?? p.missionId;
                     const fHref = `#/features${mid !== null ? `?mission=${mid}` : ""}`;
                     const vText = verdictLabel(exp.bench_verdict ?? exp.gate_verdict, locale);
+                    const expLabel = exp.stage_id ?? (exp.title || `#${exp.task_id ?? "?"}`);
+                    const expTitle = exp.title || exp.stage_id || expLabel;
+                    const expSub = `${sourceLabel(exp.source_kind, locale)}${exp.candidate ? ` · ${exp.candidate}` : ""}${exp.stage_id && exp.title ? ` · ${exp.title}` : ""}`;
+                    const fidTitle = fid ? (p.featureLookup.byId.get(fid)?.title ?? fid) : "";
                     return (
                       <tr key={`${exp.seq}-${idx}`} onClick={() => setSelectedSeq(exp.seq)} className={cx("cursor-pointer transition-colors hover:bg-surface-hover", selected?.seq === exp.seq && "bg-surface-selected/70")}>
                         <td className={cx(TD_CLS, "tnum whitespace-nowrap font-mono text-faint-foreground")}><div>#{filtered.length - idx}</div><div className="text-micro">{relativeTime(exp.at_ms, locale)}</div></td>
@@ -142,12 +146,12 @@ export function AbAutomationWorkbench(p: {
                               setSelectedSeq(exp.seq);
                             }}
                             aria-pressed={selected?.seq === exp.seq}
-                            className={cx("block w-full truncate rounded-sm text-left font-medium text-foreground pointer-coarse:py-1.5", FOCUS_RING)}
-                            title={exp.title || exp.stage_id || ""}
+                            className={cx("flex w-full min-w-0 items-center rounded-sm text-left font-medium text-foreground pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)}
+                            title={expTitle}
                           >
-                            {exp.stage_id ?? (exp.title || `#${exp.task_id ?? "?"}`)}
+                            <span className="truncate" title={expTitle}>{expLabel}</span>
                           </button>
-                          <div className="truncate text-micro text-muted-foreground">{sourceLabel(exp.source_kind, locale)}{exp.candidate ? ` · ${exp.candidate}` : ""}{exp.stage_id && exp.title ? ` · ${exp.title}` : ""}</div>
+                          <div className="truncate text-micro text-muted-foreground" title={expSub}>{expSub}</div>
                         </td>
                         <td className={TD_CLS}><ToneChip tone={exp.category === "policy" ? "warn" : exp.category === "performance" ? "info" : "idle"}>{categoryLabel(exp.category, locale)}</ToneChip></td>
                         {showSpeedupCols && <td className={cx(TD_CLS, "tnum whitespace-nowrap font-mono text-micro text-muted-foreground")}>{formatMetricPair(exp)}</td>}
@@ -161,10 +165,10 @@ export function AbAutomationWorkbench(p: {
                         <td className={TD_CLS} onClick={(e) => e.stopPropagation()}>
                           {fid ? (
                             <div className="inline-flex items-center gap-1">
-                              <button type="button" onClick={() => setFeatureFilter(fid)} className={cx("inline-flex max-w-[130px] items-center gap-1 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground hover:bg-surface-hover pointer-coarse:min-h-9 pointer-coarse:px-2.5", FOCUS_RING)} title={p.featureLookup.byId.get(fid)?.title ?? fid}>
-                                <Network size={10} className="shrink-0 text-info" /><span className="truncate">{fid}</span>
+                              <button type="button" onClick={() => setFeatureFilter(fid)} className={cx("inline-flex max-w-[130px] items-center gap-1 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5", FOCUS_RING)} title={fidTitle}>
+                                <Network size={10} className="shrink-0 text-info" /><span className="truncate" title={fidTitle}>{fid}</span>
                               </button>
-                              <a href={fHref} onClick={(e) => handleHashLinkClick(e, fHref, p.onNavigateHash)} className={cx("inline-flex items-center justify-center rounded text-faint-foreground hover:text-info pointer-coarse:size-9", FOCUS_RING)} aria-label={t("前往能力地图", "Open Feature Map")}><ArrowUpRight size={12} /></a>
+                              <a href={fHref} onClick={(e) => handleHashLinkClick(e, fHref, p.onNavigateHash)} className={cx("inline-flex items-center justify-center rounded text-faint-foreground hover:text-info pointer-coarse:size-11", FOCUS_RING)} aria-label={t("前往能力地图", "Open Feature Map")}><ArrowUpRight size={12} /></a>
                             </div>
                           ) : <span className="text-micro text-faint-foreground">—</span>}
                         </td>
@@ -185,9 +189,9 @@ export function AbAutomationWorkbench(p: {
 
 const KpiTile = (p: { label: string; value: string; sub: string; accent?: string }) => (
   <div className={cx(INSET_BOX, "flex min-w-0 flex-col gap-0.5 px-3 py-2")}>
-    <span className="truncate text-micro text-muted-foreground">{p.label}</span>
-    <span className={cx("tnum truncate font-mono text-title font-semibold text-foreground", p.accent)}>{p.value}</span>
-    <span className="truncate text-micro text-faint-foreground">{p.sub}</span>
+    <span className="truncate text-micro text-muted-foreground" title={p.label}>{p.label}</span>
+    <span className={cx("tnum truncate font-mono text-title font-semibold text-foreground", p.accent)} title={p.value}>{p.value}</span>
+    <span className="truncate text-micro text-faint-foreground" title={p.sub}>{p.sub}</span>
   </div>
 );
 
@@ -198,12 +202,17 @@ function ExperimentDetail(p: { exp: AbExperiment; featureId: string | null; feat
   const maxVal = exp.base_value !== null && exp.cand_value !== null ? Math.max(exp.base_value, exp.cand_value, 0.0001) : null;
   const featureHref = `#/features${p.missionId !== null ? `?mission=${p.missionId}` : ""}`;
   const taskHref = p.missionId !== null && exp.task_id !== null ? `#/missions?mission=${p.missionId}&task=${exp.task_id}` : null;
+  const metaLine = `${sourceLabel(exp.source_kind, locale)} · ${categoryLabel(exp.category, locale)} · ${relativeTime(exp.at_ms, locale)}`;
+  const stepSpd = formatSpeedup(exp.speedup);
+  const amdahlW = exp.e2e_weight !== null ? exp.e2e_weight.toFixed(2) : "—";
+  const stepE2e = formatSpeedup(exp.amdahl_e2e_speedup);
+  const chainedE2e = formatSpeedup(exp.chained_e2e_speedup);
   return (
     <aside className="flex min-w-0 flex-col gap-2.5 rounded-control border border-surface-border bg-page-canvas/70 p-3 text-caption">
       <div className="flex min-w-0 items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="truncate font-semibold text-foreground" title={exp.stage_id ?? exp.title}>{exp.stage_id ?? exp.title}</div>
-          <div className="truncate text-micro text-muted-foreground">{sourceLabel(exp.source_kind, locale)} · {categoryLabel(exp.category, locale)} · {relativeTime(exp.at_ms, locale)}</div>
+          <div className="truncate text-micro text-muted-foreground" title={metaLine}>{metaLine}</div>
         </div>
         <ToneChip tone={vTone(exp)}>{verdictLabel(exp.bench_verdict ?? exp.gate_verdict, locale)}</ToneChip>
       </div>
@@ -219,21 +228,21 @@ function ExperimentDetail(p: { exp: AbExperiment; featureId: string | null; feat
         </div>
       )}
       <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 font-mono text-micro">
-        <dt className="text-faint-foreground">{t("单步加速", "Step speedup")}</dt><dd className="tnum truncate text-right text-foreground">{formatSpeedup(exp.speedup)}</dd>
-        <dt className="text-faint-foreground">{t("Amdahl 权重", "Amdahl weight")}</dt><dd className="tnum truncate text-right text-foreground">{exp.e2e_weight !== null ? exp.e2e_weight.toFixed(2) : "—"}</dd>
-        <dt className="text-faint-foreground">{t("单步 E2E", "Step E2E")}</dt><dd className="tnum truncate text-right text-foreground">{formatSpeedup(exp.amdahl_e2e_speedup)}</dd>
-        <dt className="text-faint-foreground">{t("累积 E2E", "Chained E2E")}</dt><dd className="tnum truncate text-right font-semibold text-success">{formatSpeedup(exp.chained_e2e_speedup)}</dd>
+        <dt className="text-faint-foreground">{t("单步加速", "Step speedup")}</dt><dd className="tnum truncate text-right text-foreground" title={stepSpd}>{stepSpd}</dd>
+        <dt className="text-faint-foreground">{t("Amdahl 权重", "Amdahl weight")}</dt><dd className="tnum truncate text-right text-foreground" title={amdahlW}>{amdahlW}</dd>
+        <dt className="text-faint-foreground">{t("单步 E2E", "Step E2E")}</dt><dd className="tnum truncate text-right text-foreground" title={stepE2e}>{stepE2e}</dd>
+        <dt className="text-faint-foreground">{t("累积 E2E", "Chained E2E")}</dt><dd className="tnum truncate text-right font-semibold text-success" title={chainedE2e}>{chainedE2e}</dd>
         {exp.anchor_ref && <><dt className="text-faint-foreground">{t("裸锚对账", "Bare anchor")}</dt><dd className="tnum truncate text-right text-warning" title={exp.anchor_ref}>{exp.anchor_ref}{eta !== null ? ` (η ${(eta * 100).toFixed(0)}%)` : ""}</dd></>}
-        {exp.candidate && <><dt className="text-faint-foreground">{t("候选提交", "Commit")}</dt><dd className="inline-flex min-w-0 items-center justify-end gap-1 text-foreground" title={exp.candidate}><GitCommitHorizontal size={11} className="shrink-0" /><span className="truncate">{exp.candidate}</span></dd></>}
+        {exp.candidate && <><dt className="text-faint-foreground">{t("候选提交", "Commit")}</dt><dd className="inline-flex min-w-0 items-center justify-end gap-1 text-foreground" title={exp.candidate}><GitCommitHorizontal size={11} className="shrink-0" /><span className="truncate" title={exp.candidate}>{exp.candidate}</span></dd></>}
       </dl>
       <div className="mt-auto flex flex-wrap gap-1.5 border-t border-surface-border pt-2">
         {p.featureId && (
-          <a href={featureHref} onClick={(e) => handleHashLinkClick(e, featureHref, p.onNavigateHash)} className={cx("inline-flex max-w-full items-center gap-1 truncate rounded-control bg-info-tint px-2 py-1 text-micro font-medium text-info hover:underline", FOCUS_RING)} title={p.featureTitle ?? p.featureId}>
-            <Network size={11} className="shrink-0" /><span className="truncate">{p.featureId}</span><ArrowUpRight size={11} className="shrink-0" />
+          <a href={featureHref} onClick={(e) => handleHashLinkClick(e, featureHref, p.onNavigateHash)} className={cx("inline-flex max-w-full items-center gap-1 truncate rounded-control bg-info-tint px-2 py-1 text-micro font-medium text-info hover:underline pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)} title={p.featureTitle ?? p.featureId}>
+            <Network size={11} className="shrink-0" /><span className="truncate" title={p.featureTitle ?? p.featureId}>{p.featureId}</span><ArrowUpRight size={11} className="shrink-0" />
           </a>
         )}
         {taskHref && (
-          <a href={taskHref} onClick={(e) => handleHashLinkClick(e, taskHref, p.onNavigateHash)} className={cx("inline-flex items-center gap-1 rounded-control bg-inset px-2 py-1 text-micro font-medium text-foreground hover:bg-surface-hover", FOCUS_RING)}>
+          <a href={taskHref} onClick={(e) => handleHashLinkClick(e, taskHref, p.onNavigateHash)} className={cx("inline-flex items-center gap-1 rounded-control bg-inset px-2 py-1 text-micro font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)}>
             {t(`任务 #${exp.task_id}`, `Task #${exp.task_id}`)}<ArrowUpRight size={11} />
           </a>
         )}

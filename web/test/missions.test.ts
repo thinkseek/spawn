@@ -14,6 +14,7 @@ import * as EP from "../src/episodes.ts";
 import * as PP from "../src/projectPolicy.ts";
 import * as SG from "../src/shiftGuard.ts";
 import * as TR from "../src/taskRemote.ts";
+import { focusedMission, missionOwnerOfTask, projectsNewRequestMissionId } from "../src/ordering.ts";
 
 test("missions vocabulary and command/label builders", () => {
   assert.ok(M.TASK_STATES.length >= 8);
@@ -285,4 +286,65 @@ test("AutomationsView clears stale busy state when switching actions", async (t)
   assert.equal(approve().hasAttribute("disabled"), false);
   assert.equal(pause().hasAttribute("disabled"), false);
   assert.ok(container.textContent?.includes("sending"), "persisted sending outbound state renders its own label");
+});
+
+test("focusedMission and missionOwnerOfTask align auto-focus with new request target", () => {
+  const closed = { id: 10, state: "closed", halted: null, gate: null, tasks: [], created_at_ms: 10, updated_at_ms: 10 } as never;
+  const open4 = { id: 4, state: "open", halted: null, gate: null, tasks: [{ id: 401 }], created_at_ms: 4, updated_at_ms: 4 } as never;
+  const open5 = { id: 5, state: "open", halted: null, gate: null, tasks: [], created_at_ms: 5, updated_at_ms: 5 } as never;
+
+  assert.equal(focusedMission([closed, open4], null)?.id, 4);
+  assert.equal(focusedMission([closed, open4], 10)?.id, 10);
+  assert.equal(focusedMission([closed, open4, open5], null), null);
+  assert.equal(missionOwnerOfTask([closed, open4, open5], 401), 4);
+  assert.equal(missionOwnerOfTask([closed, open4, open5], 999), null);
+  assert.equal(missionOwnerOfTask([closed, open4, open5], null), null);
+
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4], { missionId: null, taskId: null }, 10),
+    4,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4, open5], { missionId: null, taskId: null }, 10),
+    null,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4, open5], { missionId: 10, taskId: null }, 4),
+    10,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4, open5], { missionId: null, taskId: 401 }, 10),
+    4,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("features", [closed, open4, open5], { missionId: null, taskId: null }, 10),
+    10,
+  );
+});
+
+test("NewChatDialog preserves explicit initialMissionId across empty-to-loaded missions transition", async (t) => {
+  const { installMiniDom, MiniElement, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  for (const name of ["HTMLElement", "Element", "Node"]) Object.defineProperty(globalThis, name, { value: MiniElement, configurable: true, writable: true });
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {} });
+  Object.assign(win, { matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  if (typeof globalThis.ResizeObserver === "undefined") Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+  const [{ createElement: h }, { createRoot }, { NewChatDialog }, { setLocale }] = await Promise.all([
+    import("react"), import("react-dom/client"), import("../src/components/NewChatDialog.tsx"), import("../src/i18n.ts"),
+  ]);
+  setLocale("zh");
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never);
+  t.after(() => { root.unmount(); setLocale("en"); });
+
+  root.render(h(NewChatDialog, { missions: [], initialMissionId: 4, catalog: null, role: { kind: "operator" }, onClose: () => {} }));
+  await miniSettle();
+  const closed10 = { id: 10, state: "closed", text: "Closed Ten", halted: null, gate: null, tasks: [], created_at_ms: 10, updated_at_ms: 10 } as never;
+  const open4 = { id: 4, state: "open", text: "Open Four", halted: null, gate: null, tasks: [], created_at_ms: 4, updated_at_ms: 4 } as never;
+  root.render(h(NewChatDialog, { missions: [closed10, open4], initialMissionId: 4, catalog: null, role: { kind: "operator" }, onClose: () => {} }));
+  await miniSettle();
+
+  const select = container.find("project select", (el) => el.getAttribute("id") === "new-chat-project");
+  assert.equal(select.options.find((o) => o.selected)?.getAttribute("value"), "4");
+  assert.ok(container.textContent?.includes("Open Four"));
 });
