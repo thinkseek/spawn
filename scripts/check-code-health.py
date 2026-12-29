@@ -2,7 +2,7 @@
 """Code-health watch (#380), script risk observability (#386), Rust ratchets and unused Cargo dep checker."""
 from __future__ import annotations
 
-import argparse, ast, json, os, re, subprocess, sys
+import argparse, ast, json, os, re, shlex, subprocess, sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -13,12 +13,8 @@ except ModuleNotFoundError:
 
 WATCH_PREFIX = ("crates/", "scripts/", "deploy/", "web/src/")
 WATCH_EXT = (".rs", ".sql", ".sh", ".bash", ".py", ".ts", ".tsx")
-HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*\\?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$|[;&|)])")
-# Heredoc bodies consumed by a shell interpreter are executable code, not data:
-# either the command on the heredoc line invokes sh/bash/dash/zsh (with an
-# optional path or env wrappers) or the heredoc is piped into one.
-SHELL_INTERPRETER_RE = re.compile(r"(?:^|[\s;&|(])(?:[^\s;&|()]*/)?(?:ba|da|z|k)?sh(?=$|[\s;&|)])")
-SHELL_INTERPRETER_PIPE_RE = re.compile(r"\|\s*(?:sudo\s+)?(?:[^\s;&|()]*/)?(?:ba|da|z|k)?sh(?=$|[\s;&|)])")
+SHELL_BASENAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh", "ash", "mksh", "yash"})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 STRICT_RE = re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*[eu][a-zA-Z]*|-o\s+(?:errexit|nounset))\b")
 TRAP_RE = re.compile(r"(?:^|[;&|(\s])trap\s+")
 # Rust lexer trigger candidates: comment starts and quote/char opens. A lone '/'
@@ -66,32 +62,210 @@ SHELL_RULES = (
 )
 
 
-def shell_lines(src: str) -> list[tuple[int, str, str]]:
-    """Return active (lineno, raw, code) tuples skipping comments and data heredocs.
+def _shlex_tokens(line: str) -> list[str]:
+    """Tokenize a shell command line (quotes/escapes resolved, ``<<`` in quotes kept literal)."""
+    lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        return list(lex)
+    except ValueError:
+        return line.split()
 
-    Heredoc bodies fed to a shell interpreter (sh/bash/dash/zsh directly or via
-    a pipe) are scanned as shell code; heredocs consumed as data by cat, python,
-    psql and friends are skipped.
+
+_REDIR_OPS = frozenset({"<", ">", ">>", "<<", "<<<", "<<-", "<&", ">&", ">|"})
+_CMD_SEP_OPS = frozenset({";", ";;", "&&", "||", "&", "(", ")", "\n"})
+_PIPE_OPS = frozenset({"|", "|&"})
+
+
+def _heredoc_ops(tokens: list[str]) -> list[tuple[int, str, bool]]:
+    """Return ``(token_index, delimiter, strip_tabs)`` per heredoc operator (``((..))`` excluded)."""
+    ops: list[tuple[int, str, bool]] = []
+    arith = 0
+    i, n = 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "((":
+            arith += 1
+        elif tok == "))" and arith:
+            arith -= 1
+        elif tok in ("<<", "<<-") and not arith:
+            strip_tabs, j, delim = tok == "<<-", i + 1, ""
+            if j < n:
+                if tokens[j] == "-":
+                    strip_tabs, j = True, j + 1
+                    delim = tokens[j] if j < n else ""
+                elif tokens[j].startswith("-") and len(tokens[j]) > 1:
+                    strip_tabs, delim = True, tokens[j][1:]
+                else:
+                    delim = tokens[j]
+            if delim:
+                ops.append((i, delim, strip_tabs))
+                i = j + 1
+                continue
+        i += 1
+    return ops
+
+
+def _redir_free_words(tokens: list[str]) -> list[str]:
+    """Command words with redirections, their targets and fd prefixes removed."""
+    words: list[str] = []
+    i, n = 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in _REDIR_OPS:
+            i += 2 if i + 1 < n else 1
+            continue
+        if tok.isdigit() and i + 1 < n and tokens[i + 1] in _REDIR_OPS:
+            i += 1
+            continue
+        words.append(tok)
+        i += 1
+    return words
+
+
+_SUDO_ARG_OPTS = frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-t", "-U", "-r", "-a"})
+
+
+def _words_are_shell(words: list[str]) -> bool:
+    """Whether a simple command runs shell code from stdin (sh/bash, source /dev/stdin)."""
+    idx, n = 0, len(words)
+    while idx < n:
+        word = words[idx]
+        if _ENV_ASSIGN_RE.match(word):
+            idx += 1
+            continue
+        base = word.rsplit("/", 1)[-1]
+        if base == "sudo":
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                opt = words[idx]
+                idx += 1
+                if opt == "--":
+                    break
+                if opt in _SUDO_ARG_OPTS:
+                    idx += 1
+            continue
+        if base == "env":
+            idx += 1
+            while idx < n:
+                w = words[idx]
+                if w == "--":
+                    idx += 1
+                    break
+                if w in ("-u", "--unset", "-C", "--chdir"):
+                    idx += 2
+                    continue
+                if w.startswith(("--unset=", "--chdir=")):
+                    idx += 1
+                    continue
+                if w in ("-S", "--split-string") or w.startswith(("--split-string=", "-S")):
+                    if w in ("-S", "--split-string"):
+                        payload = words[idx + 1] if idx + 1 < n else ""
+                    elif w.startswith("--split-string="):
+                        payload = w.split("=", 1)[1]
+                    else:
+                        payload = w[2:]
+                    return _words_are_shell(_redir_free_words(_shlex_tokens(payload)))
+                if w.startswith("-") and w != "-":
+                    idx += 1
+                    continue
+                break
+            continue
+        if base in ("command", "builtin", "exec", "nohup", "time", "busybox"):
+            idx += 1
+            while idx < n and words[idx].startswith("-"):
+                opt = words[idx]
+                idx += 1
+                if opt == "--":
+                    break
+                if base == "exec" and opt == "-a":
+                    idx += 1
+            continue
+        if base in SHELL_BASENAMES:
+            return True
+        if base in ("source", "."):
+            return "/dev/stdin" in words[idx + 1:]
+        return False
+    return False
+
+
+def _heredoc_is_shell(tokens: list[str], op_idx: int) -> bool:
+    """Whether the heredoc at ``op_idx`` feeds shell code (its command or a downstream pipe)."""
+    start, end = 0, len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok in _CMD_SEP_OPS:
+            if i < op_idx:
+                start = i + 1
+            elif i > op_idx:
+                end = i
+                break
+    parts: list[list[str]] = []
+    cur: list[str] = []
+    for tok in tokens[start:end]:
+        if tok in _PIPE_OPS:
+            parts.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    parts.append(cur)
+    target, offset, first = op_idx - start, 0, len(parts) - 1
+    for pi, part in enumerate(parts):
+        if offset <= target < offset + len(part):
+            first = pi
+            break
+        offset += len(part)
+    return any(_words_are_shell(_redir_free_words(part)) for part in parts[first:])
+
+
+def shell_lines(src: str) -> list[tuple[int, str, str, bool]]:
+    """Return active (lineno, raw, code, is_body) tuples skipping comments and data heredocs.
+
+    Heredoc bodies fed to a shell interpreter (``sh``/``bash`` directly, piped,
+    wrapped in ``sudo``/``env -S``, redirection-first or ``source /dev/stdin``)
+    are scanned as shell code with ``is_body=True``; data heredocs (cat, python,
+    psql) are skipped. ``is_body`` keeps script-level strict-flag/trap checks on
+    outer script lines only.
     """
-    out, delim, tabs, scan_body = [], None, False, False
-    for ln, raw in enumerate(src.splitlines(), 1):
-        if delim is not None:
+    raw_lines = src.splitlines()
+    out: list[tuple[int, str, str, bool]] = []
+    pending: list[tuple[int, str, str]] = []
+    heredocs: list[tuple[str, bool, bool]] = []
+    idx, total = 0, len(raw_lines)
+    while idx < total:
+        ln, raw = idx + 1, raw_lines[idx]
+        idx += 1
+        if heredocs:
+            delim, tabs, scan_body = heredocs[0]
             if (raw.lstrip("\t") if tabs else raw) == delim:
-                delim, tabs, scan_body = None, False, False
+                heredocs.pop(0)
                 continue
             if scan_body:
-                code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
-                out.append((ln, raw, code))
+                code = raw if "#" not in raw else SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
+                out.append((ln, raw, code, True))
             continue
-        code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
-        m = HEREDOC_RE.search(code)
-        if m and not re.search(r"\(\([^)]*<<", code):
-            tabs, delim = (m.group(1) == "-"), m.group(3)
-            scan_body = bool(
-                SHELL_INTERPRETER_RE.search(code[:m.start()])
-                or SHELL_INTERPRETER_PIPE_RE.search(code[m.end():])
-            )
-        out.append((ln, raw, code))
+        code = raw if "#" not in raw else SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
+        if raw.endswith("\\") and (len(raw) - len(raw.rstrip("\\"))) % 2 == 1:
+            # Shell continuation: drop the trailing backslash and join the next line.
+            pending.append((ln, raw, code[:-1]))
+            continue
+        if pending:
+            pending.append((ln, raw, code))
+            logical = "".join(p[2] for p in pending)
+            if "<<" in logical:
+                tokens = _shlex_tokens(logical)
+                for op_idx, delim, strip_tabs in _heredoc_ops(tokens):
+                    heredocs.append((delim, strip_tabs, _heredoc_is_shell(tokens, op_idx)))
+            out.extend((p[0], p[1], p[2], False) for p in pending)
+            pending = []
+            continue
+        if "<<" in code:
+            tokens = _shlex_tokens(code)
+            for op_idx, delim, strip_tabs in _heredoc_ops(tokens):
+                heredocs.append((delim, strip_tabs, _heredoc_is_shell(tokens, op_idx)))
+        out.append((ln, raw, code, False))
+    for pln, praw, pcode in pending:
+        out.append((pln, praw, pcode, False))
     return out
 
 
@@ -548,11 +722,12 @@ def analyze(root: Path) -> dict:
             sh_n += 1
             src = cache.text(p)
             slines, first = shell_lines(src), src.partition("\n")[0]
-            sh_active[p] = "\n".join(c for _, _, c in slines)
+            sh_active[p] = "\n".join(c for _ln, _raw, c, is_body in slines if not is_body)
             if p not in shell_libs and (os.access(fp, os.X_OK) or first.startswith("#!")) and not (
-                    re.match(r"^#!.*\s-[a-zA-Z]*[eu]", first) or any(STRICT_RE.search(c) for _, _, c in slines)):
+                    re.match(r"^#!.*\s-[a-zA-Z]*[eu]", first)
+                    or any(STRICT_RE.search(c) for _ln, _raw, c, is_body in slines if not is_body)):
                 flag(p, 1, "shell-strict-flags", "missing set -e/-u")
-            for ln, raw, code in slines:
+            for ln, raw, code, _is_body in slines:
                 if "# risk-audit:" in raw: continue
                 for rule, pat, anchors in SHELL_RULES:
                     if anchors and not any(a in code for a in anchors): continue

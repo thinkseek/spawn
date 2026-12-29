@@ -366,4 +366,34 @@ FIX=$(new_ssot_fixture)
 printf "export default function App(view: string) { return view === 'fleet' || view === 'unlisted-app'; }\n" >"$FIX/web/src/App.tsx"
 check_case "T59 single-quoted App view route extracted" 1 "missing canonical web route" "#/unlisted-app"
 
+# T60-T64: CommonMark fence parity, unfenced checksum prefixes, bounded exclusion patterns
+FIX=$(new_fixture)
+py_edit "$FIX/deploy/systemd/README.md" "s = s.replace('deploy/session-backup.sh\n', 'deploy/session-backup.sh\n~~~\n', 1)"
+zero_hash "$FIX/deploy/systemd/README.md" 'deploy/systemd/spawn-x\.service'
+check_case "T60 tilde fence inside backtick text fence does not split checksum block" 1 "sha256 mismatch" "deploy/systemd/spawn-x.service"
+
+FIX=$(new_fixture)
+printf -- '- %s  deploy/session-backup.sh\n' "$(hash_of "$FIX/deploy/session-backup.sh")" >>"$FIX/deploy/systemd/README.md"
+check_case "T61 list-prefixed unfenced checksum line rejected" 1 "unfenced sha256 checksum line" "deploy/systemd/README.md"
+
+FIX=$(new_fixture)
+printf -- '> %s  deploy/session-backup.sh\n' "$(hash_of "$FIX/deploy/session-backup.sh")" >>"$FIX/deploy/systemd/README.md"
+check_case "T62 blockquote-prefixed unfenced checksum line rejected" 1 "unfenced sha256 checksum line" "deploy/systemd/README.md"
+
+FIX=$(new_fixture)
+printf -- '- %s  src/inline-lib.js\n' "$(hash_of "$FIX/web/src/inline-lib.js")" >>"$FIX/web/THIRD_PARTY_NOTICES.md"
+check_case "T63 THIRD_PARTY_NOTICES rejects list-prefixed unfenced checksum" 1 "unfenced sha256 checksum line" "THIRD_PARTY_NOTICES.md"
+
+FIX=$(new_fixture)
+deep_pat=$(python3 -I -c 'print("/".join(["**"] * 99 + ["zzz"]))')
+edit_reg "$FIX/docs/feature-map/registry.json" \
+  "r['boundary']['exclusions']=[{'id':'deep','pattern':'${deep_pat}','category':'transient','reason':'test'}]"
+check_case "T64 100-segment exclusion pattern rejected fast" 1 "boundary.exclusions" "segments"
+
+FIX=$(new_fixture)
+long_pat=$(python3 -I -c 'print("a" * 1100)')
+edit_reg "$FIX/docs/feature-map/registry.json" \
+  "r['boundary']['exclusions']=[{'id':'long','pattern':'${long_pat}','category':'transient','reason':'test'}]"
+check_case "T65 over-1KiB exclusion pattern rejected" 1 "boundary.exclusions" "1024-byte limit"
+
 finish_suite "check-docs-test"

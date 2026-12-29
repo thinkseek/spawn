@@ -111,6 +111,111 @@ PY
 EOF
 chmod +x "$D/scripts/heredoc-pipe.sh" && git -C "$D" add scripts/heredoc-pipe.sh
 chk "$D" 1 shell-eval
+# 4d. Quoted << never opens a phantom heredoc; heredoc bodies never satisfy outer strict flags/traps
+clone_fx sh_phantom_heredoc
+cat > "$D/scripts/phantom.sh" <<'EOF'
+#!/bin/sh
+set -eu
+echo "see <<EOF docs"
+eval "$x"
+echo 'see <<DOC docs'
+rm -rf /tmp/x
+EOF
+chmod +x "$D/scripts/phantom.sh" && git -C "$D" add scripts/phantom.sh
+chk "$D" 1 shell-eval shell-rm-rf-unsafe
+clone_fx sh_body_strict_data
+cat > "$D/scripts/body-strict.sh" <<'EOF'
+#!/bin/sh
+cat <<'DOC'
+set -euo pipefail
+DOC
+EOF
+chmod +x "$D/scripts/body-strict.sh" && git -C "$D" add scripts/body-strict.sh
+chk "$D" 1 shell-strict-flags
+clone_fx sh_body_strict_exec
+cat > "$D/scripts/body-strict.sh" <<'EOF'
+#!/bin/sh
+sh -s <<'BODY'
+set -euo pipefail
+BODY
+EOF
+chmod +x "$D/scripts/body-strict.sh" && git -C "$D" add scripts/body-strict.sh
+chk "$D" 1 shell-strict-flags
+clone_fx sh_rsi_body_trap
+cat > "$D/scripts/rsi/gate.sh" <<'EOF'
+#!/bin/sh
+set -eu
+sh -s <<'BODY'
+trap ":" EXIT
+echo "verdict host_fault main_red"
+BODY
+EOF
+chmod +x "$D/scripts/rsi/gate.sh" && git -C "$D" add scripts/rsi/gate.sh
+chk "$D" 1 rsi-trap-missing gate-telemetry-missing
+# 4e. Shell-interpreter heredoc detection handles quoting/escapes, redirection-first,
+# sudo options, env -S, source/dot /dev/stdin, and line continuations
+hd_case() {
+  clone_fx "hd_$1"
+  cat > "$D/scripts/hd-case.sh"
+  chmod +x "$D/scripts/hd-case.sh" && git -C "$D" add scripts/hd-case.sh && chk "$D" 1 shell-eval
+}
+hd_case quoted_bash <<'EOF'
+#!/bin/sh
+set -eu
+"bash" <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case escaped_bash <<'EOF'
+#!/bin/sh
+set -eu
+\bash <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case redir_before <<'EOF'
+#!/bin/sh
+set -eu
+<<'BODY' bash
+eval "$x"
+BODY
+EOF
+hd_case pipe_sudo_options <<'EOF'
+#!/bin/sh
+set -eu
+cat <<'BODY' | sudo -E bash
+eval "$x"
+BODY
+EOF
+hd_case env_split <<'EOF'
+#!/bin/sh
+set -eu
+env -S 'bash -e' <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case source_devstdin <<'EOF'
+#!/bin/sh
+set -eu
+source /dev/stdin <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case dot_devstdin <<'EOF'
+#!/bin/sh
+set -eu
+. /dev/stdin <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case continuation <<'EOF'
+#!/bin/sh
+set -eu
+bash \
+  <<'BODY'
+eval "$x"
+BODY
+EOF
 # 5. Python bare except & except-pass fail, then pass with # risk-audit: / # noqa / allowlist
 clone_fx py_risk
 printf 'try:\n pass\nexcept:\n pass\ntry:\n pass\nexcept ValueError:\n pass\n' > "$D/scripts/bad.py"

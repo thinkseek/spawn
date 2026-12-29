@@ -17,7 +17,11 @@ from urllib.parse import unquote
 SHA_LINE_RE = re.compile(
     r"^(?P<hash>[0-9a-fA-F]{64})[ \t]+(?P<binary>\*?)(?P<path>[^ \t*].*?)[ \t]*$"
 )
+HEX64_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+CHECKSUM_IN_CODE_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}[ \t]+\*?\S")
 FENCE_RE = re.compile(r"^(?P<lead>[ \t]*)(?P<marker>`{3,}|~{3,})(?P<info>.*)$")
+MAX_EXCLUSION_SEGMENTS = 64
+MAX_EXCLUSION_PATTERN_BYTES = 1024
 ATX_HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})[ \t]+(?P<text>.+?)[ \t]*#*[ \t]*$")
 LINK_RE = re.compile(r"\[(?P<label>[^\]\n]*)\]\((?P<dest>[^)\n]+)\)")
 INLINE_CODE_RE = re.compile(r"`+[^`\n]*?`+")
@@ -125,6 +129,46 @@ def slugify_heading(text: str, used: set[str]) -> str:
     return slug
 
 
+def _match_fence_line(raw_line: str) -> tuple[str, int, str] | None:
+    """Parse a CommonMark code-fence line into ``(marker_char, length, info)``."""
+    fence = FENCE_RE.match(raw_line)
+    if not fence:
+        return None
+    marker, info = fence.group("marker"), fence.group("info")
+    ch, length = marker[0], len(marker)
+    if ch == "`" and "`" in info:
+        return None  # CommonMark: backtick fence info strings cannot contain backticks
+    return ch, length, info
+
+
+def scan_fence_states(
+    lines: list[tuple[int, str]],
+) -> tuple[list[tuple[int, str, str]], int | None]:
+    """Single CommonMark fence state machine shared by Markdown scanning and checksum verification.
+
+    Opening fences are 3+ backticks/tildes with an optional info string; a
+    closing fence must use the opening marker char, be at least as long, and
+    carry an empty info string. Returns ``(events, unclosed_open_line)`` where
+    each event is ``(lineno, raw_line, kind)`` and kind is open/close/body/text.
+    """
+    events: list[tuple[int, str, str]] = []
+    fence_char, fence_len, open_line = "", 0, None
+    for lineno, raw_line in lines:
+        fence = _match_fence_line(raw_line)
+        if open_line is None:
+            if fence is not None:
+                fence_char, fence_len, open_line = fence[0], fence[1], lineno
+                events.append((lineno, raw_line, "open"))
+            else:
+                events.append((lineno, raw_line, "text"))
+        elif fence is not None and fence[0] == fence_char and fence[1] >= fence_len and not fence[2].strip():
+            events.append((lineno, raw_line, "close"))
+            fence_char, fence_len, open_line = "", 0, None
+        else:
+            events.append((lineno, raw_line, "body"))
+    return events, open_line
+
+
 def scan_markdown(
     text: str,
 ) -> tuple[
@@ -137,20 +181,10 @@ def scan_markdown(
     headings: list[tuple[int, int, str]] = []
     anchors: list[tuple[int, str]] = []
     unfenced: list[tuple[int, str]] = []
-    fence_char = ""
-    fence_len = fence_open_line = 0
-    for lineno, raw_line in enumerate(text.splitlines(), start=1):
-        fence = FENCE_RE.match(raw_line)
-        if fence:
-            marker = fence.group("marker")
-            ch, length = marker[0], len(marker)
-            if not fence_char:
-                fence_char, fence_len, fence_open_line = ch, length, lineno
-                continue
-            if ch == fence_char and length >= fence_len and not fence.group("info").strip():
-                fence_char, fence_len, fence_open_line = "", 0, 0
-                continue
-        if fence_char:
+    lines = list(enumerate(text.splitlines(), start=1))
+    events, unclosed = scan_fence_states(lines)
+    for lineno, raw_line, kind in events:
+        if kind != "text":
             continue
         unfenced.append((lineno, raw_line))
         for anchor_id in html_anchor_ids(raw_line):
@@ -158,7 +192,7 @@ def scan_markdown(
         heading = ATX_HEADING_RE.match(raw_line)
         if heading:
             headings.append((len(heading.group("hashes")), lineno, heading.group("text")))
-    return headings, anchors, (fence_open_line if fence_char else None), unfenced
+    return headings, anchors, unclosed, unfenced
 
 
 def heading_slug_set(text: str) -> set[str]:
@@ -273,34 +307,31 @@ def verify_sha_lines(
     markdown = manifest.suffix.lower() == ".md"
     lines = list(enumerate(text.splitlines(), start=1))
     if markdown:
-        blocks, current, inside = [], [], False
-        fence_char, fence_len = "", 0
+        events, _unclosed = scan_fence_states(lines)
         if reject_unfenced:
-            for lineno, raw_line in lines:
-                fence = FENCE_RE.match(raw_line)
-                if fence:
-                    marker = fence.group("marker")
-                    ch, length = marker[0], len(marker)
-                    if not fence_char:
-                        fence_char, fence_len = ch, length
-                    elif ch == fence_char and length >= fence_len and not fence.group("info").strip():
-                        fence_char, fence_len = "", 0
+            for lineno, raw_line, kind in events:
+                if kind == "body":
                     continue
-                if not fence_char and re.match(r"^\s*[0-9a-fA-F]{64}(?:[ \t]|$)", raw_line):
+                masked = INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), raw_line)
+                in_code_checksum = any(
+                    CHECKSUM_IN_CODE_RE.search(m.group(0))
+                    for m in INLINE_CODE_RE.finditer(raw_line)
+                )
+                if HEX64_RE.search(masked) or in_code_checksum:
                     report.fail(
                         manifest,
                         lineno,
                         "unfenced sha256 checksum line (checksums must remain inside a fenced "
                         f"code block): {raw_line.strip()[:80]}",
                     )
-        for lineno, raw_line in lines:
-            if FENCE_RE.match(raw_line):
-                if inside:
-                    blocks.append(current)
-                current, inside = [], not inside
-            elif inside:
+        blocks, current = [], []
+        for lineno, raw_line, kind in events:
+            if kind == "body":
                 current.append((lineno, raw_line))
-        if inside:
+            elif current:
+                blocks.append(current)
+                current = []
+        if current:
             blocks.append(current)
     else:
         blocks = [lines]
@@ -369,7 +400,7 @@ def check_checksums(root: Path, report: Report) -> None:
 
     web_dir = root / "web"
     notices = web_dir / "THIRD_PARTY_NOTICES.md"
-    notices_text = check_required("web/THIRD_PARTY_NOTICES.md", web_dir, "")
+    notices_text = check_required("web/THIRD_PARTY_NOTICES.md", web_dir, "", reject_unfenced=True)
     if notices_text is not None:
         refs = sorted(set(SHA_MANIFEST_REF_RE.findall(notices_text)))
         if not refs:
@@ -488,18 +519,33 @@ def _segment_matches(pattern: str, text: str) -> bool:
 
 
 def _match_segments(pat: list[str], path: list[str]) -> bool:
-    if not pat:
-        return not path
-    if pat[0] == "**":
-        return _match_segments(pat[1:], path) or (bool(path) and _match_segments(pat, path[1:]))
-    return bool(path) and _segment_matches(pat[0], path[0]) and _match_segments(pat[1:], path[1:])
+    """Match whole path segments with ``**`` spanning zero or more (iterative DP, O(|pat|*|path|))."""
+    m = len(path)
+    dp = [False] * (m + 1)
+    dp[0] = True
+    for segment in pat:
+        nxt = [False] * (m + 1)
+        if segment == "**":
+            nxt[0] = dp[0]
+            for j in range(1, m + 1):
+                nxt[j] = dp[j] or nxt[j - 1]
+        else:
+            for j in range(1, m + 1):
+                nxt[j] = dp[j - 1] and _segment_matches(segment, path[j - 1])
+        dp = nxt
+    return dp[m]
 
 
 def boundary_glob_matches(pattern: str, path: str) -> bool:
     pattern, path = pattern.rstrip("/"), path.rstrip("/")
-    if pattern.endswith("/**") and boundary_glob_matches(pattern[:-3], path):
-        return True
-    return _match_segments(pattern.split("/"), path.split("/"))
+    path_parts = path.split("/")
+    candidate = pattern
+    while True:
+        if _match_segments(candidate.split("/"), path_parts):
+            return True
+        if not candidate.endswith("/**"):
+            return False
+        candidate = candidate[:-3]
 
 
 PROTECTED_EXCLUSION_ROOTS = ("crates", "web", "scripts", "docs")
@@ -518,6 +564,17 @@ def _exclusion_pattern_problem(pattern: str) -> str | None:
     p = pattern.strip()
     if not p:
         return "invalid boundary.exclusions entry: empty pattern"
+    if len(p.encode("utf-8")) > MAX_EXCLUSION_PATTERN_BYTES:
+        return (
+            f"boundary.exclusions pattern {p[:64]!r}... exceeds the "
+            f"{MAX_EXCLUSION_PATTERN_BYTES}-byte limit"
+        )
+    segments = [s for s in p.split("/") if s]
+    if len(segments) > MAX_EXCLUSION_SEGMENTS:
+        return (
+            f"boundary.exclusions pattern {p[:64]!r}... has {len(segments)} segments "
+            f"(max {MAX_EXCLUSION_SEGMENTS})"
+        )
     if p in BROAD_EXCLUSION_PATTERNS or p.rstrip("/") in ("*", "**"):
         return (
             f"boundary.exclusions pattern {p!r} is overly broad "

@@ -120,11 +120,26 @@ sandbox_fetch() {
     fi
     set -- "$@" bwrap --ro-bind / / --dev /dev --proc /proc \
         --unshare-pid --die-with-parent --new-session \
-        --tmpfs /run
+        --tmpfs /run \
+        --tmpfs /tmp
     [ -d /var/run ] && [ ! -L /var/run ] && set -- "$@" --tmpfs /var/run
     [ -d /var/tmp ] && [ ! -L /var/tmp ] && set -- "$@" --tmpfs /var/tmp
     [ -d /var/backups ] && [ ! -L /var/backups ] && set -- "$@" --tmpfs /var/backups
+    case "${TMPDIR:-/tmp}" in / | /tmp | /tmp/) ;; *) [ -d "${TMPDIR:-/tmp}" ] && set -- "$@" --tmpfs "${TMPDIR:-/tmp}" ;; esac
     case "$HOME" in "" | /) ;; *) set -- "$@" --tmpfs "$HOME" ;; esac
+    # Cargo walks upward from the fetch cwd for `.cargo/config.toml`; mask any
+    # host `.cargo` config entry on the ancestors of the disposable fetch home
+    # so host credentials/credential-providers can never be read.
+    sandbox_fetch_parent=$sandbox_fetch_home
+    while :; do
+        sandbox_fetch_parent=$(dirname "$sandbox_fetch_parent")
+        if [ -d "$sandbox_fetch_parent/.cargo" ]; then
+            set -- "$@" --tmpfs "$sandbox_fetch_parent/.cargo"
+        elif [ -e "$sandbox_fetch_parent/.cargo" ]; then
+            set -- "$@" --ro-bind /dev/null "$sandbox_fetch_parent/.cargo"
+        fi
+        if [ "$sandbox_fetch_parent" = "/" ]; then break; fi
+    done
     sandbox_fetch_ifs=$IFS; IFS='
 '
     for sandbox_path in $sandbox_ro_paths; do set -- "$@" --ro-bind "$sandbox_path" "$sandbox_path"; done

@@ -333,6 +333,9 @@ sbx_has_triple() {
   awk -v a="$1" -v b="$2" -v c="$3" \
     'p2 == a && p1 == b && $0 == c { found = 1 } { p2 = p1; p1 = $0 } END { exit !found }' "$sbx_args"
 }
+sbx_pair_line() {
+  awk -v a="$1" -v b="$2" 'prev == a && $0 == b && !done { print NR; done = 1 } { prev = $0 }' "$sbx_args"
+}
 sbx_env_value() {
   python3 -I -c 'import sys
 a = sys.stdin.read().splitlines()
@@ -364,6 +367,7 @@ check "deploy fetches crates through sandbox_fetch" \
     _ "$repo" "$scratch/sandbox-work"
 ) >/dev/null 2>&1
 check "sandbox_fetch masks /run with tmpfs" sbx_has_pair --tmpfs /run
+check "sandbox_fetch masks /tmp with tmpfs" sbx_has_pair --tmpfs /tmp
 check "sandbox_fetch masks HOME with tmpfs" sbx_has_pair --tmpfs "$fake_home"
 check "sandbox_fetch keeps network (no --unshare-net)" \
   bash -c '! grep -qx -- "--unshare-net" "$1"' _ "$sbx_args"
@@ -372,12 +376,26 @@ case "$fetch_cargo_home" in
   */spawn-fetch-home.*) pass "sandbox_fetch sets disposable CARGO_HOME" ;;
   *) fail "sandbox_fetch disposable CARGO_HOME (got '$fetch_cargo_home')" ;;
 esac
+check "sandbox_fetch masks /tmp BEFORE binding fetch home" \
+  bash -c '[ -n "$1" ] && [ -n "$2" ] && [ "$1" -lt "$2" ]' \
+  _ "$(sbx_pair_line --tmpfs /tmp)" "$(sbx_pair_line --bind "$fetch_cargo_home")"
 check "sandbox_fetch binds disposable CARGO_HOME rw" \
   sbx_has_triple --bind "$fetch_cargo_home" "$fetch_cargo_home"
 check "sandbox_fetch binds export tree read-only" \
   sbx_has_triple --ro-bind "$scratch/sandbox-work" "$scratch/sandbox-work"
 check "sandbox_fetch runs from scratch cwd" \
   awk -v h="$fetch_cargo_home/work" 'prev == "--chdir" && $0 == h { found = 1 } { prev = $0 } END { exit !found }' "$sbx_args"
+# Host .cargo entries on ancestors of a non-/tmp TMPDIR fetch home are masked too.
+mkdir -p "$scratch/tmp/.cargo"
+printf '[registries.crates-io]\ncredential-provider = "cargo:token"\n' >"$scratch/tmp/.cargo/config.toml"
+(
+  PATH="$sbx_bin:$PATH" SANDBOX_ARGS_OUT="$sbx_args" HOME="$fake_home" TMPDIR="$scratch/tmp" \
+    CARGO_HOME="$scratch/cargo-home" \
+    bash -c '. "$1/scripts/sandbox.sh"; sandbox_fetch "$2" cargo fetch --locked' \
+    _ "$repo" "$scratch/sandbox-work"
+) >/dev/null 2>&1
+check "sandbox_fetch masks host ancestor .cargo config" sbx_has_pair --tmpfs "$scratch/tmp/.cargo"
+rm_tree "$scratch/tmp/.cargo"
 
 if bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session -- true >/dev/null 2>&1; then
   sbx_sentinel=/var/tmp/spawn-sandbox-sentinel-$$
@@ -391,6 +409,22 @@ if bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session -
     check "sandbox_run hides /var/tmp sentinel and /run entries" [ "$sbx_rc" -eq 0 ]
     rm -f -- "$sbx_sentinel"
     sbx_sentinel=""
+  fi
+  sbx_tmp_sentinel=/tmp/spawn-fetch-sandbox-sentinel-$$
+  if printf 'sentinel\n' >"$sbx_tmp_sentinel" 2>/dev/null; then
+    cat >"$scratch/sandbox-work/fetch-check.sh" <<'EOF'
+[ -d "$CARGO_HOME/work" ] || exit 1
+if cat "$1" >/dev/null 2>&1; then exit 1; fi
+if [ -n "$(ls -A /tmp 2>/dev/null)" ]; then exit 1; fi
+EOF
+    sbx_fetch_rc=0
+    (
+      cd "$scratch" && HOME="$fake_home" TMPDIR="$scratch/tmp" CARGO_HOME="$scratch/cargo-home" \
+        bash -c '. "$1/scripts/sandbox.sh"; sandbox_fetch "$2" sh "$2/fetch-check.sh" "$3"' \
+        _ "$repo" "$scratch/sandbox-work" "$sbx_tmp_sentinel"
+    ) >/dev/null 2>&1 || sbx_fetch_rc=$?
+    check "sandbox_fetch hides host /tmp entries and keeps fetch workdir" [ "$sbx_fetch_rc" -eq 0 ]
+    rm -f -- "$sbx_tmp_sentinel"
   fi
 fi
 
