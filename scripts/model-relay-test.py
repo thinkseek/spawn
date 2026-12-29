@@ -603,6 +603,111 @@ class RelayTest(unittest.TestCase):
         self.assertIsInstance(ds_msg, list)
         self.assertEqual(fb_msg, "plain")
 
+    def test_circuit_breaker_transitions_and_failover(self):
+        now = [100.0]
+        cb = relay.CircuitBreaker(threshold=2, cooldown=60.0, clock=lambda: now[0])
+        k = ("upstream", "http://primary")
+        self.assertEqual(cb.allow(k), (True, False))
+        self.assertFalse(cb.record_failure(k))
+        self.assertEqual(cb.state(k), "closed")
+        cb.record_success(k)
+        self.assertFalse(cb.record_failure(k))
+        self.assertTrue(cb.record_failure(k))
+        self.assertEqual(cb.state(k), "open")
+        self.assertEqual(cb.allow(k), (False, False))
+        now[0] += 59.0
+        self.assertEqual(cb.allow(k), (False, False))
+        now[0] += 1.0
+        self.assertEqual(cb.allow(k), (True, True))
+        self.assertEqual(cb.allow(k), (False, False))
+        self.assertTrue(cb.record_failure(k, is_probe=True))
+        self.assertEqual(cb.state(k), "open")
+        now[0] += 60.0
+        self.assertEqual(cb.allow(k), (True, True))
+        cb.record_success(k)
+        self.assertEqual(cb.state(k), "closed")
+        self.assertEqual(cb.allow(k), (True, False))
+
+        # release_probe re-opens half_open and is a no-op when closed.
+        cb.release_probe(k)
+        self.assertEqual(cb.state(k), "closed")
+        cb.record_failure(k)
+        cb.record_failure(k)
+        self.assertEqual(cb.state(k), "open")
+        now[0] += 60.0
+        self.assertEqual(cb.allow(k), (True, True))
+        self.assertEqual(cb.state(k), "half_open")
+        cb.release_probe(k)
+        self.assertEqual(cb.state(k), "open")
+        self.assertEqual(cb.allow(k), (False, False))
+
+        # Integration: 2 consecutive 429s trip straight to fallback; probe closes after cooldown.
+        backup = Upstream("backup")
+        self.addCleanup(backup.close)
+        clock = [1000.0]
+        srv = self.start_relay(
+            self.gateway.url,
+            self.deepseek.url + "/anthropic",
+            fallback_upstream=backup.url,
+            fallback_model="passthrough/fb",
+        )
+        srv.breaker._clock = lambda: clock[0]
+
+        # 402 fails over immediately with zero retry.
+        self.gateway.requests.clear(); backup.requests.clear()
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 402}, srv=srv)
+        self.assertEqual((st, len(self.gateway.requests), len(backup.requests)), (200, 1, 1))
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "closed")
+
+        # 2 consecutive 429s open the circuit; 3rd request skips primary entirely.
+        self.gateway.requests.clear(); backup.requests.clear()
+        for _ in range(2):
+            st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 429}, srv=srv)
+            self.assertEqual(st, 200)
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "open")
+        self.assertEqual((len(self.gateway.requests), len(backup.requests)), (2, 2))
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"}, srv=srv)
+        self.assertEqual((st, len(self.gateway.requests), len(backup.requests)), (200, 2, 3))
+
+        # After 60s cooldown, 1 half-open probe succeeds and closes the circuit.
+        clock[0] += 60.0
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"}, srv=srv)
+        self.assertEqual((st, json.loads(pay)["from"]), (200, "gateway"))
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "closed")
+        self.assertEqual((len(self.gateway.requests), len(backup.requests)), (3, 3))
+
+        # Half-open non-stream probe returning out-of-set 501 passes 501 through and re-opens (never wedges).
+        for _ in range(2):
+            st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 429}, srv=srv)
+            self.assertEqual(st, 200)
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "open")
+        clock[0] += 60.0
+        st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 501}, srv=srv)
+        self.assertEqual(st, 501)
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "open")
+        clock[0] += 60.0
+        st, _, pay = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5"}, srv=srv)
+        self.assertEqual((st, json.loads(pay)["from"]), (200, "gateway"))
+        self.assertEqual(srv.breaker.state(("upstream", self.gateway.url)), "closed")
+
+        # DeepSeek stream: 2 consecutive 529s trip circuit immediately without full backoff.
+        self.patch("STREAM_BACKOFF", (0, 0, 0, 0))
+        self.deepseek.requests.clear(); backup.requests.clear()
+        self.deepseek.failures, self.deepseek.failure_status = 2, 529
+        backup.release.set()
+        c, r = self.stream({"model": "deepseek-v4-flash", "stream": True}, srv=srv)
+        raw = r.read(); c.close()
+        self.assertEqual(r.status, 200)
+        self.assertIn(b"message_stop", raw)
+        self.assertEqual((len(self.deepseek.requests), len(backup.requests)), (2, 1))
+        self.assertEqual(srv.breaker.state(("deepseek", self.deepseek.url + "/anthropic")), "open")
+
+        # Single-upstream relay (no fallback) never trips circuit breaker on repeated 429s.
+        for _ in range(3):
+            st, _, _ = self.req("POST", "/v1/messages", {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 429})
+            self.assertEqual(st, 429)
+        self.assertEqual(self.relay.breaker.state(("upstream", self.gateway.url)), "closed")
+
     def test_credentials_subprocess_config_and_not_dumpable(self):
         env_key, cred_key = "ds-env-sentinel", "ds-keep-cred"
         with tempfile.TemporaryDirectory() as d:
