@@ -109,20 +109,25 @@ fn model_family_base(tok: &str) -> Option<&'static str> {
         .map(|(_, family)| *family)
 }
 pub(super) fn model_family(raw: &str) -> String {
+    fn tokens(part: &str) -> impl Iterator<Item = &str> {
+        part.split(|ch: char| matches!(ch, '-' | '_' | '.' | ':' | '/') || ch.is_whitespace())
+            .filter(|tok| !tok.is_empty())
+    }
     let canonical = canonical_principal(raw);
     // Provider prefixes (`anthropic/claude-sonnet-4-5`, `google/gemini-4-high`) name
-    // how a model is served, not its family: compare only the model identifier.
+    // how a model is served, not its family: scan `/`-segments right-to-left so the
+    // rightmost model segment wins while trailing route tags (e.g. `/latest`) still match.
+    if let Some(family) = canonical
+        .rsplit('/')
+        .find_map(|part| tokens(part).find_map(model_family_base))
+    {
+        return family.to_string();
+    }
     let model_part = canonical
         .rsplit('/')
         .find(|part| !part.is_empty())
         .unwrap_or(&canonical);
-    let toks: Vec<&str> = model_part
-        .split(|ch: char| matches!(ch, '-' | '_' | '.' | ':' | '/') || ch.is_whitespace())
-        .filter(|tok| !tok.is_empty())
-        .collect();
-    if let Some(family) = toks.iter().find_map(|tok| model_family_base(tok)) {
-        return family.to_string();
-    }
+    let toks: Vec<&str> = tokens(model_part).collect();
     if toks.is_empty() {
         return String::new();
     }
@@ -671,6 +676,8 @@ const BENIGN_FAILURES: &str = "manual_cancel mission_dropped already_solved_on_b
 /// Extract conservation metrics from a delivery outcome JSON report.
 #[rustfmt::skip]
 pub fn delivery_conservation_metrics(report: &serde_json::Value) -> Map<String, u64> {
+    // The same slug addresses the report metric and its `fail_` witness (64 bytes).
+    const MAX_SLUG: usize = 64 - "fail_".len();
     let sum = |v: &serde_json::Value| -> u64 { v.as_object().map_or(u64::MAX, |o| o.values().fold(0u64, |acc, n| acc.saturating_add(n.as_u64().unwrap_or(u64::MAX)))) };
     let ov = &report["overall"];
     let unclassified = if report["mission_id"].is_null() {
@@ -686,8 +693,15 @@ pub fn delivery_conservation_metrics(report: &serde_json::Value) -> Map<String, 
     for (k, v) in ov["failure_reasons"].as_object().into_iter().flatten() {
         let n = v.as_u64().unwrap_or(u64::MAX);
         if n > 0 && !BENIGN_FAILURES.split_whitespace().any(|b| b == k) {
-            let slug: String = k.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c.to_ascii_lowercase() } else { '_' }).collect();
-            m.insert(format!("failure_{}", if slug.is_empty() { "unknown" } else { &slug }), n);
+            let mut slug: String = k.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c.to_ascii_lowercase() } else { '_' }).collect();
+            if slug.len() > MAX_SLUG {
+                let suffix = crate::node_proto::codec::hex(&Sha256::of(slug.as_bytes()).as_bytes()[..12]);
+                slug.truncate(MAX_SLUG - 1 - suffix.len()); // sanitized ASCII
+                slug.push('_');
+                slug.push_str(&suffix);
+            }
+            let count = m.entry(format!("failure_{}", if slug.is_empty() { "unknown" } else { &slug })).or_default();
+            *count = count.saturating_add(n);
         }
     }
     m

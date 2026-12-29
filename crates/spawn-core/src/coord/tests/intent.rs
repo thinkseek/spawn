@@ -1359,6 +1359,35 @@ fn model_family_normalizes_provider_prefixes_and_effort_suffixes() {
 }
 
 #[test]
+fn model_family_blocks_delimited_and_nested_self_review_bypasses() {
+    for (a, b) in [
+        ("claude-sonnet-4", "anthropic:claude-opus-4"),
+        ("claude-sonnet-4", "anthropic-claude-opus-4"),
+        (
+            "claude-sonnet-4",
+            "us.anthropic.claude-sonnet-4-20250514-v1:0",
+        ),
+        ("anthropic/claude-sonnet-4", "reviewer-claude-opus-4"),
+        ("claude-sonnet-4", "opus-4"),
+        ("claude-sonnet-4", "anthropic/claude-opus-4/latest"),
+        ("gpt-5", "openai:gpt-4o"),
+        ("gemini-4-neon", "google:gemini-3-pro"),
+        ("gemini-4-neon", "claude/gemini-3-pro"),
+        ("kimi-k2", "ark/kimi-k3.1-pro"),
+        ("glm-5", "passthrough/glm-5.4"),
+    ] {
+        assert!(
+            crate::coord::same_model_family(a, b),
+            "expected same family: {a} vs {b}"
+        );
+    }
+    assert!(!crate::coord::same_model_family(
+        "claude-sonnet-4",
+        "claude/gemini-3-pro"
+    ));
+}
+
+#[test]
 fn delivery_conservation_metrics_scopes_unclassified_events_by_mission() {
     // Fleet-wide reports still fold activity_window; mission-scoped reports stay
     // strictly on that mission's own event accounting.

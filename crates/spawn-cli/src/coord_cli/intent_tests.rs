@@ -343,6 +343,31 @@ fn witnesses_from_report_maps_anomalies_and_roundtrips_through_dsl() {
 }
 
 #[test]
+fn long_failure_reasons_keep_distinct_witnesses_and_matching_metrics() {
+    let prefix = "long_failure_reason_".repeat(20);
+    let report = json!({
+        "mission_id": 1,
+        "overall": {
+            "wall_gap_ms": 0,
+            "events": { "unclassified": {} },
+            "actors": { "ambiguous": 0 },
+            "failure_reasons": { format!("{prefix}a"): 3, format!("{prefix}b"): 2 }
+        },
+        "activity_window": { "events": { "unclassified": {} } }
+    });
+    let metrics = spawn_core::coord::delivery_conservation_metrics(&report);
+    let witnesses = witnesses_from_report(&report);
+    assert_eq!(witnesses.len(), 2);
+    assert_ne!(witnesses[0].id(), witnesses[1].id());
+    for (w, n) in witnesses.iter().zip([3, 2]) {
+        let Some(WitnessOracle::Conservation { metric, .. }) = w.oracle() else {
+            panic!("missing conservation oracle")
+        };
+        assert_eq!(metrics[metric.as_str()], n);
+    }
+}
+
+#[test]
 fn witnesses_from_report_bounds_long_failure_slug_fields() {
     let long_slug = "x".repeat(300);
     let long_report = json!({
