@@ -31,9 +31,6 @@ STREAM_BACKOFF = (2, 4, 8, 16)
 STREAM_TAIL = CHUNK + 64
 SERVER_ERRORS = {429, 500, 502, 503, 504, 529}
 FAILOVER_ERRORS = {402, 429, 500, 502, 503, 504, 529}
-CB_TRIP_STATUSES = {429, 502, 529}
-CB_FAILURE_THRESHOLD = 2
-CB_COOLDOWN_SECS = 60.0
 POOL_MAX_IDLE = 16
 POOL_IDLE_TTL = 60.0
 
@@ -224,47 +221,6 @@ class ConnectionPool:
                 raise
 
 
-class CircuitBreaker:
-    def __init__(self, threshold=CB_FAILURE_THRESHOLD, cooldown=CB_COOLDOWN_SECS, clock=time.monotonic):
-        self.threshold, self.cooldown, self._clock = threshold, cooldown, clock
-        self._lock, self._entries = threading.Lock(), {}
-
-    def allow(self, key):
-        now = self._clock()
-        with self._lock:
-            state, failures, opened_at = self._entries.get(key, ("closed", 0, 0.0))
-            if state == "closed":
-                return True, False
-            if state == "open" and now - opened_at >= self.cooldown:
-                self._entries[key] = ("half_open", failures, opened_at)
-                return True, True
-            return False, False
-
-    def record_success(self, key):
-        with self._lock:
-            self._entries[key] = ("closed", 0, 0.0)
-
-    def record_failure(self, key, is_probe=False):
-        now = self._clock()
-        with self._lock:
-            state, failures, opened_at = self._entries.get(key, ("closed", 0, 0.0))
-            if is_probe or state == "half_open":
-                self._entries[key] = ("open", self.threshold, now)
-                return True
-            if state == "closed":
-                failures += 1
-                if failures >= self.threshold:
-                    self._entries[key] = ("open", failures, now)
-                    return True
-                self._entries[key] = ("closed", failures, opened_at)
-                return False
-            return True
-
-    def state(self, key):
-        with self._lock:
-            return self._entries.get(key, ("closed", 0, 0.0))[0]
-
-
 def key_from(environ):
     directory = environ.get("CREDENTIALS_DIRECTORY", "")
     if directory:
@@ -396,9 +352,8 @@ def ends_whole(tail):
     return any(line.startswith(b"event:") and line[6:].strip() == b"message_stop" for line in sse_lines(tail))
 
 
-def handler(settings, pool=None, breaker=None):
+def handler(settings, pool=None):
     pool = pool or ConnectionPool()
-    breaker = breaker or CircuitBreaker()
 
     class Relay(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -482,7 +437,6 @@ def handler(settings, pool=None, breaker=None):
             req_url = base + self.path
             req_body = body if self.command not in ("GET", "HEAD") else None
             request = (self.command, req_url, req_body, headers)
-            cb_key = (route, base)
 
             fb_base = settings.get("fallback_upstream") or settings["upstream"]
             fb_model = settings.get("fallback_model") or ""
@@ -517,13 +471,8 @@ def handler(settings, pool=None, breaker=None):
 
             self._error_head, cut, self._attempts, self._failures = b"", "", 1, []
             try:
-                allowed, is_probe = breaker.allow(cb_key) if can_failover else (True, False)
-                if not allowed:
-                    open_fallback(f"{route} circuit open")
-                elif route == "deepseek" and is_stream:
-                    cut = self._pass_deepseek_stream(
-                        request, allow_failover=can_failover, cb_key=cb_key, is_probe=is_probe,
-                    )
+                if route == "deepseek" and is_stream:
+                    cut = self._pass_deepseek_stream(request, allow_failover=can_failover)
                     if cut == "__failover__" and not self._started:
                         cut = ""
                         open_fallback(f"deepseek {self._failures[-1] if self._failures else 'failed'}")
@@ -532,7 +481,6 @@ def handler(settings, pool=None, breaker=None):
                         response = pool.request(self.command, req_url, body=req_body, headers=headers, timeout=TIMEOUT)
                     except Exception as error:
                         if can_failover and not self._started:
-                            breaker.record_failure(cb_key, is_probe=is_probe)
                             open_fallback(f"{route} {type(error).__name__}")
                             response = None
                         else:
@@ -540,8 +488,6 @@ def handler(settings, pool=None, breaker=None):
                     if response is not None:
                         status = response.status
                         if can_failover and not self._started and is_failover_status(status, bool(sent_as)):
-                            if status in CB_TRIP_STATUSES or is_probe:
-                                breaker.record_failure(cb_key, is_probe=is_probe)
                             try:
                                 self._error_head = response.read(300)
                             except OSError as read_err:
@@ -550,8 +496,6 @@ def handler(settings, pool=None, breaker=None):
                             response.close()
                             open_fallback(f"{route} {status}")
                         else:
-                            if can_failover and status < 500:
-                                breaker.record_success(cb_key)
                             self._pass(response, status)
             except ClientGone as error:
                 self.close_connection = True
@@ -653,25 +597,18 @@ def handler(settings, pool=None, breaker=None):
             response.close()
             return None, why
 
-        def _pass_deepseek_stream(self, request, allow_failover=False, cb_key=None, is_probe=False):
+        def _pass_deepseek_stream(self, request, allow_failover=False):
             end = self._arrived + STREAM_BUDGET
             self._attempts = 0
             while True:
                 self._attempts += 1
                 response, status, why = self._open(request, min(DEEPSEEK_SILENCE, end - time.monotonic()))
-                tripped = False
                 if response is not None and status == 200:
                     start, why = self._first_event(response, min(time.monotonic() + DEEPSEEK_SILENCE, end))
                     if start is not None:
-                        if allow_failover and cb_key is not None:
-                            breaker.record_success(cb_key)
                         return self._pass_live(response, start)
-                    if allow_failover and cb_key is not None and is_probe:
-                        tripped = breaker.record_failure(cb_key, is_probe=True)
                 elif response is not None and status not in SERVER_ERRORS:
                     if allow_failover and is_failover_status(status, True):
-                        if is_probe and cb_key is not None:
-                            breaker.record_failure(cb_key, is_probe=True)
                         try:
                             self._error_head = response.read(300)
                         except OSError as read_err:
@@ -680,21 +617,13 @@ def handler(settings, pool=None, breaker=None):
                         response.close()
                         self._failures.append(str(status))
                         return "__failover__"
-                    if allow_failover and cb_key is not None:
-                        breaker.record_success(cb_key)
                     self._pass(response, status)
                     return ""
                 elif response is not None:
                     response.mark_broken()
                     response.close()
                     why = str(status)
-                    if allow_failover and cb_key is not None and (status in CB_TRIP_STATUSES or is_probe):
-                        tripped = breaker.record_failure(cb_key, is_probe=is_probe)
-                elif allow_failover and cb_key is not None:
-                    tripped = breaker.record_failure(cb_key, is_probe=is_probe)
                 self._failures.append(why)
-                if tripped and allow_failover:
-                    return "__failover__"
                 backoff = STREAM_BACKOFF[min(self._attempts, len(STREAM_BACKOFF)) - 1]
                 if self._attempts >= STREAM_ATTEMPTS or time.monotonic() + backoff >= end:
                     if allow_failover:
@@ -735,9 +664,8 @@ def handler(settings, pool=None, breaker=None):
 class RelayServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, server_address, handler_class, pool, breaker):
+    def __init__(self, server_address, handler_class, pool):
         self.pool = pool
-        self.breaker = breaker
         super().__init__(server_address, handler_class)
 
     def server_close(self):
@@ -747,8 +675,7 @@ class RelayServer(ThreadingHTTPServer):
 
 def serve(settings):
     pool = ConnectionPool()
-    breaker = CircuitBreaker()
-    return RelayServer((settings["host"], settings["port"]), handler(settings, pool, breaker), pool, breaker)
+    return RelayServer((settings["host"], settings["port"]), handler(settings, pool), pool)
 
 
 def refusal(settings):
