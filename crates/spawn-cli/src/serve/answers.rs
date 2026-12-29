@@ -54,8 +54,8 @@ impl Answer {
         }
     }
 
-    fn expired_at(&self, now_ms: i64) -> bool {
-        self.valid_until_ms.is_some_and(|d| now_ms > d)
+    fn expired_now(&self) -> bool {
+        self.valid_until_ms.is_some_and(|d| super::now_ms() > d)
     }
 
     fn gzip(&self) -> Option<&[u8]> {
@@ -362,13 +362,14 @@ pub(super) fn accepted_age(cache_control: Option<&str>) -> Duration {
         return Duration::ZERO;
     };
     let mut age = Duration::ZERO;
-    for directive in value.split(',').map(|p| p.trim().to_ascii_lowercase()) {
-        if directive == "no-cache" || directive == "no-store" {
+    for directive in value.split(',').map(str::trim) {
+        if directive.eq_ignore_ascii_case("no-cache") || directive.eq_ignore_ascii_case("no-store")
+        {
             return Duration::ZERO;
         }
-        if let Some(secs) = directive
-            .strip_prefix("max-age=")
-            .and_then(|s| s.trim_matches('"').parse::<u64>().ok())
+        if directive.len() >= 8
+            && directive.as_bytes()[..8].eq_ignore_ascii_case(b"max-age=")
+            && let Some(secs) = directive[8..].trim_matches('"').parse::<u64>().ok()
         {
             age = Duration::from_secs(secs).min(SHARE_FOR);
         }
@@ -470,15 +471,23 @@ pub(super) fn stamp(
 }
 
 pub(super) fn key(path: &str, query: &str) -> String {
-    let rest: Vec<&str> = query
-        .split('&')
-        .filter(|pair| !pair.is_empty() && !pair.starts_with("token=") && *pair != "token")
-        .collect();
-    if rest.is_empty() {
-        path.to_string()
-    } else {
-        format!("{path}?{}", rest.join("&"))
+    let mut out: Option<String> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() || pair.starts_with("token=") || pair == "token" {
+            continue;
+        }
+        if let Some(buf) = &mut out {
+            buf.push('&');
+            buf.push_str(pair);
+        } else {
+            let mut buf = String::with_capacity(path.len() + query.len() + 1);
+            buf.push_str(path);
+            buf.push('?');
+            buf.push_str(pair);
+            out = Some(buf);
+        }
     }
+    out.unwrap_or_else(|| path.to_string())
 }
 
 struct Kept {
@@ -633,7 +642,7 @@ impl Answers {
                 } else {
                     let mut unread = false;
                     if let Some(kept) = &mut state.kept
-                        && !kept.answer.expired_at(super::now_ms())
+                        && !kept.answer.expired_now()
                     {
                         if kept.validated_at.elapsed() <= accepted {
                             return Arc::clone(&kept.answer);
@@ -669,7 +678,7 @@ impl Answers {
                         let handed = if state.published <= flight.generation {
                             Some(answer)
                         } else if let Some(kept) = &state.kept
-                            && !kept.answer.expired_at(super::now_ms())
+                            && !kept.answer.expired_now()
                             && now.saturating_duration_since(kept.validated_at) < accepted
                         {
                             Some(Arc::clone(&kept.answer))
@@ -714,22 +723,26 @@ impl Answers {
 
     fn pin_slot(&self, key: &str) -> SlotPin {
         let mut slots = lock(&self.slots);
-        if slots.len() > SWEEP_PAST && !slots.contains_key(key) {
-            slots.retain(|_, slot| {
-                slot.pins.load(Ordering::Acquire) > 0
-                    || match slot.state.try_lock() {
-                        Ok(s) => {
-                            s.kept
-                                .as_ref()
-                                .is_some_and(|k| k.validated_at.elapsed() <= SHARE_FOR)
-                                || s.flight.is_some()
-                                || s.active_loads > 0
+        let slot = if let Some(slot) = slots.get(key) {
+            Arc::clone(slot)
+        } else {
+            if slots.len() > SWEEP_PAST {
+                slots.retain(|_, slot| {
+                    slot.pins.load(Ordering::Acquire) > 0
+                        || match slot.state.try_lock() {
+                            Ok(s) => {
+                                s.kept
+                                    .as_ref()
+                                    .is_some_and(|k| k.validated_at.elapsed() <= SHARE_FOR)
+                                    || s.flight.is_some()
+                                    || s.active_loads > 0
+                            }
+                            Err(_) => true,
                         }
-                        Err(_) => true,
-                    }
-            });
-        }
-        let slot = Arc::clone(slots.entry(key.to_string()).or_default());
+                });
+            }
+            Arc::clone(slots.entry(key.to_string()).or_default())
+        };
         slot.pins.fetch_add(1, Ordering::Relaxed);
         drop(slots);
         SlotPin { slot }
@@ -767,7 +780,8 @@ pub(super) fn respond(
     answer: &Answer,
     if_none_match: Option<&str>,
 ) -> Result<(), String> {
-    let accept_encoding = super::header(&request, "Accept-Encoding").map(str::to_string);
+    let accepts_gzip = super::header(&request, "Accept-Encoding")
+        .is_some_and(|value| gzip::accepts_gzip(Some(value)));
     let tag = answer
         .etag
         .as_deref()
@@ -779,9 +793,7 @@ pub(super) fn respond(
     let mut response = match tag {
         Some(tag) if unchanged => Response::empty(304).with_header(tag).boxed(),
         tag => {
-            let mut resp = if gzip::accepts_gzip(accept_encoding.as_deref())
-                && let Some(compressed) = answer.gzip()
-            {
+            let mut resp = if accepts_gzip && let Some(compressed) = answer.gzip() {
                 Response::from_data(compressed)
                     .with_header(super::static_header("Content-Encoding", "gzip"))
             } else {
@@ -1056,8 +1068,18 @@ mod tests {
     #[test]
     fn answers_cache_sharing_stamps_coalescing_and_helpers() {
         assert_eq!(accepted_age(Some("max-age=5")), SHARE_FOR);
-        assert_eq!(accepted_age(Some("no-cache")), Duration::ZERO);
+        assert_eq!(accepted_age(Some("MAX-AGE=5")), SHARE_FOR);
+        assert_eq!(accepted_age(Some("max-age=\"5\"")), SHARE_FOR);
+        assert_eq!(accepted_age(Some("no-cache, max-age=5")), Duration::ZERO);
+        assert_eq!(accepted_age(Some("NO-STORE")), Duration::ZERO);
+        assert_eq!(accepted_age(Some("max-age=abc")), Duration::ZERO);
         assert_eq!(accepted_age(None), Duration::ZERO);
+        assert_eq!(key("/api/fleet", ""), "/api/fleet");
+        assert_eq!(key("/api/fleet", "token=x"), "/api/fleet");
+        assert_eq!(
+            key("/api/fleet", "&&a=1&token=x&b=2&"),
+            "/api/fleet?a=1&b=2"
+        );
         assert!(shared("/api/fleet"));
         assert!(shared("/api/home"));
         assert!(shared("/api/scorecard/fleet"));
@@ -1099,6 +1121,20 @@ mod tests {
             || Answer::new(200, r#"{"ok":true}"#.into(), None),
         );
         assert_eq!(validated.status, 200);
+        let deadline = Answer::new_with_deadline(
+            200,
+            r#"{"v":1}"#.into(),
+            None,
+            Some(super::super::now_ms() + 60_000),
+        );
+        assert!(!deadline.expired_now());
+        let already_expired = Answer::new_with_deadline(
+            200,
+            r#"{"v":1}"#.into(),
+            None,
+            Some(super::super::now_ms() - 60_000),
+        );
+        assert!(already_expired.expired_now());
         cache.forget("k1");
 
         let mut board =
