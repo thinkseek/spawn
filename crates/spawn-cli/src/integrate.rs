@@ -5639,10 +5639,10 @@ impl Judge {
             main: req.main,
             candidate: &candidate,
         })? {
-        PreGateHygieneOutcome::Pass {
-            impacted,
-            changed_paths,
-        } => sink.set_hygiene(impacted, changed_paths),
+            PreGateHygieneOutcome::Pass {
+                impacted,
+                changed_paths,
+            } => sink.set_hygiene(impacted, changed_paths),
             PreGateHygieneOutcome::Rejected(reason) => return sink.rejected(&reason, ""),
         }
         materialize_candidate(req.store, &self.root, req.mirror, &candidate)?;

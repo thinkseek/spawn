@@ -182,7 +182,13 @@ fn gate_suite_env_selection_and_overrides_fail_closed() {
         GateSuite::Full
     );
     assert_eq!(
-        apply_gate_suite_env(&mut Vec::new(), &web_only, false, Some("check-tests.sh"), None),
+        apply_gate_suite_env(
+            &mut Vec::new(),
+            &web_only,
+            false,
+            Some("check-tests.sh"),
+            None
+        ),
         GateSuite::Full
     );
     assert_eq!(
