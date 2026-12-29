@@ -860,7 +860,7 @@ function DashboardShellBody(p: {
   auth: ShellAuth;
 }) {
   const { hasStoredToken, signingOut, onSignOut } = p;
-  const { authSession, authSessionError, tokenRole, isReadOnly, readOnlyRef } = p.auth;
+  const { authSession, authSessionPending, authSessionError, tokenRole, isReadOnly, readOnlyRef } = p.auth;
   const { locale, t } = useLocale();
   useEffect(() => {
     live.start();
@@ -1320,6 +1320,7 @@ function DashboardShellBody(p: {
                 fleet={fleet}
                 context={context}
                 readOnly={isReadOnly}
+                authPending={authSessionPending}
                 role={tokenRole}
                 onShowMissions={showMissions}
                 onOpenMission={selectMissionInProjects}

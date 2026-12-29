@@ -247,7 +247,7 @@ export function GradingView({
                         </span>
                       </div>
                       {g.presets.length === 0 ? (
-                        <p className="max-w-[68ch] break-words px-4 py-2.5 text-caption text-faint-foreground">
+                        <p className="max-w-[58ch] break-words px-4 py-2.5 text-caption text-faint-foreground">
                           {g.id === "t1" ? (
                             <>
                               {t("未启用。选择已定价的模型，运行 ", "Off. Choose a priced model and run ")}
@@ -477,7 +477,7 @@ function EpisodesTimelineSection(p: {
       />
 
       {error && !data && (
-        <p className="max-w-[68ch] border-b border-surface-border px-4 py-2.5 text-caption text-faint-foreground">
+        <p className="max-w-[58ch] border-b border-surface-border px-4 py-2.5 text-caption text-faint-foreground">
           {t(
             `任务回放暂不可用（${error}），不影响评级目录展示。`,
             `Episode replay feed unavailable (${error}); grading catalog remains unaffected.`,
@@ -552,7 +552,7 @@ function EpisodesTimelineSection(p: {
                       `${data.drift_count} historical row difference(s) between event replay and SQL mission_tasks`,
                     )}
               </span>
-              <p className="max-w-[68ch] break-words text-faint-foreground">
+              <p className="max-w-[58ch] break-words text-faint-foreground">
                 {t(
                   "这是控制面事件回放器与 SQL 表之间的内部一致性自检指标，用于研发排查历史任务投影差异，不会影响当前任务的实际执行与交付。",
                   "Internal self-check comparing control-stream replay against SQL projections for historical schema parity; does not affect active task execution.",
@@ -677,7 +677,7 @@ function EpisodeRow({
         </span>
       </div>
       {episode.brief && (
-        <p className="line-clamp-1 max-w-[68ch] break-words text-caption text-muted-foreground" title={episode.brief}>{episode.brief}</p>
+        <p className="line-clamp-1 max-w-[58ch] break-words text-caption text-muted-foreground" title={episode.brief}>{episode.brief}</p>
       )}
       {syncPoints.length > 0 && (
         <FoldSection title={t("评审与闸门", "Review & gate")} count={syncPoints.length}>
@@ -885,7 +885,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
               <NoticeBanner tone="warn" icon={<OctagonAlert size={15} />}>
                 <p className="font-semibold text-foreground">{t("无可用候选资源", "No eligible candidate")}</p>
                 {decision.zero_candidate_reason && (
-                  <p className="max-w-[68ch] text-muted-foreground">{decision.zero_candidate_reason}</p>
+                  <p className="max-w-[58ch] text-muted-foreground">{decision.zero_candidate_reason}</p>
                 )}
               </NoticeBanner>
             )}
