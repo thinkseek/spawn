@@ -1,0 +1,27 @@
+# Spec 43: Quota-pool AIMD admission, fault retry policy, failover selection, and durable task recovery state
+# Anchors PR #1004 and PR #1020: AIMD quota-pool admission after 429s with
+# reauth-once handling, remote fault classification and bounded retry backoff,
+# deterministic independent-pool failover selection, durable TaskRecoveryState
+# at-most-once wake folding, and CLI env caps/pool derivation.
+
+node quota-pool-aimd-recovery-and-failover-selection
+  must_hold: PoolTracker halves admitted on Cooled with floor 1 and cap ceiling, clears next_admit_at_ms and keeps max cooling_until, ramps admitted by one on Succeeded up to cap while resetting consecutive_401, triggers reauth once on Revoked or two consecutive Http401 until ReauthCompleted, and waits in admission for cooling, concurrency and 10s spacing
+  must_hold: classify_remote_fault maps rate_limited, quota_exhausted, auth_failure, auth_revoked, sandbox handback exit, zero-work non-zero exit, unknown side effect and timeout faults, bounded_retry_delay_ms clamps hints to MIN_RATE_LIMIT_MS..MAX_COOLDOWN_MS and uses 30s, 60s, 120s, 240s, 300s backoff, and cooldown_until_ms defaults and clamps deadlines
+  must_hold: select_failover_candidate skips excluded presets, shared pools, unauthorized, disallowed engine or model, low grade, missing capability, low context or rpm, high price, reauth pools and cooling candidates while tracking earliest recheck, and picks lowest cost_rank then preset_id
+  must_hold: TaskRecoveryState folds FailoverDispatched, RetryScheduled, WakeConsumed, Escalated, ReauthRequired, VerificationRequired, VerificationResolved, ControlStopped and AttemptSucceeded events with attempts and handled jobs, next_wake_seq stays monotonic, and due_wake_seq fires once only for active missions, non-terminal tasks, due retries and unconsumed wakes
+  must_hold: spawn-cli recovery max_auto_recovery_retries_from defaults to DEFAULT_MAX_AUTO_RETRIES on missing or invalid values, pool_admission_cap_from ignores zero and clamps to MAX_POOL_ADMISSION_CAP, and preset_quota_pool trims explicit overrides or derives pool:engine:profile from the execution profile
+  must_not: Admit above the halved AIMD floor or cap, ignore cooling, concurrency or admission spacing, re-trigger reauth repeatedly or after ReauthCompleted, or allow a cap outside one to MAX_POOL_ADMISSION_CAP
+  must_not: Leave retry hints unclamped, use a backoff schedule other than 30s, 60s, 120s, 240s, 300s, select an ineligible failover candidate, or ignore cost_rank and preset_id ordering
+  must_not: Fire due_wake_seq for a paused mission, terminal task or consumed wake, decrease next_wake_seq, or accept invalid retry caps and zero pool admission caps from the environment
+  positive p_pool_aimd oracle=test:quota_pool_aimd_admission_behavior_oracle: Behavior oracle pins AIMD halving floor cap ramp reauth-once cooling and spacing admission
+  positive p_pool_unit oracle=test:pool_aimd_halves_to_floor_one_on_repeated_429s: Unit test pins repeated 429 AIMD halving to floor one
+  positive p_pool_admission_unit oracle=test:pool_recovery_admission_waits_for_cooldown_concurrency_and_spacing: Unit test pins cooling concurrency and spacing waits
+  positive p_pool_ramp_unit oracle=test:pool_success_ramps_one_per_result_up_to_configured_cap: Unit test pins success ramp up to configured cap and env cap clamp
+  positive p_fault_retry_failover oracle=test:recovery_fault_classification_retry_and_failover_behavior_oracle: Behavior oracle pins fault classification retry backoff cooldown and deterministic failover selection
+  positive p_recovery_cli_unit oracle=test:recovery_retry_cap_quota_pool_and_fault_classification_contract: Unit test pins retry cap env parsing pool derivation and fault classification
+  positive p_task_state oracle=test:task_recovery_state_fold_and_at_most_once_wake_oracle: Behavior oracle pins TaskRecoveryState event folds phases attempt audit and at-most-once due wake
+  positive p_source_contract oracle=test:quota_pool_recovery_source_contract: Source contract pins AIMD reauth fault policy failover sorting task recovery wake and CLI env helpers
+  positive p_behavioral_oracle oracle=test:phase14_intent_spec_net_contract_oracle: Behavior contract keeps AIMD admission fault retry failover selection and task recovery wake invariants
+  counterexample c_aimd_bypass oracle=test:quota_pool_and_recovery_refusal_contract: Unhalved cooling admission ignored spacing repeated reauth or out-of-range caps must never pass
+  counterexample c_fault_failover_bypass oracle=test:quota_pool_and_recovery_refusal_contract: Unclamped retry hints wrong backoff schedule ineligible failover candidates or unstable ordering must never pass
+  counterexample c_wake_env_bypass oracle=test:quota_pool_and_recovery_refusal_contract: Paused terminal or duplicate wakes decreasing wake sequence invalid env retries or zero caps must never pass

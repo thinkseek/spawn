@@ -2,7 +2,7 @@
 //! serve-upgrade-ipc-and-raw-session-lock, intent-signed-reviewer-and-env-hygiene,
 //! and automations-cancel-spend-and-sending-lease.
 //!
-//! Verifies all 40 workspace `.intent` specifications through the real
+//! Verifies all 43 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALL_SPECS: [&str; 40] = [
+const ALL_SPECS: [&str; 43] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -58,6 +58,9 @@ const ALL_SPECS: [&str; 40] = [
     "spec/intent/boundary-matcher-slash-normalization-and-wildcard-precedence.intent",
     "spec/intent/discovered-terminal-metadata-redaction.intent",
     "spec/intent/pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.intent",
+    "spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent",
+    "spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent",
+    "spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -402,7 +405,7 @@ fn phase10_all_31_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 40);
+    assert_eq!(ALL_SPECS.len(), 43);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
