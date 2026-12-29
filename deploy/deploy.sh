@@ -818,8 +818,8 @@ node_modules=$(readlink -f "$repo/web/node_modules") && [ -d "$node_modules" ] |
 ln -s "$node_modules" "$export_dir/web/node_modules"
 sandbox_rw "$export_dir" "$target"; sandbox_ro "$node_modules"
 sandbox_env CARGO_TARGET_DIR "$target"; sandbox_env SPAWN_BUILD_SHA "$(git rev-parse --short=12 "$head")"
-say "fetching crates (cargo fetch --locked)"
-(cd "$export_dir" && clean_env cargo fetch --locked -q)
+say "fetching crates (cargo fetch --locked in sandbox)"
+sandbox_fetch "$export_dir" cargo fetch --locked --manifest-path "$export_dir/Cargo.toml" -q
 sandbox_run "$export_dir" cargo build --release -q
 sandbox_run "$export_dir/web" sh -c 'node --test test/liveTopics.test.ts && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build --config vite.config.ts --configLoader runner --logLevel warn --outDir "$1" --emptyOutDir' sh "$export_dir/web-dist"
 cp "$target/release/spawn" "$live/bin/spawn.staged"

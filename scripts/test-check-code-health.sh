@@ -15,10 +15,11 @@ chk() {
   for r in "$@"; do case "$OUT" in *"$r"*) passed=$((passed + 1)) ;; *) die_fail "$d: no $r ($OUT)" ;; esac; done
 }
 clone_fx() { D="$WORK/$1"; cp -a "$FX" "$D"; }
+FULL_RATCHETS='"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0,"tagged_unit_variant":0,"bool_cartesian_struct":0}'
 write_watch() {
   local extra=${2:-}
-  printf '{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{%s}%s}\n' \
-    "$1" "${extra:+,$extra}" > "$D/scripts/code-health-watch.json"
+  printf '{"headroom_lines":5,"large_files":{"crates/demo/src/big.rs":2000},%s,"shell_libs":[],"allowlist":{%s}%s}\n' \
+    "$FULL_RATCHETS" "$1" "${extra:+,$extra}" > "$D/scripts/code-health-watch.json"
 }
 # 1. Real repository passes --report, --json, and --enforce
 python3 -I "$CHK" --root "$ROOT" --report >/dev/null && passed=$((passed + 1))
@@ -83,6 +84,33 @@ chmod +x "$D/scripts/rm.sh" && git -C "$D" add scripts/rm.sh && chk "$D" 1 shell
 clone_fx sh_bash
 printf '#!/bin/sh\nset -eu\nrm -rf /tmp/x\n' >"$D/scripts/bad.bash"
 chmod +x "$D/scripts/bad.bash" && git -C "$D" add scripts/bad.bash && chk "$D" 1 shell-rm-rf-unsafe
+# 4c. Heredoc bodies fed to shell interpreters are scanned; data heredocs stay ignored
+clone_fx sh_heredoc
+cat > "$D/scripts/heredoc-bad.sh" <<'EOF'
+#!/bin/sh
+set -eu
+sh -s <<'BODY'
+rm -rf /tmp/x
+BODY
+cat <<'DATA'
+rm -rf /tmp/ignored
+DATA
+EOF
+chmod +x "$D/scripts/heredoc-bad.sh" && git -C "$D" add scripts/heredoc-bad.sh
+chk "$D" 1 shell-rm-rf-unsafe
+clone_fx sh_heredoc_pipe
+cat > "$D/scripts/heredoc-pipe.sh" <<'EOF'
+#!/bin/sh
+set -eu
+cat <<'BODY' | bash
+eval "$x"
+BODY
+python3 -I - <<'PY'
+eval "$x"
+PY
+EOF
+chmod +x "$D/scripts/heredoc-pipe.sh" && git -C "$D" add scripts/heredoc-pipe.sh
+chk "$D" 1 shell-eval
 # 5. Python bare except & except-pass fail, then pass with # risk-audit: / # noqa / allowlist
 clone_fx py_risk
 printf 'try:\n pass\nexcept:\n pass\ntry:\n pass\nexcept ValueError:\n pass\n' > "$D/scripts/bad.py"
@@ -95,11 +123,11 @@ chk "$D" 0
 # 6. Stale watch entry & stale allowlist fail
 clone_fx stale
 cat > "$D/scripts/code-health-watch.json" <<'EOF'
-{"headroom_lines":5,"large_files":{"crates/demo/src/missing.rs":2000,"crates/demo/src/big.rs":2000},"shell_libs":[],"allowlist":{"scripts/ok.py":["python-bare-except"]}}
+{"headroom_lines":5,"large_files":{"crates/demo/src/missing.rs":2000,"crates/demo/src/big.rs":2000},"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0,"tagged_unit_variant":0,"bool_cartesian_struct":0},"shell_libs":[],"allowlist":{"scripts/ok.py":["python-bare-except"]}}
 EOF
 chk "$D" 1 watch-entry-missing allowlist-stale
 # 7. Rust suppression ratchets: allow/expect over cap fail; comments and raw strings are masked
-RC_EXTRA='"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0}'
+RC_EXTRA='"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0,"tagged_unit_variant":0,"bool_cartesian_struct":0}'
 for attr in '#[allow(dead_code)]' '#[expect(dead_code)]' '#![allow(clippy::too_many_lines)]' '#[cfg_attr(not(test), allow(dead_code))]' '#[cfg_attr(feature = "x", expect(clippy::too_many_lines))]'; do
   D=$(mktemp -d "$WORK/ratchet.XXXXXX"); cp -a "$FX/." "$D"
   write_watch "" "$RC_EXTRA"
@@ -121,6 +149,13 @@ python3 -I "$CHK" --root "$D" --json |
   python3 -c 'import json,sys; d=json.load(sys.stdin)["rust_ratchets"]; assert all(v["actual"]==0 for v in d.values()), d' ||
   die_fail "masked rust counted"
 passed=$((passed + 1))
+# 7b. rust_ratchets schema is fail-closed: missing and unknown keys both reject
+clone_fx ratchet_missing
+write_watch "" '"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0,"tagged_unit_variant":0}'
+chk "$D" 2 "invalid rust_ratchets"
+clone_fx ratchet_unknown
+write_watch "" '"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0,"tagged_unit_variant":0,"bool_cartesian_struct":0,"bogus_metric":0}'
+chk "$D" 2 "invalid rust_ratchets"
 # 8. A watched file >=200 lines under its baseline is stale until --ratchet-down lowers it
 clone_fx shrunk
 python3 -c 'import sys; open(sys.argv[1],"w").write("// x\n"*1800)' "$D/crates/demo/src/big.rs"
@@ -135,7 +170,7 @@ D="$WORK/exported"; mkdir -p "$D" && git -C "$FX" archive "$(git -C "$FX" write-
 mkdir -p "$D/web" && ln -s "$WORK" "$D/web/node_modules" && chk "$D" 0
 printf '#!/bin/sh\nset -eu\neval true\n' > "$D/scripts/bad.sh" && chk "$D" 1 shell-eval
 # 10. ADT ratchet: a bare unit variant in a serde-tagged enum fails; `Foo {}`, untagged enums and cfg(test) fixtures pass
-ADT_EXTRA='"rust_ratchets":{"tagged_unit_variant":0,"bool_cartesian_struct":0}'
+ADT_EXTRA='"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0,"tagged_unit_variant":0,"bool_cartesian_struct":0}'
 clone_fx adt_variant
 write_watch "" "$ADT_EXTRA"
 cat > "$D/crates/demo/src/lib.rs" <<'EOF'
@@ -175,7 +210,7 @@ printf '#[cfg(test)]\nmod tests {\n    #[cfg(test)]\n    fn helper() {}\n}\npub 
 chk "$D" 1 bool_cartesian_struct
 # 12. --ratchet-down lowers ADT caps when actuals fall below them
 clone_fx adt_down
-write_watch "" '"rust_ratchets":{"tagged_unit_variant":5,"bool_cartesian_struct":4}'
+write_watch "" '"rust_ratchets":{"dead_or_unused":0,"too_many_lines":0,"too_many_arguments":0,"tagged_unit_variant":5,"bool_cartesian_struct":4}'
 printf 'pub struct S { a: bool, b: bool }\n' > "$D/crates/demo/src/lib.rs"
 git -C "$D" add crates/demo/src/lib.rs
 python3 -I "$CHK" --root "$D" --ratchet-down --enforce >/dev/null 2>&1 ||
@@ -263,4 +298,18 @@ run_chg chg_deploy deploy/ok.sh $'#!/usr/bin/env bash\nset -euo pipefail\necho h
 for s in "python3 -I scripts/check-code-health.py --enforce" "shellcheck deploy/ok.sh"; do has_line "$OUT" "$s"; done
 run_chg chg_add crates/alpha/src/extra.rs 'pub fn extra() {}'
 has_line "$OUT" "cargo run --bin spawn --locked -- features check --purity enforce --deps enforce"
+run_chg chg_unicode 'crates/alpha/src/héllo.rs' 'pub fn hello() {}'
+for s in "python3 -I scripts/check-code-health.py --enforce" \
+  "cargo clippy -p alpha --all-targets --locked -- -D warnings" \
+  "cargo test -p alpha --lib --locked"; do has_line "$OUT" "$s"; done
+run_chg_doc() {
+  D="$WORK/$1"; cp -a "$CF" "$D"; mkdir -p "$(dirname "$D/$2")"; printf '%s\n' "$3" > "$D/$2"
+  OUT=$(cd "$D" && bash "$CHG" --base HEAD --dry-run)
+}
+run_chg_doc chg_deploy_md deploy/systemd/README.md '# systemd'
+has_line "$OUT" "python3 -I scripts/check-docs.py"
+run_chg_doc chg_web_sha web/affectui.sha256 '0000  x'
+has_line "$OUT" "python3 -I scripts/check-docs.py"
+run_chg_doc chg_ipc_manifest crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256 '0000  x'
+has_line "$OUT" "python3 -I scripts/check-docs.py"
 echo "test-check-code-health: $passed assertions passed"

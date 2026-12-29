@@ -1,6 +1,6 @@
 # shellcheck shell=sh
 # Bubblewrap build sandbox for untrusted code (sourced by deploy/deploy.sh).
-# API: sandbox_ro <path>... | sandbox_rw <path>... | sandbox_env <k> <v> | sandbox_run <dir> <cmd...>
+# API: sandbox_ro <path>... | sandbox_rw <path>... | sandbox_env <k> <v> | sandbox_run <dir> <cmd...> | sandbox_fetch <dir> <cmd...>
 
 if ! command -v bwrap >/dev/null 2>&1; then
     echo "sandbox: bwrap is required to build untrusted code" >&2; exit 3
@@ -56,6 +56,13 @@ sandbox_run() {
     sandbox_dir=$1; shift; sandbox_count=$#
     set -- "$@" bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
         --unshare-pid --unshare-net --die-with-parent --new-session
+    # Mask host roots holding credentials/backups that untrusted build or test
+    # code must never observe (mirrors scripts/rsi/gate.sh). /var/run is
+    # normally a symlink to /run, so only add it when it is a real directory.
+    set -- "$@" --tmpfs /run
+    [ -d /var/run ] && [ ! -L /var/run ] && set -- "$@" --tmpfs /var/run
+    [ -d /var/tmp ] && [ ! -L /var/tmp ] && set -- "$@" --tmpfs /var/tmp
+    [ -d /var/backups ] && [ ! -L /var/backups ] && set -- "$@" --tmpfs /var/backups
     sandbox_runtime=/run/user/$(id -u)
     [ -d "$sandbox_runtime" ] && set -- "$@" --tmpfs "$sandbox_runtime"
     sandbox_socket_seen=
@@ -67,7 +74,7 @@ sandbox_run() {
         set -- "$@" --ro-bind /dev/null "$sandbox_real"
     done
     case "${TMPDIR:-/tmp}" in / | /tmp | /tmp/) ;; *) [ -d "$TMPDIR" ] && set -- "$@" --tmpfs "$TMPDIR" ;; esac
-    set -- "$@" --tmpfs "$HOME"
+    case "$HOME" in "" | /) ;; *) set -- "$@" --tmpfs "$HOME" ;; esac
     sandbox_ifs=$IFS; IFS='
 '
     for sandbox_path in $sandbox_ro_paths; do set -- "$@" --ro-bind "$sandbox_path" "$sandbox_path"; done
@@ -88,4 +95,61 @@ sandbox_run() {
     set -- "$@" --chdir "$sandbox_dir" --
     while [ "$sandbox_count" -gt 0 ]; do set -- "$@" "$1"; shift; sandbox_count=$((sandbox_count - 1)); done
     "$@" </dev/null
+}
+
+# sandbox_fetch <dir> <cmd...>: run a network-enabled, filesystem-isolated step
+# (cargo fetch). The host filesystem is read-only except a disposable CARGO_HOME
+# bound into the sandbox; /run, /var/run, /var/tmp, /var/backups and $HOME are
+# masked so host credentials (~/.config, ~/.local, ~/.cargo config) are hidden.
+# The step runs from a scratch directory with --manifest-path so the repository
+# .cargo/config.toml (which could configure credential providers) is never read.
+# Fetched registry/git caches are merged back into the host CARGO_HOME only after
+# the sandboxed process exits.
+sandbox_fetch() {
+    sandbox_dir=$1; shift; sandbox_count=$#
+    sandbox_fetch_home=$(mktemp -d "${TMPDIR:-/tmp}/spawn-fetch-home.XXXXXX") || return 1
+    mkdir -p "$sandbox_fetch_home/work" "$sandbox_fetch_home/registry" "$sandbox_fetch_home/git" || {
+        python3 -I -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$sandbox_fetch_home" 2>/dev/null
+        return 1
+    }
+    if [ -d "$sandbox_cargo_home" ]; then
+        for sandbox_cache in registry/cache registry/index git/db; do
+            [ ! -d "$sandbox_cargo_home/$sandbox_cache" ] ||
+                cp -a --reflink=auto "$sandbox_cargo_home/$sandbox_cache" "$sandbox_fetch_home/${sandbox_cache%/*}/" 2>/dev/null || :
+        done
+    fi
+    set -- "$@" bwrap --ro-bind / / --dev /dev --proc /proc \
+        --unshare-pid --die-with-parent --new-session \
+        --tmpfs /run
+    [ -d /var/run ] && [ ! -L /var/run ] && set -- "$@" --tmpfs /var/run
+    [ -d /var/tmp ] && [ ! -L /var/tmp ] && set -- "$@" --tmpfs /var/tmp
+    [ -d /var/backups ] && [ ! -L /var/backups ] && set -- "$@" --tmpfs /var/backups
+    case "$HOME" in "" | /) ;; *) set -- "$@" --tmpfs "$HOME" ;; esac
+    sandbox_fetch_ifs=$IFS; IFS='
+'
+    for sandbox_path in $sandbox_ro_paths; do set -- "$@" --ro-bind "$sandbox_path" "$sandbox_path"; done
+    for sandbox_link in $sandbox_links; do set -- "$@" --symlink "${sandbox_link%%|*}" "${sandbox_link#*|}"; done
+    IFS=$sandbox_fetch_ifs
+    set -- "$@" --bind "$sandbox_fetch_home" "$sandbox_fetch_home" \
+        --ro-bind "$sandbox_dir" "$sandbox_dir" \
+        --clearenv --setenv HOME "$HOME" --setenv PATH "$PATH" \
+        --setenv TMPDIR "$sandbox_fetch_home/work" --setenv CARGO_HOME "$sandbox_fetch_home" \
+        --setenv CARGO_NET_OFFLINE false
+    [ -n "${LANG-}" ] && set -- "$@" --setenv LANG "$LANG"
+    [ -n "${RUSTUP_HOME-}" ] && set -- "$@" --setenv RUSTUP_HOME "$RUSTUP_HOME"
+    set -- "$@" --chdir "$sandbox_fetch_home/work" --
+    while [ "$sandbox_count" -gt 0 ]; do set -- "$@" "$1"; shift; sandbox_count=$((sandbox_count - 1)); done
+    sandbox_fetch_status=0
+    "$@" </dev/null || sandbox_fetch_status=$?
+    if [ "$sandbox_fetch_status" -eq 0 ]; then
+        mkdir -p "$sandbox_cargo_home" 2>/dev/null || :
+        for sandbox_cache in registry/cache registry/index registry/src git/db git/checkouts; do
+            [ ! -d "$sandbox_fetch_home/$sandbox_cache" ] && continue
+            mkdir -p "$sandbox_cargo_home/${sandbox_cache%/*}" 2>/dev/null || { sandbox_fetch_status=1; break; }
+            cp -a --reflink=auto "$sandbox_fetch_home/$sandbox_cache/." "$sandbox_cargo_home/$sandbox_cache/" 2>/dev/null ||
+                { sandbox_fetch_status=1; break; }
+        done
+    fi
+    python3 -I -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$sandbox_fetch_home" 2>/dev/null || :
+    return "$sandbox_fetch_status"
 }

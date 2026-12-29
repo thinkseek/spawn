@@ -45,8 +45,8 @@ BACKTICK_TOK_RE = re.compile(r"`([^`\s]+)`")
 SERVE_ROUTE_RE = re.compile(r'\(\s*"(GET|POST)"\s*,\s*"(/api/[^"]+)"\s*\)')
 SERDE_RENAME_RE = re.compile(r'#\[\s*serde\s*\([^)]*\brename\s*=\s*"([^"]+)"')
 NAV_VIEW_BLOCK_RE = re.compile(r"\bexport\s+type\s+NavView\s*=\s*(.*?);", re.S)
-QUOTED_SLUG_RE = re.compile(r'"([a-z][a-z0-9-]*)"')
-APP_VIEW_EQ_RE = re.compile(r'\bview\s*===\s*"([a-z][a-z0-9-]*)"')
+QUOTED_SLUG_RE = re.compile(r"""["']([a-z][a-z0-9-]*)["']""")
+APP_VIEW_EQ_RE = re.compile(r"""\bview\s*===\s*["']([a-z][a-z0-9-]*)["']""")
 
 
 class Report:
@@ -266,12 +266,33 @@ def check_readme_parity(root: Path, report: Report) -> None:
     )
 
 
-def verify_sha_lines(manifest: Path, text: str, base_dir: Path, report: Report) -> int:
+def verify_sha_lines(
+    manifest: Path, text: str, base_dir: Path, report: Report, reject_unfenced: bool = False
+) -> int:
     matched = 0
     markdown = manifest.suffix.lower() == ".md"
     lines = list(enumerate(text.splitlines(), start=1))
     if markdown:
         blocks, current, inside = [], [], False
+        fence_char, fence_len = "", 0
+        if reject_unfenced:
+            for lineno, raw_line in lines:
+                fence = FENCE_RE.match(raw_line)
+                if fence:
+                    marker = fence.group("marker")
+                    ch, length = marker[0], len(marker)
+                    if not fence_char:
+                        fence_char, fence_len = ch, length
+                    elif ch == fence_char and length >= fence_len and not fence.group("info").strip():
+                        fence_char, fence_len = "", 0
+                    continue
+                if not fence_char and re.match(r"^\s*[0-9a-fA-F]{64}(?:[ \t]|$)", raw_line):
+                    report.fail(
+                        manifest,
+                        lineno,
+                        "unfenced sha256 checksum line (checksums must remain inside a fenced "
+                        f"code block): {raw_line.strip()[:80]}",
+                    )
         for lineno, raw_line in lines:
             if FENCE_RE.match(raw_line):
                 if inside:
@@ -295,6 +316,14 @@ def verify_sha_lines(manifest: Path, text: str, base_dir: Path, report: Report) 
                 expected = match.group("hash").lower()
                 rel = match.group("path").strip()
                 matched += 1
+                rel_parts = rel.replace("\\", "/").split("/")
+                if rel.startswith(("/", "\\")) or ".." in rel_parts or re.match(r"^[A-Za-z]:", rel):
+                    report.fail(
+                        manifest,
+                        lineno,
+                        f"unsafe checksum path (absolute or parent traversal): {rel}",
+                    )
+                    continue
                 target = base_dir / rel
                 if not target.is_file():
                     report.fail(
@@ -317,13 +346,15 @@ def verify_sha_lines(manifest: Path, text: str, base_dir: Path, report: Report) 
 
 
 def check_checksums(root: Path, report: Report) -> None:
-    def check_required(rel_path: str, base_dir: Path, empty_msg: str) -> str | None:
+    def check_required(
+        rel_path: str, base_dir: Path, empty_msg: str, reject_unfenced: bool = False
+    ) -> str | None:
         path = root / rel_path
         if not path.is_file():
             report.fail(rel_path, 1, "file missing")
             return None
         text = read_text(path)
-        if verify_sha_lines(path, text, base_dir, report) < 1 and empty_msg:
+        if verify_sha_lines(path, text, base_dir, report, reject_unfenced=reject_unfenced) < 1 and empty_msg:
             report.fail(path, 1, empty_msg)
         return text
 
@@ -333,6 +364,7 @@ def check_checksums(root: Path, report: Report) -> None:
         "deploy/systemd/README.md must contain at least one sha256sum checksum "
         "entry (found 0 well-formed column-0 lines); an empty or indented "
         "checksum section is a fail-closed error",
+        reject_unfenced=True,
     )
 
     web_dir = root / "web"
@@ -470,12 +502,65 @@ def boundary_glob_matches(pattern: str, path: str) -> bool:
     return _match_segments(pattern.split("/"), path.split("/"))
 
 
+PROTECTED_EXCLUSION_ROOTS = ("crates", "web", "scripts", "docs")
+PROTECTED_EXCLUSION_PROBES = {
+    "crates": ("crates/__probe__", "crates/__probe__/src/lib.rs"),
+    "web": ("web/__probe__", "web/src/__probe__.tsx"),
+    "scripts": ("scripts/__probe__", "scripts/__probe__.sh"),
+    "docs": ("docs/__probe__", "docs/__probe__.md"),
+}
+BROAD_EXCLUSION_PATTERNS = frozenset({
+    "*", "**", "/**", "**/*", "**/**", "/*", "*/**", "*/*", "**/", "**/*.*",
+})
+
+
+def _exclusion_pattern_problem(pattern: str) -> str | None:
+    p = pattern.strip()
+    if not p:
+        return "invalid boundary.exclusions entry: empty pattern"
+    if p in BROAD_EXCLUSION_PATTERNS or p.rstrip("/") in ("*", "**"):
+        return (
+            f"boundary.exclusions pattern {p!r} is overly broad "
+            "(must not exclude the whole repository)"
+        )
+    for root in PROTECTED_EXCLUSION_ROOTS:
+        if any(boundary_glob_matches(p, probe) for probe in PROTECTED_EXCLUSION_PROBES[root]):
+            return (
+                f"boundary.exclusions pattern {p!r} blanket-excludes "
+                f"source tree {root}/**"
+            )
+    return None
+
+
 def _exclusion_patterns(data: dict) -> list[str]:
     boundary = data.get("boundary")
     raw = boundary.get("exclusions", []) if isinstance(boundary, dict) else []
     if not isinstance(raw, list):
         return []
     return [r["pattern"] for r in raw if isinstance(r, dict) and isinstance(r.get("pattern"), str)]
+
+
+def validate_boundary_exclusions(data: dict) -> list[str]:
+    """Reject malformed or overly broad boundary.exclusions entries."""
+    problems: list[str] = []
+    boundary = data.get("boundary")
+    if boundary is None:
+        return problems
+    if not isinstance(boundary, dict):
+        return ["boundary must be a JSON object"]
+    raw = boundary.get("exclusions", [])
+    if not isinstance(raw, list):
+        return ["boundary.exclusions must be a JSON array"]
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict) or not isinstance(item.get("pattern"), str):
+            problems.append(
+                f"boundary.exclusions[{idx}] must be an object with a string pattern"
+            )
+            continue
+        problem = _exclusion_pattern_problem(item["pattern"])
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 def _directory_is_excluded(patterns: list[str], dir_rel: str) -> bool:
@@ -490,7 +575,7 @@ def _is_within_root(resolved_root: Path, candidate: Path) -> bool:
     try:
         candidate.resolve().relative_to(resolved_root)
         return True
-    except ValueError:
+    except (ValueError, OSError, RuntimeError):
         return False
 
 
@@ -511,9 +596,11 @@ def _git_tracked_files(root: Path, report: Report) -> set[str]:
 
 def _is_valid_inventory_file(full: Path, resolved_root: Path, rel: str, tracked: set[str]) -> bool:
     if os.path.islink(full):
-        if os.path.isfile(full):
-            return _is_within_root(resolved_root, full)
-        return False if os.path.exists(full) else (rel in tracked)
+        if not _is_within_root(resolved_root, full):
+            return False
+        if os.path.exists(full):
+            return os.path.isfile(full) or os.path.isdir(full)
+        return rel in tracked
     return os.path.isfile(full)
 
 
@@ -526,6 +613,24 @@ def check_wild_files(root: Path, data: dict, report: Report, tracked: set[str]) 
     resolved_root = root.resolve()
     in_scope: set[str] = set()
     walk_errors: list[str] = []
+    escaped: set[str] = set()
+
+    def check_escape(rel: str, full: Path) -> bool:
+        if not os.path.islink(full):
+            return False
+        if _is_within_root(resolved_root, full):
+            return False
+        if rel not in escaped:
+            escaped.add(rel)
+            report.fail(rel, 1, f"symlink resolves outside repository root: {rel}")
+        return True
+
+    # Every tracked symlink must resolve inside the repository root, even one
+    # sitting under an excluded path that the walk prunes.
+    for rel in sorted(tracked):
+        full = root / rel
+        if os.path.islink(full):
+            check_escape(rel, full)
 
     def on_err(err: OSError) -> None:
         walk_errors.append(
@@ -535,15 +640,26 @@ def check_wild_files(root: Path, data: dict, report: Report, tracked: set[str]) 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_err):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         rel_dir = "" if rel_dir == "." else rel_dir
-        dirnames[:] = [
-            name
-            for name in dirnames
-            if not os.path.islink(os.path.join(dirpath, name))
-            and not _directory_is_excluded(patterns, f"{rel_dir}/{name}" if rel_dir else name)
-        ]
+        kept_dirs: list[str] = []
+        for name in dirnames:
+            full = Path(dirpath, name)
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if os.path.islink(full):
+                if check_escape(rel, full):
+                    continue
+                if not any(boundary_glob_matches(p, rel) for p in patterns) and _is_valid_inventory_file(
+                    full, resolved_root, rel, tracked
+                ):
+                    in_scope.add(rel)
+                continue
+            if not _directory_is_excluded(patterns, rel):
+                kept_dirs.append(name)
+        dirnames[:] = kept_dirs
         for name in filenames:
             full = Path(dirpath, name)
             rel = f"{rel_dir}/{name}" if rel_dir else name
+            if check_escape(rel, full):
+                continue
             if _is_valid_inventory_file(full, resolved_root, rel, tracked) and not any(
                 boundary_glob_matches(p, rel) for p in patterns
             ):
@@ -571,6 +687,8 @@ def check_registry(root: Path, report: Report) -> None:
     if not isinstance(features, list):
         report.fail(REL_REGISTRY, 1, "top-level 'features' must be a JSON array")
         return
+    for problem in validate_boundary_exclusions(data):
+        report.fail(REL_REGISTRY, 1, problem)
 
     resolved_root = root.resolve()
     tracked = _git_tracked_files(root, report)

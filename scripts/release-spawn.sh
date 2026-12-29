@@ -119,7 +119,7 @@ reap_worker_trees() {
   local -a root_specs=()
   local pid start
   for pid in "${!ACTIVE_BG_STARTS[@]}"; do start=${ACTIVE_BG_STARTS[$pid]}; [ -z "$start" ] || root_specs+=("${pid}:${start}"); done
-  python3 - "$RUN_WORKER_TOKEN" ${root_specs[@]+"${root_specs[@]}"} <<'PYEOF' || true
+  python3 -I - "$RUN_WORKER_TOKEN" ${root_specs[@]+"${root_specs[@]}"} <<'PYEOF' || true
 import os, signal, sys, time
 token = f"SPAWN_RELEASE_WORKER_TOKEN={sys.argv[1]}".encode()
 tracked = {int(p): s.encode() for r in sys.argv[2:] if ":" in r for p, s in [r.split(":", 1)] if p.isdigit() and s}
@@ -207,7 +207,7 @@ run_net() {
 }
 
 run_build_env() {
-  run_unlocked python3 - "$RUN_WORKER_TOKEN" "$@" <<'PYEOF'
+  run_unlocked python3 -I - "$RUN_WORKER_TOKEN" "$@" <<'PYEOF'
 import os, re, sys
 token, args, ov, idx = sys.argv[1], sys.argv[2:], [], 0
 while idx < len(args) and "=" in args[idx] and not args[idx].startswith(("/", ".")):
@@ -265,7 +265,7 @@ check_target_toolchain() {
 }
 
 verify_elf_arch() {
-  python3 - "$1" "$2" <<'PYEOF'
+  python3 -I - "$1" "$2" <<'PYEOF'
 import struct, sys
 p, t = sys.argv[1], sys.argv[2]
 hdr = open(p, "rb").read(20)
@@ -275,7 +275,7 @@ if len(hdr) < 20 or hdr[:4] != b"\x7fELF" or hdr[4] != 2 or hdr[5] != 1 or struc
 PYEOF
 }
 validate_release_tarball() {
-  python3 - "$1" <<'PYEOF'
+  python3 -I - "$1" <<'PYEOF'
 import stat, sys, tarfile
 p, reg = sys.argv[1], 0
 with tarfile.open(p, "r:gz") as tf:
@@ -292,7 +292,7 @@ PYEOF
 
 build_version_from_commit() {
   local ws_ver rev_count
-  ws_ver=$(run_unlocked git -C "$1" show "${2}:Cargo.toml" 2>/dev/null | python3 -c 'import re, sys; m = re.search(r"(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*\"([^\"]+)\"", sys.stdin.read()); print(m.group(1) if m else "0.1.0")')
+  ws_ver=$(run_unlocked git -C "$1" show "${2}:Cargo.toml" 2>/dev/null | python3 -I -c 'import re, sys; m = re.search(r"(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*\"([^\"]+)\"", sys.stdin.read()); print(m.group(1) if m else "0.1.0")')
   rev_count=$(run_unlocked git -C "$1" rev-list --first-parent --count "$2") || die "cannot count commits at $2"
   if ! [[ "$rev_count" =~ ^[0-9]+$ ]] || [ "$rev_count" -lt 1 ]; then
     die "invalid commit count '$rev_count'"
@@ -435,7 +435,7 @@ build_web_if_needed() {
   [ -f "$web_installer" ] || web_installer="$script_dir/web-install.sh"
   [ -f "$web_installer" ] || die "web-install.sh not found"
   local lock_sha web_deps_dir work_web deps_tmp="" stage_slot=""
-  lock_sha=$({ sha256_of "$repo_dir/web/package.json"; sha256_of "$repo_dir/web/pnpm-lock.yaml"; [ ! -f "$repo_dir/web/pnpm-workspace.yaml" ] || sha256_of "$repo_dir/web/pnpm-workspace.yaml"; } | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+  lock_sha=$({ sha256_of "$repo_dir/web/package.json"; sha256_of "$repo_dir/web/pnpm-lock.yaml"; [ ! -f "$repo_dir/web/pnpm-workspace.yaml" ] || sha256_of "$repo_dir/web/pnpm-workspace.yaml"; } | python3 -I -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
   web_deps_dir="$cache_dir/web-deps/$lock_sha"
   work_web=$(mktemp -d "$cache_dir/web-build.XXXXXX")
   trap 'rm_tree "${work_web-}" "${deps_tmp-}" "${stage_slot-}"' EXIT

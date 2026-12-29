@@ -32,7 +32,9 @@ check "Dockerfile clears apt lists portably" bash -c '
   grep -qF "find /var/lib/apt/lists -mindepth 1 -delete" "$1" && ! grep -qE "rm[[:space:]]+-rf /var/lib/apt/lists" "$1"' _ "$dockerfile"
 dockerignore=$here/.dockerignore
 check ".dockerignore is a regular file" test -f "$dockerignore"
-for ig in '.git' 'target' '.claude' '**/.env*' '*.key' '*.pem' 'rsi' 'web/node_modules'; do
+for ig in '.git' 'target' '.claude' '**/.env*' '*.key' '*.pem' 'rsi' 'web/node_modules' \
+  '**/*.key' '**/*.pem' '**/*.gpg' '**/*.env' '**/.env' '**/.env.*' '**/secrets/**' \
+  '**/*.pk8' '**/*.pw' '**/*.url' 'scripts/rsi'; do
   check ".dockerignore excludes $ig" grep -qxF "$ig" "$dockerignore"
 done
 
@@ -64,5 +66,23 @@ assert_grep "inherited host toolchains mounted read-only" \
   "$toolhome/.rustup:/home/spawn/.rustup:ro" "$scratch/toolplan.txt"
 check "toolchain inheritance never mounts writable host home" \
   no_match '\.rustup:[^ ]*:rw|\.local/bin:[^ ]*:rw' "$scratch/toolplan.txt"
+
+# Host ~/.cargo/config.toml is screened before mounting: tokens, credential
+# providers and URL userinfo are refused; a plain config still mounts ro.
+cargohome=$scratch/cargohome
+mkdir -p "$cargohome/.cargo"
+printf '[build]\njobs = 4\n' >"$cargohome/.cargo/config.toml"
+run_plan "$cargohome" >"$scratch/cargoplan.txt"
+assert_grep "safe host cargo config mounted read-only" \
+  "$cargohome/.cargo/config.toml:/home/spawn/.cargo/config.toml:ro" "$scratch/cargoplan.txt"
+for bad in \
+  '[registries.crates-io]\ncredential-provider = "cargo:token"\n' \
+  '[registry]\ntoken = "secret-value"\n' \
+  '[source.private]\nregistry = "https://user:pass@example.com/index"\n'; do
+  printf '%b' "$bad" >"$cargohome/.cargo/config.toml"
+  run_plan "$cargohome" >"$scratch/cargoplan-bad.txt" 2>"$scratch/cargoplan-bad.err"
+  check "unsafe host cargo config skipped" no_match 'cargo/config\.toml:.*:ro' "$scratch/cargoplan-bad.txt"
+  assert_grep "unsafe host cargo config warns" "skipping host .cargo/config.toml" "$scratch/cargoplan-bad.err"
+done
 
 finish_suite "docker-boundary"

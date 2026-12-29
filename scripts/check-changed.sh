@@ -39,22 +39,23 @@ if [ -n "$BASE" ]; then
 fi
 
 collect_files() {
-  local args=(--name-only)
+  local args=(-z --name-only)
   [ -z "${1:-}" ] || args+=(--diff-filter="$1")
   [ -z "$BASE" ] || git diff "${args[@]}" "$BASE...HEAD"
-  git diff "${args[@]}"; git diff --cached "${args[@]}"; git ls-files --others --exclude-standard
+  git diff "${args[@]}"; git diff --cached "${args[@]}"; git ls-files -z --others --exclude-standard
 }
 
 CHANGED=()
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
   [ -n "$f" ] && CHANGED+=("$f")
-done < <(collect_files | sed '/^$/d' | LC_ALL=C sort -u)
+done < <(collect_files | LC_ALL=C sort -zu)
 [ "${#CHANGED[@]}" -gt 0 ] || { echo "check-changed: no changed files" >&2; exit 0; }
 AD_FILES=()
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
   [ -n "$f" ] && AD_FILES+=("$f")
-done < <(collect_files ADR | sed '/^$/d' | LC_ALL=C sort -u)
-STAGED=$(git diff --cached --name-only)
+done < <(collect_files ADR | LC_ALL=C sort -zu)
+STAGED=0
+git diff --cached --quiet || STAGED=1
 
 NEED_HEALTH=0 NEED_WEB=0 NEED_FEATURES_MANIFEST=0 NEED_AD_FEATURES=0
 NEED_STATIC_GUARDS=0 NEED_CLI_USAGE=0 NEED_DOCS=0 NEED_CAIRN_WIRING=0
@@ -64,7 +65,7 @@ for f in "${CHANGED[@]}"; do
   case "$f" in *.rs|spec/cairn/*|crates/spawn-postgres/sql/schema.sql|scripts/check-cairn-wiring.py) NEED_CAIRN_WIRING=1 ;; esac
   case "$f" in web/*) NEED_WEB=1 ;; esac
   case "$f" in docs/feature-map/*|gate.toml) NEED_FEATURES_MANIFEST=1 ;; esac
-  case "$f" in docs/*|AGENTS.md|README*.md|gate.toml|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py) NEED_DOCS=1 ;; esac
+  case "$f" in docs/*|AGENTS.md|README*.md|gate.toml|web/src/App.tsx|web/src/navigation.ts|crates/spawn-cli/src/serve.rs|crates/spawn-node-proto/src/terminal_bridge.rs|scripts/check-docs.py|deploy/*.md|deploy/*/*.md|web/*.md|web/*.sha256|crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256) NEED_DOCS=1 ;; esac
   case "$f" in crates/*) NEED_STATIC_GUARDS=1 ;; esac
   case "$f" in crates/spawn-cli/src/main.rs|crates/spawn-cli/src/serve.rs|docs/api.md) NEED_CLI_USAGE=1 ;; esac
   case "$f" in
@@ -98,7 +99,7 @@ run_cmd() {
 
 [ -z "$BASE" ] || run_cmd git diff --check "$BASE...HEAD"
 run_cmd git diff --check
-[ -z "$STAGED" ] || run_cmd git diff --cached --check
+[ "$STAGED" -eq 0 ] || run_cmd git diff --cached --check
 
 # Dispatch declarative static/web/guard stages via spawn-gate verify on Linux;
 # fall back gracefully only on non-Linux hosts or minimal test trees without gate.toml.
