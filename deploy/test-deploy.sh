@@ -14,7 +14,7 @@
 #      node_modules/ tracking) when test-database.url & web/node_modules exist.
 set -euo pipefail
 
-repo=$(git rev-parse --show-toplevel)
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 PROG=test-deploy
 # shellcheck source=deploy/backup/lib.sh
 . "$repo/deploy/backup/lib.sh"
@@ -439,8 +439,8 @@ fi
 # Optional live-PG E2E guard checks (when test-database.url & web/node_modules exist)
 # ---------------------------------------------------------------------------
 test_url_file=${SPAWN_DEPLOY_TEST_URL_FILE:-$real_home/.config/spawn/test-database.url}
-if [ "${SPAWN_TEST_DEPLOY_OFFLINE_ONLY-}" = 1 ] || [ ! -f "$test_url_file" ] || [ ! -d "$repo/web/node_modules" ]; then
-  echo "skip: full PG/build E2E deploy suite (need $test_url_file and $repo/web/node_modules)"
+if [ "${SPAWN_TEST_DEPLOY_OFFLINE_ONLY-}" = 1 ] || [ ! -f "$test_url_file" ] || [ ! -d "$repo/web/node_modules" ] || ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "skip: full PG/build E2E deploy suite (need git checkout, $test_url_file and $repo/web/node_modules)"
   finish_suite "test-deploy"
   exit $?
 fi

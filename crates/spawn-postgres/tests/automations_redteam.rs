@@ -702,8 +702,10 @@ fn automation_guardrail_stop_folds_partial_ledger_cost_into_spent() {
 
 #[test]
 fn automation_cancel_ops_clear_gated_accepted_and_landing_tasks() {
-    let (store, schema) = store("auto_cancel_gated_landing");
-    let mut db = admin(&schema);
+    // Dedicated database so database-scoped L1 (1399957337) never contends with sibling shards.
+    let test_db = spawn_postgres::testing::TestDatabase::new("auto_cancel_l1");
+    let store = test_db.store();
+    let mut db = postgres::Client::connect(test_db.url(), postgres::NoTls).unwrap();
     let mission_id = store
         .mission_add("Cancel gated", &json!(["/repo/cancel-gated"]), "owner")
         .unwrap();

@@ -15,7 +15,7 @@ mirror_secs=${SPAWN_DEPLOY_MIRROR_SECS:-60}
 edge_mode_env=${SPAWN_DEPLOY_EDGE_MODE+set}
 edge_mode=${SPAWN_DEPLOY_EDGE_MODE:-legacy}
 core_sock_timeout_secs=${SPAWN_PHASE2_CORE_SOCK_TIMEOUT_SECS:-15}
-repo=$(git rev-parse --show-toplevel)
+repo=$(git rev-parse --show-toplevel 2>/dev/null || (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P))
 cd "$repo"
 # shellcheck source=deploy/backup/lib.sh
 . "$repo/deploy/backup/lib.sh"
