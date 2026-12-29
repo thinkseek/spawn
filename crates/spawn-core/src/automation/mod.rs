@@ -313,6 +313,11 @@ impl_str_enum!(StopReason, braced_as_str {
 
 const MAX_OUTBOUND_ATTEMPTS: u32 = 5;
 
+/// Bounded claim lease for [`OutboundState::Sending`]: while a claim is younger
+/// than this window, concurrent callers wait instead of re-sending; after it
+/// expires, crash recovery records the attempt as an unknown outcome.
+pub const OUTBOUND_SEND_LEASE_MS: i64 = 120_000;
+
 /// Lifecycle state of an individual automation run's outbound delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -428,6 +433,17 @@ pub enum OutboundDecision {
         recipient: String,
         /// Draft reference.
         draft_ref: String,
+    },
+    /// Existing send claim is still within its lease; wait instead of re-sending.
+    SendInFlight {
+        /// Stable idempotency key of the live claim.
+        idempotency_key: String,
+        /// Target channel.
+        channel: String,
+        /// Target recipient.
+        recipient: String,
+        /// When the live claim was made.
+        attempted_at_ms: i64,
     },
     /// Outcome is unknown; MUST verify first and MUST NOT re-send yet.
     VerifyBeforeRetry {
@@ -773,50 +789,38 @@ pub fn decide_outbound_step(
             draft_ref,
             verify_attempts,
             ..
-        }
-        | OutboundState::Sending {
+        } => decide_unknown(
+            outbound_auth,
+            (channel, recipient, idempotency_key, draft_ref),
+            *verify_attempts,
+            verify_outcome,
+            now_ms,
+        ),
+        OutboundState::Sending {
             idempotency_key,
             channel,
             recipient,
             draft_ref,
+            attempted_at_ms,
             verify_attempts,
-            ..
-        } => match verify_outcome {
-            None => OutboundDecision::VerifyBeforeRetry {
-                idempotency_key: idempotency_key.clone(),
-                channel: channel.clone(),
-                recipient: recipient.clone(),
-            },
-            Some(OutboundVerifyOutcome::ConfirmedDelivered { receipt_id }) => {
-                OutboundDecision::AlreadyDelivered {
-                    receipt_id: receipt_id.clone(),
+        } => {
+            if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS {
+                OutboundDecision::SendInFlight {
+                    idempotency_key: idempotency_key.clone(),
+                    channel: channel.clone(),
+                    recipient: recipient.clone(),
+                    attempted_at_ms: *attempted_at_ms,
                 }
+            } else {
+                decide_unknown(
+                    outbound_auth,
+                    (channel, recipient, idempotency_key, draft_ref),
+                    verify_attempts.saturating_add(1),
+                    verify_outcome,
+                    now_ms,
+                )
             }
-            Some(OutboundVerifyOutcome::StillUnknown { detail }) => {
-                OutboundDecision::NeedsDecision {
-                    reason: format!(
-                        "outbound outcome for {channel}:{recipient} ({idempotency_key}) remains unknown: {detail}"
-                    ),
-                }
-            }
-            Some(OutboundVerifyOutcome::ConfirmedNotDelivered {})
-                if *verify_attempts >= MAX_OUTBOUND_ATTEMPTS =>
-            {
-                OutboundDecision::NeedsDecision {
-                    reason: format!(
-                        "outbound retry limit reached for {channel}:{recipient} ({idempotency_key})"
-                    ),
-                }
-            }
-            Some(OutboundVerifyOutcome::ConfirmedNotDelivered {}) => check_publish_auth(
-                outbound_auth,
-                channel,
-                recipient,
-                idempotency_key,
-                draft_ref,
-                now_ms,
-            ),
-        },
+        }
         OutboundState::DraftReady { draft_ref, .. } => match target {
             DeliveryTarget::MissionReport { .. } => OutboundDecision::KeepDraftOnly {
                 draft_ref: draft_ref.clone(),
@@ -841,6 +845,49 @@ pub fn decide_outbound_step(
             recipient,
             draft_ref,
         } => check_publish_auth(
+            outbound_auth,
+            channel,
+            recipient,
+            idempotency_key,
+            draft_ref,
+            now_ms,
+        ),
+    }
+}
+
+fn decide_unknown(
+    outbound_auth: &OutboundAuth,
+    (channel, recipient, idempotency_key, draft_ref): (&str, &str, &str, &str),
+    verify_attempts: u32,
+    verify_outcome: Option<&OutboundVerifyOutcome>,
+    now_ms: i64,
+) -> OutboundDecision {
+    match verify_outcome {
+        None => OutboundDecision::VerifyBeforeRetry {
+            idempotency_key: idempotency_key.to_string(),
+            channel: channel.to_string(),
+            recipient: recipient.to_string(),
+        },
+        Some(OutboundVerifyOutcome::ConfirmedDelivered { receipt_id }) => {
+            OutboundDecision::AlreadyDelivered {
+                receipt_id: receipt_id.clone(),
+            }
+        }
+        Some(OutboundVerifyOutcome::StillUnknown { detail }) => OutboundDecision::NeedsDecision {
+            reason: format!(
+                "outbound outcome for {channel}:{recipient} ({idempotency_key}) remains unknown: {detail}"
+            ),
+        },
+        Some(OutboundVerifyOutcome::ConfirmedNotDelivered {})
+            if verify_attempts >= MAX_OUTBOUND_ATTEMPTS =>
+        {
+            OutboundDecision::NeedsDecision {
+                reason: format!(
+                    "outbound retry limit reached for {channel}:{recipient} ({idempotency_key})"
+                ),
+            }
+        }
+        Some(OutboundVerifyOutcome::ConfirmedNotDelivered {}) => check_publish_auth(
             outbound_auth,
             channel,
             recipient,

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use spawn_core::automation::{
-    AutomationState, DeliveryTarget, LongRunLimits, MisfirePolicy, OutboundAuth, OutboundState,
-    OutboundVerifyOutcome, PaidUsageAuth, RunStatus, TriggerSpec,
+    AutomationState, DeliveryTarget, LongRunLimits, MisfirePolicy, OUTBOUND_SEND_LEASE_MS,
+    OutboundAuth, OutboundState, OutboundVerifyOutcome, PaidUsageAuth, RunStatus, TriggerSpec,
     tz::{MS_PER_SEC, utc_ms},
 };
 use spawn_postgres::testing::TestSchema;
@@ -525,6 +525,179 @@ fn outbound_delivery_claim_prevents_duplicate_send_and_pause_race() {
     assert!(matches!(
         unchanged.outbound_state,
         OutboundState::PendingPublish { .. }
+    ));
+}
+
+fn claim_sending_run(
+    store: &PostgresStore,
+    mission_id: i64,
+    name: &str,
+    event_id: &str,
+    t0: i64,
+) -> (
+    spawn_postgres::AutomationRecord,
+    spawn_postgres::AutomationRunRecord,
+    i64,
+    OutboundState,
+) {
+    let (auto_id, run_id) = pending_outbound_run(store, mission_id, name, event_id, t0);
+    let auto = store
+        .list_automations(Some(mission_id))
+        .unwrap()
+        .into_iter()
+        .find(|auto| auto.id == auto_id)
+        .unwrap();
+    let pending_run = store
+        .list_automation_runs(Some(auto_id), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    let OutboundState::PendingPublish {
+        idempotency_key,
+        channel,
+        recipient,
+        draft_ref,
+    } = pending_run.outbound_state.clone()
+    else {
+        panic!("expected PendingPublish");
+    };
+    let claimed_at = t0 + 10;
+    let sending = OutboundState::Sending {
+        idempotency_key,
+        channel,
+        recipient,
+        draft_ref,
+        attempted_at_ms: claimed_at,
+        verify_attempts: 0,
+    };
+    assert!(
+        store
+            .update_run_outbound_state(
+                run_id,
+                auto.auth_epoch,
+                auto.generation,
+                &pending_run.outbound_state,
+                &sending,
+                None,
+            )
+            .unwrap()
+    );
+    let claimed_run = store
+        .list_automation_runs(Some(auto_id), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(claimed_run.outbound_state, sending);
+    (auto, claimed_run, claimed_at, sending)
+}
+
+#[test]
+fn outbound_fresh_sending_claim_rejects_concurrent_reclaim() {
+    let Some((store, _schema)) = open_test_store("outbound_sending_fresh") else {
+        return;
+    };
+    let mission_id = store
+        .mission_add(
+            "Outbound fresh lease",
+            &json!(["/repo/outbound-fresh"]),
+            "owner",
+        )
+        .unwrap();
+    let t0 = utc_ms(2026, 5, 10, 0, 0);
+    let (auto, claimed_run, claimed_at, sending) =
+        claim_sending_run(&store, mission_id, "publish-fresh", "evt-fresh", t0);
+    let mut concurrent = CountingUnknownAdapter {
+        sends: 0,
+        verify: OutboundVerifyOutcome::ConfirmedNotDelivered {},
+    };
+    let waited = step_outbound_delivery(
+        &store,
+        &auto,
+        &claimed_run,
+        &mut concurrent,
+        claimed_at + OUTBOUND_SEND_LEASE_MS - 1,
+    )
+    .unwrap();
+    assert_eq!(waited, sending);
+    assert_eq!(concurrent.sends, 0);
+    let unchanged = store
+        .list_automation_runs(Some(auto.id), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == claimed_run.id)
+        .unwrap();
+    assert_eq!(unchanged.outbound_state, sending);
+}
+
+#[test]
+fn outbound_expired_sending_lease_recovers_with_incremented_attempt() {
+    let Some((store, _schema)) = open_test_store("outbound_sending_expired") else {
+        return;
+    };
+    let mission_id = store
+        .mission_add(
+            "Outbound expired lease",
+            &json!(["/repo/outbound-expired"]),
+            "owner",
+        )
+        .unwrap();
+    let t0 = utc_ms(2026, 5, 10, 0, 0);
+    let (auto, claimed_run, claimed_at, _) =
+        claim_sending_run(&store, mission_id, "publish-expired", "evt-expired", t0);
+    let mut recover = CountingUnknownAdapter {
+        sends: 0,
+        verify: OutboundVerifyOutcome::ConfirmedNotDelivered {},
+    };
+    let recovered = step_outbound_delivery(
+        &store,
+        &auto,
+        &claimed_run,
+        &mut recover,
+        claimed_at + OUTBOUND_SEND_LEASE_MS,
+    )
+    .unwrap();
+    assert!(matches!(
+        recovered,
+        OutboundState::OutcomeUnknown {
+            verify_attempts: 1,
+            ..
+        }
+    ));
+    assert_eq!(recover.sends, 0);
+    let unknown_run = store
+        .list_automation_runs(Some(auto.id), None, 20)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.id == claimed_run.id)
+        .unwrap();
+    assert!(matches!(
+        unknown_run.outbound_state,
+        OutboundState::OutcomeUnknown {
+            verify_attempts: 1,
+            ..
+        }
+    ));
+    let mut retry = CountingUnknownAdapter {
+        sends: 0,
+        verify: OutboundVerifyOutcome::ConfirmedNotDelivered {},
+    };
+    let after_retry = step_outbound_delivery(
+        &store,
+        &auto,
+        &unknown_run,
+        &mut retry,
+        claimed_at + OUTBOUND_SEND_LEASE_MS + 1,
+    )
+    .unwrap();
+    assert_eq!(retry.sends, 1);
+    assert!(matches!(
+        after_retry,
+        OutboundState::OutcomeUnknown {
+            verify_attempts: 2,
+            ..
+        }
     ));
 }
 

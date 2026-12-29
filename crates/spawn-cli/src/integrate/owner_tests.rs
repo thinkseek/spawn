@@ -73,6 +73,48 @@ fn owner_graft_push_rolls_back_with_expected_new_lease() {
 }
 
 #[test]
+fn land_abort_never_rolls_back_graft_after_local_source_main_moved() {
+    let schema = spawn_postgres::testing::TestSchema::new("owner_land_abort_moved");
+    let store = schema.store();
+    let request: super::Request = serde_json::from_value(json!({
+        "request": 7,
+        "source": "/s",
+        "commit": "a".repeat(40),
+        "gated": true,
+    }))
+    .unwrap();
+    let mission: super::super::Mission = serde_json::from_value(json!({
+        "id": 1,
+        "gate": "/tmp/gate",
+        "accept": "gate",
+        "source": "/s",
+    }))
+    .unwrap();
+    let (main, candidate) = ("b".repeat(40), "c".repeat(40));
+    let ctx = super::OwnerCandidate {
+        mirror: std::path::Path::new("/m"),
+        mission: &mission,
+        request: &request,
+        branch: "refs/heads/main",
+        main: &main,
+        candidate: &candidate,
+    };
+    let judged = super::land_abort(
+        &store,
+        &ctx,
+        true,
+        true,
+        "update the mirror's main failed".into(),
+        true,
+    );
+    assert!(
+        matches!(judged, super::Judged::Again(ref why) if why == "update the mirror's main failed"),
+        "{judged:?}"
+    );
+    assert!(store.source_push_outcome(7).unwrap().is_none());
+}
+
+#[test]
 fn candidate_scenarios_refuses_a_symlinked_protected_file() {
     let root = crate::test_scratch::TestScratch::new("owner", "cand-symlink");
     let work = root.join("work");

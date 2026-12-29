@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spawn_core::automation::{
     AutomationState, CronExpr, DEFAULT_ON_TIME_GRACE_MS, DeliveryTarget, MisfirePolicy,
-    OutboundDecision, OutboundState, OutboundVerifyOutcome, RunStatus, SlotEvaluation,
-    TimeZoneSpec, TriggerSpec, UsageBillingMode, decide_outbound_step, evaluate_cron,
-    evaluate_interval, evaluate_long_run_guardrails, event_dedup_key, long_run_dedup_key,
-    schedule_dedup_key, summarize_overnight_timeline, validate_timezone_name,
+    OUTBOUND_SEND_LEASE_MS, OutboundDecision, OutboundState, OutboundVerifyOutcome, RunStatus,
+    SlotEvaluation, TimeZoneSpec, TriggerSpec, UsageBillingMode, decide_outbound_step,
+    evaluate_cron, evaluate_interval, evaluate_long_run_guardrails, event_dedup_key,
+    long_run_dedup_key, schedule_dedup_key, summarize_overnight_timeline, validate_timezone_name,
 };
 use spawn_postgres::{
     AdmitRunOutcome, AdmitRunRequest, AutomationRecord, AutomationRunRecord, CompleteRunRequest,
@@ -606,14 +606,39 @@ pub(crate) fn step_outbound_delivery<A: OutboundChannelAdapter>(
     adapter: &mut A,
     now_ms: i64,
 ) -> Result<OutboundState, String> {
+    let transition = |prev: &OutboundState, next: &OutboundState, note: Option<&str>| {
+        store
+            .update_run_outbound_state(run.id, auto.auth_epoch, auto.generation, prev, next, note)
+            .map_err(|e| e.to_string())
+    };
+    if let OutboundState::Sending {
+        idempotency_key,
+        channel,
+        recipient,
+        draft_ref,
+        attempted_at_ms,
+        verify_attempts,
+    } = &run.outbound_state
+    {
+        if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS {
+            return Ok(run.outbound_state.clone());
+        }
+        let stale = OutboundState::OutcomeUnknown {
+            idempotency_key: idempotency_key.clone(),
+            channel: channel.clone(),
+            recipient: recipient.clone(),
+            draft_ref: draft_ref.clone(),
+            attempted_at_ms: *attempted_at_ms,
+            verify_attempts: verify_attempts.saturating_add(1),
+        };
+        let note = "outbound send claim lease expired; verifying outcome before retry";
+        if !transition(&run.outbound_state, &stale, Some(note))? {
+            return Err("automation outbound send lease recovery refused".to_string());
+        }
+        return Ok(stale);
+    }
     let verify_probe = match &run.outbound_state {
         OutboundState::OutcomeUnknown {
-            idempotency_key,
-            channel,
-            recipient,
-            ..
-        }
-        | OutboundState::Sending {
             idempotency_key,
             channel,
             recipient,
@@ -628,11 +653,6 @@ pub(crate) fn step_outbound_delivery<A: OutboundChannelAdapter>(
         verify_probe.as_ref(),
         now_ms,
     );
-    let transition = |prev: &OutboundState, next: &OutboundState, note: Option<&str>| {
-        store
-            .update_run_outbound_state(run.id, auto.auth_epoch, auto.generation, prev, next, note)
-            .map_err(|e| e.to_string())
-    };
     let (next_state, decision_note) = match decision {
         OutboundDecision::SendAuthorized {
             idempotency_key,
@@ -777,7 +797,21 @@ fn apply_outbound_decision(
             ),
         ),
         OutboundDecision::NeedsDecision { reason } => (bump_verify_attempts(current), Some(reason)),
-        OutboundDecision::SendAuthorized { .. } => (current.clone(), None),
+        OutboundDecision::SendInFlight {
+            idempotency_key,
+            channel,
+            recipient,
+            attempted_at_ms,
+        } => (
+            current.clone(),
+            Some(format!(
+                "outbound send for {channel}:{recipient} ({idempotency_key}) is in flight since \
+                 {attempted_at_ms}; waiting for the claim lease"
+            )),
+        ),
+        OutboundDecision::SendAuthorized { .. } => {
+            unreachable!("SendAuthorized is claimed in step_outbound_delivery")
+        }
     }
 }
 

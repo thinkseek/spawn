@@ -295,7 +295,8 @@ begin
             update spawn_automation_runs
                set status = 'cancelled',
                    block_reason = v_reason,
-                   finished_at_ms = v_now
+                   finished_at_ms = v_now,
+                   cost_usd_micros = 0
              where id = v_run.id;
             v_cancelled_runs := v_cancelled_runs + 1;
 

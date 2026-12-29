@@ -97,6 +97,10 @@ fn spent_usd(store: &PostgresStore, mission_id: i64) -> i64 {
         .spent_usd_micros
 }
 
+fn runs(store: &PostgresStore, auto_id: i64) -> Vec<spawn_postgres::AutomationRunRecord> {
+    store.list_automation_runs(Some(auto_id), None, 50).unwrap()
+}
+
 fn admit_automation_task(
     store: &PostgresStore,
     mission_id: i64,
@@ -510,6 +514,145 @@ fn automation_refreshes_late_cost_rows_at_admission_and_completion() {
             .cost_usd_micros,
         180_000
     );
+}
+
+#[test]
+fn automation_cancelled_run_does_not_subtract_uncounted_estimate_from_spent() {
+    let (store, schema) = store("auto_cancel_spend_estimate");
+    let mut db = admin(&schema);
+    let mission_id = store
+        .mission_add("Cancel spend", &json!(["/repo/cancel-spend"]), "owner")
+        .unwrap();
+    let auto_id = make_event_auto(&store, mission_id, "cancel-spend", 100_000);
+    let finish = |run_id: i64, at: i64| CompleteRunRequest {
+        run_id,
+        status: RunStatus::Completed,
+        cost_usd_micros: 0,
+        deliverable_ref: Some("mission:cancel-spend".into()),
+        outbound_state: OutboundState::NotRequired {},
+        decision_needed: None,
+        finished_at_ms: at,
+    };
+    let req1 = admit_event(
+        auto_id,
+        event_dedup_key("github", "cancel-spend-1"),
+        ("github", "cancel-spend-1"),
+        1_000,
+        50_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id: run1,
+        task_id: Some(task1),
+    } = store.admit_automation_run(&req1).unwrap()
+    else {
+        panic!("run1 admitted");
+    };
+    insert_cost(&mut db, "cancel-spend-cost-1", task1, mission_id, "0.05");
+    store.complete_automation_run(&finish(run1, 2_000)).unwrap();
+    assert_eq!(spent_usd(&store, mission_id), 50_000);
+
+    let req2 = admit_event(
+        auto_id,
+        event_dedup_key("github", "cancel-spend-2"),
+        ("github", "cancel-spend-2"),
+        3_000,
+        40_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id: run2,
+        task_id: Some(task2),
+    } = store.admit_automation_run(&req2).unwrap()
+    else {
+        panic!("run2 admitted");
+    };
+    insert_cost(
+        &mut db,
+        "cancel-spend-cost-2",
+        task2,
+        mission_id,
+        "0.000001",
+    );
+    let paused = store
+        .human_automation(
+            "pause",
+            &json!({ "id": auto_id, "reason": "cancel in flight" }),
+        )
+        .unwrap();
+    assert_eq!(paused["cancelled_runs"].as_i64(), Some(1));
+    let cancelled = runs(&store, auto_id)
+        .into_iter()
+        .find(|run| run.id == run2)
+        .unwrap();
+    assert_eq!(
+        (cancelled.status, cancelled.cost_usd_micros),
+        (RunStatus::Cancelled, 0)
+    );
+
+    let resumed = store
+        .human_automation("resume", &json!({ "id": auto_id }))
+        .unwrap();
+    let mut req3 = admit_event(
+        auto_id,
+        event_dedup_key("github", "cancel-spend-3"),
+        ("github", "cancel-spend-3"),
+        5_000,
+        40_000,
+    );
+    req3.expected_generation = resumed["generation"].as_i64().unwrap();
+    req3.expected_auth_epoch = resumed["auth_epoch"].as_i64().unwrap();
+    let outcome = store.admit_automation_run(&req3).unwrap();
+    assert!(
+        matches!(outcome, AdmitRunOutcome::Admitted { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(spent_usd(&store, mission_id), 50_001);
+    let settled = runs(&store, auto_id)
+        .into_iter()
+        .find(|run| run.id == run2)
+        .unwrap();
+    assert_eq!(
+        (settled.status, settled.cost_usd_micros),
+        (RunStatus::Cancelled, 1)
+    );
+}
+
+#[test]
+fn automation_guardrail_cancel_resets_uncounted_estimate() {
+    let (store, schema) = store("auto_guardrail_cancel_estimate");
+    let mut db = admin(&schema);
+    let mission_id = store
+        .mission_add(
+            "Guardrail cancel",
+            &json!(["/repo/guardrail-cancel"]),
+            "owner",
+        )
+        .unwrap();
+    let auto_id = make_event_auto(&store, mission_id, "guardrail-cancel", 500_000);
+    let req = admit_event(
+        auto_id,
+        event_dedup_key("github", "gc-1"),
+        ("github", "gc-1"),
+        1_000,
+        30_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id,
+        task_id: Some(task),
+    } = store.admit_automation_run(&req).unwrap()
+    else {
+        panic!("run admitted");
+    };
+    insert_cost(&mut db, "gc-cost", task, mission_id, "0.000001");
+    assert!(
+        store
+            .stop_automation_guardrail(auto_id, 1, "spend_cap_reached", 2_000)
+            .unwrap()
+    );
+    let run = runs(&store, auto_id)
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!((run.status, run.cost_usd_micros), (RunStatus::Cancelled, 0));
 }
 
 #[test]

@@ -574,7 +574,6 @@ impl PostgresStore {
                     .map_err(|e| backend(&e))?;
                 let (automation_id, mission_id): (i64, i64) = (row::get(&row, 0)?, row::get(&row, 1)?);
                 lock_mission_tx(tx, mission_id)?;
-                refresh_automation_spend(tx, automation_id)?;
                 let row = tx
                     .query_one(
                         "select task_id, cost_usd_micros, status from spawn_automation_runs where id = $1 for update",
@@ -587,6 +586,7 @@ impl PostgresStore {
                 if !matches!(status.as_str(), "queued" | "running") {
                     return Ok(None);
                 }
+                refresh_automation_spend(tx, automation_id)?;
                 let outbound_json = serde_json::to_value(&req.outbound_state).map_err(corrupt)?;
                 let (safe_ref, safe_decision) = (
                     req.deliverable_ref.as_deref().map(redact),
@@ -880,7 +880,8 @@ fn cancel_inflight_runs(
         let task_id: Option<i64> = row.try_get(1).map_err(corrupt)?;
         tx.execute(
             "update spawn_automation_runs \
-                set status = 'cancelled', block_reason = $2, finished_at_ms = $3 \
+                set status = 'cancelled', block_reason = $2, finished_at_ms = $3, \
+                    cost_usd_micros = 0 \
               where id = $1",
             &[&run_id, &reason, &now_ms],
         )
