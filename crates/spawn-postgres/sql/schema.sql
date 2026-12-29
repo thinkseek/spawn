@@ -635,6 +635,7 @@ declare
     v_row record;
     v_n   integer := 0;
     v_reason text;
+    v_last_session text;
 begin
     perform spawn_lock_migrate_shared();
     if p_max_attempts is null or p_max_attempts <= 0 then
@@ -648,9 +649,12 @@ begin
                 or (c.shard_total = p_shard_total and c.shard_index = p_shard_index)) and not exists (
                select 1 from spawn_events w
                 where w.session_id = c.session_id and w.source = 'bridge' and w.source_event_id = 'cmd_' || c.id || ':waiting')
-         order by c.id
+         order by hashtext(c.session_id), c.session_id, c.id
     loop
-        perform pg_advisory_xact_lock(1399957401, hashtext(v_cmd.session_id));
+        if v_last_session is distinct from v_cmd.session_id then
+            perform pg_advisory_xact_lock(1399957401, hashtext(v_cmd.session_id));
+            v_last_session := v_cmd.session_id;
+        end if;
         select c.id, c.lease_attempt, c.agent_id, c.session_id, c.principal into v_row
           from spawn_commands c
          where c.id = v_cmd.id and c.state not in ('finished', 'failed', 'cancelled')
@@ -7406,11 +7410,6 @@ create index if not exists spawn_events_hold_end on spawn_events ((kind -> 'deta
 -- A task's (or a mission's) records in the control stream, found without reading the rest.
 create index if not exists spawn_events_control_record on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded';
-create index if not exists spawn_events_control_record_task
-    on spawn_events ((kind -> 'detail' -> 'record' ->> 'task'), session_seq)
-    where session_id = 'session_control' and event_name = 'control.recorded'
-      and (kind -> 'detail' -> 'record' ->> 'id') is null
-      and (kind -> 'detail' -> 'record' ->> 'task') is not null;
 create index if not exists spawn_events_control_record_id_type
     on spawn_events ((kind -> 'detail' -> 'record' ->> 'id'), (kind -> 'detail' -> 'record' ->> 'type'), session_seq desc)
     where session_id = 'session_control' and event_name = 'control.recorded';
@@ -9024,6 +9023,7 @@ declare
     v_need_spec boolean;
     v_avail jsonb;
     v_job spawn_remote_jobs;
+    v_held_row record;
     v_cost jsonb;
     v_rank bigint[];
     v_warm text[];
@@ -9116,22 +9116,25 @@ begin
                    and host_fault_strikes = v_n.host_fault_strikes and gate_fault_strikes = v_n.gate_fault_strikes;
                 if found then
                     if jsonb_array_length(v_held) > 0 then
-                        with renewed as (
+                        for v_held_row in
+                            select distinct r ->> 'job_id' as job_id, r ->> 'lease_epoch' as lease_epoch, r -> 'lease_epoch' as lease_epoch_json
+                              from jsonb_array_elements(v_held) r
+                             order by 1, 2
+                        loop
                             update spawn_remote_jobs j
                                set state = 'leased', lease_expires_ms = v_now + v_ttl_ms, grace_until_ms = null,
                                    grant_seq = null, grant_lost_counts = j.grant_lost_counts - p_node_id
-                             where j.node_id = p_node_id
+                             where j.job_id = v_held_row.job_id and j.node_id = p_node_id
+                               and j.lease_epoch::text = v_held_row.lease_epoch
                                and (j.state = 'leased' or (j.state = 'result_pending' and j.boot_id = p_boot_id
                                     and (j.grace_until_ms is null or j.grace_until_ms >= v_now)))
-                               and exists (select 1 from jsonb_array_elements(v_held) r
-                                            where r ->> 'job_id' = j.job_id and r ->> 'lease_epoch' = j.lease_epoch::text)
-                            returning j.job_id, j.lease_epoch)
-                        select coalesce(jsonb_agg(jsonb_build_object('job_id', job_id, 'lease_epoch', lease_epoch) order by job_id), '[]'::jsonb)
-                          into v_renewed from renewed;
-                        select coalesce(jsonb_agg(jsonb_build_object('job_id', r ->> 'job_id', 'lease_epoch', r -> 'lease_epoch', 'reason', 'not_held')), '[]'::jsonb)
-                          into v_fenced from jsonb_array_elements(v_held) r
-                         where not exists (select 1 from spawn_remote_jobs j where j.job_id = r ->> 'job_id'
-                              and j.node_id = p_node_id and j.lease_epoch::text = r ->> 'lease_epoch' and j.state = 'leased');
+                            returning j.job_id, j.lease_epoch into v_job.job_id, v_job.lease_epoch;
+                            if found then
+                                v_renewed := v_renewed || jsonb_build_array(jsonb_build_object('job_id', v_job.job_id, 'lease_epoch', v_job.lease_epoch));
+                            else
+                                v_fenced := v_fenced || jsonb_build_array(jsonb_build_object('job_id', v_held_row.job_id, 'lease_epoch', v_held_row.lease_epoch_json, 'reason', 'not_held'));
+                            end if;
+                        end loop;
                     end if;
                     return jsonb_build_object('ok', true, 'pubkey', encode(v_n.pubkey, 'base64'), 'name', v_n.name,
                         'server_time_ms', v_now, 'next_beat_ms', 5000, 'lease_ttl_s', v_ttl_ms / 1000, 'need_spec', false,
@@ -10287,8 +10290,12 @@ begin
     end if;
     -- Deferred cohort nodes take no action this pass; every other candidate follows the ordinary level-triggered sweep.
     v_action_nodes := array(select unnest(v_nodes) except select unnest(v_defer));
-    update spawn_remote_jobs set state = 'result_pending', grace_until_ms = v_now + v_grace_ms
-     where state = 'leased' and lease_expires_ms < v_now and node_id = any(v_action_nodes);
+    with exp as (
+        select job_id from spawn_remote_jobs
+         where state = 'leased' and lease_expires_ms < v_now and node_id = any(v_action_nodes)
+         order by job_id for update)
+    update spawn_remote_jobs j set state = 'result_pending', grace_until_ms = v_now + v_grace_ms
+      from exp where j.job_id = exp.job_id;
     get diagnostics v_waiting = row_count;
     for v_n in
         select n.name, n.node_id, array(select j.job_id from spawn_remote_jobs j
@@ -10316,19 +10323,22 @@ begin
     v_cancelled := jsonb_array_length(v_some);
     v_facts := v_facts || v_some;
     -- Fence leased/result_pending agent jobs whose task or mission is terminal (respecting return locks).
-    with terminal as (
+    with term as (
+        select j2.job_id, case when t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
+                               then 'task_terminal' else 'mission_terminal' end as cancel_reason
+          from spawn_remote_jobs j2 left join mission_tasks t on t.id = j2.task_id
+          left join mission_missions m on m.id = coalesce(j2.mission_id, t.mission_id)
+         where j2.kind = 'agent' and j2.state in ('leased', 'result_pending')
+           and (t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
+                or m.state in ('done','dropped','cancelled','aborted'))
+           and not exists (select 1 from spawn_remote_return_locks l where l.task_id = j2.task_id)
+         order by j2.job_id for update of j2),
+    terminal as (
         update spawn_remote_jobs j set state = 'cancelled', finished_at_ms = v_now, lease_epoch = j.lease_epoch + 1,
                node_id = null, boot_id = null, lease_expires_ms = null, grace_until_ms = null, grant_seq = null,
                runtime_phase = case when j.runtime_phase is not null then 'done' else null end,
                result = coalesce(j.result, '{}'::jsonb) || jsonb_build_object('cancelled_reason', term.cancel_reason)
-          from (select j2.job_id, case when t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
-                                       then 'task_terminal' else 'mission_terminal' end as cancel_reason
-                  from spawn_remote_jobs j2 left join mission_tasks t on t.id = j2.task_id
-                  left join mission_missions m on m.id = coalesce(j2.mission_id, t.mission_id)
-                 where j2.kind = 'agent' and j2.state in ('leased', 'result_pending')
-                   and (t.state in ('landed','accepted','reported','landing','cancelled','failed','rejected')
-                        or m.state in ('done','dropped','cancelled','aborted'))
-                   and not exists (select 1 from spawn_remote_return_locks l where l.task_id = j2.task_id)) term
+          from term
          where j.job_id = term.job_id returning j.job_id, j.lease_epoch, j.result)
     select coalesce(jsonb_agg(jsonb_build_object('name', 'control-plane', 'type', 'remote_job.lease_fenced',
                'fields', jsonb_build_object('job_id', t.job_id, 'lease_epoch', t.lease_epoch, 'next', 'cancelled',

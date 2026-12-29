@@ -1,5 +1,5 @@
 //! PG16 regressions for Track S-PG: advisory-lock fast paths, `spawn_is_gate_infra_reason`,
-//! index plans for hot reads, `database_size` O(1) `log_bytes`, and `spawn_cost_backfill_unpriced`.
+//! index plans for hot reads, `database_size` `log_bytes`, and `spawn_cost_backfill_unpriced`.
 
 use std::sync::mpsc;
 use std::thread;

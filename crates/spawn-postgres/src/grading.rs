@@ -94,7 +94,7 @@ with ev as (
          max(pe.recorded_at_ms) filter (where f.event_type in ('task.delivered', 'task.reported', 'task.reviewed')) as prev_review_any_ms
     from ev e
     join mission_task_stage_facts f
-      on f.task_id = case when (e.r ->> 'id') ~ '^[0-9]{1,18}$' then (e.r ->> 'id')::bigint end
+      on f.task_id = case when (e.r ->> 'id') ~ '^[0-9]{1,19}$' and (e.r ->> 'id')::numeric <= 9223372036854775807 then (e.r ->> 'id')::bigint end
      and f.session_seq < e.session_seq
      and f.event_type in ('task.gated', 'task.reported', 'task.reviewed', 'task.delivered')
     join spawn_events pe

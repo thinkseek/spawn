@@ -103,17 +103,16 @@ from (
     ",
     supervisor_attention_expr!(),
     r" as attention,
-    case when s.remote_job_id is not null then s.started_at_ms
-         when p.observation_event_id is not null then
-           (select j.recorded_at_ms from agent_judgements j
-             where j.session_id = s.session_id
-               and j.recorded_at_ms > coalesce((
-                     select k.recorded_at_ms from agent_judgements k
-                      where k.session_id = s.session_id and k.state is distinct from s.state
-                      order by k.recorded_at_ms desc limit 1), 0)
-             order by j.recorded_at_ms asc limit 1)
+    case when s.remote_job_id is not null then s.started_at_ms else
+      (select j.recorded_at_ms from agent_judgements j
+        where j.session_id = s.session_id
+          and j.recorded_at_ms > coalesce((
+                select k.recorded_at_ms from agent_judgements k
+                 where k.session_id = s.session_id and k.state is distinct from s.state
+                 order by k.recorded_at_ms desc limit 1), 0)
+        order by j.recorded_at_ms asc limit 1)
     end as state_since_ms,
-    case when p.observation_event_id is not null and ",
+    case when ",
     supervisor_attention_expr!(),
     r" then
       (select j.recorded_at_ms from agent_judgements j

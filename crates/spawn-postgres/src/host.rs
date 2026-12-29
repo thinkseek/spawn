@@ -136,8 +136,7 @@ pub(crate) const DATABASE_SIZE: &str = concat!(
        'bytes', pg_database_size(current_database()), \
        'schemas', ",
     schemas_count_sql!(),
-    ", 'log_bytes', (select case when exists (select 1 from spawn_events) \
-                                 then coalesce(pg_table_size('spawn_events'::regclass)::bigint, 0) else 0::bigint end), \
+    ", 'log_bytes', (select coalesce(sum(pg_column_size(e.kind)), 0)::bigint from spawn_events e), \
        'tables', coalesce(( \
          select jsonb_agg(jsonb_build_object('name', t.relname, 'bytes', t.bytes) order by t.bytes desc, t.relname) \
            from (select c.relname, pg_total_relation_size(c.oid) as bytes \
