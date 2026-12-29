@@ -682,12 +682,11 @@ export function HardwareView({
   const scopedNodes = data
     ? data.selected_node !== null
       ? data.nodes.filter((n) => n.name === data.selected_node)
-      : data.nodes.filter((n) => n.state !== "standby")
+      : data.nodes.filter((n) => n.state !== "standby" && n.state !== "revoked")
     : [];
-  const onlineNodes = scopedNodes.filter((n) => n.state === "live" || n.state === "active");
-  const memReportedOnline = onlineNodes.filter((n) => n.mem_total_bytes !== null && n.mem_total_bytes > 0).length;
+  const memReported = scopedNodes.filter((n) => n.mem_total_bytes !== null && n.mem_total_bytes > 0).length;
   const partialMem = Boolean(
-    data && data.selected_node === null && onlineNodes.length > 0 && memReportedOnline < onlineNodes.length,
+    data && data.selected_node === null && scopedNodes.length > 0 && memReported < scopedNodes.length,
   );
   const selectedMemMissing = Boolean(
     data &&
@@ -701,16 +700,16 @@ export function HardwareView({
         ? t(`${data.selected_node} · 内存未上报`, `${data.selected_node} · memory unreported`)
         : t(`核与内存：仅 ${data.selected_node}`, `Cores & memory: ${data.selected_node} only`)
       : partialMem
-        ? memReportedOnline === 0
+        ? memReported === 0
           ? t("内存：未上报", "Memory: unreported")
           : data.summary.standby_nodes > 0
             ? t(
-                `内存已上报 ${memReportedOnline}/${onlineNodes.length}（含 ${data.summary.standby_nodes} 台冷备）`,
-                `Memory reported ${memReportedOnline}/${onlineNodes.length} (${data.summary.standby_nodes} standby)`,
+                `内存已上报 ${memReported}/${scopedNodes.length}（含 ${data.summary.standby_nodes} 台冷备）`,
+                `Memory reported ${memReported}/${scopedNodes.length} (${data.summary.standby_nodes} standby)`,
               )
             : t(
-                `内存已上报 ${memReportedOnline}/${onlineNodes.length}（部分节点未上报）`,
-                `Memory reported ${memReportedOnline}/${onlineNodes.length} (partial)`,
+                `内存已上报 ${memReported}/${scopedNodes.length}（部分节点未上报）`,
+                `Memory reported ${memReported}/${scopedNodes.length} (partial)`,
               )
         : data.summary.standby_nodes > 0
           ? t(
@@ -814,7 +813,7 @@ export function HardwareView({
                   <Meter pct={data.summary.current_mem_used_pct} peak={data.summary.peak_mem_used_pct} tone="mem" />
                   <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
                     <span className="tnum text-foreground">
-                      {selectedMemMissing || (partialMem && memReportedOnline === 0)
+                      {selectedMemMissing || (partialMem && memReported === 0)
                         ? t("未上报", "unreported")
                         : usedOfTotalText(
                             data.summary.total_mem_bytes > 0 ? data.summary.used_mem_bytes : null,
@@ -822,9 +821,9 @@ export function HardwareView({
                           )}
                     </span>
                     <Pair label={t("峰值", "peak")} value={formatPct(data.summary.peak_mem_used_pct)} />
-                    {partialMem && memReportedOnline > 0 && (
+                    {partialMem && memReported > 0 && (
                       <span className="tnum text-micro text-warning">
-                        {t(`已上报 ${memReportedOnline}/${onlineNodes.length}`, `${memReportedOnline}/${onlineNodes.length} reported`)}
+                        {t(`已上报 ${memReported}/${scopedNodes.length}`, `${memReported}/${scopedNodes.length} reported`)}
                       </span>
                     )}
                   </div>

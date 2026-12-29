@@ -243,25 +243,25 @@ export const approvePublishPayload = (runId: number): { op: "approve_publish"; r
   run_id: runId,
 });
 
-const OVERLAP_POLICY_ZH: Record<string, string> = {
-  skip: "冲突跳过",
+const MISFIRE_POLICY_ZH: Record<string, string> = {
+  skip: "漏跑跳过",
   catch_up_once: "补跑一次",
   queue: "排队",
   allow: "并行允许",
 };
-const overlapPolicyText = (kind: string, zh: boolean): string =>
-  zh ? (OVERLAP_POLICY_ZH[kind] ?? kind) : kind;
+const misfirePolicyText = (kind: string, zh: boolean): string =>
+  zh ? (MISFIRE_POLICY_ZH[kind] ?? kind) : kind;
 
 export function describeTrigger(spec: TriggerSpec, locale: "zh" | "en" = "en"): string {
   const zh = locale === "zh";
   switch (spec.kind) {
     case "schedule":
       return zh
-        ? `定时 "${spec.cron}"（${spec.timezone}，${overlapPolicyText(spec.misfire.kind, true)}）`
+        ? `定时 "${spec.cron}"（${spec.timezone}，${misfirePolicyText(spec.misfire.kind, true)}）`
         : `cron "${spec.cron}" (${spec.timezone}, ${spec.misfire.kind})`;
     case "interval":
       return zh
-        ? `每 ${spec.every_secs}s（${overlapPolicyText(spec.misfire.kind, true)}）`
+        ? `每 ${spec.every_secs}s（${misfirePolicyText(spec.misfire.kind, true)}）`
         : `every ${spec.every_secs}s (${spec.misfire.kind})`;
     case "event":
       return zh

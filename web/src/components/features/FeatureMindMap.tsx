@@ -894,14 +894,14 @@ export function FeatureMindMap({
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder={t("搜索能力、文件…", "Filter features, files…")}
                 aria-label={t("筛选思维导图", "Filter mind map")}
-                className={cx("h-full w-full rounded-card bg-transparent pl-7 pr-7 text-caption text-foreground placeholder:text-faint-foreground", FOCUS_RING)}
+                className={cx("h-full w-full rounded-card bg-transparent pl-7 pr-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:pr-11", FOCUS_RING)}
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery("")}
                   aria-label={t("清除搜索", "Clear search")}
-                  className="absolute right-1.5 grid size-5 place-items-center rounded text-faint-foreground hover:text-foreground"
+                  className="absolute right-1.5 grid size-5 place-items-center rounded text-faint-foreground hover:text-foreground pointer-coarse:right-0 pointer-coarse:size-11"
                 >
                   <X size={12} />
                 </button>
@@ -918,7 +918,7 @@ export function FeatureMindMap({
               <div
                 data-mindmap-hud="true"
                 data-mindmap-intent-chip="true"
-                className="pointer-events-auto inline-flex h-8 max-w-full items-center gap-1.5 rounded-card border border-info/30 bg-info-tint/95 px-2.5 text-caption text-info shadow-card backdrop-blur-sm sm:max-w-[22rem]"
+                className="pointer-events-auto inline-flex h-8 max-w-full items-center gap-1.5 rounded-card border border-info/30 bg-info-tint/95 px-2.5 text-caption text-info shadow-card backdrop-blur-sm pointer-coarse:h-11 pointer-coarse:pr-0 sm:max-w-[22rem]"
               >
                 <Crosshair size={12} className="shrink-0" aria-hidden="true" />
                 <span className="min-w-0 truncate font-medium" title={intentClause.statement}>{intentClause.statement}</span>
@@ -928,7 +928,7 @@ export function FeatureMindMap({
                   onClick={onClearIntentFilter}
                   aria-label={t("清除根意图筛选", "Clear root intent filter")}
                   title={t("清除根意图筛选", "Clear root intent filter")}
-                  className={cx("grid size-5 shrink-0 place-items-center rounded-chip hover:bg-info/15", FOCUS_RING)}
+                  className={cx("grid size-5 shrink-0 place-items-center rounded-chip hover:bg-info/15 pointer-coarse:size-11", FOCUS_RING)}
                 >
                   <X size={12} aria-hidden="true" />
                 </button>

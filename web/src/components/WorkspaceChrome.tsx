@@ -29,6 +29,8 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
     setFade((cur) => (cur.left === left && cur.right === right ? cur : { left, right }));
   }, []);
 
+  const tabSig = p.tabs.map((tab) => `${tab.id}:${tab.label}:${tab.badge ?? ""}`).join("|");
+
   useEffect(() => {
     const nav = navRef.current;
     if (!nav) return;
@@ -46,8 +48,9 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(syncScroll);
     ro.observe(nav);
+    for (const child of Array.from(nav.children)) ro.observe(child);
     return () => ro.disconnect();
-  }, [p.label, activeId, p.tabs.length, syncFade]);
+  }, [p.label, activeId, tabSig, syncFade]);
 
   const fadeMask =
     fade.left || fade.right

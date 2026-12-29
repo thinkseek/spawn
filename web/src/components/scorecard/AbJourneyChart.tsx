@@ -200,7 +200,16 @@ export function AbJourneyChart(p: {
       {active && (
         <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-surface-border pt-1.5 text-micro text-muted-foreground">
           <span className="shrink-0 font-mono text-foreground">{active.exp.task_id ? `#${active.exp.task_id}` : `seq ${active.exp.seq}`}</span>
-          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={active.exp.title || active.exp.stage_id || undefined}>{active.exp.stage_id ?? active.exp.title}</span>
+          <span
+            className="min-w-0 flex-1 truncate font-medium text-foreground"
+            title={
+              active.exp.stage_id && active.exp.title && active.exp.stage_id !== active.exp.title
+                ? `${active.exp.stage_id} — ${active.exp.title}`
+                : (active.exp.stage_id ?? active.exp.title) || undefined
+            }
+          >
+            {active.exp.stage_id ?? active.exp.title}
+          </span>
           <span className="shrink-0">{categoryLabel(active.exp.category, locale)}</span>
           <span className="tnum shrink-0">{t("单步", "Step")} {formatSpeedup(active.exp.speedup)}</span>
           <span className="tnum shrink-0 font-medium text-success">{t("累积 E2E", "Chained E2E")} {formatSpeedup(active.exp.chained_e2e_speedup)}</span>

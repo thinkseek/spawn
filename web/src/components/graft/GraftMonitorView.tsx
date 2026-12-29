@@ -24,11 +24,16 @@ const ENUM_ZH: Record<string, string> = {
   active: "活跃",
   running: "运行中",
   live: "在线",
+  standby: "待命",
   synced: "已同步",
   syncing: "同步中",
   pending_push: "待推送",
   stale: "滞后",
   degraded: "降级",
+  errored: "异常",
+  offline: "离线",
+  unreachable: "不可达",
+  unknown: "未知",
   idle: "空闲",
   stopped: "已停止",
   open: "告警中",
@@ -38,7 +43,9 @@ const ENUM_ZH: Record<string, string> = {
   primary: "主节点",
   mirror: "镜像",
   ahead: "领先",
+  local_ahead: "本地领先",
   behind: "落后",
+  remote_ahead: "远端领先",
   diverged: "分叉",
 };
 const enumText = (raw: string, zh: boolean): string => (zh ? (ENUM_ZH[raw] ?? raw) : raw);
@@ -49,7 +56,7 @@ const peerBadgeTone = (state: string, failures: number): BadgeTone => {
   return "bad";
 };
 const guardianBadgeTone = (state: string): BadgeTone => {
-  if (state === "live" || state === "active" || state === "ready") return "ok";
+  if (state === "live" || state === "active" || state === "ready" || state === "standby") return "ok";
   if (state === "running") return "info";
   if (state === "degraded" || state === "failed" || state === "error") return "bad";
   return "warn";

@@ -458,14 +458,13 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
   const trustValue = trust.n > 0 ? trust.value : null;
   const tone = trustTone(trustValue);
   const pct = (v: number | null) => (v === null ? "—" : `${(v * 100).toFixed(1)}%`);
-  const pillarVal = (v: number | null, denom: number) => (trust.n <= 0 || denom <= 0 ? null : v);
   const { completion, clean_first_pass, hands_off, verification } = trust.pillars;
   const pillars = [
-    { key: "completion", label: t("交付成活率", "Completion"), w: completion.weight, v: pillarVal(completion.value, completion.total), sub: `${completion.passed}/${completion.total}` },
-    { key: "clean_first_pass", label: t("无摩擦首通率", "Clean 1st-pass"), w: clean_first_pass.weight, v: pillarVal(clean_first_pass.value, clean_first_pass.total), sub: `${clean_first_pass.passed}/${clean_first_pass.total}` },
-    { key: "hands_off", label: t("零打扰自治率", "Hands-off"), w: hands_off.weight, v: pillarVal(hands_off.value, hands_off.landed), sub: t(`${hands_off.interventions} 次介入`, `${hands_off.interventions} intv`) },
+    { key: "completion", label: t("交付成活率", "Completion"), w: completion.weight, v: completion.value, sub: `${completion.passed}/${completion.total}` },
+    { key: "clean_first_pass", label: t("无摩擦首通率", "Clean 1st-pass"), w: clean_first_pass.weight, v: clean_first_pass.value, sub: `${clean_first_pass.passed}/${clean_first_pass.total}` },
+    { key: "hands_off", label: t("零打扰自治率", "Hands-off"), w: hands_off.weight, v: hands_off.value, sub: t(`${hands_off.interventions} 次介入`, `${hands_off.interventions} intv`) },
     ...(verification.total > 0
-      ? [{ key: "verification", label: t("验真恢复真实率", "Verify truth"), w: verification.weight, v: pillarVal(verification.value, verification.total), sub: `${verification.passed}/${verification.total}${verification.rolling_7d ? " (7d)" : ""}` }]
+      ? [{ key: "verification", label: t("验真恢复真实率", "Verify truth"), w: verification.weight, v: verification.value, sub: `${verification.passed}/${verification.total}${verification.rolling_7d ? " (7d)" : ""}` }]
       : []),
   ];
   return (
