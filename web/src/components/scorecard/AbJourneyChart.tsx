@@ -99,7 +99,7 @@ function GateOutcomeStrip(p: {
       {active && (
         <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-surface-border pt-1.5 text-micro text-muted-foreground">
           <span className="shrink-0 font-mono text-foreground">{active.task_id ? `#${active.task_id}` : `seq ${active.seq}`}</span>
-          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={active.title || active.stage_id || undefined}>{active.stage_id ?? active.title}</span>
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={stageTooltip(active)}>{active.stage_id ?? active.title}</span>
           <span className="shrink-0">{categoryLabel(active.category, locale)}</span>
           <span className="shrink-0">{verdictLabel(active.bench_verdict ?? active.gate_verdict, locale)}</span>
           <span className="tnum shrink-0">{relativeTime(active.at_ms, locale)}</span>
@@ -107,6 +107,11 @@ function GateOutcomeStrip(p: {
       )}
     </div>
   );
+}
+
+function stageTooltip(exp: Pick<AbExperiment, "stage_id" | "title">): string | undefined {
+  if (exp.stage_id && exp.title && exp.stage_id !== exp.title) return `${exp.stage_id} — ${exp.title}`;
+  return (exp.stage_id ?? exp.title) || undefined;
 }
 
 export function AbJourneyChart(p: {
@@ -200,14 +205,7 @@ export function AbJourneyChart(p: {
       {active && (
         <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 border-t border-surface-border pt-1.5 text-micro text-muted-foreground">
           <span className="shrink-0 font-mono text-foreground">{active.exp.task_id ? `#${active.exp.task_id}` : `seq ${active.exp.seq}`}</span>
-          <span
-            className="min-w-0 flex-1 truncate font-medium text-foreground"
-            title={
-              active.exp.stage_id && active.exp.title && active.exp.stage_id !== active.exp.title
-                ? `${active.exp.stage_id} — ${active.exp.title}`
-                : (active.exp.stage_id ?? active.exp.title) || undefined
-            }
-          >
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={stageTooltip(active.exp)}>
             {active.exp.stage_id ?? active.exp.title}
           </span>
           <span className="shrink-0">{categoryLabel(active.exp.category, locale)}</span>
