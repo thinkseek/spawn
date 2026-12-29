@@ -367,7 +367,7 @@ pub(super) fn emit_sse_replay(
     deadline: StreamDeadline,
 ) -> bool {
     frames.iter().all(|frame| {
-        !deadline_expired(deadline) && writer.emit_owned(frame.render().into_bytes()).is_ok()
+        !deadline_expired(deadline) && writer.emit_raw(frame.render().as_bytes()).is_ok()
     })
 }
 
