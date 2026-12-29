@@ -262,7 +262,9 @@ begin
             'turn_seq', v_ckpt.turn_seq,
             'snapshot_digest', v_ckpt.snapshot_digest,
             'result', v_result
-        ),
+        ) || case when v_kind = 'handoff' and p_action ? 'handoff'
+                  then jsonb_build_object('handoff', p_action -> 'handoff')
+                  else '{}'::jsonb end,
         v_event_key
     );
 

@@ -1785,6 +1785,13 @@ def scenario_s5(env: Environment) -> dict[str, Any]:
         "POST", f"/api/tasks/{tid}/checkpoints/action", allowed_body
     )
     assert_true(status == 200 and allowed.get("ok") is True, f"handoff failed: {status} {allowed}")
+    approval = env.sql_json(
+        f"""select kind #> '{{detail,record}}' from spawn_events where session_id='session_control'
+        and source='control' and event_name='node.recorded'
+        and source_event_id={sql_literal(f'checkpoint_action:{tid}:handoff-ok-{job_id}')}"""
+    )
+    assert_true(approval.get("type") == "checkpoint.action" and approval.get("handoff") == allowed_body["handoff"],
+                "checkpoint action did not record the approved handoff")
 
     # The approved handoff must also survive loss of the old node/lease before
     # the CLI creates the portable successor on the destination model.
