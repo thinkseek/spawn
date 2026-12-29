@@ -141,32 +141,52 @@ impl Target {
     }
 }
 
+const PASSFILE_MAX_BYTES: u64 = 64 * 1024;
+
+fn open_passfile(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
 fn lookup(path: &Path, target: &Target) -> Result<Option<SecretString>, PassfileConfigError> {
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(PassfileConfigError::PassfileRead {
-                path: path.to_path_buf(),
-                reason: error.to_string(),
-            });
-        }
+    use std::io::Read as _;
+    let fail = |reason: String| PassfileConfigError::PassfileRead {
+        path: path.to_path_buf(),
+        reason,
     };
+    let file = match open_passfile(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(fail(error.to_string())),
+    };
+    let meta = file.metadata().map_err(|error| fail(error.to_string()))?;
     if !meta.is_file() {
         return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        if meta.permissions().mode() & 0o077 != 0 {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o400 && mode != 0o600 {
             refused(path);
             return Ok(None);
         }
     }
-    let raw = std::fs::read_to_string(path).map_err(|error| PassfileConfigError::PassfileRead {
-        path: path.to_path_buf(),
-        reason: error.to_string(),
-    })?;
+    let mut bytes = Vec::new();
+    let mut reader = file.take(PASSFILE_MAX_BYTES + 1);
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|error| fail(error.to_string()))?;
+    if bytes.len() as u64 > PASSFILE_MAX_BYTES {
+        return Err(fail(format!("passfile exceeds {PASSFILE_MAX_BYTES} bytes")));
+    }
+    let raw = String::from_utf8(bytes).map_err(|error| fail(error.to_string()))?;
     let text = SecretString::new(raw);
     Ok(password_in(text.expose_secret(), target))
 }
@@ -277,6 +297,49 @@ mod tests {
         std::fs::write(&path, bytes).expect("write");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
         path
+    }
+
+    #[test]
+    fn passfile_rejects_symlink_fifo_loose_mode_and_oversize_and_accepts_0400_0600() {
+        let t = target("h", false);
+        let real = temp_file("real", b"*:*:*:*:pw\n", 0o600);
+        let lookup_pw = |path: &std::path::Path| {
+            lookup(path, &t).map(|found| found.map(|s| s.expose_secret().to_string()))
+        };
+        assert_eq!(lookup_pw(&real).expect("0600"), Some("pw".into()));
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o400)).expect("chmod");
+        assert_eq!(lookup_pw(&real).expect("0400"), Some("pw".into()));
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        assert!(lookup_pw(&real).expect("0640 ignored").is_none());
+
+        let link = real.with_extension("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(matches!(
+            lookup(&link, &t),
+            Err(super::PassfileConfigError::PassfileRead { .. })
+        ));
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&real);
+
+        let fifo = temp_file("fifo", b"", 0o600);
+        let _ = std::fs::remove_file(&fifo);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        assert!(lookup_pw(&fifo).expect("fifo ignored").is_none());
+        let _ = std::fs::remove_file(&fifo);
+
+        let edge = temp_file("edge", &vec![b'#'; 64 * 1024], 0o600);
+        assert!(lookup_pw(&edge).expect("64 KiB accepted").is_none());
+        let _ = std::fs::remove_file(&edge);
+        let big = temp_file("oversize", &vec![b'#'; 64 * 1024 + 1], 0o600);
+        assert!(matches!(
+            lookup(&big, &t),
+            Err(super::PassfileConfigError::PassfileRead { .. })
+        ));
+        let _ = std::fs::remove_file(&big);
     }
 
     fn escaped(value: &str) -> String {

@@ -399,41 +399,44 @@ impl PostgresStore {
             .iter()
             .flat_map(|row| row.parents.iter().map(String::as_str))
             .collect();
-        self.with_statement(
-            &mut self.lock(),
-            RECORD_SNAPSHOTS_SQL,
-            |client, statement| {
-                let mut transaction = client.transaction()?;
-                let mut ids = Vec::with_capacity(rows.len());
-                for (chunk, payload) in rows.chunks(SNAPSHOT_RECORD_CHUNK).zip(&payloads) {
-                    let answered = transaction.query(statement, &[payload])?;
-                    if answered.len() != chunk.len() {
-                        return Ok(Err(format!(
-                            "snapshot rows: {} ids answered for {} rows",
-                            answered.len(),
-                            chunk.len()
-                        )));
-                    }
-                    for (row, answer) in chunk.iter().zip(&answered) {
-                        let id: String = answer.get(0);
-                        if id != row.id && parents.contains(row.id.as_str()) {
-                            let child = rows
-                                .iter()
-                                .find(|child| child.parents.contains(&row.id))
-                                .map_or("", |child| child.id.as_str());
+        crate::retry_concurrency(|| {
+            self.with_statement_raw(
+                &mut self.lock(),
+                RECORD_SNAPSHOTS_SQL,
+                |client, statement| {
+                    let mut transaction = client.transaction()?;
+                    let mut ids = Vec::with_capacity(rows.len());
+                    for (chunk, payload) in rows.chunks(SNAPSHOT_RECORD_CHUNK).zip(&payloads) {
+                        let answered = transaction.query(statement, &[payload])?;
+                        if answered.len() != chunk.len() {
                             return Ok(Err(format!(
-                                "snapshot {child} names parent {}, which is recorded as {id} \
-                                 (git_oid {}); no row of the batch is recorded",
-                                row.id, row.git_oid
+                                "snapshot rows: {} ids answered for {} rows",
+                                answered.len(),
+                                chunk.len()
                             )));
                         }
-                        ids.push(id);
+                        for (row, answer) in chunk.iter().zip(&answered) {
+                            let id: String = answer.get(0);
+                            if id != row.id && parents.contains(row.id.as_str()) {
+                                let child = rows
+                                    .iter()
+                                    .find(|child| child.parents.contains(&row.id))
+                                    .map_or("", |child| child.id.as_str());
+                                return Ok(Err(format!(
+                                    "snapshot {child} names parent {}, which is recorded as {id} \
+                                     (git_oid {}); no row of the batch is recorded",
+                                    row.id, row.git_oid
+                                )));
+                            }
+                            ids.push(id);
+                        }
                     }
-                }
-                transaction.commit()?;
-                Ok(Ok(ids))
-            },
-        )?
+                    transaction.commit()?;
+                    Ok(Ok(ids))
+                },
+            )
+        })
+        .map_err(|error| crate::backend(&error))?
         .map_err(StoreError::Rejected)
     }
 

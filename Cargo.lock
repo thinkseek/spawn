@@ -1055,6 +1055,7 @@ name = "spawn-postgres"
 version = "0.1.0"
 dependencies = [
  "fallible-iterator",
+ "libc",
  "postgres",
  "postgres-protocol",
  "regex",

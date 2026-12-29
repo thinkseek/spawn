@@ -161,8 +161,7 @@ impl PostgresStore {
         payload: &Value,
     ) -> Result<Value, AgentQueueError> {
         let row = self
-            .lock()
-            .query_one(
+            .query_one_raw(
                 "select spawn_human_agent_queue($1, $2, $3)",
                 &[&op, &terminal.as_str(), payload],
             )
@@ -444,8 +443,7 @@ impl PostgresStore {
             .expect("object payload")
             .insert("events".into(), Value::Array(sanitized));
         let res: Value = self
-            .lock()
-            .query_one(
+            .query_one_raw(
                 "select spawn_human_agent_events_ingest($1, $2)",
                 &[&terminal.as_str(), &payload],
             )

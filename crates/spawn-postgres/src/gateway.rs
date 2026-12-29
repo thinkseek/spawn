@@ -261,8 +261,7 @@ impl PostgresStore {
         name: NamedKey,
     ) -> Result<HumanKey, StoreError> {
         human_write(
-            self.lock()
-                .query_one(HUMAN_KEY, &[&session.as_str(), &key.as_str(), &name.name()]),
+            self.query_one_raw(HUMAN_KEY, &[&session.as_str(), &key.as_str(), &name.name()]),
         )
     }
 
@@ -273,10 +272,7 @@ impl PostgresStore {
         key: &IdempotencyKey,
         text: &str,
     ) -> Result<HumanInput, StoreError> {
-        human_write(
-            self.lock()
-                .query_one(HUMAN_INPUT, &[&session.as_str(), &key.as_str(), &text]),
-        )
+        human_write(self.query_one_raw(HUMAN_INPUT, &[&session.as_str(), &key.as_str(), &text]))
     }
 
     /// Resume a halted `mission` as `spawn_human` (`spawn_human_resume`).
@@ -286,10 +282,7 @@ impl PostgresStore {
         halt: i64,
         key: &IdempotencyKey,
     ) -> Result<HumanResume, StoreError> {
-        match self
-            .lock()
-            .query_one(HUMAN_RESUME, &[&mission, &halt, &key.as_str()])
-        {
+        match self.query_one_raw(HUMAN_RESUME, &[&mission, &halt, &key.as_str()]) {
             Ok(row) => Ok(HumanResume::Resumed(row.get(0))),
             Err(error) => match db_err_parts(&error) {
                 Some((code, msg)) if *code == SqlState::NO_DATA_FOUND => {
@@ -314,10 +307,7 @@ impl PostgresStore {
         key: Option<&str>,
     ) -> Result<HumanPause, StoreError> {
         let masked = reason.map(pause_reason);
-        match self
-            .lock()
-            .query_one(HUMAN_PAUSE, &[&mission, &masked, &key])
-        {
+        match self.query_one_raw(HUMAN_PAUSE, &[&mission, &masked, &key]) {
             Ok(row) => Ok(HumanPause::Paused(row.get(0))),
             Err(error) => match db_err_parts(&error) {
                 Some((code, msg)) if *code == SqlState::NO_DATA_FOUND => {
@@ -347,7 +337,7 @@ impl PostgresStore {
             crate::control_mask::RESTART_REASON_BYTES,
             false,
         );
-        match self.lock().query_one(
+        match self.query_one_raw(
             HUMAN_TASK,
             &[&session.as_str(), &action, &masked, &key.as_str()],
         ) {
@@ -371,10 +361,7 @@ impl PostgresStore {
         text: &str,
         mode: MasterMessageMode,
     ) -> Result<HumanMaster, StoreError> {
-        match self
-            .lock()
-            .query_one(HUMAN_MASTER, &[&key.as_str(), &text, &mode.name()])
-        {
+        match self.query_one_raw(HUMAN_MASTER, &[&key.as_str(), &text, &mode.name()]) {
             Ok(row) => Ok(HumanMaster::Submitted(row.get(0))),
             Err(error) => match db_err_parts(&error) {
                 Some((code, msg)) if *code == SqlState::INVALID_PARAMETER_VALUE => {

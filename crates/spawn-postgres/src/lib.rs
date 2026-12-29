@@ -299,7 +299,8 @@ pub const SCHEMA: &str = concat!(
     include_str!("../sql/push_events.sql"),
 );
 
-const ADMISSION_SCHEMA: &str = include_str!("../sql/admission.sql");
+/// Dispatch admission, budget reservation, and audit schema installed after [`SCHEMA`].
+pub const ADMISSION_SCHEMA: &str = include_str!("../sql/admission.sql");
 
 fn is_transient_driver_error(error: &postgres::Error) -> bool {
     if error.is_closed() {
@@ -1781,6 +1782,13 @@ impl PostgresStore {
             self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_one(s, params))
         })
         .map_err(|error| backend(&error))
+    }
+    /// Single-row autocommit query that keeps the raw [`postgres::Error`] so
+    /// callers can map SQLSTATEs before flattening into [`StoreError`].
+    fn query_one_raw(&self, sql: &str, params: &Params<'_>) -> Result<Row, postgres::Error> {
+        retry_concurrency(|| {
+            self.with_statement_raw(&mut self.lock(), sql, |c, s| c.query_one(s, params))
+        })
     }
     fn query_scalar<T: for<'a> postgres::types::FromSql<'a>>(
         &self,

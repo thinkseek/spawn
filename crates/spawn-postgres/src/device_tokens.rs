@@ -195,8 +195,7 @@ impl PostgresStore {
         payload: &Value,
     ) -> Result<Value, DeviceTokenError> {
         let row = self
-            .lock()
-            .query_one("select spawn_human_device_tokens($1, $2)", &[&op, payload])
+            .query_one_raw("select spawn_human_device_tokens($1, $2)", &[&op, payload])
             .map_err(|err| map_device_db_error(&err))?;
         Ok(row.get(0))
     }
@@ -215,9 +214,7 @@ impl PostgresStore {
             return Ok(None);
         }
         let val: Option<Value> = self
-            .lock()
-            .query_one("select spawn_verify_device_token($1)", &[&token_hash_hex])
-            .map_err(|err| crate::backend(&err))?
+            .query_one("select spawn_verify_device_token($1)", &[&token_hash_hex])?
             .get(0);
         match val {
             Some(v) if !v.is_null() => parse_device_record(&v).map(Some),

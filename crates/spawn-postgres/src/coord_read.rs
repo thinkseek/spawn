@@ -494,39 +494,43 @@ impl PostgresStore {
         &self,
         mission: i64,
         task: i64,
-        fold: impl FnOnce(&mut BundleSource<'_>) -> Result<T, String>,
+        fold: impl FnOnce(&mut BundleSource<'_, '_>) -> Result<T, String> + Clone,
     ) -> Result<T, String> {
-        let said = |error: postgres::Error| crate::backend(&error).to_string();
-        let mut client = self.lock();
-        let mut transaction = client
-            .build_transaction()
-            .isolation_level(postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(said)?;
-        let head = transaction
-            .query_opt(BUNDLE_HEAD, &[&mission, &task])
-            .map_err(said)?
-            .ok_or_else(|| format!("no mission {mission}"))?;
-        let count = |col: usize| {
-            usize::try_from(head.get::<_, i64>(col))
-                .map_err(|error| format!("mission {mission}'s bundle counts: {error}"))
-        };
-        let mut source = BundleSource {
-            transaction,
-            mission,
-            task,
-            mission_text: head.get(0),
-            through_event: head.get(1),
-            totals: BundleTotals {
-                decisions: count(2)?,
-                siblings: count(3)?,
-                facts: count(4)?,
-            },
-        };
-        let folded = fold(&mut source)?;
-        source.transaction.commit().map_err(said)?;
-        Ok(folded)
+        self.in_ro_tx(|tx| {
+            let head = tx
+                .query_opt(BUNDLE_HEAD, &[&mission, &task])
+                .map_err(|error| crate::backend(&error))?
+                .ok_or_else(|| StoreError::Rejected(format!("no mission {mission}")))?;
+            let count = |col: usize| {
+                usize::try_from(head.get::<_, i64>(col)).map_err(|error| {
+                    StoreError::Rejected(format!("mission {mission}'s bundle counts: {error}"))
+                })
+            };
+            let mut source = BundleSource {
+                mission_text: head.get(0),
+                through_event: head.get(1),
+                totals: BundleTotals {
+                    decisions: count(2)?,
+                    siblings: count(3)?,
+                    facts: count(4)?,
+                },
+                transaction: tx,
+                mission,
+                task,
+            };
+            let attempt = fold.clone();
+            attempt(&mut source).map_err(|message| {
+                if crate::concurrency_failure_text(&message) {
+                    StoreError::Backend(message)
+                } else {
+                    StoreError::Rejected(message)
+                }
+            })
+        })
+        .map_err(|error| match error {
+            StoreError::Rejected(message) => message,
+            other => other.to_string(),
+        })
     }
 
     /// Mission id for `task`, or `None`.
@@ -1025,8 +1029,8 @@ fn read_task_evidence_tx(
 }
 
 /// Read-only snapshot source for folding a mission context bundle ([`PostgresStore::fold_bundle`]).
-pub struct BundleSource<'a> {
-    transaction: postgres::Transaction<'a>,
+pub struct BundleSource<'a, 'b> {
+    transaction: &'a mut postgres::Transaction<'b>,
     mission: i64,
     task: i64,
     /// Mission goal text.
@@ -1048,7 +1052,7 @@ pub struct BundleTotals {
     pub facts: usize,
 }
 
-impl BundleSource<'_> {
+impl BundleSource<'_, '_> {
     /// Page of decision digests in force.
     pub fn decisions(&mut self, offset: usize, limit: usize) -> Result<Vec<Sha256>, StoreError> {
         let (offset, limit) = bounds(offset, limit)?;
