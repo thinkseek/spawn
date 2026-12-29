@@ -202,6 +202,7 @@ fn strip_block_comments(src: &str) -> String {
     }
     String::from_utf8(out).unwrap_or_default()
 }
+#[rustfmt::skip]
 fn is_attribute_line(line: &str) -> bool {
     let b = line.as_bytes();
     if b.first() != Some(&b'#') { return false; }
@@ -210,6 +211,7 @@ fn is_attribute_line(line: &str) -> bool {
     while b.get(j).is_some_and(u8::is_ascii_whitespace) { j += 1; }
     b.get(j) == Some(&b'[')
 }
+#[rustfmt::skip]
 fn attr_open_brackets(attr: &str) -> i32 {
     attr.bytes().fold(0, |d, b| d + if b == b'[' { 1 } else if b == b']' { -1 } else { 0 })
 }
@@ -342,6 +344,7 @@ fn assert_tightness_mutations(label: &str, spec: &IntentSpec) {
     let errs = expect_violation(&chain_of(unclosed), &format!("{label}: unclosed exploit"));
     assert!(errs.iter().any(|v| matches!(v, IntentViolation::UnclosedExploit { .. })), "{label}: unclosed exploit produced {errs:?}");
 }
+#[rustfmt::skip]
 #[test]
 fn phase18_all_55_specs_verify_strictly_and_anchor_real_oracles() {
     let root = repo_root();
@@ -375,6 +378,7 @@ fn phase18_all_55_specs_verify_strictly_and_anchor_real_oracles() {
         }
     }
 }
+#[rustfmt::skip]
 #[test]
 fn phase18_new_specs_verify_and_anchor_every_rule() {
     let root = repo_root();
@@ -395,6 +399,7 @@ fn phase18_new_specs_verify_and_anchor_every_rule() {
         assert_rule_map(label, &node);
     }
 }
+#[rustfmt::skip]
 #[test]
 fn phase18_specs_reject_adversarial_mutations_for_every_witness() {
     let root = repo_root();
@@ -408,23 +413,28 @@ fn phase18_specs_reject_adversarial_mutations_for_every_witness() {
         assert_tightness_mutations(label, &spec);
     }
 }
+#[rustfmt::skip]
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
+#[rustfmt::skip]
 fn read_normalized(root: &Path, rel: &str) -> String {
     let path = root.join(rel);
     let body = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+#[rustfmt::skip]
 fn read_raw(root: &Path, rel: &str) -> String {
     let path = root.join(rel);
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
+#[rustfmt::skip]
 fn assert_contains_all(source: &str, rel: &str, needles: &[&str]) {
     for needle in needles {
         assert!(source.contains(needle), "{rel} must contain contract anchor: {needle}");
     }
 }
+#[rustfmt::skip]
 fn assert_absent_all(source: &str, rel: &str, needles: &[&str]) {
     for needle in needles {
         assert!(!source.contains(needle), "{rel} must not contain retired or unsafe anchor: {needle}");
@@ -454,14 +464,19 @@ fn assert_redact_source(root: &Path) {
         r#"fn flags<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> { let trigger = |b| b == b'-'; let mut scanned = 0usize; let mut line_start = 0usize; rewrite_bytes(text, "credential-flag", trace, trigger, |bytes, at| { if at < scanned { scanned = 0; line_start = 0; } if let Some(eol) = bytes[scanned..at].iter().rposition(|&b| b == b'\n') { line_start = scanned + eol + 1; } scanned = at;"#,
     ]);
 }
-#[allow(clippy::too_many_lines)]
+#[rustfmt::skip]
 #[test]
 fn redact_engine_cow_policies_and_traces_behavior() {
+    assert_redact_clean_and_clean_json();
+    assert_redact_rule_families();
+    assert_redact_policy_and_traces();
+    assert_redact_secret_json_and_tool_events();
+    assert_redact_model_usage_keys();
+}
+#[rustfmt::skip]
+fn assert_redact_clean_and_clean_json() {
     use spawn_core::event::EventKind;
-    use spawn_core::redact::{
-        REDACTED, elided_sk_key_len, redact, redact_event, redact_record, redact_record_traced,
-        redact_strings, redact_traced,
-    };
+    use spawn_core::redact::{redact, redact_event, redact_record, redact_strings, redact_traced};
     for sample in [
         "engine failed: exit status 1 while reading /tmp/session.log",
         "{\"event\":\"turn_completed\",\"session\":\"s-1\",\"duration_ms\":42}",
@@ -474,6 +489,23 @@ fn redact_engine_cow_policies_and_traces_behavior() {
         assert_eq!(out, sample);
         assert!(hits.is_empty(), "clean sample must not trace hits: {hits:?}");
     }
+    let mut clean_json = json!({"event": "turn_completed", "nested": {"k": "v"}});
+    let original = clean_json.clone();
+    redact_strings(&mut clean_json);
+    assert_eq!(clean_json, original);
+    let mut clean_event = EventKind::ToolStarted { tool_name: "bash".into(), tool_use_id: "t1".into(), summary: Some("ls -la".into()), summary_whole: true };
+    redact_event(&mut clean_event);
+    match &clean_event {
+        EventKind::ToolStarted { summary, summary_whole, .. } => {
+            assert_eq!(summary.as_deref(), Some("ls -la"));
+            assert!(*summary_whole);
+        }
+        _ => panic!("unexpected event"),
+    }
+}
+#[rustfmt::skip]
+fn assert_redact_rule_families() {
+    use spawn_core::redact::{REDACTED, elided_sk_key_len, redact};
     let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
     assert_eq!(redact(block), REDACTED);
     let prefixed = "ghp_abcdefghijklmnopqrstuvwxyz012345";
@@ -489,6 +521,12 @@ fn redact_engine_cow_policies_and_traces_behavior() {
     assert_eq!(redact("mysql -uroot -psecret db"), "mysql -uroot -p[redacted] db");
     assert_eq!(redact("curl -u user:secret"), "curl -u user:[redacted]");
     assert_eq!(redact("api_TOKEN=abc123"), "api_TOKEN=[redacted]");
+}
+#[rustfmt::skip]
+fn assert_redact_policy_and_traces() {
+    use spawn_core::redact::{REDACTED, redact, redact_record, redact_record_traced, redact_traced};
+    let prefixed = "ghp_abcdefghijklmnopqrstuvwxyz012345";
+    let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
     let pure_alpha = "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh";
     assert_eq!(pure_alpha.len(), 60);
     let with_digits = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz";
@@ -500,7 +538,6 @@ fn redact_engine_cow_policies_and_traces_behavior() {
     assert!(record_hits.is_empty());
     assert_eq!(redact(with_digits), REDACTED);
     assert_eq!(redact_record(with_digits), REDACTED);
-
     let (prefixed_out, prefixed_hits) = redact_traced(&format!("token {prefixed} end"));
     assert_eq!(prefixed_out, "token [redacted] end");
     assert!(prefixed_hits.iter().any(|hit| hit.rule == "prefixed-key" && hit.matched == prefixed));
@@ -525,11 +562,11 @@ fn redact_engine_cow_policies_and_traces_behavior() {
     assert!(block_hits.iter().any(|hit| hit.rule == "private-key-block" && hit.matched == block));
     let (_, stray_hits) = redact_traced(with_digits);
     assert!(stray_hits.iter().any(|hit| hit.rule == "stray-key-row" && hit.matched == with_digits));
-
-    let mut clean_json = json!({"event": "turn_completed", "nested": {"k": "v"}});
-    let original = clean_json.clone();
-    redact_strings(&mut clean_json);
-    assert_eq!(clean_json, original);
+}
+#[rustfmt::skip]
+fn assert_redact_secret_json_and_tool_events() {
+    use spawn_core::event::EventKind;
+    use spawn_core::redact::{redact_event, redact_strings};
     let mut secret_json = json!({
         "sk-ant-0123456789abcdef": 1,
         "sk-ant-fedcba9876543210": 2,
@@ -539,27 +576,7 @@ fn redact_engine_cow_policies_and_traces_behavior() {
     assert_eq!(secret_json["[redacted]"], json!(1));
     assert_eq!(secret_json["[redacted]#1"], json!(2));
     assert_eq!(secret_json["flags"][0], json!("--password=[redacted]"));
-
-    let mut clean_event = EventKind::ToolStarted {
-        tool_name: "bash".into(),
-        tool_use_id: "t1".into(),
-        summary: Some("ls -la".into()),
-        summary_whole: true,
-    };
-    redact_event(&mut clean_event);
-    match &clean_event {
-        EventKind::ToolStarted { summary, summary_whole, .. } => {
-            assert_eq!(summary.as_deref(), Some("ls -la"));
-            assert!(*summary_whole);
-        }
-        _ => panic!("unexpected event"),
-    }
-    let mut dirty_event = EventKind::ToolStarted {
-        tool_name: "bash".into(),
-        tool_use_id: "t2".into(),
-        summary: Some("curl -u user:secret".into()),
-        summary_whole: true,
-    };
+    let mut dirty_event = EventKind::ToolStarted { tool_name: "bash".into(), tool_use_id: "t2".into(), summary: Some("curl -u user:secret".into()), summary_whole: true };
     redact_event(&mut dirty_event);
     match &dirty_event {
         EventKind::ToolStarted { summary, summary_whole, .. } => {
@@ -568,15 +585,13 @@ fn redact_engine_cow_policies_and_traces_behavior() {
         }
         _ => panic!("unexpected event"),
     }
-    let mut usage = EventKind::ModelUsage {
-        message_id: prefixed.to_string(),
-        model: "claude-sonnet-4".into(),
-        at_ms: 0,
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_write_tokens: 0,
-        cache_read_tokens: 0,
-    };
+}
+#[rustfmt::skip]
+fn assert_redact_model_usage_keys() {
+    use spawn_core::event::EventKind;
+    use spawn_core::redact::redact_event;
+    let prefixed = "ghp_abcdefghijklmnopqrstuvwxyz012345";
+    let mut usage = EventKind::ModelUsage { message_id: prefixed.to_string(), model: "claude-sonnet-4".into(), at_ms: 0, input_tokens: 0, output_tokens: 0, cache_write_tokens: 0, cache_read_tokens: 0 };
     redact_event(&mut usage);
     match &usage {
         EventKind::ModelUsage { message_id, model, .. } => {
@@ -585,15 +600,7 @@ fn redact_engine_cow_policies_and_traces_behavior() {
         }
         _ => panic!("unexpected event"),
     }
-    let mut literal = EventKind::ModelUsage {
-        message_id: "literal:abc".into(),
-        model: "m".into(),
-        at_ms: 0,
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_write_tokens: 0,
-        cache_read_tokens: 0,
-    };
+    let mut literal = EventKind::ModelUsage { message_id: "literal:abc".into(), model: "m".into(), at_ms: 0, input_tokens: 0, output_tokens: 0, cache_write_tokens: 0, cache_read_tokens: 0 };
     redact_event(&mut literal);
     match &literal {
         EventKind::ModelUsage { message_id, .. } => assert!(message_id.starts_with("literal:sha256:"), "{message_id}"),
@@ -661,14 +668,17 @@ fn assert_feature_priority_source(root: &Path) {
         r"pub fn task_priority_band<S1: BuildHasher, S2: BuildHasher>( task_objective: Option<u32>, task_brief: &str, objective_features: &HashMap<u32, String, S1>, priorities: &HashMap<String, CapabilityPriority, S2>, ) -> PriorityBand { let mut best = task_objective .and_then(|o| objective_features.get(&o)) .and_then(|f| priorities.get(f)) .map_or(PriorityBand::P2, |c| c.band); for (id, cap) in priorities { if task_brief.contains(id.as_str()) { best = best.min(cap.band); } } best }",
     ]);
 }
-#[allow(clippy::too_many_lines)]
+#[rustfmt::skip]
 #[test]
 fn feature_priority_engine_behavior_oracle() {
-    use spawn_core::feature_priority::{
-        AGING_STEP_MS, CapabilityInput, CapabilityPriority, ChainTier, EffectProbeState, GitChurn,
-        LiveSignals, PriorityBand, compute_priority, is_code_hotspot, score_capabilities,
-        task_priority_band, wsjf_priority_key,
-    };
+    assert_priority_tiers_bands_and_aging();
+    assert_priority_churn_and_hotspots();
+    assert_priority_shared_and_scoring();
+    assert_priority_task_bands();
+}
+#[rustfmt::skip]
+fn assert_priority_tiers_bands_and_aging() {
+    use spawn_core::feature_priority::{AGING_STEP_MS, ChainTier, PriorityBand, wsjf_priority_key};
     assert_eq!(ChainTier::parse(" main "), Some(ChainTier::Main));
     assert_eq!(ChainTier::parse("main_chain"), Some(ChainTier::Main));
     assert_eq!(ChainTier::parse("core"), Some(ChainTier::Core));
@@ -717,6 +727,10 @@ fn feature_priority_engine_behavior_oracle() {
     assert_eq!(wsjf_priority_key(80, 0, 0), wsjf_priority_key(80, 0, 1));
     assert!(wsjf_priority_key(30, 2 * AGING_STEP_MS, 5) < wsjf_priority_key(70, 0, 1));
     assert!(wsjf_priority_key(75, 0, 100) < wsjf_priority_key(74, 0, 1));
+}
+#[rustfmt::skip]
+fn assert_priority_churn_and_hotspots() {
+    use spawn_core::feature_priority::{GitChurn, is_code_hotspot};
     assert!(is_code_hotspot("crates/a.rs"));
     assert!(is_code_hotspot("./crates/a.rs"));
     assert!(!is_code_hotspot("docs/feature-map/registry.json"));
@@ -733,7 +747,10 @@ fn feature_priority_engine_behavior_oracle() {
     assert_eq!(hotspots.len(), 1);
     assert_eq!(hotspots[0].path, "crates/a.rs");
     assert_eq!(hotspots[0].commits, 2);
-
+}
+#[rustfmt::skip]
+fn assert_priority_shared_and_scoring() {
+    use spawn_core::feature_priority::{CapabilityInput, CapabilityPriority, ChainTier, EffectProbeState, GitChurn, LiveSignals, PriorityBand, compute_priority, score_capabilities};
     let shared_files = vec!["crates/shared.rs".to_string()];
     let shared_inputs = [
         CapabilityInput { id: "a", domain: "d", chain_tier: ChainTier::Main, has_verification_spec: true, effect_state: EffectProbeState::NotDeclared {}, files: &shared_files, tags: &[], fan_in: 0 },
@@ -748,7 +765,6 @@ fn feature_priority_engine_behavior_oracle() {
     }
     assert_eq!(shared_report.capabilities[0].id, "a");
     assert_eq!(shared_report.capabilities[1].id, "b");
-
     let reg = json!({"features": [
         {"id": "cap-solo", "kind": "capability", "parent": "dom", "chain_tier": "main", "files": ["crates/a.rs"], "verification": {}},
         {"id": "cap-active", "kind": "capability", "parent": "dom", "chain_tier": "core", "files": ["crates/b.rs"], "verification": {}, "effect_probe": {"kind": "http_health"}},
@@ -797,7 +813,20 @@ fn feature_priority_engine_behavior_oracle() {
     assert_eq!((report.chains[0].capabilities, report.chains[0].p0_count, report.chains[0].p1_count, report.chains[0].p2_count, report.chains[0].total_churn, report.chains[0].avg_priority), (3, 1, 1, 1, 3, 55));
     assert_eq!((report.chains[1].chain, report.chains[1].avg_priority), ("core_chain", 35));
     assert_eq!((report.chains[2].chain, report.chains[2].capabilities, report.chains[2].avg_priority), ("support_chain", 1, 24));
-
+    assert_eq!(report.capabilities.len(), 6);
+}
+#[rustfmt::skip]
+fn assert_priority_task_bands() {
+    use spawn_core::feature_priority::{CapabilityPriority, GitChurn, LiveSignals, PriorityBand, compute_priority, task_priority_band};
+    let reg = json!({"features": [
+        {"id": "cap-solo", "kind": "capability", "parent": "dom", "chain_tier": "main", "files": ["crates/a.rs"], "verification": {}},
+        {"id": "cap-xrepo", "kind": "capability", "parent": "dom", "chain_tier": "main", "files": ["crates/spawn-node-proto/src/lib.rs"], "verification": {}}
+    ]});
+    let mut signals = LiveSignals::default();
+    signals.truth_kinds.insert("cap-solo", "live");
+    signals.truth_kinds.insert("cap-xrepo", "live");
+    let churn = GitChurn { file_commits: HashMap::from([("crates/a.rs".into(), vec![1, 2, 3])]) };
+    let report = compute_priority(&reg, &churn, &signals);
     let priorities: HashMap<String, CapabilityPriority> = report.capabilities.into_iter().map(|c| (c.id.clone(), c)).collect();
     let obj_feats = HashMap::from([(7, "cap-xrepo".to_string())]);
     assert_eq!(task_priority_band(Some(7), "unrelated brief", &obj_feats, &priorities), PriorityBand::P1);
@@ -882,6 +911,7 @@ fn assert_postgres_lock_order_source(root: &Path) {
 #[rustfmt::skip]
 #[test]
 fn postgres_assign_and_remote_return_lock_order_source_contract() { assert_postgres_lock_order_source(&repo_root()); }
+#[rustfmt::skip]
 #[test]
 fn postgres_lock_order_behavior_oracle() {
     let root = repo_root();

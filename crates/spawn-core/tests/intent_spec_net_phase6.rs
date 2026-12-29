@@ -273,7 +273,9 @@ const ALL_SPECS: [(&str, &str); 55] = [
     ),
     (
         "spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent",
-        include_str!("../../../spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent"),
+        include_str!(
+            "../../../spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent"
+        ),
     ),
 ];
 
