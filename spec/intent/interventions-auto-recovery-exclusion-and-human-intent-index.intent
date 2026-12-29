@@ -1,0 +1,21 @@
+# Spec 42: Interventions auto-recovery exclusion and human-intent partial index
+# Anchors PR #1227 (Audit 137 SSOT §4): spawn_interventions excludes
+# mission.resumed records whose by is auto-recovery or missing while keeping
+# human and owner resumes and mission pause/unpause entries, and
+# spawn_commands_human_intent backs spawn_human_intents and experience reads.
+
+node interventions-auto-recovery-exclusion-and-human-intent-index
+  must_hold: spawn_interventions counts mission.resumed as resume only when record by is human or owner, excluding by auto-recovery or missing by, while mission.paused and mission.unpaused remain pause and resume entries and command interventions come from spawn_human_intents
+  must_hold: spawn_human_intents selects spawn_commands rows whose principal is human or spawn, and the spawn_commands_human_intent partial index on created_at_ms, id with predicate principal in human and spawn backs both spawn_human_intents and experience intervention reads
+  must_hold: spawn-postgres experience INTERVENTIONS and WINDOW read spawn_interventions for non-command kinds and spawn_human_intents for commands with bounded since and until filters, and the experience integration test pins 3 resumes, 1 pause and a spawn_human_intents plan using spawn_commands_human_intent
+  must_not: Count mission.resumed with by auto-recovery or a missing by as human resume interventions, or drop the mission.paused and mission.unpaused pause and resume mapping
+  must_not: Scan spawn_commands for spawn_human_intents without the spawn_commands_human_intent principal predicate, or include spawn-dispatch and other non-human principals as human intents
+  must_not: Drop the non-command spawn_interventions branch or the since and until window bounds from the experience intervention listing query
+  positive p_view_predicate oracle=test:interventions_auto_recovery_exclusion_source_contract: Schema contract pins human and owner resume predicate and pause unpause mapping
+  positive p_index_human_intents oracle=test:interventions_auto_recovery_exclusion_source_contract: Schema contract pins spawn_human_intents principal filter and partial index
+  positive p_experience_contract oracle=test:interventions_human_intent_index_and_experience_contract: Source contract pins experience intervention and window queries bounded filters and integration oracle
+  positive p_experience_db oracle=test:spawn_interventions_excludes_auto_recovery_resumes_and_indexes_human_intents: Postgres integration test pins auto-recovery exclusion counts and human intent index plan
+  positive p_behavioral_oracle oracle=test:phase14_intent_spec_net_contract_oracle: Behavior contract keeps auto-recovery exclusion human intent index and experience window filters
+  counterexample c_auto_recovery_counted oracle=test:interventions_auto_recovery_exclusion_refusal_contract: Auto-recovery or null-by resumes counted as interventions or lost pause mapping must never pass
+  counterexample c_dispatch_scan oracle=test:interventions_auto_recovery_exclusion_refusal_contract: Unindexed spawn_commands scans or dispatch principals counted as human intents must never pass
+  counterexample c_window_filter_drop oracle=test:interventions_auto_recovery_exclusion_refusal_contract: Missing non-command intervention branch or unbounded experience window filters must never pass
