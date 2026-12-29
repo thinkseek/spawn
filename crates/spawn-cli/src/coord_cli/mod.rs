@@ -22,6 +22,7 @@ mod tests;
 
 use std::io::{Read, Write};
 use std::path::Path;
+use std::process::Stdio;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -44,6 +45,7 @@ use crate::coord_store::cas::ContextCas;
 use crate::coord_store::keys::{load_trust_policy, verify_ed25519_raw};
 
 pub(crate) const MAX_CHAIN_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) const DECIDE_USAGE: &str = "usage: spawn decide --about mission:N|task:N|fleet (--text <text|-> | --text-file <path>) [--supersedes <digest>] [--cas-dir <dir>]
       (records a decision of the supervisor or the owner, decision.recorded: at most 2 KiB of
@@ -107,15 +109,47 @@ pub(crate) fn parse_json_capped<T: DeserializeOwned>(
     serde_json::from_slice(bytes).map_err(|error| format!("{what} JSON refused: {error}"))
 }
 
+#[rustfmt::skip]
+pub(crate) fn read_regular_file_capped(path: &Path, cap: usize, what: &str) -> std::io::Result<Vec<u8>> {
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC;
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    let file = match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd), Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => return Err(bad()), Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.file_type().is_file() { return Err(bad()); }
+    let (mut bytes, limit) = (Vec::new(), u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1));
+    file.take(limit).read_to_end(&mut bytes).map_err(|e| std::io::Error::new(e.kind(), format!("read {what}: {e}")))?;
+    if bytes.len() > cap { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} is at most {cap} bytes"))); }
+    Ok(bytes)
+}
+
+#[rustfmt::skip]
+pub(crate) fn git_capture_bounded(root: Option<&Path>, args: &[&str], cap: usize) -> Result<Vec<u8>, String> {
+    let (rendered, mut cmd) = (args.join(" "), crate::sources::controller_git());
+    if let Some(root) = root { cmd.arg("-C").arg(root); }
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null"]).args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("git {rendered}: {e}"))?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else { return Err(format!("git {rendered}: no output pipes")); };
+    let err_reader = std::thread::spawn(move || { let mut err = Vec::new(); let _ = stderr.take(65_536).read_to_end(&mut err); err });
+    let (mut out, limit) = (Vec::new(), u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1));
+    let read = stdout.take(limit).read_to_end(&mut out);
+    if read.is_err() || out.len() > cap {
+        let _ = child.kill(); let _ = child.wait(); let _ = err_reader.join();
+        return Err(format!("git {rendered}: stdout is over {cap} bytes"));
+    }
+    let status = child.wait().map_err(|e| format!("git {rendered}: {e}"))?;
+    let err = err_reader.join().unwrap_or_default();
+    if !status.success() { return Err(format!("git {rendered}: {}", String::from_utf8_lossy(&err).trim())); }
+    Ok(out)
+}
+
 pub(crate) fn read_json_capped<T: DeserializeOwned>(
     path: &Path,
     cap: usize,
     what: &str,
 ) -> Result<T, String> {
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    let bytes =
-        read_capped(file, cap, what).map_err(|error| format!("{}: {error}", path.display()))?;
+    let bytes = read_regular_file_capped(path, cap, what)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     parse_json_capped(&bytes, cap, what).map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -123,9 +157,8 @@ pub(super) fn read_source_capped(source: &str, cap: usize, what: &str) -> Result
     if source == "-" {
         read_capped(std::io::stdin().lock(), cap, what)
     } else {
-        let file =
-            std::fs::File::open(source).map_err(|error| format!("read {source}: {error}"))?;
-        read_capped(file, cap, what)
+        read_regular_file_capped(Path::new(source), cap, what)
+            .map_err(|error| format!("read {source}: {error}"))
     }
 }
 
@@ -344,4 +377,31 @@ fn verify_chain_command(rest: &[String]) -> Result<i32, String> {
     let (code, answer) = verify_bytes(&bytes, &trust)?;
     print_json(&answer);
     Ok(code)
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod io_tests {
+    use super::*;
+    #[test]
+    fn capped_readers_and_git_reject_symlinks_and_bound_output() {
+        let sc = crate::test_scratch::TestScratch::new("coord", "io");
+        let (target, link) = (sc.path().join("target.json"), sc.path().join("link.json"));
+        std::fs::write(&target, br#"{"ok":1}"#).unwrap();
+        assert_eq!(read_regular_file_capped(&target, 64, "it").unwrap(), br#"{"ok":1}"#);
+        assert_eq!(read_json_capped::<serde_json::Value>(&target, 64, "it").unwrap()["ok"], 1);
+        assert!(read_regular_file_capped(&target, 2, "it").is_err());
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for path in [&link, sc.path()] { assert!(read_regular_file_capped(path, 64, "it").is_err()); assert!(read_json_capped::<serde_json::Value>(path, 64, "it").is_err()); }
+        assert!(read_source_capped(link.to_str().unwrap(), 64, "it").is_err() && read_source_capped(target.to_str().unwrap(), 64, "it").is_ok());
+        let (log, wrapper) = (sc.path().join("args"), sc.path().join("git.sh"));
+        std::fs::write(&wrapper, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ndd if=/dev/zero bs=1024 count=64 2>/dev/null\n", log.display())).unwrap();
+        std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::sources::set_test_git_bin(Some(wrapper));
+        let result = git_capture_bounded(Some(Path::new(".")), &["show", "x"], 1024);
+        crate::sources::set_test_git_bin(None);
+        assert!(result.is_err());
+        let logged = std::fs::read_to_string(&log).unwrap();
+        for want in ["-C", "show", "x", "core.fsmonitor=false", "core.hooksPath=/dev/null", "core.attributesFile=/dev/null"] { assert!(logged.lines().any(|line| line == want), "missing {want}"); }
+    }
 }

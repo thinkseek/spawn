@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -47,7 +48,7 @@ impl MergeObjects {
             let seq = MERGE_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir =
                 std::env::temp_dir().join(format!("spawn-merge-{}-{seq:x}", std::process::id()));
-            match std::fs::create_dir(&dir) {
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => break dir,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(format!("make {}: {e}", dir.display())),
@@ -1167,4 +1168,16 @@ pub(crate) fn feature_slice_at(
         .read_file(&path)
         .ok()??;
     feature_slice(&registry, leases)
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*; use std::os::unix::fs::PermissionsExt as _;
+    #[test]
+    fn merge_objects_temp_dir_is_private() {
+        let sc = crate::test_scratch::TestScratch::new("seal-git", "merge-mode"); let mirror = sc.path().join("mirror");
+        std::fs::create_dir_all(mirror.join("objects")).unwrap(); let objects = MergeObjects::beside(&mirror).unwrap();
+        assert_eq!(std::fs::symlink_metadata(&objects.dir).unwrap().permissions().mode() & 0o777, 0o700);
+    }
 }

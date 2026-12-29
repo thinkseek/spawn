@@ -712,17 +712,30 @@ pub(crate) fn feature_slice(registry: &[u8], leases: &BTreeSet<FileLockLease>) -
             }),
         );
     }
-    let mut kept: Vec<serde_json::Value> = features.into_values().collect();
-    while !kept.is_empty() {
-        let bytes = serde_json::json!({"version": PACK_VERSION, "features": kept})
+    let kept: Vec<serde_json::Value> = features.into_values().collect();
+    let empty_len =
+        serde_json::json!({"version": PACK_VERSION, "features": Vec::<serde_json::Value>::new()})
             .to_string()
-            .into_bytes();
-        if bytes.len() <= RECORD_CAP {
-            return Some(Record::of(bytes));
+            .len();
+    let (mut total, mut take) = (empty_len, 0usize);
+    for value in &kept {
+        let len = serde_json::to_string(value).ok()?.len();
+        let next = total
+            .saturating_add(len)
+            .saturating_add(usize::from(take > 0));
+        if next > RECORD_CAP {
+            break;
         }
-        kept.pop();
+        total = next;
+        take += 1;
     }
-    None
+    if take == 0 {
+        return None;
+    }
+    let bytes = serde_json::json!({"version": PACK_VERSION, "features": kept[..take].to_vec()})
+        .to_string()
+        .into_bytes();
+    Some(Record::of(bytes))
 }
 
 pub(crate) struct RemoteContext {
@@ -800,4 +813,22 @@ pub(crate) fn remote_context(
         pack: Some(pack),
         memory_seq,
     })
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*;
+    use spawn_core::coord::{LeaseMode, LeasePath};
+    #[test]
+    fn feature_slice_is_linear_and_exact_cap() {
+        let lease = BTreeSet::from([FileLockLease { path: LeasePath::Dir(RepoPath::new("crates").unwrap()), mode: LeaseMode::Exclusive }]);
+        let feature = |i: usize| serde_json::json!({"id": format!("cap-{i:05}"), "title": "t", "kind": "capability", "summary": "s".repeat(160), "files": ["crates/a.rs"]});
+        let registry = serde_json::json!({"schema_version": 1, "features": (0..4000).map(feature).collect::<Vec<_>>()}).to_string();
+        let start = std::time::Instant::now(); let record = feature_slice(registry.as_bytes(), &lease).expect("fits");
+        let parsed: serde_json::Value = serde_json::from_slice(&record.bytes).unwrap(); let got = parsed["features"].as_array().unwrap().len();
+        let mut over = parsed.clone(); over["features"].as_array_mut().unwrap().push(feature(got));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2) && record.bytes.len() <= RECORD_CAP);
+        assert!(got > 0 && got < 4000 && serde_json::to_string(&over).unwrap().len() > RECORD_CAP);
+    }
 }

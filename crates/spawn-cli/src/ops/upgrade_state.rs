@@ -69,12 +69,12 @@ pub(crate) fn is_hex40(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+#[rustfmt::skip]
 pub(crate) fn tmp_id() -> String {
-    format!(
-        "{}.{}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    )
+    let mut raw = [0u8; 8];
+    let _ = SystemRandom::new().fill(&mut raw);
+    let hex = spawn_core::node_proto::codec::hex(&raw);
+    format!("{}.{}.{hex}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 pub(crate) fn create_private_file(path: &Path) -> Result<(), String> {
     let flags = OFlags::NOFOLLOW.bits().cast_signed();
@@ -589,6 +589,7 @@ pub(crate) fn write_upgrade_state(rsi: &Path, st: &UpgradeState) -> Result<(), S
     let body = serde_json::to_string_pretty(st).map_err(err("ser state"))?;
     atomic_write(&rsi.join("upgrade-state.json"), &format!("{body}\n"))
 }
+#[rustfmt::skip]
 pub(crate) fn append_audit(
     rsi: &Path,
     st: &UpgradeState,
@@ -602,12 +603,9 @@ pub(crate) fn append_audit(
         "actor": actor, "event": event, "role": st.role, "from_version": vers.0, "to_version": vers.1,
         "reason": sanitize(reason),
     });
-    let mut opts = OpenOptions::new();
-    let mut f = opts
-        .create(true)
-        .append(true)
-        .open(rsi.join("upgrade-audit.jsonl"))
-        .map_err(err("audit"))?;
+    let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK).bits().cast_signed();
+    let mut f = OpenOptions::new().create(true).append(true).mode(0o600).custom_flags(flags).open(rsi.join("upgrade-audit.jsonl")).map_err(err("audit"))?;
+    ensure!(f.metadata().map_err(err("audit"))?.file_type().is_file(), "audit: upgrade-audit.jsonl is not a regular file");
     writeln!(f, "{val}").map_err(err("audit"))
 }
 pub(crate) fn record_event(
@@ -1035,4 +1033,21 @@ pub(crate) fn activate_release_links(
         atomic_symlink(&link, &wl)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*;
+    #[test]
+    fn append_audit_rejects_symlink_and_appends_regular() {
+        let sc = crate::test_scratch::TestScratch::new("ops", "audit-nofollow");
+        let (rsi, victim) = (sc.path().join("rsi"), sc.path().join("victim"));
+        fs::create_dir_all(&rsi).unwrap(); fs::write(&victim, "keep").unwrap();
+        let audit = rsi.join("upgrade-audit.jsonl"); symlink(&victim, &audit).unwrap();
+        let st = UpgradeState::make("u1", "active", UpgradeRole::Unified, ("v1", "v2"), 1, &[]); assert!(append_audit(&rsi, &st, "tester", "ok", ("v1", "v2"), "why").is_err() && fs::read_to_string(&victim).unwrap() == "keep");
+        fs::remove_file(&audit).unwrap(); for event in ["one", "two"] { append_audit(&rsi, &st, "tester", event, ("v1", "v2"), "why").unwrap(); }
+        let text = fs::read_to_string(&audit).unwrap();
+        assert!(text.lines().count() == 2 && text.lines().all(|l| serde_json::from_str::<Value>(l).is_ok()) && text.contains("\"event\":\"one\"") && text.contains("\"event\":\"two\""));
+    }
 }
