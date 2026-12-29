@@ -7,7 +7,7 @@ use super::state::Bridge;
 use super::steps_state::Press;
 use crate::command::{Claimed, NamedKey, Outcome};
 use crate::event::{CommandStep, EventKind, Source};
-use crate::port::StoreError;
+use crate::port::{KeySendError, StoreError, TerminalError};
 use crate::screen::ScreenState;
 use crate::tui::{KeyChord, KeyChordSequence};
 
@@ -174,6 +174,13 @@ impl Bridge {
             self.workspaces.notices_told(&active.workspace, &notices);
         }
         Ok(typed.map_err(Untyped::Unknown))
+    }
+
+    pub(super) fn clear_draft(&self, active: &Active) -> Result<(), KeySendError> {
+        let chord = KeyChord::parse("ctrl+u").map_err(TerminalError)?;
+        let chords = KeyChordSequence::single(chord);
+        self.terminals
+            .send_key_chords(&active.terminal(), &active.workspace, &chords, None)
     }
 
     pub(super) fn terminal_gone(&self, active: &Active) -> bool {

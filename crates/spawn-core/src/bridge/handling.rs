@@ -85,7 +85,7 @@ impl Bridge {
                 },
                 report,
             ),
-            CommandAction::Input { text, .. } => self.input(claimed, &text),
+            CommandAction::Input { text, tags } => self.input(claimed, &text, &tags),
             CommandAction::Key { key } => self.press(claimed, key).map(Handled::Finished),
             CommandAction::Stop {} => self.stop(claimed, false, report),
             CommandAction::Discard {} => self.stop(claimed, true, report),

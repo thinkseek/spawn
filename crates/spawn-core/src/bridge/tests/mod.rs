@@ -10,4 +10,5 @@ use super::state::Bridge;
 mod fakes;
 mod hosts;
 mod rig;
+mod steer_draft;
 mod trust_guard;

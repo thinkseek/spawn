@@ -12,8 +12,39 @@ use crate::id::{CommandId, ExecutionId, SessionId};
 use crate::port::StoreError;
 use crate::screen::ScreenState;
 
+const MASTER_STEER_TAG: &str = "master:steer";
+const MAX_STEER_DRAFT_CLEARS: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitHistory {
+    Fresh,
+    Waited,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Normal,
+    ContinueNudge,
+    MasterSteer,
+}
+
+#[derive(Clone, Copy)]
+struct InputMode {
+    history: WaitHistory,
+    kind: InputKind,
+}
+
+fn is_master_steer(claimed: &Claimed, tags: &[String]) -> bool {
+    claimed.principal == "human" && tags.iter().any(|tag| tag == MASTER_STEER_TAG)
+}
+
 impl Bridge {
-    pub(super) fn input(&mut self, claimed: &Claimed, text: &str) -> Result<Handled, StoreError> {
+    pub(super) fn input(
+        &mut self,
+        claimed: &Claimed,
+        text: &str,
+        tags: &[String],
+    ) -> Result<Handled, StoreError> {
         const RECOVERY_COOLDOWN_MS: i64 = 120_000;
         let finished = |outcome| Ok(Handled::Finished(outcome));
         let waited = self
@@ -83,13 +114,24 @@ impl Bridge {
         if let Some(why) = held {
             return self.not_yet(claimed, &active, shown, Some(&why), continue_nudge);
         }
+        let kind = if continue_nudge {
+            InputKind::ContinueNudge
+        } else if is_master_steer(claimed, tags) {
+            InputKind::MasterSteer
+        } else {
+            InputKind::Normal
+        };
+        let history = if waited.is_some() {
+            WaitHistory::Waited
+        } else {
+            WaitHistory::Fresh
+        };
         self.type_when_ready(
             claimed,
             &active,
             text,
-            waited.is_some(),
             shown,
-            continue_nudge,
+            InputMode { history, kind },
         )
     }
 
@@ -98,12 +140,14 @@ impl Bridge {
         claimed: &Claimed,
         active: &Active,
         text: &str,
-        waited: bool,
         shown: ScreenState,
-        continue_nudge: bool,
+        mode: InputMode,
     ) -> Result<Handled, StoreError> {
+        let continue_nudge = mode.kind == InputKind::ContinueNudge;
+        let master_steer = mode.kind == InputKind::MasterSteer;
         let finished = |outcome| Ok(Handled::Finished(outcome));
         let mut attempt = 0;
+        let mut draft_clears = 0;
         loop {
             if attempt > 0 {
                 sleep(self.config.ready_interval);
@@ -132,7 +176,7 @@ impl Bridge {
                 }
             };
             let reading = active.driver.read_screen(&pane);
-            if reading.state.accepts_input() || !waited {
+            if reading.state.accepts_input() || mode.history == WaitHistory::Fresh {
                 self.append(
                     &claimed.agent_id,
                     &claimed.session_id,
@@ -144,6 +188,19 @@ impl Bridge {
                         evidence: reading.evidence,
                     },
                 )?;
+            }
+            if master_steer
+                && reading.state == ScreenState::Drafted
+                && draft_clears < MAX_STEER_DRAFT_CLEARS
+                && !last
+            {
+                draft_clears += 1;
+                if let Some(handled) =
+                    self.try_clear_steer_draft(claimed, active, reading.state, shown)?
+                {
+                    return Ok(handled);
+                }
+                continue;
             }
             if !reading.state.accepts_input() {
                 return self.not_yet(claimed, active, reading.state, None, continue_nudge);
@@ -180,6 +237,36 @@ impl Bridge {
                 }
             }
         }
+    }
+
+    fn try_clear_steer_draft(
+        &self,
+        claimed: &Claimed,
+        active: &Active,
+        state: ScreenState,
+        shown: ScreenState,
+    ) -> Result<Option<Handled>, StoreError> {
+        let Err(error) = self.clear_draft(active) else {
+            return Ok(None);
+        };
+        if self.terminal_gone(active) {
+            if waits(&claimed.principal) {
+                return self
+                    .not_yet(claimed, active, shown, None, false)
+                    .map(Some);
+            }
+            return Ok(Some(Handled::Finished(Outcome::Failed(format!(
+                "terminal disappeared: {error}"
+            )))));
+        }
+        self.not_yet(
+            claimed,
+            active,
+            state,
+            Some(&format!("clear draft failed ({error})")),
+            false,
+        )
+        .map(Some)
     }
 
     fn not_yet(

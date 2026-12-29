@@ -137,6 +137,7 @@ fn attention_triage_human_input_key_master_message_resume_and_intents() {
     assert!(
         matches!((m1, m2), (spawn_postgres::HumanMaster::Submitted(v1), spawn_postgres::HumanMaster::Submitted(v2)) if v1["command_id"] == v2["command_id"] && v1["replayed"] == false && v2["replayed"] == true)
     );
+    assert_master_steer(&human, &mut db);
     append_ev(
         Source::Claude,
         "nat-1",
@@ -162,6 +163,49 @@ fn attention_triage_human_input_key_master_message_resume_and_intents() {
     );
 
     assert_halted_resume_and_intents(&owner, &mut db);
+}
+
+fn assert_master_steer(human: &PostgresStore, db: &mut Client) {
+    // Steer mode on a live supervisor session submits escape first, then input tagged `master:steer` + `master-steer:<id>`.
+    let sk = IdempotencyKey::new("master-steer-1").unwrap();
+    let steer_res = human
+        .human_master_message(&sk, "steer now", MasterMessageMode::Steer)
+        .unwrap();
+    let spawn_postgres::HumanMaster::Submitted(sv) = steer_res else {
+        panic!("expected Submitted for steer mode");
+    };
+    let steer_id = sv["steer_command_id"]
+        .as_i64()
+        .expect("steer_command_id on live session");
+    let input_id = sv["command_id"].as_i64().expect("command_id");
+    assert_eq!(sv["mode"], "steer");
+    assert!(steer_id < input_id);
+    let steer_row = db
+        .query_one(
+            "select principal, idempotency_key, action from spawn_commands where id = $1",
+            &[&steer_id],
+        )
+        .unwrap();
+    assert_eq!(steer_row.get::<_, String>(0), "human");
+    assert_eq!(steer_row.get::<_, String>(1), "master-steer-1:steer");
+    assert_eq!(
+        steer_row.get::<_, Value>(2),
+        json!({"type": "key", "key": "escape"})
+    );
+    let input_row = db
+        .query_one(
+            "select principal, idempotency_key, action from spawn_commands where id = $1",
+            &[&input_id],
+        )
+        .unwrap();
+    assert_eq!(input_row.get::<_, String>(0), "human");
+    assert_eq!(input_row.get::<_, String>(1), "master-steer-1");
+    let input_action = input_row.get::<_, Value>(2);
+    assert_eq!(input_action["type"], "input");
+    assert_eq!(
+        input_action["tags"],
+        json!(["master:steer", format!("master-steer:{steer_id}")])
+    );
 }
 
 fn assert_attention_triage(human: &PostgresStore, reader: &PostgresStore, sup: &PostgresStore) {

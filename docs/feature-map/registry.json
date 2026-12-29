@@ -729,6 +729,7 @@
         "crates/spawn-core/src/bridge/tests/hosts.rs",
         "crates/spawn-core/src/bridge/tests/mod.rs",
         "crates/spawn-core/src/bridge/tests/rig.rs",
+        "crates/spawn-core/src/bridge/tests/steer_draft.rs",
         "crates/spawn-core/src/bridge/tests/trust_guard.rs",
         "crates/spawn-core/src/bridge/tick.rs",
         "crates/spawn-core/src/bridge/trust.rs",
