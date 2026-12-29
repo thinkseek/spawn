@@ -98,6 +98,10 @@ test("truth/purity filters and code labels are total", () => {
   );
   for (const code of ["under_declared", "static_cycle", "other"]) assert.ok(truthCodeLabel(code, "en"));
   for (const code of ["orphan_intent", "other"]) assert.ok(purityCodeLabel(code, "en"));
+  for (const code of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    assert.equal(truthCodeLabel(code), code);
+    assert.equal(purityCodeLabel(code), code);
+  }
 });
 
 test("coverage projects normalize defensively", () => {

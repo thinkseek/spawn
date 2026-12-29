@@ -1474,7 +1474,9 @@ fn task_media(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
 
 fn refusal(error: &StoreError) -> String {
     let text = match error {
-        StoreError::Backend(t) | StoreError::Rejected(t) => t.trim_end(),
+        StoreError::Backend(t)
+        | StoreError::Rejected(t)
+        | StoreError::BackendRetry { message: t, .. } => t.trim_end(),
         other => return other.to_string(),
     };
     match text.rsplit_once(" (") {

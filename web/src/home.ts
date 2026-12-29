@@ -274,7 +274,7 @@ const TASK_LABEL_ZH: Record<string, string> = {
 };
 
 export const taskLabelText = (label: string, locale: Locale = "en"): string =>
-  locale === "zh" ? (TASK_LABEL_ZH[label] ?? label) : label;
+  locale === "zh" ? (Object.hasOwn(TASK_LABEL_ZH, label) ? TASK_LABEL_ZH[label] : label) : label;
 
 export function agentName(
   agent: FleetAgent,

@@ -345,28 +345,40 @@ fn config_password(config: &postgres::Config) -> SecretString {
 
 fn backend(error: &postgres::Error) -> StoreError {
     if let Some(db) = error.as_db_error() {
-        return match db.code() {
+        let code = db.code();
+        let message = db.message();
+        return match code {
             &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
             | &postgres::error::SqlState::EXCLUSION_VIOLATION => {
-                StoreError::Rejected(format!("{} ({})", db.message(), db.code().code()))
+                StoreError::Rejected(format!("{message} ({})", code.code()))
             }
             &postgres::error::SqlState::ADMIN_SHUTDOWN
             | &postgres::error::SqlState::CRASH_SHUTDOWN
             | &postgres::error::SqlState::CANNOT_CONNECT_NOW => {
-                StoreError::Unreachable(db.message().to_string())
+                StoreError::Unreachable(message.to_string())
             }
-            _ => StoreError::Backend(format!(
-                "{} ({}) {}",
-                db.message(),
-                db.code().code(),
-                db.detail().unwrap_or("")
-            )),
+            _ => backend_failure(message, code.code(), db.detail().unwrap_or("")),
         };
     }
     if is_transient_driver_error(error) {
         StoreError::Unreachable(error.to_string())
     } else {
         StoreError::Backend(non_db_driver_message(error))
+    }
+}
+
+/// Flatten a PostgreSQL error with its real SQLSTATE: deadlock and
+/// serialization failures keep the code structurally on the error so retry
+/// classification never parses user data echoed into the message.
+fn backend_failure(message: &str, code: &str, detail: &str) -> StoreError {
+    let rendered = format!("{message} ({code}) {detail}");
+    if concurrency_sqlstate(code) {
+        StoreError::BackendRetry {
+            message: rendered,
+            sqlstate: code.to_string(),
+        }
+    } else {
+        StoreError::Backend(rendered)
     }
 }
 
@@ -1244,15 +1256,12 @@ fn concurrency_sqlstate(code: &str) -> bool {
 /// Whether a flattened [`StoreError`] is a deadlock or serialization failure.
 ///
 /// Transaction closures return [`StoreError`] (the raw [`postgres::Error`] has
-/// already been flattened by [`backend`]), so the SQLSTATE is read back from
-/// the rendered backend message, which always carries it as `(40P01)` /
-/// `(40001)`. Matching the parenthesized token avoids matching the same digits
-/// inside a detail message.
+/// already been flattened by [`backend`]), so the real SQLSTATE is carried on
+/// [`StoreError::BackendRetry`]. Plain [`StoreError::Backend`] messages are not
+/// classified by text: user data echoed into a backend message could contain
+/// `(40P01)` or `(40001)`.
 pub(crate) fn store_concurrency_failure(error: &StoreError) -> bool {
-    let StoreError::Backend(message) = error else {
-        return false;
-    };
-    concurrency_error_text(message)
+    matches!(error, StoreError::BackendRetry { sqlstate, .. } if concurrency_sqlstate(sqlstate))
 }
 
 /// Text-level form of [`store_concurrency_failure`], for callers that only
@@ -2431,28 +2440,43 @@ mod tests {
     }
 
     #[test]
-    fn concurrency_classifier_matches_flattened_backend_codes_only() {
+    fn concurrency_classifier_uses_structured_sqlstate_not_message_text() {
         // The backend mapper renders `message (SQLSTATE) detail`; the Display
         // impl prefixes `storage backend failure:`.
-        let deadlock = StoreError::Backend(
-            "deadlock detected (40P01) Process 1234 waits for ShareLock; blocked by 5678"
-                .to_string(),
+        let deadlock = super::backend_failure(
+            "deadlock detected",
+            "40P01",
+            "Process 1234 waits for ShareLock; blocked by 5678",
         );
         assert!(super::store_concurrency_failure(&deadlock));
         assert!(super::concurrency_failure_text(&deadlock.to_string()));
 
-        let serialization = StoreError::Backend(
-            "could not serialize access due to concurrent update (40001)".to_string(),
+        let serialization = super::backend_failure(
+            "could not serialize access due to concurrent update",
+            "40001",
+            "",
         );
         assert!(super::store_concurrency_failure(&serialization));
         assert!(super::concurrency_failure_text(&serialization.to_string()));
 
         let undefined =
-            StoreError::Backend("relation \"coord_contracts\" does not exist (42P01)".to_string());
+            super::backend_failure("relation \"coord_contracts\" does not exist", "42P01", "");
         assert!(!super::store_concurrency_failure(&undefined));
         assert!(!super::concurrency_failure_text(&undefined.to_string()));
 
-        // Only Backend carries the SQLSTATE; other variants must not match.
+        // User data echoing the concurrency token is still SQLSTATE 23505.
+        let echoed =
+            super::backend_failure("user echoed (40P01) inside a unique violation", "23505", "");
+        assert!(
+            !super::store_concurrency_failure(&echoed),
+            "echoed (40P01) with SQLSTATE 23505 must not retry: {echoed}"
+        );
+        assert!(matches!(echoed, StoreError::Backend(_)));
+
+        // Only BackendRetry carries the structured SQLSTATE; other variants must not match.
+        assert!(!super::store_concurrency_failure(&StoreError::Backend(
+            "deadlock detected (40P01)".to_string()
+        )));
         assert!(!super::store_concurrency_failure(&StoreError::Rejected(
             "deadlock detected (40P01)".to_string()
         )));
@@ -2462,6 +2486,26 @@ mod tests {
         // The CLI classifier works on the rendered Display string.
         assert!(super::concurrency_failure_text(&format!("{deadlock}")));
         assert!(!super::concurrency_failure_text("connection refused"));
+
+        // A real server error with SQLSTATE 23505 and `(40P01)` in the message stays
+        // a plain Backend failure rather than a retryable concurrency race.
+        let schema = crate::testing::TestSchema::new("concurrency_echo");
+        let store = schema.store();
+        let mut admin = admin_in(&schema);
+        admin
+            .batch_execute(
+                "create or replace function echo_concurrency_token() returns integer language plpgsql as $$
+                 begin
+                   raise exception 'user echoed (40P01) and (40001)' using errcode = '23505';
+                 end $$;",
+            )
+            .expect("install echo probe");
+        let err = store
+            .query_one("select echo_concurrency_token()", &[])
+            .expect_err("23505 propagates");
+        assert!(matches!(err, StoreError::Backend(_)), "{err:?}");
+        assert!(!super::store_concurrency_failure(&err), "{err}");
+        assert!(err.to_string().contains("23505"), "{err}");
     }
 
     #[test]

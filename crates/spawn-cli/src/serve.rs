@@ -5985,9 +5985,12 @@ fn live_managed_terminals_for_fleet(
     LIVE_MANAGED_TERMINALS.get_for_target(h.finish(), freshness, || {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        if let Some(bridge) = gateway_bridge
-            && let Ok(remote) = bridge.list_terminals(false, DiscoveryScope::SpawnManagedOnly)
-        {
+        if let Some(bridge) = gateway_bridge {
+            let remote = bridge
+                .list_terminals(false, DiscoveryScope::SpawnManagedOnly)
+                .map_err(|(status, why)| {
+                    format!("gateway terminal bridge list failed ({status}): {why}")
+                })?;
             out.extend(
                 remote
                     .into_iter()

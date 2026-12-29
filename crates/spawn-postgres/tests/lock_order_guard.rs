@@ -4353,4 +4353,24 @@ fn rust_multi_statement_tx_lock_orders_match_sql_hierarchy() {
         p_held < p_rep && p_rep < p_app,
         "remote_return_commit must take L3(session_control) before L3(agent)"
     );
+
+    let mp = include_str!("../src/model_prices.rs");
+    let cost = mp.split("pub fn cost_price(").nth(1).unwrap();
+    let fold = cost.find("1399957341").unwrap();
+    let grade = cost.find("spawn_grading_record").unwrap();
+    let end = cost[fold..].find("})?;").map(|o| fold + o).unwrap();
+    assert!(end < grade, "cost_price must grade outside CostFold tx");
+    let ms = include_str!("../src/missions.rs");
+    let release = ms
+        .split("pub fn task_release(")
+        .nth(1)
+        .unwrap()
+        .split("\n    pub fn ")
+        .next()
+        .unwrap();
+    let topo = release.find("1399957405").unwrap();
+    let l2 = release.find("1399957402").unwrap();
+    let l3 = release.find("1399957401").unwrap();
+    let row = release.find("for update").unwrap();
+    assert!(topo < l2 && l2 < l3 && l3 < row, "task_release lock order");
 }

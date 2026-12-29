@@ -29,6 +29,7 @@ import {
   localizeEscalationLabel,
   oneLine,
   shortAgentId,
+  taskLabelText,
 } from "../src/home.ts";
 import { coreLinesView, spanWords, trendView, unitWords } from "../src/coreLines.ts";
 import { lastParagraph, needsHuman, normalizeAttention } from "../src/attention.ts";
@@ -74,6 +75,11 @@ test("home age/conflict/id/line formatters", () => {
   assert.equal(localizeEscalationLabel("worker x · stuck", "zh"), "worker x · 停滞");
   assert.equal(currentToolText({ current_tool: null } as never), null);
   assert.match(currentToolText({ current_tool: "cargo test" } as never) ?? "", /cargo test/);
+  assert.equal(taskLabelText("accepted", "zh"), "已验收");
+  for (const key of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+    assert.equal(taskLabelText(key, "en"), key);
+    assert.equal(taskLabelText(key, "zh"), key);
+  }
 });
 
 test("homeModel locale/tone/cluster formatters are total", () => {

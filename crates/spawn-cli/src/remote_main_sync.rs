@@ -308,6 +308,8 @@ fn push_base_ref(
     base: &str,
     base_ref: &str,
 ) -> Result<(), String> {
+    crate::sources::reject_local_push_hooks(source)
+        .map_err(|e| format!("push the immutable base ref {base_ref} ({base}) to {source}: {e}"))?;
     push::git_bounded(
         &[
             "--git-dir",

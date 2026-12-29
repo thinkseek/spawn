@@ -385,7 +385,10 @@ fn settle_one(
 fn retryable_store_error(error: &StoreError) -> bool {
     match error {
         StoreError::Rejected(msg) => msg.contains("(42501)"),
-        StoreError::Unreachable(_) | StoreError::Corrupt(_) | StoreError::LeaseLost { .. } => true,
+        StoreError::Unreachable(_)
+        | StoreError::Corrupt(_)
+        | StoreError::LeaseLost { .. }
+        | StoreError::BackendRetry { .. } => true,
         StoreError::Backend(msg) => is_lead_window_22023(msg) || !is_permanent_sql_verdict(msg),
     }
 }

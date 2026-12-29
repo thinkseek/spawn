@@ -19,7 +19,10 @@ const PHASE_ZH: Record<string, string> = {
 export function ContextDetails({ item, text }: { item: HomeActionItem; text: string }) {
   const { locale } = useLocale();
   const s = item.subject;
-  const localizeJob = (v: string) => (locale === "zh" ? (PHASE_ZH[v] ?? taskLabelText(v, locale)) : v);
+  const localizeJob = (v: string) =>
+    locale === "zh"
+      ? (Object.hasOwn(PHASE_ZH, v) ? PHASE_ZH[v] : taskLabelText(v, locale))
+      : v;
   return (
     <div className="mt-1 whitespace-pre-wrap break-words text-body text-muted-foreground">
       <p>{text}</p>

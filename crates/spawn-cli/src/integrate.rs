@@ -103,6 +103,7 @@ pub(super) fn push_lease(
     old: &str,
     new: &str,
 ) -> Result<String, String> {
+    crate::sources::reject_local_push_hooks(source)?;
     git_in(
         mirror,
         &[

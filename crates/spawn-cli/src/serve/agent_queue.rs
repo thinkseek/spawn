@@ -98,7 +98,9 @@ pub(super) fn store_error_tuple(err: &StoreError) -> (u16, String) {
         StoreError::LeaseLost { .. } => (409, err.to_string()),
         StoreError::Rejected(msg) => (403, msg.clone()),
         StoreError::Unreachable(msg) => (503, msg.clone()),
-        StoreError::Corrupt(msg) | StoreError::Backend(msg) => (500, msg.clone()),
+        StoreError::Corrupt(msg)
+        | StoreError::Backend(msg)
+        | StoreError::BackendRetry { message: msg, .. } => (500, msg.clone()),
     }
 }
 
