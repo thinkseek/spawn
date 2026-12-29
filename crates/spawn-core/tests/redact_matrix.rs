@@ -317,3 +317,33 @@ fn redaction_table_idempotence_shapes_and_events() {
         }
     ));
 }
+
+#[test]
+fn redact_strings_redacts_json_keys_and_keeps_collisions() {
+    use spawn_core::redact::redact_strings;
+    let mut payload = serde_json::json!({"sk-ant-0123456789abcdef": "v"});
+    redact_strings(&mut payload);
+    assert_eq!(
+        payload
+            .get("[redacted]")
+            .and_then(serde_json::Value::as_str),
+        Some("v")
+    );
+    assert!(!payload.to_string().contains("sk-ant-"));
+
+    let mut collided = serde_json::json!({
+        "sk-ant-0123456789abcdef": 1,
+        "sk-ant-fedcba9876543210": 2,
+        "keep": {"sk-ant-0123456789abcdef": "x"}
+    });
+    redact_strings(&mut collided);
+    assert_eq!(collided.as_object().unwrap().len(), 3, "{collided}");
+    assert_eq!(collided["keep"]["[redacted]"], "x");
+    let redacted_keys = collided
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("[redacted]"))
+        .count();
+    assert_eq!(redacted_keys, 2, "{collided}");
+}

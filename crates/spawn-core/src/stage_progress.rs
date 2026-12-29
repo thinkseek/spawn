@@ -254,8 +254,9 @@ pub fn amdahl_e2e_speedup(weight: f64, speedup: f64) -> Option<f64> {
 }
 
 /// Round an aggregate ratio to four decimals for stable wire/JSON output.
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
+fn round4(value: f64) -> Option<f64> {
+    let rounded = (value * 10_000.0).round() / 10_000.0;
+    rounded.is_finite().then_some(rounded)
 }
 
 /// One closed cumulative A/B gain observation folded from an accepted gate
@@ -312,7 +313,7 @@ pub fn summarize_ab_gains(records: &[AbGainRecord]) -> AbGainsSummary {
     let mut improved = 0usize;
     let mut neutral_plateau = 0usize;
     let mut regressed = 0usize;
-    let mut chain = 1.0f64;
+    let mut chain = Some(1.0f64);
     let mut chain_present = false;
     let mut latest_anchor: Option<&AbGainRecord> = None;
 
@@ -323,7 +324,10 @@ pub fn summarize_ab_gains(records: &[AbGainRecord]) -> AbGainsSummary {
             AbBenchVerdict::Regressed { .. } => regressed += 1,
         }
         if record.amdahl_e2e_speedup.is_finite() && record.amdahl_e2e_speedup > 0.0 {
-            chain *= record.amdahl_e2e_speedup;
+            chain = chain.and_then(|current| {
+                let next = current * record.amdahl_e2e_speedup;
+                next.is_finite().then_some(next)
+            });
             chain_present = true;
         }
         if record.anchor_ref.is_some() {
@@ -331,10 +335,14 @@ pub fn summarize_ab_gains(records: &[AbGainRecord]) -> AbGainsSummary {
         }
     }
 
-    let chained = chain_present.then(|| round4(chain));
+    let chained = if chain_present {
+        chain.and_then(round4)
+    } else {
+        None
+    };
     let latest_anchor_e2e_speedup = latest_anchor
         .filter(|r| r.amdahl_e2e_speedup.is_finite() && r.amdahl_e2e_speedup > 0.0)
-        .map(|r| round4(r.amdahl_e2e_speedup));
+        .and_then(|r| round4(r.amdahl_e2e_speedup));
     let eta_conversion = latest_anchor
         .filter(|r| {
             r.speedup.is_finite()
@@ -342,7 +350,7 @@ pub fn summarize_ab_gains(records: &[AbGainRecord]) -> AbGainsSummary {
                 && r.amdahl_e2e_speedup.is_finite()
                 && r.amdahl_e2e_speedup > 0.0
         })
-        .map(|r| round4(r.speedup / r.amdahl_e2e_speedup));
+        .and_then(|r| round4(r.speedup / r.amdahl_e2e_speedup));
 
     AbGainsSummary {
         samples: records.len(),
@@ -639,13 +647,13 @@ mod tests {
 
         let h = amdahl_e2e_speedup(0.88, 2.916).unwrap();
         let c = amdahl_e2e_speedup(0.12, 38.02).unwrap();
-        let expected_chain = round4(h * c);
+        let expected_chain = round4(h * c).unwrap();
         assert_eq!(summary.chained_amdahl_e2e_speedup, Some(expected_chain));
         // Latest anchored record is coverage.
-        assert_eq!(summary.latest_anchor_e2e_speedup, Some(round4(c)));
+        assert_eq!(summary.latest_anchor_e2e_speedup, Some(round4(c).unwrap()));
         assert_eq!(
             summary.eta_conversion,
-            Some(round4(coverage.speedup / coverage.amdahl_e2e_speedup))
+            Some(round4(coverage.speedup / coverage.amdahl_e2e_speedup).unwrap())
         );
         // Wire shape uses the closed tagged verdict and the exact JSON keys.
         let v = serde_json::to_value(&health).unwrap();
@@ -669,5 +677,29 @@ mod tests {
         .unwrap();
         v.as_object_mut().unwrap().insert("bogus".into(), json!(1));
         assert!(serde_json::from_value::<AbGainRecord>(v).is_err());
+    }
+
+    #[test]
+    fn summarize_gains_guards_nonfinite_chain_overflow() {
+        let rec = |amdahl: f64| AbGainRecord {
+            stage_id: "s".to_string(),
+            base_median_ms: 100.0,
+            cand_median_ms: 100.0,
+            speedup: 1.0,
+            e2e_weight: 0.5,
+            amdahl_e2e_speedup: amdahl,
+            verdict: AbBenchVerdict::NeutralPlateau {
+                speedup_bps: 10_000,
+            },
+            anchor_ref: None,
+        };
+        assert_eq!(
+            summarize_ab_gains(&[rec(1e305)]).chained_amdahl_e2e_speedup,
+            None
+        );
+        assert_eq!(
+            summarize_ab_gains(&[rec(1e200), rec(1e200)]).chained_amdahl_e2e_speedup,
+            None
+        );
     }
 }

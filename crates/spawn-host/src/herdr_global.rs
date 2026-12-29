@@ -571,7 +571,7 @@ impl HerdrGlobalClient {
             origin,
             state,
             cwd: item["cwd"].as_str().unwrap_or_default().to_string(),
-            title: item["title"].as_str().unwrap_or_default().to_string(),
+            title: spawn_core::tui::sanitize_title(item["title"].as_str().unwrap_or_default()),
             argv: item["argv"]
                 .as_array()
                 .into_iter()
@@ -723,6 +723,7 @@ impl HerdrGlobalClient {
             .flatten();
         let osc_status = OscStatus::from_json(&info["status"]);
         let has_osc = osc_status.is_some();
+        let title = info["title"].as_str().map(spawn_core::tui::sanitize_title);
 
         if is_live && let Some(raw_vt) = self.capture_styled_vt(resolved_addr, cols, rows)? {
             let snap = TuiSnapshot::from_styled_vt_observed(
@@ -731,7 +732,7 @@ impl HerdrGlobalClient {
                     cols,
                     rows,
                     live_state,
-                    title: info["title"].as_str(),
+                    title: title.as_deref(),
                     raw_vt: &raw_vt,
                 },
                 |plain_lines| {
@@ -766,7 +767,7 @@ impl HerdrGlobalClient {
             how: read["how"].as_str().unwrap_or("screen"),
             complete: read["complete"].as_bool().unwrap_or(true),
             why: read["why"].as_str(),
-            title: info["title"].as_str(),
+            title: title.as_deref(),
             raw_text,
             agent: reading.agent.as_deref(),
             agent_status: reading.status,

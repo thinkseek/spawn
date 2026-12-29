@@ -543,3 +543,66 @@ fn checkpoint_excludes_engine_runtime_worktree_subdir() {
         cp.manifest.excluded
     );
 }
+
+#[test]
+fn herdr_discovery_sanitizes_osc_titles_and_credentials() {
+    let scratch = socket_scratch();
+    let sock = scratch.path().join("title.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() || line.is_empty() {
+                        continue;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                    let reply = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": { "terminals": [{
+                            "address": "t1",
+                            "state": "exited",
+                            "exit_code": 0,
+                            "reason": null,
+                            "labels": {},
+                            "cwd": "/ws",
+                            "title": "\u{1b}]52;c;Y2xpcA==\u{7} sk-ant-0123456789abcdef\u{9b}",
+                            "argv": [],
+                            "cols": 80,
+                            "rows": 24,
+                            "turn": 0,
+                            "keep": false
+                        }] }
+                    });
+                    let _ = conn.write_all(format!("{reply}\n").as_bytes());
+                    let _ = conn.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let found = HerdrGlobalClient::at_socket(&sock)
+        .discover_scoped(false, spawn_host::herdr_global::DiscoveryScope::All)
+        .expect("discover");
+    assert_eq!(found.len(), 1);
+    let title = &found[0].title;
+    assert!(title.contains("[redacted]"), "{title}");
+    assert!(
+        !title.contains("sk-ant-")
+            && !title.contains("52;c")
+            && !title.contains('\u{1b}')
+            && !title.contains('\u{9b}'),
+        "{title}"
+    );
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

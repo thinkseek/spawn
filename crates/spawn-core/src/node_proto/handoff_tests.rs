@@ -137,3 +137,15 @@ fn credential_check_covers_data_boundary_and_native_session_id() {
         "unexpected error: {err:?}"
     );
 }
+
+#[test]
+fn rejects_unsupported_handoff_versions() {
+    for version in [0, 2] {
+        let mut h = handoff();
+        h.version = version;
+        assert_eq!(
+            validate_cross_model_handoff(&h, &target()),
+            Err(HandoffRefusal::UnsupportedVersion { version })
+        );
+    }
+}

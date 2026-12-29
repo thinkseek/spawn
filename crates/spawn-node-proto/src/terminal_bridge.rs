@@ -122,6 +122,11 @@ pub fn has_nul(value: &str) -> bool {
     value.as_bytes().contains(&0)
 }
 
+/// Return `true` if `value` contains any control character (C0, DEL, or C1).
+pub(crate) fn has_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
 fn any_opt_nul(fields: &[Option<&str>]) -> bool {
     fields.iter().flatten().any(|s| has_nul(s))
 }
@@ -187,7 +192,8 @@ impl BridgeOscStatus {
                 Some(&self.app),
                 Some(&self.title),
                 Some(&self.msg),
-            ]) && self.progress.is_none_or(|pct| pct <= 100),
+            ]) && !has_control(&self.title)
+                && self.progress.is_none_or(|pct| pct <= 100),
             "invalid osc_status field",
         )
     }
@@ -276,14 +282,16 @@ impl NodeTerminalSummary {
                     self.agent.as_deref(),
                     self.current_activity.as_deref(),
                 ])
+                && !has_control(&self.title)
                 && self
                     .current_activity
                     .as_deref()
-                    .is_none_or(|a| a.chars().count() <= MAX_ACTIVITY_CHARS)
+                    .is_none_or(|a| a.chars().count() <= MAX_ACTIVITY_CHARS && !has_control(a))
                 && self.screen_preview.as_ref().is_none_or(|lines| {
                     lines.len() <= MAX_SCREEN_PREVIEW_LINES
                         && lines.iter().all(|line| {
-                            !has_nul(line) && line.chars().count() <= MAX_SCREEN_PREVIEW_LINE_CHARS
+                            !has_control(line)
+                                && line.chars().count() <= MAX_SCREEN_PREVIEW_LINE_CHARS
                         })
                 })
                 && !self.argv.iter().any(|a| has_nul(a))
@@ -430,6 +438,7 @@ impl RemoteRawSnapshot {
                     self.agent.as_deref(),
                     self.t3_json.as_deref(),
                 ])
+                && !self.title.as_deref().is_some_and(has_control)
                 && self
                     .raw_vt
                     .as_ref()

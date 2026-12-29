@@ -97,3 +97,29 @@ fn owned_self_edge_counts_as_internal_not_unowned() {
     assert_eq!(projected.summary.unowned, 0);
     assert!(projected.edges.is_empty());
 }
+
+#[test]
+fn tarjan_handles_deep_chain_iteratively() {
+    let n = 5_000usize;
+    let mut links: BTreeMap<String, BTreeMap<String, FileEdge>> = BTreeMap::new();
+    for i in 0..n {
+        let next = (i + 1) % n;
+        let edge = FileEdge {
+            from: format!("f{i}.rs"),
+            to: format!("f{next}.rs"),
+            kind: EdgeKind::Use,
+            scope: Scope::Prod,
+            line: 1,
+            via: None,
+            precision: Precision::Item,
+        };
+        links.insert(
+            format!("f{i}"),
+            BTreeMap::from([(format!("f{next}"), edge)]),
+        );
+    }
+    let components = tarjan(&links);
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0].len(), n);
+    assert_eq!(components[0][0], "f0");
+}

@@ -1334,21 +1334,6 @@ impl MemoryWatch {
             .collect();
         state.pending.extend(keys);
     }
-
-    /// The paths watched under `key`. Test helper.
-    pub fn watched(&self, key: &str) -> Vec<String> {
-        self.lock()
-            .watched
-            .iter()
-            .filter(|(owner, _)| owner == key)
-            .map(|(_, path)| path.clone())
-            .collect()
-    }
-
-    /// Whether `key` is still watched at all. Test helper.
-    pub fn watching(&self, key: &str) -> bool {
-        self.lock().watched.iter().any(|(owner, _)| owner == key)
-    }
 }
 
 impl FileWatch for MemoryWatch {

@@ -329,3 +329,89 @@ enter to confirm · esc to close
         assert!(resumed_native);
     }
 }
+
+#[test]
+fn tui_titles_and_screen_previews_strip_controls_osc_and_credentials() {
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{
+        RawPlainSnapshot, TerminalLiveState, TuiSnapshot, extract_screen_preview,
+        sanitize_screen_preview,
+    };
+    let secret = "sk-ant-0123456789abcdef";
+    let preview = extract_screen_preview(&format!(
+        "line \x1b]52;c;Y2xpcGJvYXJk\x07 {secret}\nbad\u{009b}31mctl\u{009b}0m\n"
+    ))
+    .expect("preview");
+    assert_eq!(preview.len(), 2);
+    assert!(!preview[0].contains("52;c") && !preview[0].contains(secret));
+    assert!(preview[0].contains("[redacted]"));
+    assert!(!preview[1].contains('\u{009b}') && preview[1].contains("31mctl"));
+    let sanitized = sanitize_screen_preview(&[
+        format!("{}{}", "x".repeat(110), secret),
+        "\x1b]52;c;AAAA\x07 ok".to_string(),
+    ])
+    .expect("sanitized");
+    assert!(
+        sanitized
+            .iter()
+            .all(|l| !l.contains(secret) && !l.contains('\u{009b}') && !l.contains("52;c"))
+    );
+    let raw_title = format!("\x1b]52;c;Y2xpcA==\x07 {secret}\u{009b}");
+    let snap = TuiSnapshot::from_plain_text(RawPlainSnapshot {
+        address: "t1",
+        cols: 80,
+        rows: 24,
+        live_state: TerminalLiveState::Live { pid: Some(1) },
+        how: "screen",
+        complete: true,
+        why: None,
+        title: Some(&raw_title),
+        raw_text: "hello\n",
+        agent: Some("claude"),
+        agent_status: AgentStatus::Working,
+        rule: Some("r"),
+        blocker_visible: false,
+    });
+    let title = snap.title().expect("title");
+    assert!(title.contains("[redacted]"));
+    assert!(!title.contains(secret) && !title.contains("52;c") && !title.contains('\u{009b}'));
+}
+
+#[test]
+fn tui_snapshot_hash_covers_mutable_decision_fields() {
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{RawPlainSnapshot, TerminalLiveState, TuiSnapshot};
+    let snap = TuiSnapshot::from_plain_text(RawPlainSnapshot {
+        address: "t1",
+        cols: 80,
+        rows: 24,
+        live_state: TerminalLiveState::Live { pid: Some(1) },
+        how: "screen",
+        complete: true,
+        why: None,
+        title: Some("Claude"),
+        raw_text: "hello\n",
+        agent: Some("claude"),
+        agent_status: AgentStatus::Working,
+        rule: Some("trust_prompt"),
+        blocker_visible: true,
+    })
+    .with_t3_json(Some("{\"messages\":[]}".to_string()));
+    let value = serde_json::to_value(&snap).unwrap();
+    assert_eq!(
+        serde_json::from_value::<TuiSnapshot>(value.clone()).unwrap(),
+        snap
+    );
+    let mutations: [fn(&mut serde_json::Value); 5] = [
+        |v| v["rule"] = serde_json::json!("other"),
+        |v| v["blocker_visible"] = serde_json::json!(false),
+        |v| v["title"] = serde_json::json!("tampered"),
+        |v| v["agent_status"] = serde_json::json!("idle"),
+        |v| v["t3_json"] = serde_json::json!("{}"),
+    ];
+    for mutate in mutations {
+        let mut tampered = value.clone();
+        mutate(&mut tampered);
+        assert!(serde_json::from_value::<TuiSnapshot>(tampered).is_err());
+    }
+}

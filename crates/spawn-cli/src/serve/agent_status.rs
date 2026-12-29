@@ -398,7 +398,8 @@ pub(super) fn apply_status(row: &mut Value) {
 const MAX_ACTIVITY_CHARS: usize = 120;
 
 pub(crate) fn sanitize_activity_line(raw: &str) -> Option<String> {
-    let cleaned: String = raw
+    let redacted = spawn_core::redact::redact(raw);
+    let cleaned: String = redacted
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();

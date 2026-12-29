@@ -416,7 +416,7 @@ fn run_ls_command(socket: &SocketArg, all: bool, fmt: OutputFormat) -> Result<i3
         .resolve_raw()
         .and_then(|s| HerdrGlobalClient::discover_in_scope(&s, all, DiscoveryScope::All));
     let bridge = load_gateway_bridge()?;
-    let terminals = match (
+    let mut terminals = match (
         local_res,
         bridge
             .as_ref()
@@ -439,6 +439,9 @@ fn run_ls_command(socket: &SocketArg, all: bool, fmt: OutputFormat) -> Result<i3
         (Err(_), Some(Ok(remote))) => remote,
         (Err(e), _) => return Err(e.to_string()),
     };
+    for terminal in &mut terminals {
+        terminal.title = spawn_core::tui::sanitize_title(&terminal.title);
+    }
     emit_out(
         fmt,
         &crate::serve::agent_list_payload(&terminals),

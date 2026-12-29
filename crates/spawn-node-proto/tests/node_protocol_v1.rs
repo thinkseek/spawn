@@ -1080,6 +1080,24 @@ fn screen_preview_inventory_bounds_and_compat() {
 }
 
 #[test]
+fn inventory_rejects_control_chars_in_title_activity_and_preview() {
+    for field in [
+        r#"{"kind":"inventory","seq":6,"terminals":[{"local":"t6","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"agent_status":"idle","title":"\u001b]52;c;AAAA\u0007"}]}"#,
+        r#"{"kind":"inventory","seq":6,"terminals":[{"local":"t6","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"agent_status":"idle","current_activity":"x\u009b"}]}"#,
+        r#"{"kind":"inventory","seq":6,"terminals":[{"local":"t6","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"agent_status":"idle","screen_preview":["ok\u009b"]}]}"#,
+        r#"{"kind":"inventory","seq":6,"terminals":[{"local":"t6","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"agent_status":"idle","screen_preview":["ok\u001b[31m"]}]}"#,
+    ] {
+        assert!(parse_bridge_frame(field.as_bytes()).is_err(), "{field}");
+    }
+    assert!(
+        parse_bridge_frame(
+            br#"{"kind":"inventory","seq":7,"terminals":[{"local":"t7","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"agent_status":"idle","title":"Claude","current_activity":"Running","screen_preview":["ok"]}]}"#
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn gate_toolchain_beat_wire_contract() {
     use spawn_node_proto::heartbeat::{
         GateToolchainBeat, GateToolchainReason, GateToolchainState, MAX_GATE_TOOLCHAIN_ATTEMPTS,

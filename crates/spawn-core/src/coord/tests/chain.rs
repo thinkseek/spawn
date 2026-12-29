@@ -1810,3 +1810,26 @@ fn protected_list_enforces_path_component_boundaries() {
     assert!(!list.protects("docs/guide.md"));
     assert!(!list.protects("docs/guide.md.bak"));
 }
+
+#[test]
+fn adr013_js_regex_literal_cannot_hide_production_test_env() {
+    for rel in ["web/src/re.ts", "web/src/re.js"] {
+        let src = "const re = /[/*]/; const token = process.env.SPAWN_GATE_TEST_DB; const end = \"*/\";\n";
+        assert_eq!(
+            find_test_env_in_production(&path(rel), src).as_deref(),
+            Some("SPAWN_GATE_TEST_DB"),
+            "path={rel}"
+        );
+    }
+}
+
+#[test]
+fn protected_list_parses_crlf_like_lf() {
+    let lf = ProtectedList::parse(b"web/\n!web/index.html\n# c\nscripts/gate.sh\n").unwrap();
+    let crlf =
+        ProtectedList::parse(b"web/\r\n!web/index.html\r\n# c\r\nscripts/gate.sh\r\n").unwrap();
+    assert_eq!(lf, crlf);
+    assert!(crlf.protects("web/other.html"));
+    assert!(!crlf.protects("web/index.html"));
+    assert!(crlf.protects("scripts/gate.sh"));
+}
