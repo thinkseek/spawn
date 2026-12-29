@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 
-repo=$(git rev-parse --show-toplevel)
+repo=$(git rev-parse --show-toplevel 2>/dev/null || (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P))
 PROG=test-restore-drill
 # shellcheck source=deploy/backup/lib.sh
 . "$repo/deploy/backup/lib.sh"

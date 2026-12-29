@@ -5,7 +5,7 @@ set -euo pipefail
 PROG=hold
 live=${SPAWN_LIVE:-$HOME/.local/share/spawn-rsi}
 missions=$live/missions/spawn.git
-repo=$(git rev-parse --show-toplevel)
+repo=$(git rev-parse --show-toplevel 2>/dev/null || (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P))
 # shellcheck source=deploy/backup/lib.sh
 . "$repo/deploy/backup/lib.sh"
 
