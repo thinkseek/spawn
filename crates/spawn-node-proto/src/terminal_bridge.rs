@@ -305,7 +305,7 @@ impl NodeTerminalSummary {
                 .take(max)
                 .collect()
         };
-        DiscoveredTerminal {
+        let mut discovered = DiscoveredTerminal {
             structured_driver: self.structured_driver,
             driver_kind: self.driver_kind.clone(),
             address: format!("{node_name}/{}", self.local),
@@ -338,7 +338,9 @@ impl NodeTerminalSummary {
             telemetry: self.telemetry.clone(),
             turn: self.turn,
             keep: self.keep,
-        }
+        };
+        discovered.redact_metadata();
+        discovered
     }
 }
 

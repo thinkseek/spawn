@@ -757,6 +757,73 @@ impl DiscoveredTerminal {
             TerminalLiveState::Exited { .. } => None,
         }
     }
+
+    /// Redact embedded credentials and sanitize display text in discovered metadata.
+    pub fn redact_metadata(&mut self) {
+        let clean = crate::redact::redact;
+        let clean_opt = |value: &mut Option<String>| {
+            if let Some(text) = value {
+                *text = clean(text);
+            }
+        };
+        clean_opt(&mut self.driver_kind);
+        self.name = self.name.as_deref().map(sanitize_title);
+        self.cwd = clean(&self.cwd);
+        self.title = sanitize_title(&self.title);
+        self.argv = self.argv.iter().map(|arg| clean(arg)).collect();
+        self.labels = self
+            .labels
+            .iter()
+            .map(|(key, value)| (clean(key), clean(value)))
+            .collect();
+        self.agent = self
+            .agent
+            .as_deref()
+            .map(sanitize_title)
+            .filter(|s| !s.is_empty());
+        self.current_activity = self
+            .current_activity
+            .as_deref()
+            .map(|s| sanitize_title(s).chars().take(120).collect())
+            .filter(|s: &String| !s.is_empty());
+        self.screen_preview = self
+            .screen_preview
+            .as_deref()
+            .and_then(sanitize_screen_preview);
+        match &mut self.origin {
+            TerminalOrigin::SpawnManaged {
+                owner_session,
+                terminal_name,
+                workspace,
+            } => {
+                *owner_session = clean(owner_session);
+                *terminal_name = clean(terminal_name);
+                clean_opt(workspace);
+            }
+            TerminalOrigin::External {} => {}
+        }
+        if let TerminalLiveState::Exited {
+            cause: ExitCause::Lost {
+                reason: Some(reason),
+            },
+        } = &mut self.state
+        {
+            *reason = clean(reason);
+        }
+        if let Some(session) = &mut self.session {
+            session.path = clean(&session.path);
+            clean_opt(&mut session.native_session_id);
+            clean_opt(&mut session.cwd);
+        }
+        if let Some(telemetry) = &mut self.telemetry {
+            clean_opt(&mut telemetry.active_command);
+            if let crate::agent_events::SessionDiscoveryStatus::ReadFailed { reason } =
+                &mut telemetry.discovery_status
+            {
+                *reason = clean(reason);
+            }
+        }
+    }
 }
 
 /// Maximum number of lines kept in [`DiscoveredTerminal::screen_preview`].

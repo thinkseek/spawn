@@ -17,6 +17,10 @@ use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
 use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde_json::Value;
 use spawn_cas::{Digest, scenarios_sha256, tree_sha256_v1};
+use spawn_core::agent_events::{
+    DiscoveryConfidence, SessionAttachment, SessionDiscoveryMethod, SessionDiscoveryStatus,
+    SessionFileFormat, TerminalTelemetrySummary,
+};
 use spawn_core::port::AgentStatus;
 use spawn_core::tui::{TerminalLiveState, TerminalOrigin};
 use spawn_node_proto::cas_sync::{
@@ -1333,4 +1337,67 @@ fn t3_respond_request_and_snapshot_t3_json_contracts() {
     });
     let enc_resp = encode_bridge_frame(&resp).unwrap();
     assert_eq!(parse_bridge_frame(&enc_resp).unwrap(), resp);
+}
+
+#[test]
+fn discovered_terminal_metadata_redacts_embedded_secrets() {
+    let secret = "sk-ant-0123456789abcdef";
+    let url = "https://user:pw-secret@example.com/ws";
+    let mut labels = BTreeMap::new();
+    labels.insert("spawn.carrier".into(), format!("Bearer tok-{secret}"));
+    labels.insert(format!("{secret}.key"), "value".into());
+    let summary = NodeTerminalSummary {
+        structured_driver: false,
+        driver_kind: Some(format!("pty {secret}")),
+        local: "t1".into(),
+        name: Some(format!("name {secret}")),
+        origin: TerminalOrigin::SpawnManaged {
+            owner_session: format!("owner {secret}"),
+            terminal_name: "t1".into(),
+            workspace: Some(format!("ws {url}")),
+        },
+        state: TerminalLiveState::Exited {
+            cause: spawn_core::tui::ExitCause::Lost {
+                reason: Some(format!("lost {secret}")),
+            },
+        },
+        cwd: format!("/home/u/{secret}"),
+        title: format!("title {secret}"),
+        argv: vec!["claude".into(), format!("--api-key={secret}"), url.into()],
+        labels,
+        cols: 80,
+        rows: 24,
+        agent: Some(format!("claude {secret}")),
+        agent_status: AgentStatus::Idle,
+        current_activity: Some(format!("act {secret}")),
+        screen_preview: Some(vec![format!("screen {secret}")]),
+        session: Some(SessionAttachment {
+            path: format!("/tmp/{secret}/session.jsonl"),
+            format: SessionFileFormat::GenericJsonl,
+            method: SessionDiscoveryMethod::ProcessOpenFd,
+            confidence: DiscoveryConfidence::ExactFd,
+            native_session_id: Some(secret.to_string()),
+            cwd: Some(format!("{url} {secret}")),
+        }),
+        telemetry: Some(TerminalTelemetrySummary {
+            process_count: 2,
+            child_count: 1,
+            total_rss_kib: 1024,
+            active_command: Some(format!("curl {url} {secret}")),
+            discovery_status: SessionDiscoveryStatus::ReadFailed {
+                reason: format!("denied {secret}"),
+            },
+            session_bytes: Some(10),
+            session_mtime_ms: Some(20),
+        }),
+        turn: 0,
+        keep: false,
+    };
+    assert!(summary.validate().is_ok());
+    let discovered = summary.to_discovered("n1");
+    let encoded = serde_json::to_string(&discovered).unwrap();
+    assert!(encoded.contains("[redacted]"), "{encoded}");
+    for leaked in [secret, "pw-secret"] {
+        assert!(!encoded.contains(leaked), "leaked {leaked:?}: {encoded}");
+    }
 }

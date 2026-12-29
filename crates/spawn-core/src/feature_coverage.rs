@@ -1,5 +1,6 @@
 //! Pure feature-map coverage, bidirectional indexing, wild-file ("野文件")
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1033,7 +1034,8 @@ impl<'a> CompiledBoundary<'a> {
     /// Return the first explicit [`ExclusionRule`] matching `path`, if any.
     #[must_use]
     pub fn match_exclusion(&self, path: &str) -> Option<&'a ExclusionRule> {
-        let trimmed = path.trim_end_matches('/');
+        let normalized = normalize_match_slashes(path);
+        let trimmed = normalized.as_ref();
         let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
         self.rules
             .iter()
@@ -1043,16 +1045,33 @@ impl<'a> CompiledBoundary<'a> {
     /// Return the first explicit whole-subtree directory [`ExclusionRule`]
     #[must_use]
     pub fn match_directory_exclusion(&self, dir_rel: &str) -> Option<&'a ExclusionRule> {
-        let trimmed = dir_rel.trim_end_matches('/');
+        let normalized = normalize_match_slashes(dir_rel);
         self.rules
             .iter()
-            .find_map(|(rule, pat)| pat.matches_dir(trimmed).then_some(*rule))
+            .find_map(|(rule, pat)| pat.matches_dir(normalized.as_ref()).then_some(*rule))
+    }
+}
+
+/// Normalize leading, trailing, and repeated `/` characters in boundary paths and patterns.
+fn normalize_match_slashes(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim_matches('/');
+    if trimmed.contains("//") {
+        Cow::Owned(
+            trimmed
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    } else {
+        Cow::Borrowed(trimmed)
     }
 }
 
 /// Return the first explicit [`ExclusionRule`] matching `path`, if any.
 pub fn match_exclusion<'a>(policy: &'a BoundaryPolicy, path: &str) -> Option<&'a ExclusionRule> {
-    let trimmed = path.trim_end_matches('/');
+    let normalized = normalize_match_slashes(path);
+    let trimmed = normalized.as_ref();
     policy
         .exclusions
         .iter()
@@ -1094,7 +1113,8 @@ impl<'a> Segments<'a> {
 }
 
 pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
-    let trimmed = pattern.trim_end_matches('/');
+    let pattern_norm = normalize_match_slashes(pattern);
+    let trimmed = pattern_norm.as_ref();
     // Collapse a run of trailing "/**" segments into one before matching:
     // consecutive `**` segments match identically, so testing every stripped
     // prefix recursively reduces to testing the collapsed pattern and its
@@ -1111,7 +1131,8 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
     } else {
         trimmed
     };
-    let candidate_parts = Segments::from_split(path.trim_end_matches('/'));
+    let path_norm = normalize_match_slashes(path);
+    let candidate_parts = Segments::from_split(path_norm.as_ref());
     loop {
         let rule_parts = Segments::from_split(pattern);
         if match_segments(rule_parts.as_slice(), candidate_parts.as_slice()) {
@@ -1154,13 +1175,16 @@ fn wildcard_match<T: PartialEq>(p: &[T], t: &[T], star: &T, qmark: &T) -> bool {
     let mut match_idx: usize = 0;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == *qmark || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == *qmark {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == *star {
             star_idx = Some(pi);
             match_idx = ti;
             pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
         } else if let Some(s) = star_idx {
             pi = s + 1;
             match_idx += 1;
