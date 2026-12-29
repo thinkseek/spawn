@@ -242,6 +242,20 @@ for args in "" "1.0.0-abcdef01" "v0.1-abcdef01" "v0.1.0-xyz" "v0.1.0-45ef9ea" "n
   check "(A) rejects '$args' (rc=$rc)" [ "$rc" -eq 2 ]
 done
 
+# A2. Loopback URL spoofing (userinfo before @, host suffix) is rejected
+for bad in \
+  "http://127.0.0.1:80@evil.example/api/features/truth" \
+  "http://localhost:@evil.example/api/features/truth" \
+  "http://[::1]@evil.example/api/features/truth" \
+  "http://127.0.0.1.evil.example/api/features/truth"; do
+  rc=0
+  bash "$fleet_sh" "$TAG" --dry-run --ssh "$mock_bin/ssh" --truth-url "$bad" >/dev/null 2>&1 || rc=$?
+  check "(A2) rejects spoofed loopback truth-url '$bad' (rc=$rc)" [ "$rc" -eq 2 ]
+done
+rc=0
+bash "$fleet_sh" "$TAG" --dry-run --ssh "$mock_bin/ssh" --home-url "http://localhost:@evil.example/api/home" >/dev/null 2>&1 || rc=$?
+check "(A2) rejects spoofed loopback home-url (rc=$rc)" [ "$rc" -eq 2 ]
+
 # B. --dry-run plan ordering & zero ssh invocations
 dry_root="$scratch/root-dry"; mkdir -p "$dry_root"
 rc=0; bash "$fleet_sh" "$TAG" --dry-run --ssh "$mock_bin/ssh" --artifact-dir "$dry_root/artifacts" >"$scratch/b.all" 2>&1 || rc=$?
@@ -300,6 +314,10 @@ check "(C) events, curls, alignment, truth purity & zero secret leaks" bash -c '
   && ! grep -qE "CANARY_FLEET_DSN_PW|CANARY_FLEET_GCP_TOKEN" "$4" "$5" "$6" "$1" "$7" "$8"
 ' _ "$ev" "$TAG" "$TARGET_FULL" "$scratch/c.out" "$scratch/c.err" "$ssh_log" "$happy/gcp-edge/curl-argv.log" "$happy/orb/events.log"
 
+check "(C) loopback alignment curl uses --noproxy '*' and no token in argv" bash -c '
+  grep -Fq -- "--noproxy *" "$1" && ! grep -q "Authorization" "$1"
+' _ "$happy/gcp-edge/curl-argv.log"
+
 # D. gcp failure aborts fail-closed; orb never contacted
 abort="$scratch/root-abort"; mkdir -p "$abort/gcp-edge/home/.local/share/spawn-rsi/releases/$TAG"
 mk_exec "$abort/gcp-edge/home/.local/share/spawn-rsi/releases/$TAG/spawn" <<<$'#!/usr/bin/env bash\necho forced-fail >&2; exit 1'
@@ -351,5 +369,24 @@ rc=0; run_fleet "$tmpd" "$scratch/h.out" "$scratch/h.err" --skip-backup --home-t
 check "(H) healthy tmpdir disk misreport fails closed" bash -c '
   [ "$1" -ne 0 ] && grep -q "home alignment failed" "$2" && grep -q "disk=tmpdir(low=false)" "$2"
 ' _ "$rc" "$scratch/h.err"
+
+# I. Unsafe serve token fails closed before writing curl auth config
+unsafe="$scratch/root-unsafe"; mkdir -p "$unsafe"; build_gcp "$unsafe"; build_orb_and_arm "$unsafe"
+printf 'SPAWN_SERVE_TOKEN=CANARY_UNSAFE"TOKEN_9f8e\n' >"$unsafe/gcp-edge/home/.local/share/spawn-rsi/spawn.env"
+chmod 0600 "$unsafe/gcp-edge/home/.local/share/spawn-rsi/spawn.env"
+rc=0; run_fleet "$unsafe" "$scratch/i.out" "$scratch/i.err" --skip-backup || rc=$?
+check "(I) unsafe serve token fails closed before curl auth" bash -c '
+  [ "$1" -ne 0 ] && grep -q "unsafe characters" "$2" \
+  && ! grep -q "CANARY_UNSAFE" "$2" "$3" "$4" 2>/dev/null \
+  && ! grep -q "Authorization" "$4" 2>/dev/null
+' _ "$rc" "$scratch/i.err" "$scratch/i.out" "$unsafe/gcp-edge/curl-argv.log"
+
+# J. fleet-sync-node redacts userinfo for any URL scheme
+sn_out=$(bash "$repo/scripts/fleet-sync-node.sh" --check \
+  --spawn-sha "$(printf 'a%.0s' {1..40})" --node-sha "$(printf 'b%.0s' {1..40})" \
+  --artifacts 'ftp://user:s3cret@evil.example/a' 2>&1 || true)
+check "(J) fleet-sync-node redacts non-https URL userinfo" bash -c '
+  [[ "$1" == *"<redacted>@evil.example"* && "$1" != *"s3cret"* && "$1" != *"user:"* ]]
+' _ "$sn_out"
 
 finish_suite "test-fleet-rollout"

@@ -72,6 +72,14 @@ pub(super) fn take(run: &Run) -> Part {
 pub(super) fn write_local(root: &Path, bytes: &[u8]) -> Result<(), String> {
     let path = root.join(LOCAL_MANIFEST);
     let part = root.join(format!("{LOCAL_MANIFEST}.part"));
+    match fs::symlink_metadata(&part) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("{}: refusing non-file part", part.display()));
+        }
+        Ok(_) => fs::remove_file(&part).map_err(|e| format!("{}: {e}", part.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", part.display())),
+    }
     let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed();
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -86,7 +94,10 @@ pub(super) fn write_local(root: &Path, bytes: &[u8]) -> Result<(), String> {
         file.sync_all()
     })();
     drop(file);
-    if let Err(e) = write.and_then(|()| fs::rename(&part, &path)) {
+    if let Err(e) = write
+        .and_then(|()| fs::rename(&part, &path))
+        .and_then(|()| File::open(root)?.sync_all())
+    {
         let _ = fs::remove_file(&part);
         return Err(format!("{}: {e}", path.display()));
     }
@@ -114,7 +125,10 @@ fn walk(dir: &Path) -> Result<Walked, String> {
         names.sort();
         for entry_name in names.into_iter().rev() {
             let inner = path.join(&entry_name);
-            let text = entry_name.to_string_lossy();
+            let Some(text) = entry_name.to_str() else {
+                skipped.push(format!("skipped {} (not UTF-8)", inner.display()));
+                continue;
+            };
             let inner_rel = if relative.is_empty() {
                 text.to_string()
             } else {
@@ -583,6 +597,34 @@ mod tests {
         assert!(write_local(&root, b"new").is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
         assert!(!root.join(LOCAL_MANIFEST).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_dir_write_local_replaces_stale_part_and_skips_non_utf8_names() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let root = std::env::temp_dir().join(format!("spawn-sync-stale-{}", std::process::id()));
+        let dir = root.join("notes");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = root.join(format!("{LOCAL_MANIFEST}.part"));
+        std::fs::write(&part, b"stale").unwrap();
+        write_local(&root, b"fresh").unwrap();
+        assert_eq!(std::fs::read(root.join(LOCAL_MANIFEST)).unwrap(), b"fresh");
+        assert!(!part.exists());
+        std::fs::write(dir.join("ok.md"), b"ok").unwrap();
+        let bad = OsString::from_vec(b"bad\xff.md".to_vec());
+        std::fs::write(dir.join(&bad), b"bad").unwrap();
+        let (files, skipped) = super::walk(&dir).unwrap();
+        assert_eq!(
+            files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec!["ok.md"]
+        );
+        assert!(
+            skipped.iter().any(|s| s.contains("not UTF-8")),
+            "{skipped:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

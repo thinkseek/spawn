@@ -3,15 +3,15 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read as _;
 #[cfg(test)]
 use std::io::Write as _;
-use std::os::unix::fs::MetadataExt as _;
-#[cfg(test)]
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use spawn_core::redact::redact;
@@ -251,8 +251,8 @@ pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
 const GUARDIAN_RETIRED_MS: i64 = 86_400_000;
 
 fn load_host_samples(path: &Path) -> Option<Arc<Vec<WatchdogSample>>> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_FILE_BYTES {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
     }
     let mtime_ns = meta
@@ -271,8 +271,18 @@ fn load_host_samples(path: &Path) -> Option<Arc<Vec<WatchdogSample>>> {
             return Some(Arc::clone(samples));
         }
     }
-    let parsed: Vec<WatchdogSample> = fs::read_to_string(path)
+    let flags = (OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC)
+        .bits()
+        .cast_signed();
+    let mut raw = String::new();
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
         .ok()?
+        .read_to_string(&mut raw)
+        .ok()?;
+    let parsed: Vec<WatchdogSample> = raw
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
@@ -590,7 +600,7 @@ mod tests;
 #[cfg(test)]
 mod audit131_tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     #[test]
     fn ingest_rejects_symlinked_log_and_ignores_preplanted_temp_symlink() {
@@ -601,6 +611,7 @@ mod audit131_tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let victim = dir.join("victim");
         fs::write(&victim, b"keep").unwrap();
         let (at_ms, host) = (1_798_000_000_000_i64, "n252");
