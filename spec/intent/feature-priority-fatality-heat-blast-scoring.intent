@@ -1,0 +1,23 @@
+# Spec 54: Pure capability priority kernel with chain tiers, aging/WSJF ordering, and churn scoring
+# Anchors feature_priority registry SSOT: ChainTier fatality bases, PriorityBand
+# aging and gate priority, WSJF sort keys, GitChurn code-only dedup and hotspots,
+# unproven/friction/effect-probe scoring, and task-to-band resolution.
+
+node feature-priority-fatality-heat-blast-scoring
+  must_hold: ChainTier main core support map to fatality bases 85 60 30 with aliases main_chain core_chain support_chain PriorityBand P0 at >=75 P1 50..74 P2 below 50 gate_job_priority repair 8 P0 6 P1 3 P2 0 queue_rank 0 1 2 aged promotes one tier per 30m capped at P0 safe at i64 extremes and aged_gate_job_priority never preempts repair 8
+  must_hold: wsjf_priority_key orders by aged band rank then inverse score over integer sqrt effort with effort at least 1 GitChurn::from_git_log_output counts each commit once per code file filtering docs lockfiles and non-code via is_code_hotspot and top_hotspots sorts by commits descending then path ascending and truncates to limit
+  must_hold: score_capabilities and compute_priority dedup shared commits by owner share add cross-repo fan-in bonus 4 plus 5 per friction hit capped at 3 unproven penalty 15 or 10 for verified Active probe 0 for live or Parked cap Parked score at 25 weight 55 30 15 sorted score heat id and task_priority_band takes the best band from objective feature or brief cap-* mention
+  must_not: Accept unknown tier strings as main let an aged P2 preempt red-main repair 8 overflow aging at i64 extremes divide by zero effort or invert band or gate priority ranks
+  must_not: Count duplicate paths per commit include docs or lockfiles in churn or hotspots lose descending-commit ascending-path order or limit or double-count shared commits across capabilities
+  must_not: Skip unproven friction or Active effect-gap penalties score Parked probes above P2 or 25 ignore cross-repo wire boosts or fan-in or derive task bands from only one of objective and brief
+  positive p_priority_registry_unit oracle=test:priority_uses_registry_chain_tier_and_deduplicates_shared_code_commits: Unit test pins registry chain tier shared commit dedup unproven penalty friction and P0 band
+  positive p_priority_xrepo_unit oracle=test:cross_repo_wire_protocol_files_boost_blast_and_gate_priority: Unit test pins cross-repo wire protocol blast boost and gate priority ordering
+  positive p_priority_gitlog_unit oracle=test:git_log_parser_filters_docs_and_task_band_matches_objective_or_brief: Unit test pins git log parsing doc filtering and objective or brief task band matching
+  positive p_priority_aging_unit oracle=test:a3_aging_and_wsjf_boundaries_prevent_starvation_without_preempting_repair: Unit test pins exact 30m aging steps WSJF ordering extremes and repair priority 8 dominance
+  positive p_priority_effect_unit oracle=test:effect_probe_boosts_verified_not_live_and_parks_consumerless_assets: Unit test pins verified Active effect-gap boost live penalty zero and Parked cap
+  positive p_priority_behavior oracle=test:feature_priority_engine_behavior_oracle: Behavior oracle pins tier parsing band boundaries aging WSJF churn hotspots scoring caps and task bands
+  positive p_priority_source oracle=test:feature_priority_source_contract: Source contract pins tier bases band logic WSJF code hotspot filters cross-repo surface penalties formula sort and rollups
+  positive p_behavioral_oracle oracle=test:phase18_intent_spec_net_contract_oracle: Behavior contract keeps feature priority fatality heat blast scoring and aging invariants
+  counterexample c_priority_band_bypass oracle=test:feature_priority_refusal_contract: Unknown tiers aged P2 preempting repair extreme aging overflow zero effort or inverted ranks must never pass
+  counterexample c_priority_churn_bypass oracle=test:feature_priority_refusal_contract: Duplicate commits doc or lockfile churn unordered hotspots or double-counted shared commits must never pass
+  counterexample c_priority_scoring_bypass oracle=test:feature_priority_refusal_contract: Skipped unproven friction or effect-gap penalties over-band Parked probes or single-source task bands must never pass

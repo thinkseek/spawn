@@ -5737,7 +5737,11 @@
         "crates/spawn-cli/tests/intent_spec_net_phase17.rs",
         "spec/intent/model-family-and-probe-segment-fail-closed-matching.intent",
         "spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent",
-        "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent"
+        "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent",
+        "crates/spawn-cli/tests/intent_spec_net_phase18.rs",
+        "spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent",
+        "spec/intent/feature-priority-fatality-heat-blast-scoring.intent",
+        "spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent"
       ],
       "relations": [
         {

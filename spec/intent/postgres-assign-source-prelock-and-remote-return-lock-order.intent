@@ -1,0 +1,26 @@
+# Spec 55: Postgres contracted-assign source prelock, automation TOPO hoist, remote-return L3 order, and guard bypass closure
+# Anchors PR #1249 (Audit 153 P1-1/P1-2/P1-3/P2-5): coord_assign prelocks
+# L0 -> TOPO -> L2(mission) -> L2(source) and rejects mismatched contract sources,
+# automations hoist shared TOPO 1399957405 after L0, remote_return_commit reports
+# L3 session_control before APPEND L3 agent, and lock_order_guard audits cross-function
+# direct locks, schema-qualified calls, and single-literal advisory lock keys.
+
+node postgres-assign-source-prelock-and-remote-return-lock-order
+  must_hold: coord_assign assign_and_contract takes L0 shared TOPO shared 1399957405 and L2 mission 1399957402 then L2 source locks ordered by lock_key before assign rejects a contract whose source is not among locked mission or resident sources before spawn_task_contract and rolls back to zero tasks
+  must_hold: automations LOCK_AUTO_TX runs spawn_lock_migrate_shared and TOPO shared 1399957405 before any L2 mission lock in in_automation_tx admit_automation_run and stop_automation_guardrail where stop takes L1 1399957337 before L0 TOPO and L2
+  must_hold: remote_jobs remote_return_commit reserves via spawn_task_remote_return_held then reports through spawn_task_reported_remote L3 session_control before event_log APPEND L3 agent and spawn_task_remote_return_settled preserving unheld lease and fence outcomes
+  must_hold: lock_order_guard cross-function audit checks every BodyEvent::Lock before record_held detects schema-qualified calls requires a single numeric literal advisory lock key and the Audit 153 tests pin contracted assign source prelock the Rust tx lock order and guard bypass regressions
+  must_not: Assign or contract without the L2 source prelock accept a contract source outside the locked mission or resident sources after assignment or invert L3 to L2
+  must_not: Run an automation transaction with only L0 take L2 before TOPO shared or let stop_automation_guardrail skip L1 before L0 TOPO L2
+  must_not: Append the remote return event before spawn_task_reported_remote skip remote return settlement or drop reserved lease and fence outcomes
+  must_not: Skip checking direct locks after callee locks ignore schema-qualified callee calls accept expression advisory lock arguments or drop the lock-order regression tests
+  positive p_assign_source_unit oracle=test:contracted_assign_prelocks_source_and_works_for_supervisor: Postgres test pins lock key parity mismatched source rollback and supervisor contracted assignment
+  positive p_rust_tx_lock_unit oracle=test:rust_multi_statement_tx_lock_orders_match_sql_hierarchy: Unit test pins automation TOPO hoist coord_assign L2 source prelock order and remote_return L3 ordering
+  positive p_guard_bypass_unit oracle=test:mutation_closes_cross_fn_direct_lock_schema_call_and_expr_arg_bypasses: Guard mutation test pins direct lock after callee schema-qualified call and expression lock arg refusal
+  positive p_lock_behavior oracle=test:postgres_lock_order_behavior_oracle: Behavior oracle pins source ordering markers in coord_assign automations remote_jobs and lock_order_guard
+  positive p_lock_source oracle=test:postgres_assign_and_remote_return_lock_order_source_contract: Source contract pins lock SQL helpers lock sites error text and guard hardening anchors
+  positive p_behavioral_oracle oracle=test:phase18_intent_spec_net_contract_oracle: Behavior contract keeps postgres assign source prelock automation TOPO hoist and remote return L3 order
+  counterexample c_assign_prelock_bypass oracle=test:postgres_assign_and_return_lock_order_refusal_contract: Missing L2 source prelock mismatched contract source acceptance or L3 to L2 inversion must never pass
+  counterexample c_automation_topo_bypass oracle=test:postgres_assign_and_return_lock_order_refusal_contract: L0-only automation transactions or L2 before TOPO shared or missing stop L1 must never pass
+  counterexample c_remote_return_order_bypass oracle=test:postgres_assign_and_return_lock_order_refusal_contract: APPEND before spawn_task_reported_remote skipped settlement or dropped lease outcomes must never pass
+  counterexample c_guard_bypass oracle=test:postgres_assign_and_return_lock_order_refusal_contract: Skipped direct locks schema-qualified call bypasses expression lock keys or dropped regressions must never pass

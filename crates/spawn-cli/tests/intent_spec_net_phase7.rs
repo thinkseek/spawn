@@ -2,7 +2,7 @@
 //! web-security-and-pty-bounds, cli-credential-and-verify-isolation, and
 //! core-toml-producer-model-glob-and-lock-order.
 //!
-//! Verifies all 52 workspace `.intent` specifications through the real
+//! Verifies all 55 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -25,7 +25,7 @@ struct SpecSource {
 }
 
 #[rustfmt::skip]
-const ALL_SPECS: [(&str, &str); 52] = [
+const ALL_SPECS: [(&str, &str); 55] = [
     ("spec/intent/delivery-conservation.intent", include_str!("../../../spec/intent/delivery-conservation.intent")),
     ("spec/intent/task-lifecycle.intent", include_str!("../../../spec/intent/task-lifecycle.intent")),
     ("spec/intent/quota-routing.intent", include_str!("../../../spec/intent/quota-routing.intent")),
@@ -77,6 +77,9 @@ const ALL_SPECS: [(&str, &str); 52] = [
     ("spec/intent/model-family-and-probe-segment-fail-closed-matching.intent", include_str!("../../../spec/intent/model-family-and-probe-segment-fail-closed-matching.intent")),
     ("spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent", include_str!("../../../spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent")),
     ("spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent", include_str!("../../../spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent")),
+    ("spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent", include_str!("../../../spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent")),
+    ("spec/intent/feature-priority-fatality-heat-blast-scoring.intent", include_str!("../../../spec/intent/feature-priority-fatality-heat-blast-scoring.intent")),
+    ("spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent", include_str!("../../../spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent")),
 ];
 
 const NEW_SPECS: [SpecSource; 3] = [
@@ -677,7 +680,7 @@ fn phase7_all_22_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 52);
+    assert_eq!(ALL_SPECS.len(), 55);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

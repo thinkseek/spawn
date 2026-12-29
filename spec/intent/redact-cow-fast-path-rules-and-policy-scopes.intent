@@ -1,0 +1,23 @@
+# Spec 53: Single-pass Cow credential redaction rules, policy scopes, and linear flag scanning
+# Anchors PR #1240 and PR #1248 (Audit 165): spawn-core redact runs eight ordered
+# matcher passes through run_cow with zero-allocation Cow Borrowed fast paths for
+# unchanged text, Log/Record policy scopes, traced spans, in-place event and JSON
+# redaction, and linear monotonic-cursor flag scanning.
+
+node redact-cow-fast-path-rules-and-policy-scopes
+  must_hold: run_cow applies private_keys prefixed_keys bearer headers userinfo json_keys flags and assignments in order via apply so unchanged text stays Cow Borrowed without allocation redact_in_place mutates only on match and redact_strings keeps the clean-key fast path
+  must_hold: Rules cover private key blocks stray key rows prefixed github ghp gho ghu ghs ghr sk AKIA and elided sk keys bearer tokens credential headers authorization cookie token key secret password url userinfo JSON secret keys credential flags -u --user --password sshpass -p mysql -p and secret assignments with case-insensitive names and redact_traced reports rule slugs and matched spans
+  must_hold: Log policy redacts 60-char mixed-case stray rows while Record policy spares pure-alphabetic identifiers keeping rows with digits or base64 punctuation redact_event scrubs free-text fields and clears summary_whole on change and flags scans with a monotonic line cursor so long lines with many dashes stay linear
+  must_not: Allocate or rewrite clean text through any redaction pass drop zero-allocation Borrowed fast paths or mutate event or JSON values when nothing matched
+  must_not: Miss credentials in private keys prefixed keys bearer tokens headers userinfo JSON keys flags or assignments redact pure-alphabetic Record identifiers or report wrong traced rule slugs or spans
+  must_not: Reintroduce quadratic per-dash line scans or let redact_event leave a redacted ToolStarted summary marked summary_whole
+  positive p_redact_cow_unit oracle=test:clean_text_passes_through_unallocated_and_unchanged: Unit test pins every pass returning Borrowed for clean text and in-place redaction leaving pointers unchanged
+  positive p_redact_case_unit oracle=test:case_insensitive_header_flag_and_assignment_redaction: Unit test pins case-insensitive headers sshpass and mysql flags JSON password keys and token assignments
+  positive p_redact_json_unit oracle=test:json_object_key_redaction_keeps_collision_suffixes: Unit test pins clean JSON fast path and redacted key collision suffixes
+  positive p_redact_flags_unit oracle=test:flags_linear_on_long_lines_with_many_dashes_and_across_lines: Unit test pins linear flags scanning on long lines and multi-line flag redaction
+  positive p_redact_behavior oracle=test:redact_engine_cow_policies_and_traces_behavior: Behavior oracle pins all rule families Log versus Record policy trace slugs JSON keys and event redaction
+  positive p_redact_source oracle=test:redact_engine_source_contract: Source contract pins run_cow pass order apply Borrowed rewrite flags cursor policy and event redaction anchors
+  positive p_behavioral_oracle oracle=test:phase18_intent_spec_net_contract_oracle: Behavior contract keeps single-pass Cow redaction rules policy scopes and linear flags
+  counterexample c_redact_cow_bypass oracle=test:redact_engine_refusal_contract: Allocating clean passes missing Borrowed fast paths or in-place mutation of clean text must never pass
+  counterexample c_redact_rule_bypass oracle=test:redact_engine_refusal_contract: Missed credential families Record policy over-redaction or wrong traced rule slugs must never pass
+  counterexample c_redact_flags_quadratic oracle=test:redact_engine_refusal_contract: Quadratic per-dash line scans stale summary_whole flags or missing multi-line cursor anchors must never pass
