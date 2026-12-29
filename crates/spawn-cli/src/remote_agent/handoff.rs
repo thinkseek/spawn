@@ -59,9 +59,16 @@ pub(super) fn select_recoverable_checkpoint(
     };
     let cas =
         Store::open(cas_root).map_err(|e| format!("open CAS root {}: {e}", cas_root.display()))?;
+    select_checkpoint_from_cas(rows, &cas, old_job_id).map(Some)
+}
+
+pub(super) fn select_checkpoint_from_cas(
+    rows: Vec<RemoteCheckpointRow>,
+    cas: &Store,
+    old_job_id: &str,
+) -> Result<SelectedCheckpoint, String> {
     let candidates: Vec<_> = rows.iter().map(row_to_candidate).collect();
-    let (chosen, fallback_used, skipped_damaged) = match select_valid_checkpoint(&cas, &candidates)
-    {
+    let (chosen, fallback_used, skipped_damaged) = match select_valid_checkpoint(cas, &candidates) {
         CheckpointSelection::LatestValid { candidate, .. } => (candidate, false, Vec::new()),
         CheckpointSelection::FallbackToPreviousValid {
             chosen,
@@ -77,16 +84,13 @@ pub(super) fn select_recoverable_checkpoint(
     };
     let row = rows
         .into_iter()
-        .find(|r| {
-            r.snapshot_digest == chosen.snapshot_digest
-                && u64::try_from(r.turn_seq).ok() == chosen.turn_seq
-        })
+        .find(|r| row_to_candidate(r) == chosen)
         .ok_or("selected checkpoint vanished from candidate list")?;
-    Ok(Some(SelectedCheckpoint {
+    Ok(SelectedCheckpoint {
         row,
         fallback_used,
         skipped_damaged,
-    }))
+    })
 }
 
 fn handoff_goal(inputs: &Value, summary: Option<&str>) -> String {

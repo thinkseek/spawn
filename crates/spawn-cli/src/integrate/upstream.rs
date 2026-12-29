@@ -560,6 +560,7 @@ fn sync_bare_pruned(
         let local = git_in(source, &["rev-parse", "--verify", "--quiet", &head])?;
         let old_upstream = git_in(source, &["rev-parse", "--verify", "--quiet", &uref]).ok();
         let spec = format!("+{head}:{rref}");
+        reject_local_network_config(source)?;
         git_in(source, &["fetch", "--prune", "origin", &spec])?;
         let remote_oid = git_in(source, &["rev-parse", "--verify", "--quiet", &rref])?;
         let replacement = match cfg.keep_in_pruned_tree.as_deref() {
@@ -707,6 +708,7 @@ fn sync_bare_from_target(
         if ref_prefix == "refs/remotes/graft" {
             git_in_with_bearer(source, &["fetch", "--quiet", remote, &spec], token)?;
         } else {
+            reject_local_network_config(source)?;
             git_in(source, &["fetch", "--prune", remote, &spec])?;
         }
         let remote_oid = git_in(source, &["rev-parse", "--verify", "--quiet", &rref])?;
@@ -1010,6 +1012,7 @@ fn open_pr(
     } else {
         mpath.as_ref()
     };
+    reject_local_network_config(push_dir)?;
     git_in(
         push_dir,
         &["push", "--no-verify", "--quiet", "--", remote_url, &spec],
@@ -1162,26 +1165,7 @@ fn load_graft_token() -> Result<Option<Zeroizing<String>>, String> {
 }
 
 fn reject_local_network_config(dir: &str) -> Result<(), String> {
-    let out = crate::sources::controller_git()
-        .arg("--git-dir")
-        .arg(dir)
-        .args([
-            "config",
-            "--local",
-            "--get-regexp",
-            r"^(url|http|include)\.",
-        ])
-        .output()
-        .map_err(|e| format!("read local config: {e}"))?;
-    let why = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-    match out.status.code() {
-        Some(1) => Ok(()),
-        Some(0) => Err(format!(
-            "refusing network git with redirecting local config: {}",
-            why(&out.stdout)
-        )),
-        _ => Err(format!("cannot verify local config: {}", why(&out.stderr))),
-    }
+    crate::sources::reject_local_network_config(dir)
 }
 
 fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<String, String> {

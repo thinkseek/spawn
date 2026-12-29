@@ -2139,10 +2139,47 @@ fn host_directory(source: &str) -> bool {
     !source.contains("://") && path.is_absolute() && (path.is_dir() || !path.exists())
 }
 
-pub(crate) fn reject_local_push_hooks(source: &str) -> Result<(), String> {
-    if source.contains("://") || !Path::new(source).is_absolute() {
-        return Ok(());
+fn local_push_target(source: &str) -> Result<Option<&str>, String> {
+    if source
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        let rest = &source[7..];
+        let path = rest
+            .strip_prefix("localhost")
+            .filter(|p| p.starts_with('/'))
+            .unwrap_or(rest);
+        if Path::new(path).is_absolute() {
+            return Ok(Some(path));
+        }
+        return Err(format!(
+            "refusing push into {source}: unsupported file:// push target"
+        ));
     }
+    Ok((!source.contains("://") && Path::new(source).is_absolute()).then_some(source))
+}
+
+pub(crate) fn reject_local_network_config(dir: &str) -> Result<(), String> {
+    let out = controller_git()
+        .args(["-C", dir, "config", "--includes"])
+        .args(["--get-regexp", r"^(url|http|include|includeif)\."])
+        .output()
+        .map_err(|e| format!("read local config: {e}"))?;
+    let why = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    match out.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => Err(format!(
+            "refusing network git with redirecting local config: {}",
+            why(&out.stdout)
+        )),
+        _ => Err(format!("cannot verify local config: {}", why(&out.stderr))),
+    }
+}
+
+pub(crate) fn reject_local_push_hooks(source: &str) -> Result<(), String> {
+    let Some(target) = local_push_target(source)? else {
+        return Ok(());
+    };
     let run = |args: &[&str]| -> Result<std::process::Output, String> {
         controller_git()
             .args(args)
@@ -2150,17 +2187,29 @@ pub(crate) fn reject_local_push_hooks(source: &str) -> Result<(), String> {
             .map_err(|e| format!("check push target {source}: {e}"))
     };
     let why = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let cfg = run(&["-C", source, "config", "--local", "--get", "core.hooksPath"])?;
-    match cfg.status.code() {
-        Some(0) => {
-            return Err(format!(
-                "refusing push into {source}: local core.hooksPath set"
-            ));
+    let check_cfg = |extra: &[&str], bad: fn(&str) -> bool, msg: &str| -> Result<(), String> {
+        let mut args = vec!["-C", target, "config", "--includes"];
+        args.extend_from_slice(extra);
+        let out = run(&args)?;
+        match out.status.code() {
+            Some(0) if String::from_utf8_lossy(&out.stdout).lines().any(bad) => {
+                Err(format!("refusing push into {source}: {msg}"))
+            }
+            Some(0 | 1) => Ok(()),
+            _ => Err(format!("cannot verify push target {source}: {}", why(&out))),
         }
-        Some(1) => {}
-        _ => return Err(format!("cannot verify push target {source}: {}", why(&cfg))),
-    }
-    let git_dir = run(&["-C", source, "rev-parse", "--git-common-dir"])?;
+    };
+    check_cfg(
+        &["--show-scope", "--get-all", "core.hooksPath"],
+        |l| !l.starts_with("command\t"),
+        "local core.hooksPath set",
+    )?;
+    check_cfg(
+        &["--get-all", "receive.denyCurrentBranch"],
+        |l| l.trim().eq_ignore_ascii_case("updateinstead"),
+        "receive.denyCurrentBranch=updateInstead",
+    )?;
+    let git_dir = run(&["-C", target, "rev-parse", "--git-common-dir"])?;
     if !git_dir.status.success() {
         return Err(format!(
             "cannot verify push target {source}: {}",
@@ -2168,7 +2217,7 @@ pub(crate) fn reject_local_push_hooks(source: &str) -> Result<(), String> {
         ));
     }
     let common = String::from_utf8_lossy(&git_dir.stdout);
-    let hooks = Path::new(source).join(common.trim()).join("hooks");
+    let hooks = Path::new(target).join(common.trim()).join("hooks");
     let entries = match std::fs::read_dir(&hooks) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

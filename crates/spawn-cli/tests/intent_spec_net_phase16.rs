@@ -841,11 +841,13 @@ fn assert_controller_git_source(root: &Path) {
     let src = read_normalized(root, rel);
     assert_contains_all(&src, rel, &[
         r#"let mut command = spawn_host::git_command(program); command .args([ "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.askPass=", "-c", "core.sshCommand=ssh", "-c", "credential.helper=", ]) .env("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS) .env("GIT_PROTOCOL_FROM_USER", "0") .env("GIT_CONFIG_GLOBAL", "/dev/null") .env("GIT_CONFIG_NOSYSTEM", "1") .env("GIT_TERMINAL_PROMPT", "0") .env_remove("GIT_ASKPASS") .env_remove("SSH_ASKPASS") .env_remove("GIT_CONFIG_COUNT") .env_remove("GIT_CONFIG_PARAMETERS") .env_remove("GIT_DIR") .env_remove("GIT_WORK_TREE") .env_remove("GIT_INDEX_FILE") .stdin(Stdio::null());"#,
-        r#"pub(crate) fn reject_local_push_hooks(source: &str) -> Result<(), String> { if source.contains("://") || !Path::new(source).is_absolute() { return Ok(()); }"#,
-        r#"let cfg = run(&["-C", source, "config", "--local", "--get", "core.hooksPath"])?;"#,
-        r#"Some(0) => { return Err(format!( "refusing push into {source}: local core.hooksPath set" )); }"#,
-        r#"let git_dir = run(&["-C", source, "rev-parse", "--git-common-dir"])?;"#,
-        r#"let hooks = Path::new(source).join(common.trim()).join("hooks");"#,
+        r#"pub(crate) fn reject_local_network_config(dir: &str) -> Result<(), String> { let out = controller_git() .args(["-C", dir, "config", "--includes"]) .args(["--get-regexp", r"^(url|http|include|includeif)\."])"#,
+        r#"Some(0) => Err(format!( "refusing network git with redirecting local config: {}", why(&out.stdout) )), _ => Err(format!("cannot verify local config: {}", why(&out.stderr))),"#,
+        r"pub(crate) fn reject_local_push_hooks(source: &str) -> Result<(), String> { let Some(target) = local_push_target(source)? else { return Ok(()); };",
+        r#"&["--show-scope", "--get-all", "core.hooksPath"], |l| !l.starts_with("command\t"), "local core.hooksPath set","#,
+        r#"&["--get-all", "receive.denyCurrentBranch"], |l| l.trim().eq_ignore_ascii_case("updateinstead"), "receive.denyCurrentBranch=updateInstead","#,
+        r#"let git_dir = run(&["-C", target, "rev-parse", "--git-common-dir"])?;"#,
+        r#"let hooks = Path::new(target).join(common.trim()).join("hooks");"#,
         r#"if name.to_string_lossy().ends_with(".sample") { continue; }"#,
         r#"if meta.is_file() && meta.permissions().mode() & 0o111 != 0 { return Err(format!( "refusing to push into {source}: executable hook {}", name.to_string_lossy() )); }"#,
     ]);
@@ -857,13 +859,12 @@ fn assert_controller_git_source(root: &Path) {
     let rel = "crates/spawn-cli/src/missions.rs";
     let missions = read_normalized(root, rel);
     assert_contains_all(&missions, rel, &[
-        r#"crate::sources::reject_local_push_hooks(source)?; if in_repo { let refspec = format!("{commit}:{reference}"); let pushed = crate::sources::controller_git() .args([ "-c", "core.hooksPath=/dev/null", "-C", repo, "push", "--quiet", "--", source, &refspec, ])"#,
+        r#"crate::sources::reject_local_push_hooks(source)?; if in_repo { crate::sources::reject_local_network_config(repo)?; let refspec = format!("{commit}:{reference}"); let pushed = crate::sources::controller_git() .args([ "-c", "core.hooksPath=/dev/null", "-C", repo, "push", "--quiet", "--", source, &refspec, ])"#,
     ]);
     let rel = "crates/spawn-cli/src/integrate/upstream.rs";
     let upstream = read_normalized(root, rel);
     assert_contains_all(&upstream, rel, &[
-        r#"fn reject_local_network_config(dir: &str) -> Result<(), String> { let out = crate::sources::controller_git() .arg("--git-dir") .arg(dir) .args([ "config", "--local", "--get-regexp", r"^(url|http|include)\.", ])"#,
-        r#"Some(0) => Err(format!( "refusing network git with redirecting local config: {}", why(&out.stdout) )), _ => Err(format!("cannot verify local config: {}", why(&out.stderr))),"#,
+        r"fn reject_local_network_config(dir: &str) -> Result<(), String> { crate::sources::reject_local_network_config(dir) }",
         r"fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<String, String> { reject_local_network_config(dir)?; let mut cmd = crate::sources::controller_git();",
         r#"if is_loopback { cmd.args(["-c", "http.proxy="]) .env("GIT_ALLOW_PROTOCOL", "file:https:ssh:http") .env_remove("http_proxy")"#,
         r#""push", "--no-verify", "--quiet", "--", remote_url, &spec"#,
@@ -914,10 +915,10 @@ fn controller_git_and_upstream_refusal_contract() {
     assert!(src.contains(r#"env_remove("GIT_ASKPASS")"#));
     assert!(src.contains(r#"env_remove("SSH_ASKPASS")"#));
     let upstream = read_normalized(&root, "crates/spawn-cli/src/integrate/upstream.rs");
-    assert!(upstream.contains(r"refusing network git with redirecting local config"));
+    assert!(src.contains(r"refusing network git with redirecting local config"));
     assert!(upstream.contains(r"reject_local_network_config(dir)?;"));
     let hook_guard = read_normalized(&root, "crates/spawn-cli/src/sources.rs");
-    assert!(hook_guard.contains(r"refusing push into {source}: local core.hooksPath set"));
+    assert!(hook_guard.contains(r"local core.hooksPath set"));
     assert!(hook_guard.contains(r"refusing to push into {source}: executable hook"));
 }
 // ===========================================================================
