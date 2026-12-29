@@ -2,7 +2,7 @@
 //! serve-upgrade-ipc-and-raw-session-lock, intent-signed-reviewer-and-env-hygiene,
 //! and automations-cancel-spend-and-sending-lease.
 //!
-//! Verifies all 31 workspace `.intent` specifications through the real
+//! Verifies all 34 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALL_SPECS: [&str; 31] = [
+const ALL_SPECS: [&str; 34] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -49,6 +49,9 @@ const ALL_SPECS: [&str; 31] = [
     "spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent",
     "spec/intent/intent-signed-reviewer-and-env-hygiene.intent",
     "spec/intent/automations-cancel-spend-and-sending-lease.intent",
+    "spec/intent/postgres-pgpass-lock-order-and-retry.intent",
+    "spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent",
+    "spec/intent/deploy-heredoc-git-config-and-push-hardening.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -393,7 +396,7 @@ fn phase10_all_31_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 31);
+    assert_eq!(ALL_SPECS.len(), 34);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
@@ -725,7 +728,10 @@ fn assert_env_hygiene_and_redaction(root: &Path) {
     assert_contains(
         &read_normalized(root, rel),
         rel,
-        &["for line in text.split(['\\n', '\\r', '\\u{2028}', '\\u{2029}', '\\u{0085}']) {"],
+        &[
+            "for line in text.split(['\\n', '\\r', '\\u{2028}', '\\u{2029}', '\\u{0085}']) {",
+            "fn validate_rule(line: &str, rule: &str) -> Result<(), String> {",
+        ],
     );
     let rel = "crates/spawn-core/src/redact.rs";
     let redact = read_normalized(root, rel);
@@ -1000,7 +1006,10 @@ fn env_hygiene_remote_redaction_and_crlf_refusal_contract() {
     assert_absent(
         &read_normalized(&root, rel),
         rel,
-        &["for line in text.split('\\n') {"],
+        &[
+            "for line in text.split('\\n') {",
+            "for line in text.lines() {",
+        ],
     );
     let rel = "crates/spawn-core/src/redact.rs";
     let redact = read_normalized(&root, rel);

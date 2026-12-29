@@ -2,7 +2,7 @@
 //! bridge-cursor-and-scoped-memory, host-cas-merkle-depth-and-gc-isolation,
 //! and cli-mission-push-and-scratch-fencing.
 //!
-//! Verifies all 31 workspace `.intent` specifications through the real
+//! Verifies all 34 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 31] = [
+const ALL_SPECS: [(&str, &str); 34] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -150,6 +150,18 @@ const ALL_SPECS: [(&str, &str); 31] = [
     (
         "spec/intent/automations-cancel-spend-and-sending-lease.intent",
         include_str!("../../../spec/intent/automations-cancel-spend-and-sending-lease.intent"),
+    ),
+    (
+        "spec/intent/postgres-pgpass-lock-order-and-retry.intent",
+        include_str!("../../../spec/intent/postgres-pgpass-lock-order-and-retry.intent"),
+    ),
+    (
+        "spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent",
+        include_str!("../../../spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent"),
+    ),
+    (
+        "spec/intent/deploy-heredoc-git-config-and-push-hardening.intent",
+        include_str!("../../../spec/intent/deploy-heredoc-git-config-and-push-hardening.intent"),
     ),
 ];
 
@@ -509,7 +521,7 @@ fn phase6_all_19_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 31);
+    assert_eq!(ALL_SPECS.len(), 34);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

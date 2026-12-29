@@ -1,0 +1,24 @@
+# Spec 32: Postgres pgpass single-fd loading, admission lock-order audit, and concurrency retry/prepared cache
+# Anchors PR #1213 (Audit 104): single-descriptor O_NOFOLLOW O_NONBLOCK O_CLOEXEC .pgpass
+# loading with exact 0400 or 0600 modes and a 64 KiB cap, admission.sql lock_order_guard
+# auditing every mutating admission function for unconditional shared L0 before DML, and
+# raw-path retry_concurrency plus the bounded prepared-statement cache across store modules.
+
+node postgres-pgpass-lock-order-and-retry
+  must_hold: spawn-postgres open_passfile loads .pgpass through one descriptor with O_NOFOLLOW O_NONBLOCK O_CLOEXEC, lookup accepts only regular files with exact 0400 or 0600 modes and caps reads at PASSFILE_MAX_BYTES 64 KiB, and refused paths are reported once
+  must_hold: admission.sql lock_order_guard defines ADMISSION_MUTATING_FUNCTIONS for every mutating budget dispatch and fence function, check_admission_mutators requires unconditional transaction-scoped shared L0 spawn_lock_migrate_shared before any DML or inner lock, and extract_admission_schema skips exactly one migration-time grant DO block
+  must_hold: Autocommit queries and writes use retry_concurrency bounded by READ_RETRIES and in_ro_tx retries repeatable-read snapshots on deadlock or serialization errors, query_one_raw preserves raw SQLSTATE mapping, and Statements caches prepared statements up to Statements::BOUND removing stale plans across store modules
+  must_not: Follow symlinked or non-regular .pgpass files, block on FIFOs, accept group or world modes other than 0400 or 0600, read more than 64 KiB, or re-open the path after metadata
+  must_not: Omit shared L0 before DML, take L0 conditionally or after DML or inner locks, skip a mutating admission function in the audit, or accept more than one migration grant DO block
+  must_not: Execute autocommit reads or writes or read-only snapshot transactions without concurrency retry, flatten raw SQLSTATE before classification in raw readers, or bypass or leak stale entries in the prepared-statement cache
+  positive p_pgpass_single_fd oracle=test:passfile_rejects_symlink_fifo_loose_mode_and_oversize_and_accepts_0400_0600: Unit test pins .pgpass symlink FIFO loose-mode and oversize refusal with 0400 and 0600 acceptance
+  positive p_pgpass_source oracle=test:postgres_pgpass_credential_loading_contract: Source contract pins open_passfile flags metadata mode check and bounded read
+  positive p_admission_lock_order oracle=test:admission_sql_audits_mutating_functions_lock_order_and_grant_block: Lock-order guard audits admission.sql mutating functions and its grant block
+  positive p_admission_source oracle=test:postgres_admission_lock_order_contract: Source contract pins mutating admission list unconditional L0 and DML ordering checks
+  positive p_retry_cache oracle=test:postgres_retry_and_prepared_cache_contract: Source contract pins retry_concurrency in_ro_tx query_one_raw and prepared statement cache bounds
+  positive p_unit_retry oracle=test:read_retry_policy_is_bounded_to_the_configured_retries: Unit test pins bounded read retry policy
+  positive p_unit_cache oracle=test:a_session_prepares_each_statement_once: Unit test pins prepared statement reuse and stale-plan eviction
+  positive p_behavioral_oracle oracle=test:phase11_intent_spec_net_contract_oracle: Source and behavior contracts keep pgpass single-fd loading admission lock order and concurrency retry with prepared cache
+  counterexample c_pgpass_unsafe_read oracle=test:postgres_pgpass_lock_and_retry_refusal_contract: Symlink FIFO loose mode oversize or metadata-then-read passfile lookup must never pass
+  counterexample c_admission_lock_inversion oracle=test:postgres_pgpass_lock_and_retry_refusal_contract: Mutating admission functions without unconditional shared L0 before DML must never pass the lock-order guard
+  counterexample c_retry_cache_bypass oracle=test:postgres_pgpass_lock_and_retry_refusal_contract: Unretried autocommit or snapshot paths and unbounded or stale prepared caches must never pass
