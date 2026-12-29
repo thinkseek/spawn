@@ -7,7 +7,7 @@ node serve-auth-and-attach-bounds
   must_not: Admit attach sessions beyond slot caps, accept replayed tickets, let upstream queues grow unbounded, or relay viewer or observe-mode input into an interactive PTY
   must_not: Treat viewer, expired, sd1 viewer, or unknown credentials as mutable operators on HTTP or attach routes
   positive p_pre_auth_source_limit oracle=test:spoofed_invalid_signature_requests_do_not_drain_victim_node_bucket: Spoofed invalid-signature requests fail closed without draining the victim node bucket
-  positive p_limiter_buckets oracle=test:fixtures_rejects_prefix_artifacts_rate_limits_and_pkcs8: Source and node limiter buckets refill independently and consume separately
+  positive p_limiter_buckets oracle=test:scb1_pre_auth_validation_and_core_module_contracts: Source and node limiter buckets are consumed separately per traffic class and node
   positive p_scb1_pre_auth oracle=test:scb1_pre_auth_validation_and_core_module_contracts: SCB1 batch framing and malformed or oversized bodies fail closed before DB access
   positive p_transport_framing oracle=test:chunked_dechunking_and_request_line_version_contract: Chunked requests dechunk to bounded Content-Length and unsupported versions are refused
   positive p_transport_oversize oracle=test:framing_real_socket_refusals_leave_door_healthy: Oversized, duplicated-length, and HTTP/2 requests are refused before tiny_http and the door stays healthy

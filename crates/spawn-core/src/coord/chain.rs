@@ -11,7 +11,7 @@ use super::env_hygiene::{
 };
 use super::error::CoordError;
 use super::handoff::{HandoffPacket, Outcome};
-use super::intent::{IntentViolation, verify_link_intent};
+use super::intent::{IntentViolation, parseable_identity, same_model_family, verify_link_intent};
 use super::path::RepoPath;
 use super::protected::ProtectedList;
 use super::text::{NonEmpty, Text};
@@ -1565,7 +1565,7 @@ impl<F: Fn(&[u8; 32], &[u8], &[u8]) -> bool> AttestationCtx<'_, F> {
 
 fn verify_producer_model(index: usize, link: &ChainLink, violations: &mut Vec<ChainViolation>) {
     if let Some(model) = &link.producer_model {
-        if !is_valid_principal_identity(model.as_str()) {
+        if !is_valid_principal_identity(model.as_str()) || !parseable_identity(model.as_str()) {
             violations.push(ChainViolation::InvalidProducerModel {
                 index,
                 reason: "producer_model must be trimmed non-empty printable text".into(),
@@ -1581,6 +1581,57 @@ fn verify_producer_model(index: usize, link: &ChainLink, violations: &mut Vec<Ch
             index,
             reason: "tightness_checks require a signed producer_model".into(),
         });
+    }
+}
+
+fn verify_reviewer_independence(
+    index: usize,
+    link: &ChainLink,
+    reviewer: &Text<200>,
+    violations: &mut Vec<ChainViolation>,
+) {
+    if is_valid_principal_identity(reviewer.as_str()) && !parseable_identity(reviewer.as_str()) {
+        violations.push(ChainViolation::InvalidPrincipalIdentity {
+            index,
+            role: PrincipalRole::Reviewer,
+            identity: reviewer.clone(),
+        });
+    }
+    let intent = link.contract.intent.as_ref();
+    if intent.is_some() && link.producer_model.is_none() {
+        violations.push(ChainViolation::InvalidProducerModel {
+            index,
+            reason: "review attestation on intent contract requires a signed producer_model".into(),
+        });
+    }
+    if !parseable_identity(reviewer.as_str()) {
+        return;
+    }
+    if let Some(model) = &link.producer_model
+        && parseable_identity(model.as_str())
+        && same_model_family(reviewer.as_str(), model.as_str())
+    {
+        violations.push(ChainViolation::SelfVerification {
+            index,
+            producer: link.producer.clone(),
+        });
+    }
+    if let Some(spec) = intent {
+        for tc in &spec.tightness_checks {
+            if parseable_identity(tc.author_id.as_str())
+                && same_model_family(reviewer.as_str(), tc.author_id.as_str())
+            {
+                let actor = Text::<120>::new(reviewer.as_str())
+                    .unwrap_or_else(|_| Text::new(&reviewer.as_str()[..120]).expect("ascii"));
+                violations.push(ChainViolation::IntentViolation {
+                    index,
+                    violation: IntentViolation::SelfReviewedTightness {
+                        node_id: spec.id.clone(),
+                        actor_id: actor,
+                    },
+                });
+            }
+        }
     }
 }
 
@@ -1640,6 +1691,7 @@ where
             if has_machine {
                 violations.push(ChainViolation::MachineAcceptanceNotGated { index });
             }
+            verify_reviewer_independence(index, link, reviewer, violations);
             ctx.verify_statement(
                 PrincipalRole::Reviewer,
                 reviewer,
@@ -1659,6 +1711,7 @@ where
             review_evidence_digest,
             review_signature,
         } => {
+            verify_reviewer_independence(index, link, reviewer, violations);
             ctx.verify_statement(
                 PrincipalRole::Verifier,
                 verifier,

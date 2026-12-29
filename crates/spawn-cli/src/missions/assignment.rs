@@ -605,11 +605,32 @@ pub(super) fn accept(store: &PostgresStore, flags: &Flags) -> Result<Value, Stri
 }
 
 #[rustfmt::skip]
+fn parseable_review_identity(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw == raw.trim()
+        && raw.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+        && raw.bytes().any(|b| !matches!(b, b' ' | b'-' | b'_' | b'.' | b':' | b'/'))
+}
+
+#[rustfmt::skip]
 fn verify_review_intent(ctx: &spawn_postgres::TaskSigningContext, task: i64, reviewer: &str) -> Result<(), String> {
     let Some(spec) = &ctx.held.contract.intent else { return Ok(()); };
-    let producer_label = ctx.producer_model.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(ctx.producer.as_str());
+    if !parseable_review_identity(reviewer) {
+        return Err(format!("self-review refused: reviewer {reviewer:?} model family is missing or unparseable for task {task}"));
+    }
+    let producer_label = ctx.producer_model.as_deref().ok_or_else(|| {
+        format!("self-review refused: task {task} intent review requires a signed producer_model to check model family")
+    })?;
+    if !parseable_review_identity(producer_label) {
+        return Err(format!("self-review refused: task {task} producer_model {producer_label:?} model family is unparseable"));
+    }
     if spawn_core::coord::same_model_family(reviewer, producer_label) {
         return Err(format!("self-review refused: reviewer {reviewer:?} shares model family with task {task} producer {producer_label:?}"));
+    }
+    for tc in &spec.tightness_checks {
+        if spawn_core::coord::same_model_family(reviewer, tc.author_id.as_str()) {
+            return Err(format!("self-review refused: reviewer {reviewer:?} shares model family with intent author {:?} on task {task}", tc.author_id.as_str()));
+        }
     }
     let ivs = spawn_core::coord::contract_intent_violations(spec, &ctx.held.contract.acceptance, Some(producer_label));
     if ivs.is_empty() { return Ok(()); }
@@ -1026,5 +1047,48 @@ mod tests {
         let no_intent = signing_ctx("agent_worker_objective_7", Some("claude-sonnet-4-5"), None);
         verify_review_intent(&no_intent, 7, "claude-opus-4")
             .expect("non-intent contracts leave exact-name check to sign_review_attestation");
+    }
+
+    #[test]
+    fn verify_review_intent_binds_signed_reviewer_to_producer_and_author_families() {
+        let intent = sample_intent(vec![TightnessCheck {
+            kind: TightnessCheckKind::BlindRoundTrip {},
+            author_id: Text::new("deepseek-v3").expect("a"),
+            reviewer_id: Text::new("google/gemini-4-neon").expect("r"),
+            surviving_exploits: Vec::new(),
+        }]);
+        let clean = signing_ctx(
+            "agent_worker_objective_7",
+            Some("claude-sonnet-4-5"),
+            Some(intent.clone()),
+        );
+        verify_review_intent(&clean, 7, "google/gemini-4-neon")
+            .expect("cross-family reviewer passes");
+
+        for same_author in ["deepseek-r1", "DeepSeek V4.1", "deepseek/deepseek-chat"] {
+            let err = verify_review_intent(&clean, 7, same_author)
+                .expect_err("author-family reviewer rejected");
+            assert!(
+                err.contains("self-review refused") && err.contains("model family"),
+                "{same_author}: {err}"
+            );
+        }
+        for bad_reviewer in ["", "   ", "---", "claude-sonnet-4-5 "] {
+            let err = verify_review_intent(&clean, 7, bad_reviewer)
+                .expect_err("unparseable reviewer rejected");
+            assert!(
+                err.contains("self-review refused") && err.contains("model family"),
+                "{bad_reviewer:?}: {err}"
+            );
+        }
+        for bad_model in [None, Some("   "), Some("---")] {
+            let ctx = signing_ctx("agent_worker_objective_7", bad_model, Some(intent.clone()));
+            let err = verify_review_intent(&ctx, 7, "google/gemini-4-neon")
+                .expect_err("missing or unparseable producer_model rejected");
+            assert!(
+                err.contains("self-review refused") && err.contains("producer_model"),
+                "{bad_model:?}: {err}"
+            );
+        }
     }
 }

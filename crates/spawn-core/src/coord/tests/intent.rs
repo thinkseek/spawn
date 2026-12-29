@@ -11,11 +11,12 @@ use crate::coord::{
     Acceptance, Artifact, AttestationKind, AttestationStatement, BaseRef, Canonical,
     ChainAttestation, ChainBundle, ChainLink, ChainViolation, ContextRef, HandoffPacket,
     IntentChain, IntentSpec, IntentViolation, Invariant, LeaseMode, LeasePath, MerkleFileChange,
-    NonEmpty, Outcome, ProductionSource, ProofInputs, RefinementEdge, ResultMerge, Sha256,
-    TaskContract, Text, TightnessCheck, TightnessCheckKind, TrustPolicy, Witness, WitnessOracle,
-    compute_proof_digest, format_witness_dsl, merkle_changes_digest, parse_intent_document,
-    parse_intent_dsl, render_adversarial_brief, verify_chain, verify_intent_chain,
-    verify_intent_node, verify_refinement_edge,
+    NonEmpty, Outcome, PrincipalRole, ProductionSource, ProofInputs, RefinementEdge, ResultMerge,
+    ReviewAttestationStatement, Sha256, TaskContract, Text, TightnessCheck, TightnessCheckKind,
+    TrustPolicy, Witness, WitnessOracle, compute_proof_digest, format_witness_dsl,
+    merkle_changes_digest, parse_intent_document, parse_intent_dsl, render_adversarial_brief,
+    review_attestation_statement_bytes, verify_chain, verify_intent_chain, verify_intent_node,
+    verify_refinement_edge,
 };
 use crate::id::CommitId;
 
@@ -1806,4 +1807,127 @@ fn delivery_conservation_metrics_rejects_missing_negative_and_saturates() {
     assert_eq!(absent.get("wall_gap_ms").copied(), Some(u64::MAX));
     assert_eq!(absent.get("unclassified_events").copied(), Some(u64::MAX));
     assert_eq!(absent.get("ambiguous_actors").copied(), Some(u64::MAX));
+}
+
+#[rustfmt::skip]
+fn sign_review_statement(label: &str, stmt: &ReviewAttestationStatement) -> Text<128> {
+    let bytes = review_attestation_statement_bytes(stmt).expect("review statement bytes");
+    text(&super::chain::b64u_encode_64(&super::chain::keyed_tag(&test_pubkey(label), &bytes)))
+}
+#[rustfmt::skip]
+fn with_gate_and_review(mut link: ChainLink, tag: &str, reviewer: &str) -> ChainLink {
+    let contract = link.contract.digest().expect("contract digest"); let handoff = link.handoff.digest().expect("handoff digest");
+    let (verifier_digest, gate_evidence_digest) = (sha(&format!("verifier:{tag}")), sha(&format!("evidence:{tag}")));
+    let (verifier, gate_signature) = match &link.attestation { ChainAttestation::Gate { verifier, signature, .. } => (verifier.clone(), signature.clone()), _ => panic!("expected gate attestation") };
+    let review_evidence_digest = sha(&format!("review:{tag}"));
+    let stmt = ReviewAttestationStatement { contract, handoff, producer: link.producer.clone(), producer_model: link.producer_model.clone(), handoff_ref: link.result.clone(), acceptance: link.contract.acceptance.clone(), reviewer: t200(reviewer), evidence_digest: review_evidence_digest };
+    link.attestation = ChainAttestation::GateAndReview { verifier, verifier_digest, gate_evidence_digest, gate_signature, reviewer: t200(reviewer), review_evidence_digest, review_signature: sign_review_statement(reviewer, &stmt) };
+    link.proof = compute_proof_digest(&ProofInputs { contract: &contract, handoff: &handoff, result: &link.result, result_merge: &link.result_merge, producer: &link.producer, producer_model: link.producer_model.as_ref(), attestation: &link.attestation, merkle_changes: &link.merkle_changes, sources: &link.touched_production_sources }).expect("proof");
+    link
+}
+#[test]
+#[rustfmt::skip]
+fn signed_reviewer_independence_binds_producer_and_tightness_author_families() {
+    let (anchor, r1) = (base_ref(1, "s0"), base_ref(2, "s1")); let rel = "crates/spawn-core/src/coord/intent.rs";
+    let make = |task: i64, reviewer: &str, producer_model: Option<&str>| {
+        let intent = spec("signed-reviewer", &["goal"], &["no leak"], vec![pos("p1", "ok", Some(check_oracle("fmt"))), ce("c1", "bad", Some(check_oracle("fmt")))], vec![TightnessCheck { kind: TightnessCheckKind::BlindRoundTrip {}, author_id: t120("deepseek-v3"), reviewer_id: t120("google/gemini-4-neon"), surviving_exploits: vec![] }]);
+        let contract = contract_with_intent(task, anchor.clone(), rel, vec![Acceptance::Check { name: text("fmt") }], Some(intent));
+        let link = with_gate_and_review(seal_link_with_producer(contract, r1.clone(), rel, "t1", WORKER, producer_model), "t1", reviewer);
+        let mut trust = trust_policy(); trust.insert_review_key(reviewer, test_pubkey(reviewer));
+        (bundle_of(anchor.clone(), vec![link]), trust)
+    };
+    let (bundle, trust) = make(70, "google/gemini-4-neon", Some("claude-sonnet-4-5"));
+    verify_chain(&bundle, &trust, test_verify_sig).expect("cross-family signed reviewer passes");
+    let (bundle, trust) = make(71, "claude-opus-4-5", Some("claude-sonnet-4-5"));
+    let errs = verify_chain(&bundle, &trust, test_verify_sig).expect_err("producer-family signed reviewer refused");
+    assert!(errs.iter().any(|v| matches!(v, ChainViolation::SelfVerification { index: 0, .. })), "got {errs:?}");
+    let (bundle, trust) = make(72, "deepseek-r1", Some("claude-sonnet-4-5"));
+    let errs = verify_chain(&bundle, &trust, test_verify_sig).expect_err("author-family signed reviewer refused");
+    assert!(errs.contains(&ChainViolation::IntentViolation { index: 0, violation: IntentViolation::SelfReviewedTightness { node_id: t120("signed-reviewer"), actor_id: t120("deepseek-r1") } }), "got {errs:?}");
+    let (bundle, trust) = make(73, "---", Some("claude-sonnet-4-5"));
+    let errs = verify_chain(&bundle, &trust, test_verify_sig).expect_err("unparseable reviewer refused");
+    assert!(errs.iter().any(|v| matches!(v, ChainViolation::InvalidPrincipalIdentity { index: 0, role: PrincipalRole::Reviewer, .. })), "got {errs:?}");
+    let (bundle, trust) = make(74, "google/gemini-4-neon", None);
+    let errs = verify_chain(&bundle, &trust, test_verify_sig).expect_err("missing producer_model refused");
+    assert!(errs.iter().any(|v| matches!(v, ChainViolation::InvalidProducerModel { index: 0, .. })), "got {errs:?}");
+    let (bundle, trust) = make(75, "google/gemini-4-neon", Some("---"));
+    let errs = verify_chain(&bundle, &trust, test_verify_sig).expect_err("unparseable producer_model refused");
+    assert!(errs.iter().any(|v| matches!(v, ChainViolation::InvalidProducerModel { index: 0, .. })), "got {errs:?}");
+}
+#[test]
+#[rustfmt::skip]
+fn refinement_budget_clause_caps_and_duplicate_edges_fail_closed() {
+    let parent = spec("p", &["g"], &["no drop", "No Drop."], vec![pos("w1", "ok", Some(check_oracle("c"))), ce("w2", "bad", Some(check_oracle("c")))], vec![]);
+    let child = spec("c", &["g"], &["other"], vec![pos("w1", "ok", Some(check_oracle("c"))), ce("w2", "bad", Some(check_oracle("c")))], vec![]);
+    let edge = RefinementEdge { parent_id: t120("p"), child_ids: NonEmpty::new(vec![t120("c")]).unwrap(), witness_map: BTreeMap::from([(t64("w1"), NonEmpty::new(vec![t120("c")]).unwrap()), (t64("w2"), NonEmpty::new(vec![t120("c")]).unwrap())]) };
+    let nodes = BTreeMap::from([("p", &parent), ("c", &child)]);
+    let vs = verify_refinement_edge(&edge, &nodes);
+    assert_eq!(vs.iter().filter(|v| matches!(v, IntentViolation::ParentMustNotDropped { .. })).count(), 1, "normalized duplicate parent clause must emit once: {vs:?}");
+    let clauses: Vec<String> = (0..257).map(|i| format!("clause {i}")).collect(); let refs: Vec<&str> = clauses.iter().map(String::as_str).collect();
+    let huge = spec("huge-clauses", &["g"], &refs, vec![pos("w1", "ok", Some(check_oracle("c"))), ce("w2", "bad", Some(check_oracle("c")))], vec![]);
+    assert_eq!(verify_intent_node(&huge, false).first(), Some(&IntentViolation::StructuralLimit { scope: "must_not".into(), count: 257, limit: 256 }));
+    let pc: Vec<String> = (0..256).map(|i| format!("rule {i}")).collect(); let pr: Vec<&str> = pc.iter().map(String::as_str).collect();
+    let parent_many = spec("p", &["g"], &pr, vec![pos("w1", "ok", Some(check_oracle("c"))), ce("w2", "bad", Some(check_oracle("c")))], vec![]);
+    let children: Vec<IntentSpec> = (0..1024).map(|i| spec(&format!("c{i}"), &["g"], &["other"], vec![pos("w1", "ok", Some(check_oracle("c"))), ce("w2", "bad", Some(check_oracle("c")))], vec![])).collect();
+    let mut nodes = BTreeMap::new(); nodes.insert("p", &parent_many); for c in &children { nodes.insert(c.id.as_str(), c); }
+    let ids: Vec<Text<120>> = children.iter().map(|c| c.id.clone()).collect(); let targets = NonEmpty::new(ids).unwrap();
+    let edge = RefinementEdge { parent_id: t120("p"), child_ids: NonEmpty::new(children.iter().map(|c| c.id.clone()).collect()).unwrap(), witness_map: BTreeMap::from([(t64("w1"), targets.clone()), (t64("w2"), targets)]) };
+    let vs = verify_refinement_edge(&edge, &nodes);
+    assert!(vs.len() <= 1025, "violation output must be bounded, got {}", vs.len());
+    assert!(vs.iter().any(|v| matches!(v, IntentViolation::StructuralLimit { scope, .. } if scope == "violations")), "missing violation budget limit: {vs:?}");
+    let node = |id: &str| spec(id, &["g"], &["n"], vec![pos("w1", "ok", Some(check_oracle("c"))), ce("w2", "bad", Some(check_oracle("c")))], vec![]);
+    let dup_edge = RefinementEdge { parent_id: t120("a"), child_ids: NonEmpty::new(vec![t120("b")]).unwrap(), witness_map: BTreeMap::new() };
+    let chain = IntentChain { nodes: NonEmpty::new(vec![node("a"), node("b")]).unwrap(), edges: vec![dup_edge.clone(), dup_edge] };
+    let errs = verify_intent_chain(&chain, true).expect_err("duplicate refine edges refused");
+    assert!(errs.contains(&IntentViolation::DuplicateRefinementEdge { parent_id: t120("a") }), "got {errs:?}");
+}
+#[test]
+#[rustfmt::skip]
+fn cover_targets_are_capped_deduplicated_and_indexed_by_polarity() {
+    let dsl = "node p\n  must_hold: g\n  must_not: n\n  positive w1 oracle=check:c: ok\n  counterexample w2 oracle=check:c: bad\n\nnode c\n  must_hold: g\n  must_not: n\n  positive w1 oracle=check:c: ok\n  counterexample w2 oracle=check:c: bad\n\nrefine p -> c\n  cover w1 -> c, c, c\n  cover w2 -> c\n";
+    let chain = parse_intent_dsl(dsl).expect("dedup cover targets");
+    assert_eq!(chain.edges[0].witness_map.get(&t64("w1")).unwrap().len(), 1);
+    verify_intent_chain(&chain, true).expect("deduplicated cover verifies");
+    let (parent, child) = (chain.nodes.as_slice()[0].clone(), chain.nodes.as_slice()[1].clone());
+    let nodes = BTreeMap::from([("p", &parent), ("c", &child)]);
+    let edge = RefinementEdge { parent_id: t120("p"), child_ids: NonEmpty::new(vec![t120("c")]).unwrap(), witness_map: BTreeMap::from([(t64("w1"), NonEmpty::new(vec![t120("c"); 1025]).unwrap())]) };
+    assert_eq!(verify_refinement_edge(&edge, &nodes).first(), Some(&IntentViolation::StructuralLimit { scope: "cover_targets".into(), count: 1025, limit: 1024 }));
+    let keys: BTreeMap<Text<64>, NonEmpty<Vec<Text<120>>>> = (0..1025).map(|i| (t64(&format!("w{i}")), NonEmpty::new(vec![t120("c")]).unwrap())).collect();
+    let edge = RefinementEdge { parent_id: t120("p"), child_ids: NonEmpty::new(vec![t120("c")]).unwrap(), witness_map: keys };
+    assert_eq!(verify_refinement_edge(&edge, &nodes).first(), Some(&IntentViolation::StructuralLimit { scope: "cover_witnesses".into(), count: 1025, limit: 1024 }));
+    let p1 = spec("p1", &["g"], &["n"], vec![pos("w1", "ok", Some(check_oracle("c")))], vec![]);
+    let wrong_polarity = spec("c1", &["g"], &["n"], vec![ce("w1", "bad", Some(check_oracle("c")))], vec![]);
+    let targets = NonEmpty::new(vec![t120("c1"), t120("c1"), t120("ghost"), t120("ghost")]).unwrap();
+    let edge = RefinementEdge { parent_id: t120("p1"), child_ids: NonEmpty::new(vec![t120("c1")]).unwrap(), witness_map: BTreeMap::from([(t64("w1"), targets)]) };
+    let nodes = BTreeMap::from([("p1", &p1), ("c1", &wrong_polarity)]);
+    let vs = verify_refinement_edge(&edge, &nodes);
+    assert!(vs.iter().any(|v| matches!(v, IntentViolation::ChildMissingMappedWitness { .. })), "polarity mismatch must miss the indexed witness: {vs:?}");
+    assert_eq!(vs.iter().filter(|v| matches!(v, IntentViolation::MissingNode { node_id } if node_id.as_str() == "ghost")).count(), 1, "duplicate cover targets must be deduplicated: {vs:?}");
+}
+#[test]
+#[rustfmt::skip]
+fn dsl_parser_enforces_structural_limits_early_and_indexes_inherit() {
+    use std::fmt::Write as _;
+    assert!(parse_intent_dsl(&"x".repeat((1 << 20) + 1)).unwrap_err().contains("bytes"));
+    assert!(parse_intent_dsl(&format!("node {}\n", "a".repeat(9000))).unwrap_err().contains("bytes"));
+    assert!(parse_intent_dsl(&"# x\n".repeat(20_000)).unwrap_err().contains("lines"));
+    assert!(parse_intent_dsl(&"# a b c d e f g h i j\n".repeat(8_000)).unwrap_err().contains("tokens"));
+    let nodes = (0..1025).fold(String::new(), |mut s, i| { let _ = writeln!(s, "node n{i}"); s });
+    assert!(parse_intent_dsl(&nodes).unwrap_err().contains("node limit"));
+    let suffixed = "  must_not: n\n  positive p1: ok\n  counterexample c1: bad\n";
+    let mut s = String::from("node n\n"); for i in 0..257 { let _ = writeln!(s, "  must_hold: h{i}"); } s.push_str(suffixed);
+    assert!(parse_intent_dsl(&s).unwrap_err().contains("must_hold limit"));
+    let mut s = String::from("node n\n  must_hold: g\n"); for i in 0..257 { let _ = writeln!(s, "  must_not: n{i}"); } s.push_str("  positive p1: ok\n  counterexample c1: bad\n");
+    assert!(parse_intent_dsl(&s).unwrap_err().contains("must_not limit"));
+    let mut s = String::from("node n\n  must_hold: g\n  must_not: n\n"); for i in 0..513 { let _ = writeln!(s, "  positive p{i}: ok"); }
+    assert!(parse_intent_dsl(&s).unwrap_err().contains("witness limit"));
+    let mut s = String::from("node n\n  must_hold: g\n  must_not: n\n"); for _ in 0..65 { s.push_str("  tightness blind_round_trip author=a reviewer=b\n"); }
+    assert!(parse_intent_dsl(&s).unwrap_err().contains("tightness limit"));
+    let edges = (0..1025).fold(String::new(), |mut s, i| { let _ = writeln!(s, "refine p{i} -> c"); s });
+    assert!(parse_intent_dsl(&edges).unwrap_err().contains("refine edge limit"));
+    let dup = "node a\n  must_hold: g\n  must_not: n\n  positive p1: ok\n  counterexample c1: bad\nnode b\n  must_hold: g\n  must_not: n\n  positive p1: ok\n  counterexample c1: bad\nrefine a -> b\nrefine a -> b\n";
+    assert!(parse_intent_dsl(dup).unwrap_err().contains("duplicate refine"));
+    let inherited = parse_intent_dsl("node root\n  must_hold: g\n  must_not: Never Drop Boundary.\n  positive p1: ok\n  counterexample c1: bad\nnode child\n  must_hold: g\n  must_not: never drop boundary!\n  inherit root\n  must_not: keep separate\n  positive p1: ok\n  counterexample c1: bad\n").expect("inherit indexed");
+    assert_eq!(inherited.nodes.as_slice()[1].must_not.as_slice().len(), 2);
+    assert!(parse_intent_dsl("node n\n  must_hold: g\n  must_not: n\n  inherit missing\n  positive p1: ok\n  counterexample c1: bad\n").is_err());
 }

@@ -158,53 +158,77 @@ fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
-fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut sources = Vec::new();
-    collect_rust_sources(&root.join("crates"), &mut sources);
-    let mut fns = BTreeSet::new();
-    let mut targets = BTreeSet::new();
-    for path in sources {
-        let rel = path.strip_prefix(root).unwrap_or(&path);
-        let rel_s = rel.to_string_lossy();
-        let parts: Vec<&str> = rel_s.split('/').collect();
-        if parts.len() == 4
-            && parts[0] == "crates"
-            && parts[2] == "tests"
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            targets.insert(stem.to_string());
-        }
-        let Ok(source) = fs::read_to_string(&path) else {
+#[rustfmt::skip]
+fn strip_block_comments(src: &str) -> String {
+    let (b, mut out, mut i) = (src.as_bytes(), Vec::with_capacity(src.len()), 0usize);
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' { while i < b.len() && b[i] != b'\n' { out.push(b[i]); i += 1; } continue; }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            let mut depth = 1usize; out.extend_from_slice(b"  "); i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' { depth += 1; out.extend_from_slice(b"  "); i += 2; }
+                else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' { depth -= 1; out.extend_from_slice(b"  "); i += 2; }
+                else { out.push(if b[i] == b'\n' { b'\n' } else { b' ' }); i += 1; }
+            }
             continue;
-        };
-        let mut pending_test = false;
-        for raw in source.lines() {
+        }
+        let raw_prefix = if b[i] == b'r' { Some(i + 1) } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' { Some(i + 2) } else { None };
+        if let Some(mut j) = raw_prefix {
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' { hashes += 1; j += 1; }
+            if j < b.len() && b[j] == b'"' {
+                let start = i; j += 1;
+                while j < b.len() {
+                    if b[j] == b'"' && j + hashes < b.len() && b[j + 1..=j + hashes].iter().all(|&c| c == b'#') { j += 1 + hashes; break; }
+                    j += 1;
+                }
+                out.extend_from_slice(&b[start..j]); i = j; continue;
+            }
+        }
+        if b[i] == b'"' {
+            let start = i; i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' { i += 2; } else if b[i] == b'"' { i += 1; break; } else { i += 1; }
+            }
+            let end = i.min(b.len()); out.extend_from_slice(&b[start..end]); i = end; continue;
+        }
+        if b[i] == b'\'' && i + 1 < b.len() {
+            let close = if b[i + 1] == b'\\' { (i + 2..b.len().min(i + 12)).find(|&k| b[k] == b'\'') } else if i + 2 < b.len() && b[i + 2] == b'\'' { Some(i + 2) } else { None };
+            if let Some(c) = close { out.extend_from_slice(&b[i..=c]); i = c + 1; continue; }
+        }
+        out.push(b[i]); i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+#[rustfmt::skip]
+fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut sources, mut fns, mut targets) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    collect_rust_sources(&root.join("crates"), &mut sources);
+    for path in sources {
+        let rel_s = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
+        let parts: Vec<&str> = rel_s.split('/').collect();
+        if parts.len() == 4 && parts[0] == "crates" && parts[2] == "tests" && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) { targets.insert(stem.to_string()); }
+        let Ok(source) = fs::read_to_string(&path) else { continue; };
+        let stripped = strip_block_comments(&source);
+        let (mut pending_test, mut disabled) = (false, false);
+        for raw in stripped.lines() {
             let line = raw.trim();
-            if line.is_empty() || line.starts_with("//") {
-                continue;
-            }
+            if line.is_empty() || line.starts_with("//") { continue; }
             if line.starts_with("#[") {
-                if !line.contains("cfg(")
-                    && (line.starts_with("#[test]") || line.contains("::test]"))
-                {
-                    pending_test = true;
-                }
+                if line.contains("ignore") || line.contains("cfg(any())") || line.contains("cfg(not(") { disabled = true; }
+                if !line.contains("cfg(") && (line.starts_with("#[test]") || line.contains("::test]")) { pending_test = true; }
                 continue;
             }
-            if pending_test && let Some(after) = line.split("fn ").nth(1) {
-                let name: String = after
-                    .chars()
-                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-                    .collect();
-                if !name.is_empty() {
-                    fns.insert(name);
-                }
+            if pending_test && !disabled && let Some(after) = line.split("fn ").nth(1) {
+                let name: String = after.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
+                if !name.is_empty() { fns.insert(name); }
             }
-            pending_test = false;
+            pending_test = false; disabled = false;
         }
     }
     (fns, targets)
 }
+
 fn real_check_names(root: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     if let Ok(gate) = fs::read_to_string(root.join("gate.toml")) {
