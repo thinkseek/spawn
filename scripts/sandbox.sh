@@ -107,7 +107,10 @@ sandbox_run() {
 # the sandboxed process exits.
 sandbox_fetch() {
     sandbox_dir=$1; shift; sandbox_count=$#
-    sandbox_fetch_home=$(mktemp -d "${TMPDIR:-/tmp}/spawn-fetch-home.XXXXXX") || return 1
+    sandbox_fetch_tmp=${TMPDIR:-/tmp}
+    case "$sandbox_fetch_tmp" in /*) ;; *) sandbox_fetch_tmp="$PWD/$sandbox_fetch_tmp" ;; esac
+    sandbox_fetch_home=$(mktemp -d "$sandbox_fetch_tmp/spawn-fetch-home.XXXXXX") || return 1
+    sandbox_fetch_home=$(cd -- "$sandbox_fetch_home" && pwd -P) || return 1
     mkdir -p "$sandbox_fetch_home/work" "$sandbox_fetch_home/registry" "$sandbox_fetch_home/git" || {
         python3 -I -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$sandbox_fetch_home" 2>/dev/null
         return 1
@@ -125,21 +128,32 @@ sandbox_fetch() {
     [ -d /var/run ] && [ ! -L /var/run ] && set -- "$@" --tmpfs /var/run
     [ -d /var/tmp ] && [ ! -L /var/tmp ] && set -- "$@" --tmpfs /var/tmp
     [ -d /var/backups ] && [ ! -L /var/backups ] && set -- "$@" --tmpfs /var/backups
-    case "${TMPDIR:-/tmp}" in / | /tmp | /tmp/) ;; *) [ -d "${TMPDIR:-/tmp}" ] && set -- "$@" --tmpfs "${TMPDIR:-/tmp}" ;; esac
+    case "$sandbox_fetch_tmp" in / | /tmp | /tmp/) ;; *) [ -d "$sandbox_fetch_tmp" ] && set -- "$@" --tmpfs "$sandbox_fetch_tmp" ;; esac
     case "$HOME" in "" | /) ;; *) set -- "$@" --tmpfs "$HOME" ;; esac
     # Cargo walks upward from the fetch cwd for `.cargo/config.toml`; mask any
     # host `.cargo` config entry on the ancestors of the disposable fetch home
     # so host credentials/credential-providers can never be read.
     sandbox_fetch_parent=$sandbox_fetch_home
     while :; do
+        sandbox_fetch_prev=$sandbox_fetch_parent
         sandbox_fetch_parent=$(dirname "$sandbox_fetch_parent")
         if [ -d "$sandbox_fetch_parent/.cargo" ]; then
             set -- "$@" --tmpfs "$sandbox_fetch_parent/.cargo"
         elif [ -e "$sandbox_fetch_parent/.cargo" ]; then
             set -- "$@" --ro-bind /dev/null "$sandbox_fetch_parent/.cargo"
         fi
-        if [ "$sandbox_fetch_parent" = "/" ]; then break; fi
+        case "$sandbox_fetch_parent" in / | .) break ;; esac
+        [ "$sandbox_fetch_parent" != "$sandbox_fetch_prev" ] || break
     done
+    # A custom CARGO_HOME outside $HOME is not covered by the $HOME tmpfs;
+    # mask it so host config.toml / credentials* are never readable.
+    if [ -z "$HOME" ] || ! sandbox_under_home "$sandbox_cargo_home"; then
+        if [ -d "$sandbox_cargo_home" ]; then
+            set -- "$@" --tmpfs "$sandbox_cargo_home"
+        elif [ -e "$sandbox_cargo_home" ]; then
+            set -- "$@" --ro-bind /dev/null "$sandbox_cargo_home"
+        fi
+    fi
     sandbox_fetch_ifs=$IFS; IFS='
 '
     for sandbox_path in $sandbox_ro_paths; do set -- "$@" --ro-bind "$sandbox_path" "$sandbox_path"; done

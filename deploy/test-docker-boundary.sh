@@ -147,4 +147,14 @@ run_plan "$cargohome" >"$scratch/gitplan-bad.txt" 2>"$scratch/gitplan-bad.err"
 check "quoted inline gitconfig helper skipped" no_match '\.gitconfig:.*:ro' "$scratch/gitplan-bad.txt"
 assert_grep "quoted inline gitconfig helper warns" "skipping host .gitconfig" "$scratch/gitplan-bad.err"
 
+for bad_git in $'# harmless comment \\\n[url "https://user:pass@example.com/"]\n\tinsteadOf = x' \
+  $'[credential]\n\thelper = ""!echo PWNED' $'url = https://user:pass"@"example.com/repo' \
+  $'[url "https://"user:pass"@example.com/"]\n\tinsteadOf = x' $'[include]\n\tpath = /tmp/secret' \
+  $'[includeIf "gitdir:~/work/"]\n\tpath = /tmp/secret' $'include.path = /tmp/secret' \
+  $'[user]\n\tname = "bad\\qescape"'; do
+  printf '%s\n' "$bad_git" >"$gitconfig"
+  run_plan "$cargohome" >"$scratch/gitplan-bad.txt" 2>"$scratch/gitplan-bad.err"
+  check "unsafe host gitconfig skipped" bash -c '! grep -qE "\.gitconfig:.*:ro" "$1" && grep -q "skipping host .gitconfig" "$2"' _ "$scratch/gitplan-bad.txt" "$scratch/gitplan-bad.err"
+done
+
 finish_suite "docker-boundary"

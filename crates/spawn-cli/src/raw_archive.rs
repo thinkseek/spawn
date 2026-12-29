@@ -2,14 +2,17 @@
 //! source-encrypted verbatim raw session archives.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use rustix::fs::OFlags;
-use spawn_node_proto::codec::sha256_hex;
+use spawn_node_proto::codec::{EMPTY_SHA256, sha256_hex};
 use spawn_node_proto::raw_archive::{ArchiveSecretKey, SRW1_SECKEY_PREFIX, open};
+use spawn_node_proto::sigv4::{SigV4, uri_encode};
 use spawn_postgres::{RawSessionFilter, RawSessionSegmentRow};
 use zeroize::Zeroizing;
 
@@ -47,7 +50,7 @@ fn check_allowed(flags: &Flags, allowed: &str) -> Result<(), String> {
 
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 
-fn ensure_parent(path: &Path) -> Result<(), String> {
+fn verify_no_symlink_ancestors(path: &Path, create_missing: bool) -> Result<(), String> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
@@ -62,21 +65,36 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
                 return Err(format!("{}: ancestor is not a directory", cur.display()));
             }
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if create_missing && e.kind() == std::io::ErrorKind::NotFound => {
                 fs::DirBuilder::new()
                     .mode(0o700)
                     .create(&cur)
                     .map_err(|e| format!("{}: {e}", cur.display()))?;
             }
+            Err(e) if !create_missing && e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", cur.display())),
         }
     }
     Ok(())
 }
 
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    verify_no_symlink_ancestors(path, true)
+}
+
 const MAX_CIPHERTEXT_BYTES: usize = spawn_node_proto::raw_archive::MAX_RAW_SESSION_CIPHERTEXT_BYTES;
 
+fn check_ciphertext_len(id: i64, len: i64) -> Result<(), String> {
+    if len < 0 || u64::try_from(len).is_ok_and(|n| n > MAX_CIPHERTEXT_BYTES as u64) {
+        return Err(format!(
+            "segment {id} ciphertext_bytes {len} exceeds {MAX_CIPHERTEXT_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 fn read_local_segment(path: &Path) -> Result<Vec<u8>, String> {
+    verify_no_symlink_ancestors(path, false)?;
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
     let too_big = || format!("{}: exceeds {MAX_CIPHERTEXT_BYTES} bytes", path.display());
     let flags = (OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC)
@@ -387,6 +405,7 @@ fn fetch_ciphertext(
     local_dir: Option<&Path>,
     s3_reader: Option<&S3Reader>,
 ) -> Result<Vec<u8>, String> {
+    check_ciphertext_len(row.id, row.ciphertext_bytes)?;
     if row.storage_backend == "local" || (s3_reader.is_none() && local_dir.is_some()) {
         let root =
             local_dir.ok_or_else(|| format!("segment {} is local; pass --local-dir", row.id))?;
@@ -409,6 +428,7 @@ fn safe_local_storage_path(root: &Path, key: &str) -> Result<PathBuf, String> {
         }
         path.push(seg);
     }
+    verify_no_symlink_ancestors(&path, false)?;
     Ok(path)
 }
 
@@ -450,6 +470,7 @@ fn env_pick<'a>(vars: &BTreeMap<&'a str, &'a str>, keys: &str) -> Option<&'a str
 
 impl S3Reader {
     fn load(env_file: &Path, bucket_override: Option<&str>) -> Result<Self, String> {
+        verify_no_symlink_ancestors(env_file, false)?;
         let name = env_file
             .file_name()
             .and_then(|n| n.to_str())
@@ -501,23 +522,54 @@ impl S3Reader {
         })
     }
 
+    #[rustfmt::skip]
     fn get_object(&self, key: &str) -> Result<Vec<u8>, String> {
-        crate::config::s3_get_object(
-            &crate::config::S3Get {
-                endpoint: &self.endpoint,
-                host: &self.host,
-                bucket: &self.bucket,
-                region: &self.region,
-                access_key: self.access_key.as_str(),
-                secret_key: self.secret_key.as_str(),
-            },
-            key,
-            15,
-            600,
-        )
+        let raw_path = format!("/{}/{}", self.bucket, key);
+        let url = format!("{}{}", self.endpoint, uri_encode(&raw_path, false));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let headers = SigV4 { host: &self.host, region: &self.region, service: "s3", access_key_id: &self.access_key, secret_access_key: &self.secret_key }
+            .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
+        let mut cfg = Zeroizing::new(format!(
+            "silent\nshow-error\nfail\nconnect-timeout = 15\nmax-time = 600\nmax-filesize = {MAX_CIPHERTEXT_BYTES}\nurl = \"{}\"\nheader = \"Host: {}\"\n",
+            url.replace('"', "\\\""), self.host
+        ));
+        for (k, v) in headers { let _ = writeln!(cfg, "header = \"{k}: {v}\""); }
+        let mut child = Command::new("curl").args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("spawn curl: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() { stdin.write_all(cfg.as_bytes()).map_err(|e| format!("curl stdin: {e}"))?; }
+        let mut bytes = Vec::new();
+        child.stdout.take().ok_or("curl stdout unavailable")?.take(MAX_CIPHERTEXT_BYTES as u64 + 1).read_to_end(&mut bytes)
+            .map_err(|e| format!("curl stdout: {e}"))?;
+        let output = child.wait_with_output().map_err(|e| format!("wait curl: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("S3 GET {key} failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        if bytes.len() > MAX_CIPHERTEXT_BYTES { return Err(format!("S3 GET {key} exceeds {MAX_CIPHERTEXT_BYTES} bytes")); }
+        Ok(bytes)
     }
 }
 
 #[cfg(test)]
 #[path = "raw_archive_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod audit102_tests {
+    use super::*;
+
+    #[test]
+    fn audit102_guards() {
+        let link = std::env::temp_dir().join(format!("spawn-raw-a102-{}", std::process::id()));
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink("/nonexistent-target", &link).unwrap();
+        assert!(safe_local_storage_path(&link, "raw/a.srw1").is_err());
+        assert!(read_local_segment(&link.join("seg.srw1")).is_err());
+        assert!(S3Reader::load(&link.join("r2.env"), None).is_err());
+        let _ = fs::remove_file(&link);
+        let max = i64::try_from(MAX_CIPHERTEXT_BYTES).unwrap();
+        assert!(check_ciphertext_len(1, 0).is_ok());
+        assert!(check_ciphertext_len(1, max).is_ok());
+        assert!(check_ciphertext_len(1, max + 1).is_err());
+        assert!(check_ciphertext_len(1, -1).is_err());
+    }
+}

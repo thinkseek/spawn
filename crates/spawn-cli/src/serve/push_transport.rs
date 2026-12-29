@@ -206,9 +206,14 @@ fn verify_resolved(addrs: &[core::net::IpAddr]) -> Result<core::net::IpAddr, Str
 
 fn curl_args(endpoint: &str, resolve: &str, authorization: &str) -> Vec<String> {
     vec![
+        "-q".into(),
         "-sS".into(),
         "--proto".into(),
         "=https".into(),
+        "--proto-redir".into(),
+        "=https".into(),
+        "--max-redirs".into(),
+        "0".into(),
         "--noproxy".into(),
         "*".into(),
         "--resolve".into(),
@@ -344,3 +349,16 @@ pub(crate) fn start_sender_loop(pools: Option<std::sync::Arc<super::ipc::ServePo
 #[cfg(test)]
 #[path = "push_transport_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod audit102_tests {
+    use super::curl_args;
+
+    #[test]
+    fn curl_isolated() {
+        let a = curl_args("https://x/a", "x:443:203.0.113.10", "t");
+        let has = |f: &str, v: &str| a.windows(2).any(|w| w[0] == f && w[1] == v);
+        assert_eq!(a[0], "-q");
+        assert!(has("--proto-redir", "=https") && has("--max-redirs", "0"));
+    }
+}

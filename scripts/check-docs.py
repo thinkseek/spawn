@@ -19,7 +19,7 @@ SHA_LINE_RE = re.compile(
 )
 HEX64_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 CHECKSUM_IN_CODE_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}[ \t]+\*?\S")
-FENCE_RE = re.compile(r"^(?P<lead>[ \t]*)(?P<marker>`{3,}|~{3,})(?P<info>.*)$")
+FENCE_RE = re.compile(r"^(?P<lead> {0,3})(?P<marker>`{3,}|~{3,})(?P<info>.*)$")
 MAX_EXCLUSION_SEGMENTS = 64
 MAX_EXCLUSION_PATTERN_BYTES = 1024
 ATX_HEADING_RE = re.compile(r"^(?P<hashes>#{1,6})[ \t]+(?P<text>.+?)[ \t]*#*[ \t]*$")
@@ -545,15 +545,15 @@ def boundary_glob_matches(pattern: str, path: str) -> bool:
             return True
         if not candidate.endswith("/**"):
             return False
-        candidate = candidate[:-3]
+        candidate = candidate[:-3].rstrip("/")
 
 
 PROTECTED_EXCLUSION_ROOTS = ("crates", "web", "scripts", "docs")
 PROTECTED_EXCLUSION_PROBES = {
-    "crates": ("crates/__probe__", "crates/__probe__/src/lib.rs"),
-    "web": ("web/__probe__", "web/src/__probe__.tsx"),
-    "scripts": ("scripts/__probe__", "scripts/__probe__.sh"),
-    "docs": ("docs/__probe__", "docs/__probe__.md"),
+    "crates": ("crates", "crates/__probe__", "crates/__probe__/src/lib.rs"),
+    "web": ("web", "web/__probe__", "web/src/__probe__.tsx"),
+    "scripts": ("scripts", "scripts/__probe__", "scripts/__probe__.sh"),
+    "docs": ("docs", "docs/__probe__", "docs/__probe__.md"),
 }
 BROAD_EXCLUSION_PATTERNS = frozenset({
     "*", "**", "/**", "**/*", "**/**", "/*", "*/**", "*/*", "**/", "**/*.*",
@@ -580,6 +580,8 @@ def _exclusion_pattern_problem(pattern: str) -> str | None:
             f"boundary.exclusions pattern {p!r} is overly broad "
             "(must not exclude the whole repository)"
         )
+    if any(not seg for seg in p.split("/")):
+        return f"boundary.exclusions pattern {p!r} contains an empty path segment"
     for root in PROTECTED_EXCLUSION_ROOTS:
         if any(boundary_glob_matches(p, probe) for probe in PROTECTED_EXCLUSION_PROBES[root]):
             return (

@@ -61,6 +61,8 @@ def has_userinfo_url(text: str) -> bool:
 def join_continuations(text: str) -> list[str]:
     out, cur, continuing = [], "", False
     for raw in text.splitlines():
+        if not continuing and raw.lstrip().startswith(("#", ";")):
+            out.append(raw); continue
         cur = (cur + raw) if continuing else raw
         if (len(raw) - len(raw.rstrip("\\"))) % 2 == 1:
             cur, continuing = cur[:-1], True
@@ -71,24 +73,31 @@ def join_continuations(text: str) -> list[str]:
         out.append(cur)
     return out
 
-def unquote_value(value: str) -> str:
-    v = value.strip()
-    while len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        v = v[1:-1].strip()
-    return v
+def normalize_git_value(value: str) -> str | None:
+    out, q, i, esc = [], False, 0, {'"': '"', "\\": "\\", "n": "\n", "t": "\t", "b": "\b"}
+    while i < len(value):
+        ch = value[i]
+        if ch == '"': q = not q; i += 1
+        elif q and ch == "\\":
+            if i + 1 >= len(value) or value[i + 1] not in esc: return None
+            out.append(esc[value[i + 1]]); i += 2
+        else: out.append(ch); i += 1
+    return None if q else "".join(out)
 
 def gitconfig_is_safe(text: str) -> bool:
     for raw in join_continuations(text):
         line = raw.strip()
         if not line or line[0] in "#;":
             continue
-        low = line.lower()
+        norm = normalize_git_value(line)
+        if norm is None or re.match(r"\[\s*include(?:if)?\b", line, re.IGNORECASE):
+            return False
+        low = norm.lower()
         if any(k in low for k in GIT_LEAKS) or has_userinfo_url(low):
             return False
-        if "=" in line:
-            k, v = [p.strip() for p in line.split("=", 1)]
-            k, v = unquote_value(k).lower(), unquote_value(v).lower()
-            if any(w in k for w in SECRET_KEYS):
+        if "=" in norm:
+            k, v = [p.strip().lower() for p in norm.split("=", 1)]
+            if k.startswith(("include.", "includeif.")) or any(w in k for w in SECRET_KEYS):
                 return False
             if (k == "helper" or k.endswith(".helper")) and v.startswith("!"):
                 return False

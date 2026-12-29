@@ -396,6 +396,13 @@ printf '[registries.crates-io]\ncredential-provider = "cargo:token"\n' >"$scratc
 ) >/dev/null 2>&1
 check "sandbox_fetch masks host ancestor .cargo config" sbx_has_pair --tmpfs "$scratch/tmp/.cargo"
 rm_tree "$scratch/tmp/.cargo"
+custom_cargo=$scratch/custom-cargo
+mkdir -p "$scratch/reltmp" "$custom_cargo"
+printf '[registries.crates-io]\ncredential-provider = "cargo:token"\n' >"$custom_cargo/config.toml"
+( cd "$scratch" && PATH="$sbx_bin:$PATH" SANDBOX_ARGS_OUT="$sbx_args" HOME="$fake_home" TMPDIR=reltmp CARGO_HOME="$scratch/cargo-home" timeout 10 bash -c '. "$1/scripts/sandbox.sh"; sandbox_fetch "$2" cargo fetch --locked' _ "$repo" "$scratch/sandbox-work" ) >/dev/null 2>&1
+check "sandbox_fetch resolves relative TMPDIR fetch home to absolute" bash -c 'case "$1" in /?*/reltmp/spawn-fetch-home.*) exit 0;; *) exit 1;; esac' _ "$(sbx_env_value CARGO_HOME)"
+( PATH="$sbx_bin:$PATH" SANDBOX_ARGS_OUT="$sbx_args" HOME="$fake_home" TMPDIR="$scratch/tmp" CARGO_HOME="$custom_cargo" bash -c '. "$1/scripts/sandbox.sh"; sandbox_fetch "$2" cargo fetch --locked' _ "$repo" "$scratch/sandbox-work" ) >/dev/null 2>&1
+check "sandbox_fetch masks custom CARGO_HOME outside HOME" sbx_has_pair --tmpfs "$custom_cargo"
 
 if bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session -- true >/dev/null 2>&1; then
   sbx_sentinel=/var/tmp/spawn-sandbox-sentinel-$$
