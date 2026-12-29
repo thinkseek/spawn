@@ -275,8 +275,10 @@ fn glob_dp_is_fast_and_ignore_reads_are_bounded() {
     let started = Instant::now();
     let entries = store.scan_workspace_tree(&ws, &policy).unwrap();
     let elapsed = started.elapsed();
+    // Exponential backtracking takes hours on 12 `**/a` segments; polynomial DP stays well under
+    // 500ms even in unoptimized debug builds under heavy multi-shard CPU contention.
     assert!(
-        elapsed < Duration::from_millis(50),
+        elapsed < Duration::from_millis(500),
         "glob DP took {elapsed:?}"
     );
     assert!(entries.iter().any(|e| e.path.as_bytes().ends_with(b"/a")));

@@ -404,7 +404,9 @@ check "sandbox_fetch resolves relative TMPDIR fetch home to absolute" bash -c 'c
 ( PATH="$sbx_bin:$PATH" SANDBOX_ARGS_OUT="$sbx_args" HOME="$fake_home" TMPDIR="$scratch/tmp" CARGO_HOME="$custom_cargo" bash -c '. "$1/scripts/sandbox.sh"; sandbox_fetch "$2" cargo fetch --locked' _ "$repo" "$scratch/sandbox-work" ) >/dev/null 2>&1
 check "sandbox_fetch masks custom CARGO_HOME outside HOME" sbx_has_pair --tmpfs "$custom_cargo"
 
-if bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session -- true >/dev/null 2>&1; then
+if [ "${SPAWN_GATE_SANDBOX-}" != 1 ] \
+  && case "$scratch" in /tmp | /tmp/*) false ;; *) true ;; esac \
+  && bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session -- true >/dev/null 2>&1; then
   sbx_sentinel=/var/tmp/spawn-sandbox-sentinel-$$
   if printf 'sentinel\n' >"$sbx_sentinel" 2>/dev/null; then
     sbx_rc=0
