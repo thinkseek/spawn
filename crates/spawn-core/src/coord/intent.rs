@@ -54,6 +54,7 @@ const MAX_CHAIN_NODES: usize = 1024;
 const MAX_EDGE_CHILDREN: usize = 1024;
 const MAX_EDGES: usize = 1024;
 const MAX_CLAUSES: usize = 256;
+const MAX_TOTAL_CLAUSES: usize = 16_384;
 const MAX_WITNESSES: usize = 512;
 const MAX_TIGHTNESS: usize = 64;
 const MAX_COVER_KEYS: usize = 1024;
@@ -80,13 +81,18 @@ fn valid_metric(raw: &str) -> bool {
         })
 }
 fn model_family_base(tok: &str) -> Option<&'static str> {
-    const FAMILIES: [&str; 10] = [
-        "claude", "gpt", "gemini", "deepseek", "seed", "qwen", "llama", "o1", "o3", "o4",
+    const FAMILIES: [&str; 15] = [
+        "claude", "gpt", "gemini", "deepseek", "seed", "qwen", "llama", "o1", "o3", "o4", "grok",
+        "kimi", "glm", "phi", "command",
     ];
-    const ALIASES: [(&str, &str); 3] = [
+    const ALIASES: [(&str, &str); 7] = [
         ("mistral", "mistral"),
         ("mixtral", "mistral"),
         ("codestral", "mistral"),
+        ("chatgpt", "gpt"),
+        ("sonnet", "claude"),
+        ("opus", "claude"),
+        ("haiku", "claude"),
     ];
     let with_version = |name: &str| {
         tok == name
@@ -138,6 +144,19 @@ pub(super) fn model_family(raw: &str) -> String {
                 | "reasoning"
                 | "reason"
                 | "extended"
+                | "fast"
+                | "latest"
+                | "preview"
+                | "beta"
+                | "instruct"
+                | "it"
+                | "turbo"
+                | "flash"
+                | "pro"
+                | "mini"
+                | "nano"
+                | "small"
+                | "large"
         )
     };
     let mut end = toks.len();
@@ -284,7 +303,7 @@ struct RawNode {
 #[rustfmt::skip]
 pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
     if src.len() > MAX_DSL_BYTES { return Err(format!("intent DSL exceeds {MAX_DSL_BYTES} bytes")); }
-    let (mut raw, mut index, mut edges, mut edge_parents, mut in_edge, mut tokens) = (Vec::new(), Map::new(), Vec::new(), Set::new(), false, 0usize);
+    let (mut raw, mut index, mut edges, mut edge_parents, mut in_edge, mut tokens, mut total_clauses) = (Vec::new(), Map::new(), Vec::new(), Set::new(), false, 0usize, 0usize);
     for (idx, line) in src.lines().enumerate() {
         let ln = idx + 1;
         if ln > MAX_DSL_LINES { return Err(format!("intent DSL exceeds {MAX_DSL_LINES} lines")); }
@@ -334,6 +353,8 @@ pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
                 for mn in inherited {
                     if nd.not_norm.insert(norm_text(mn.as_str())) {
                         if nd.nots.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_not limit {MAX_CLAUSES} exceeded")); }
+                        total_clauses += 1;
+                        if total_clauses > MAX_TOTAL_CLAUSES { return Err(format!("line {ln}: total clause limit {MAX_TOTAL_CLAUSES} exceeded")); }
                         nd.nots.push(mn);
                     }
                 }
@@ -343,10 +364,14 @@ pub fn parse_intent_dsl(src: &str) -> Result<IntentChain, String> {
                 match kw {
                     "must_hold" => {
                         if nd.holds.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_hold limit {MAX_CLAUSES} exceeded")); }
+                        total_clauses += 1;
+                        if total_clauses > MAX_TOTAL_CLAUSES { return Err(format!("line {ln}: total clause limit {MAX_TOTAL_CLAUSES} exceeded")); }
                         nd.holds.push(txt(arg, ln)?);
                     }
                     "must_not" => {
                         if nd.nots.len() >= MAX_CLAUSES { return Err(format!("line {ln}: must_not limit {MAX_CLAUSES} exceeded")); }
+                        total_clauses += 1;
+                        if total_clauses > MAX_TOTAL_CLAUSES { return Err(format!("line {ln}: total clause limit {MAX_TOTAL_CLAUSES} exceeded")); }
                         let clause: Text<400> = txt(arg, ln)?;
                         nd.not_norm.insert(norm_text(clause.as_str()));
                         nd.nots.push(clause);
@@ -515,6 +540,8 @@ pub fn verify_refinement_edge<'a>(edge: &RefinementEdge, nodes: &Nodes<'a>) -> V
 pub fn verify_intent_chain(chain: &IntentChain, leaf_oracles: bool) -> ChainRes {
     if chain.nodes.len() > MAX_CHAIN_NODES { return Err(vec![IntentViolation::StructuralLimit { scope: "nodes".into(), count: chain.nodes.len(), limit: MAX_CHAIN_NODES }]); }
     if chain.edges.len() > MAX_EDGES { return Err(vec![IntentViolation::StructuralLimit { scope: "edges".into(), count: chain.edges.len(), limit: MAX_EDGES }]); }
+    let total_clauses = chain.nodes.iter().fold(0usize, |acc, nd| acc.saturating_add(nd.must_hold.len()).saturating_add(nd.must_not.len()));
+    if total_clauses > MAX_TOTAL_CLAUSES { return Err(vec![IntentViolation::StructuralLimit { scope: "clauses".into(), count: total_clauses, limit: MAX_TOTAL_CLAUSES }]); }
     let mut edge_parents = Set::new();
     for ed in &chain.edges {
         if !edge_parents.insert(ed.parent_id.as_str()) { return Err(vec![IntentViolation::DuplicateRefinementEdge { parent_id: ed.parent_id.clone() }]); }

@@ -501,7 +501,8 @@ fn strip_block_comments(src: &str) -> String {
             }
             continue;
         }
-        let raw_prefix = if b[i] == b'r' { Some(i + 1) } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' { Some(i + 2) } else { None };
+        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        let raw_prefix = if !boundary { None } else if b[i] == b'r' { Some(i + 1) } else if matches!(b[i], b'b' | b'c') && i + 1 < b.len() && b[i + 1] == b'r' { Some(i + 2) } else { None };
         if let Some(mut j) = raw_prefix {
             let mut hashes = 0usize;
             while j < b.len() && b[j] == b'#' { hashes += 1; j += 1; }
@@ -529,6 +530,58 @@ fn strip_block_comments(src: &str) -> String {
     }
     String::from_utf8(out).unwrap_or_default()
 }
+fn is_attribute_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.first() != Some(&b'#') {
+        return false;
+    }
+    let mut j = 1;
+    if b.get(j) == Some(&b'!') {
+        j += 1;
+    }
+    while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+        j += 1;
+    }
+    b.get(j) == Some(&b'[')
+}
+fn attr_open_brackets(attr: &str) -> i32 {
+    attr.bytes().fold(0, |d, b| {
+        d + if b == b'[' {
+            1
+        } else if b == b']' {
+            -1
+        } else {
+            0
+        }
+    })
+}
+#[rustfmt::skip]
+fn scan_rust_test_fns(src: &str, fns: &mut BTreeSet<String>) {
+    let lines: Vec<&str> = src.lines().collect();
+    let (mut i, mut pending_test, mut disabled) = (0usize, false, false);
+    while i < lines.len() {
+        let line = lines[i].trim();
+        i += 1;
+        if line.is_empty() || line.starts_with("//") { continue; }
+        if is_attribute_line(line) {
+            let mut attr = line.to_string();
+            while attr_open_brackets(&attr) > 0 && i < lines.len() {
+                attr.push(' ');
+                attr.push_str(lines[i].trim());
+                i += 1;
+            }
+            let normalized: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+            if normalized.contains("ignore") || normalized.contains("cfg(any())") || normalized.contains("cfg(not(") { disabled = true; }
+            if !normalized.contains("cfg(") && (normalized.starts_with("#[test]") || normalized.contains("::test]")) { pending_test = true; }
+            continue;
+        }
+        if pending_test && !disabled && let Some(after) = line.split("fn ").nth(1) {
+            let name: String = after.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
+            if !name.is_empty() { fns.insert(name); }
+        }
+        pending_test = false; disabled = false;
+    }
+}
 #[rustfmt::skip]
 fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut sources, mut fns, mut targets) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
@@ -538,22 +591,7 @@ fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
         let parts: Vec<&str> = rel_s.split('/').collect();
         if parts.len() == 4 && parts[0] == "crates" && parts[2] == "tests" && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) { targets.insert(stem.to_string()); }
         let Ok(source) = fs::read_to_string(&path) else { continue; };
-        let stripped = strip_block_comments(&source);
-        let (mut pending_test, mut disabled) = (false, false);
-        for raw in stripped.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with("//") { continue; }
-            if line.starts_with("#[") {
-                if line.contains("ignore") || line.contains("cfg(any())") || line.contains("cfg(not(") { disabled = true; }
-                if !line.contains("cfg(") && (line.starts_with("#[test]") || line.contains("::test]")) { pending_test = true; }
-                continue;
-            }
-            if pending_test && !disabled && let Some(after) = line.split("fn ").nth(1) {
-                let name: String = after.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
-                if !name.is_empty() { fns.insert(name); }
-            }
-            pending_test = false; disabled = false;
-        }
+        scan_rust_test_fns(&strip_block_comments(&source), &mut fns);
     }
     (fns, targets)
 }
@@ -1897,4 +1935,63 @@ fn phase7_intent_spec_net_contract_oracle() {
     assert_producer_model_sources(&root);
     assert_glob_dp_sources(&root);
     assert_pg_lock_order_sources(&root);
+}
+
+#[test]
+fn audit95_witness_scanner_raw_boundary_attributes_and_ignore_whitespace() {
+    for prefix in ["foo_r", "foo_br", "foo_cr"] {
+        let src = format!("let s = {prefix}#\"x\"; /* #[test] fn hidden() {{}} */\n");
+        assert!(!strip_block_comments(&src).contains("hidden"), "{prefix}");
+    }
+    let mut fns = BTreeSet::new();
+    scan_rust_test_fns(
+        "#[cfg( any() )]\n#[test]\nfn spaced_cfg() {}\n#[cfg(\n any()\n)]\n#[test]\nfn multiline_cfg() {}\n#[cfg_attr(feature = \"x\", cfg(any()))]\n#[test]\nfn cfg_attr_any() {}\n# [ignore]\n#[test]\nfn spaced_ignore() {}\n#[test]\nfn visible_test() {}\n",
+        &mut fns,
+    );
+    assert_eq!(fns, BTreeSet::from(["visible_test".to_string()]));
+}
+#[test]
+#[rustfmt::skip]
+fn audit95_model_family_aliases_effort_qualifiers_and_clause_cap() {
+    use spawn_core::coord::{RepoPath, find_test_env_in_production, same_model_family};
+    use std::fmt::Write as _;
+    for (a, b) in [("gpt-4o", "chatgpt-4o-latest"), ("gpt-4o", "chatgpt-4o"), ("claude-sonnet-4", "sonnet-4"), ("model-a", "model-a-v2-fast")] { assert!(same_model_family(a, b), "{a} vs {b}"); }
+    let (sh, sql) = (RepoPath::new("scripts/x.sh").expect("path"), RepoPath::new("db/q.sql").expect("path"));
+    assert_eq!(find_test_env_in_production(&sh, r"x=`echo \` # \``; export SPAWN_GATE_TEST_DB=1").as_deref(), Some("SPAWN_GATE_TEST_DB"));
+    assert_eq!(find_test_env_in_production(&sql, "SELECT $$--$$ AS x; SELECT SPAWN_GATE_TEST_DB FROM t;\n").as_deref(), Some("SPAWN_GATE_TEST_DB"));
+    assert_eq!(find_test_env_in_production(&sql, "SELECT $tag$--$tag$; SELECT SPAWN_GATE_TEST_DB FROM t;\n").as_deref(), Some("SPAWN_GATE_TEST_DB"));
+    let mut dsl = String::from("node root\n  must_hold: g\n");
+    for i in 0..256 { let _ = writeln!(dsl, "  must_not: root clause {i}"); }
+    dsl.push_str("  positive p1: ok\n  counterexample c1: bad\n");
+    for i in 0..1023 { let _ = write!(dsl, "node c{i}\n  must_hold: g\n  inherit root\n  positive p1: ok\n  counterexample c1: bad\n"); }
+    assert!(parse_intent_dsl(&dsl).expect_err("clause amplification must be rejected").contains("clause"));
+    let must_not: Vec<Text<400>> = (0..17).map(|i| Text::new(format!("n{i}")).expect("clause")).collect();
+    let witnesses = NonEmpty::new(vec![Witness::Positive { id: Text::new("p").expect("id"), claim: Text::new("ok").expect("claim"), oracle: None }, Witness::Counterexample { id: Text::new("c").expect("id"), claim: Text::new("bad").expect("claim"), oracle: None }]).expect("witnesses");
+    let nodes: Vec<IntentSpec> = (0..1024).map(|i| IntentSpec { id: Text::new(format!("n{i}")).expect("id"), must_hold: NonEmpty::new(vec![Text::new("g").expect("hold")]).expect("holds"), must_not: NonEmpty::new(must_not.clone()).expect("nots"), witnesses: witnesses.clone(), tightness_checks: vec![] }).collect();
+    let chain = IntentChain { nodes: NonEmpty::new(nodes).expect("nodes"), edges: vec![] };
+    let errs = verify_intent_chain(&chain, false).expect_err("chain clause cap must fail");
+    assert!(errs.iter().any(|v| matches!(v, IntentViolation::StructuralLimit { scope, .. } if scope == "clauses")));
+}
+#[test]
+#[rustfmt::skip]
+fn audit95_bridge_control_sgr_and_remote_inventory_redaction() {
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{RawStyledSnapshot, SnapshotObservation, TerminalLiveState, TerminalOrigin, TuiSnapshot};
+    use spawn_node_proto::terminal_bridge::{BridgeOscStatus, NodeTerminalSummary, RemoteRawSnapshot};
+    let osc = BridgeOscStatus { state: "working".into(), kind: None, progress: None, app: "x\u{1b}]52;c;ZGF0YQ==\u{7}".into(), title: String::new(), msg: String::new() };
+    assert!(osc.validate().is_err(), "OSC 52 control in app must fail");
+    let summary = NodeTerminalSummary { structured_driver: false, driver_kind: None, local: "t1".into(), name: None, origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cwd: "/tmp".into(), title: "title".into(), argv: vec![], labels: BTreeMap::new(), cols: 80, rows: 24, agent: Some("claude\u{1b}x".into()), agent_status: AgentStatus::Unknown, current_activity: None, screen_preview: None, session: None, telemetry: None, turn: 0, keep: false };
+    assert!(summary.validate().is_err(), "ESC in agent must fail");
+    let raw = RemoteRawSnapshot { local: "t1".into(), origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cols: 80, rows: 24, title: None, raw_vt: None, raw_text: None, how: Some("screen\u{7}".into()), complete: true, why: None, osc_status: None, agent: None, agent_status: AgentStatus::Unknown, turn: 0, t3_json: None };
+    assert!(raw.validate().is_err(), "BEL in how must fail");
+    let snap = TuiSnapshot::from_styled_vt(RawStyledSnapshot { address: "t1", cols: 80, rows: 24, live_state: TerminalLiveState::Live { pid: None }, title: Some("t"), raw_vt: "\u{1b}[31\u{7}mA\u{1b}[1;32mB\u{1b}[31\u{9b}mC" }, SnapshotObservation { agent: Some("claude\u{1b}]52;c;x\u{7}".into()), agent_status: AgentStatus::Working, rule: Some("run sk-ant-0123456789abcdef".into()), blocker_visible: false });
+    let styled = snap.styled_lines().expect("styled lines");
+    assert!(styled.iter().all(|l| !l.contains('\u{7}') && !l.contains('\u{9b}')), "{styled:?}");
+    assert!(styled.iter().any(|l| l.contains("\u{1b}[1;32m")), "{styled:?}");
+    assert_eq!(snap.agent(), Some("claude"));
+    assert!(snap.rule().is_some_and(|r| r.contains("[redacted]") && !r.contains("sk-ant-")));
+    let secret = NodeTerminalSummary { structured_driver: false, driver_kind: None, local: "t2".into(), name: None, origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cwd: "/tmp".into(), title: "title sk-ant-0123456789abcdef".into(), argv: vec![], labels: BTreeMap::new(), cols: 80, rows: 24, agent: Some("claude sk-ant-0123456789abcdef".into()), agent_status: AgentStatus::Working, current_activity: Some("act sk-ant-0123456789abcdef".into()), screen_preview: Some(vec!["screen sk-ant-0123456789abcdef".into()]), session: None, telemetry: None, turn: 0, keep: false };
+    assert!(secret.validate().is_ok());
+    let encoded = serde_json::to_string(&secret.to_discovered("n1")).expect("json");
+    assert!(!encoded.contains("sk-ant-") && encoded.contains("[redacted]"), "{encoded}");
 }

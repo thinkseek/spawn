@@ -38,6 +38,27 @@ pub fn is_documentation_path(path: &RepoPath) -> bool {
 pub fn is_pure_binary_asset(path: &RepoPath) -> bool {
     crate::path_role::classify_path(path.as_str()).is_binary_asset()
 }
+fn sql_dollar_tag_end(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    if b.get(j) == Some(&b'$') {
+        return Some(j + 1);
+    }
+    if b.get(j)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+    {
+        j += 1;
+        while b
+            .get(j)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            j += 1;
+        }
+        if b.get(j) == Some(&b'$') {
+            return Some(j + 1);
+        }
+    }
+    None
+}
 fn strip_comments(src: &str, lang: &str) -> String {
     let b = src.as_bytes();
     let (mut out, mut last, mut i) = (String::with_capacity(src.len()), 0usize, 0usize);
@@ -51,10 +72,27 @@ fn strip_comments(src: &str, lang: &str) -> String {
             i = (i + 3).min(b.len());
             continue;
         }
+        if lang == "sql"
+            && b[i] == b'$'
+            && let Some(tag_end) = sql_dollar_tag_end(b, i)
+        {
+            let tag = &b[i..tag_end];
+            let mut j = tag_end;
+            while j + tag.len() <= b.len() && &b[j..j + tag.len()] != tag {
+                j += 1;
+            }
+            i = if j + tag.len() <= b.len() {
+                j + tag.len()
+            } else {
+                b.len()
+            };
+            continue;
+        }
         let q = b[i];
         if matches!(q, b'"' | b'\'' | b'`') && !(q == b'`' && lang == "sql") {
             let esc = match (lang, q) {
-                ("sh" | "bash" | "sql", _) => q == b'"',
+                ("sh" | "bash", _) => matches!(q, b'"' | b'`'),
+                ("sql", _) => q == b'"',
                 ("go", b'`') => false,
                 _ => true,
             };
@@ -66,8 +104,7 @@ fn strip_comments(src: &str, lang: &str) -> String {
             i = (i + 1).min(b.len());
             continue;
         }
-        let slash = matches!(lang, "ts" | "tsx" | "js" | "mjs" | "go" | "sql")
-            && b.get(i.wrapping_sub(1)) != Some(&b'\\');
+        let slash = matches!(lang, "go" | "sql") && b.get(i.wrapping_sub(1)) != Some(&b'\\');
         let end = if slash && b[i..].starts_with(b"/*") {
             src[i + 2..].find("*/").map(|r| i + 4 + r)
         } else if slash

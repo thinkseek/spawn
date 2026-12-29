@@ -1445,8 +1445,7 @@ fn orb_resident_ops_guardian(
     let last_error = if text(&ops["status"], "kind") == Some("needs_owner") {
         text(&ops["status"]["ask"], "reason")
             .or_else(|| text(&ops["status"]["ask"], "text"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(super::super::agent_status::sanitize_activity_line)
             .map_or(Value::Null, |s| json!(s))
     } else {
         Value::Null
@@ -1578,7 +1577,9 @@ fn merged_guardian_json(
         "candidates": beat_g.and_then(|g| g["candidates"].as_array()).cloned(),
         "pid": pid,
         "restarts": beat_g.and_then(|g| g["restarts"].as_u64()).unwrap_or(0),
-        "last_error": beat_g.and_then(|g| text(g, "last_error")).filter(|s| !s.is_empty()),
+        "last_error": beat_g
+            .and_then(|g| text(g, "last_error"))
+            .and_then(super::super::agent_status::sanitize_activity_line),
         "activity": activity,
         "screen_preview": pane.and_then(pane_screen_preview).or_else(|| {
             let lines: Vec<String> = beat_g?
@@ -1607,7 +1608,7 @@ fn guardian_roster_status(
         return json!({
             "kind": "needs_owner",
             "since_ms": updated_at_ms,
-            "ask": {"what": "question", "text": beat_g.and_then(|g| text(g, "last_error"))}
+            "ask": {"what": "question", "text": beat_g.and_then(|g| text(g, "last_error")).and_then(super::super::agent_status::sanitize_activity_line)}
         });
     }
     if let Some(reason) = jev_blocked
@@ -1961,7 +1962,9 @@ pub(in crate::serve) fn project_node_guardians(
             {
                 merged["state"] = json!("blocked");
                 if merged["last_error"].is_null() {
-                    merged["last_error"] = json!(blocked.reason);
+                    merged["last_error"] = json!(
+                        super::super::agent_status::sanitize_activity_line(&blocked.reason)
+                    );
                 }
             }
             let (canonical_session, canonical_agent) = (

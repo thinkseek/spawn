@@ -581,7 +581,11 @@ impl HerdrGlobalClient {
             labels,
             cols: u16::try_from(item["cols"].as_u64().unwrap_or(0)).unwrap_or(0),
             rows: u16::try_from(item["rows"].as_u64().unwrap_or(0)).unwrap_or(0),
-            agent: reading.agent,
+            agent: reading
+                .agent
+                .as_deref()
+                .map(spawn_core::tui::sanitize_title)
+                .filter(|s| !s.is_empty()),
             agent_status: reading.status,
             current_activity: None,
             screen_preview,
@@ -2115,10 +2119,14 @@ pub fn herdr_events_from_snapshot(snap: &TuiSnapshot, is_live: bool) -> Vec<Fuse
 
 fn osc_fallback_reading(osc: &OscStatus) -> AgentReading {
     let status = AgentStatus::from_herdr(&osc.state);
+    let clean = |raw: &str| {
+        let sanitized = spawn_core::tui::sanitize_title(raw);
+        (!sanitized.is_empty()).then_some(sanitized)
+    };
     AgentReading {
-        agent: (!osc.app.is_empty()).then(|| osc.app.clone()),
+        agent: clean(&osc.app),
         status,
-        rule: osc.kind.clone(),
+        rule: osc.kind.as_deref().and_then(clean),
         blocker_visible: status == AgentStatus::Blocked,
         session: None,
         seq: 0,
