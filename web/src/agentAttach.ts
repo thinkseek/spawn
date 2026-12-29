@@ -176,7 +176,8 @@ export function parseReadyMessage(raw: unknown): AttachReadyMessage | null {
     !isPositiveInteger(raw.rows)
   )
     return null;
-  return { type: "ready", mode: raw.mode, address: raw.address, cols: raw.cols, rows: raw.rows };
+  const grid = clampAttachGrid(raw.cols, raw.rows);
+  return { type: "ready", mode: raw.mode, address: raw.address, ...grid };
 }
 
 export function parseSizeMessage(raw: unknown): AttachSizeMessage | null {
@@ -187,7 +188,8 @@ export function parseSizeMessage(raw: unknown): AttachSizeMessage | null {
     !isPositiveInteger(raw.rows)
   )
     return null;
-  return { type: "size", cols: raw.cols, rows: raw.rows };
+  const grid = clampAttachGrid(raw.cols, raw.rows);
+  return { type: "size", ...grid };
 }
 
 export function parseAttachTextMessage(

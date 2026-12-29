@@ -100,6 +100,8 @@ test("ready/size parsers strict", () => {
   for (const bad of [{ type: "size", cols: 0, rows: 30 }, { type: "size", cols: 100, rows: 0 }, { type: "resize", cols: 100, rows: 30 }, { type: "size", cols: 1.2, rows: 30 }])
     assert.equal(parseSizeMessage(bad), null);
   assert.deepEqual(parseAttachTextMessage(ready()), { type: "ready", mode: "observe", address: "t1", cols: 80, rows: 24 });
+  assert.deepEqual(parseReadyMessage({ type: "ready", mode: "observe", address: "t1", cols: 65535, rows: 65535 }), { type: "ready", mode: "observe", address: "t1", cols: 500, rows: 200 });
+  assert.deepEqual(parseSizeMessage({ type: "size", cols: 65535, rows: 65535 }), { type: "size", cols: 500, rows: 200 });
   assert.equal(parseAttachTextMessage("not json{"), null);
   assert.equal(parseAttachTextMessage(JSON.stringify({ type: "ping" })), null);
 });

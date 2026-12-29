@@ -128,6 +128,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
   const mountedRef = useMountedRef();
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadSeqRef = useRef(0);
+  const bindAbortRef = useRef<AbortController | null>(null);
   const mintAbortRef = useRef<AbortController | null>(null);
   const renameAbortRef = useRef<AbortController | null>(null);
   const sessionKey = sessionCacheKey(session);
@@ -161,6 +162,8 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
       loadAbortRef.current?.abort();
       loadAbortRef.current = null;
       loadSeqRef.current += 1;
+      bindAbortRef.current?.abort();
+      bindAbortRef.current = null;
       mintAbortRef.current?.abort();
       mintAbortRef.current = null;
       renameAbortRef.current?.abort();
@@ -175,6 +178,8 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
     loadAbortRef.current?.abort();
     loadAbortRef.current = null;
     loadSeqRef.current += 1;
+    bindAbortRef.current?.abort();
+    bindAbortRef.current = null;
     mintAbortRef.current?.abort();
     mintAbortRef.current = null;
     renameAbortRef.current?.abort();
@@ -237,7 +242,11 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
   }, [loadDevices]);
 
   const handleBindCurrentBrowser = async () => {
-    if (bindingBrowser) return;
+    if (bindingBrowser || !canMutate) return;
+    bindAbortRef.current?.abort();
+    const controller = new AbortController();
+    bindAbortRef.current = controller;
+    const isCurrent = () => mountedRef.current && !controller.signal.aborted;
     setBindingBrowser(true);
     setBindFeedback(null);
     setActionError(null);
@@ -245,12 +254,15 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
     const epochBefore = getAuthEpoch();
     const syncBefore = getAuthSyncEpoch();
     try {
-      const bind = await bindCurrentDeviceCookie({
-        label: bindLabel.trim() || defaultLabel,
-        role: "operator",
-        mint_new: false,
-      });
-      if (!mountedRef.current || bind.kind === "stale") return;
+      const bind = await bindCurrentDeviceCookie(
+        {
+          label: bindLabel.trim() || defaultLabel,
+          role: "operator",
+          mint_new: false,
+        },
+        controller.signal,
+      );
+      if (!isCurrent() || bind.kind === "stale") return;
       if (bind.kind === "refused") {
         setActionError(bind.message);
         return;
@@ -295,7 +307,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
       onSessionChanged();
       void loadDevices();
     } catch (cause) {
-      if (mountedRef.current && authSame(epochBefore, syncBefore)) {
+      if (isCurrent() && authSame(epochBefore, syncBefore)) {
         setActionError(
           cause instanceof Error
             ? cause.message
@@ -303,6 +315,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
         );
       }
     } finally {
+      if (bindAbortRef.current === controller) bindAbortRef.current = null;
       if (mountedRef.current) setBindingBrowser(false);
     }
   };
@@ -388,7 +401,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
   };
 
   const handleRevoke = async (device: DeviceTokenRecord) => {
-    if (revokingId || signOutBusy) return;
+    if (revokingId || signOutBusy || !canMutate) return;
     setRevokingId(device.id);
     setActionError(null);
     const tokenBefore = getServeToken();
@@ -544,7 +557,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
             </div>
           )}
 
-          {session && session.can_mutate && !session.cookie_bound && session.principal !== "local_owner" && (
+          {canMutate && session && !session.cookie_bound && session.principal !== "local_owner" && (
             <div className="mt-3 rounded-control bg-inset p-3 shadow-hairline">
               <p className="text-caption text-muted-foreground">
                 {t("绑定当前设备，以后免密访问。", "Remember this device so it signs in without a token.")}

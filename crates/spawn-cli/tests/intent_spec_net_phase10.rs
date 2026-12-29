@@ -592,7 +592,7 @@ fn assert_serve_deadline_bounds(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {\u{1f}assert_eq!( open.request_read_deadline, Some(base + Duration::from_millis(50)) );\u{1f}assert!(!relay.connections.contains_key(&0)); assert!(gate.severed());",
+        "fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {\u{1f}assert_eq!( open.request_read_deadline, Some(base + UPGRADE_PREP_TIMEOUT) );\u{1f}assert!(!relay.connections.contains_key(&0)); assert!(gate.severed());",
     );
     let rel = "crates/spawn-cli/src/serve/ipc/events.rs";
     let ipc = read_normalized(root, rel);

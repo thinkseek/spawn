@@ -29,6 +29,9 @@ const LINGER: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const ASK_WAIT: Duration = Duration::from_secs(5);
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
+// Covers ADMIN_BRIDGE_DEFAULT_TIMEOUT (12s) + ADMIN_BRIDGE_CONNECT_TIMEOUT (3s) + slack.
+const UPGRADE_PREP_TIMEOUT: Duration = Duration::from_secs(18);
+const RESPONSE_PROBE_MAX: usize = 256;
 const UPGRADE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RELAY_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RELAY_CONTENT_LENGTH: u64 = 4 * 1024 * 1024;
@@ -1393,6 +1396,7 @@ struct Open {
     deadline: StreamDeadline,
     request_read_deadline: Option<Instant>,
     request_read_timeout: Duration,
+    response_probe: Option<Vec<u8>>,
     abort_deadlines: Vec<(u64, Instant)>,
     framing: ClientFraming,
     bridge_used: bool,
@@ -1473,12 +1477,37 @@ impl Open {
     }
 
     fn update_request_read_deadline(&mut self, now: Instant) {
-        if !self.awaiting_request_bytes() {
+        if !self.awaiting_request_bytes() || self.response_probe.is_none() {
             self.request_read_deadline = None;
         } else if self.request_read_deadline.is_none() {
             self.request_read_deadline =
                 Some(now.checked_add(self.request_read_timeout).unwrap_or(now));
         }
+    }
+
+    fn observe_upgrade_response(&mut self, bytes: &[u8]) {
+        if !matches!(self.framing, ClientFraming::Passthrough) {
+            return;
+        }
+        let Some(mut probe) = self.response_probe.take() else {
+            return;
+        };
+        let room = RESPONSE_PROBE_MAX.saturating_sub(probe.len());
+        probe.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        if let Some(nl) = probe.iter().position(|b| *b == b'\n') {
+            let line = trim_bytes(&probe[..nl], |b| matches!(b, b'\r' | b' ' | b'\t'));
+            let status = line
+                .strip_prefix(b"HTTP/1.")
+                .and_then(|rest| rest.get(2..5))
+                .and_then(|digits| std::str::from_utf8(digits).ok())
+                .and_then(|digits| digits.parse::<u16>().ok());
+            probe.clear();
+            if status.is_some_and(|code| (200..1000).contains(&code)) {
+                self.request_read_deadline = None;
+                return;
+            }
+        }
+        self.response_probe = Some(probe);
     }
 
     fn any_deadline_expired(&self, clocks: Clocks) -> bool {
@@ -1535,6 +1564,7 @@ impl Open {
             Ok(0) => Err(Step::BackendEnded),
             Ok(_) if self.expired(clock()) => Err(Step::ClientGone),
             Ok(read) => {
+                self.observe_upgrade_response(&scratch[..read]);
                 self.response_state = ResponseState::Received;
                 self.idle_deadline = None;
                 match send(&self.client, &scratch[..read]) {
@@ -1600,7 +1630,12 @@ impl Open {
                         self.pending_reject = Some(raw);
                     }
                 } else {
-                    self.update_request_read_deadline(clock().monotonic);
+                    let now = clock().monotonic;
+                    if head_done && matches!(self.framing, ClientFraming::Passthrough) {
+                        self.request_read_deadline =
+                            Some(now.checked_add(UPGRADE_PREP_TIMEOUT).unwrap_or(now));
+                    }
+                    self.update_request_read_deadline(now);
                 }
             }
             Err(e) if not_now(&e) => {}
@@ -2258,6 +2293,7 @@ impl Relay {
                 deadline: StreamDeadline::Unbounded,
                 request_read_deadline: Some(now.checked_add(REQUEST_READ_TIMEOUT).unwrap_or(now)),
                 request_read_timeout: REQUEST_READ_TIMEOUT,
+                response_probe: Some(Vec::new()),
                 abort_deadlines: Vec::new(),
                 framing: ClientFraming::new(),
                 bridge_used: false,
