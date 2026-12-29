@@ -1,0 +1,186 @@
+// Formally verified task-recovery cooldown clamping, quota-pool AIMD admission,
+// single-fire reauth gating, and side-effect-safe auto-retry decision kernel
+// for `crates/spawn-core/src/task_recovery.rs`.
+//
+// Mirrors the exact production constants and arithmetic:
+//   MIN_RATE_LIMIT_MS = 1000, DEFAULT_RATE_LIMIT_MS = 30000,
+//   DEFAULT_QUOTA_COOLDOWN_MS = 1800000, MAX_COOLDOWN_MS = 86400000,
+//   CONSECUTIVE_401_REAUTH_THRESHOLD = 2,
+//   DEFAULT_POOL_ADMISSION_CAP = 12, MAX_POOL_ADMISSION_CAP = 64.
+// Every op is pure (zero heap memory, no IO) and free of overflow: cooldown
+// clamps are comparison-only, AIMD steps normalize to [1, clamped cap <= 64],
+// reauth fires at most once per incident, and unknown side effects can never
+// produce a blind auto-retry.
+
+unit spawn.task_recovery_aimd v1
+
+// Closed authentication failure cause matching `AuthFailureCause`.
+type AuthCause = Revoked | Http401
+
+// Closed auto-retry gate disposition matching the retry budget / side-effect guard.
+type RetryGateDecision = AllowAutoRetry
+  | RequireVerify
+  | EscalateBudgetExhausted
+  | RejectNonRetryable
+
+// Clamp a cooldown delay (ms) into [min_ms, max_ms].
+// A zero raw_ms selects default_ms (used for absent Retry-After hints and
+// default quota cooldowns); every absent constant stays inside the bounds.
+// When min_ms > max_ms the helper fails closed to max_ms instead of panicking.
+op clamp_cooldown_ms(
+  raw_ms: i64,
+  min_ms: i64,
+  default_ms: i64,
+  max_ms: i64
+) -> i64
+  budget mem <= 0B, steps <= 20
+  trace  forbid io
+  rule   when min_ms <= max_ms && raw_ms != 0i64 && raw_ms < min_ms => out == min_ms
+  rule   when min_ms <= max_ms && raw_ms != 0i64 && raw_ms > max_ms => out == max_ms
+  rule   when min_ms <= max_ms && raw_ms != 0i64 && raw_ms >= min_ms && raw_ms <= max_ms => out == raw_ms
+  rule   when min_ms <= max_ms && raw_ms == 0i64 && default_ms < min_ms => out == min_ms
+  rule   when min_ms <= max_ms && raw_ms == 0i64 && default_ms > max_ms => out == max_ms
+  rule   when min_ms <= max_ms && raw_ms == 0i64 && default_ms >= min_ms && default_ms <= max_ms => out == default_ms
+  rule   when min_ms <= max_ms => out >= min_ms && out <= max_ms
+  rule   when min_ms > max_ms => out == max_ms
+{
+  let base: i64 = raw_ms;
+  if base == 0i64 {
+    base = default_ms;
+  }
+  if min_ms > max_ms {
+    return max_ms;
+  }
+  if base < min_ms {
+    return min_ms;
+  }
+  if base > max_ms {
+    return max_ms;
+  }
+  return base;
+}
+
+// Clamp a configured quota-pool AIMD admission cap into [1, MAX_POOL_ADMISSION_CAP (64)].
+op aimd_cap_clamp(cap: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when true => out >= 1i64 && out <= 64i64
+  rule   when cap < 1i64 => out == 1i64
+  rule   when cap > 64i64 => out == 64i64
+  rule   when cap >= 1i64 && cap <= 64i64 => out == cap
+{
+  if cap < 1i64 {
+    return 1i64;
+  }
+  if cap > 64i64 {
+    return 64i64;
+  }
+  return cap;
+}
+
+// AIMD additive increase: admit one more concurrent job on success, capped at
+// the clamped ceiling (never above 64, never below 1).
+op aimd_step_on_success(admitted: i64, cap: i64) -> i64
+  budget mem <= 0B, steps <= 20
+  trace  forbid io
+  rule   when true => out >= 1i64 && out <= 64i64
+  rule   when cap >= 1i64 && cap <= 64i64 => out >= 1i64 && out <= cap && cap <= 64i64
+  rule   when cap < 1i64 => out == 1i64
+  rule   when cap > 64i64 && admitted <= 0i64 => out == 1i64
+  rule   when cap > 64i64 && admitted >= 64i64 => out == 64i64
+  rule   when cap > 64i64 && admitted >= 1i64 && admitted < 64i64 => out == admitted + 1i64
+  rule   when cap >= 1i64 && cap <= 64i64 && admitted <= 0i64 => out == 1i64
+  rule   when cap >= 1i64 && cap <= 64i64 && admitted >= 1i64 && admitted < cap => out == admitted + 1i64
+  rule   when cap >= 1i64 && cap <= 64i64 && admitted >= cap => out == cap
+{
+  let c: i64 = aimd_cap_clamp(cap);
+  if admitted <= 0i64 {
+    return 1i64;
+  }
+  if admitted >= c {
+    return c;
+  }
+  return admitted + 1i64;
+}
+
+// AIMD multiplicative decrease: halve the admission ceiling on a 429/quota
+// cooldown, flooring at 1 and capping at the clamped ceiling.
+op aimd_step_on_throttle(admitted: i64, cap: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when true => out >= 1i64 && out <= 64i64
+  rule   when cap >= 1i64 && cap <= 64i64 => out >= 1i64 && out <= cap && cap <= 64i64
+  rule   when cap < 1i64 => out == 1i64
+  rule   when admitted <= 2i64 => out == 1i64
+  rule   when admitted > 2i64 && cap >= 1i64 && cap <= 64i64 && admitted / 2i64 < cap => out == admitted / 2i64
+  rule   when admitted > 2i64 && cap >= 1i64 && cap <= 64i64 && admitted / 2i64 >= cap => out == cap
+  rule   when admitted > 2i64 && cap > 64i64 && admitted / 2i64 < 64i64 => out == admitted / 2i64
+  rule   when admitted > 2i64 && cap > 64i64 && admitted / 2i64 >= 64i64 => out == 64i64
+{
+  let c: i64 = aimd_cap_clamp(cap);
+  let base: i64 = admitted;
+  if base < 0i64 {
+    base = 0i64;
+  }
+  let half: i64 = base / 2i64;
+  if half < 1i64 {
+    return 1i64;
+  }
+  if half > c {
+    return c;
+  }
+  return half;
+}
+
+// Single-fire reauth gate: Revoked triggers immediately, Http401 only once
+// consecutive 401s reach CONSECUTIVE_401_REAUTH_THRESHOLD (2), and an already
+// pending reauth never triggers a duplicate.
+op should_trigger_reauth(
+  cause: AuthCause,
+  consecutive_401s: i64,
+  already_pending: bool
+) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when already_pending => out == false
+  rule   when !already_pending && cause == AuthCause.Revoked => out == true
+  rule   when !already_pending && cause == AuthCause.Http401 && consecutive_401s >= 2i64 => out == true
+  rule   when !already_pending && cause == AuthCause.Http401 && consecutive_401s < 2i64 => out == false
+{
+  if already_pending {
+    return false;
+  }
+  if cause == AuthCause.Revoked {
+    return true;
+  }
+  return consecutive_401s >= 2i64;
+}
+
+// Auto-retry eligibility and side-effect safety gate.
+// Unknown side effects always require verification and can never yield a blind
+// auto-retry; non-retryable faults are rejected; exhausted budgets escalate.
+op decide_auto_retry(
+  side_effect_unknown: bool,
+  fault_allows_auto_retry: bool,
+  retries_used: i64,
+  max_retries: i64
+) -> RetryGateDecision
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when side_effect_unknown => out == RetryGateDecision.RequireVerify
+  rule   when !side_effect_unknown && !fault_allows_auto_retry => out == RetryGateDecision.RejectNonRetryable
+  rule   when !side_effect_unknown && fault_allows_auto_retry && retries_used >= max_retries => out == RetryGateDecision.EscalateBudgetExhausted
+  rule   when !side_effect_unknown && fault_allows_auto_retry && retries_used < max_retries => out == RetryGateDecision.AllowAutoRetry
+  rule   when out == RetryGateDecision.AllowAutoRetry => !side_effect_unknown && fault_allows_auto_retry && retries_used < max_retries
+{
+  if side_effect_unknown {
+    return RetryGateDecision.RequireVerify;
+  }
+  if !fault_allows_auto_retry {
+    return RetryGateDecision.RejectNonRetryable;
+  }
+  if retries_used >= max_retries {
+    return RetryGateDecision.EscalateBudgetExhausted;
+  }
+  return RetryGateDecision.AllowAutoRetry;
+}

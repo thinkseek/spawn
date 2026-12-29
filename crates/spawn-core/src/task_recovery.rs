@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::grading::SkillGrade;
 use crate::node_proto::result::{ResultMeta, RunOutcome, WrapperErrorKind};
+use crate::task_recovery_verified::{
+    spawn_task_recovery_aimd_aimd_cap_clamp, spawn_task_recovery_aimd_aimd_step_on_success,
+    spawn_task_recovery_aimd_aimd_step_on_throttle, spawn_task_recovery_aimd_clamp_cooldown_ms,
+    spawn_task_recovery_aimd_decide_auto_retry, spawn_task_recovery_aimd_should_trigger_reauth,
+};
+
+/// Closed authentication failure cause matching the verified reauth gate.
+pub use crate::task_recovery_verified::SpawnTaskRecoveryAimdAuthCause as AuthCause;
+/// Closed decision of the verified auto-retry eligibility and side-effect gate.
+pub use crate::task_recovery_verified::SpawnTaskRecoveryAimdRetryGateDecision as RetryGateDecision;
 
 /// Default cap on automatic bounded recovery retries before explicit human
 pub const DEFAULT_MAX_AUTO_RETRIES: u32 = 3;
@@ -118,17 +128,20 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: i64) -> Option<i64> {
         return None;
     }
     if let Ok(seconds) = trimmed.parse::<i64>() {
-        return Some(
-            seconds
-                .max(0)
-                .saturating_mul(1_000)
-                .clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS),
-        );
+        return Some(spawn_task_recovery_aimd_clamp_cooldown_ms(
+            seconds.max(0).saturating_mul(1_000),
+            MIN_RATE_LIMIT_MS,
+            MIN_RATE_LIMIT_MS,
+            MAX_COOLDOWN_MS,
+        ));
     }
     parse_utc_timestamp_ms(trimmed).map(|target| {
-        target
-            .saturating_sub(now_ms)
-            .clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS)
+        spawn_task_recovery_aimd_clamp_cooldown_ms(
+            target.saturating_sub(now_ms),
+            MIN_RATE_LIMIT_MS,
+            MIN_RATE_LIMIT_MS,
+            MAX_COOLDOWN_MS,
+        )
     })
 }
 
@@ -342,7 +355,12 @@ fn classify_structured_fault_tag(
 /// Bounded exponential backoff delay in milliseconds for automatic retry
 pub fn bounded_retry_delay_ms(attempt: u32, hint_ms: Option<i64>) -> i64 {
     if let Some(hint) = hint_ms {
-        return hint.clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS);
+        return spawn_task_recovery_aimd_clamp_cooldown_ms(
+            hint,
+            MIN_RATE_LIMIT_MS,
+            MIN_RATE_LIMIT_MS,
+            MAX_COOLDOWN_MS,
+        );
     }
     match attempt {
         0 | 1 => 30_000,
@@ -357,22 +375,60 @@ pub fn bounded_retry_delay_ms(attempt: u32, hint_ms: Option<i64>) -> i64 {
 pub fn cooldown_until_ms(fault: &RemoteFaultKind, now_ms: i64) -> Option<i64> {
     match fault {
         RemoteFaultKind::RateLimited { retry_after_ms } => {
-            let delay = retry_after_ms
-                .unwrap_or(DEFAULT_RATE_LIMIT_MS)
-                .clamp(MIN_RATE_LIMIT_MS, MAX_COOLDOWN_MS);
+            let delay = retry_after_ms.map_or_else(
+                || {
+                    spawn_task_recovery_aimd_clamp_cooldown_ms(
+                        0,
+                        MIN_RATE_LIMIT_MS,
+                        DEFAULT_RATE_LIMIT_MS,
+                        MAX_COOLDOWN_MS,
+                    )
+                },
+                |raw| {
+                    spawn_task_recovery_aimd_clamp_cooldown_ms(
+                        raw,
+                        MIN_RATE_LIMIT_MS,
+                        MIN_RATE_LIMIT_MS,
+                        MAX_COOLDOWN_MS,
+                    )
+                },
+            );
             Some(now_ms.saturating_add(delay))
         }
         RemoteFaultKind::QuotaExhausted { reset_at_ms } => {
-            Some(reset_at_ms.filter(|ts| *ts > now_ms).map_or_else(
-                || now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS),
-                |ts| ts.min(now_ms.saturating_add(MAX_COOLDOWN_MS)),
-            ))
+            let raw = reset_at_ms
+                .filter(|ts| *ts > now_ms)
+                .map_or(0, |ts| ts.saturating_sub(now_ms));
+            let delay = spawn_task_recovery_aimd_clamp_cooldown_ms(
+                raw,
+                1,
+                DEFAULT_QUOTA_COOLDOWN_MS,
+                MAX_COOLDOWN_MS,
+            );
+            Some(now_ms.saturating_add(delay))
         }
         RemoteFaultKind::AuthFailure { .. }
         | RemoteFaultKind::NodeDisconnect {}
         | RemoteFaultKind::ExitNoCommits { .. }
         | RemoteFaultKind::UnknownSideEffect { .. } => None,
     }
+}
+
+/// Decide whether a fault permits bounded automatic retry, requiring human
+/// verification when side effects are unknown and escalating exhausted budgets.
+#[must_use]
+pub fn decide_auto_retry(
+    side_effect_unknown: bool,
+    fault_allows_auto_retry: bool,
+    retries_used: i64,
+    max_retries: i64,
+) -> RetryGateDecision {
+    spawn_task_recovery_aimd_decide_auto_retry(
+        side_effect_unknown,
+        fault_allows_auto_retry,
+        retries_used,
+        max_retries,
+    )
 }
 
 /// Authentication standing of one quota pool.
@@ -573,7 +629,8 @@ impl PoolTracker {
     /// Create a tracker with a specific AIMD ceiling cap.
     pub fn with_cap(cap: u32) -> Self {
         Self {
-            cap: cap.clamp(1, MAX_POOL_ADMISSION_CAP),
+            cap: u32::try_from(spawn_task_recovery_aimd_aimd_cap_clamp(i64::from(cap)))
+                .unwrap_or(1),
             ..Self::default()
         }
     }
@@ -613,7 +670,11 @@ impl PoolTracker {
                         .cooling_until_ms
                         .map_or(*cooling_until_ms, |prev| prev.max(*cooling_until_ms)),
                 );
-                entry.admitted = (entry.admitted / 2).max(1).min(entry.cap);
+                entry.admitted = u32::try_from(spawn_task_recovery_aimd_aimd_step_on_throttle(
+                    i64::from(entry.admitted),
+                    i64::from(entry.cap),
+                ))
+                .unwrap_or(1);
                 entry.next_admit_at_ms = None;
                 PoolEventOutcome::Updated {}
             }
@@ -632,14 +693,18 @@ impl PoolTracker {
             } => {
                 let entry = self.entry(pool_id);
                 let already_triggered = entry.needs_reauth();
-                let should_trigger = match cause {
-                    AuthFailureCause::Revoked {} => !already_triggered,
-                    AuthFailureCause::Http401 {} => {
-                        entry.consecutive_401 = entry.consecutive_401.saturating_add(1);
-                        !already_triggered
-                            && entry.consecutive_401 >= CONSECUTIVE_401_REAUTH_THRESHOLD
-                    }
+                if matches!(cause, AuthFailureCause::Http401 {}) {
+                    entry.consecutive_401 = entry.consecutive_401.saturating_add(1);
+                }
+                let verified_cause = match cause {
+                    AuthFailureCause::Revoked {} => AuthCause::Revoked,
+                    AuthFailureCause::Http401 {} => AuthCause::Http401,
                 };
+                let should_trigger = spawn_task_recovery_aimd_should_trigger_reauth(
+                    verified_cause,
+                    i64::from(entry.consecutive_401),
+                    already_triggered,
+                );
                 if should_trigger {
                     entry.auth_state = PoolAuthState::ReauthRequired {
                         triggered_at_ms: *at_ms,
@@ -658,7 +723,11 @@ impl PoolTracker {
             QuotaPoolEvent::Succeeded { pool_id } => {
                 let entry = self.entry(pool_id);
                 entry.consecutive_401 = 0;
-                entry.admitted = entry.admitted.saturating_add(1).min(entry.cap);
+                entry.admitted = u32::try_from(spawn_task_recovery_aimd_aimd_step_on_success(
+                    i64::from(entry.admitted),
+                    i64::from(entry.cap),
+                ))
+                .unwrap_or(1);
                 PoolEventOutcome::Updated {}
             }
             QuotaPoolEvent::ReauthCompleted { pool_id, .. } => {
@@ -1808,3 +1877,7 @@ pub fn build_recovery_view(
         updated_at_ms: state.updated_at_ms,
     })
 }
+
+#[cfg(test)]
+#[path = "task_recovery_tests.rs"]
+mod tests;

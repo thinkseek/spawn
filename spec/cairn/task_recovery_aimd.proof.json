@@ -1,0 +1,20 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "task_recovery_aimd.ca", "sha256": "da3850214e7b71e5f8c577c6ec8cd0e4a4849aba925265072c1b72255898b9c8"}
+  ],
+  "canonical_ir_sha256": "d5e7eb708d3f5864a4db4b2ebf80c19fef7a67dbe4b8e6f25e71b13c93ceb8b2",
+  "verify_llvm_ir_sha256": "c262aef1a2fe83397a9e55d113a1043b060d4a130bcb8de9983c3fe909b17949",
+  "release_llvm_ir_sha256": "3b7b47659e98bcae8110c5dc056600c2dc893c9901cd5fc5f41a2ea0c600bcb7",
+  "header_sha256": "8973df9e3c15b76cbfd2067ae2a29d2375e22690a32fac6343afb04315c8c196",
+  "emitted_targets": ["rust"],
+  "rust_sha256": "0736a88c9730053e15164f9932930d00006c6427dd92cc5cc87bebdaa38c25ce",
+  "native_archive_sha256": "91c9105497c9eb4dd14baf4a48db8636b3dfc83402568d0a72b005af09f4e438",
+  "verified_cases": 943,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

@@ -151,6 +151,11 @@ pub mod server_error;
 pub mod shell;
 pub mod stage_progress;
 pub mod task_recovery;
+/// Cairn-verified zero-unsafe task recovery cooldown/AIMD/reauth/retry-gate kernel
+/// (`spec/cairn/task_recovery_aimd.ca`, `spec/cairn/task_recovery_aimd.proof.json`).
+#[allow(missing_docs, clippy::manual_range_contains)]
+#[rustfmt::skip]
+pub mod task_recovery_verified;
 pub mod time;
 pub mod transcripts;
 pub mod tui;
