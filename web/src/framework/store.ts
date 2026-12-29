@@ -149,6 +149,7 @@ export interface ResourceHandle<T> {
 export interface ResourceStoreDeps<TSignal = unknown, TTopic extends string = string> {
   reader?: ResourceReader;
   markFresh?: FreshSignalMarker;
+  markRevalidate?: FreshSignalMarker;
   resolveTopics?: TopicResolver<TSignal, TTopic>;
   maxEntries?: number;
   now?: () => number;
@@ -168,9 +169,11 @@ type ReadOutcome<T> =
   | { kind: "suspended" }
   | { kind: "superseded" };
 
+type ReadUrgency = "shared" | "revalidate" | "fresh";
+
 interface ActiveRead {
   readonly seq: number;
-  readonly fresh: boolean;
+  readonly urgency: ReadUrgency;
   promise: Promise<ReadOutcome<unknown>>;
 }
 
@@ -218,6 +221,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   private readonly resetListeners = new Set<() => void>();
   private readonly reader: ResourceReader | null;
   private readonly markFreshMarker: FreshSignalMarker;
+  private readonly markRevalidateMarker: FreshSignalMarker;
   private readonly resolveTopicsFn: TopicResolver<TSignal, TTopic>;
   private readonly maxEntries: number | null;
   private readonly now: () => number;
@@ -240,6 +244,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   constructor(deps: ResourceStoreDeps<TSignal, TTopic> = {}) {
     this.reader = deps.reader ?? null;
     this.markFreshMarker = deps.markFresh ?? ((s) => s);
+    this.markRevalidateMarker = deps.markRevalidate ?? ((s) => s);
     this.resolveTopicsFn = deps.resolveTopics ?? (() => []);
     this.maxEntries = deps.maxEntries && deps.maxEntries > 0 ? Math.floor(deps.maxEntries) : null;
     this.now = deps.now ?? (() => Date.now());
@@ -471,7 +476,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     entry.refcount += 1;
     entry.lastUsed = this.now();
     if (this.suspended && prevTotal === 0) this.suspended = false;
-    if (entry.refcount === 1) this.kick(entry, false);
+    if (entry.refcount === 1) this.kick(entry, "shared");
     let released = false;
     return () => {
       if (released) return;
@@ -495,7 +500,10 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     const entry = this.requireEntry(url);
     if (this.suspended) return entry.snapshot.data as T;
     try {
-      await this.readEntryOutcome<T>(entry, { fresh: options.fresh ?? false, quiet: false });
+      await this.readEntryOutcome<T>(entry, {
+        urgency: options.fresh ? "fresh" : "shared",
+        quiet: false,
+      });
     } finally {
       this.rearmPollIfIdle(entry);
     }
@@ -523,12 +531,12 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
   private fireInvalidation(entry: Entry<TTopic>): void {
     this.clearInvalidationTimer(entry);
     entry.lastInvalidationAt = this.now();
-    this.kick(entry, true);
+    this.kick(entry, "revalidate");
   }
 
   private invalidateEntry(entry: Entry<TTopic>): void {
     if (!this.canRun(entry) || !this.visible) return;
-    if (entry.activeRead?.fresh) {
+    if (entry.activeRead && entry.activeRead.urgency !== "shared") {
       entry.pendingInvalidation = true;
       return;
     }
@@ -560,7 +568,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     for (const entry of this.activeEntries()) {
       this.clearPollTimer(entry);
       this.clearInvalidationTimer(entry);
-      if (visible) this.kick(entry, true);
+      if (visible) this.kick(entry, "revalidate");
       else this.schedulePoll(entry);
     }
   }
@@ -572,7 +580,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     if (this.suspended || options?.kick === false || !changed) return;
     for (const entry of this.activeEntries()) {
       this.clearPollTimer(entry);
-      this.kick(entry, true);
+      this.kick(entry, "revalidate");
     }
   }
 
@@ -635,7 +643,7 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       if (revalidate && entry.refcount > 0) {
         entry.pollTimer = this.setTimer(() => {
           entry.pollTimer = undefined;
-          if (this.canRun(entry)) this.kick(entry, true);
+          if (this.canRun(entry)) this.kick(entry, "fresh");
         }, 0);
       }
     }
@@ -748,32 +756,36 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
     }
     let outcome: ReadOutcome<unknown> | null = null;
     try {
-      outcome = await this.readEntryOutcome(entry, { fresh: false, quiet: false });
+      outcome = await this.readEntryOutcome(entry, { urgency: "shared", quiet: false });
     } catch {
       /* recorded on snapshot */
     }
     if (outcome === null || outcome.kind === "ok") this.rearmPollIfIdle(entry);
   }
 
-  private kick(entry: Entry<TTopic>, fresh: boolean): void {
+  private kick(entry: Entry<TTopic>, urgency: ReadUrgency): void {
     if (!this.canRun(entry)) return;
     if (!entry.hasServer && entry.status !== "loading") {
       entry.status = "loading";
       this.bump(entry);
       if (!this.canRun(entry)) return;
     }
-    if (fresh && entry.activeRead?.fresh) {
+    if (urgency === "revalidate" && entry.activeRead && entry.activeRead.urgency !== "shared") {
       entry.pendingInvalidation = true;
       return;
     }
-    void this.readEntryOutcome(entry, { fresh, quiet: false })
+    if (urgency === "fresh" && entry.activeRead?.urgency === "fresh") {
+      entry.pendingInvalidation = true;
+      return;
+    }
+    void this.readEntryOutcome(entry, { urgency, quiet: false })
       .catch(() => undefined)
       .finally(() => this.rearmPollIfIdle(entry));
   }
 
   private readEntryOutcome<T = unknown>(
     entry: Entry<TTopic>,
-    options: { fresh: boolean; quiet: boolean },
+    options: { urgency: ReadUrgency; quiet: boolean },
   ): Promise<ReadOutcome<T>> {
     if (this.disposed) return Promise.resolve({ kind: "disposed" });
     if (this.suspended) return Promise.resolve({ kind: "suspended" });
@@ -787,11 +799,16 @@ export class ResourceStore<TSignal = unknown, TTopic extends string = string> {
       !this.suspended &&
       entry.readSeq === seq &&
       (!startedRetained || entry.refcount > 0);
-    const signal = options.fresh ? this.markFreshMarker(controller.signal) : controller.signal;
+    const signal =
+      options.urgency === "fresh"
+        ? this.markFreshMarker(controller.signal)
+        : options.urgency === "revalidate"
+          ? this.markRevalidateMarker(controller.signal)
+          : controller.signal;
 
     const slot: ActiveRead = {
       seq,
-      fresh: options.fresh,
+      urgency: options.urgency,
       promise: null as unknown as Promise<ReadOutcome<unknown>>,
     };
     entry.activeRead = slot;
