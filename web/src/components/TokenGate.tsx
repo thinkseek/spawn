@@ -1,4 +1,4 @@
-import { Eye, EyeOff, Laptop, LockKeyhole, Orbit } from "lucide-react";
+import { Eye, EyeOff, Laptop, LockKeyhole } from "lucide-react";
 import { useId, useMemo, useState, type FormEvent } from "react";
 
 import {
@@ -182,13 +182,20 @@ export function TokenGate(p: TokenGateProps) {
   return (
     <AuthGateShell ariaLabelledBy="token-gate-title">
       <div className="flex items-center gap-3">
-              <span className="grid size-9 shrink-0 place-items-center rounded-control border border-border-strong bg-inset text-foreground">
-                <Orbit size={18} strokeWidth={2} />
+              <span className="grid size-9 shrink-0 place-items-center overflow-hidden rounded-control">
+                <svg viewBox="0 0 32 32" fill="none" className="size-full" aria-hidden="true">
+                  <rect width="32" height="32" rx="8" fill="#161a18" />
+                  <rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" strokeWidth="1.5" />
+                  <rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f" />
+                  <path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" strokeWidth="2.4" strokeLinecap="round" />
+                </svg>
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <span className="text-body font-semibold tracking-tight text-foreground">
-                    Spawn
+                  <span className="flex items-baseline gap-1 text-body font-semibold tracking-tight text-foreground">
+                    <span>ThinkSeek</span>
+                    <span className="font-normal text-muted-foreground">/</span>
+                    <span className="font-medium text-muted-foreground">Spawn</span>
                   </span>
                   {host && (
                     <span className="truncate rounded-chip bg-muted px-1.5 py-0.5 font-mono text-micro text-muted-foreground">

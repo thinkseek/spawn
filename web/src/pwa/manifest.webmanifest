@@ -1,13 +1,13 @@
 {
-  "name": "Spawn",
+  "name": "Spawn · ThinkSeek",
   "short_name": "Spawn",
-  "description": "The Spawn fleet: approvals, Master Control and the live log.",
+  "description": "ThinkSeek Lab Spawn fleet: approvals, Master Control and the live log.",
   "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#18181b",
-  "theme_color": "#18181b",
+  "background_color": "#121514",
+  "theme_color": "#121514",
   "icons": [
     { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
     { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
