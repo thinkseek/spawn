@@ -472,11 +472,10 @@ pub(super) fn sync_bare_repo(source: &str, branch: &str) -> UpstreamSyncOutcome 
 }
 
 fn git_mktree_missing(dir: &str, input: &str) -> Result<String, String> {
-    let mut child = Command::new("git")
+    let mut child = crate::sources::controller_git()
         .arg("--git-dir")
         .arg(dir)
         .args(["mktree", "--missing"])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -531,11 +530,10 @@ fn rewrite_top_tree_entry(
 }
 
 fn hydrate_thin_commit_blobs(source: &str, commit: &str) -> Result<(), String> {
-    let status = Command::new("git")
+    let status = crate::sources::controller_git()
         .arg("--git-dir")
         .arg(source)
         .args(["archive", "--format=tar", commit])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
@@ -659,11 +657,10 @@ fn update_refs_transaction(
         }
     }
     input.push_str("commit\n");
-    let mut child = Command::new("git")
+    let mut child = crate::sources::controller_git()
         .arg("--git-dir")
         .arg(source)
         .args(["update-ref", "--stdin"])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -961,6 +958,7 @@ pub(super) fn prepare_pr_commit(
         &mpath,
         &[
             "push",
+            "--no-verify",
             "--quiet",
             "--force",
             "--",
@@ -1011,7 +1009,10 @@ fn open_pr(
     } else {
         mpath.as_ref()
     };
-    git_in(push_dir, &["push", "--quiet", "--", remote_url, &spec])?;
+    git_in(
+        push_dir,
+        &["push", "--no-verify", "--quiet", "--", remote_url, &spec],
+    )?;
     drop(hold);
     let (title, body) = msg.split_once("\n\n").unwrap_or((msg.as_str(), ""));
     let args = [
@@ -1160,16 +1161,16 @@ fn load_graft_token() -> Result<Option<Zeroizing<String>>, String> {
 }
 
 fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("git");
-    cmd.arg("--git-dir")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let is_loopback = args
-        .iter()
-        .any(|a| a.starts_with("http://127.0.0.1") || a.starts_with("http://[::1]"));
+    let mut cmd = crate::sources::controller_git();
+    cmd.arg("--git-dir").arg(dir).args(args);
+    let is_loopback = args.iter().any(|a| a.starts_with("http://"))
+        && args
+            .iter()
+            .filter(|a| a.starts_with("http://"))
+            .all(|a| crate::config::is_loopback_http(a));
     if is_loopback {
-        cmd.env_remove("http_proxy")
+        cmd.env("GIT_ALLOW_PROTOCOL", "file:https:ssh:http")
+            .env_remove("http_proxy")
             .env_remove("https_proxy")
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY");
@@ -1239,7 +1240,15 @@ pub(super) fn push_lease_to(
     let spec = format!("{new_oid}:refs/heads/{short_br}");
     git_in_with_bearer(
         dir,
-        &["push", "--quiet", &lease, "--", git_url, &spec],
+        &[
+            "push",
+            "--no-verify",
+            "--quiet",
+            &lease,
+            "--",
+            git_url,
+            &spec,
+        ],
         token,
     )?;
     Ok(())
@@ -1500,6 +1509,7 @@ pub(super) fn push_attest_and_land_graft(
         &mpath,
         &[
             "push",
+            "--no-verify",
             "-o",
             &opt_title,
             "-o",

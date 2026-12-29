@@ -208,12 +208,8 @@ pub(crate) struct Keys {
 
 impl Keys {
     pub(crate) fn segment(&self, name: &str) -> String {
-        format!(
-            "{}{}/segments/{}/{name}",
-            self.prefix,
-            self.area,
-            &name[..2.min(name.len())]
-        )
+        let shard: String = name.chars().take(2).collect();
+        format!("{}{}/segments/{shard}/{name}", self.prefix, self.area)
     }
     pub(crate) fn manifests(&self) -> String {
         format!(
@@ -1273,3 +1269,22 @@ fn host_name() -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod audit131_tests {
+    use super::Keys;
+
+    #[test]
+    fn segment_shard_is_utf8_boundary_safe() {
+        let keys = Keys {
+            prefix: "p/".into(),
+            area: "transcripts".into(),
+            host: "h".into(),
+            account: "a".into(),
+        };
+        assert_eq!(keys.segment("abcdef"), "p/transcripts/segments/ab/abcdef");
+        assert_eq!(keys.segment("éclair"), "p/transcripts/segments/éc/éclair");
+        assert_eq!(keys.segment("é"), "p/transcripts/segments/é/é");
+        assert_eq!(keys.segment(""), "p/transcripts/segments//");
+    }
+}

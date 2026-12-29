@@ -245,8 +245,26 @@ pub(crate) fn controller_git() -> Command {
     let program = "git";
     let mut command = spawn_host::git_command(program);
     command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.sshCommand=ssh",
+            "-c",
+            "credential.helper=",
+        ])
         .env("GIT_ALLOW_PROTOCOL", ALLOWED_PROTOCOLS)
         .env("GIT_PROTOCOL_FROM_USER", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null());
     command
 }
@@ -3536,6 +3554,54 @@ mod tests {
             "small2.txt",
             "big2.bin",
         );
+    }
+
+    #[test]
+    fn controller_git_and_inventory_ignore_repo_fsmonitor_hooks() {
+        let base = tmp_base("controller-git-fsmonitor");
+        let (repo, marker, hook) = (
+            base.join("repo"),
+            base.join("fsmonitor-ran"),
+            base.join("fsmonitor.sh"),
+        );
+        std::fs::create_dir_all(&repo).expect("repo");
+        let repo_s = repo.to_string_lossy().to_string();
+        git(&["init", "-q", &repo_s]).expect("init");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nprintf '1\\n0\\n\\0'\n",
+                marker.display()
+            ),
+        )
+        .expect("hook");
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        git(&[
+            "-C",
+            &repo_s,
+            "config",
+            "core.fsmonitor",
+            hook.to_str().unwrap(),
+        ])
+        .unwrap();
+        std::fs::write(repo.join("new.txt"), b"new").unwrap();
+        let out = super::controller_git()
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(!marker.exists(), "controller_git ran repo fsmonitor");
+        let inv = crate::feature_inventory::collect_inventory(
+            &repo,
+            &spawn_core::feature_coverage::BoundaryPolicy::default_generic_boundary("test"),
+        )
+        .unwrap();
+        assert!(inv.iter().any(|e| e.path == "new.txt"));
+        assert!(!marker.exists(), "collect_inventory ran repo fsmonitor");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

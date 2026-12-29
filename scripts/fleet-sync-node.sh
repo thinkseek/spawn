@@ -46,7 +46,10 @@ if [ "$units_set" = 0 ]; then
   [ "$mode" != full ] || units="spawn-core.service $units"
 fi
 
-is_url() { [[ "$1" == http://* || "$1" == https://* ]]; }
+is_url() { [[ "$1" == https://* ]]; }
+reject_plaintext_url() {
+  [[ "$1" != http://* ]] || die "refusing plaintext http URL (use https): $(redact_url "$1")"
+}
 shown() { is_url "$1" && redact_url "$1" || printf '%s' "$1"; }
 init_sha256_tools
 
@@ -54,9 +57,10 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/fleet-sync-node.XXXXXX") lock_dir=""
 trap 'rm_tree "$scratch"; [ -z "$lock_dir" ] || rmdir "$lock_dir" 2>/dev/null || true' EXIT
 
 fetch() {
+  reject_plaintext_url "$1"
   if is_url "$1"; then
     command -v curl >/dev/null 2>&1 || die "curl is needed to fetch $(shown "$1")"
-    curl -fsSL --proto '=https,http' --retry 3 --max-time 600 --speed-limit 32768 --speed-time 60 -o "$2" -- "$1" || die "could not fetch $(shown "$1")"
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --max-redirs 3 --retry 3 --max-time 600 --speed-limit 32768 --speed-time 60 -o "$2" -- "$1" || die "could not fetch $(shown "$1")"
   else [ -f "$1" ] || die "no such file: $1"; cp -- "$1" "$2"; fi
 }
 
@@ -96,6 +100,7 @@ if [ -n "$source_dir" ]; then
   [ -n "$artifacts" ] || artifacts="$source_dir/target/release"
 fi
 [ -n "$artifacts" ] || die "no artifact source"
+reject_plaintext_url "$artifacts"
 if is_url "$artifacts"; then [ "$have_checksums" = 1 ] || die "URL artifacts need checksums"
 else [ -d "$artifacts" ] || die "artifact directory not found: $artifacts"; fi
 
@@ -149,7 +154,7 @@ if [ "$mode" = full ]; then
   rm_tree "$web_staged"; staged+=("$web_staged")
   if is_url "$artifacts" || [ -f "$artifacts/web.tar.gz" ] || [ -n "${want_sha[web.tar.gz]:-}" ]; then
     (stage_one web.tar.gz "$scratch/web.tar.gz") || { discard_staged; exit 1; }
-    mkdir -p "$web_staged"; tar -xzf "$scratch/web.tar.gz" -C "$web_staged" || { discard_staged; die "web.tar.gz does not extract"; }
+    mkdir -p "$web_staged"; tar --no-same-owner --no-same-permissions -xzf "$scratch/web.tar.gz" -C "$web_staged" || { discard_staged; die "web.tar.gz does not extract"; }
   elif [ -d "$artifacts/web" ]; then
     [ "$have_checksums" = 0 ] || { discard_staged; die "checksums given but web.tar.gz is not listed"; }
     cp -R -- "$artifacts/web" "$web_staged"

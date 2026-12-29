@@ -17,7 +17,7 @@ use spawn_postgres::{RawSessionFilter, RawSessionSegmentRow};
 use zeroize::Zeroizing;
 
 use crate::Flags;
-use crate::config::open_store;
+use crate::config::{curl_config_quoted, curl_proto_for, open_store};
 
 pub(crate) const USAGE: &str = "\
 usage: spawn raw-archive pubkey --from <existing-key-file|->
@@ -526,15 +526,16 @@ impl S3Reader {
     fn get_object(&self, key: &str) -> Result<Vec<u8>, String> {
         let raw_path = format!("/{}/{}", self.bucket, key);
         let url = format!("{}{}", self.endpoint, uri_encode(&raw_path, false));
+        let proto = curl_proto_for(&self.endpoint)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let headers = SigV4 { host: &self.host, region: &self.region, service: "s3", access_key_id: &self.access_key, secret_access_key: &self.secret_key }
             .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
         let mut cfg = Zeroizing::new(format!(
-            "silent\nshow-error\nfail\nconnect-timeout = 15\nmax-time = 600\nmax-filesize = {MAX_CIPHERTEXT_BYTES}\nurl = \"{}\"\nheader = \"Host: {}\"\n",
-            url.replace('"', "\\\""), self.host
+            "silent\nshow-error\nfail\nconnect-timeout = 15\nmax-time = 600\nmax-filesize = {MAX_CIPHERTEXT_BYTES}\nurl = {}\nheader = {}\n",
+            curl_config_quoted("S3 url", &url)?, curl_config_quoted("S3 Host header", &format!("Host: {}", self.host))?
         ));
-        for (k, v) in headers { let _ = writeln!(cfg, "header = \"{k}: {v}\""); }
-        let mut child = Command::new("curl").args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        for (k, v) in headers { let _ = writeln!(cfg, "header = {}", curl_config_quoted("S3 header", &format!("{k}: {v}"))?); }
+        let mut child = Command::new("curl").args(["-q", "--proto", proto, "--proto-redir", "=https", "--max-redirs", "0", "--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| format!("spawn curl: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() { stdin.write_all(cfg.as_bytes()).map_err(|e| format!("curl stdin: {e}"))?; }
         let mut bytes = Vec::new();
@@ -571,5 +572,23 @@ mod audit102_tests {
         assert!(check_ciphertext_len(1, max).is_ok());
         assert!(check_ciphertext_len(1, max + 1).is_err());
         assert!(check_ciphertext_len(1, -1).is_err());
+    }
+
+    #[test]
+    fn raw_archive_s3_rejects_curl_config_injection() {
+        for endpoint in [
+            "https://r2.example\nurl = \"http://evil\"",
+            "http://169.254.169.254",
+        ] {
+            let reader = S3Reader {
+                endpoint: endpoint.into(),
+                host: "r2.example".into(),
+                bucket: "b".into(),
+                region: "auto".into(),
+                access_key: Zeroizing::new("a".into()),
+                secret_key: Zeroizing::new("s".into()),
+            };
+            assert!(reader.get_object("k").is_err(), "{endpoint:?}");
+        }
     }
 }
