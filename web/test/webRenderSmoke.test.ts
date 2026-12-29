@@ -372,6 +372,19 @@ test("structured context presents evidence without a causal badge", () => {
   hasAll(renderAt("en", ContextDetails, { item: question, text: question.subject.text }), ["Which provider should we wire next?"]);
 });
 
+test("ContextDetails phase labels fall back safely for prototype-chain keys", () => {
+  for (const key of ["constructor", "toString", "__proto__"]) {
+    const item = alertItemFixture({
+      subject: {
+        kind: "task_stall", task: 7, task_state: key, job: "job", job_state: key, reason: "stuck", node: null,
+      },
+    });
+    const html = renderAt("zh", ContextDetails, { item, text: "stalled" });
+    hasAll(html, [key]);
+    assert.equal(html.includes("function"), false);
+  }
+});
+
 test("#620 InboxView queues only active items, with snooze, and folds Working, Snoozed and Settled", () => {
   const settled = { ...nonAlertItemFixture(), key: "q:settled", attention: { kind: "settled", settled_at_ms: T0 } };
   const snoozed = { ...nonAlertItemFixture(), key: "q:snoozed", attention: { kind: "snoozed", wake_at_ms: T0 + 1 } };

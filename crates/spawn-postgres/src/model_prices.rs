@@ -56,7 +56,7 @@ impl PostgresStore {
         preset: Option<&Value>,
     ) -> Result<(Option<i64>, i64), StoreError> {
         let db = |e| crate::backend(&e);
-        self.in_tx(|tx| {
+        let count: i64 = self.in_tx(|tx| {
             tx.batch_execute(
                 "select spawn_lock_migrate_shared(); select pg_advisory_xact_lock(1399957341)",
             )
@@ -76,7 +76,7 @@ impl PostgresStore {
                 ModelPrice::Like(name) => lookup(name)?,
             };
             if matches!(declaration, ModelPrice::Lookup {}) && preset.is_none() {
-                return Ok((None, 0));
+                return Ok(0);
             }
             let explicit = !matches!(declaration, ModelPrice::Lookup {});
             tx.execute(
@@ -88,12 +88,24 @@ impl PostgresStore {
                 &[&model, &rates, &explicit],
             )
             .map_err(db)?;
-            let event = preset
-                .map(|r| tx.query_one("select spawn_grading_record($1)", &[&crate::control_mask::masked(r)]).map(|row| row.get(0)))
-                .transpose()
-                .map_err(db)?;
-            let count = tx.query_one("select spawn_cost_backfill_unpriced($1)", &[prices]).map_err(db)?.get(0);
-            Ok((event, count))
-        })
+            Ok(tx
+                .query_one("select spawn_cost_backfill_unpriced($1)", &[prices])
+                .map_err(db)?
+                .get(0))
+        })?;
+        let event: Option<i64> = preset
+            .map(|r| {
+                self.in_tx(|tx| {
+                    Ok(tx
+                        .query_one(
+                            "select spawn_grading_record($1)",
+                            &[&crate::control_mask::masked(r)],
+                        )
+                        .map_err(db)?
+                        .get(0))
+                })
+            })
+            .transpose()?;
+        Ok((event, count))
     }
 }

@@ -2227,6 +2227,22 @@ impl PostgresStore {
         self.in_tx(|tx| {
             tx.execute("select spawn_lock_migrate_shared()", &[])
                 .map_err(|e| backend(&e))?;
+            tx.execute(
+                "select pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()))",
+                &[],
+            )
+            .map_err(|e| backend(&e))?;
+            tx.execute(
+                "select pg_advisory_xact_lock(1399957402, spawn_mission_lock_key(mission_id))
+                   from mission_tasks where id = $1",
+                &[&task as &(dyn postgres::types::ToSql + Sync)],
+            )
+            .map_err(|e| backend(&e))?;
+            tx.execute(
+                "select pg_advisory_xact_lock(1399957401, hashtext('session_control'))",
+                &[],
+            )
+            .map_err(|e| backend(&e))?;
             Ok(tx
                 .query_one(
                     "with parked as (

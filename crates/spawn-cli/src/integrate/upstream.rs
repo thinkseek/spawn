@@ -954,6 +954,7 @@ pub(super) fn prepare_pr_commit(
         &[&clean_tree, "-p", base, "-m", body],
     )?;
     let stage_ref = "refs/spawn-staging/pr";
+    crate::sources::reject_local_push_hooks(source)?;
     git_in(
         &mpath,
         &[

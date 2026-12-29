@@ -1199,3 +1199,27 @@ fn gate_event_is_quality_checks_note_alongside_reason() {
         assert_eq!(super::gate_event_is_quality(&ev), expected, "{ev}");
     }
 }
+
+#[test]
+fn push_lease_refuses_local_target_executable_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = scratch("push-lease-hooks");
+    let target = root.join("target.git");
+    git(&["init", "-q", "--bare", target.to_str().unwrap()]).expect("bare target");
+    let marker = root.join("hook-ran");
+    let hook = target.join("hooks").join("pre-receive");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let err = super::push_lease(
+        root.join("mirror.git").to_str().unwrap(),
+        target.to_str().unwrap(),
+        "main",
+        "0000000000000000000000000000000000000000",
+        "1111111111111111111111111111111111111111",
+    )
+    .expect_err("push_lease must refuse executable target hooks");
+    assert!(err.contains("executable hook"), "{err}");
+    assert!(!marker.exists(), "pre-receive hook must not run");
+    let _ = std::fs::remove_dir_all(&root);
+}
