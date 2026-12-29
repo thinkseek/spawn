@@ -2,7 +2,7 @@
 //! bridge-cursor-and-scoped-memory, host-cas-merkle-depth-and-gc-isolation,
 //! and cli-mission-push-and-scratch-fencing.
 //!
-//! Verifies all 52 workspace `.intent` specifications through the real
+//! Verifies all 55 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 52] = [
+const ALL_SPECS: [(&str, &str); 55] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -262,6 +262,18 @@ const ALL_SPECS: [(&str, &str); 52] = [
         include_str!(
             "../../../spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent"
         ),
+    ),
+    (
+        "spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent",
+        include_str!("../../../spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent"),
+    ),
+    (
+        "spec/intent/feature-priority-fatality-heat-blast-scoring.intent",
+        include_str!("../../../spec/intent/feature-priority-fatality-heat-blast-scoring.intent"),
+    ),
+    (
+        "spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent",
+        include_str!("../../../spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent"),
     ),
 ];
 
@@ -621,7 +633,7 @@ fn phase6_all_19_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 52);
+    assert_eq!(ALL_SPECS.len(), 55);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
