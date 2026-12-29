@@ -52,6 +52,10 @@ export function UiEvalPanel({ snapshot }: { snapshot: UiEvalSnapshot | null }) {
   const empty = !snapshot || snapshot.projects.length === 0;
   const when = (ms: number) => ms ? new Date(ms).toLocaleString(locale === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
   if (empty) {
+    const emptyNote = t(
+      "尚无评估快照 · 完成首次 5 站巡检后自动呈现（零基反通胀，不补造分数）",
+      "No evaluation snapshot yet · populates automatically after the first 5-site audit (zero-based, never padded)",
+    );
     return (
       <section
         data-testid="ui-eval-panel"
@@ -62,19 +66,17 @@ export function UiEvalPanel({ snapshot }: { snapshot: UiEvalSnapshot | null }) {
         <span className="text-caption font-semibold text-foreground">
           {t("跨项目 Web & UI 评估", "Cross-project Web & UI evaluation")}
         </span>
-        <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">
-          {t(
-            "尚无评估快照 · 完成首次 5 站巡检后自动呈现（零基反通胀，不补造分数）",
-            "No evaluation snapshot yet · populates automatically after the first 5-site audit (zero-based, never padded)",
-          )}
+        <span className="order-last w-full text-caption text-muted-foreground sm:order-none sm:w-auto sm:min-w-0 sm:flex-1 sm:truncate" title={emptyNote}>
+          {emptyNote}
         </span>
-        <Badge tone="neutral">{t("暂无报告", "No report")}</Badge>
+        <Badge tone="neutral" className="ml-auto sm:ml-0">{t("暂无报告", "No report")}</Badge>
       </section>
     );
   }
+  const metaText = `${snapshot.evaluator_version} · ${when(snapshot.generated_at_ms)}`;
   return (
     <Card data-testid="ui-eval-panel">
-      <CardHeader icon={<Gauge size={14} />} title={t("跨项目 Web & UI 评估（5 站 · 零基反通胀）", "Cross-project Web & UI evaluation (5 sites · zero-based anti-inflation)")} meta={<span className="tnum min-w-0 truncate text-caption text-muted-foreground">{snapshot.evaluator_version} · {when(snapshot.generated_at_ms)}</span>} />
+      <CardHeader icon={<Gauge size={14} />} title={t("跨项目 Web & UI 评估（5 站 · 零基反通胀）", "Cross-project Web & UI evaluation (5 sites · zero-based anti-inflation)")} meta={<span className="tnum min-w-0 truncate text-caption text-muted-foreground" title={metaText}>{metaText}</span>} />
       <div className="p-3">
         <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">{snapshot.projects.map((p) => <SiteCard key={p.project} p={p} />)}</div>
       </div>
