@@ -5287,7 +5287,8 @@
         "web/test/e2eGeometry.test.ts",
         "web/e2e/memory.mjs",
         "web/e2e/memorySoak.mjs",
-        "web/test/e2eMemory.test.ts"
+        "web/test/e2eMemory.test.ts",
+        "web/test/uiEval.test.ts"
       ],
       "relations": [
         {
@@ -5379,6 +5380,7 @@
           "web/test/e2eGeometry.test.ts",
           "web/e2e/journeys.mjs",
           "web/test/e2eMemory.test.ts",
+          "web/test/uiEval.test.ts",
           "web/e2e/memorySoak.mjs",
           "scripts/verify-live-ui.mjs"
         ],
@@ -5654,6 +5656,7 @@
     "crates/spawn-cli/tests/intent_spec_net_phase10.rs",
     "crates/spawn-cli/tests/intent_spec_net_phase11.rs",
         "crates/spawn-cli/tests/intent_spec_net_phase12.rs",
+        "crates/spawn-cli/tests/intent_spec_net_phase13.rs",
         "crates/spawn-cli/tests/single_truth_chain_e2e.rs",
         "crates/spawn-core/src/verified/cairn_verified.rs",
         "crates/spawn-core/src/verified/gate_policy.rs",
@@ -5714,7 +5717,10 @@
         "spec/intent/task-lifecycle.intent",
         "spec/intent/task_lifecycle.ca",
         "spec/intent/web-security-and-pty-bounds.intent",
-        "spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent"
+        "spec/intent/web-storepoll-stable-clocks-and-slim-decoders.intent",
+        "spec/intent/boundary-matcher-slash-normalization-and-wildcard-precedence.intent",
+        "spec/intent/discovered-terminal-metadata-redaction.intent",
+        "spec/intent/pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.intent"
       ],
       "relations": [
         {

@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const EVALUATOR_VERSION = "ui-eval-v2-ratchet";
 const ALL_PROJECTS = ["spawn", "pa", "creator", "graft", "chenllm.com"];
@@ -19,36 +20,51 @@ const CHROME_ARGS = [
   "--disable-dev-shm-usage", "--disable-default-apps", "--disable-extensions", "--mute-audio",
   "--hide-scrollbars", "--force-color-profile=srgb",
 ];
+const COOKIE_ATTRS = new Set(["path", "domain", "expires", "max-age", "secure", "httponly", "samesite", "priority", "partitioned"]);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const redactUrl = (raw) => { try { const u = new URL(raw); return `${u.origin}${u.pathname}`; } catch { return String(raw).split(/[?#]/)[0]; } };
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, Math.round(Number(n) || 0)));
-const CONFIGURED_SECRETS = [
-  process.env.SPAWN_EVAL_TOKEN, process.env.SPAWN_SERVE_TOKEN,
-  process.env.PA_EVAL_TOKEN, process.env.SPAWN_UI_EVAL_TOKEN,
-].map((v) => v?.trim()).filter((v) => v && v.length >= 4);
-const scrubSecrets = (s) => CONFIGURED_SECRETS.reduce((acc, tok) => acc.split(tok).join("[REDACTED]"), String(s ?? ""));
+export const safeSlug = (s) => {
+  const cleaned = String(s ?? "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/\.{2,}/g, "_").replace(/^[._]+|[._]+$/g, "");
+  return cleaned || "_";
+};
+const dynamicSecrets = new Set(
+  [process.env.SPAWN_EVAL_TOKEN, process.env.SPAWN_SERVE_TOKEN, process.env.PA_EVAL_TOKEN, process.env.GRAFT_EVAL_TOKEN, process.env.SPAWN_UI_EVAL_TOKEN]
+    .map((v) => v?.trim()).filter((v) => v && v.length >= 4),
+);
+const registerSecret = (v) => { const s = String(v ?? "").trim(); if (s.length >= 4) dynamicSecrets.add(s); };
+const scrubSecrets = (s) => { let out = String(s ?? ""); for (const tok of dynamicSecrets) out = out.split(tok).join("[REDACTED]"); return out; };
 const HELP = `Usage: node scripts/ui-eval.mjs [options]
   --projects <list>     Comma-separated projects (default: ${ALL_PROJECTS.join(",")})
   --out <path.json>     Write exact UiEvalSnapshot JSON to file
-  --details <path.json> Write full per-view L1 findings JSON to file
-  --l15 <path.json>     Overlay cross-family L1.5 axes/evidence JSON
+  --details <path.json> Write full per-view L1/L2/X-Ray JSON to file
+  --l15 <path.json>     Overlay commit-pinned cross-family L1.5 axes/evidence JSON
+  --screenshots <dir>   Save viewport PNG screenshots (<project>__<view>.png)
+  --xray                Emit per-view DOM scene-graph JSON (--screenshots and/or --details)
+  --l2                  Run interactive route/theme/input chaos drills
+  --include-linux       Probe LINUX_EVAL_URL alongside chenllm.com
   --push <base_url>     POST UiEvalSnapshot to <base_url>/api/grading/ui-eval
   -h, --help            Show this help and exit 0
-Env: SPAWN_EVAL_URL, SPAWN_EVAL_TOKEN|SPAWN_SERVE_TOKEN, PA_EVAL_URL, PA_EVAL_TOKEN,
-  CREATOR_EVAL_URL, GRAFT_EVAL_URL, CHENLLM_EVAL_URL, CHROMIUM_BIN|CHROME_PATH,
-  SPAWN_UI_EVAL_TOKEN|SPAWN_UI_EVAL_TOKEN_FILE|SPAWN_GRAFT_MONITOR_TOKEN_FILE.
+Env: SPAWN_EVAL_URL, SPAWN_EVAL_TOKEN|SPAWN_SERVE_TOKEN, SPAWN_EVAL_COOKIE_FILE (spawn only),
+  PA_EVAL_URL, PA_EVAL_TOKEN, CREATOR_EVAL_URL, GRAFT_EVAL_URL, GRAFT_EVAL_TOKEN,
+  CHENLLM_EVAL_URL, CHENLLM_INCLUDE_LINUX, LINUX_EVAL_URL, UI_EVAL_COMMIT_MAP,
+  CHROMIUM_BIN|CHROME_PATH, SPAWN_UI_EVAL_TOKEN|SPAWN_UI_EVAL_TOKEN_FILE|SPAWN_GRAFT_MONITOR_TOKEN_FILE.
 `;
 
-function parseArgs(argv) {
-  const opts = { projects: [...ALL_PROJECTS], out: null, details: null, l15: null, push: null, help: false };
+export function parseArgs(argv) {
+  const opts = { projects: [...ALL_PROJECTS], out: null, details: null, l15: null, push: null, screenshots: null, xray: false, l2: false, includeLinux: process.env.CHENLLM_INCLUDE_LINUX === "1", help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "-h" || a === "--help") return { ...opts, help: true };
+    if (a === "--xray") { opts.xray = true; continue; }
+    if (a === "--l2") { opts.l2 = true; continue; }
+    if (a === "--include-linux") { opts.includeLinux = true; continue; }
     const next = () => { if (!argv[i + 1]) throw new Error(`${a} requires a value`); return argv[++i]; };
     if (a === "--projects") opts.projects = next().split(",").map((s) => s.trim()).filter(Boolean);
     else if (a === "--out") opts.out = next();
     else if (a === "--details") opts.details = next();
     else if (a === "--l15") opts.l15 = next();
+    else if (a === "--screenshots") opts.screenshots = next();
     else if (a === "--push") opts.push = next().replace(/\/+$/, "");
     else throw new Error(`unknown argument: ${a}`);
   }
@@ -72,7 +88,49 @@ function findChrome() {
 
 function resolvePushToken() {
   const readFile = (p) => (p?.trim() && fs.existsSync(p.trim()) ? fs.readFileSync(p.trim(), "utf8").trim() : "");
-  return process.env.SPAWN_UI_EVAL_TOKEN?.trim() || readFile(process.env.SPAWN_UI_EVAL_TOKEN_FILE) || readFile(process.env.SPAWN_GRAFT_MONITOR_TOKEN_FILE) || null;
+  const tok = process.env.SPAWN_UI_EVAL_TOKEN?.trim() || readFile(process.env.SPAWN_UI_EVAL_TOKEN_FILE) || readFile(process.env.SPAWN_GRAFT_MONITOR_TOKEN_FILE) || null;
+  if (tok) registerSecret(tok);
+  return tok;
+}
+
+const domainMatchesHost = (cookieDomain, host) => {
+  const d = String(cookieDomain || "").trim().toLowerCase().replace(/^\./, ""), h = host.toLowerCase();
+  return Boolean(d) && (h === d || h.endsWith(`.${d}`));
+};
+
+export function loadEvalCookies(project, targetUrl, cookieFile = process.env.SPAWN_EVAL_COOKIE_FILE) {
+  if (project !== "spawn") return [];
+  const file = cookieFile?.trim();
+  if (!file) return [];
+  if (!fs.existsSync(file)) throw new Error(`SPAWN_EVAL_COOKIE_FILE not found: ${file}`);
+  let raw;
+  try { raw = fs.readFileSync(file, "utf8").trim(); } catch (e) { throw new Error(`cannot read SPAWN_EVAL_COOKIE_FILE: ${e.message}`); }
+  if (!raw) return [];
+  let url;
+  try { url = new URL(targetUrl); } catch { throw new Error(`invalid target URL for cookies: ${redactUrl(targetUrl)}`); }
+  const host = url.hostname, secure = url.protocol === "https:";
+  if (raw.startsWith("[") || raw.startsWith("{")) {
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch { throw new Error("invalid JSON in SPAWN_EVAL_COOKIE_FILE"); }
+    if (!Array.isArray(parsed)) throw new Error("SPAWN_EVAL_COOKIE_FILE JSON must be an array");
+    const out = [];
+    for (const c of parsed) {
+      if (!c || typeof c.name !== "string" || !c.name.trim() || typeof c.value !== "string") continue;
+      const dom = typeof c.domain === "string" && c.domain.trim() ? c.domain.trim() : host;
+      if (!domainMatchesHost(dom, host)) continue;
+      registerSecret(c.value);
+      out.push({ name: c.name.trim(), value: c.value, domain: host, path: c.path || "/", secure: c.secure ?? secure, httpOnly: Boolean(c.httpOnly) });
+    }
+    return out;
+  }
+  return raw.split(";").map((pair) => pair.trim()).filter(Boolean).flatMap((pair) => {
+    const eq = pair.indexOf("=");
+    if (eq <= 0) return [];
+    const name = pair.slice(0, eq).trim(), value = pair.slice(eq + 1).trim();
+    if (!name || COOKIE_ATTRS.has(name.toLowerCase())) return [];
+    registerSecret(value);
+    return [{ name, value, domain: host, path: "/", secure }];
+  });
 }
 
 class CdpConn {
@@ -115,21 +173,10 @@ async function launchBrowser() {
   fs.mkdirSync(profile, { mode: 0o700 });
   const detached = process.platform !== "win32";
   const args = [...(process.platform === "linux" ? ["--no-sandbox"] : []), ...CHROME_ARGS, `--user-data-dir=${profile}`, "about:blank"];
-  const child = spawn(findChrome(), args, {
-    stdio: ["ignore", "ignore", "pipe"],
-    detached,
-    env: { ...process.env, TMPDIR: runTmp, TEMP: runTmp, TMP: runTmp },
-  });
+  const child = spawn(findChrome(), args, { stdio: ["ignore", "ignore", "pipe"], detached, env: { ...process.env, TMPDIR: runTmp, TEMP: runTmp, TMP: runTmp } });
   let stderr = ""; child.stderr.on("data", (d) => { stderr = (stderr + d).slice(-2000); });
-  const signalGroup = (sig) => {
-    if (!child.pid) return;
-    try { process.kill(detached ? -child.pid : child.pid, sig); } catch { /* gone */ }
-    try { child.kill(sig); } catch { /* gone */ }
-  };
-  const groupAlive = () => {
-    if (!child.pid || !detached) return child.exitCode === null;
-    try { process.kill(-child.pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
-  };
+  const signalGroup = (sig) => { if (!child.pid) return; try { process.kill(detached ? -child.pid : child.pid, sig); } catch { /* gone */ } try { child.kill(sig); } catch { /* gone */ } };
+  const groupAlive = () => { if (!child.pid || !detached) return child.exitCode === null; try { process.kill(-child.pid, 0); return true; } catch (e) { return e?.code === "EPERM"; } };
   const killAndRemove = async () => {
     const exited = child.exitCode !== null ? Promise.resolve() : new Promise((r) => child.once("exit", r));
     signalGroup("SIGTERM");
@@ -141,10 +188,7 @@ async function launchBrowser() {
     }
     let lastErr = null;
     for (let i = 0; i < 20; i += 1) {
-      try {
-        fs.rmSync(runTmp, { recursive: true, force: true });
-        if (!fs.existsSync(runTmp)) return;
-      } catch (e) { lastErr = e; }
+      try { fs.rmSync(runTmp, { recursive: true, force: true }); if (!fs.existsSync(runTmp)) return; } catch (e) { lastErr = e; }
       await sleep(150);
     }
     throw new Error(`failed to remove temp browser dir ${runTmp}: ${lastErr?.message ?? "still exists"}`);
@@ -166,8 +210,9 @@ async function launchBrowser() {
     throw e;
   }
   return {
-    async newPage(vp, initJs = "") {
-      const { targetId } = await conn.send("Target.createTarget", { url: "about:blank" });
+    async newPage(vp, initJs = "", cookies = [], project = "") {
+      const { browserContextId } = await conn.send("Target.createBrowserContext", { disposeOnDetach: true });
+      const { targetId } = await conn.send("Target.createTarget", { url: "about:blank", browserContextId });
       const { sessionId } = await conn.send("Target.attachToTarget", { targetId, flatten: true });
       const send = (m, p = {}) => conn.send(m, p, sessionId), errors = [], httpErrors = [];
       let currentDoc = "";
@@ -179,21 +224,26 @@ async function launchBrowser() {
         else if (msg.method === "Network.responseReceived" && (msg.params.response?.status ?? 0) >= 400) httpErrors.push(scrubSecrets(`${msg.params.response.status} ${redactUrl(msg.params.response.url)}`));
       });
       for (const m of ["Page.enable", "Runtime.enable", "Network.enable"]) await send(m);
+      for (const c of cookies) {
+        const res = await send("Network.setCookie", c);
+        if (res?.success === false) throw new Error(`Network.setCookie rejected cookie ${c.name}`);
+      }
       const clsInit = `window.__uiEvalCls=0;try{new PerformanceObserver(l=>{for(const e of l.getEntries())if(!e.hadRecentInput)window.__uiEvalCls+=e.value||0;}).observe({type:"layout-shift",buffered:true});}catch{}`;
       await send("Page.addScriptToEvaluateOnNewDocument", { source: `${clsInit}\n${initJs}` });
       await send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: vp.scale, mobile: vp.mobile, screenWidth: vp.width, screenHeight: vp.height });
       await send("Emulation.setTouchEmulationEnabled", { enabled: vp.mobile, maxTouchPoints: vp.mobile ? 5 : 1 });
       const evalJs = async (fn, ...a) => {
         const r = await send("Runtime.evaluate", { expression: typeof fn === "function" ? `(${fn})(...${JSON.stringify(a)})` : fn, awaitPromise: true, returnByValue: true });
-        if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "eval error");
+        if (r.exceptionDetails) throw new Error(scrubSecrets(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "eval error"));
         return r.result?.value;
       };
       return {
-        errors, httpErrors, evalJs,
+        errors, httpErrors, evalJs, send,
+        clearErrors() { errors.length = 0; httpErrors.length = 0; },
         async goto(url, waitMs = 1200) {
           errors.length = 0; httpErrors.length = 0;
           const nextDoc = docKey(url);
-          if (currentDoc && nextDoc === currentDoc) {
+          if (currentDoc && nextDoc === currentDoc && url.includes("#")) {
             const nav = await send("Page.navigate", { url });
             if (nav.errorText) throw new Error(`navigate ${redactUrl(url)}: ${nav.errorText}`);
             await sleep(Math.min(waitMs, 650));
@@ -209,11 +259,29 @@ async function launchBrowser() {
           await evalJs(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
         },
         async setTheme(t) {
-          await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: t }] });
-          await evalJs((m) => { document.documentElement.classList.toggle("dark", m === "dark"); document.documentElement.setAttribute("data-theme", m); }, t);
-          await sleep(220);
+          await send("Emulation.setEmulatedMedia", { features: t ? [{ name: "prefers-color-scheme", value: t }] : [] });
+          await evalJs((m, proj) => {
+            const el = document.documentElement;
+            if (!el) return;
+            if (proj === "spawn" && m) { try { localStorage.setItem("spawn.theme", m); } catch {} window.dispatchEvent(new Event("spawn:theme-change")); }
+            if (proj === "graft" && m) { try { localStorage.setItem("graft_theme", m); } catch {} }
+            if (m) {
+              if (proj !== "pa") { el.classList.toggle("dark", m === "dark"); el.setAttribute("data-theme", m); }
+            } else if (proj === "pa") {
+              el.classList.remove("dark"); el.removeAttribute("data-theme");
+            }
+          }, t, project);
+          await sleep(240);
         },
-        async close() { off(); try { await conn.send("Target.closeTarget", { targetId }); } catch { /* gone */ } },
+        async screenshot(filePath) {
+          const { data } = await send("Page.captureScreenshot", { format: "png" });
+          fs.writeFileSync(filePath, Buffer.from(data, "base64"));
+        },
+        async close() {
+          off();
+          try { await conn.send("Target.closeTarget", { targetId }); } catch { /* gone */ }
+          try { await conn.send("Target.disposeBrowserContext", { browserContextId }); } catch { /* gone */ }
+        },
       };
     },
     async close() {
@@ -225,10 +293,10 @@ async function launchBrowser() {
 }
 
 function domProbeFn(isMobile) {
-  const cv = document.createElement("canvas"); cv.width = 1; cv.height = 1;
-  const ctx = cv.getContext("2d", { willReadFrequently: true });
+  const cv = document.createElementNS("http://www.w3.org/1999/xhtml", "canvas"); cv.width = 1; cv.height = 1;
+  const ctx = cv.getContext?.("2d", { willReadFrequently: true });
   const toRgba = (s) => {
-    if (!s || s === "transparent" || s === "none") return [0, 0, 0, 0];
+    if (!ctx || !s || s === "transparent" || s === "none") return [0, 0, 0, 0];
     try { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = "#000"; ctx.fillStyle = s; ctx.fillRect(0, 0, 1, 1); const d = ctx.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; } catch { return [0, 0, 0, 0]; }
   };
   const over = (fg, bg) => { const a = fg[3] + bg[3] * (1 - fg[3]); return a <= 0 ? [255, 255, 255, 1] : [0, 1, 2].map((i) => (fg[i] * fg[3] + bg[i] * bg[3] * (1 - fg[3])) / a).concat(a); };
@@ -244,7 +312,9 @@ function domProbeFn(isMobile) {
     for (let c = el; c && c.nodeType === 1; c = c.parentElement) { const s = getComputedStyle(c); if (s.display === "none" || s.visibility === "hidden" || Number(s.opacity) < 0.15) return false; }
     return true;
   };
-  const gp = (s, k) => (s.getPropertyValue(k) || s[k] || "").trim(), ds = getComputedStyle(document.documentElement), bs = getComputedStyle(document.body);
+  const gp = (s, k) => (s.getPropertyValue(k) || s[k] || "").trim();
+  const ds = document.documentElement ? getComputedStyle(document.documentElement) : null;
+  const bs = document.body ? getComputedStyle(document.body) : null;
   const clipped = [], escaped = [], codeOverflow = [], codeTaBad = [], truncNoTitle = [], occluded = [];
   for (const el of document.querySelectorAll("main, section, article, [role=region], div")) {
     if (!vis(el) || el.closest("svg, canvas, .overflow-x-auto, [data-mindmap-root], [data-spine-scroll-shell], [data-allow-x-scroll], .tabs, .xterm")) continue;
@@ -283,8 +353,8 @@ function domProbeFn(isMobile) {
   const h1Conflict = [...document.querySelectorAll("h1")].filter((h) => vis(h) && getComputedStyle(h).whiteSpace === "nowrap").map((h) => (h.textContent || "").trim().slice(0, 24));
   const wideProse = [...document.querySelectorAll("main p, article p, .md p")].filter((p) => {
     if (!vis(p) || (p.textContent || "").trim().length < 90) return false;
-    const cs = getComputedStyle(p); ctx.font = cs.font;
-    return p.getBoundingClientRect().width / (ctx.measureText("0").width || (parseFloat(cs.fontSize) || 15) * 0.55) > 70;
+    const cs = getComputedStyle(p); if (ctx) ctx.font = cs.font;
+    return p.getBoundingClientRect().width / ((ctx && ctx.measureText("0").width) || (parseFloat(cs.fontSize) || 15) * 0.55) > 70;
   }).length;
   const brokenImages = [...document.querySelectorAll("img")].filter((i) => vis(i) && i.complete && i.naturalWidth === 0).length;
   const contrastVeto = [], contrastWarn = [], seen = new Set();
@@ -316,16 +386,66 @@ function domProbeFn(isMobile) {
   const txt = (document.body?.innerText || "").trim();
   const leaks = [/```pa-card/, /pa-card\s*\{/, /\bHTTP\s+404\b/i, /API endpoint not found/i, /Invalid .* response/, /Something went wrong/i, /\bNaN\b/, /AbortError/, /MiniMonitor/].filter((re) => re.test(txt)).map(String);
   return {
-    rootOverflow: document.documentElement.scrollWidth > window.innerWidth + 1 || document.body.scrollWidth > window.innerWidth + 1,
+    rootOverflow: (document.documentElement?.scrollWidth ?? 0) > window.innerWidth + 1 || (document.body?.scrollWidth ?? 0) > window.innerWidth + 1,
     clipped: clipped.slice(0, 5), escaped: escaped.slice(0, 5), occluded: occluded.slice(0, 5),
     codeOverflow: codeOverflow.slice(0, 5), truncNoTitle: truncNoTitle.slice(0, 5), mobileNavDrop: isMobile && hiddenNav > 0 && !hasMenu,
-    autospaceDoc: gp(ds, "text-autospace"), autospaceBody: gp(bs, "text-autospace"), fontSynthWeight: gp(ds, "font-synthesis-weight"),
+    autospaceDoc: ds ? gp(ds, "text-autospace") : "", autospaceBody: bs ? gp(bs, "text-autospace") : "", fontSynthWeight: ds ? gp(ds, "font-synthesis-weight") : "",
     codeTaBad: codeTaBad.slice(0, 5), h1Conflict: h1Conflict.slice(0, 3), wideProse, brokenImages, cls: Number(cls.toFixed(4)),
     contrastVeto: contrastVeto.slice(0, 6), contrastWarn: contrastWarn.slice(0, 6), touchVeto: touchVeto.slice(0, 6), touchWarn: touchWarn.slice(0, 6), leaks, textLen: txt.length,
   };
 }
 
-function evaluateViewL1(view, vpName, d, errors, httpErrors) {
+function xrayProbeFn(isMobile) {
+  const de = document.documentElement, body = document.body;
+  if (!de || !body) return { viewport: { w: window.innerWidth, h: window.innerHeight, mobile: isMobile }, theme: "unknown", scroll: { w: 0, h: 0 }, bodyTypography: null, headingCount: 0, headings: [], landmarks: [], cardGapsPx: [], contrastNearEdge: [], mobileHitTargets: [] };
+  const rectOf = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }; };
+  const vis = (el) => {
+    const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false;
+    for (let c = el; c && c.nodeType === 1; c = c.parentElement) { const s = getComputedStyle(c); if (s.display === "none" || s.visibility === "hidden" || Number(s.opacity) < 0.15) return false; }
+    return true;
+  };
+  const cv = document.createElementNS("http://www.w3.org/1999/xhtml", "canvas"); cv.width = 1; cv.height = 1;
+  const ctx = cv.getContext?.("2d", { willReadFrequently: true });
+  const toRgba = (s) => { if (!ctx || !s || s === "transparent" || s === "none") return [0, 0, 0, 0]; try { ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = "#000"; ctx.fillStyle = s; ctx.fillRect(0, 0, 1, 1); const d = ctx.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; } catch { return [0, 0, 0, 0]; } };
+  const over = (fg, bg) => { const a = fg[3] + bg[3] * (1 - fg[3]); return a <= 0 ? [255, 255, 255, 1] : [0, 1, 2].map((i) => (fg[i] * fg[3] + bg[i] * bg[3] * (1 - fg[3])) / a).concat(a); };
+  const lum = (c) => { const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };
+  const crOf = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+  const effBg = (el) => { const ch = []; for (let c = el; c && c.nodeType === 1; c = c.parentElement) { const bg = toRgba(getComputedStyle(c).backgroundColor); if (bg[3] > 0.01) ch.unshift(bg); if (bg[3] >= 0.99) break; } return ch.reduce((acc, c) => over(c, acc), matchMedia("(prefers-color-scheme: dark)").matches ? [17, 17, 19, 1] : [255, 255, 255, 1]); };
+  const ds = getComputedStyle(de), bs = getComputedStyle(body), bodyLum = lum(effBg(body));
+  const theme = de.getAttribute("data-theme") || (de.classList.contains("dark") || ds.colorScheme === "dark" || bodyLum < 0.2 ? "dark" : "light");
+  const headings = [...document.querySelectorAll("h1, h2, h3")].filter(vis).slice(0, 12).map((h) => {
+    const cs = getComputedStyle(h);
+    return { tag: h.tagName.toLowerCase(), text: (h.textContent || "").trim().slice(0, 40), rect: rectOf(h), font: cs.fontFamily.split(",")[0].trim(), size: cs.fontSize, lh: cs.lineHeight, weight: cs.fontWeight, ls: cs.letterSpacing };
+  });
+  const landmarks = [...document.querySelectorAll("header, nav, main, aside, footer")].filter(vis).slice(0, 8).map((el) => ({ tag: el.tagName.toLowerCase(), rect: rectOf(el) }));
+  const cards = [...document.querySelectorAll("main [class*='rounded-card'], main [class*='rounded-2xl'], main article, main section")].filter((el) => vis(el) && el.getBoundingClientRect().height >= 40).slice(0, 12);
+  const cardGapsPx = [];
+  for (let i = 1; i < cards.length; i += 1) {
+    const prev = cards[i - 1].getBoundingClientRect(), cur = cards[i].getBoundingClientRect();
+    if (cur.top >= prev.bottom - 2 && Math.abs(cur.left - prev.left) < 40) cardGapsPx.push(Math.round(cur.top - prev.bottom));
+  }
+  const contrastNearEdge = [];
+  for (const el of document.querySelectorAll("p, span, a, button, td, th, label")) {
+    if (!vis(el) || el.closest(".sr-only, svg") || contrastNearEdge.length >= 10) continue;
+    const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join(" ").trim();
+    if (own.length < 2) continue;
+    const bg = effBg(el), cr = crOf(over(toRgba(getComputedStyle(el).color), bg), bg);
+    if (cr >= 4.5 && cr < 5.5) contrastNearEdge.push({ text: own.slice(0, 22), ratio: Number(cr.toFixed(2)) });
+  }
+  const mobileHitTargets = isMobile ? [...document.querySelectorAll("button, nav a, header a, [role=button]")].filter((el) => vis(el) && !el.closest(".sr-only")).map((el) => {
+    const r = el.getBoundingClientRect(), label = ((el.innerText || "").trim() || (el.getAttribute("aria-label") || "").trim() || el.tagName).slice(0, 20);
+    return { label, w: Math.round(r.width), h: Math.round(r.height) };
+  }).sort((a, b) => Math.min(a.w, a.h) - Math.min(b.w, b.h)).slice(0, 15) : [];
+  return {
+    viewport: { w: window.innerWidth, h: window.innerHeight, mobile: isMobile }, theme,
+    scroll: { w: de.scrollWidth, h: de.scrollHeight },
+    bodyTypography: { font: bs.fontFamily.split(",")[0].trim(), size: bs.fontSize, lh: bs.lineHeight, weight: bs.fontWeight },
+    headingCount: document.querySelectorAll("h1, h2, h3").length,
+    headings, landmarks, cardGapsPx: cardGapsPx.slice(0, 10), contrastNearEdge, mobileHitTargets,
+  };
+}
+
+export function evaluateViewL1(view, vpName, d, errors, httpErrors) {
   const vetos = [], warns = [];
   let pass = 0;
   const rules = [
@@ -345,24 +465,55 @@ function evaluateViewL1(view, vpName, d, errors, httpErrors) {
   return { view, viewport: vpName, vetos, warns, pass, metrics: d, errors, httpErrors };
 }
 
-function projectConfig(name) {
-  const clean = (u) => u.replace(/\/+$/, ""), spawnTok = (process.env.SPAWN_EVAL_TOKEN || process.env.SPAWN_SERVE_TOKEN || "").trim(), paTok = (process.env.PA_EVAL_TOKEN || "").trim();
+const originGuardedStorage = (url, entries) => {
+  const origin = new URL(url).origin;
+  const sets = entries.filter(([, v]) => v).map(([k, v]) => `localStorage.setItem(${JSON.stringify(k)},${JSON.stringify(v)});`).join("");
+  return sets ? `try{if(location.origin===${JSON.stringify(origin)}){${sets}}}catch{}` : "";
+};
+
+export function projectConfig(name, opts = {}) {
+  const clean = (u) => u.replace(/\/+$/, "");
+  const spawnUrl = clean(process.env.SPAWN_EVAL_URL || "https://spawn.chenllm.com");
+  const graftUrl = clean(process.env.GRAFT_EVAL_URL || "https://graft.chenllm.com");
+  const spawnTok = (process.env.SPAWN_EVAL_TOKEN || process.env.SPAWN_SERVE_TOKEN || "").trim();
+  const paTok = (process.env.PA_EVAL_TOKEN || "").trim();
+  const graftTok = (process.env.GRAFT_EVAL_TOKEN || "").trim();
+  const linuxUrl = clean(process.env.LINUX_EVAL_URL || "https://linux.chenllm.com");
+  const spawnRoutes = ["fleet", "inbox", "agents", "missions", "graft", "hardware", "cost", "grading", "features", "scorecard", "sessions", "automation", "settings", "show"]
+    .map((id) => ({ id, path: `/#/${id}`, dark: ["fleet", "agents", "grading", "missions"].includes(id) }));
+  const chenRoutes = [{ id: "home", path: "/" }, ...(opts.includeLinux ? [{ id: "linux", base: linuxUrl, path: "/" }] : [])];
   return {
-    spawn: { url: clean(process.env.SPAWN_EVAL_URL || "https://spawn.chenllm.com"), initJs: `try{localStorage.setItem("spawn.locale","zh");${spawnTok ? `localStorage.setItem("spawn.serve.token",${JSON.stringify(spawnTok)});` : ""}}catch{}`, routes: ["fleet", "agents", "missions", "graft", "hardware", "cost", "grading", "features", "settings"].map((id) => ({ id, path: `/#/${id}`, dark: id === "fleet" })) },
+    spawn: { url: spawnUrl, initJs: originGuardedStorage(spawnUrl, [["spawn.locale", "zh"], ["spawn.serve.token", spawnTok]]), routes: spawnRoutes },
     pa: { url: clean(process.env.PA_EVAL_URL || "https://pa.chenllm.com"), initJs: "", routes: [{ id: "home", path: paTok ? `/#k=${encodeURIComponent(paTok)}` : "/", dark: true }] },
     creator: { url: clean(process.env.CREATOR_EVAL_URL || "https://creator.chenllm.com"), initJs: "", routes: [{ id: "gallery", path: "/" }, { id: "blind-empty", path: "/p/b/" }] },
-    graft: { url: clean(process.env.GRAFT_EVAL_URL || "https://graft.chenllm.com"), initJs: "", routes: [{ id: "repos", path: "/", light: true }] },
-    "chenllm.com": { url: clean(process.env.CHENLLM_EVAL_URL || "https://chenllm.com"), initJs: "", routes: [{ id: "home", path: "/" }] },
+    graft: { url: graftUrl, initJs: originGuardedStorage(graftUrl, [["graft_token", graftTok]]), routes: [{ id: "repos", path: "/", light: true }] },
+    "chenllm.com": { url: clean(process.env.CHENLLM_EVAL_URL || "https://chenllm.com"), initJs: "", routes: chenRoutes },
   }[name];
 }
 
-function resolveCommit(targetUrl) {
-  if (process.env.UI_EVAL_COMMIT?.trim()) return process.env.UI_EVAL_COMMIT.trim();
+export function resolveCommit(targetUrl, project = "") {
+  if (process.env.UI_EVAL_COMMIT_MAP?.trim()) {
+    try { const m = JSON.parse(process.env.UI_EVAL_COMMIT_MAP); if (project && typeof m?.[project] === "string" && m[project].trim()) return m[project].trim().slice(0, 12); } catch { /* ignore bad map */ }
+  }
+  if (process.env.UI_EVAL_COMMIT?.trim()) return process.env.UI_EVAL_COMMIT.trim().slice(0, 12);
   if (/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(targetUrl)) { try { return execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { /* ignore */ } }
   return "live";
 }
 
-function aggregateProject(project, targetUrl, views, l15) {
+export function resolveL15(rawL15, evaluatedCommit) {
+  if (!rawL15 || typeof rawL15 !== "object") return { active: null, expired: false, reason: null };
+  const pin = typeof rawL15.pinned_commit === "string" ? rawL15.pinned_commit.trim().toLowerCase() : "";
+  const cur = String(evaluatedCommit || "").trim().toLowerCase();
+  if (pin && pin !== "live") {
+    if (!cur || cur === "live") return { active: null, expired: true, reason: "l15_unverified_live_commit" };
+    if (pin.slice(0, 12) !== cur.slice(0, 12)) return { active: null, expired: true, reason: "l15_commit_drift" };
+  }
+  return { active: rawL15, expired: false, reason: null };
+}
+
+export function aggregateProject(project, targetUrl, views, l15, opts = {}) {
+  const evaluated_commit = opts.commit ?? resolveCommit(targetUrl, project);
+  const { active: l15Active, expired: l15Expired, reason: l15ExpiredReason } = resolveL15(l15, evaluated_commit);
   const allV = views.flatMap((v) => v.vetos), allW = views.flatMap((v) => v.warns), has = (l, c) => l.some((x) => x.code === c);
   const mob = views.filter((v) => v.viewport === "mobile"), mobV = mob.flatMap((v) => v.vetos), mobW = mob.flatMap((v) => v.warns);
   const l1_counts = { veto: allV.length, warn: allW.length, pass: views.reduce((s, v) => s + v.pass, 0) };
@@ -375,35 +526,121 @@ function aggregateProject(project, targetUrl, views, l15) {
     mobile_resilience: (mob.length > 0 && !has(mobV, "root_overflow") && !has(mobV, "mobile_nav_drop") ? 1 : 0) + (mob.length > 0 && !has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "touch_target_below_28") ? 1 : 0) + (mob.length > 0 && !has(mobV, "console_or_page_error") && !has(mobV, "http_error") && !has(mobW, "touch_target_below_44") ? 1 : 0),
     benchmark_fit: 0,
   };
-  if (l15?.axes) for (const k of Object.keys(axes)) if (l15.axes[k] !== undefined) axes[k] = clamp(l15.axes[k], 0, 5);
+  if (l15Active?.axes && typeof l15Active.axes === "object") {
+    for (const k of Object.keys(axes)) if (typeof l15Active.axes[k] === "number" && Number.isFinite(l15Active.axes[k])) axes[k] = clamp(l15Active.axes[k], 0, 5);
+  }
+  const abWin = l15Active?.l15_ab_win_or_tie === true;
+  const l2Pass = opts.l2 ? opts.l2.l2_chaos_pass === true : l15Active?.l2_chaos_pass === true;
+  const l3Pass = l15Active?.l3_telemetry_pass === true;
   const [ceiling_cap, ceiling_reason] = l1_counts.veto > 0 ? [49, "open_l1_veto"] : l1_counts.warn > 0 ? [69, "open_l1_warn"]
-    : !l15?.l15_ab_win_or_tie ? [74, "no_l15_benchmark_ab"] : !l15?.l2_chaos_pass ? [79, "no_l2_chaos_pass"]
-    : !l15?.l3_telemetry_pass ? [84, "no_l3_telemetry"] : [94, "full_l1_to_l3_verified"];
+    : !abWin ? [74, l15Expired ? l15ExpiredReason : "no_l15_benchmark_ab"] : !l2Pass ? [79, opts.l2 ? "l2_drill_failed" : "no_l2_chaos_pass"]
+    : !l3Pass ? [84, "no_l3_telemetry"] : [94, "full_l1_to_l3_verified"];
   const score = Math.min(Math.round((Object.values(axes).reduce((a, b) => a + b, 0) / 30) * 94), ceiling_cap);
   const grade = score <= 39 ? { kind: "L0_Broken" } : score <= 59 ? { kind: "L1_Functional" } : score <= 74 ? { kind: "L2_Clear" } : score <= 84 ? { kind: "L3_Crafted" } : { kind: "L4_Signature" };
-  const top_bottleneck = l1_counts.veto > 0 ? `${allV[0].code} @ ${allV[0].view}: ${allV[0].detail}` : l1_counts.warn > 0 ? `${allW[0].code} @ ${allW[0].view}: ${allW[0].detail}` : l15?.top_bottleneck || `capped by ${ceiling_reason}`;
-  const next_upgrade = l1_counts.veto > 0 ? `fix ${l1_counts.veto} L1 veto(s) starting with ${allV[0].code}` : l1_counts.warn > 0 ? `clear ${l1_counts.warn} L1 warn(s) starting with ${allW[0].code}` : l15?.next_upgrade || (ceiling_reason === "no_l15_benchmark_ab" ? "run cross-family L1.5 blind A/B benchmark" : ceiling_reason === "no_l2_chaos_pass" ? "pass L2 5s comprehension & chaos drills" : ceiling_reason === "no_l3_telemetry" ? "wire L3 live friction telemetry" : "maintain L4 benchmark craft");
-  return { project, target_url: targetUrl, evaluated_commit: resolveCommit(targetUrl), views_checked: views.length, l1_verdict, l1_counts, score, ceiling_cap, ceiling_reason, grade, axes, top_bottleneck, next_upgrade };
+  const l15Text = (k) => (typeof l15Active?.[k] === "string" && l15Active[k].trim() ? l15Active[k].trim() : "");
+  const top_bottleneck = l1_counts.veto > 0 ? `${allV[0].code} @ ${allV[0].view}: ${allV[0].detail}` : l1_counts.warn > 0 ? `${allW[0].code} @ ${allW[0].view}: ${allW[0].detail}` : l15Text("top_bottleneck") || `capped by ${ceiling_reason}`;
+  const next_upgrade = l1_counts.veto > 0 ? `fix ${l1_counts.veto} L1 veto(s) starting with ${allV[0].code}` : l1_counts.warn > 0 ? `clear ${l1_counts.warn} L1 warn(s) starting with ${allW[0].code}` : l15Text("next_upgrade") || (ceiling_reason === "no_l15_benchmark_ab" || l15Expired ? "run cross-family L1.5 blind A/B benchmark" : ceiling_reason === "no_l2_chaos_pass" || ceiling_reason === "l2_drill_failed" ? "pass L2 5s comprehension & chaos drills" : ceiling_reason === "no_l3_telemetry" ? "wire L3 live friction telemetry" : "maintain L4 benchmark craft");
+  return { project, target_url: targetUrl, evaluated_commit, views_checked: views.length, l1_verdict, l1_counts, score, ceiling_cap, ceiling_reason, grade, axes, top_bottleneck, next_upgrade };
 }
 
-async function runProject(browser, project, l15) {
-  const cfg = projectConfig(project), views = [];
+async function runL2Drills(page, project, cfg, vpName) {
+  const drills = [];
+  const step = async (name, setup, act) => {
+    try {
+      if (setup) await setup();
+      page.clearErrors();
+      const t0 = Date.now();
+      const detail = await act();
+      const elapsed_ms = Date.now() - t0;
+      drills.push({ name, ok: elapsed_ms < 2500 && page.errors.length === 0 && detail !== false, elapsed_ms, detail: String(detail ?? "ok") });
+    } catch (e) { drills.push({ name, ok: false, elapsed_ms: 0, detail: scrubSecrets(e?.message ?? e).slice(0, 120) }); }
+  };
+  if (vpName === "desktop") {
+    if (project === "spawn") {
+      await step("route-switch-missions", null, async () => { await page.goto(`${cfg.url}/#/missions`, 450); return await page.evalJs(() => document.documentElement.scrollWidth <= window.innerWidth + 1); });
+      await step("theme-roundtrip", null, async () => {
+        try {
+          await page.setTheme("dark");
+          const darkOk = await page.evalJs(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+          await page.setTheme("light");
+          const lightOk = await page.evalJs(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
+          return darkOk && lightOk;
+        } finally { await page.setTheme("light").catch(() => {}); }
+      });
+    } else if (project === "graft") {
+      await step("theme-btn-roundtrip", () => page.goto(`${cfg.url}/`, 500), () => page.evalJs(() => {
+        const btn = document.querySelector("#themeBtn");
+        if (!btn || btn.closest("[hidden]")) return false;
+        const r = btn.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return false;
+        const before = document.documentElement.getAttribute("data-theme");
+        btn.click(); const mid = document.documentElement.getAttribute("data-theme");
+        btn.click(); const after = document.documentElement.getAttribute("data-theme");
+        return before !== mid && before === after && document.documentElement.scrollWidth <= window.innerWidth + 1;
+      }));
+    } else if (project === "pa") {
+      await step("composer-and-chips", () => page.goto(`${cfg.url}${cfg.routes[0].path}`, 500), () => page.evalJs(() => {
+        const ta = document.querySelector("#composer"); if (!ta) return false;
+        ta.focus(); return document.activeElement === ta && document.querySelectorAll("#quickChips .chip").length >= 1;
+      }));
+    } else if (project === "creator") {
+      await step("gallery-nav-interactive", () => page.goto(`${cfg.url}/`, 500), () => page.evalJs(() => document.querySelectorAll("a, button").length > 0 && document.documentElement.scrollWidth <= window.innerWidth + 1));
+    } else if (project === "chenllm.com") {
+      await step("anchor-nav-no-overflow", () => page.goto(`${cfg.url}/`, 500), () => page.evalJs(() => {
+        const a = document.querySelector('nav a[href^="#"]'); if (!a) return false;
+        a.click(); return document.documentElement.scrollWidth <= window.innerWidth + 1;
+      }));
+    }
+  } else if (vpName === "mobile" && project === "spawn") {
+    await step("mobile-drawer-open-close", () => page.goto(`${cfg.url}/#/fleet`, 500), async () => {
+      const opened = await page.evalJs(() => { const b = document.querySelector("button[aria-label='打开侧边导航']"); if (!b) return false; b.click(); return true; });
+      if (!opened) return false;
+      await sleep(220);
+      const hasNav = await page.evalJs(() => Boolean(document.querySelector("[aria-label='侧边导航栏'], aside[role='dialog']")));
+      await page.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+      await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+      await sleep(220);
+      const closed = await page.evalJs(() => !document.querySelector("[aria-label='侧边导航栏'], aside[role='dialog']"));
+      return hasNav && closed;
+    });
+  }
+  return drills;
+}
+
+async function runProject(browser, project, l15, opts) {
+  const cfg = projectConfig(project, opts), cookies = loadEvalCookies(project, cfg.url), views = [], l2Drills = [];
+  if (opts.screenshots) fs.mkdirSync(opts.screenshots, { recursive: true });
   for (const vp of VIEWPORTS) {
-    const page = await browser.newPage(vp, cfg.initJs);
+    const page = await browser.newPage(vp, cfg.initJs, cookies, project);
     try {
       for (const r of cfg.routes) {
-        await page.goto(`${cfg.url}${r.path}`);
-        views.push(evaluateViewL1(`${r.id}:${vp.name}`, vp.name, await page.evalJs(domProbeFn, vp.mobile), [...page.errors], [...page.httpErrors]));
+        const url = `${r.base || cfg.url}${r.path}`;
+        const capture = async (viewId) => {
+          const res = evaluateViewL1(viewId, vp.name, await page.evalJs(domProbeFn, vp.mobile), [...page.errors], [...page.httpErrors]);
+          const slug = `${safeSlug(project)}__${safeSlug(viewId)}`;
+          if (opts.screenshots) await page.screenshot(path.join(opts.screenshots, `${slug}.png`));
+          if (opts.xray) {
+            const xray = await page.evalJs(xrayProbeFn, vp.mobile);
+            res.xray = xray;
+            if (opts.screenshots) fs.writeFileSync(path.join(opts.screenshots, `${slug}.xray.json`), `${JSON.stringify(xray, null, 2)}\n`, "utf8");
+          }
+          views.push(res);
+        };
+        await page.goto(url);
+        await capture(`${r.id}:${vp.name}`);
         if (vp.name === "desktop" && (r.dark || r.light)) {
           const alt = r.dark ? "dark" : "light";
-          await page.setTheme(alt);
-          views.push(evaluateViewL1(`${r.id}-${alt}:${vp.name}`, vp.name, await page.evalJs(domProbeFn, vp.mobile), [...page.errors], [...page.httpErrors]));
-          await page.setTheme(r.dark ? "light" : "dark");
+          try {
+            page.clearErrors();
+            await page.setTheme(alt);
+            await capture(`${r.id}-${alt}:${vp.name}`);
+          } finally { await page.setTheme(project === "pa" ? null : (r.dark ? "light" : "dark")).catch(() => {}); }
         }
       }
+      if (opts.l2) l2Drills.push(...await runL2Drills(page, project, cfg, vp.name));
     } finally { await page.close(); }
   }
-  return { summary: aggregateProject(project, cfg.url, views, l15), views };
+  const l2 = opts.l2 ? { l2_chaos_pass: l2Drills.length > 0 && l2Drills.every((d) => d.ok), drills: l2Drills } : null;
+  return { summary: aggregateProject(project, cfg.url, views, l15, { l2 }), views, l2 };
 }
 
 async function main() {
@@ -412,13 +649,16 @@ async function main() {
   if (opts.help) { process.stdout.write(HELP); process.exit(0); }
   const l15Raw = opts.l15 ? JSON.parse(fs.readFileSync(opts.l15, "utf8")) : {};
   const l15Map = l15Raw.projects && typeof l15Raw.projects === "object" ? l15Raw.projects : l15Raw;
-  const browser = await launchBrowser(), projects = [], details = {};
+  const browser = await launchBrowser(), projects = [], details = {}, l2Report = {};
   try {
-    for (const p of opts.projects) { const res = await runProject(browser, p, l15Map[p] ?? null); projects.push(res.summary); details[p] = res.views; }
+    for (const p of opts.projects) {
+      const res = await runProject(browser, p, l15Map[p] ?? null, opts);
+      projects.push(res.summary); details[p] = res.views; if (res.l2) l2Report[p] = res.l2;
+    }
   } finally { await browser.close(); }
   const snapshot = { generated_at_ms: Date.now(), evaluator_version: EVALUATOR_VERSION, projects }, payload = `${JSON.stringify(snapshot, null, 2)}\n`;
   if (opts.out) fs.writeFileSync(opts.out, payload, "utf8");
-  if (opts.details) fs.writeFileSync(opts.details, `${JSON.stringify({ generated_at_ms: snapshot.generated_at_ms, evaluator_version: EVALUATOR_VERSION, details }, null, 2)}\n`, "utf8");
+  if (opts.details) fs.writeFileSync(opts.details, `${JSON.stringify({ generated_at_ms: snapshot.generated_at_ms, evaluator_version: EVALUATOR_VERSION, details, ...(opts.l2 ? { l2: l2Report } : {}) }, null, 2)}\n`, "utf8");
   if (opts.push) {
     const token = resolvePushToken();
     if (!token) throw new Error("--push requires SPAWN_UI_EVAL_TOKEN, SPAWN_UI_EVAL_TOKEN_FILE, or SPAWN_GRAFT_MONITOR_TOKEN_FILE");
@@ -428,4 +668,6 @@ async function main() {
   process.stdout.write(payload);
 }
 
-main().catch((e) => { process.stderr.write(`ui-eval: ${e?.message ?? String(e)}\n`); process.exit(1); });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((e) => { process.stderr.write(`ui-eval: ${scrubSecrets(e?.message ?? String(e))}\n`); process.exit(1); });
+}
