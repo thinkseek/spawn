@@ -1,0 +1,18 @@
+# Spec 50: Model-family fail-closed cross-segment matching and probe-named boundary directory exclusions
+# Anchors PR #1241 (Audit 151 P1-1/P2-4): same_model_family intersects recognized
+# families across all path segments and tokens with aliases and unknown-family
+# size/rev/tier suffix stripping, and feature_coverage compiles **/__probe__/** to
+# a real AnySegmentDir rule instead of matching every directory.
+
+node model-family-and-probe-segment-fail-closed-matching
+  must_hold: same_model_family intersects recognized families across every slash segment and non-alphanumeric token with version-digit aliases chatgpt sonnet opus haiku nova mistral mixtral codestral openai anthropic so multi-token nested and aliased names collide while distinct families stay separate
+  must_hold: model_family strips trailing version effort size and rev suffixes such as 70b 8b 3.5b rev2 and lite tiers for unknown families while distinct unknown families and empty canonical fallbacks stay distinct and tightness rejects same-family or producer-family reviewers
+  must_hold: feature_coverage compiles **/__probe__/** to AnySegmentDir(__probe__) matching only a real __probe__ path segment for directory and file exclusions with compiled and free matchers agreeing and not matching arbitrary directories
+  must_not: Let multi-token nested alias delimiter or unknown size suffix model names bypass same-family or producer-family tightness review
+  must_not: Match **/__probe__/** against every directory or drop real __probe__ segment matches or diverge compiled and free boundary matchers
+  positive p_family_behavior oracle=test:model_family_cross_segment_aliases_and_unknown_suffixes_behavior: Behavior pins cross-segment family intersection aliases unknown suffix normalization and tightness refusal
+  positive p_source_contract oracle=test:model_family_and_probe_boundary_source_contract: Source contract pins recognized-family intersection aliases suffix loop and AnySegmentDir probe compilation
+  positive p_probe_behavior oracle=test:probe_segment_dir_boundary_behavior: Behavior pins __probe__ directory and file exclusions without matching arbitrary directories
+  positive p_behavioral_oracle oracle=test:phase17_intent_spec_net_contract_oracle: Behavior contract keeps model-family and probe-segment fail-closed matching
+  counterexample c_family_bypass oracle=test:model_family_and_probe_boundary_refusal_contract: Multi-token nested alias delimiter or unknown-size-suffix self-review bypasses must never pass
+  counterexample c_probe_overmatch oracle=test:model_family_and_probe_boundary_refusal_contract: Probe-named patterns matching every directory or missing real __probe__ segments must never pass

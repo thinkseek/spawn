@@ -5733,7 +5733,11 @@
         "crates/spawn-cli/tests/intent_spec_net_phase16.rs",
         "spec/intent/controller-git-askpass-upstream-config-and-receive-pack-hooks.intent",
         "spec/intent/backup-r2-curl-utf8-shard-and-sync-dir-durability.intent",
-        "spec/intent/fleet-rollout-loopback-https-and-sync-node-redaction.intent"
+        "spec/intent/fleet-rollout-loopback-https-and-sync-node-redaction.intent",
+        "crates/spawn-cli/tests/intent_spec_net_phase17.rs",
+        "spec/intent/model-family-and-probe-segment-fail-closed-matching.intent",
+        "spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent",
+        "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent"
       ],
       "relations": [
         {
