@@ -4214,6 +4214,7 @@ struct VerdictMeta {
     reused: Vec<String>,
     verified_tests: Vec<String>,
     impacted_crates: Vec<String>,
+    changed_paths: Vec<String>,
 }
 
 struct VerdictSink<'a> {
@@ -4251,6 +4252,12 @@ impl<'a> VerdictSink<'a> {
         self.gate_ms.set(Some(
             self.gate_ms.get().unwrap_or(0).saturating_add(clamped),
         ));
+    }
+
+    fn set_hygiene(&self, impacted: Vec<String>, changed_paths: Vec<String>) {
+        let mut meta = self.meta.borrow_mut();
+        meta.impacted_crates = impacted;
+        meta.changed_paths = changed_paths;
     }
 
     fn stamp_gate_ms(&self, verdict: &str, rec: &mut Value) {
@@ -5512,16 +5519,31 @@ impl Judge {
         } else if let Some(s) = &base_check_target {
             gate_env.push(("SPAWN_GATE_BASE_CHECK".to_string(), s.clone()));
         }
-        let head_env: Vec<(String, String)> = gate_env
+        let mut head_env: Vec<(String, String)> = gate_env
             .iter()
-            .filter(|(n, _)| n != "SPAWN_GATE_BASE_CHECK" && n != "SPAWN_GATE_RED_UNSOLVED")
+            .filter(|(n, _)| {
+                n != "SPAWN_GATE_BASE_CHECK"
+                    && n != "SPAWN_GATE_RED_UNSOLVED"
+                    && n != GATE_SUITE_ENV
+            })
             .cloned()
             .collect();
+        head_env.push((GATE_SUITE_ENV.to_string(), GATE_SUITE_FULL.to_string()));
         gate_env.retain(|(n, _)| n != "SPAWN_GATE_IMPACTED_CRATES");
-        let impacted = sink.meta.borrow().impacted_crates.clone();
+        let (impacted, changed_paths) = {
+            let meta = sink.meta.borrow();
+            (meta.impacted_crates.clone(), meta.changed_paths.clone())
+        };
         if !impacted.is_empty() {
             gate_env.push(("SPAWN_GATE_IMPACTED_CRATES".to_string(), impacted.join(",")));
         }
+        apply_gate_suite_env(
+            &mut gate_env,
+            &changed_paths,
+            sink.probe,
+            base_check_target.as_deref(),
+            req.task.scenario.as_deref(),
+        );
         (gate_env, head_env, base_check_target)
     }
 
@@ -5617,9 +5639,10 @@ impl Judge {
             main: req.main,
             candidate: &candidate,
         })? {
-            PreGateHygieneOutcome::Pass { impacted } => {
-                sink.meta.borrow_mut().impacted_crates = impacted;
-            }
+        PreGateHygieneOutcome::Pass {
+            impacted,
+            changed_paths,
+        } => sink.set_hygiene(impacted, changed_paths),
             PreGateHygieneOutcome::Rejected(reason) => return sink.rejected(&reason, ""),
         }
         materialize_candidate(req.store, &self.root, req.mirror, &candidate)?;
@@ -7468,8 +7491,117 @@ struct PreGateHygieneRequest<'a> {
 }
 
 enum PreGateHygieneOutcome {
-    Pass { impacted: Vec<String> },
+    Pass {
+        impacted: Vec<String>,
+        changed_paths: Vec<String>,
+    },
     Rejected(String),
+}
+
+pub(super) const GATE_SUITE_ENV: &str = "SPAWN_GATE_SUITE";
+pub(super) const GATE_SUITE_FULL: &str = "full";
+pub(super) const GATE_SUITE_WEB_DOCS_FAST: &str = "web_docs_fast";
+
+fn has_ext_ci(path: &str, ext: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, e)| !e.contains('/') && e.eq_ignore_ascii_case(ext))
+}
+
+fn is_safe_repo_rel(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Classify candidate-vs-main paths via the Cairn-verified `gate_suite_for` kernel.
+/// Fails closed to `GateSuite::Full` for empty, invalid, Rust, SQL, script,
+/// protected `web/` config/scripts, SSOT docs pinned by Rust tests, or unknown paths.
+pub(super) fn classify_gate_suite(paths: &[String]) -> spawn_core::verified::GateSuite {
+    let (mut rust, mut sql, mut script, mut other, mut web, mut docs) =
+        (false, false, false, false, false, false);
+    for raw in paths {
+        let path = raw.as_str();
+        if !is_safe_repo_rel(path) {
+            other = true;
+        } else if path.starts_with("crates/")
+            || has_ext_ci(path, "rs")
+            || matches!(
+                path,
+                "Cargo.toml"
+                    | "Cargo.lock"
+                    | "rust-toolchain"
+                    | "rustfmt.toml"
+                    | "clippy.toml"
+                    | ".clippy.toml"
+                    | ".cargo"
+            )
+            || path.starts_with("rust-toolchain.")
+            || path.starts_with(".cargo/")
+        {
+            rust = true;
+        } else if has_ext_ci(path, "sql") {
+            sql = true;
+        } else if path.starts_with("scripts/")
+            || path.starts_with("rsi/")
+            || path.starts_with("deploy/")
+            || has_ext_ci(path, "sh")
+            || has_ext_ci(path, "py")
+            || (has_ext_ci(path, "mjs")
+                && !path.starts_with("web/src/")
+                && !path.starts_with("web/test/"))
+        {
+            script = true;
+        } else if path.starts_with("web/src/")
+            || path.starts_with("web/test/")
+            || path == "web/index.html"
+        {
+            web = true;
+        } else if path.starts_with("docs/")
+            && !matches!(path, "docs/api.md" | "docs/SPAWN-MANUAL.tree.md")
+        {
+            docs = true;
+        } else {
+            other = true;
+        }
+    }
+    spawn_core::verified::gate_suite_for(rust, sql, script, other, web, docs)
+}
+
+/// Record the Cairn-verified gate suite intent in `gate_env`.
+/// Probes, base checks, task-scoped scenarios, owner-candidate runs, and
+/// red-unsolved runs always fail closed to `full`.
+/// Note: protected `scripts/rsi/gate.sh` currently ignores `SPAWN_GATE_SUITE`
+/// and runs the full suite until wired on the protected side.
+pub(super) fn apply_gate_suite_env(
+    gate_env: &mut Vec<(String, String)>,
+    changed_paths: &[String],
+    probe: bool,
+    base_check_target: Option<&str>,
+    task_scenario: Option<&str>,
+) -> spawn_core::verified::GateSuite {
+    let has_override = gate_env.iter().any(|(n, v)| {
+        matches!(
+            n.as_str(),
+            "SPAWN_GATE_RED_UNSOLVED" | "SPAWN_GATE_BASE_CHECK" | "SPAWN_GATE_OWNER_CANDIDATE"
+        ) && !v.is_empty()
+    });
+    let allowed = !probe && base_check_target.is_none() && task_scenario.is_none() && !has_override;
+    let suite = if allowed {
+        classify_gate_suite(changed_paths)
+    } else {
+        spawn_core::verified::GateSuite::Full
+    };
+    gate_env.retain(|(n, _)| n != GATE_SUITE_ENV);
+    let value = match suite {
+        spawn_core::verified::GateSuite::Full => GATE_SUITE_FULL,
+        spawn_core::verified::GateSuite::WebDocsFastPath => GATE_SUITE_WEB_DOCS_FAST,
+    };
+    gate_env.push((GATE_SUITE_ENV.to_string(), value.to_string()));
+    suite
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7901,8 +8033,15 @@ fn try_pre_gate_contract_hygiene(
         Ok(v) => v,
         Err(msg) => return Ok(reject(msg)),
     };
+    let changed_paths: Vec<String> = merkle_changes
+        .iter()
+        .map(|c| c.path().as_str().to_owned())
+        .collect();
     let Some(held) = req.store.task_contract_held(req.task_id).se()? else {
-        return Ok(PreGateHygieneOutcome::Pass { impacted });
+        return Ok(PreGateHygieneOutcome::Pass {
+            impacted,
+            changed_paths,
+        });
     };
     let protected_lists = match crate::coord_store::protected::load_lists_for_contract(
         cas.cas().root(),
@@ -7919,7 +8058,10 @@ fn try_pre_gate_contract_hygiene(
         registry_json.as_deref(),
     );
     Ok(if violations.is_empty() {
-        PreGateHygieneOutcome::Pass { impacted }
+        PreGateHygieneOutcome::Pass {
+            impacted,
+            changed_paths,
+        }
     } else {
         PreGateHygieneOutcome::Rejected(format_hygiene_violations(&violations))
     })

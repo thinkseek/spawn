@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Verified A/B PR gate policy verdict re-exports from the sealed Cairn module.
+//! Verified gate policy verdict and suite selection re-exports from the sealed Cairn module.
 
 pub use super::cairn_verified::{
-    SpawnGatePolicyGateVerdict, spawn_gate_policy_evaluate_gate_policy,
+    SpawnGatePolicyGateSuite, SpawnGatePolicyGateVerdict, spawn_gate_policy_evaluate_gate_policy,
+    spawn_gate_policy_gate_suite_for,
 };

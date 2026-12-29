@@ -3,7 +3,7 @@
 use crate::mission::TaskState;
 
 /// Verbatim Cairn-generated zero-unsafe module covering all `spec/intent/*.ca` units.
-#[allow(missing_docs)]
+#[allow(missing_docs, clippy::fn_params_excessive_bools)]
 #[rustfmt::skip]
 pub mod cairn_verified;
 /// Re-exports for the verified A/B PR gate policy kernel (`unit spawn.gate_policy`).
@@ -15,10 +15,14 @@ pub mod quota_routing;
 /// Re-exports for the verified task lifecycle kernel (`unit spawn.task_lifecycle`).
 pub mod task_lifecycle;
 
+/// Verified gate suite selection returned by [`gate_suite_for`].
+pub use gate_policy::SpawnGatePolicyGateSuite as GateSuite;
 /// Verified A/B PR gate verdict returned by [`evaluate_gate_policy`].
 pub use gate_policy::SpawnGatePolicyGateVerdict as GateVerdict;
 /// Raw Cairn-lowered gate policy function for `unit spawn.gate_policy`.
 pub use gate_policy::spawn_gate_policy_evaluate_gate_policy;
+/// Raw Cairn-lowered gate suite selector for `unit spawn.gate_policy`.
+pub use gate_policy::spawn_gate_policy_gate_suite_for;
 /// Verified node upgrade decision for [`decide_upgrade`].
 pub use node_upgrade::SpawnNodeUpgradeUpgradeDecision as UpgradeDecision;
 /// Raw Cairn-lowered upgrade decision function for `unit spawn.node_upgrade`.
@@ -60,6 +64,29 @@ pub fn evaluate_gate_policy(
         loc_cap,
         improved,
         regressed,
+    )
+}
+
+/// Select the gate suite through the Cairn-proven kernel
+/// (`spec/intent/gate_policy.ca`): returns [`GateSuite::WebDocsFastPath`] only
+/// for pure `web/` or `docs/` diffs; fails closed to [`GateSuite::Full`] on
+/// any Rust, SQL, script, other/unknown, or empty change set.
+#[allow(clippy::fn_params_excessive_bools)] // Mirrors the 6-bool Cairn kernel signature verbatim.
+pub fn gate_suite_for(
+    changed_rust: bool,
+    changed_sql: bool,
+    changed_script: bool,
+    changed_other: bool,
+    changed_web: bool,
+    changed_docs: bool,
+) -> GateSuite {
+    spawn_gate_policy_gate_suite_for(
+        changed_rust,
+        changed_sql,
+        changed_script,
+        changed_other,
+        changed_web,
+        changed_docs,
     )
 }
 

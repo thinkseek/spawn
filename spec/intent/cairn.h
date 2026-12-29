@@ -13,8 +13,15 @@ typedef int32_t cairn_spawn_gate_policy_GateVerdict;
 #define CAIRN_SPAWN_GATE_POLICY_GATEVERDICT_REJECTREGRESSED ((int32_t)1)
 #define CAIRN_SPAWN_GATE_POLICY_GATEVERDICT_REJECTLOWROIBLOAT ((int32_t)2)
 
+typedef int32_t cairn_spawn_gate_policy_GateSuite;
+#define CAIRN_SPAWN_GATE_POLICY_GATESUITE_FULL ((int32_t)0)
+#define CAIRN_SPAWN_GATE_POLICY_GATESUITE_WEBDOCSFASTPATH ((int32_t)1)
+
 /* spawn.gate_policy.evaluate_gate_policy (verified native op; budget: mem<=0B, steps<=16) */
 int32_t cairn_spawn_gate_policy__evaluate_gate_policy(bool paired_required, int32_t prod_net_loc, int32_t loc_cap, bool improved, bool regressed);
+
+/* spawn.gate_policy.gate_suite_for (verified native op; budget: mem<=0B, steps<=16) */
+int32_t cairn_spawn_gate_policy__gate_suite_for(bool changed_rust, bool changed_sql, bool changed_script, bool changed_other, bool changed_web, bool changed_docs);
 
 typedef int32_t cairn_spawn_node_upgrade_UpgradeDecision;
 #define CAIRN_SPAWN_NODE_UPGRADE_UPGRADEDECISION_APPLYOFFER ((int32_t)0)

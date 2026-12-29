@@ -13,10 +13,16 @@
 //   3. otherwise                                       -> Accept
 //      (direct_verify mode, within-cap LOC, or an improvement that justifies
 //       the expansion all accept)
+//
+// Gate suite selection (gate_suite_for):
+//   1. any Rust, SQL, script, or other/unknown path changed -> Full (fail closed)
+//   2. no changes at all                                     -> Full (fail closed)
+//   3. otherwise (changed_web || changed_docs only)          -> WebDocsFastPath
 
 unit spawn.gate_policy v1
 
 type GateVerdict = Accept | RejectRegressed | RejectLowRoiBloat
+type GateSuite = Full | WebDocsFastPath
 
 op evaluate_gate_policy(paired_required: bool, prod_net_loc: i32, loc_cap: i32, improved: bool, regressed: bool) -> GateVerdict
   budget mem <= 0B, steps <= 16
@@ -37,4 +43,25 @@ op evaluate_gate_policy(paired_required: bool, prod_net_loc: i32, loc_cap: i32, 
     return RejectLowRoiBloat;
   }
   return Accept;
+}
+
+op gate_suite_for(changed_rust: bool, changed_sql: bool, changed_script: bool, changed_other: bool, changed_web: bool, changed_docs: bool) -> GateSuite
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when changed_rust == true => out == Full
+  rule   when changed_sql == true => out == Full
+  rule   when changed_script == true => out == Full
+  rule   when changed_other == true => out == Full
+  rule   when changed_web == false && changed_docs == false => out == Full
+  rule   when changed_rust == false && changed_sql == false && changed_script == false && changed_other == false && (changed_web == true || changed_docs == true) => out == WebDocsFastPath
+  rule   when out == WebDocsFastPath => changed_rust == false && changed_sql == false && changed_script == false && changed_other == false && (changed_web == true || changed_docs == true)
+  rule   when out == Full => changed_rust == true || changed_sql == true || changed_script == true || changed_other == true || (changed_web == false && changed_docs == false)
+{
+  if changed_rust || changed_sql || changed_script || changed_other {
+    return Full;
+  }
+  if changed_web || changed_docs {
+    return WebDocsFastPath;
+  }
+  return Full;
 }

@@ -11,12 +11,33 @@ pub enum SpawnGatePolicyGateVerdict {
 }
 
 impl SpawnGatePolicyGateVerdict {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Accept),
-            1 => Some(Self::RejectRegressed),
-            2 => Some(Self::RejectLowRoiBloat),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Accept),
+            1 => ::core::option::Option::Some(Self::RejectRegressed),
+            2 => ::core::option::Option::Some(Self::RejectLowRoiBloat),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SpawnGatePolicyGateSuite {
+    Full = 0,
+    WebDocsFastPath = 1,
+}
+
+impl SpawnGatePolicyGateSuite {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::Full),
+            1 => ::core::option::Option::Some(Self::WebDocsFastPath),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -35,13 +56,13 @@ pub enum SpawnNodeUpgradeUpgradeDecision {
 }
 
 impl SpawnNodeUpgradeUpgradeDecision {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::ApplyOffer),
-            1 => Some(Self::IgnoreAlreadyAtSeq),
-            2 => Some(Self::RejectRollback),
-            3 => Some(Self::RollbackTrialExceeded),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::ApplyOffer),
+            1 => ::core::option::Option::Some(Self::IgnoreAlreadyAtSeq),
+            2 => ::core::option::Option::Some(Self::RejectRollback),
+            3 => ::core::option::Option::Some(Self::RollbackTrialExceeded),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -60,13 +81,13 @@ pub enum SpawnQuotaRoutingQuotaAdmitVerdict {
 }
 
 impl SpawnQuotaRoutingQuotaAdmitVerdict {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Admit),
-            1 => Some(Self::CoolUntilReset),
-            2 => Some(Self::RejectExhausted),
-            3 => Some(Self::DeferBusy),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Admit),
+            1 => ::core::option::Option::Some(Self::CoolUntilReset),
+            2 => ::core::option::Option::Some(Self::RejectExhausted),
+            3 => ::core::option::Option::Some(Self::DeferBusy),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -88,16 +109,16 @@ pub enum SpawnTaskLifecycleTaskStep {
 }
 
 impl SpawnTaskLifecycleTaskStep {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Assigned),
-            1 => Some(Self::Reported),
-            2 => Some(Self::Gated),
-            3 => Some(Self::Landing),
-            4 => Some(Self::Landed),
-            5 => Some(Self::Revise),
-            6 => Some(Self::Cancelled),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Assigned),
+            1 => ::core::option::Option::Some(Self::Reported),
+            2 => ::core::option::Option::Some(Self::Gated),
+            3 => ::core::option::Option::Some(Self::Landing),
+            4 => ::core::option::Option::Some(Self::Landed),
+            5 => ::core::option::Option::Some(Self::Revise),
+            6 => ::core::option::Option::Some(Self::Cancelled),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -119,16 +140,16 @@ pub enum SpawnTaskLifecycleTaskEvent {
 }
 
 impl SpawnTaskLifecycleTaskEvent {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::SubmitReport),
-            1 => Some(Self::GateAccept),
-            2 => Some(Self::GateReject),
-            3 => Some(Self::BeginLand),
-            4 => Some(Self::LandCommit),
-            5 => Some(Self::LandAbort),
-            6 => Some(Self::Cancel),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::SubmitReport),
+            1 => ::core::option::Option::Some(Self::GateAccept),
+            2 => ::core::option::Option::Some(Self::GateReject),
+            3 => ::core::option::Option::Some(Self::BeginLand),
+            4 => ::core::option::Option::Some(Self::LandCommit),
+            5 => ::core::option::Option::Some(Self::LandAbort),
+            6 => ::core::option::Option::Some(Self::Cancel),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -145,6 +166,16 @@ pub fn spawn_gate_policy_evaluate_gate_policy(paired_required: bool, prod_net_lo
         return SpawnGatePolicyGateVerdict::RejectLowRoiBloat;
     }
     SpawnGatePolicyGateVerdict::Accept
+}
+
+pub fn spawn_gate_policy_gate_suite_for(changed_rust: bool, changed_sql: bool, changed_script: bool, changed_other: bool, changed_web: bool, changed_docs: bool) -> SpawnGatePolicyGateSuite {
+    if changed_rust || changed_sql || changed_script || changed_other {
+        return SpawnGatePolicyGateSuite::Full;
+    }
+    if changed_web || changed_docs {
+        return SpawnGatePolicyGateSuite::WebDocsFastPath;
+    }
+    SpawnGatePolicyGateSuite::Full
 }
 
 pub fn spawn_node_upgrade_decide_upgrade(current_seq: i32, offered_seq: i32, trial_attempts: i32, max_attempts: i32, hash_ok: bool) -> SpawnNodeUpgradeUpgradeDecision {

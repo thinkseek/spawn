@@ -5,10 +5,10 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use super::{
-    GateVerdict, QuotaAdmitVerdict, TaskEvent, TaskStep, UpgradeDecision, admit_node_quota,
-    can_commit_landing, can_enter_landing, decide_upgrade, evaluate_gate_policy,
-    is_terminal_task_state, step_task_lifecycle, task_state_from_step, task_step_from_state,
-    transition_task_state,
+    GateSuite, GateVerdict, QuotaAdmitVerdict, TaskEvent, TaskStep, UpgradeDecision,
+    admit_node_quota, can_commit_landing, can_enter_landing, decide_upgrade, evaluate_gate_policy,
+    gate_suite_for, is_terminal_task_state, step_task_lifecycle, task_state_from_step,
+    task_step_from_state, transition_task_state,
 };
 use crate::mission::TaskState;
 
@@ -432,10 +432,10 @@ fn sealed_cairn_proof_matches_generated_rust_and_artifacts() {
         Some(0),
         "extern_stubbed must be empty"
     );
-    // The glob build seals every intent unit: gate_policy (200 cases),
-    // node_upgrade (1250 cases), quota_routing (40 cases), and
-    // task_lifecycle (98 cases) == 1588 cases.
-    assert_eq!(proof["verified_cases"].as_u64(), Some(1588));
+    // The glob build seals every intent unit: gate_policy (264 cases:
+    // evaluate_gate_policy 200 + gate_suite_for 64), node_upgrade (1250 cases),
+    // quota_routing (40 cases), and task_lifecycle (98 cases) == 1652 cases.
+    assert_eq!(proof["verified_cases"].as_u64(), Some(1652));
 
     // Every source listed in the proof must hash-match the committed `.ca`.
     let sources = proof["sources"]
@@ -677,4 +677,60 @@ fn gate_policy_exhaustive_200_inputs_and_invariants() {
     // 5 i32 boundary values ^ 2 integer params * 2 bool values ^ 3 bool params
     // == cairnc's 200 cases.
     assert_eq!(cases, 200);
+}
+
+#[test]
+fn gate_suite_discriminants_are_stable() {
+    assert_eq!(GateSuite::from_i32(0), Some(GateSuite::Full));
+    assert_eq!(GateSuite::from_i32(1), Some(GateSuite::WebDocsFastPath));
+    assert_eq!(GateSuite::Full.as_i32(), 0);
+    assert_eq!(GateSuite::WebDocsFastPath.as_i32(), 1);
+    assert_eq!(GateSuite::from_i32(-1), None);
+    assert_eq!(GateSuite::from_i32(2), None);
+}
+
+#[test]
+fn gate_suite_for_exhaustive_64_inputs_and_invariants() {
+    let mut cases = 0usize;
+    for changed_rust in [false, true] {
+        for changed_sql in [false, true] {
+            for changed_script in [false, true] {
+                for changed_other in [false, true] {
+                    for changed_web in [false, true] {
+                        for changed_docs in [false, true] {
+                            let got = gate_suite_for(
+                                changed_rust,
+                                changed_sql,
+                                changed_script,
+                                changed_other,
+                                changed_web,
+                                changed_docs,
+                            );
+                            let pure_web_or_docs = !changed_rust
+                                && !changed_sql
+                                && !changed_script
+                                && !changed_other
+                                && (changed_web || changed_docs);
+                            let want = if pure_web_or_docs {
+                                GateSuite::WebDocsFastPath
+                            } else {
+                                GateSuite::Full
+                            };
+                            assert_eq!(
+                                got, want,
+                                "mismatch for ({changed_rust},{changed_sql},{changed_script},\
+                                 {changed_other},{changed_web},{changed_docs})"
+                            );
+                            match got {
+                                GateSuite::WebDocsFastPath => assert!(pure_web_or_docs),
+                                GateSuite::Full => assert!(!pure_web_or_docs),
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 64);
 }

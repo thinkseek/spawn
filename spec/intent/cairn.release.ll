@@ -53,6 +53,73 @@ merge_13:
   ret i32 0
 }
 
+define i32 @cairn_spawn_gate_policy__gate_suite_for(i1 zeroext %p_changed_rust, i1 zeroext %p_changed_sql, i1 zeroext %p_changed_script, i1 zeroext %p_changed_other, i1 zeroext %p_changed_web, i1 zeroext %p_changed_docs) nounwind readnone {
+entry:
+  %slot_changed_rust = alloca i1
+  store i1 %p_changed_rust, ptr %slot_changed_rust
+  %slot_changed_sql = alloca i1
+  store i1 %p_changed_sql, ptr %slot_changed_sql
+  %slot_changed_script = alloca i1
+  store i1 %p_changed_script, ptr %slot_changed_script
+  %slot_changed_other = alloca i1
+  store i1 %p_changed_other, ptr %slot_changed_other
+  %slot_changed_web = alloca i1
+  store i1 %p_changed_web, ptr %slot_changed_web
+  %slot_changed_docs = alloca i1
+  store i1 %p_changed_docs, ptr %slot_changed_docs
+  %t0 = load i1, ptr %slot_changed_rust
+  br label %sc_lhs_0
+sc_lhs_0:
+  br i1 %t0, label %sc_merge_3, label %sc_rhs_1
+sc_rhs_1:
+  %t1 = load i1, ptr %slot_changed_sql
+  br label %sc_rhs_end_2
+sc_rhs_end_2:
+  br label %sc_merge_3
+sc_merge_3:
+  %t2 = phi i1 [ true, %sc_lhs_0 ], [ %t1, %sc_rhs_end_2 ]
+  br label %sc_lhs_4
+sc_lhs_4:
+  br i1 %t2, label %sc_merge_7, label %sc_rhs_5
+sc_rhs_5:
+  %t3 = load i1, ptr %slot_changed_script
+  br label %sc_rhs_end_6
+sc_rhs_end_6:
+  br label %sc_merge_7
+sc_merge_7:
+  %t4 = phi i1 [ true, %sc_lhs_4 ], [ %t3, %sc_rhs_end_6 ]
+  br label %sc_lhs_8
+sc_lhs_8:
+  br i1 %t4, label %sc_merge_11, label %sc_rhs_9
+sc_rhs_9:
+  %t5 = load i1, ptr %slot_changed_other
+  br label %sc_rhs_end_10
+sc_rhs_end_10:
+  br label %sc_merge_11
+sc_merge_11:
+  %t6 = phi i1 [ true, %sc_lhs_8 ], [ %t5, %sc_rhs_end_10 ]
+  br i1 %t6, label %then_12, label %merge_14
+then_12:
+  ret i32 0
+merge_14:
+  %t7 = load i1, ptr %slot_changed_web
+  br label %sc_lhs_15
+sc_lhs_15:
+  br i1 %t7, label %sc_merge_18, label %sc_rhs_16
+sc_rhs_16:
+  %t8 = load i1, ptr %slot_changed_docs
+  br label %sc_rhs_end_17
+sc_rhs_end_17:
+  br label %sc_merge_18
+sc_merge_18:
+  %t9 = phi i1 [ true, %sc_lhs_15 ], [ %t8, %sc_rhs_end_17 ]
+  br i1 %t9, label %then_19, label %merge_21
+then_19:
+  ret i32 1
+merge_21:
+  ret i32 0
+}
+
 define i32 @cairn_spawn_node_upgrade__decide_upgrade(i32 %p_current_seq, i32 %p_offered_seq, i32 %p_trial_attempts, i32 %p_max_attempts, i1 zeroext %p_hash_ok) nounwind readnone {
 entry:
   %slot_current_seq = alloca i32

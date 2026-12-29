@@ -101,12 +101,12 @@ fn real_sealed_tree_reports_four_units_four_ops_and_gate_policy() {
     let summary = summarize_root(&workspace_root());
     assert_eq!(summary["verified_ok"], json!(true), "{summary}");
     assert_eq!(summary["units"], json!(4));
-    assert_eq!(summary["ops_count"], json!(4));
+    assert_eq!(summary["ops_count"], json!(5));
     assert_eq!(
         summary["ir_sha256"],
-        json!("433d8390b5b58a33bb9102b97f7b0a37d68914116b5fe5134f85699414ed9a4b")
+        json!("97f00d5f1d2b358b19cab52e288f450973c898e63a32635bdb7a9246c969226b")
     );
-    assert_eq!(summary["verified_cases"], json!(1588));
+    assert_eq!(summary["verified_cases"], json!(1652));
     let names: Vec<&str> = summary["unit_names"]
         .as_array()
         .unwrap()
@@ -196,7 +196,7 @@ fn embedded_fallback_verifies_four_units_four_ops_and_1588_cases() {
     let summary = summarize_embedded();
     assert_eq!(summary["verified_ok"], json!(true), "{summary}");
     assert_eq!(summary["units"], json!(4));
-    assert_eq!(summary["ops_count"], json!(4));
-    assert_eq!(summary["verified_cases"], json!(1588));
+    assert_eq!(summary["ops_count"], json!(5));
+    assert_eq!(summary["verified_cases"], json!(1652));
     assert_eq!(summary["sources_verified"], json!(4));
 }
