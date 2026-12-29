@@ -284,7 +284,8 @@ fn dual_ledger_and_system_friction_matrix() {
             &f["wasted_secs"],
             &f["tax"]
         ),
-        (&json!(5), &json!(4), &json!(4), &json!(90), &json!(0.8))
+        // 60s conflict + 30s host_fault + 2 * 3600s review refusals (at(0) -> at(1)).
+        (&json!(5), &json!(4), &json!(4), &json!(7290), &json!(0.8))
     );
     let card_d = dimensions(&counts(&h, Scope::Fleet, win(0, 24)), None);
     assert_eq!(card_d["rework"]["by_verdict"]["conflict"], json!(1));
@@ -414,6 +415,30 @@ fn scorecard_excludes_note_infra_and_omitted_quality_remote_refusal() {
     assert_eq!(d["first_pass"]["first_pass"], json!(1));
     assert_eq!(d["rework"]["by_verdict"]["rejected"], json!(0));
     assert_eq!(d["reliability"]["by_kind"]["gate_infrastructure"], json!(2));
+}
+
+#[test]
+fn review_handoff_schema_reject_records_elapsed_wasted_secs_capped_at_day() {
+    let mut story = Story::default();
+    story
+        .mission(1, true)
+        .assign(at(0), 30, 1, None, "spawn_supervisor")
+        .task(30, "task.delivered", at(0) + 10_000)
+        .rec(
+            at(0) + 45_000,
+            json!({"type": "task.reviewed", "id": 30, "accepted": false, "by": "remote-report-refused", "note": "handoff too large"}),
+        )
+        .rec(
+            at(0) + 45_000 + 90_000_000,
+            json!({"type": "task.reviewed", "id": 30, "accepted": false, "by": "remote-report-refused", "note": "handoff too large"}),
+        )
+        .task(30, "task.landed", at(0) + 91_000_000);
+    let h = story.history();
+    let f = &h.tasks[&30].frictions;
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[0].bucket.as_str(), "handoff_schema_reject");
+    assert_eq!(f[0].wasted_secs, 35);
+    assert_eq!(f[1].wasted_secs, 86_400);
 }
 
 #[test]

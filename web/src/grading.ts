@@ -299,12 +299,29 @@ function normalizeEvaluation(value: unknown) {
   };
   const loss_attribution = isObject(value.loss_attribution)
     ? {
-        router_misclassification: readNum(value.loss_attribution.router_misclassification),
-        router_misclassification_24h: optNum(value.loss_attribution.router_misclassification_24h),
-        model_capability_or_speed: readNum(value.loss_attribution.model_capability_or_speed),
-        model_capability_or_speed_24h: optNum(value.loss_attribution.model_capability_or_speed_24h),
-        harness_compat: readNum(value.loss_attribution.harness_compat),
-        harness_compat_24h: optNum(value.loss_attribution.harness_compat_24h),
+        router_misclassification: readNum(
+          value.loss_attribution.router_misclassification_tasks ??
+            value.loss_attribution.router_misclassification,
+        ),
+        router_misclassification_24h: optNum(
+          value.loss_attribution.router_misclassification_tasks_24h ??
+            value.loss_attribution.router_misclassification_24h,
+        ),
+        model_capability_or_speed: readNum(
+          value.loss_attribution.model_capability_or_speed_tasks ??
+            value.loss_attribution.model_capability_or_speed,
+        ),
+        model_capability_or_speed_24h: optNum(
+          value.loss_attribution.model_capability_or_speed_tasks_24h ??
+            value.loss_attribution.model_capability_or_speed_24h,
+        ),
+        harness_compat: readNum(
+          value.loss_attribution.harness_compat_tasks ?? value.loss_attribution.harness_compat,
+        ),
+        harness_compat_24h: optNum(
+          value.loss_attribution.harness_compat_tasks_24h ??
+            value.loss_attribution.harness_compat_24h,
+        ),
         system_friction: readNum(value.loss_attribution.system_friction),
         system_friction_tasks: optNum(value.loss_attribution.system_friction_tasks),
         system_friction_24h: optNum(value.loss_attribution.system_friction_24h),

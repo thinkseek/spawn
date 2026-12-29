@@ -151,6 +151,24 @@ fn timed_friction_view_exposes_24h_recency_samples_and_task_primary_bottleneck()
             &json!("model_capability_or_speed")
         )
     );
+    assert_eq!(
+        (
+            &attr["router_misclassification_tasks"],
+            &attr["router_misclassification_tasks_24h"],
+            &attr["model_capability_or_speed_tasks"],
+            &attr["model_capability_or_speed_tasks_24h"],
+            &attr["harness_compat_tasks"],
+            &attr["harness_compat_tasks_24h"],
+        ),
+        (
+            &attr["router_misclassification"],
+            &attr["router_misclassification_24h"],
+            &attr["model_capability_or_speed"],
+            &attr["model_capability_or_speed_24h"],
+            &attr["harness_compat"],
+            &attr["harness_compat_24h"],
+        )
+    );
     let row = rep["model_harness_leaderboard"]
         .as_array()
         .unwrap()

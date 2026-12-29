@@ -376,7 +376,24 @@ fn build_loss_attribution(
     .max_by_key(|(_, n)| *n)
     .filter(|(_, n)| *n > 0)
     .map_or("none", |(k, _)| k);
-    let mut obj = json!({"router_misclassification": rm, "router_misclassification_24h": rm24, "model_capability_or_speed": mc, "model_capability_or_speed_24h": mc24, "harness_compat": hc, "harness_compat_24h": hc24, "system_friction": f.incidents, "system_friction_tasks": f.affected_tasks, "window_since_ms": floor, "primary_bottleneck": primary});
+    let mut obj = json!({
+        "router_misclassification": rm,
+        "router_misclassification_24h": rm24,
+        "router_misclassification_tasks": rm,
+        "router_misclassification_tasks_24h": rm24,
+        "model_capability_or_speed": mc,
+        "model_capability_or_speed_24h": mc24,
+        "model_capability_or_speed_tasks": mc,
+        "model_capability_or_speed_tasks_24h": mc24,
+        "harness_compat": hc,
+        "harness_compat_24h": hc24,
+        "harness_compat_tasks": hc,
+        "harness_compat_tasks_24h": hc24,
+        "system_friction": f.incidents,
+        "system_friction_tasks": f.affected_tasks,
+        "window_since_ms": floor,
+        "primary_bottleneck": primary
+    });
     if let Some(rec) = &friction.recency {
         obj["system_friction_24h"] = json!(rec.incidents_24h);
         obj["system_friction_tasks_24h"] = json!(rec.affected_tasks_24h);

@@ -360,15 +360,15 @@ export function GradingView({
                                 </div>
                                 {(lb !== null || stats !== null) &&
                                   (statItems ? (
-                                    <dl className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 text-left sm:grid-cols-4 md:w-80 md:text-right">
+                                    <dl className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 text-left sm:grid-cols-[minmax(0,0.9fr)_minmax(0,1fr)_minmax(6.75rem,1.45fr)_minmax(0,0.85fr)] md:w-[25rem] md:text-right">
                                       {statItems.map((s) => (
                                         <div key={s.label} className="min-w-0">
                                           <dt className="truncate text-micro text-faint-foreground">{s.label}</dt>
                                           <dd
                                             className={
                                               s.warn
-                                                ? "tnum text-body font-semibold text-warning"
-                                                : "tnum text-body font-semibold text-foreground"
+                                                ? "tnum whitespace-nowrap text-body font-semibold text-warning"
+                                                : "tnum whitespace-nowrap text-body font-semibold text-foreground"
                                             }
                                           >
                                             {s.value}
@@ -900,10 +900,10 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                 </h4>
                 <ul className="divide-y divide-surface-border rounded-md border border-surface-border">
                   {decision.alternatives.map((alt) => (
-                    <li key={alt.candidate_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-caption">
-                      <span className="font-mono text-foreground">{alt.candidate_id}</span>
-                      <span className="min-w-0 flex-1 text-muted-foreground">{alt.not_chosen_reason}</span>
-                      <span className="tnum text-micro text-faint-foreground">
+                    <li key={alt.candidate_id} className="flex flex-col gap-1 px-3 py-2 text-caption sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2">
+                      <span className="min-w-0 break-words font-mono text-foreground">{alt.candidate_id}</span>
+                      <span className="min-w-0 break-words text-muted-foreground sm:min-w-[14rem] sm:flex-1">{alt.not_chosen_reason}</span>
+                      <span className="tnum shrink-0 text-micro text-faint-foreground">
                         {formatBpsPercent(alt.estimate.first_pass_bps)} · {alt.estimate.time.total_expected_secs}s ·{" "}
                         {formatMicroUsd(alt.estimate.cost.incremental_cash_micro_usd)}
                       </span>
@@ -922,7 +922,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                   {decision.rejected.map((rej) => (
                     <li key={rej.candidate_id} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-micro">
                       <span className="font-mono text-foreground">{rej.candidate_id}</span>
-                      <span className="text-muted-foreground">{rej.summary}</span>
+                      <span className="min-w-0 break-words text-muted-foreground">{rej.summary}</span>
                     </li>
                   ))}
                 </ul>

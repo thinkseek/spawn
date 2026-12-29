@@ -129,8 +129,11 @@ test("grading vocab/normalizers/money/tier grouping", () => {
       classifier_status: { mode: "auto", effective_method: "llm-two-axis", configured_endpoints: 2, cooling_endpoints: 1, primary_model: "model_api/test" },
       loss_attribution: {
         router_misclassification: 3, router_misclassification_24h: 0,
+        router_misclassification_tasks: 3, router_misclassification_tasks_24h: 0,
         model_capability_or_speed: 1, model_capability_or_speed_24h: 0,
+        model_capability_or_speed_tasks: 1, model_capability_or_speed_tasks_24h: 0,
         harness_compat: 0, harness_compat_24h: 0,
+        harness_compat_tasks: 0, harness_compat_tasks_24h: 0,
         system_friction: 2,
         system_friction_tasks: 1, system_friction_24h: 0, system_friction_tasks_24h: 0, window_since_ms: 1797652853305,
         primary_bottleneck: "router_misclassification",

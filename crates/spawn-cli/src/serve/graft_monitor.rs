@@ -223,6 +223,8 @@ pub(super) fn ingest_sample_into(
     let cap = usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX);
     trim_history_lines(&mut lines, 2016, cap);
     let body = format!("{}\n", lines.join("\n"));
+    super::hardware::ensure_owned_private_dir(dir)
+        .map_err(|e| format!("prepare {}: {e}", dir.display()))?;
     super::hardware::write_atomic_0600(&path, body.as_bytes())
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     bump_ingest_epoch(dir);

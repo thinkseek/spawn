@@ -107,6 +107,7 @@ pub(crate) struct Task {
     pub(crate) feature_id: Option<String>,
     pub(crate) assigned_at: i64,
     pub(crate) delivered_at: Option<i64>,
+    pub(crate) last_review_anchor_ms: Option<i64>,
     pub(crate) closed_at: Option<i64>,
     pub(crate) cancelled_at: Option<i64>,
     pub(crate) sent_back: bool,
@@ -349,6 +350,7 @@ impl Fold {
             "task.reported" => {
                 if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
                     t.reported_at = Some(record.at);
+                    t.last_review_anchor_ms = Some(record.at);
                 }
             }
             "deploy.finished" => {
@@ -372,6 +374,7 @@ impl Fold {
             "task.delivered" => {
                 if let Some(t) = id.and_then(|id| self.history.tasks.get_mut(&id)) {
                     t.delivered_at.get_or_insert(record.at);
+                    t.last_review_anchor_ms = Some(record.at);
                 }
             }
             "task.drifted" if record.drift_action.as_str() != Some("refresh_facts") => {
@@ -425,6 +428,7 @@ impl Fold {
             feature_id: None,
             assigned_at: at,
             delivered_at: None,
+            last_review_anchor_ms: None,
             closed_at: None,
             cancelled_at: None,
             sent_back: false,
@@ -498,11 +502,18 @@ impl Fold {
                     record.by.as_str(),
                 );
                 if let Some(t) = self.history.tasks.get_mut(&task) {
+                    let anchor = t.last_review_anchor_ms.unwrap_or(t.assigned_at);
+                    let wasted_ms = record.at.saturating_sub(anchor).clamp(0, 86_400_000);
+                    let wasted_secs = u64::try_from(wasted_ms / 1000).unwrap_or(0);
                     t.sent_back = true;
-                    t.record_failure(failure, 0);
+                    t.record_failure(failure, wasted_secs);
+                    t.last_review_anchor_ms = Some(record.at);
                 }
             }
             Some(true) => {
+                if let Some(t) = self.history.tasks.get_mut(&task) {
+                    t.last_review_anchor_ms = Some(record.at);
+                }
                 if let Some(m) = self.task_mission(Some(task))
                     && !self.mission(m).gated
                 {
