@@ -96,51 +96,122 @@ pub(crate) enum AnsiEvent<'a> {
     Char(char),
 }
 
+/// Whether every byte before the final `m` is a valid CSI parameter byte.
+pub(crate) fn is_valid_sgr_params(params: &str) -> bool {
+    params.bytes().all(|b| (0x30..=0x3f).contains(&b))
+}
+
+type CharCursor<'a> = std::iter::Peekable<std::str::CharIndices<'a>>;
+
+const ESC: char = '\u{1b}';
+const BEL: char = '\u{7}';
+const C1_ST: char = '\u{9c}';
+const C1_DCS: char = '\u{90}';
+const C1_SOS: char = '\u{98}';
+const C1_OSC: char = '\u{9d}';
+const C1_PM: char = '\u{9e}';
+const C1_APC: char = '\u{9f}';
+
+fn consume_string_until_st(chars: &mut CharCursor<'_>) {
+    while let Some((_, next)) = chars.next() {
+        if next == C1_ST {
+            return;
+        }
+        if next == ESC && chars.next_if(|&(_, n)| n == '\\').is_some() {
+            return;
+        }
+    }
+}
+
+fn consume_osc(chars: &mut CharCursor<'_>) {
+    while let Some((_, next)) = chars.next() {
+        if next == BEL || next == C1_ST {
+            return;
+        }
+        if next == ESC && chars.next_if(|&(_, n)| n == '\\').is_some() {
+            return;
+        }
+    }
+}
+
+fn consume_csi<'a>(raw: &'a str, chars: &mut CharCursor<'a>) -> Option<&'a str> {
+    let start = chars.peek().map_or(raw.len(), |&(at, _)| at);
+    let mut valid = true;
+    let mut intermediates = false;
+    let mut end = start;
+    let mut final_byte = None;
+    for (at, ch) in chars.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&ch) {
+            end = at;
+            final_byte = Some(ch);
+            break;
+        }
+        if ('\u{30}'..='\u{3f}').contains(&ch) {
+            if intermediates {
+                valid = false;
+            }
+        } else if ('\u{20}'..='\u{2f}').contains(&ch) {
+            intermediates = true;
+        } else {
+            valid = false;
+        }
+    }
+    (valid && !intermediates && final_byte == Some('m')).then(|| &raw[start..end])
+}
+
 /// Walk `raw`, reporting its characters and SGR parameters; other escapes are dropped.
 pub(crate) fn scan_ansi<'a>(raw: &'a str, mut on_event: impl FnMut(AnsiEvent<'a>)) {
     let mut chars = raw.char_indices().peekable();
     while let Some((_, character)) = chars.next() {
-        if character != '\u{1b}' {
-            on_event(AnsiEvent::Char(character));
-            continue;
-        }
-        match chars.peek().map(|&(_, next)| next) {
-            Some('[') => {
-                let start = chars.next().map_or(raw.len(), |(at, _)| at + 1);
-                let end = chars.find(|&(_, next)| ('\u{40}'..='\u{7e}').contains(&next));
-                if let Some((end, 'm')) = end {
-                    on_event(AnsiEvent::Sgr(&raw[start..end]));
-                }
-            }
-            Some(']') => {
-                chars.next();
-                while let Some((_, next)) = chars.next() {
-                    if next == '\u{7}'
-                        || (next == '\u{1b}' && chars.next_if(|&(_, n)| n == '\\').is_some())
-                    {
-                        break;
+        if character == ESC {
+            match chars.peek().map(|&(_, next)| next) {
+                Some('[') => {
+                    chars.next();
+                    if let Some(params) = consume_csi(raw, &mut chars) {
+                        on_event(AnsiEvent::Sgr(params));
                     }
                 }
+                Some(']') => {
+                    chars.next();
+                    consume_osc(&mut chars);
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    consume_string_until_st(&mut chars);
+                }
+                Some(ch) if ('\u{20}'..='\u{2f}').contains(&ch) => {
+                    chars.next();
+                    while chars
+                        .next_if(|&(_, n)| ('\u{20}'..='\u{2f}').contains(&n))
+                        .is_some()
+                    {}
+                    chars.next_if(|&(_, n)| ('\u{30}'..='\u{7e}').contains(&n));
+                }
+                Some(ch) if ('\u{30}'..='\u{7e}').contains(&ch) => {
+                    chars.next();
+                }
+                _ => {}
             }
-            Some(ch) if ('\u{20}'..='\u{2f}').contains(&ch) => {
-                chars.next();
-                while chars
-                    .next_if(|&(_, n)| ('\u{20}'..='\u{2f}').contains(&n))
-                    .is_some()
-                {}
-                chars.next_if(|&(_, n)| ('\u{30}'..='\u{7e}').contains(&n));
-            }
-            Some(ch) if ('\u{30}'..='\u{7e}').contains(&ch) => {
-                chars.next();
-            }
-            _ => {}
+            continue;
         }
+        if character == C1_ST {
+            continue;
+        }
+        if matches!(character, C1_DCS | C1_SOS | C1_PM | C1_APC) {
+            consume_string_until_st(&mut chars);
+            continue;
+        }
+        if character == C1_OSC {
+            consume_osc(&mut chars);
+            continue;
+        }
+        on_event(AnsiEvent::Char(character));
     }
 }
 
 /// `text` without escape sequences; borrowed when it holds none.
 pub(crate) fn strip_ansi(text: &str) -> Cow<'_, str> {
-    if !text.contains('\u{1b}') {
+    if !text.contains(ESC) && !text.chars().any(|c| ('\u{80}'..='\u{9f}').contains(&c)) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -786,10 +857,10 @@ pub fn read_agy_screen(pane: &str) -> ScreenReading {
 #[cfg(test)]
 mod tests {
     use super::{
-        ScreenState, activity_region, agy_unknown_model, claude_trust_answer,
+        AnsiEvent, ScreenState, activity_region, agy_unknown_model, claude_trust_answer,
         drop_agy_account_lines, is_agy_trust_dialog, is_choice_footer, is_trust_dialog,
-        prompt_body, read_agy_screen, read_claude_screen, shows_background_shells, spinner_word,
-        strip_ansi,
+        prompt_body, read_agy_screen, read_claude_screen, scan_ansi, shows_background_shells,
+        spinner_word, strip_ansi,
     };
 
     const RULE: &str = "────────────────────────────────────────────────────────";
@@ -1418,5 +1489,33 @@ mod tests {
             "Update available\nenter continue · esc skip\n",
         );
         assert!(kept_modal.contains("Update available"));
+    }
+
+    #[test]
+    fn ansi_control_strings_c1_and_malformed_sgr_contract() {
+        let intro = "Quick safety check: Is this a project you created or one you trust?\n";
+        let footer = "y. Yes, I trust this folder\nn. No, exit\nEnter y/n:\n\
+                      Enter to confirm · Esc to cancel\n";
+        for opener in ["\x1bP", "\x1bX", "\x1b^", "\x1b_"] {
+            let pane = format!("{intro}{opener}{footer}\x1b\\");
+            assert!(!is_trust_dialog(&pane), "opener={opener:?}");
+        }
+        for opener in ["\u{90}", "\u{98}", "\u{9e}", "\u{9f}"] {
+            let pane = format!("{intro}{opener}{footer}\u{9c}");
+            assert!(!is_trust_dialog(&pane), "opener={opener:?}");
+        }
+        assert_eq!(strip_ansi("a\x1b]2;title\u{9c}b"), "ab");
+        assert_eq!(strip_ansi("a\u{9d}2;title\u{9c}b"), "ab");
+        assert_eq!(strip_ansi("a\x1bPhidden\u{9c}b"), "ab");
+        assert_eq!(strip_ansi("a\u{9c}b"), "ab");
+
+        let mut sgrs = Vec::new();
+        scan_ansi("x\x1b[31\x1b\x07my\x1b[32mz", |ev| {
+            if let AnsiEvent::Sgr(params) = ev {
+                sgrs.push(params.to_string());
+            }
+        });
+        assert_eq!(sgrs, vec!["32".to_string()]);
+        assert_eq!(strip_ansi("x\x1b[31\x1b\x07my"), "xy");
     }
 }

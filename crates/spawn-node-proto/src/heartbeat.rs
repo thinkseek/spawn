@@ -31,8 +31,6 @@ pub const MAX_BATTERY_PCT: u8 = 100;
 pub const MAX_CPU_PCT_TENTHS: u16 = 1000;
 /// Maximum remaining battery estimate in minutes.
 pub const MAX_REMAINING_MINS: u32 = 999_999_999;
-/// Maximum scratch budget in MiB (`2^43 - 1`).
-pub const MAX_SCRATCH_BUDGET_MB: u64 = (1 << 43) - 1;
 /// Maximum `disks` entries in a beat.
 pub const MAX_BEAT_DISKS: usize = 8;
 /// Maximum disk mount point length in bytes.
@@ -1149,3 +1147,41 @@ impl Ack {
 #[cfg(test)]
 #[path = "heartbeat_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod audit115_tests {
+    use super::*;
+
+    #[test]
+    fn guardian_last_error_rejects_terminal_controls() {
+        let mut guardian = GuardianBeat {
+            enabled: true,
+            state: "live".to_string(),
+            mode: Some("resident".to_string()),
+            agent_id: None,
+            session_id: None,
+            terminal_local: None,
+            engine: None,
+            model: None,
+            primary_engine: None,
+            primary_model: None,
+            fallback: false,
+            fallback_reason: None,
+            switches: None,
+            pool_size: None,
+            healthy_candidates: None,
+            candidates: Vec::new(),
+            pid: None,
+            restarts: 0,
+            last_error: Some("\x1b]8;;https://evil\x07click\x1b]8;;\x07".to_string()),
+            activity: None,
+            screen_preview: None,
+            updated_at_ms: None,
+        };
+        assert_eq!(guardian.validate(), Err(Error::Body("guardian.fields")));
+        guardian.last_error = Some("ok\u{9b}31m".to_string());
+        assert_eq!(guardian.validate(), Err(Error::Body("guardian.fields")));
+        guardian.last_error = Some("plain UTF-8 diagnostic 中文".to_string());
+        assert_eq!(guardian.validate(), Ok(()));
+    }
+}

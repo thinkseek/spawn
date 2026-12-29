@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use spawn_core::feature_deps::CodeGraph;
+use spawn_core::feature_deps::{CodeGraph, Diagnostic, DiagnosticCode};
 
 mod ecma;
 mod manifest;
@@ -244,6 +244,15 @@ pub mod go {
 
     /// Parse the `package` name and static `import` declarations of a Go file.
     pub fn parse(source: &str) -> GoFileFacts {
+        if source.len() as u64 > crate::MAX_SOURCE_BYTES {
+            return GoFileFacts {
+                unparsed: Some(format!(
+                    "source exceeds MAX_SOURCE_BYTES ({} bytes)",
+                    crate::MAX_SOURCE_BYTES
+                )),
+                ..GoFileFacts::default()
+            };
+        }
         parse_inner(source).unwrap_or_else(|msg| GoFileFacts {
             unparsed: Some(msg),
             ..GoFileFacts::default()
@@ -292,7 +301,32 @@ pub(crate) fn is_cargo_manifest(path: &str) -> bool {
 
 /// Build the code graph from an in-scope `inventory` and `sources` text map.
 pub fn build(inventory: &BTreeSet<String>, sources: &BTreeMap<String, String>) -> CodeGraph {
-    resolve::build(inventory, sources)
+    let limit = usize::try_from(MAX_SOURCE_BYTES).unwrap_or(usize::MAX);
+    if sources.values().all(|text| text.len() <= limit) {
+        return resolve::build(inventory, sources);
+    }
+    let bounded: BTreeMap<String, String> = sources
+        .iter()
+        .filter(|(_, text)| text.len() <= limit)
+        .map(|(path, text)| (path.clone(), text.clone()))
+        .collect();
+    let mut graph = resolve::build(inventory, &bounded);
+    graph
+        .diagnostics
+        .extend(
+            sources
+                .iter()
+                .filter(|(_, text)| text.len() > limit)
+                .map(|(path, _)| Diagnostic {
+                    code: DiagnosticCode::Skipped,
+                    path: path.clone(),
+                    line: None,
+                    message: format!("source exceeds MAX_SOURCE_BYTES ({MAX_SOURCE_BYTES} bytes)"),
+                }),
+        );
+    graph.diagnostics.sort();
+    graph.diagnostics.dedup();
+    graph
 }
 
 /// Build the code graph from an in-memory `(path, text)` table.
@@ -304,4 +338,37 @@ pub fn build_from_table(table: &[(&str, &str)]) -> CodeGraph {
         .map(|(path, text)| ((*path).to_string(), (*text).to_string()))
         .collect();
     build(&inventory, &sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_SOURCE_BYTES, build_from_table, go};
+
+    #[test]
+    fn oversized_sources_are_skipped_before_language_parsers() {
+        let limit = usize::try_from(MAX_SOURCE_BYTES).expect("limit");
+        let big = "a".repeat(limit + 1);
+        let facts = go::parse(&big);
+        assert!(
+            facts
+                .unparsed
+                .as_deref()
+                .is_some_and(|msg| msg.contains("MAX_SOURCE_BYTES"))
+        );
+        let graph = build_from_table(&[
+            ("src/big.rs", &big),
+            ("web/big.ts", &big),
+            ("cmd/big.go", &big),
+            ("pkg/big.py", &big),
+        ]);
+        for path in ["src/big.rs", "web/big.ts", "cmd/big.go", "pkg/big.py"] {
+            assert!(
+                graph.diagnostics.iter().any(|d| {
+                    d.path == path && d.code == spawn_core::feature_deps::DiagnosticCode::Skipped
+                }),
+                "{path}: {:?}",
+                graph.diagnostics
+            );
+        }
+    }
 }

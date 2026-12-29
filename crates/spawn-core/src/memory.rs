@@ -15,8 +15,8 @@ use crate::id::{
 };
 use crate::port::{
     ArchiveError, BaseMerge, Branch, BridgeShard, CommandOwnership, CommandQueue, Commit, EventLog,
-    FileWatch, ForkFrom, Hold, Launch, READ_LIMIT, Runner, ServerSeen, ShardCoverage, StoreError,
-    TerminalError, TerminalHost, TranscriptArchive, WatchError, WorkspaceError, WorkspaceStore,
+    ForkFrom, Hold, Launch, READ_LIMIT, Runner, ServerSeen, ShardCoverage, StoreError,
+    TerminalError, TerminalHost, TranscriptArchive, WorkspaceError, WorkspaceStore,
 };
 use crate::port::{KeyGuard, KeySendError};
 use crate::time::{Clock, Timestamp};
@@ -1284,83 +1284,5 @@ impl TranscriptArchive for MemoryStore {
             .archive_sources
             .insert((agent.clone(), native.to_string(), copy), source.clone());
         Ok(())
-    }
-}
-
-#[derive(Debug, Default)]
-struct WatchState {
-    watched: Vec<(String, String)>,
-    refused: HashSet<String>,
-    refuse_all: bool,
-    pending: HashSet<String>,
-}
-
-/// A [`FileWatch`] a test drives by hand: it reports the change of a path
-#[derive(Debug, Default)]
-pub struct MemoryWatch {
-    state: Mutex<WatchState>,
-}
-
-impl MemoryWatch {
-    /// A watch with nothing watched and nothing refused.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A watch that refuses every path, as a platform without watches does.
-    pub fn refusing() -> Self {
-        let watch = Self::default();
-        watch.lock().refuse_all = true;
-        watch
-    }
-
-    fn lock(&self) -> MutexGuard<'_, WatchState> {
-        lock_unpoison(&self.state)
-    }
-
-    /// Refuse to watch `path`, as a platform at its watch limit does.
-    pub fn refuse(&self, path: &str) {
-        self.lock().refused.insert(path.to_string());
-    }
-
-    /// Report `path` as changed: every key watching it is due at the next
-    pub fn changed(&self, path: &str) {
-        let mut state = self.lock();
-        let keys: Vec<String> = state
-            .watched
-            .iter()
-            .filter(|(_, watched)| watched == path)
-            .map(|(key, _)| key.clone())
-            .collect();
-        state.pending.extend(keys);
-    }
-}
-
-impl FileWatch for MemoryWatch {
-    fn watch(&self, key: &str, path: &str) -> Result<(), WatchError> {
-        let mut state = self.lock();
-        if state.refuse_all || state.refused.contains(path) {
-            return Err(WatchError(format!("{path}: refused by the test")));
-        }
-        if !state
-            .watched
-            .iter()
-            .any(|(owner, watched)| owner == key && watched == path)
-        {
-            state.watched.push((key.to_string(), path.to_string()));
-        }
-        Ok(())
-    }
-
-    fn unwatch(&self, key: &str) {
-        let mut state = self.lock();
-        state.watched.retain(|(owner, _)| owner != key);
-        state.pending.remove(key);
-    }
-
-    fn drain(&self) -> Vec<String> {
-        let mut state = self.lock();
-        let pending = std::mem::take(&mut state.pending);
-        pending.into_iter().collect()
     }
 }
