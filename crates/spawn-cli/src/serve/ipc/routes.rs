@@ -329,21 +329,22 @@ fn viewer_expiry_ms(header: &str) -> Result<i64, ()> {
 }
 
 pub(super) fn ipc_agent_principal(req: &IpcRequest) -> Result<AuthPrincipal, ()> {
-    let role = req
-        .header("x-spawn-role")
-        .map(|r| r.trim().to_ascii_lowercase());
-    if role
-        .as_deref()
-        .is_some_and(|r| !matches!(r, "owner" | "admin" | "viewer"))
-    {
+    let role = req.header("x-spawn-role").map(str::trim);
+    if role.is_some_and(|r| {
+        !r.eq_ignore_ascii_case("owner")
+            && !r.eq_ignore_ascii_case("admin")
+            && !r.eq_ignore_ascii_case("viewer")
+    }) {
         return Err(());
     }
-    let viewer_flag = req
-        .header("x-spawn-viewer")
-        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "false" | "0"));
+    let viewer_flag = req.header("x-spawn-viewer").is_some_and(|v| {
+        let v = v.trim();
+        !(v.is_empty() || v.eq_ignore_ascii_case("false") || v == "0")
+    });
     let auth = req.header("authorization").map(str::trim);
     let token = auth.filter(|v| v.contains("sv1."));
-    let owner = matches!(role.as_deref(), None | Some("owner" | "admin"));
+    let owner =
+        role.is_none_or(|r| r.eq_ignore_ascii_case("owner") || r.eq_ignore_ascii_case("admin"));
     if owner && !viewer_flag && token.is_none() {
         return Ok(AuthPrincipal::LocalOwner);
     }
@@ -357,8 +358,13 @@ pub(super) fn ipc_agent_principal(req: &IpcRequest) -> Result<AuthPrincipal, ()>
     Ok(AuthPrincipal::ReadOnlyViewer { expires_at_ms })
 }
 
-fn answer_to_ipc_response(req: &IpcRequest, answer: answers::Answer) -> IpcResponse {
-    if let Some(etag) = answer.etag.as_deref()
+fn answer_response(
+    req: &IpcRequest,
+    status: u16,
+    etag: Option<String>,
+    body: impl FnOnce() -> Vec<u8>,
+) -> IpcResponse {
+    if let Some(etag) = etag.as_deref()
         && answers::not_modified(req.header("if-none-match"), etag)
     {
         return IpcResponse::empty(304)
@@ -368,14 +374,26 @@ fn answer_to_ipc_response(req: &IpcRequest, answer: answers::Answer) -> IpcRespo
     let body = if req.method == "HEAD" {
         Vec::new()
     } else {
-        answer.body.into_bytes()
+        body()
     };
-    let mut resp = IpcResponse::text(answer.status, "application/json; charset=utf-8", body)
+    let mut resp = IpcResponse::text(status, "application/json; charset=utf-8", body)
         .with_header("Cache-Control", "no-cache");
-    if let Some(etag) = answer.etag {
+    if let Some(etag) = etag {
         resp = resp.with_header("ETag", etag);
     }
     resp
+}
+
+fn answer_to_ipc_response(req: &IpcRequest, mut answer: answers::Answer) -> IpcResponse {
+    let etag = answer.etag.take();
+    let body = std::mem::take(&mut answer.body);
+    answer_response(req, answer.status, etag, || body.into_bytes())
+}
+
+fn cached_answer_to_ipc_response(req: &IpcRequest, answer: &answers::Answer) -> IpcResponse {
+    answer_response(req, answer.status, answer.etag.clone(), || {
+        answer.body.as_bytes().to_vec()
+    })
 }
 
 fn ipc_agent_answer_response(
@@ -662,54 +680,52 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
     }
 
     let accepted = answers::accepted_age(req.header("cache-control"));
-    let answer = if answers::shared(&req.path) {
-        serve::shared_answer(
+    if answers::shared(&req.path) {
+        let answer = serve::shared_answer(
             &req.path,
             &req.query,
             accepted,
             Some(&state.pools.reader),
             state.gateway_bridge.as_ref(),
-        )
-        .as_ref()
-        .clone()
-    } else if req.path == "/api/graft/monitor" {
+        );
+        return cached_answer_to_ipc_response(req, &answer);
+    }
+    if req.path == "/api/graft/monitor" {
         let mon_accepted = serve::graft_monitor::monitor_cache_age(req.header("cache-control"));
-        serve::graft_monitor::cached_monitor_answer(
+        let answer = serve::graft_monitor::cached_monitor_answer(
             &req.query,
             mon_accepted,
             Some(&state.pools.reader),
-        )
-        .as_ref()
-        .clone()
-    } else {
-        serve::run_with_reader_pool_status(
-            &state.pools.reader,
-            true,
-            || match req.path.as_str() {
-                "/api/features/truth" => serve::feature_map::feature_truth_answer(&req.query),
-                "/api/episodes" => serve::episodes_answer(&req.query),
-                "/api/hardware" => serve::hardware::hardware_answer(&req.query),
-                "/api/scorecard/delivery" => serve::delivery_outcome_answer(&req.query),
-                _ => {
-                    let Some(read) =
-                        serve::reader(&req.path, &req.query, serve::Freshness::of(accepted))
-                    else {
-                        return answers::Answer::new(
-                            404,
-                            json!({ "error": "not found" }).to_string(),
-                            None,
-                        );
-                    };
-                    answers::answer(&req.path, read(), BAD_REQUEST)
-                }
-            },
-            |ans| ans.status == 500,
-            |err| {
-                let (status, msg) = err.status_and_message();
-                answers::Answer::new(status, json!({ "error": msg }).to_string(), None)
-            },
-        )
-    };
+        );
+        return cached_answer_to_ipc_response(req, &answer);
+    }
+    let answer = serve::run_with_reader_pool_status(
+        &state.pools.reader,
+        true,
+        || match req.path.as_str() {
+            "/api/features/truth" => serve::feature_map::feature_truth_answer(&req.query),
+            "/api/episodes" => serve::episodes_answer(&req.query),
+            "/api/hardware" => serve::hardware::hardware_answer(&req.query),
+            "/api/scorecard/delivery" => serve::delivery_outcome_answer(&req.query),
+            _ => {
+                let Some(read) =
+                    serve::reader(&req.path, &req.query, serve::Freshness::of(accepted))
+                else {
+                    return answers::Answer::new(
+                        404,
+                        json!({ "error": "not found" }).to_string(),
+                        None,
+                    );
+                };
+                answers::answer(&req.path, read(), BAD_REQUEST)
+            }
+        },
+        |ans| ans.status == 500,
+        |err| {
+            let (status, msg) = err.status_and_message();
+            answers::Answer::new(status, json!({ "error": msg }).to_string(), None)
+        },
+    );
     answer_to_ipc_response(req, answer)
 }
 

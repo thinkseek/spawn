@@ -28,7 +28,13 @@ pub(super) struct IpcRequest {
 impl IpcRequest {
     pub(super) fn header(&self, name: &str) -> Option<&str> {
         self.headers
-            .get(&name.to_ascii_lowercase())
+            .get(name)
+            .or_else(|| {
+                self.headers
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value)
+            })
             .map(String::as_str)
     }
 }
@@ -113,8 +119,12 @@ pub(super) fn write_response(
         let _ = write!(head, "Content-Type: {}\r\n", response.content_type);
     }
     for (name, value) in &response.headers {
-        let safe = value.replace(['\r', '\n'], "");
-        let _ = write!(head, "{name}: {safe}\r\n");
+        if value.bytes().any(|b| b == b'\r' || b == b'\n') {
+            let safe = value.replace(['\r', '\n'], "");
+            let _ = write!(head, "{name}: {safe}\r\n");
+        } else {
+            let _ = write!(head, "{name}: {value}\r\n");
+        }
     }
     head.push_str(if response.close {
         "Connection: close\r\n\r\n"
@@ -176,14 +186,15 @@ fn read_crlf_line(
     if raw.len() > max_len {
         return Err(invalid_data("line exceeds limit"));
     }
-    let stripped = raw
-        .strip_suffix(b"\r\n")
-        .ok_or_else(|| invalid_data("missing CRLF line ending"))?;
-    if stripped.contains(&b'\r') || stripped.contains(&b'\n') || stripped.contains(&0) {
+    if !raw.ends_with(b"\r\n") {
+        return Err(invalid_data("missing CRLF line ending"));
+    }
+    raw.truncate(raw.len() - 2);
+    if raw.contains(&b'\r') || raw.contains(&b'\n') || raw.contains(&0) {
         return Err(invalid_data("control byte in HTTP head"));
     }
-    let text = std::str::from_utf8(stripped).map_err(|_| invalid_data("non-utf8 HTTP head"))?;
-    Ok(Some(text.to_string()))
+    let text = String::from_utf8(raw).map_err(|_| invalid_data("non-utf8 HTTP head"))?;
+    Ok(Some(text))
 }
 
 pub(super) fn validate_idempotency_key(value: &str) -> Result<String, String> {
@@ -218,8 +229,11 @@ fn resolve_idempotency_key(
         .get("idempotency-key")
         .ok_or_else(|| "Idempotency-Key header is mandatory on non-GET requests".to_string())?;
     let key = validate_idempotency_key(raw_key)?;
-    if !body.is_empty()
+    let may_carry_key = !body.is_empty()
         && body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{')
+        && (body.windows(5).any(|window| window == b"\"key\"")
+            || body.windows(2).any(|window| window == b"\\u"));
+    if may_carry_key
         && let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body)
         && let Some(Value::String(body_key)) = obj.get("key")
         && body_key != &key
@@ -357,4 +371,108 @@ fn read_headers(reader: &mut BufReader<UnixStream>) -> Result<ParsedHeaders, Str
             .or_insert(val);
     }
     Err("too many headers".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::{BufReader, Read, Write as _};
+    use std::os::unix::net::UnixStream;
+
+    use super::*;
+
+    fn request_with(headers: &[(&str, &str)]) -> IpcRequest {
+        IpcRequest {
+            method: "POST".to_string(),
+            path: "/api/x".to_string(),
+            query: String::new(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<BTreeMap<_, _>>(),
+            idempotency_key: None,
+            body: Vec::new(),
+            close: false,
+        }
+    }
+
+    #[test]
+    fn header_lookup_is_case_insensitive_without_rewriting_names() {
+        let req = request_with(&[("x-spawn-role", "viewer"), ("content-length", "3")]);
+        assert_eq!(req.header("x-spawn-role"), Some("viewer"));
+        assert_eq!(req.header("X-Spawn-Role"), Some("viewer"));
+        assert_eq!(req.header("Content-Length"), Some("3"));
+        assert_eq!(req.header("missing"), None);
+    }
+
+    #[test]
+    fn idempotency_body_key_check_handles_plain_and_unicode_escaped_keys() {
+        let headers: BTreeMap<String, String> =
+            [("idempotency-key".to_string(), "hdr-key".to_string())].into();
+        assert_eq!(
+            resolve_idempotency_key("POST", &headers, br#"{"key":"hdr-key","v":1}"#),
+            Ok(Some("hdr-key".to_string()))
+        );
+        assert!(
+            resolve_idempotency_key("POST", &headers, br#"{"key":"other"}"#)
+                .unwrap_err()
+                .contains("differs")
+        );
+        assert!(
+            resolve_idempotency_key("POST", &headers, br#"{"\u006bey":"other"}"#)
+                .unwrap_err()
+                .contains("differs")
+        );
+        assert_eq!(
+            resolve_idempotency_key("POST", &headers, br#"{"other":1}"#),
+            Ok(Some("hdr-key".to_string()))
+        );
+        assert_eq!(
+            resolve_idempotency_key("POST", &headers, b"not json at all"),
+            Ok(Some("hdr-key".to_string()))
+        );
+        assert_eq!(resolve_idempotency_key("GET", &headers, b"{}"), Ok(None));
+    }
+
+    #[test]
+    fn crlf_line_caps_controls_and_encoding() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        let mut reader = BufReader::new(server);
+        assert_eq!(
+            read_crlf_line(&mut reader, 64).unwrap(),
+            Some("GET / HTTP/1.1".to_string())
+        );
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"GET /a\rb HTTP/1.1\r\n").unwrap();
+        let mut reader = BufReader::new(server);
+        assert!(read_crlf_line(&mut reader, 64).is_err());
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(&[0xff, 0xfe, b'\r', b'\n']).unwrap();
+        let mut reader = BufReader::new(server);
+        assert!(read_crlf_line(&mut reader, 64).is_err());
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"too-long\r\n").unwrap();
+        let mut reader = BufReader::new(server);
+        assert!(read_crlf_line(&mut reader, 4).is_err());
+    }
+
+    #[test]
+    fn write_response_strips_crlf_from_header_values_only() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut writer = server;
+        let response = IpcResponse::text(200, "text/plain", b"ok".to_vec())
+            .with_header("X-Clean", "plain")
+            .with_header("X-Dirty", "a\r\nb");
+        write_response(&mut writer, &response).unwrap();
+        drop(writer);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("X-Clean: plain\r\n"));
+        assert!(raw.contains("X-Dirty: ab\r\n"));
+        assert!(!raw.contains("X-Dirty: a\r\nb"));
+    }
 }

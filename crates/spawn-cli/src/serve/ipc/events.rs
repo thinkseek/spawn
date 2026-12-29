@@ -93,7 +93,11 @@ impl EventTimedWriter {
         if !bytes.ends_with(b"\n") {
             bytes.push(b'\n');
         }
-        self.emit_raw(&bytes)
+        self.send_bytes(bytes)
+    }
+
+    fn emit_owned(&mut self, bytes: Vec<u8>) -> Result<(), EmitError> {
+        self.send_bytes(bytes)
     }
 
     fn emit_or_resync(&mut self, line: &str, after_id: Option<u64>) -> bool {
@@ -109,7 +113,11 @@ impl EventTimedWriter {
     }
 
     fn emit_raw(&mut self, bytes: &[u8]) -> Result<(), EmitError> {
-        match self.chunks.try_send(bytes.to_vec()) {
+        self.send_bytes(bytes.to_vec())
+    }
+
+    fn send_bytes(&mut self, bytes: Vec<u8>) -> Result<(), EmitError> {
+        match self.chunks.try_send(bytes) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => return Err(EmitError::SlowConsumer),
             Err(TrySendError::Disconnected(_)) => return Err(EmitError::Io),
@@ -209,6 +217,7 @@ fn append_entries(
     cursor_id: &mut u64,
     cursor_ts: &mut i64,
 ) -> usize {
+    pending.reserve(entries.len());
     for entry in entries {
         *cursor_id = entry.position.0;
         *cursor_ts = entry.recorded_at.0;
@@ -460,7 +469,7 @@ fn stream_sse_live(
                     continue;
                 }
                 sent = frame.id.unwrap_or(sent);
-                if writer.emit_raw(frame.render().as_bytes()).is_err() {
+                if writer.emit_owned(frame.render().into_bytes()).is_err() {
                     return;
                 }
                 last_hb = Instant::now();
@@ -480,16 +489,16 @@ fn stream_sse_live(
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                let _ = writer.emit_raw(
+                let _ = writer.emit_owned(
                     crate::serve::stream::resync("slow_consumer", sent, None)
                         .render()
-                        .as_bytes(),
+                        .into_bytes(),
                 );
                 return;
             }
         }
     }
-    let _ = writer.emit_raw(crate::serve::stream::restart(sent).as_bytes());
+    let _ = writer.emit_owned(crate::serve::stream::restart(sent).into_bytes());
 }
 
 pub(super) fn serve_api_sse(
