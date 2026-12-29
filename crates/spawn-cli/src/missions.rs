@@ -590,6 +590,8 @@ mod configure;
 mod task_land;
 
 use assignment::accept;
+#[cfg(test)]
+pub(crate) use assignment::assign_with_options;
 pub(crate) use assignment::{
     CatalogRoute, ReworkReroute, assign, assign_placing, assign_with_reader, continuation_route,
     quality_reroute, reject, route_notes, route_unflagged,

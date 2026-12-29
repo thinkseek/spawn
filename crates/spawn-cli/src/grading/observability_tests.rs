@@ -455,3 +455,566 @@ fn active_rework_secs_excludes_idle_pause_and_preserves_fallback() {
         }
     ));
 }
+
+fn canary_test_node(
+    name: &str,
+    engine: &str,
+    models: &serde_json::Value,
+    now: i64,
+) -> spawn_postgres::NodeV1 {
+    let caps = json!({ format!("agent_{engine}"): 8 });
+    spawn_postgres::NodeV1 {
+        name: name.into(),
+        node_id: Some(name.into()),
+        cell_id: "c0".into(),
+        status: spawn_postgres::NodeStatus::Active,
+        drained: false,
+        degraded: false,
+        outage: spawn_postgres::NodeOutage::Clear,
+        host_fault_strikes: 0,
+        boot_id: None,
+        beat_seq: 1,
+        last_beat_ms: Some(now),
+        spec_sha256: None,
+        spec: Some(json!({
+            "capacities_total": caps,
+            "engine_models": { engine: models }
+        })),
+        warm_bases: Vec::new(),
+        power: None,
+        build_sha: None,
+        node_version: None,
+        load1_milli: Some(0),
+        cpu_pct_tenths: Some(10),
+        mem_available_mb: Some(65_536),
+        mem_total_bytes: None,
+        mem_avail_bytes: None,
+        tmpfs_free_mb: None,
+        tmpfs_total_mb: None,
+        capacities: Some(caps),
+        beat_check: spawn_postgres::NodeBeatCheck::default(),
+        beat_state: Some("idle".into()),
+        unready_reasons: Vec::new(),
+        scratch_free_mb: None,
+        scratch_total_mb: None,
+        ephemeral_ram_budget_bytes: None,
+        disks: Vec::new(),
+        upgrade: None,
+        guardian: None,
+        gate_toolchain: None,
+        local_quotas: Vec::new(),
+    }
+}
+
+fn timed_stage_ep(
+    id: i64,
+    preset_id: &str,
+    diff: spawn_core::grading::TaskDifficulty,
+    ts: i64,
+    exec_secs: i64,
+    verify_secs: i64,
+    rework: u32,
+) -> TaskEpisode {
+    let delivered = ts + 4_000;
+    let reported = delivered + exec_secs * 1_000;
+    let verified = reported + verify_secs * 1_000;
+    serde_json::from_value(json!({
+        "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": format!("s{id}"), "brief": "task", "model": "default",
+        "difficulty": diff.as_str(), "preset_id": preset_id, "first_preset_id": preset_id,
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": rework, "quality_rejections": rework, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": id, "assigned_at_ms": ts, "first_delivered_at_ms": delivered,
+        "delivered_at_ms": delivered, "closed_at_ms": verified, "updated_at_ms": verified,
+        "stages": [
+            {"event_seq": 1, "at_ms": delivered, "kind": "TaskDelivered"},
+            {"event_seq": 2, "at_ms": reported, "kind": "TaskReported"},
+            {"event_seq": 3, "at_ms": verified, "kind": "TaskGated"},
+            {"event_seq": 4, "at_ms": verified, "kind": "TaskLanded"}
+        ]
+    }))
+    .expect("valid timed stage episode")
+}
+
+fn sel_id(s: &spawn_core::grading::resource_router::ResourceSelectionDecision) -> &str {
+    s.selected.as_ref().unwrap().summary.preset_id.as_str()
+}
+
+fn sel_secs(s: &spawn_core::grading::resource_router::ResourceSelectionDecision) -> u64 {
+    s.selected
+        .as_ref()
+        .unwrap()
+        .summary
+        .estimate
+        .time
+        .total_expected_secs
+}
+
+fn canary_test_catalog() -> (Vec<GradedPreset>, Vec<spawn_postgres::NodeV1>, i64) {
+    let now = 40 * DAY_MS;
+    let locked = |id: &str, model: &str, grade: SkillGrade| {
+        let mut p = preset(id, "agy", model, grade, 0);
+        p.locked_grade = Some(grade);
+        p
+    };
+    let catalog = vec![
+        locked("agy-helium-low", "gemini-helium-low", SkillGrade::L1),
+        locked("agy-helium-medium", "gemini-helium-medium", SkillGrade::L1),
+        locked("agy-hydrogen-high", "gemini-hydrogen-high", SkillGrade::L2),
+        locked(
+            "agy-hydrogen-medium",
+            "gemini-hydrogen-medium",
+            SkillGrade::L2,
+        ),
+        preset(
+            "agy-helium-xhigh",
+            "agy",
+            "gemini-helium-xhigh",
+            SkillGrade::L3,
+            0,
+        ),
+    ];
+    let nodes = vec![canary_test_node(
+        "n252",
+        "agy",
+        &json!([
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-hydrogen-high",
+            "gemini-hydrogen-medium",
+            "gemini-helium-xhigh"
+        ]),
+        now,
+    )];
+    (catalog, nodes, now)
+}
+
+fn canary_route_auto(
+    catalog: &[GradedPreset],
+    nodes: &[spawn_postgres::NodeV1],
+    eps: &[TaskEpisode],
+    diff: spawn_core::grading::TaskDifficulty,
+    now: i64,
+) -> spawn_core::grading::resource_router::ResourceSelectionDecision {
+    use spawn_core::grading::TaskUrgency;
+    use spawn_core::grading::resource_router::{ResourceRoutingRequest, select_resource};
+
+    let (cands, pools) = super::resource_routing::build_live_candidates(
+        catalog,
+        nodes,
+        eps,
+        &Prices::built_in(),
+        diff,
+        now,
+    );
+    let req = ResourceRoutingRequest {
+        difficulty: diff,
+        urgency: TaskUrgency::Interactive,
+        policy: RoutingPolicy::Auto,
+        ..Default::default()
+    };
+    select_resource(&req, &cands, &pools, now)
+}
+
+fn slow_xhigh_episodes(now: i64) -> Vec<TaskEpisode> {
+    use spawn_core::grading::TaskDifficulty;
+
+    let mut eps: Vec<_> = (1..=48)
+        .map(|id| {
+            timed_stage_ep(
+                id,
+                "agy-helium-xhigh",
+                TaskDifficulty::L3,
+                now - 2 * DAY_MS,
+                259,
+                193,
+                0,
+            )
+        })
+        .collect();
+    eps.push(timed_stage_ep(
+        49,
+        "agy-helium-low",
+        TaskDifficulty::L1,
+        now - 2 * DAY_MS,
+        90,
+        30,
+        0,
+    ));
+    eps
+}
+
+#[test]
+fn interactive_sla_canary_probes_l1_and_l2_and_respects_guardrails() {
+    use std::collections::BTreeMap;
+
+    use spawn_core::grading::{PresetActivity, TaskDifficulty, TaskUrgency};
+
+    use super::resource_routing::{
+        AsyncCanaryInputs, select_async_canary_preset, select_interactive_sla_canary_preset,
+    };
+
+    let iv = 3_600_000i64;
+    let (catalog, nodes, now) = canary_test_catalog();
+    let slow_l3_eps = slow_xhigh_episodes(now);
+    let l1_sel = canary_route_auto(&catalog, &nodes, &slow_l3_eps, TaskDifficulty::L1, now);
+    let l2_sel = canary_route_auto(&catalog, &nodes, &slow_l3_eps, TaskDifficulty::L2, now);
+    let l3_sel = canary_route_auto(&catalog, &nodes, &slow_l3_eps, TaskDifficulty::L3, now);
+    assert_eq!(sel_id(&l1_sel), "agy-helium-xhigh");
+    assert_eq!(sel_id(&l2_sel), "agy-helium-xhigh");
+    assert!(sel_secs(&l1_sel) > 300 && sel_secs(&l2_sel) > 420);
+
+    let act = |id: &str, diff: TaskDifficulty, ms: i64| PresetActivity {
+        preset_id: id.into(),
+        difficulty: diff,
+        last_assigned_ms: ms,
+    };
+    let activity = vec![
+        act("agy-helium-low", TaskDifficulty::L1, now - 30 * 60_000),
+        act("agy-helium-medium", TaskDifficulty::L1, now - 2 * DAY_MS),
+        act("agy-hydrogen-high", TaskDifficulty::L2, now - 2 * DAY_MS),
+        act("agy-hydrogen-medium", TaskDifficulty::L2, now - 3 * DAY_MS),
+    ];
+    let empty_flight = BTreeMap::new();
+    let inputs = AsyncCanaryInputs {
+        catalog: &catalog,
+        episodes: &slow_l3_eps,
+        activity: &activity,
+        in_flight: &empty_flight,
+    };
+    assert!(
+        select_async_canary_preset(
+            TaskDifficulty::L1,
+            TaskUrgency::Interactive,
+            &inputs,
+            (now, iv),
+            |_| true,
+        )
+        .is_none()
+    );
+    let probe = |d, sel, inp, every, ok: &dyn Fn(&str) -> bool| {
+        select_interactive_sla_canary_preset(
+            d,
+            TaskUrgency::Interactive,
+            sel,
+            inp,
+            (now, every),
+            ok,
+        )
+    };
+    let l1_probe = probe(TaskDifficulty::L1, &l1_sel, &inputs, iv, &|_| true).expect("l1 canary");
+    assert_eq!(l1_probe.preset_id, "agy-helium-medium");
+    assert!(l1_probe.reprobe);
+    let l2_probe = probe(TaskDifficulty::L2, &l2_sel, &inputs, iv, &|_| true).expect("l2 canary");
+    assert_eq!(l2_probe.preset_id, "agy-hydrogen-medium");
+    assert!(l2_probe.reprobe);
+    assert_eq!(
+        probe(TaskDifficulty::L2, &l2_sel, &inputs, iv, &|id| {
+            id != "agy-hydrogen-medium"
+        })
+        .expect("hard-eligible fallback")
+        .preset_id,
+        "agy-hydrogen-high"
+    );
+    assert!(probe(TaskDifficulty::L1, &l1_sel, &inputs, 0, &|_| true).is_none());
+    assert!(probe(TaskDifficulty::L1, &l1_sel, &inputs, i64::MAX, &|_| true).is_none());
+    assert!(probe(TaskDifficulty::L3, &l3_sel, &inputs, iv, &|_| true).is_none());
+    let busy = BTreeMap::from([("agy-helium-medium".to_string(), 1usize)]);
+    let busy_inputs = AsyncCanaryInputs {
+        in_flight: &busy,
+        ..inputs
+    };
+    assert!(probe(TaskDifficulty::L1, &l1_sel, &busy_inputs, iv, &|_| true).is_none());
+    let fresh_act = vec![
+        act("agy-helium-low", TaskDifficulty::L1, now - 10 * 60_000),
+        act("agy-helium-medium", TaskDifficulty::L1, now - 5 * 60_000),
+    ];
+    let fresh_inputs = AsyncCanaryInputs {
+        activity: &fresh_act,
+        ..inputs
+    };
+    assert!(probe(TaskDifficulty::L1, &l1_sel, &fresh_inputs, iv, &|_| true).is_none());
+}
+
+#[test]
+fn interactive_sla_canary_skips_when_sla_met_or_fast_peer_proven_and_graduates() {
+    use std::collections::BTreeMap;
+
+    use spawn_core::grading::{PresetActivity, TaskDifficulty, TaskUrgency};
+
+    use super::resource_routing::{AsyncCanaryInputs, select_interactive_sla_canary_preset};
+
+    let iv = 3_600_000i64;
+    let (catalog, nodes, now) = canary_test_catalog();
+    let slow_l3_eps = slow_xhigh_episodes(now);
+    let activity = vec![PresetActivity {
+        preset_id: "agy-helium-medium".into(),
+        difficulty: TaskDifficulty::L1,
+        last_assigned_ms: now - 2 * DAY_MS,
+    }];
+    let empty_flight = BTreeMap::new();
+    let probe = |sel, eps| {
+        let inputs = AsyncCanaryInputs {
+            catalog: &catalog,
+            episodes: eps,
+            activity: &activity,
+            in_flight: &empty_flight,
+        };
+        select_interactive_sla_canary_preset(
+            TaskDifficulty::L1,
+            TaskUrgency::Interactive,
+            sel,
+            &inputs,
+            (now, iv),
+            |_| true,
+        )
+    };
+
+    let cold_sel = canary_route_auto(&catalog, &nodes, &[], TaskDifficulty::L1, now);
+    assert!(probe(&cold_sel, &[]).is_none());
+    let fast_l3_eps: Vec<_> = (1..=5)
+        .map(|id| {
+            timed_stage_ep(
+                id,
+                "agy-helium-xhigh",
+                TaskDifficulty::L3,
+                now - DAY_MS,
+                120,
+                40,
+                0,
+            )
+        })
+        .collect();
+    let fast_l3_sel = canary_route_auto(&catalog, &nodes, &fast_l3_eps, TaskDifficulty::L1, now);
+    assert!(sel_secs(&fast_l3_sel) <= 300);
+    assert!(probe(&fast_l3_sel, &fast_l3_eps).is_none());
+
+    let mut mixed_eps = slow_l3_eps.clone();
+    for id in 100..110 {
+        mixed_eps.push(timed_stage_ep(
+            id,
+            "agy-helium-low",
+            TaskDifficulty::L1,
+            now - DAY_MS,
+            90,
+            30,
+            u32::from(id == 100),
+        ));
+    }
+    let mixed_sel = canary_route_auto(&catalog, &nodes, &mixed_eps, TaskDifficulty::L1, now);
+    assert_eq!(sel_id(&mixed_sel), "agy-helium-xhigh");
+    assert!(probe(&mixed_sel, &mixed_eps).is_none());
+
+    let mut graduated_eps = slow_l3_eps;
+    for id in 200..205 {
+        graduated_eps.push(timed_stage_ep(
+            id,
+            "agy-helium-low",
+            TaskDifficulty::L1,
+            now - DAY_MS,
+            90,
+            30,
+            0,
+        ));
+    }
+    let grad_sel = canary_route_auto(&catalog, &nodes, &graduated_eps, TaskDifficulty::L1, now);
+    assert_eq!(sel_id(&grad_sel), "agy-helium-low");
+    assert!(sel_secs(&grad_sel) <= 300);
+    assert!(probe(&grad_sel, &graduated_eps).is_none());
+}
+
+fn canary_assign_flags(mission: &str, worker: &str, brief: &str, extra: &[&str]) -> crate::Flags {
+    let mut args = vec![
+        "--mission",
+        mission,
+        "--kind",
+        "ephemeral",
+        "--worker",
+        worker,
+        "--brief",
+        brief,
+    ];
+    args.extend_from_slice(extra);
+    crate::Flags::parse_with_switches(
+        &args.into_iter().map(str::to_string).collect::<Vec<_>>(),
+        &["again", "pin"],
+    )
+    .unwrap()
+}
+
+fn seed_canary_pg_fixture(schema: &spawn_postgres::testing::TestSchema) -> String {
+    use crate::missions::assign_with_options;
+
+    let store = schema.store();
+    let mission = store
+        .mission_add("InteractiveCanary", &json!([]), "human")
+        .unwrap();
+    let m = mission.to_string();
+    let register = |id: &str, model: &str, rank: i64, grade: &str, lock: bool| {
+        store
+            .grading_record(&json!({
+                "type": "preset.registered", "preset_id": id, "engine_label": "agy",
+                "model_label": model, "model_profile": "default", "cost_rank": rank
+            }))
+            .unwrap();
+        store
+            .grading_record(&json!({
+                "type": "preset.onboarded", "preset_id": id, "from_state": "unexamined",
+                "to_state": "active", "to_grade": grade, "passed": 1, "total": 1,
+                "failed_cases": [], "suite": "s"
+            }))
+            .unwrap();
+        if lock {
+            store
+                .grading_record(&json!({
+                    "type": "preset.grade_locked", "preset_id": id,
+                    "from_grade": null, "to_grade": grade,
+                    "from_state": "active", "to_state": "active",
+                }))
+                .unwrap();
+        }
+    };
+    register("agy-helium-low", "gemini-helium-low", 1, "l1", true);
+    register("agy-helium-high", "gemini-helium-high", 2, "l2", true);
+    register("agy-helium-xhigh", "gemini-helium-xhigh", 3, "l3", false);
+
+    let mut task_ids = Vec::new();
+    for i in 0..5 {
+        let f = canary_assign_flags(
+            &m,
+            &format!("seed{i}"),
+            "architecture audit",
+            &["--preset", "agy-helium-xhigh"],
+        );
+        let t = assign_with_options(&store, &f, &mut std::io::empty(), i64::MAX).unwrap()["task"]
+            .as_i64()
+            .unwrap();
+        store.task_delivered(t, i + 1).unwrap();
+        assert!(store.task_reported(t, &format!("done {i}")).unwrap());
+        store.task_review(t, true, "", None).unwrap();
+        task_ids.push(t);
+    }
+    let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
+    client
+        .batch_execute(&format!("set search_path to {}", schema.name()))
+        .unwrap();
+    let base = super::now_ms() - 4 * 3_600_000;
+    client
+        .execute(
+            "update grading_presets set window_start_ms = $1 where preset_id in ('agy-helium-low', 'agy-helium-high', 'agy-helium-xhigh')",
+            &[&(base - 3_600_000)],
+        )
+        .unwrap();
+    for (idx, t) in task_ids.iter().enumerate() {
+        let start = base + i64::try_from(idx).unwrap() * 600_000;
+        client
+            .execute(
+                "update mission_tasks set created_at_ms = $1, updated_at_ms = $2 where id = $3",
+                &[&start, &(start + 480_000), t],
+            )
+            .unwrap();
+        for (etype, offset) in [
+            ("task.assigned", 0i64),
+            ("task.delivered", 10_000),
+            ("task.reported", 270_000),
+            ("task.reviewed", 480_000),
+        ] {
+            client
+                .execute(
+                    "update spawn_events set recorded_at_ms = $1
+                      where session_id = 'session_control'
+                        and kind -> 'detail' -> 'record' ->> 'type' = $2
+                        and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $3",
+                    &[&(start + offset), &etype, t],
+                )
+                .unwrap();
+        }
+    }
+    m
+}
+
+#[test]
+fn pg_interactive_sla_canary_routes_assignment_paths_once_per_interval() {
+    use crate::missions::assign_with_options;
+    use spawn_core::grading::TaskDifficulty;
+    use spawn_postgres::testing::TestSchema;
+
+    let schema = TestSchema::new("cli_grading_int_sla_canary");
+    let store = schema.store();
+    let m = seed_canary_pg_fixture(&schema);
+    let iv = 3_600_000i64;
+
+    let first_l1 = assign_with_options(
+        &store,
+        &canary_assign_flags(
+            &m,
+            "w-l1-a",
+            "fix typo in README.md",
+            &["--difficulty", "l1"],
+        ),
+        &mut std::io::empty(),
+        iv,
+    )
+    .unwrap();
+    assert_eq!(first_l1["preset_id"], json!("agy-helium-low"));
+    assert_eq!(first_l1["reprobe"], json!(true));
+
+    let second_l1 = assign_with_options(
+        &store,
+        &canary_assign_flags(&m, "w-l1-b", "fix typo in LICENSE", &["--difficulty", "l1"]),
+        &mut std::io::empty(),
+        iv,
+    )
+    .unwrap();
+    assert_eq!(second_l1["preset_id"], json!("agy-helium-xhigh"));
+    assert!(second_l1.get("reprobe").is_none());
+
+    let first_l2 = assign_with_options(
+        &store,
+        &canary_assign_flags(
+            &m,
+            "w-l2-a",
+            "update crates/a/parser.rs and crates/a/lexer.rs retry handling",
+            &[],
+        ),
+        &mut std::io::empty(),
+        iv,
+    )
+    .unwrap();
+    assert_eq!(first_l2["difficulty"], json!("l2"));
+    assert_eq!(first_l2["preset_id"], json!("agy-helium-high"));
+    assert_eq!(first_l2["reprobe"], json!(true));
+
+    let l2_task = first_l2["task"].as_i64().unwrap();
+    store.task_delivered(l2_task, 99).unwrap();
+    assert!(store.task_reported(l2_task, "done").unwrap());
+    store.task_review(l2_task, true, "", None).unwrap();
+    let second_l2 = assign_with_options(
+        &store,
+        &canary_assign_flags(
+            &m,
+            "w-l2-b",
+            "update crates/b/parser.rs and crates/b/lexer.rs error handling",
+            &[],
+        ),
+        &mut std::io::empty(),
+        iv,
+    )
+    .unwrap();
+    assert_eq!(second_l2["difficulty"], json!("l2"));
+    assert_eq!(second_l2["preset_id"], json!("agy-helium-xhigh"));
+    assert!(second_l2.get("reprobe").is_none());
+
+    let (off_dec, _) = super::resource_routing::route_auto_with_canary(
+        &store,
+        TaskDifficulty::L1,
+        spawn_core::grading::TaskUrgency::Interactive,
+        None,
+        (super::now_ms() + 2 * iv, i64::MAX),
+    )
+    .unwrap();
+    assert_eq!(off_dec.preset_id, "agy-helium-xhigh");
+    assert!(!off_dec.reprobe);
+}

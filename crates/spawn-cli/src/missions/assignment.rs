@@ -242,28 +242,20 @@ fn route_explicit(
             let a = crate::grading::semantic_classifier::classify_for_dispatch(brief);
             (a.urgency, Some(a))
         };
-        if let Some(decision) = crate::grading::resource_routing::async_canary_for_assignment(
-            store,
-            d,
-            urgency,
-            None,
-            (now_ms, reprobe_interval_ms),
-        ) {
-            return Ok(Placement::Routed(decision, None, axis, None));
-        }
-        if let Ok((decision, explanation)) = crate::grading::resource_routing::route_for_assignment(
-            store,
-            d,
-            urgency,
-            spawn_core::grading::resource_router::RoutingPolicy::Auto,
-            None,
-            now_ms,
-        ) {
+        if let Ok((decision, explanation)) =
+            crate::grading::resource_routing::route_auto_with_canary(
+                store,
+                d,
+                urgency,
+                None,
+                (now_ms, reprobe_interval_ms),
+            )
+        {
             return Ok(Placement::Routed(
                 decision,
                 None,
                 axis,
-                Some(Box::new(explanation)),
+                explanation.map(Box::new),
             ));
         }
     }
@@ -501,22 +493,12 @@ pub(super) fn route_unflagged_with_reprobe(
         });
     };
     let activity = store.grading_activity().se()?;
-    if let Some(decision) = crate::grading::resource_routing::async_canary_for_assignment(
+    if let Ok((decision, _)) = crate::grading::resource_routing::route_auto_with_canary(
         store,
         target,
         axis.urgency,
         Some(&activity),
         (now_ms, reprobe_interval_ms),
-    ) {
-        return Ok(CatalogRoute::Routed(decision, classified, axis));
-    }
-    if let Ok((decision, _)) = crate::grading::resource_routing::route_for_assignment(
-        store,
-        target,
-        axis.urgency,
-        spawn_core::grading::resource_router::RoutingPolicy::Auto,
-        None,
-        now_ms,
     ) {
         return Ok(CatalogRoute::Routed(decision, classified, axis));
     }

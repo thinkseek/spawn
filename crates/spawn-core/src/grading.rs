@@ -2087,4 +2087,42 @@ mod tests {
         assert_eq!(d.preset_id, "volc");
         assert!(!d.reprobe);
     }
+
+    #[test]
+    fn reprobe_due_skips_locked_and_unroutable_presets() {
+        let interval = 3_600_000;
+        let now = 10_000_000;
+        let locked = sample_l2("locked", 1);
+        assert!(!reprobe_due(&locked, &[], now, interval));
+
+        let mut unlocked = sample_l2("unlocked", 2);
+        unlocked.locked_grade = None;
+        assert!(reprobe_due(&unlocked, &[], now, interval));
+        let recent = [PresetActivity {
+            preset_id: "unlocked".into(),
+            difficulty: TaskDifficulty::L3,
+            last_assigned_ms: now - interval + 1,
+        }];
+        assert!(!reprobe_due(&unlocked, &recent, now, interval));
+        let due = [PresetActivity {
+            preset_id: "unlocked".into(),
+            difficulty: TaskDifficulty::L3,
+            last_assigned_ms: now - interval,
+        }];
+        assert!(reprobe_due(&unlocked, &due, now, interval));
+
+        let mut demoted = unlocked.clone();
+        demoted.state = PresetState::Demoted;
+        assert!(reprobe_due(&demoted, &[], now, interval));
+
+        for state in [PresetState::Disabled, PresetState::Unexamined] {
+            let mut inactive = unlocked.clone();
+            inactive.state = state;
+            assert!(!reprobe_due(&inactive, &[], now, interval));
+        }
+
+        let mut ungraded = unlocked;
+        ungraded.calibrated_grade = None;
+        assert!(!reprobe_due(&ungraded, &[], now, interval));
+    }
 }

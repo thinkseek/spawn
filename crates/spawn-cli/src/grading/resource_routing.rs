@@ -13,12 +13,12 @@ use spawn_core::grading::resource_replay::{
     SanitizedReplayRecord,
 };
 use spawn_core::grading::resource_router::{
-    BillingSpec, BudgetConstraint, BusyNodePolicy, DataScope, ModelCapabilities, NodeHealthState,
-    NodeIsolation, NodeResourceSnapshot, PaidMode, PeerEvidenceAccumulator, PeerOutcome,
-    PeerTaskObservation, PeerTaskStats, PermissionState, QuotaGuard, QuotaSnapshotInput,
-    ResourceCandidate, ResourceLock, ResourceRoutingRequest, ResourceSelectionDecision,
-    RoutingPolicy, SandboxRequirement, SharedQuotaPool, WarmBaseState, aggregate_peer_evidence,
-    format_bps, format_usd, select_resource,
+    BillingSpec, BudgetConstraint, BusyNodePolicy, CandidateEvidenceSource, DataScope,
+    ModelCapabilities, NodeHealthState, NodeIsolation, NodeResourceSnapshot, PaidMode,
+    PeerEvidenceAccumulator, PeerOutcome, PeerTaskObservation, PeerTaskStats, PermissionState,
+    QuotaGuard, QuotaSnapshotInput, ResourceCandidate, ResourceLock, ResourceRoutingRequest,
+    ResourceSelectionDecision, RoutingPolicy, SandboxRequirement, SharedQuotaPool, WarmBaseState,
+    aggregate_peer_evidence, format_bps, format_usd, select_resource,
 };
 use spawn_core::grading::{
     AttemptFailureKind, FrictionBucket, GradedPreset, PresetActivity, RoutingDecision,
@@ -189,8 +189,25 @@ pub(crate) fn route_for_assignment(
         now_ms,
     );
     let selection = select_resource(&request, &candidates, &pools, now_ms);
+    let decision = selection_to_routing_decision(
+        difficulty,
+        explicit_preset,
+        &live.catalog,
+        &selection,
+        policy,
+    )?;
+    Ok((decision, selection))
+}
+
+fn selection_to_routing_decision(
+    difficulty: TaskDifficulty,
+    explicit_preset: Option<&str>,
+    catalog: &[GradedPreset],
+    selection: &ResourceSelectionDecision,
+    policy: RoutingPolicy,
+) -> Result<RoutingDecision, String> {
     let Some((selected, preset)) = selection.selected.as_ref().and_then(|sel| {
-        live.catalog
+        catalog
             .iter()
             .find(|p| p.preset_id == sel.summary.preset_id)
             .map(|p| (sel, p))
@@ -201,7 +218,7 @@ pub(crate) fn route_for_assignment(
             .unwrap_or("no eligible resource candidate");
         return Err(format!("resource routing ({policy}): {reason}"));
     };
-    let decision = RoutingDecision {
+    Ok(RoutingDecision {
         preset_id: preset.preset_id.clone(),
         model_profile: preset.model_profile,
         engine_label: (!preset.engine_label.is_empty()).then(|| preset.engine_label.clone()),
@@ -214,15 +231,58 @@ pub(crate) fn route_for_assignment(
         explicit: explicit_preset.is_some(),
         execution_profile: preset.execution_profile.clone(),
         reprobe: false,
-    };
-    Ok((decision, selection))
+    })
+}
+
+fn interactive_canary_sla_secs(target: TaskDifficulty) -> Option<u64> {
+    match target {
+        TaskDifficulty::L1 => Some(300),
+        TaskDifficulty::L2 => Some(420),
+        TaskDifficulty::L3 => None,
+    }
+}
+
+fn canary_interval_allowed(target: TaskDifficulty, interval_ms: i64) -> bool {
+    matches!(target, TaskDifficulty::L1 | TaskDifficulty::L2)
+        && interval_ms > 0
+        && interval_ms < i64::MAX
 }
 
 fn canary_allowed(target: TaskDifficulty, urgency: TaskUrgency, interval_ms: i64) -> bool {
-    urgency == TaskUrgency::Async
-        && matches!(target, TaskDifficulty::L1 | TaskDifficulty::L2)
-        && interval_ms > 0
-        && interval_ms < i64::MAX
+    urgency == TaskUrgency::Async && canary_interval_allowed(target, interval_ms)
+}
+
+fn interactive_sla_breach_needs_canary(
+    target: TaskDifficulty,
+    urgency: TaskUrgency,
+    selection: &ResourceSelectionDecision,
+) -> bool {
+    if urgency != TaskUrgency::Interactive {
+        return false;
+    }
+    let Some(sla_secs) = interactive_canary_sla_secs(target) else {
+        return false;
+    };
+    let Some(sel) = selection.selected.as_ref() else {
+        return false;
+    };
+    if !matches!(
+        sel.summary.estimate.evidence,
+        CandidateEvidenceSource::PeerEmpirical { .. }
+    ) || sel.summary.estimate.time.total_expected_secs <= sla_secs
+    {
+        return false;
+    }
+    let required = target.required_grade();
+    !selection.alternatives.iter().any(|alt| {
+        alt.summary.routing_grade == required
+            && matches!(
+                alt.summary.estimate.evidence,
+                CandidateEvidenceSource::PeerEmpirical { .. }
+            )
+            && alt.summary.estimate.clean_pass_bps >= 8_500
+            && alt.summary.estimate.time.total_expected_secs <= sla_secs
+    })
 }
 
 pub(crate) struct AsyncCanaryInputs<'a> {
@@ -246,14 +306,13 @@ pub(super) fn episode_in_preset_window(ep: &TaskEpisode, windows: &BTreeMap<&str
         .is_none_or(|&start| ep.assigned_at_ms >= start)
 }
 
-pub(crate) fn select_async_canary_preset(
+fn select_canary_preset(
     target: TaskDifficulty,
-    urgency: TaskUrgency,
     inputs: &AsyncCanaryInputs<'_>,
     (now_ms, reprobe_interval_ms): (i64, i64),
     is_hard_eligible: impl Fn(&str) -> bool,
 ) -> Option<RoutingDecision> {
-    if !canary_allowed(target, urgency, reprobe_interval_ms) {
+    if !canary_interval_allowed(target, reprobe_interval_ms) {
         return None;
     }
     let windows = preset_window_starts(inputs.catalog);
@@ -314,8 +373,65 @@ pub(crate) fn select_async_canary_preset(
     })
 }
 
+pub(crate) fn select_async_canary_preset(
+    target: TaskDifficulty,
+    urgency: TaskUrgency,
+    inputs: &AsyncCanaryInputs<'_>,
+    (now_ms, reprobe_interval_ms): (i64, i64),
+    is_hard_eligible: impl Fn(&str) -> bool,
+) -> Option<RoutingDecision> {
+    if !canary_allowed(target, urgency, reprobe_interval_ms) {
+        return None;
+    }
+    select_canary_preset(
+        target,
+        inputs,
+        (now_ms, reprobe_interval_ms),
+        is_hard_eligible,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn select_interactive_sla_canary_preset(
+    target: TaskDifficulty,
+    urgency: TaskUrgency,
+    selection: &ResourceSelectionDecision,
+    inputs: &AsyncCanaryInputs<'_>,
+    window: (i64, i64),
+    is_hard_eligible: impl Fn(&str) -> bool,
+) -> Option<RoutingDecision> {
+    if !canary_interval_allowed(target, window.1)
+        || !interactive_sla_breach_needs_canary(target, urgency, selection)
+    {
+        return None;
+    }
+    select_canary_preset(target, inputs, window, is_hard_eligible)
+}
+
+fn preset_hard_eligible(
+    preset_id: &str,
+    target: TaskDifficulty,
+    urgency: TaskUrgency,
+    built: (&[ResourceCandidate], &[SharedQuotaPool]),
+    now_ms: i64,
+) -> bool {
+    let (candidates, pools) = built;
+    let req = ResourceRoutingRequest {
+        difficulty: target,
+        urgency,
+        policy: RoutingPolicy::Auto,
+        lock: Some(ResourceLock::Preset {
+            preset_id: preset_id.to_string(),
+        }),
+        ..Default::default()
+    };
+    select_resource(&req, candidates, pools, now_ms)
+        .selected
+        .is_some()
+}
+
 /// Fail-closed bounded async canary selection; `in_flight == 0` is a best-effort snapshot check (consistent with `preset_soft_cap()`).
-pub(crate) fn async_canary_for_assignment(
+fn async_canary_for_assignment(
     store: &PostgresStore,
     target: TaskDifficulty,
     urgency: TaskUrgency,
@@ -354,21 +470,106 @@ pub(crate) fn async_canary_for_assignment(
         urgency,
         &inputs,
         (now_ms, reprobe_interval_ms),
-        |preset_id| {
-            let req = ResourceRoutingRequest {
-                difficulty: target,
-                urgency,
-                policy: RoutingPolicy::Auto,
-                lock: Some(ResourceLock::Preset {
-                    preset_id: preset_id.to_string(),
-                }),
-                ..Default::default()
-            };
-            select_resource(&req, &candidates, &pools, now_ms)
-                .selected
-                .is_some()
-        },
+        |preset_id| preset_hard_eligible(preset_id, target, urgency, (&candidates, &pools), now_ms),
     )
+}
+
+struct InteractiveCanaryEval<'a> {
+    live: &'a LiveRoutingInputs,
+    candidates: &'a [ResourceCandidate],
+    pools: &'a [SharedQuotaPool],
+    selection: &'a ResourceSelectionDecision,
+}
+
+fn try_interactive_canary(
+    store: &PostgresStore,
+    target: TaskDifficulty,
+    eval: &InteractiveCanaryEval<'_>,
+    activity: Option<&[PresetActivity]>,
+    window: (i64, i64),
+) -> Option<RoutingDecision> {
+    let (now_ms, interval_ms) = window;
+    if !canary_interval_allowed(target, interval_ms)
+        || !interactive_sla_breach_needs_canary(target, TaskUrgency::Interactive, eval.selection)
+    {
+        return None;
+    }
+    let in_flight = store.grading_in_flight().ok()?;
+    let owned_act;
+    let activity = if let Some(a) = activity {
+        a
+    } else {
+        owned_act = store.grading_activity().ok()?;
+        &owned_act
+    };
+    let live_catalog =
+        filter_catalog_by_live_nodes(eval.live.catalog.clone(), &eval.live.nodes, now_ms);
+    let inputs = AsyncCanaryInputs {
+        catalog: &live_catalog,
+        episodes: &eval.live.episodes,
+        activity,
+        in_flight: &in_flight,
+    };
+    select_canary_preset(target, &inputs, window, |preset_id| {
+        preset_hard_eligible(
+            preset_id,
+            target,
+            TaskUrgency::Interactive,
+            (eval.candidates, eval.pools),
+            now_ms,
+        )
+    })
+}
+
+/// Route via `EffectFirstRouter` (`Auto`), permitting a bounded canary probe for
+/// async L1/L2 tasks or interactive L1/L2 tasks whose empirical winner breaches SLA
+/// without a proven reliable fast same-tier peer.
+pub(crate) fn route_auto_with_canary(
+    store: &PostgresStore,
+    target: TaskDifficulty,
+    urgency: TaskUrgency,
+    activity: Option<&[PresetActivity]>,
+    window: (i64, i64),
+) -> Result<(RoutingDecision, Option<ResourceSelectionDecision>), String> {
+    let (now_ms, _) = window;
+    if let Some(decision) = async_canary_for_assignment(store, target, urgency, activity, window) {
+        return Ok((decision, None));
+    }
+    let live = load_live_routing_inputs(store, false)?;
+    let request = ResourceRoutingRequest {
+        difficulty: target,
+        urgency,
+        policy: RoutingPolicy::Auto,
+        ..ResourceRoutingRequest::default()
+    };
+    let (candidates, pools) = build_live_candidates(
+        &live.catalog,
+        &live.nodes,
+        &live.episodes,
+        &live.prices,
+        target,
+        now_ms,
+    );
+    let selection = select_resource(&request, &candidates, &pools, now_ms);
+    let decision = selection_to_routing_decision(
+        target,
+        None,
+        &live.catalog,
+        &selection,
+        RoutingPolicy::Auto,
+    )?;
+    if urgency == TaskUrgency::Interactive {
+        let eval = InteractiveCanaryEval {
+            live: &live,
+            candidates: &candidates,
+            pools: &pools,
+            selection: &selection,
+        };
+        if let Some(canary) = try_interactive_canary(store, target, &eval, activity, window) {
+            return Ok((canary, None));
+        }
+    }
+    Ok((decision, Some(selection)))
 }
 
 pub(crate) fn api_resource_routing(
