@@ -85,4 +85,66 @@ for bad in \
   assert_grep "unsafe host cargo config warns" "skipping host .cargo/config.toml" "$scratch/cargoplan-bad.err"
 done
 
+# Decoded TOML keys/values close unicode-escape and multiline-continuation bypasses.
+cat >"$cargohome/.cargo/config.toml" <<'EOF'
+[registry]
+"tok\u0065n" = "secret-value"
+EOF
+run_plan "$cargohome" >"$scratch/cargoplan-bad.txt" 2>"$scratch/cargoplan-bad.err"
+check "unicode-escaped token key skipped" no_match 'cargo/config\.toml:.*:ro' "$scratch/cargoplan-bad.txt"
+assert_grep "unicode-escaped token key warns" "skipping host .cargo/config.toml" "$scratch/cargoplan-bad.err"
+
+cat >"$cargohome/.cargo/config.toml" <<'EOF'
+[source.private]
+registry = "https://user:pass\
+@example.com/index"
+EOF
+run_plan "$cargohome" >"$scratch/cargoplan-bad.txt" 2>"$scratch/cargoplan-bad.err"
+check "continued TOML URL userinfo skipped" no_match 'cargo/config\.toml:.*:ro' "$scratch/cargoplan-bad.txt"
+assert_grep "continued TOML URL userinfo warns" "skipping host .cargo/config.toml" "$scratch/cargoplan-bad.err"
+
+cat >"$cargohome/.cargo/config.toml" <<'EOF'
+[source.private]
+registry = """https://user:pass@example.com/index"""
+EOF
+run_plan "$cargohome" >"$scratch/cargoplan-bad.txt" 2>"$scratch/cargoplan-bad.err"
+check "multiline TOML URL userinfo skipped" no_match 'cargo/config\.toml:.*:ro' "$scratch/cargoplan-bad.txt"
+assert_grep "multiline TOML URL userinfo warns" "skipping host .cargo/config.toml" "$scratch/cargoplan-bad.err"
+
+cat >"$cargohome/.cargo/config.toml" <<'EOF'
+[broken
+EOF
+run_plan "$cargohome" >"$scratch/cargoplan-bad.txt" 2>"$scratch/cargoplan-bad.err"
+check "invalid TOML cargo config fails closed" no_match 'cargo/config\.toml:.*:ro' "$scratch/cargoplan-bad.txt"
+assert_grep "invalid TOML cargo config warns" "skipping host .cargo/config.toml" "$scratch/cargoplan-bad.err"
+
+# .gitconfig: safe config mounts ro; continuation-joined URL userinfo and
+# quoted inline helpers are refused.
+gitconfig=$cargohome/.gitconfig
+cat >"$gitconfig" <<'EOF'
+[user]
+    name = Spawn User
+    email = spawn@example.com
+EOF
+run_plan "$cargohome" >"$scratch/gitplan.txt"
+assert_grep "safe host gitconfig mounted read-only" \
+  "$gitconfig:/home/spawn/.gitconfig:ro" "$scratch/gitplan.txt"
+
+cat >"$gitconfig" <<'EOF'
+[url "https://user:pa\
+ss@example.com/"]
+    insteadOf = https://example.com/
+EOF
+run_plan "$cargohome" >"$scratch/gitplan-bad.txt" 2>"$scratch/gitplan-bad.err"
+check "continued gitconfig URL userinfo skipped" no_match '\.gitconfig:.*:ro' "$scratch/gitplan-bad.txt"
+assert_grep "continued gitconfig URL userinfo warns" "skipping host .gitconfig" "$scratch/gitplan-bad.err"
+
+cat >"$gitconfig" <<'EOF'
+[credential]
+    helper = "!sh -c 'cat /run/secrets'"
+EOF
+run_plan "$cargohome" >"$scratch/gitplan-bad.txt" 2>"$scratch/gitplan-bad.err"
+check "quoted inline gitconfig helper skipped" no_match '\.gitconfig:.*:ro' "$scratch/gitplan-bad.txt"
+assert_grep "quoted inline gitconfig helper warns" "skipping host .gitconfig" "$scratch/gitplan-bad.err"
+
 finish_suite "docker-boundary"
