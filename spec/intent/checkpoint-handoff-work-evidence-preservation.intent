@@ -1,0 +1,24 @@
+# Spec 44: Checkpoint handoff preserves approved work, evidence, and ledger facts
+# Anchors PR #1234: cross-model handoff restores human/owner-approved
+# completed and pending items and evidence bound to the selected checkpoint's
+# job and snapshot, keeps the ledger summary authoritative, deduplicates
+# confirmed checkpoint evidence, persists approved handoff payloads in
+# checkpoint.action events, and looks up approvals scoped to task, job, snapshot.
+
+node checkpoint-handoff-work-evidence-preservation
+  must_hold: build_and_validate_handoff rejects checkpoints whose job_id differs from the predecessor job, requires any approved handoff event to match the selected snapshot_digest and predecessor_job_id, and errors on a mismatched explicit event while ignoring a mismatched predecessor spec.handoff
+  must_hold: handoff progress preserves approved completed_items, pending_items and evidence, keeps the ledger checkpoint summary authoritative, and appends the checkpoint_digest_confirmed check and context bundle blob once without duplicating existing approved evidence
+  must_hold: spawn-postgres latest_approved_checkpoint_handoff reads control node.recorded checkpoint.action handoff records scoped to job_id, snapshot_digest and optional task_id newest first, checkpoints.sql persists p_action.handoff on handoff actions, and recover_cross_host passes the latest approval into build_and_validate_handoff
+  must_not: Accept a checkpoint owned by another job, an approval event whose snapshot_digest or predecessor_job_id mismatches the selected job, or a stale predecessor spec.handoff as approval for the current hop
+  must_not: Drop approved completed_items, pending_items or evidence, replace the ledger summary with the approved summary, or duplicate the confirmed check or context bundle blob
+  must_not: Query handoff approvals outside session_control control node.recorded checkpoint.action handoff records, ignore task, job or snapshot scoping and newest-first ordering, or record handoff actions without their handoff payload
+  positive p_handoff_behavior oracle=test:checkpoint_handoff_preserves_work_evidence_and_rejects_mismatch: Behavior oracle builds real handoffs and pins approved work evidence merge dedup and mismatch refusal
+  positive p_handoff_unit oracle=test:handoff_preserves_work_and_evidence_without_duplicating_ledger_facts: Unit test pins approved work and evidence preservation without ledger duplicates
+  positive p_handoff_mismatch_unit oracle=test:handoff_mismatched_sources_never_merge_and_no_event_keeps_ledger_defaults: Unit test pins mismatched source rejection and ledger defaults
+  positive p_handoff_source oracle=test:checkpoint_handoff_source_contract: Source contract pins handoff merge rules recovery wiring postgres lookup and event payload
+  positive p_goal_fallback oracle=test:handoff_goal_preserves_initial_prompt_with_legacy_prompt_fallback: Unit test pins initial_prompt precedence with legacy prompt and summary fallback
+  positive p_store_lookup oracle=test:latest_approved_checkpoint_handoff_is_scoped_to_the_source: Postgres integration test pins source-scoped latest approved handoff lookup
+  positive p_behavioral_oracle oracle=test:phase15_intent_spec_net_contract_oracle: Behavior contract keeps checkpoint handoff work evidence preservation and source-scoped lookup
+  counterexample c_handoff_mismatch oracle=test:checkpoint_handoff_refusal_contract: Cross-job checkpoints mismatched approvals or stale spec handoffs accepted as approval must never pass
+  counterexample c_handoff_evidence_drop oracle=test:checkpoint_handoff_refusal_contract: Dropped approved items or evidence duplicated confirmed blob or overwritten ledger summary must never pass
+  counterexample c_store_scope_bypass oracle=test:checkpoint_handoff_refusal_contract: Unscoped or unordered approval lookups or dropped handoff event payloads must never pass
