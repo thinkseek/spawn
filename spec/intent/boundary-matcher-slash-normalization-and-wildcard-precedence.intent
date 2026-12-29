@@ -1,0 +1,21 @@
+# Spec 38: Unified boundary matcher slash normalization and wildcard precedence
+# Anchors PR #1226 (Audit 115 P2-4): feature_coverage normalizes leading, trailing,
+# and repeated slashes in boundary patterns and paths through normalize_match_slashes,
+# makes CompiledBoundary and free match_exclusion agree, rejects empty-segment rules,
+# and gives the wildcard star precedence before literal matching.
+
+node boundary-matcher-slash-normalization-and-wildcard-precedence
+  must_hold: feature_coverage.rs normalizes leading trailing and repeated slashes through normalize_match_slashes and applies it in CompiledBoundary match_exclusion match_directory_exclusion free match_exclusion and glob_matches for both patterns and paths
+  must_hold: CompiledBoundary and free match_exclusion agree on every valid normalized pattern and path while CompiledBoundary::new rejects empty-segment exclusion patterns such as a//** even though glob_matches collapses the slashes
+  must_hold: wildcard_match checks ? then * before literal equality and glob_matches collapses repeated or trailing slash segments so a//** matches a and a/x and star patterns like a* match a*b
+  must_not: Trim only trailing slashes so leading slashes or repeated // segments bypass exclusions or make the compiled and free matchers diverge
+  must_not: Accept empty-segment exclusion patterns in CompiledBoundary::new or silently ignore them instead of keeping both matchers agreeing
+  must_not: Let a literal target character shadow wildcard * matching or skip slash normalization for glob patterns and candidate paths
+  positive p_matcher_agreement oracle=test:compiled_and_free_boundary_matchers_agree_on_normalized_patterns_and_paths: Unit test pins compiled and free matchers agreeing across normalized patterns and paths
+  positive p_empty_segment_rejection oracle=test:boundary_matchers_normalize_slashes_and_reject_empty_segment_rules: Unit test pins slash normalization empty-segment rejection and double-slash globs
+  positive p_double_slash_glob oracle=test:glob_matches_handles_double_slash_before_trailing_double_star: Unit test pins a//** matching a and rejecting b
+  positive p_source_contract oracle=test:boundary_matcher_slash_normalization_source_contract: Source contract pins normalize_match_slashes matcher agreement empty-segment rejection and wildcard precedence
+  positive p_behavioral_oracle oracle=test:phase13_intent_spec_net_contract_oracle: Behavior contract keeps boundary normalization agreement and star precedence
+  counterexample c_shallow_trim oracle=test:boundary_matcher_slash_normalization_refusal_contract: Trailing-only trims that let leading or doubled slashes bypass exclusions must never pass
+  counterexample c_empty_segment_accept oracle=test:boundary_matcher_slash_normalization_refusal_contract: Accepting empty-segment rules or diverging compiled and free matchers must never pass
+  counterexample c_star_literal_shadow oracle=test:boundary_matcher_slash_normalization_refusal_contract: Literal-before-star wildcard matching or unnormalized glob paths must never pass
