@@ -658,7 +658,8 @@ for (const [href, kinds] of [
   for (const k of kinds.split(" ")) DIAGNOSTIC_ROUTES[k] = href;
 }
 
-export const diagnosticHref = (kind: string): string => DIAGNOSTIC_ROUTES[kind] ?? "#/fleet";
+export const diagnosticHref = (kind: string): string =>
+  Object.hasOwn(DIAGNOSTIC_ROUTES, kind) ? DIAGNOSTIC_ROUTES[kind] : "#/fleet";
 
 export function opsHandlerLabel(handler: OpsHandler, locale: Locale): string {
   return handler === "ops_resident"

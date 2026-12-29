@@ -157,6 +157,16 @@ begin
         return jsonb_build_object('ok', false, 'error', 'snapshot_not_live');
     end if;
 
+    -- Fail closed before any branch or recovery mutation when an approved
+    -- handoff is bound to a different snapshot than this checkpoint.
+    if v_kind = 'handoff' and p_action ? 'handoff'
+       and (p_action #>> '{handoff,progress,snapshot_digest}') is distinct from v_ckpt.snapshot_digest then
+        raise exception 'handoff progress.snapshot_digest % does not match confirmed checkpoint snapshot_digest %',
+            coalesce(p_action #>> '{handoff,progress,snapshot_digest}', '<missing>'),
+            v_ckpt.snapshot_digest
+            using errcode = '22023';
+    end if;
+
     if p_action ? 'skipped_damaged_count'
        and (p_action ->> 'skipped_damaged_count') ~ '^[0-9]+$' then
         v_skipped_damaged := (p_action ->> 'skipped_damaged_count')::bigint;

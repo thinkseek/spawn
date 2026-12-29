@@ -138,6 +138,14 @@ const TRUTH_BAR_COLOR: Record<FeatureTruthKind, string> = {
   undefined: "bg-line-strong",
 };
 
+const TRUTH_BAR_ORDER: readonly FeatureTruthKind[] = [
+  "live",
+  "verified",
+  "unproven",
+  "unverified_live_drift",
+  "undefined",
+];
+
 /** Interactive Mind-Map canvas: drag (from anywhere, cards included) or
  * pinch with mouse, touch or pen, wheel/button zoom, expand/collapse
  * branches, live search with ancestor auto-expansion, and curved directed
@@ -1406,7 +1414,7 @@ function TruthMiniBar({
       aria-hidden="true"
       className={cx("flex h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-inset", className)}
     >
-      {FEATURE_TRUTH_KINDS.map((kind) =>
+      {TRUTH_BAR_ORDER.map((kind) =>
         counts[kind] > 0 ? (
           <span
             key={kind}

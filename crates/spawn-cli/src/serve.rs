@@ -3092,8 +3092,9 @@ pub(super) fn node_guardian_ensure(
             format!("node {name} is offline: gateway terminal bridge is not configured"),
         ));
     };
-    let out = bridge.ensure_guardian(&name)?;
+    let out = bridge.ensure_guardian(&name);
     LIVE_MANAGED_TERMINALS.invalidate_all();
+    let out = out?;
     Ok((
         200,
         json!({
@@ -3359,6 +3360,7 @@ pub(in crate::serve) fn agent_action_checked_bytes_with_bridge(
             .and_then(|c| c.execute(address.as_str(), &action))
             .map_err(agent_error_tuple)?
     };
+    LIVE_MANAGED_TERMINALS.invalidate_all();
     let body = serde_json::to_value(&outcome)
         .map_err(|e| (500, format!("serialize TuiActionOutcome: {e}")))?;
     Ok((200, body))
@@ -3482,6 +3484,24 @@ fn respond_agent_route(
     }
 }
 
+fn queue_drain_post(
+    request: Request,
+    address: &TerminalAddress,
+    access: &AuthPrincipal,
+    shared: &Shared,
+) -> Result<(), String> {
+    respond_post(request, |req| {
+        let raw = optional_json_mutation_body(req, access, shared, "a queue drain")?;
+        let res = agent_queue::drain_queue_bytes(
+            agent_queue_pools(shared)?,
+            queue_target(address, shared),
+            &raw,
+        );
+        LIVE_MANAGED_TERMINALS.invalidate_all();
+        res
+    })
+}
+
 fn respond_agent_queue_route(
     mut request: Request,
     route: AgentQueueRoute,
@@ -3504,27 +3524,22 @@ fn respond_agent_queue_route(
                         header(&request, "X-Spawn-Expected-Target-Session").map(str::to_string);
                     let res = write_body(&mut request, access, shared, "a queue dispatch")
                         .and_then(|(raw, key)| {
-                            agent_queue::post_queue_bytes(
+                            let res = agent_queue::post_queue_bytes(
                                 agent_queue_pools(shared)?,
                                 target,
                                 &raw,
                                 key,
                                 expected.as_deref(),
-                            )
+                            );
+                            LIVE_MANAGED_TERMINALS.invalidate_all();
+                            res
                         });
                     respond_result_json(request, res)
                 }
                 _ => respond_not_allowed(request, "GET, HEAD, POST"),
             }
         }
-        AgentQueueRoute::Drain { address } => respond_post(request, |req| {
-            let raw = optional_json_mutation_body(req, access, shared, "a queue drain")?;
-            agent_queue::drain_queue_bytes(
-                agent_queue_pools(shared)?,
-                queue_target(&address, shared),
-                &raw,
-            )
-        }),
+        AgentQueueRoute::Drain { address } => queue_drain_post(request, &address, access, shared),
         AgentQueueRoute::Item { address, id } => {
             let target = queue_target(&address, shared);
             match request.method() {
@@ -3579,7 +3594,9 @@ fn respond_agent_queue_route(
                 AgentQueueItemPostAction::Promote => {
                     let raw =
                         optional_json_mutation_body(req, access, shared, "an agent queue promote")?;
-                    agent_queue::promote_queue_item_bytes(human()?, target, id, &raw)
+                    let res = agent_queue::promote_queue_item_bytes(human()?, target, id, &raw);
+                    LIVE_MANAGED_TERMINALS.invalidate_all();
+                    res
                 }
                 AgentQueueItemPostAction::Requeue => {
                     authorize_mutation_request(req, access, shared, "an agent queue requeue")?;
@@ -4031,9 +4048,13 @@ pub(super) fn apply_move_body(
             ));
         }
     }
-    match with_human_writer(human, |s| {
+    let moved = with_human_writer(human, |s| {
         s.human_task(&session, action, reason.as_deref(), &key)
-    })? {
+    })?;
+    if action == "restart" {
+        LIVE_MANAGED_TERMINALS.invalidate_all();
+    }
+    match moved {
         spawn_postgres::HumanTask::Moved(mut moved) => {
             set_field(&mut moved, "principal", json!("human"));
             Ok((202, moved))
@@ -5950,7 +5971,7 @@ fn rsi_pane_with_bridge(
 fn live_managed_terminals_for_fleet(
     freshness: Freshness,
     gateway_bridge: Option<&attach::GatewayBridgeClient>,
-) -> Arc<Vec<spawn_core::tui::DiscoveredTerminal>> {
+) -> Result<Arc<Vec<spawn_core::tui::DiscoveredTerminal>>, String> {
     use std::hash::{Hash as _, Hasher as _};
     let env = crate::config::herdr_discovery_env();
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -5961,31 +5982,29 @@ fn live_managed_terminals_for_fleet(
         &env.xdg_runtime_dir,
     )
         .hash(&mut h);
-    LIVE_MANAGED_TERMINALS
-        .get_for_target(h.finish(), freshness, || {
-            let mut out = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            if let Some(bridge) = gateway_bridge
-                && let Ok(remote) = bridge.list_terminals(false, DiscoveryScope::SpawnManagedOnly)
-            {
-                out.extend(
-                    remote
-                        .into_iter()
-                        .filter(|t| seen.insert(t.address.clone())),
-                );
-            }
-            if let Ok(scope) = SocketScope::resolve(None, &env)
-                && let Ok(local) = HerdrGlobalClient::discover_in_scope(
-                    &scope,
-                    false,
-                    DiscoveryScope::SpawnManagedOnly,
-                )
-            {
-                out.extend(local.into_iter().filter(|t| seen.insert(t.address.clone())));
-            }
-            Ok(out)
-        })
-        .unwrap_or_else(|_| Arc::new(Vec::new()))
+    LIVE_MANAGED_TERMINALS.get_for_target(h.finish(), freshness, || {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(bridge) = gateway_bridge
+            && let Ok(remote) = bridge.list_terminals(false, DiscoveryScope::SpawnManagedOnly)
+        {
+            out.extend(
+                remote
+                    .into_iter()
+                    .filter(|t| seen.insert(t.address.clone())),
+            );
+        }
+        if let Ok(scope) = SocketScope::resolve(None, &env)
+            && let Ok(local) = HerdrGlobalClient::discover_in_scope(
+                &scope,
+                false,
+                DiscoveryScope::SpawnManagedOnly,
+            )
+        {
+            out.extend(local.into_iter().filter(|t| seen.insert(t.address.clone())));
+        }
+        Ok(out)
+    })
 }
 
 fn fleet_with_bridge(
@@ -6025,7 +6044,8 @@ fn fleet_with_bridge(
         home::merge_remote_agents(rows, &remote_agents);
     }
     let mut nodes = merged_nodes(&store)?;
-    let live_terminals = live_managed_terminals_for_fleet(freshness, gateway_bridge);
+    drop(store);
+    let live_terminals = live_managed_terminals_for_fleet(freshness, gateway_bridge)?;
     home::project_node_guardians(&mut nodes, &mut agents, &live_terminals);
     Ok(json!({ "generated_at_ms": until, "agents": agents, "health": health, "nodes": nodes }))
 }

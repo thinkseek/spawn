@@ -321,12 +321,15 @@ fn upgrade_framed_logout_with_declared_body_length_is_refused_without_reading_it
     worker.join().expect("handler");
 }
 
+static LIVE_TERMINALS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn live_managed_terminals_for_fleet_caches_hits_invalidates_and_expires() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    let _guard = LIVE_TERMINALS_TEST_LOCK.lock().expect("serialize test");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bridge");
     let addr = listener.local_addr().expect("addr");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -381,8 +384,10 @@ fn live_managed_terminals_for_fleet_caches_hits_invalidates_and_expires() {
         })
         .expect("bridge client");
 
-    let first = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge));
-    let second = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge));
+    let first = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge))
+        .expect("first load");
+    let second = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge))
+        .expect("cached load");
     assert_eq!(
         hits.load(Ordering::SeqCst),
         1,
@@ -392,7 +397,8 @@ fn live_managed_terminals_for_fleet_caches_hits_invalidates_and_expires() {
     assert_eq!(first.len(), second.len());
 
     super::LIVE_MANAGED_TERMINALS.invalidate_all();
-    let third = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge));
+    let third = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge))
+        .expect("reload after invalidate");
     assert_eq!(
         hits.load(Ordering::SeqCst),
         2,
@@ -400,13 +406,19 @@ fn live_managed_terminals_for_fleet_caches_hits_invalidates_and_expires() {
     );
     assert!(third.iter().any(|t| t.address == "n1/t1"));
 
-    let _fourth = super::live_managed_terminals_for_fleet(super::Freshness::Now, Some(&bridge));
+    let _fourth = super::live_managed_terminals_for_fleet(super::Freshness::Now, Some(&bridge))
+        .expect("fresh load");
     assert_eq!(
         hits.load(Ordering::SeqCst),
         3,
         "Freshness::Now must bypass cache"
     );
     server.join().expect("mock bridge");
+}
+
+#[test]
+fn ttl_cache_short_ttl_expires() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let short = super::TtlCache::new(Duration::from_millis(15), 16, |v: &usize, _| *v);
     let loads = AtomicUsize::new(0);
@@ -428,4 +440,63 @@ fn live_managed_terminals_for_fleet_caches_hits_invalidates_and_expires() {
         })
         .unwrap();
     assert_eq!(*c, 2, "entry must expire after TTL");
+}
+
+#[test]
+fn guardian_ensure_error_still_invalidates_live_managed_terminals_cache() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = LIVE_TERMINALS_TEST_LOCK.lock().expect("serialize test");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bridge");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let server = std::thread::spawn(move || {
+        let body = json!({"terminals": []}).to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    let bridge =
+        super::attach::GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config_file::SecretString::new("test-bridge-token-123456"),
+        })
+        .expect("bridge client");
+    super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge))
+        .expect("prime cache");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let dead = TcpListener::bind("127.0.0.1:0").expect("bind dead bridge");
+    let dead_addr = dead.local_addr().expect("dead addr");
+    drop(dead);
+    let dead_bridge =
+        super::attach::GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{dead_addr}"),
+            token: crate::config_file::SecretString::new("test-bridge-token-123456"),
+        })
+        .expect("dead bridge client");
+    assert!(
+        super::node_guardian_ensure("n1", Some(&dead_bridge)).is_err(),
+        "guardian ensure against unreachable bridge must fail"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "error itself does not load");
+    super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge))
+        .expect("reload after guardian failure");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "guardian ensure error must invalidate the terminal cache"
+    );
+    server.join().expect("mock bridge");
 }

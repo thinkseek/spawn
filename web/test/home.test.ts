@@ -221,6 +221,9 @@ test("diagnosticHref and reasonWords map every route and locale cleanly", () => 
   assert.equal(diagnosticHref("gate_toolchain_unhealthy"), "#/hardware");
   assert.equal(diagnosticHref("load_high"), "#/hardware");
   assert.equal(diagnosticHref("unrecognized_alert"), "#/fleet");
+  for (const proto of ["constructor", "toString", "__proto__"]) {
+    assert.equal(diagnosticHref(proto), "#/fleet");
+  }
 
   assert.equal(reasonWords({ kind: "node_offline", nodes: ["n1", "n2"] }, "zh").text, "节点离线：n1、n2");
   assert.equal(reasonWords({ kind: "node_offline", nodes: ["n1", "n2"] }, "en").text, "Node offline: n1, n2");

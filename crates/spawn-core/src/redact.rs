@@ -1325,14 +1325,20 @@ fn scan_flag_arg(bytes: &[u8], line_start: usize, raw: usize) -> Option<(usize, 
 
 fn flags<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
     let trigger = |b| b == b'-';
+    let mut scanned = 0usize;
+    let mut line_start = 0usize;
     rewrite_bytes(text, "credential-flag", trace, trigger, |bytes, at| {
+        if at < scanned {
+            scanned = 0;
+            line_start = 0;
+        }
+        if let Some(eol) = bytes[scanned..at].iter().rposition(|&b| b == b'\n') {
+            line_start = scanned + eol + 1;
+        }
+        scanned = at;
         if at == 0 || bytes[at - 1].is_ascii_whitespace() {
             let flag_end = skip_while(bytes, at, |b| !b.is_ascii_whitespace() && b != b'=');
             let flag = &bytes[at..flag_end];
-            let line_start = bytes[..at]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |n| n + 1);
             let next = || -> Option<(usize, usize)> {
                 let raw = if bytes.get(flag_end) == Some(&b'=') {
                     flag_end + 1
@@ -1467,5 +1473,33 @@ mod tests {
         assert_eq!(map["[redacted]"], 1);
         assert_eq!(map["[redacted]#1"], 2);
         assert_eq!(map["keep"]["[redacted]"], "x");
+    }
+
+    #[test]
+    fn flags_linear_on_long_lines_with_many_dashes_and_across_lines() {
+        let start = std::time::Instant::now();
+        let many = " -".repeat(100_000);
+        assert!(matches!(
+            run_cow(&many, Policy::Log, None),
+            Cow::Borrowed(_)
+        ));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "flags() must stay linear on long lines with many `-` tokens"
+        );
+
+        let pad = " -".repeat(20_000);
+        let single = format!("{pad} --password=hunter2 {pad}");
+        assert_eq!(
+            redact(&single),
+            format!("{pad} --password=[redacted] {pad}")
+        );
+
+        let pad = " -".repeat(10_000);
+        let multi = format!("{pad} -u user:secret\n{pad} --password=\"s3cr3t\"\n{pad} -p plain");
+        assert_eq!(
+            redact(&multi),
+            format!("{pad} -u user:[redacted]\n{pad} --password=\"[redacted]\"\n{pad} -p plain")
+        );
     }
 }
