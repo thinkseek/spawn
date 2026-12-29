@@ -725,7 +725,7 @@ fn assert_env_hygiene_and_redaction(root: &Path) {
     assert_contains(
         &read_normalized(root, rel),
         rel,
-        &["for line in text.lines() {"],
+        &["for line in text.split(['\\n', '\\r', '\\u{2028}', '\\u{2029}', '\\u{0085}']) {"],
     );
     let rel = "crates/spawn-core/src/redact.rs";
     let redact = read_normalized(root, rel);
@@ -739,7 +739,7 @@ fn assert_env_hygiene_and_redaction(root: &Path) {
     assert_contains_packed(
         &tui,
         rel,
-        "pub fn sanitize_title(raw: &str) -> String { crate::redact::redact(&clean_plain_line(raw)) .chars() .take(MAX_TUI_TITLE_CHARS) .collect() }\u{1f}pub fn sanitize_screen_preview(lines: &[String]) -> Option<Vec<String>> {\u{1f}AnsiEvent::Sgr(params) => { if params .bytes() .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':')) { out.push_str(\"\\x1b[\"); out.push_str(params); out.push('m'); } }\u{1f}agent: obs .agent .map(|s| sanitize_title(&s)) .filter(|s| !s.is_empty()),\u{1f}rule: obs .rule .map(|s| sanitize_title(&s)) .filter(|s| !s.is_empty()),",
+        "pub fn sanitize_title(raw: &str) -> String { crate::redact::redact(&clean_plain_line(raw)) .chars() .take(MAX_TUI_TITLE_CHARS) .collect() }\u{1f}pub fn sanitize_screen_preview(lines: &[String]) -> Option<Vec<String>> {\u{1f}AnsiEvent::Sgr(params) => { if crate::screen::is_valid_sgr_params(params) { out.push_str(\"\\x1b[\"); out.push_str(params); out.push('m'); } }\u{1f}agent: obs .agent .map(|s| sanitize_title(&s)) .filter(|s| !s.is_empty()),\u{1f}rule: obs .rule .map(|s| sanitize_title(&s)) .filter(|s| !s.is_empty()),",
     );
     let rel = "crates/spawn-cli/src/serve/agent_status.rs";
     let status = read_normalized(root, rel);

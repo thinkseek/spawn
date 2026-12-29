@@ -104,14 +104,15 @@ pub(super) fn decide_wake(
     confirmed: bool,
 ) -> WakeDecision {
     let ((lfp, fp), (cd, per, retry)) = (fps, timing);
+    let elapsed = now.saturating_sub(last);
     match res {
         ResidentState::Offline => WakeDecision::Skip("offline"),
         ResidentState::Working => WakeDecision::Skip("working"),
         ResidentState::Idle if retry > now => WakeDecision::Skip("retry_after"),
-        ResidentState::Idle if has_alerts && (fp != lfp || (!confirmed && now - last >= cd)) => {
+        ResidentState::Idle if has_alerts && (fp != lfp || (!confirmed && elapsed >= cd)) => {
             WakeDecision::Wake("anomaly")
         }
-        ResidentState::Idle if per > 0 && !confirmed && now - last >= per => {
+        ResidentState::Idle if per > 0 && !confirmed && elapsed >= per => {
             WakeDecision::Wake("periodic")
         }
         ResidentState::Idle => WakeDecision::Skip("debounced"),
@@ -758,35 +759,27 @@ fn sync_gate_degradation_alerts(store: &PostgresStore, degraded: &[(String, Stri
     }
 }
 
-pub(super) fn load_cross_repo_registry(
-    mission: &Value,
-    baseline: &str,
-) -> Option<spawn_core::feature_coverage::FeatureRegistry> {
+#[rustfmt::skip]
+fn load_registry_bounded(path: &Path) -> Option<spawn_core::feature_coverage::FeatureRegistry> {
+    let bytes = crate::coord_cli::read_regular_file_capped(path, crate::coord_cli::MAX_REGISTRY_BYTES, "feature registry").ok()?;
+    let reg: spawn_core::feature_coverage::FeatureRegistry = serde_json::from_slice(&bytes).ok()?;
+    (reg.schema_version == spawn_core::feature_coverage::SCHEMA_VERSION).then_some(reg)
+}
+#[rustfmt::skip]
+pub(super) fn load_cross_repo_registry(mission: &Value, baseline: &str) -> Option<spawn_core::feature_coverage::FeatureRegistry> {
     if let Some(p) = mission["features_file"].as_str().map(Path::new)
         && p.is_absolute()
-        && p.is_file()
-    {
-        return crate::feature_inventory::load_registry(p).ok();
-    }
+        && let Some(reg) = load_registry_bounded(p)
+    { return Some(reg); }
     let sources = mission["sources"].as_array()?;
     let spec = format!("{baseline}:docs/feature-map/registry.json");
     for src in sources.iter().filter_map(Value::as_str) {
         let dir = Path::new(src);
-        if !dir.is_dir() {
-            continue;
-        }
-        if let Ok(out) = std::process::Command::new("git")
-            .args(["-C", src, "show", &spec])
-            .output()
-            && out.status.success()
-            && let Ok(reg) = serde_json::from_slice(&out.stdout)
-        {
-            return Some(reg);
-        }
-        let reg_file = dir.join("docs/feature-map/registry.json");
-        if reg_file.is_file() {
-            return crate::feature_inventory::load_registry(&reg_file).ok();
-        }
+        if !dir.is_dir() { continue; }
+        if let Ok(bytes) = crate::coord_cli::git_capture_bounded(Some(dir), &["show", &spec], crate::coord_cli::MAX_REGISTRY_BYTES)
+            && let Ok(reg) = serde_json::from_slice(&bytes)
+        { return Some(reg); }
+        if let Some(reg) = load_registry_bounded(&dir.join("docs/feature-map/registry.json")) { return Some(reg); }
     }
     None
 }
@@ -1520,4 +1513,28 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         atomic_write(&sp, &out)?;
     }
     Ok(i32::from(failed))
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*;
+    #[test]
+    fn wake_debounce_saturates_and_registry_loading_is_bounded() {
+        let (fps, timing) = (("a", "a"), (60, 300, i64::MIN)); assert_eq!(decide_wake(i64::MIN, i64::MAX, fps, true, timing, ResidentState::Idle, false), WakeDecision::Skip("debounced"));
+        assert_eq!(decide_wake(i64::MAX, i64::MIN, fps, true, timing, ResidentState::Idle, false), WakeDecision::Wake("anomaly"));
+        let sc = crate::test_scratch::TestScratch::new("patrol", "registry-git");
+        let (src, log, wrapper) = (sc.path().join("src"), sc.path().join("args"), sc.path().join("git.sh")); std::fs::create_dir_all(&src).unwrap();
+        let valid = r#"{"schema_version":1,"initiative_id":"i","boundary":{"project_name":"p","description":"d","included_categories":["code"],"exclusions":[]},"features":[]}"#;
+        std::fs::write(&wrapper, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s' '{}'\n", log.display(), valid)).unwrap();
+        std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let (baseline, mission) = ("a".repeat(40), json!({"sources": [src.to_str().unwrap()]}));
+        crate::sources::set_test_git_bin(Some(wrapper.clone())); assert!(load_cross_repo_registry(&mission, &baseline).unwrap().features.is_empty()); crate::sources::set_test_git_bin(None);
+        let logged = std::fs::read_to_string(&log).unwrap(); for want in ["core.fsmonitor=false", "core.hooksPath=/dev/null", "core.attributesFile=/dev/null", &format!("{baseline}:docs/feature-map/registry.json")] { assert!(logged.lines().any(|line| line == want), "missing {want}"); }
+        std::fs::write(&wrapper, "#!/bin/sh\ndd if=/dev/zero bs=1048576 count=17 2>/dev/null\n").unwrap();
+        crate::sources::set_test_git_bin(Some(wrapper)); assert!(load_cross_repo_registry(&mission, &baseline).is_none()); crate::sources::set_test_git_bin(None);
+        let (outside, dir) = (sc.path().join("outside.json"), sc.path().join("linked")); std::fs::write(&outside, valid).unwrap();
+        std::fs::create_dir_all(dir.join("docs/feature-map")).unwrap(); std::os::unix::fs::symlink(&outside, dir.join("docs/feature-map/registry.json")).unwrap();
+        assert!(load_cross_repo_registry(&json!({"sources": [dir.to_str().unwrap()]}), &baseline).is_none());
+    }
 }

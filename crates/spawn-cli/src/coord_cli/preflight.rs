@@ -1,7 +1,6 @@
 //! Offline sub-50ms coordination preflight (zero DB, Cargo, or env reads).
 
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,7 +16,7 @@ use spawn_host::tree_path::TreePath;
 
 use super::intent_cmd::{contract_intent_violations, read_intent_chain, violation_parts};
 use super::revision::ContractInput;
-use super::{print_json, read_capped};
+use super::{MAX_REGISTRY_BYTES, print_json};
 use crate::coord_store::dag::{WorkspaceImpact, compute_workspace_impact};
 
 pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--contract <file>] [--protected <file>] [--touched <p1,p2,...>] [--repo-root <dir>] [--git-base <ref>] [--intent <file|->]
@@ -28,7 +27,6 @@ pub(crate) const PREFLIGHT_USAGE: &str = "usage: spawn context preflight [--cont
        and exits 0 when clear or 1 on violations)";
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
-const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub(super) struct PreflightArgs {
@@ -168,8 +166,7 @@ fn load_contract_and_protected(
     let contract = contract_path.map(ContractInput::read).transpose()?;
     let (mut lists, mut loaded_digests) = (Vec::new(), BTreeSet::new());
     if let Some(path) = protected_path {
-        let file = File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let bytes = read_capped(file, RECORD_CAP, "a protected list")
+        let bytes = super::read_regular_file_capped(path, RECORD_CAP, "a protected list")
             .map_err(|e| format!("{}: {e}", path.display()))?;
         loaded_digests.insert(Sha256::of(&bytes));
         lists.push(ProtectedList::parse(&bytes)?);
@@ -363,22 +360,9 @@ fn check_registry_coverage(
     Ok(())
 }
 
-/// Run a git command in `root`, returning its stdout or a concise error.
+/// Run a git command in `root`, returning bounded stdout or a concise error.
 fn git_capture(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let rendered = args.join(" ");
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .map_err(|e| format!("git {rendered}: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {rendered}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
+    super::git_capture_bounded(Some(root), args, MAX_REGISTRY_BYTES)
 }
 
 /// Parse `git status --porcelain -z` into present, non-deleted repo paths.
@@ -433,6 +417,7 @@ pub(super) fn discover_changed_paths(
         let spec = format!("{base}...HEAD");
         let args = [
             "diff",
+            "--no-ext-diff",
             "--name-only",
             "-z",
             "--diff-filter=ACMR",
@@ -661,5 +646,24 @@ mod tests {
             parse_porcelain_z(raw).expect("parse"),
             vec!["src/a.rs", "src/new.rs", "src/renamed.rs"]
         );
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn preflight_git_ignores_repo_fsmonitor_hook() {
+        let sc = crate::test_scratch::TestScratch::new("preflight", "fsmonitor");
+        let (repo, marker, hook) = (sc.path().join("repo"), sc.path().join("hook-ran"), sc.path().join("fsmonitor.sh"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_str().unwrap();
+        crate::sources::test_git(&["init", "-q", repo_s]).unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\nprintf '1\\n0\\n\\0'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::sources::test_git(&["-C", repo_s, "config", "core.fsmonitor", hook.to_str().unwrap()]).unwrap();
+        std::fs::write(repo.join("new.txt"), b"new").unwrap();
+        let _ = crate::sources::controller_git().arg("-C").arg(&repo).arg("status").output();
+        assert!(marker.exists(), "plain status must trigger the hook");
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(command(&["--repo-root".to_string(), repo_s.to_string()]), Ok(0));
+        assert!(!marker.exists(), "preflight must not run repo-local fsmonitor");
     }
 }

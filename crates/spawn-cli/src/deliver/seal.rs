@@ -1,7 +1,6 @@
 //! Handoff sealing, preflight CLI (`spawn handoff check`), path invariants, and D6 tree view.
 
 use std::collections::BTreeSet;
-use std::io::Read as _;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -264,6 +263,19 @@ fn field_violations(bytes: &[u8]) -> Vec<String> {
     violations
 }
 
+#[rustfmt::skip]
+fn read_regular_file_capped(path: &std::path::Path, cap: usize, what: &str) -> std::io::Result<Vec<u8>> {
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC;
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"); let file = match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd), Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => return Err(bad()), Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.file_type().is_file() { return Err(bad()); }
+    let (mut bytes, limit) = (Vec::new(), u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1));
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes).map_err(|e| std::io::Error::new(e.kind(), format!("read {what}: {e}")))?;
+    if bytes.len() > cap { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} is at most {cap} bytes"))); }
+    Ok(bytes)
+}
+
 pub(crate) fn preflight_file(
     path: &std::path::Path,
     held: Option<Sha256>,
@@ -274,23 +286,19 @@ pub(crate) fn preflight_file(
             violations: vec![why],
         })
     };
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let bytes = match read_regular_file_capped(path, RECORD_CAP, "a handoff") {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return invalid(format!("there is no `{shown}`"));
         }
-        Err(e) => return Err(format!("{shown}: {e}")),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            return invalid(format!("`{shown}` is not a regular file"));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            return invalid(format!("{} bytes, over {RECORD_CAP}", RECORD_CAP + 1));
+        }
+        Err(error) => return Err(format!("{shown}: {error}")),
     };
-    if !meta.is_file() {
-        return invalid(format!("`{shown}` is not a regular file"));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| {
-            f.take(u64::try_from(RECORD_CAP + 1).unwrap_or(u64::MAX))
-                .read_to_end(&mut bytes)
-        })
-        .map_err(|e| format!("{shown}: {e}"))?;
     Ok(preflight(&bytes, held))
 }
 
@@ -837,5 +845,19 @@ impl Sources for D6Tree<'_> {
             Err(e) if e.is_not_found() => Err(format!("the store holds no `{REGISTRY}` ({blob})")),
             Err(e) => Err(format!("read `{REGISTRY}` ({blob}) from the store: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*;
+    #[test]
+    fn preflight_file_rejects_symlink_and_non_regular() {
+        let sc = crate::test_scratch::TestScratch::new("seal", "preflight-nofollow");
+        let (golden, link) = (sc.path().join("handoff.json"), sc.path().join("link.json"));
+        std::fs::write(&golden, include_bytes!("../../../spawn-core/testdata/context-v1/handoff-draft.ctx")).unwrap(); assert_eq!(preflight_file(&golden, None), Ok(HandoffPreflight::Valid {}));
+        std::os::unix::fs::symlink(&golden, &link).unwrap(); assert!(matches!(preflight_file(&link, None), Ok(HandoffPreflight::Invalid { violations }) if violations[0].contains("not a regular file")));
+        assert!(matches!(preflight_file(&sc.path().join("missing"), None), Ok(HandoffPreflight::Invalid { violations }) if violations[0].contains("there is no")));
     }
 }

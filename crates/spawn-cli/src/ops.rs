@@ -18,7 +18,6 @@ macro_rules! warn {
     };
 }
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::{fs, process::Command};
 
@@ -100,13 +99,20 @@ pub(super) fn expand_home(raw: &str) -> PathBuf {
 }
 
 pub(super) fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(".{}.tmp.{}", nm(path), std::process::id()));
-    fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })
+    upgrade_state::atomic_write(path, text)
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    #[test]
+    fn atomic_write_is_nofollow_atomic_and_preserves_mode() {
+        let sc = crate::test_scratch::TestScratch::new("ops", "atomic-write"); let dest = sc.path().join("unit.conf");
+        super::atomic_write(&dest, "one").unwrap(); assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one");
+        assert_eq!(std::fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777, 0o644);
+        let (victim, link) = (sc.path().join("victim"), sc.path().join("link"));
+        std::fs::write(&victim, "keep").unwrap(); std::os::unix::fs::symlink(&victim, &link).unwrap(); super::atomic_write(&link, "two").unwrap();
+        assert!(std::fs::read_to_string(&victim).unwrap() == "keep" && !std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink() && std::fs::read_to_string(&link).unwrap() == "two");
+    }
 }

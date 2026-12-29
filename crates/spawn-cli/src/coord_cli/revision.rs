@@ -18,6 +18,7 @@ use spawn_postgres::{Assignment, PostgresStore, credential_free};
 
 #[cfg(test)]
 pub(crate) use super::read_capped;
+use super::{MAX_REGISTRY_BYTES, read_regular_file_capped};
 use crate::Flags;
 use crate::coord_store::bundle::Folded;
 use crate::coord_store::cas::ContextCas;
@@ -671,9 +672,8 @@ impl ContractFile {
     }
 
     fn from_feature_path(feature_id: &str, registry_path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(registry_path).map_err(|error| {
-            format!("read feature registry {}: {error}", registry_path.display())
-        })?;
+        let bytes = read_regular_file_capped(registry_path, MAX_REGISTRY_BYTES, "feature registry")
+            .map_err(|e| format!("read feature registry {}: {e}", registry_path.display()))?;
         Self::from_feature_bytes(
             feature_id,
             &bytes,
@@ -691,6 +691,9 @@ impl ContractFile {
         let trimmed = feature_id.trim();
         if trimmed.is_empty() {
             return Err("--feature requires a non-empty feature id".to_string());
+        }
+        if bytes.len() > MAX_REGISTRY_BYTES {
+            return Err(format!("feature registry {source_label} is too large"));
         }
         let registry: FeatureRegistry = serde_json::from_slice(bytes)
             .map_err(|error| format!("parse feature registry {source_label}: {error}"))?;
@@ -1023,4 +1026,18 @@ pub(crate) fn assign_contracted(
         answer["feature"] = json!(feature_id);
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+mod tests {
+    use super::*;
+    #[test]
+    fn feature_registry_reads_reject_symlink_and_oversize() {
+        let sc = crate::test_scratch::TestScratch::new("revision", "registry-nofollow");
+        let (target, link) = (sc.path().join("registry.json"), sc.path().join("link.json"));
+        std::fs::write(&target, b"{}").unwrap(); std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(ContractFile::from_feature_path("feat-x", &link).is_err());
+        assert!(ContractFile::from_feature_bytes("feat-x", &vec![b' '; MAX_REGISTRY_BYTES + 1], "big", PathBuf::from(".")).is_err());
+    }
 }
