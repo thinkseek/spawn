@@ -1030,6 +1030,18 @@ fn assert_paid_auth_spend(root: &Path) {
         "fn paid_auth_expiry_and_cap_apply_even_to_subscription_triggers() {\u{1f}max_usd_micros: 100_000, grant_id: \"g\".into(), expires_at_ms: Some(1_000),\u{1f}BoundaryVerdict::Denied { ref code, .. } if code == \"paid_auth_expired\"",
     );
 }
+#[rustfmt::skip]
+fn assert_automation_lock_tx_contract(pg: &str) {
+    let lock_def = offset_of(pg, "const LOCK_AUTO_TX: &str = ", "lock auto tx");
+    let lock_end = offset_of(&pg[lock_def..], "\"; fn lock_mission_tx", "lock auto tx end") + lock_def;
+    let lock_tx = &pg[lock_def..lock_end];
+    assert!(lock_tx.contains("spawn_lock_migrate_shared()"), "LOCK_AUTO_TX must take shared L0 migration lock");
+    assert!(lock_tx.contains("pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()))"), "LOCK_AUTO_TX must take shared TOPO lock 1399957405");
+    let stop = offset_of(pg, "pub fn stop_automation_guardrail(", "stop guardrail");
+    assert_in_order(&pg[stop..], &["select pg_try_advisory_xact_lock(1399957337)", "tx.batch_execute(LOCK_AUTO_TX)", "Self::lock_auto_mission(&mut tx, automation_id)?", "cancel_inflight_runs(&mut tx, automation_id, &safe_reason, now_ms, landing_free)?;"]);
+    let admit = offset_of(pg, "pub fn admit_automation_run(", "admit automation run");
+    assert_in_order(&pg[admit..], &["tx.batch_execute(LOCK_AUTO_TX)", "Self::lock_auto_mission(&mut tx, req.automation_id)?"]);
+}
 fn assert_cancel_gated_landing(root: &Path) {
     let rel = "crates/spawn-postgres/sql/automations.sql";
     let sql = read_normalized(root, rel);
@@ -1058,16 +1070,7 @@ fn assert_cancel_gated_landing(root: &Path) {
         rel,
         "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4\u{1f}fn cancel_inflight_runs( tx: &mut postgres::Transaction<'_>, automation_id: i64, reason: &str, now_ms: i64, landing_free: bool, ) -> Result<(), StoreError> { let rows = tx .query(\u{1f}set status = 'cancelled', block_reason = $2, finished_at_ms = $3,\u{1f}cost_usd_micros = 0\u{1f}or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))\", &[&tid, &landing_free], )\u{1f}if state == \"landing\" { rec[\"from_landing\"] = json!(true); rec[\"reason\"] = json!(reason); }",
     );
-    let stop = offset_of(&pg, "pub fn stop_automation_guardrail(", "stop guardrail");
-    assert_in_order(
-        &pg[stop..],
-        &[
-            "select pg_try_advisory_xact_lock(1399957337)",
-            "spawn_lock_migrate_shared()",
-            "Self::lock_auto_mission(&mut tx, automation_id)?",
-            "cancel_inflight_runs(&mut tx, automation_id, &safe_reason, now_ms, landing_free)?;",
-        ],
-    );
+    assert_automation_lock_tx_contract(&pg);
     let rel = "crates/spawn-postgres/tests/automations_redteam.rs";
     let tests = read_normalized(root, rel);
     assert_contains_packed(
