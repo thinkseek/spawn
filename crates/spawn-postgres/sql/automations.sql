@@ -74,17 +74,21 @@ create unique index if not exists spawn_automation_runs_dedup
     on spawn_automation_runs (automation_id, dedup_key);
 
 do $$
+declare
+    v_index oid;
 begin
-    if exists (
-        select 1 from pg_indexes
-         where schemaname = current_schema()
-           and indexname = 'spawn_automation_runs_event_dedup'
-    ) and not exists (
-        select 1 from pg_indexes
-         where schemaname = current_schema()
-           and indexname = 'spawn_automation_runs_event_dedup'
-           and indexdef like '%(automation_id, event_source, event_id)%'
-    ) then
+    -- Resolve only the current-schema index OID first: `pg_indexes` deparses
+    -- every index in the database before the schemaname filter, racing
+    -- concurrent `drop schema ... cascade` in sibling test schemas (XX000).
+    select c.oid into v_index
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = current_schema()
+       and c.relkind in ('i', 'I')
+       and c.relname = 'spawn_automation_runs_event_dedup';
+    if v_index is not null
+       and coalesce(pg_get_indexdef(v_index), '') not like '%(automation_id, event_source, event_id)%'
+    then
         execute 'drop index spawn_automation_runs_event_dedup';
     end if;
 end $$;
@@ -150,6 +154,12 @@ begin
         v_actor := 'owner';
     else
         raise exception '% may not manage automations', session_user using errcode = '42501';
+    end if;
+
+    -- L1 landing hold is outermost: take it before L0 and the per-mission L2
+    -- lock so the four-tier order stays L1 -> L0 -> L2 -> L3.
+    if p_op in ('pause', 'cancel', 'revoke_auth') then
+        v_landing_free := pg_try_advisory_xact_lock(1399957337);
     end if;
 
     perform spawn_lock_migrate_shared();
@@ -275,7 +285,6 @@ begin
         end if;
 
         -- Atomically cancel every in-flight run and its linked open mission task -> zero ghost tasks.
-        v_landing_free := pg_try_advisory_xact_lock(1399957337);
         for v_run in
             select * from spawn_automation_runs
              where automation_id = v_id

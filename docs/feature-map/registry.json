@@ -1112,6 +1112,7 @@
         "crates/spawn-postgres/tests/api.rs",
         "crates/spawn-postgres/tests/automations.rs",
         "crates/spawn-postgres/tests/automations_redteam.rs",
+        "crates/spawn-postgres/tests/catalog_oid_race.rs",
         "crates/spawn-postgres/tests/common/mod.rs",
         "crates/spawn-postgres/tests/env_boundary_guard.rs",
         "crates/spawn-postgres/tests/first-shapes.sql",

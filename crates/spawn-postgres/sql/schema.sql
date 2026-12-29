@@ -141,12 +141,17 @@ create unique index if not exists spawn_events_control_judging_outcome on spawn_
     where session_id = 'session_control' and kind #>> '{detail,record,judging}' is not null;
 
 -- An agent's latest checkpoint or execution start, read by the integrator and archive cost placement.
-do $$ begin
-    if exists (
-        select 1 from pg_index ix
-        join pg_class i on i.oid = ix.indexrelid
-        join pg_namespace n on n.oid = i.relnamespace
-       where n.nspname = current_schema() and i.relname = 'spawn_events_agent_name' and ix.indpred is null) then
+do $$ declare
+    v_index oid;
+begin
+    select c.oid into v_index
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = current_schema()
+       and c.relkind in ('i', 'I')
+       and c.relname = 'spawn_events_agent_name';
+    if v_index is not null
+       and exists (select 1 from pg_index ix where ix.indexrelid = v_index and ix.indpred is null) then
         drop index spawn_events_agent_name;
     end if;
 end $$;
@@ -419,18 +424,37 @@ do $$ begin
         alter table spawn_commands add column shard_index integer;
     end if;
 end $$;
-do $$ begin
-    if exists (select 1 from pg_index ix join pg_class i on i.oid = ix.indexrelid
-               join pg_namespace n on n.oid = i.relnamespace
-               where n.nspname = current_schema() and i.relname = 'spawn_commands_open'
-                 and coalesce(pg_get_expr(ix.indpred, ix.indrelid), '') not like '%cancelled%') then
-        drop index spawn_commands_open;
+do $$ declare
+    v_index oid;
+    v_pred  text;
+begin
+    -- Narrow to the current-schema index OID before calling pg_get_expr so the
+    -- predicate is never deparsed for a sibling schema being concurrently dropped.
+    select c.oid into v_index
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = current_schema()
+       and c.relkind in ('i', 'I')
+       and c.relname = 'spawn_commands_open';
+    if v_index is not null then
+        select pg_get_expr(ix.indpred, ix.indrelid) into v_pred
+          from pg_index ix where ix.indexrelid = v_index;
+        if coalesce(v_pred, '') not like '%cancelled%' then
+            drop index spawn_commands_open;
+        end if;
     end if;
-    if exists (select 1 from pg_index ix join pg_class i on i.oid = ix.indexrelid
-               join pg_namespace n on n.oid = i.relnamespace
-               where n.nspname = current_schema() and i.relname = 'spawn_commands_open_shard'
-                 and coalesce(pg_get_expr(ix.indpred, ix.indrelid), '') not like '%cancelled%') then
-        drop index spawn_commands_open_shard;
+    select c.oid into v_index
+      from pg_class c
+      join pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = current_schema()
+       and c.relkind in ('i', 'I')
+       and c.relname = 'spawn_commands_open_shard';
+    if v_index is not null then
+        select pg_get_expr(ix.indpred, ix.indrelid) into v_pred
+          from pg_index ix where ix.indexrelid = v_index;
+        if coalesce(v_pred, '') not like '%cancelled%' then
+            drop index spawn_commands_open_shard;
+        end if;
     end if;
 end $$;
 create index if not exists spawn_commands_open on spawn_commands (session_id, id)
