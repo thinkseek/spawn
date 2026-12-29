@@ -1363,7 +1363,8 @@ fn assert_verify_and_credential_sources(root: &Path) {
             "if !matches!(mode, 0o400 | 0o600) {",
             "Ok(Some((path, file)))",
             "let Some((_, mut file)) = open_credential_file(cred_dir, id)? else { return Ok(None); };",
-            "file.read_to_end(&mut bytes)",
+            "let bytes = read_capped(&mut file, &format!(\"credential {id}\"))?;",
+            "reader .by_ref() .take(MAX_CREDENTIAL_BYTES as u64 + 1) .read_to_end(&mut bytes)",
         ],
     );
     assert_absent(&config, rel, &["meta.file_type().is_symlink()"]);
@@ -1380,8 +1381,8 @@ fn assert_verify_and_credential_sources(root: &Path) {
             "OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,",
             "ensure_ok(matches!(mode, 0o400 | 0o600), || {",
             "if let Some((_, mut opened)) = crate::config::open_credential_file(cred_dir, CRED_R2)? {",
-            "opened .read_to_string(&mut txt) .map_err(|e| format!(\"credential {CRED_R2}: {e}\"))?;",
-            "let mut opened = private_file(&f, \"the R2 environment\")?;",
+            "let bytes = crate::config::read_capped(&mut opened, &format!(\"credential {CRED_R2}\"))?;",
+            "let bytes = crate::config::read_capped(private_file(&f, \"the R2 environment\")?, &what)?;",
         ],
     );
     assert_absent(&backup, rel, &["format!(\"{url:?}"]);
@@ -1393,8 +1394,8 @@ fn assert_verify_and_credential_sources(root: &Path) {
         rel,
         &[
             "fn name_key_of(file: &Path) -> Result<[u8; 32], String> {",
-            "let mut opened = super::private_file(file, \"the backup key\")?;",
-            "opened .read_to_end(&mut secret) .map_err(|e| format!(\"the backup key {}: {e}\", file.display()))?;",
+            "let secret = crate::config::read_capped( super::private_file(file, \"the backup key\")?, &format!(\"the backup key {}\", file.display()), )?;",
+            "Ok(Sha256::new() .chain_update(b\"spawn store: segment names\\0\") .chain_update(&secret) .finalize() .into())",
         ],
     );
 }
