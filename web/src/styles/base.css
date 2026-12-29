@@ -8,6 +8,13 @@
  * set from the active locale. */
 @custom-variant cjk (&:is(:lang(zh), :lang(ja), :lang(ko)));
 
+/* Give CJK UI text generous leading (1.54-1.60) so dense Han glyphs breathe. */
+html:is(:lang(zh), :lang(ja), :lang(ko)) {
+  --text-label--line-height: 20px;
+  --text-body--line-height: 22px;
+  --text-body-lg--line-height: 24px;
+}
+
 /* ShimmerText base glyphs; hosts raise contrast through the --shimmer-text-*
  * variables. */
 .shimmer-text {

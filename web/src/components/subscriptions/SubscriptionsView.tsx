@@ -335,11 +335,13 @@ export function SubscriptionsView() {
 
   return (
     <PageShell
+      repeatsNav={false}
       title={
-        <span className="flex items-center gap-2">
-          <KeyRound size={17} className="text-faint-foreground" aria-hidden="true" />
-          <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
-            {t("订阅与运行时凭据状态", "Subscriptions & runtime capacity")}
+        <span className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+          <KeyRound size={15} className="shrink-0 text-faint-foreground sm:size-[17px]" aria-hidden="true" />
+          <h1 className="line-clamp-1 break-words text-label font-semibold tracking-tight text-foreground sm:text-title">
+            <span className="sm:hidden">{t("订阅与凭据", "Subscriptions")}</span>
+            <span className="hidden sm:inline">{t("订阅与运行时凭据状态", "Subscriptions & runtime capacity")}</span>
           </h1>
         </span>
       }

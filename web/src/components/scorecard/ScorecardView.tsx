@@ -635,7 +635,9 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           {trust.enough && trustValue !== null ? (
             <span className={cx("tnum font-mono text-title-lg font-bold", tone.text)}>{pct(trustValue)}</span>
           ) : (
-            <span className="text-caption text-muted-foreground">{t(`数据不足（n ${trust.n}，至少 ${minN}）`, `n ${trust.n}, min ${minN}`)}</span>
+            <span className="tnum rounded-chip bg-surface px-2 py-0.5 text-caption text-muted-foreground shadow-hairline">
+              {t(`样本积累中 · ${trust.n}/${minN}`, `Sampling · ${trust.n}/${minN}`)}
+            </span>
           )}
           {mark && (
             <span className={cx("inline-flex h-5 items-center gap-0.5 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset", TONE_STYLE[mark.tone])}>
@@ -643,9 +645,12 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
               <span>{mark.label}</span>
             </span>
           )}
-          <span className="tnum text-micro text-faint-foreground">
-            n {trust.n}{trust.previous !== null ? ` · ${t("上期", "prev")} ${pct(trust.previous)}` : ""}
-          </span>
+          {(trust.enough || trust.previous !== null) && (
+            <span className="tnum text-micro text-faint-foreground">
+              {trust.enough ? `n ${trust.n}` : ""}
+              {trust.previous !== null ? `${trust.enough ? " · " : ""}${t("上期", "prev")} ${pct(trust.previous)}` : ""}
+            </span>
+          )}
         </div>
       </div>
       {trustValue !== null && (
@@ -653,25 +658,46 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           <div className={cx("h-full transition-all", tone.bar)} style={{ width: `${Math.min(100, Math.max(0, trustValue * 100))}%` }} />
         </div>
       )}
-      <div
-        className={cx(
-          "mt-3 grid gap-2 [&>*]:min-w-0",
-          pillars.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4",
-        )}
-      >
-        {pillars.map((p) => (
-          <div key={p.key} className="rounded-md border border-surface-border bg-surface px-2.5 py-2">
-            <div className="flex items-center justify-between gap-1 text-micro text-muted-foreground">
-              <span className="truncate" title={p.label}>{p.label}</span>
-              <span className="tnum shrink-0 text-faint-foreground">{p.w > 0 ? `${p.w}%` : "—"}</span>
+      {trust.n >= minN ? (
+        <div
+          className={cx(
+            "mt-3 grid gap-2 [&>*]:min-w-0",
+            pillars.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4",
+          )}
+        >
+          {pillars.map((p) => (
+            <div key={p.key} className="rounded-md border border-surface-border bg-surface px-2.5 py-2">
+              <div className="flex items-center justify-between gap-1 text-micro text-muted-foreground">
+                <span className="truncate" title={p.label}>{p.label}</span>
+                <span className="tnum shrink-0 text-faint-foreground">{p.w > 0 ? `${p.w}%` : "—"}</span>
+              </div>
+              <div className="mt-0.5 flex items-baseline justify-between gap-2">
+                <span className={cx("tnum font-mono text-body font-semibold", trustTone(p.v).text)}>{pct(p.v)}</span>
+                <span className="tnum truncate text-micro text-faint-foreground" title={p.sub}>{p.sub}</span>
+              </div>
             </div>
-            <div className="mt-0.5 flex items-baseline justify-between gap-2">
-              <span className={cx("tnum font-mono text-body font-semibold", trustTone(p.v).text)}>{pct(p.v)}</span>
-              <span className="tnum truncate text-micro text-faint-foreground" title={p.sub}>{p.sub}</span>
-            </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      ) : trust.n === 0 ? (
+        <p className="mt-2 text-micro text-muted-foreground">
+          {t(
+            `暂无已结算交付样本（需至少 ${minN} 笔后展开交付成活、首通率与自治率分项）。`,
+            `No settled delivery samples yet (pillar breakdown expands once at least ${minN} settle).`,
+          )}
+        </p>
+      ) : (
+        <div className="mt-2.5 flex flex-wrap gap-1.5">
+          {pillars.map((p) => (
+            <span
+              key={p.key}
+              className="tnum inline-flex items-center gap-1.5 rounded-chip border border-surface-border bg-surface px-2 py-1 text-micro text-muted-foreground"
+            >
+              <span>{p.label}</span>
+              <span className="font-mono text-foreground">{p.sub}</span>
+            </span>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

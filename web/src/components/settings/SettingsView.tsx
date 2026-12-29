@@ -22,8 +22,9 @@ export function SettingsView(p: {
 
   return (
     <PageShell
+      repeatsNav={false}
       title={
-        <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
+        <h1 className="line-clamp-1 break-words text-label font-semibold tracking-tight text-foreground sm:text-title">
           {t("设置 · 策略与访问", "Settings · Policies & access")}
         </h1>
       }
