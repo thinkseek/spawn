@@ -17,8 +17,7 @@ impl GuardianJevBlocked {
     pub(super) fn is_fresh(&self, beat_ms: Option<i64>) -> bool {
         match (self.judged_at_ms, beat_ms) {
             (Some(j), Some(b)) => b.saturating_sub(j) <= GUARDIAN_JEV_STALE_MS,
-            (None, Some(_)) => false,
-            (_, None) => true,
+            _ => false,
         }
     }
 }

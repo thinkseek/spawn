@@ -311,6 +311,25 @@ fn roster_fallback_to_last_beat_ms_rejects_undated_blocked() {
 }
 
 #[test]
+fn missing_beat_cannot_elevate_a_blocked_judgement() {
+    for judged_at_ms in [None, Some(950)] {
+        let mut nodes = json!([{"name":"n300", "state":"active", "lost":false,
+            "guardian":{"enabled":true, "state":"idle", "live":true}}]);
+        let mut agents = json!([{"session_id":"session_guardian_n300", "agent_id":"agent_guardian_n300",
+            "live":true, "watched":true, "judged_at_ms":judged_at_ms,
+            "status":{"kind":"idle"}, "judgement":{"state":"BLOCKED"}}]);
+        let panes = [live_guardian_pane(
+            "n300",
+            "guardian-n300",
+            WireAgentStatus::Idle,
+        )];
+        project_node_guardians(&mut nodes, &mut agents, &panes);
+        assert_eq!(nodes[0]["guardian"]["state"], "idle");
+        assert_eq!(agents[0]["status"]["kind"], "idle");
+    }
+}
+
+#[test]
 fn raw_lifecycle_exclusion_and_spoofed_identity_match_node_and_roster() {
     let now = 1_000_000;
     for raw_state in ["standby", "disabled", "stopped"] {
