@@ -668,7 +668,7 @@ fn assert_isolated_clocks(root: &Path) {
     assert_contains_packed(
         &read_normalized(root, rel),
         rel,
-        "function SinceAge({ ms, locale }: { ms: number; locale: Locale }) { useNow(1_000); return sinceText(ms, locale); }\u{1f}function HandlerBadge({ disp }: { disp: { label: string; tone: \"ok\" | \"info\" | \"wait\" | \"fail\" } }) {\u{1f}function AutoRetryHandlerBadge({ handler, locale, }: { handler: Extract<HandlerKind, { kind: \"auto_retry\" }>; locale: Locale; }) { return <HandlerBadge disp={handlerDisplay(handler, locale, useNow(1_000))} />; }\u{1f}<AutoRetryHandlerBadge handler={task.handler} locale={locale} />\u{1f}<HandlerBadge disp={handlerDisplay(task.handler, locale, 0)} />\u{1f}<SinceAge ms={oldestMs} locale={locale} />\u{1f}<SinceAge ms={task.since_ms} locale={locale} />",
+        "function SinceAge({ ms, locale }: { ms: number; locale: Locale }) { useNow(1_000); return sinceText(ms, locale); }\u{1f}const HandlerBadge = ({ disp }: { disp: { label: string; tone: \"ok\" | \"info\" | \"wait\" | \"fail\" } }) => (\u{1f}const AutoRetryHandlerBadge = ({ handler, locale }: { handler: Extract<HandlerKind, { kind: \"auto_retry\" }>; locale: Locale }) => ( <HandlerBadge disp={handlerDisplay(handler, locale, useNow(1_000))} /> );\u{1f}<AutoRetryHandlerBadge handler={task.handler} locale={locale} />\u{1f}<HandlerBadge disp={handlerDisplay(task.handler, locale, 0)} />\u{1f}<SinceAge ms={oldestMs} locale={locale} />\u{1f}<SinceAge ms={task.since_ms} locale={locale} />",
     );
 }
 #[rustfmt::skip]
