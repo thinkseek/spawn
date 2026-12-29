@@ -7,7 +7,7 @@ import { clockTime } from "../../format";
 import { focusObjective, fetchDashboard, peekDashboard, type RsiMission } from "../../rsi";
 import { REPLAY_HOURS, REPLAY_SPEEDS, missionLastLanding, type Mode, type Stage, type Tone } from "../../show";
 import { FilterChips, cx, tr, useLocale, type Locale } from "../ui";
-import { COLUMNS, PLACE_SPECS, TONE_COLOR, TONE_LABEL } from "./layout";
+import { COLUMNS, PLACE_SPECS, TONE_COLOR, TONE_LABEL, localizeShowAgentLabel } from "./layout";
 import { Scene } from "./Scene";
 import { useShowFeed, type ShowFeed, type ShowNumbers } from "./useShowFeed";
 
@@ -55,7 +55,7 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
 }
 
 function MobileTopology({ stage }: { stage: Stage }) {
-  const { t } = useLocale();
+  const { locale, t } = useLocale();
   const agents = Object.values(stage.agents);
   const supervisor = agents.find((a) => a.role === "supervisor") ?? null;
   const computeAgents = agents
@@ -69,7 +69,7 @@ function MobileTopology({ stage }: { stage: Stage }) {
       title: t(COLUMNS[0].labelZh, COLUMNS[0].label),
       items: [
         ...(supervisor
-          ? [{ id: supervisor.agentId, label: t("主控", supervisor.label), running: supervisor.running }]
+          ? [{ id: supervisor.agentId, label: localizeShowAgentLabel(supervisor, locale), running: supervisor.running }]
           : []),
         ...controlPlaces.map((p) => ({ id: p.label, label: t(p.labelZh, p.label), running: null as boolean | null })),
       ],
@@ -77,7 +77,7 @@ function MobileTopology({ stage }: { stage: Stage }) {
     {
       key: COLUMNS[1].label,
       title: t(COLUMNS[1].labelZh, COLUMNS[1].label),
-      items: computeAgents.map((a) => ({ id: a.agentId, label: a.label, running: a.running })),
+      items: computeAgents.map((a) => ({ id: a.agentId, label: localizeShowAgentLabel(a, locale), running: a.running })),
     },
     {
       key: COLUMNS[2].label,

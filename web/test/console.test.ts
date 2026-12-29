@@ -1832,4 +1832,12 @@ test("deriveActiveSwarm localizes role label prefixes in zh without dropping act
   assert.equal(filterSwarmItems(zh, "all", "all", "mission 4").length, 1);
   assert.equal(filterSwarmItems(zh, "all", "all", "主控").length, 2);
   assert.equal(filterSwarmItems(zh, "all", "all", "supervisor").length, 2);
+
+  const workerRoster = [mkEntry("agent_worker_7", "worker", "")] as never;
+  const zhWorker = deriveActiveSwarm(workerRoster, [], "zh")[0];
+  const enWorker = deriveActiveSwarm(workerRoster, [], "en")[0];
+  assert.equal(zhWorker.name, "执行代理 #7");
+  assert.equal(enWorker.name, "Worker #7");
+  assert.equal(zhWorker.fullId, "agent_worker_7");
+  assert.equal(filterSwarmItems([zhWorker], "all", "all", "agent_worker_7").length, 1);
 });

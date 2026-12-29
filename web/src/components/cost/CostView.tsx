@@ -203,7 +203,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
   return (
     <PageShell
       repeatsNav
-      title={<h1 className="text-body font-semibold text-foreground">{t("费用统计", "Cost")}</h1>}
+      title={<h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">{t("费用统计", "Cost")}</h1>}
       actions={
         <>
           {missionId !== null && (

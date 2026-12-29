@@ -338,7 +338,7 @@ export function SubscriptionsView() {
       title={
         <span className="flex items-center gap-2">
           <KeyRound size={17} className="text-faint-foreground" aria-hidden="true" />
-          <h1 className="line-clamp-1 break-words text-body font-semibold text-foreground">
+          <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
             {t("订阅与运行时凭据状态", "Subscriptions & runtime capacity")}
           </h1>
         </span>
