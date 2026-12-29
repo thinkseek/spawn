@@ -7,7 +7,7 @@ import {
   subscribeAuthEpoch,
   subscribeAuthSync,
 } from "./api.ts";
-import { markFresh } from "./validated.ts";
+import { markFresh, markRevalidate } from "./validated.ts";
 import { topicsOf, transportHealth, transportUp, type LiveSignal, type LiveTopic } from "./stream.ts";
 import { ResourceStore } from "./framework/store.ts";
 import { HOME_URL, peekHome } from "./homeApi.ts";
@@ -21,6 +21,7 @@ export const LIVE_MIN_GAP_MS = 750;
 export const appStore = new ResourceStore<LiveSignal, LiveTopic>({
   reader: reads,
   markFresh,
+  markRevalidate,
   resolveTopics: topicsOf,
   maxEntries: APP_STORE_MAX_ENTRIES,
   minInvalidationGapMs: LIVE_MIN_GAP_MS,

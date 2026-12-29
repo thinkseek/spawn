@@ -295,6 +295,7 @@ const EVENT_GROUPS = {
     "observation.recorded",
     "agent.observed",
     "agent.queue_updated",
+    "turn.failed",
   ],
   engine_output: [
     "tool.started",
@@ -302,7 +303,6 @@ const EVENT_GROUPS = {
     "tool.failed",
     "turn.stopped",
     "model.usage",
-    "turn.failed",
     "job.started",
     "job.ended",
   ],
@@ -427,12 +427,15 @@ export const EVENT_NAMES: readonly EventName[] = [
   "control.recorded",
 ];
 
+// High-frequency `engine_output` events (tool.*, model.usage, turn.stopped, job.*)
+// stay classified under `engine_output` so they never fall back to ALL_TOPICS and
+// intentionally do not invalidate dashboard-wide boards; genuine state transitions do.
 export const BOARD_READS: Readonly<Record<LiveTopic, readonly LiveDomain[]>> = {
-  overview: ["session", "engine_output", "command", "work"],
-  fleet: ["session", "engine_output", "command", "work", "host", "backup"],
-  attention: ["session", "engine_output", "command", "work", "alert", "host"],
-  approvals: ["session", "engine_output", "command", "work", "grading"],
-  missions: ["engine_output", "work", "grading"],
+  overview: ["session", "command", "work"],
+  fleet: ["session", "command", "work", "host", "backup"],
+  attention: ["session", "command", "work", "alert", "host"],
+  approvals: ["session", "command", "work", "grading"],
+  missions: ["work", "grading"],
   alerts: ["alert"],
   nodes: ["node", "cost"],
   core_lines: ["host", "backup", "deploy", "alert"],

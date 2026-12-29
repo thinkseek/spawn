@@ -9,7 +9,7 @@ import {
 } from "../src/framework/store.ts";
 import {
   STREAM_URL, BACKOFF_MIN_MS, BACKOFF_MAX_MS, STALE_MS, transportHealth, transportUp, backoffMs,
-  streamUrl, streamHeaders, ALL_TOPICS, EVENT_NAMES, recordDomain, eventDomain, recordType, topicsOf,
+  streamUrl, streamHeaders, ALL_TOPICS, BOARD_READS, EVENT_NAMES, recordDomain, eventDomain, recordType, topicsOf,
   LiveStream,
 } from "../src/stream.ts";
 
@@ -51,6 +51,7 @@ test("stream constants and URL/header grammar", () => {
   assert.equal(streamUrl("http://h/api/stream?x=1", 7), "http://h/api/stream?x=1&after=7");
   const hdr = streamHeaders({ Authorization: "Bearer t" }, 9);
   assert.equal(hdr.Accept, "text/event-stream");
+  assert.equal(hdr["Cache-Control"], "no-cache");
   assert.equal(hdr["Last-Event-ID"], "9");
   assert.equal(hdr.Authorization, "Bearer t");
   assert.equal(streamHeaders({}, null)["Last-Event-ID"], undefined);
@@ -85,6 +86,33 @@ test("topic/domain classification and event vocabulary", () => {
   const sig = { kind: "status" } as never;
   assert.deepEqual(topicsOf(sig), []);
   assert.ok(topicsOf({ kind: "resync" } as never).length >= ALL_TOPICS.length);
+});
+
+test("engine_output events skip dashboard invalidation while state transitions keep it", () => {
+  const noisy = ["tool.started", "tool.completed", "tool.failed", "model.usage", "turn.stopped", "job.started", "job.ended"];
+  for (const t of ["overview", "fleet", "attention", "approvals", "missions"] as const) {
+    assert.equal(BOARD_READS[t].includes("engine_output"), false);
+  }
+  let burst = 0;
+  for (let i = 0; i < 100; i += 1) {
+    const name = noisy[i % noisy.length];
+    if (i < noisy.length) assert.equal(eventDomain(name, {}), "engine_output");
+    burst += topicsOf({ kind: "event", id: i + 1, name, data: {} }).length;
+  }
+  assert.equal(burst, 0);
+  assert.equal(eventDomain("turn.failed", {}), "session");
+  const cases: Array<[string, Record<string, unknown>, readonly string[]]> = [
+    ["execution.started", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["execution.ended", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["turn.failed", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["control.recorded", { detail: { record: { type: "task.landed" } } }, ["fleet", "overview", "attention", "missions", "approvals"]],
+    ["command.finished", {}, ["fleet", "overview", "attention", "approvals"]],
+    ["grading.recorded", {}, ["missions", "approvals"]],
+    ["unknown.future_event", {}, ALL_TOPICS],
+  ];
+  for (const [name, data, expected] of cases) {
+    assert.deepEqual(topicsOf({ kind: "event", id: 101, name, data }), expected);
+  }
 });
 
 test("liveTopics standalone release contract has zero node_modules/react imports", () => {

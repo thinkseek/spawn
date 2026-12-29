@@ -3,15 +3,25 @@
 export const SHARED_FOR = "max-age=1";
 export const FRESH = "no-cache";
 
-const freshSignals = new WeakSet<AbortSignal>();
+export type ReadCacheMode = "shared" | "revalidate" | "fresh";
+
+const signalCacheModes = new WeakMap<AbortSignal, Exclude<ReadCacheMode, "shared">>();
 
 export function markFresh(signal: AbortSignal): AbortSignal {
-  freshSignals.add(signal);
+  signalCacheModes.set(signal, "fresh");
   return signal;
 }
 
+export function markRevalidate(signal: AbortSignal): AbortSignal {
+  if (signalCacheModes.get(signal) !== "fresh") signalCacheModes.set(signal, "revalidate");
+  return signal;
+}
+
+export const readCacheModeOf = (signal: AbortSignal | undefined): ReadCacheMode =>
+  signal === undefined ? "shared" : (signalCacheModes.get(signal) ?? "shared");
+
 export const cacheControlFor = (signal: AbortSignal | undefined): string =>
-  signal !== undefined && freshSignals.has(signal) ? FRESH : SHARED_FOR;
+  readCacheModeOf(signal) === "fresh" ? FRESH : SHARED_FOR;
 
 const KEPT_URLS = 128;
 
@@ -110,8 +120,9 @@ export class Validated {
       (options.isCurrent?.() ?? true);
     if (!stillCurrent()) throw staleReadAbort();
 
+    const mode = readCacheModeOf(options.signal);
     let kept = this.kept.get(url);
-    if (kept && kept.freshUntilMs > Date.now() && cacheControlFor(options.signal) !== FRESH) {
+    if (kept && kept.freshUntilMs > Date.now() && mode === "shared") {
       kept.freshUntilMs = 0;
       try {
         const value = this.normalizeKept(kept, normalize);
