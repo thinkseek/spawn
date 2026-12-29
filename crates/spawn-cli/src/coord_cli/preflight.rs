@@ -660,7 +660,7 @@ mod tests {
         std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         crate::sources::test_git(&["-C", repo_s, "config", "core.fsmonitor", hook.to_str().unwrap()]).unwrap();
         std::fs::write(repo.join("new.txt"), b"new").unwrap();
-        let _ = crate::sources::controller_git().arg("-C").arg(&repo).arg("status").output();
+        let _ = crate::sources::test_git(&["-C", repo_s, "status"]);
         assert!(marker.exists(), "plain status must trigger the hook");
         std::fs::remove_file(&marker).unwrap();
         assert_eq!(command(&["--repo-root".to_string(), repo_s.to_string()]), Ok(0));

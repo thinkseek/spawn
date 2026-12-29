@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 
 import { browserStorage } from "../../browserStorage";
@@ -142,8 +142,10 @@ export function UpgradeNotices({ home }: { home: Home }) {
   const [dismissed, setDismissed] = useState(() => readDismissed(browserStorage()));
   const close = (key: string) => setDismissed(writeDismissed(browserStorage(), key));
   const last = upgradeNotice(home.upgrade?.last ?? null, now, dismissed);
-  const skew = versionSkew(CLIENT_BUILD_HEAD, home.upgrade);
-  const skewKey = skew.kind === "skewed" ? skewNoticeKey(skew) : null;
+  const { skew, skewKey } = useMemo(() => {
+    const s = versionSkew(CLIENT_BUILD_HEAD, home.upgrade);
+    return { skew: s, skewKey: s.kind === "skewed" ? skewNoticeKey(s) : null };
+  }, [home.upgrade]);
   // An open tab used to pick up a release only after a manual tab switch. Ask sw.js for the new
   // shell as soon as the skew is seen; main.tsx reloads on the resulting controllerchange.
   const autoUpdateKey = skewAutoUpdateKey(skew);

@@ -1280,6 +1280,51 @@ pub(crate) struct S3Get<'a> {
     pub(crate) secret_key: &'a str,
 }
 
+/// Quote one value for a curl config line, rejecting line breaks and backslash ambiguity.
+pub(crate) fn curl_config_quoted(label: &str, value: &str) -> Result<String, String> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(format!("{label} must not contain CR, LF, or NUL"));
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    Ok(out)
+}
+
+pub(crate) fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+/// Allowed initial protocol for a curl URL: https only, except loopback http.
+pub(crate) fn curl_proto_for(url: &str) -> Result<&'static str, String> {
+    if url.starts_with("https://") {
+        return Ok("=https");
+    }
+    if url.starts_with("http://") && is_loopback_http(url) {
+        return Ok("=https,http");
+    }
+    Err("curl URL must use https:// (plaintext http only on loopback)".to_string())
+}
+
 /// Fetch `key` from S3 with a SigV4-signed `GET` passed to `curl` on stdin.
 pub(crate) fn s3_get_object(
     target: &S3Get<'_>,
@@ -1289,6 +1334,7 @@ pub(crate) fn s3_get_object(
 ) -> Result<Vec<u8>, String> {
     let raw_path = format!("/{}/{}", target.bucket, key);
     let url = format!("{}{}", target.endpoint, uri_encode(&raw_path, false));
+    let proto = curl_proto_for(target.endpoint)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -1301,15 +1347,29 @@ pub(crate) fn s3_get_object(
     }
     .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
     let mut cfg = Zeroizing::new(format!(
-        "silent\nshow-error\nfail\nconnect-timeout = {connect_timeout_s}\nmax-time = {max_time_s}\nurl = \"{}\"\nheader = \"Host: {}\"\n",
-        url.replace('"', "\\\""),
-        target.host
+        "silent\nshow-error\nfail\nconnect-timeout = {connect_timeout_s}\nmax-time = {max_time_s}\nurl = {}\nheader = {}\n",
+        curl_config_quoted("S3 url", &url)?,
+        curl_config_quoted("S3 Host header", &format!("Host: {}", target.host))?,
     ));
     for (k, v) in headers {
-        let _ = writeln!(cfg, "header = \"{k}: {v}\"");
+        let _ = writeln!(
+            cfg,
+            "header = {}",
+            curl_config_quoted("S3 header", &format!("{k}: {v}"))?
+        );
     }
     let mut child = Command::new("curl")
-        .args(["--config", "-"])
+        .args([
+            "-q",
+            "--proto",
+            proto,
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--config",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1723,6 +1783,37 @@ mod tests {
             err.contains("GC fence") || err.contains("mismatch"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn curl_config_escaping_and_protocol_guards() {
+        assert_eq!(
+            curl_config_quoted("x", "a\"b\\c").unwrap(),
+            "\"a\\\"b\\\\c\""
+        );
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            assert!(curl_config_quoted("x", bad).is_err());
+        }
+        assert_eq!(curl_proto_for("https://r2.example/x").unwrap(), "=https");
+        for ok in [
+            "http://127.0.0.1:9000/x",
+            "http://localhost/x",
+            "http://[::1]:9/x",
+        ] {
+            assert_eq!(curl_proto_for(ok).unwrap(), "=https,http", "{ok}");
+        }
+        for bad in ["http://r2.example/x", "http://127.0.0.1.evil/x", "ftp://x"] {
+            assert!(curl_proto_for(bad).is_err(), "{bad}");
+        }
+        let target = S3Get {
+            endpoint: "http://169.254.169.254",
+            host: "169.254.169.254",
+            bucket: "b",
+            region: "auto",
+            access_key: "a",
+            secret_key: "s",
+        };
+        assert!(s3_get_object(&target, "k", 1, 1).is_err());
     }
 }
 

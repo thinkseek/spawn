@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -556,16 +556,81 @@ impl HardwareTelemetryStore {
     }
 }
 
-pub(super) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+fn ensure_private_parent(dir: &Path) -> std::io::Result<()> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{}: parent is a symlink", cur.display()),
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("{}: parent is not a directory", cur.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new().mode(0o700).create(&cur)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut file = fs::File::create(&tmp)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
+    Ok(())
+}
+
+pub(super) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_private_parent(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{}: refusing symlink or non-file target", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name")
+    })?;
+    let mut raw = [0u8; 8];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.{}.{:016x}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        u64::from_le_bytes(raw)
+    ));
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC)
+        .bits()
+        .cast_signed();
+    let attempt = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(&tmp)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if attempt.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    attempt
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -1705,6 +1770,56 @@ mod tests {
             serde_json::to_value(relay_store.pressure_of(&cards[0], now)).expect("json"),
             json!([{ "kind": "disk", "severe_since_ms": now }])
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_0600_rejects_symlinks_and_preplanted_temp_paths() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = std::env::temp_dir().join(format!(
+            "spawn-hw-atomic-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (victim, dest) = (dir.join("victim"), dir.join("ring.json"));
+        fs::write(&victim, b"keep").unwrap();
+        let legacy_tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+        symlink(&victim, &legacy_tmp).unwrap();
+        write_atomic_0600(&dest, b"fresh").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"fresh");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(
+            fs::symlink_metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            fs::symlink_metadata(&legacy_tmp)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let linked = dir.join("linked.json");
+        symlink(&victim, &linked).unwrap();
+        assert!(write_atomic_0600(&linked, b"overwrite").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        let (real, dirlink) = (dir.join("real"), dir.join("dirlink"));
+        fs::create_dir_all(&real).unwrap();
+        symlink(&real, &dirlink).unwrap();
+        assert!(write_atomic_0600(&dirlink.join("x.json"), b"x").is_err());
+        assert!(!real.join("x.json").exists());
+        let nested = dir.join("new-parent").join("sub");
+        write_atomic_0600(&nested.join("f"), b"ok").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(dir.join("new-parent"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read(nested.join("f")).unwrap(), b"ok");
         let _ = fs::remove_dir_all(&dir);
     }
 }

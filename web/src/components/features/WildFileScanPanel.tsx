@@ -47,14 +47,20 @@ export function WildFileScanPanel(p: {
   const consistencyIssues = consistencyIssueCount(report.consistency);
   const readOnlyNotice = registryReadOnlyNotice(data);
   const registryWritable = readOnlyNotice === null && !readOnly;
-  const consistencyLines = [
-    ...report.consistency.orphan_features.map((x) => `orphan: ${x}`),
-    ...report.consistency.dangling_relations.map((x) => `dangling: ${x}`),
-    ...report.consistency.self_links.map((x) => `self-link: ${x}`),
-    ...report.consistency.cycle_errors.map((x) => `cycle: ${x}`),
-    ...report.consistency.duplicate_feature_ids.map((x) => `duplicate: ${x}`),
-    ...report.consistency.invalid_paths.map((x) => `invalid-path: ${x}`),
-  ];
+  const consistencyLines = useMemo(
+    () =>
+      consistencyIssues === 0
+        ? []
+        : [
+            ...report.consistency.orphan_features.map((x) => `orphan: ${x}`),
+            ...report.consistency.dangling_relations.map((x) => `dangling: ${x}`),
+            ...report.consistency.self_links.map((x) => `self-link: ${x}`),
+            ...report.consistency.cycle_errors.map((x) => `cycle: ${x}`),
+            ...report.consistency.duplicate_feature_ids.map((x) => `duplicate: ${x}`),
+            ...report.consistency.invalid_paths.map((x) => `invalid-path: ${x}`),
+          ],
+    [report.consistency, consistencyIssues],
+  );
 
   const notice = (key: string, cls: string, icon: ReactNode, text: string, extra?: Record<string, string>) => (
     <p key={key} {...extra} className={cx("mt-2 flex items-start gap-2 text-caption", cls)}>
@@ -226,6 +232,7 @@ function WildFileRow(p: {
   const [saving, setSaving] = useState(false);
 
   const toggle = (fid: string) => setSelected((prev) => toggleWildFileSelection(prev, fid));
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
   const filteredFeatures = useMemo(() => {
     const q = filter.trim().toLowerCase();
     return q
@@ -250,7 +257,7 @@ function WildFileRow(p: {
   };
 
   const renderToggle = (id: string, activeClass: string, idleClass: string, title?: string) => {
-    const active = selected.includes(id);
+    const active = selectedSet.has(id);
     return (
       <button
         key={id}
