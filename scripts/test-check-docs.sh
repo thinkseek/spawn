@@ -185,7 +185,12 @@ FIX=$(new_fixture)
 printf '\n- List item with indented fence:\n\n  ```text\n  [fake](./should-not-exist.md)\n  ```\n\n  Real link: [back](../README.md).\n' >>"$FIX/docs/guide.md"
 check_case "T25 up-to-3-space indented fence passes" 0
 FIX=$(new_fixture)
-printf '\n    ```text\n    [fake](./should-not-exist.md)\n    ```\n' >>"$FIX/docs/guide.md"
+cat >>"$FIX/docs/guide.md" <<'EOF'
+
+    ```text
+    [fake](./should-not-exist.md)
+    ```
+EOF
 check_case "T25b 4-space-indented fence is not a fence" 1 "should-not-exist.md"
 FIX=$(new_fixture); printf '\n## Manifest Placeholder (%s)\n\n[ok](#manifest-placeholder-fmxjson)\n' "\`fm/<x>.json\`" >>"$FIX/docs/guide.md"
 check_case "T26 code-span <placeholder> keeps inner words" 0
