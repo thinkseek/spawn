@@ -1505,3 +1505,34 @@ fn chunked_body_and_remote_wait_bounds_reject_overflow() {
         super::super::deadline_after(now, Duration::from_secs(10)) >= now + Duration::from_secs(10)
     );
 }
+
+#[test]
+fn configless_cargo_home_excludes_mirror_config_and_links_registry_and_git() {
+    let dir = Scratch::new("configless-cargo-home");
+    let cargo_home = dir.0.join("cargo");
+    std::fs::create_dir_all(cargo_home.join("registry/cache")).unwrap();
+    std::fs::write(
+        cargo_home.join("config.toml"),
+        "[source.crates-io]\nreplace-with = \"rsproxy-sparse\"\n",
+    )
+    .unwrap();
+    std::fs::write(cargo_home.join("registry/cache/sentinel"), "ok").unwrap();
+
+    let temp_path = {
+        let clean = super::ConfiglessCargoHome::for_home(&cargo_home).unwrap();
+        assert!(!clean.path().join("config.toml").exists());
+        assert!(!clean.path().join("config").exists());
+        assert_eq!(
+            std::fs::read_to_string(clean.path().join("registry/cache/sentinel")).unwrap(),
+            "ok"
+        );
+        // Writes through the clean view land directly in the backing cargo_home.
+        std::fs::write(clean.path().join("git/marker"), "synced").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(cargo_home.join("git/marker")).unwrap(),
+            "synced"
+        );
+        clean.path().to_path_buf()
+    };
+    assert!(!temp_path.exists(), "drop must clean up temp cargo home");
+}
