@@ -13,7 +13,8 @@ use crate::config;
 
 use super::upgrade_state::{
     FileLock, atomic_symlink, chmod, default_rsi_dir, dir_entries, err, exists, is_dir, is_exec,
-    is_hex40, is_sym, lstat, mkdir, next_val, remove_tree, sha256_bytes, sha256_file, tmp_id,
+    is_hex40, is_reg, is_sym, lstat, mkdir, next_val, redact_line, remove_tree, sha256_bytes,
+    sha256_file, tmp_id,
 };
 
 const SLOTS: [(&str, &str, &str); 3] = [
@@ -75,13 +76,157 @@ fn lock_ro(root: &Path, cur: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn stage_gen(
-    gd: &Path,
-    commit: &str,
+fn git_show_optional(gd: &Path, commit: &str, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let spec = format!("{commit}:{rel}");
+    let present = Command::new("git")
+        .arg(format!("--git-dir={}", gd.display()))
+        .args(["cat-file", "-e", &spec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !present {
+        return Ok(None);
+    }
+    let out = Command::new("git")
+        .arg(format!("--git-dir={}", gd.display()))
+        .args(["show", &spec])
+        .output()
+        .map_err(err("git"))?;
+    ensure!(out.status.success(), "git show {spec} failed");
+    Ok(Some(out.stdout))
+}
+
+fn modules_lock_matches(nm: &Path, expected_lock: &[u8]) -> bool {
+    if is_sym(nm) || !is_dir(nm) {
+        return false;
+    }
+    let pnpm_dir = nm.join(".pnpm");
+    if is_sym(&pnpm_dir) || !is_dir(&pnpm_dir) {
+        return false;
+    }
+    let lock_path = pnpm_dir.join("lock.yaml");
+    !is_sym(&lock_path) && fs::read(&lock_path).ok().as_deref() == Some(expected_lock)
+}
+
+fn format_install_detail(stdout: &[u8], stderr: &[u8]) -> String {
+    const MAX_CHARS: usize = 300;
+    let primary = if stderr.iter().any(|b| !b.is_ascii_whitespace()) {
+        stderr
+    } else {
+        stdout
+    };
+    let text = String::from_utf8_lossy(primary);
+    let mut lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() > 1
+        && lines
+            .last()
+            .is_some_and(|l| l.starts_with("web-install: pnpm install failed in "))
+    {
+        lines.pop();
+    }
+    let joined = redact_line(&lines.join(" | "));
+    let count = joined.chars().count();
+    if count <= MAX_CHARS {
+        joined
+    } else {
+        joined.chars().skip(count - MAX_CHARS).collect()
+    }
+}
+
+fn install_web_deps(
     stage: &Path,
-    nm: Option<&Path>,
-    slots: &BTreeMap<&'static str, PathBuf>,
+    installer_roots: &[&Path],
+    name: &str,
+    commit: &str,
+    expected_lock: &[u8],
 ) -> Result<(), String> {
+    let web_dir = stage.join("web");
+    if is_sym(&web_dir) || !is_dir(&web_dir) {
+        return Err(format!(
+            "refusing to publish controller {name}-{commit} without web/node_modules: \
+             stage web/ directory is missing or a symlink"
+        ));
+    }
+    let nm = web_dir.join("node_modules");
+    if exists(&nm) {
+        ensure!(
+            modules_lock_matches(&nm, expected_lock),
+            "refusing to publish controller {name}-{commit} without matching web/node_modules: \
+             archive supplies web/node_modules that does not match web/pnpm-lock.yaml"
+        );
+        return Ok(());
+    }
+    let Some(installer) = installer_roots.iter().find_map(|root| {
+        let scripts = root.join("scripts");
+        let cand = scripts.join("web-install.sh");
+        (!is_sym(&scripts) && is_reg(&cand)).then_some(cand)
+    }) else {
+        return Err(format!(
+            "refusing to publish controller {name}-{commit} without web/node_modules: \
+             scripts/web-install.sh not found to install web deps offline"
+        ));
+    };
+    let out = Command::new("sh")
+        .arg(&installer)
+        .arg(&web_dir)
+        .args(["--offline", "--strict=web"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "refusing to publish controller {name}-{commit} without web/node_modules: \
+                 failed to run {}: {e}",
+                installer.display()
+            )
+        })?;
+    if !out.status.success() {
+        let detail = format_install_detail(&out.stdout, &out.stderr);
+        let tail = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Err(format!(
+            "refusing to publish controller {name}-{commit} without web/node_modules: \
+             scripts/web-install.sh --offline --strict=web failed ({}){tail}",
+            out.status
+        ));
+    }
+    ensure!(
+        modules_lock_matches(&nm, expected_lock),
+        "refusing to publish controller {name}-{commit} without matching web/node_modules: \
+         installed web/node_modules/.pnpm/lock.yaml does not match web/pnpm-lock.yaml"
+    );
+    Ok(())
+}
+
+struct StageCtx<'a> {
+    gd: &'a Path,
+    name: &'a str,
+    commit: &'a str,
+    stage: &'a Path,
+    nm: Option<&'a Path>,
+    web_lock: Option<&'a [u8]>,
+    installer_roots: &'a [&'a Path],
+    slots: &'a BTreeMap<&'static str, PathBuf>,
+}
+
+fn stage_gen(ctx: &StageCtx<'_>) -> Result<(), String> {
+    let StageCtx {
+        gd,
+        name,
+        commit,
+        stage,
+        nm,
+        web_lock,
+        installer_roots,
+        slots,
+    } = ctx;
     let mut gcmd = Command::new("git");
     gcmd.arg(format!("--git-dir={}", gd.display()))
         .args(["archive", commit]);
@@ -98,18 +243,19 @@ fn stage_gen(
     for rel in [".controller", ".deps", SLOTS[0].1, SLOTS[1].1, SLOTS[2].1] {
         ensure!(!exists(&stage.join(rel)), "commit already supplies {rel}");
     }
-    if let Some(nm) = nm
-        && is_dir(&stage.join("web"))
-        && !exists(&stage.join("web/node_modules"))
-    {
-        let mut cp = Command::new("cp");
-        let ok = cp
-            .arg("-a")
-            .arg(nm)
-            .arg(stage.join("web/node_modules"))
-            .status()
-            .map_err(err("cp"))?;
-        ensure!(ok.success(), "web/node_modules copy failed");
+    if let Some(nm) = nm {
+        if is_dir(&stage.join("web")) && !exists(&stage.join("web/node_modules")) {
+            let mut cp = Command::new("cp");
+            let ok = cp
+                .arg("-a")
+                .arg(nm)
+                .arg(stage.join("web/node_modules"))
+                .status()
+                .map_err(err("cp"))?;
+            ensure!(ok.success(), "web/node_modules copy failed");
+        }
+    } else if let Some(want) = web_lock {
+        install_web_deps(stage, installer_roots, name, commit, want)?;
     }
     if !slots.is_empty() {
         mkdir(&stage.join("bin"))?;
@@ -128,7 +274,54 @@ fn stage_gen(
     lock_ro(stage, stage)
 }
 
-fn update_with(
+fn target_reusable(
+    target: &Path,
+    slots: &BTreeMap<&'static str, PathBuf>,
+    web_lock: Option<&[u8]>,
+) -> bool {
+    let ro = lstat(target).is_ok_and(|m| m.is_dir() && (m.permissions().mode() & 0o222) == 0);
+    let same_slots = SLOTS.iter().all(|&(lb, rel, _)| {
+        let p = target.join(rel);
+        slots.get(lb).map_or_else(
+            || !exists(&p),
+            |s| is_exec(&p) && sha256_file(&p).ok() == sha256_file(s).ok(),
+        )
+    });
+    let valid_web =
+        web_lock.is_none_or(|want| modules_lock_matches(&target.join("web/node_modules"), want));
+    ro && same_slots && valid_web
+}
+
+fn choose_target(
+    dir: &Path,
+    name: &str,
+    commit: &str,
+    slots: &BTreeMap<&'static str, PathBuf>,
+    web_lock: Option<&[u8]>,
+) -> PathBuf {
+    let primary = dir.join(format!("{name}-{commit}"));
+    if !exists(&primary) || target_reusable(&primary, slots, web_lock) {
+        return primary;
+    }
+    let keys: Vec<_> = slots.keys().collect();
+    let web_tag = web_lock.map_or_else(|| "none".to_string(), |b| sha256_bytes(b)[..8].to_string());
+    let fp = sha256_bytes(format!("{commit}:{keys:?}:web={web_tag}").as_bytes());
+    let base_name = format!("{name}-{commit}-{}", &fp[..8]);
+    let base = dir.join(&base_name);
+    if !exists(&base) || target_reusable(&base, slots, web_lock) {
+        return base;
+    }
+    let mut n = 2u64;
+    loop {
+        let cand = dir.join(format!("{base_name}.g{n}"));
+        if !exists(&cand) || target_reusable(&cand, slots, web_lock) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+pub(super) fn update_with(
     live: &Path,
     name: &str,
     gd: &Path,
@@ -138,6 +331,21 @@ fn update_with(
 ) -> Result<PathBuf, String> {
     valid_name(name)?;
     let commit = git_commit(gd, cref)?;
+    let web_lock = git_show_optional(gd, &commit, "web/pnpm-lock.yaml")?;
+    if let Some(ref provided) = nm {
+        ensure!(
+            !is_sym(provided) && is_dir(provided),
+            "refusing to publish controller {name}-{commit}: web/node_modules at {} is not a real directory",
+            provided.display()
+        );
+        if let Some(want) = web_lock.as_deref() {
+            ensure!(
+                modules_lock_matches(provided, want),
+                "refusing to publish controller {name}-{commit}: web/node_modules at {} does not match web/pnpm-lock.yaml",
+                provided.display()
+            );
+        }
+    }
     let dir = live.join("controllers");
     let _lock = FileLock::acquire(&dir.join(format!(".{name}.lock")), true)?;
     let cur_d = dir.join(name);
@@ -146,8 +354,15 @@ fn update_with(
         if !cand.is_dir() {
             continue;
         }
-        if nm.is_none() && cand.join("web/node_modules").is_dir() {
-            nm = Some(cand.join("web/node_modules"));
+        let cand_nm = cand.join("web/node_modules");
+        if nm.is_none()
+            && !is_sym(&cand_nm)
+            && is_dir(&cand_nm)
+            && web_lock
+                .as_deref()
+                .is_none_or(|want| modules_lock_matches(&cand_nm, want))
+        {
+            nm = Some(cand_nm);
         }
         for &(lb, rel, _) in &SLOTS {
             if !slots.contains_key(lb) && is_exec(&cand.join(rel)) {
@@ -171,28 +386,24 @@ fn update_with(
             "refusing to publish controller {name}-{commit} without an executable bin/spawn-gate*"
         ));
     }
-    let mut target = dir.join(format!("{name}-{commit}"));
-    if exists(&target) {
-        let ro = lstat(&target).is_ok_and(|m| m.is_dir() && (m.permissions().mode() & 0o222) == 0);
-        let same_slots = SLOTS.iter().all(|&(lb, rel, _)| {
-            let p = target.join(rel);
-            slots.get(lb).map_or_else(
-                || !exists(&p),
-                |s| is_exec(&p) && sha256_file(&p).ok() == sha256_file(s).ok(),
-            )
-        });
-        if !ro || !same_slots {
-            let keys: Vec<_> = slots.keys().collect();
-            let fp = sha256_bytes(format!("{commit}:{keys:?}").as_bytes());
-            target = dir.join(format!("{name}-{commit}-{}", &fp[..8]));
-        }
-    }
+    let target = choose_target(&dir, name, &commit, &slots, web_lock.as_deref());
     if !exists(&target) {
         let stage = dir.join(format!(".{name}-{commit}.tmp.{}", tmp_id()));
         let _ = remove_tree(&stage);
         mkdir(&stage)?;
-        let res = stage_gen(gd, &commit, &stage, nm.as_deref(), &slots)
-            .and_then(|()| fs::rename(&stage, &target).map_err(err("publish")));
+        let installer_roots = [cur_d.as_path(), prev_d.as_path(), stage.as_path()];
+        let ctx = StageCtx {
+            gd,
+            name,
+            commit: &commit,
+            stage: &stage,
+            nm: nm.as_deref(),
+            web_lock: web_lock.as_deref(),
+            installer_roots: &installer_roots,
+            slots: &slots,
+        };
+        let res =
+            stage_gen(&ctx).and_then(|()| fs::rename(&stage, &target).map_err(err("publish")));
         if let Err(e) = res {
             let _ = remove_tree(&stage);
             return Err(e);
@@ -241,7 +452,13 @@ pub(crate) fn sync_spawn(live: &Path) -> Result<(), String> {
     let Ok(main) = git_commit(&mis, "main") else {
         return Ok(());
     };
-    if is_hex40(cur) && cur != main && git_commit(&mis, cur).is_ok() {
+    let cur_web_ok = git_show_optional(&mis, &main, "web/pnpm-lock.yaml")
+        .ok()
+        .flatten()
+        .is_none_or(|want| modules_lock_matches(&ctrl.join("web/node_modules"), &want));
+    if is_hex40(cur)
+        && ((cur != main && git_commit(&mis, cur).is_ok()) || (cur == main && !cur_web_ok))
+    {
         update_controller(live, "spawn", &mis, &main)?;
     }
     Ok(())
@@ -348,6 +565,14 @@ pub(crate) fn verify_controller(live: &Path, name: &str) -> Result<String, Strin
         ensure!(
             found_slots > 0,
             "{target}: carries no executable bin/spawn-gate* slot"
+        );
+    }
+    let lock_path = gdir.join("web/pnpm-lock.yaml");
+    if !is_sym(&lock_path) && is_reg(&lock_path) {
+        let want = fs::read(&lock_path).map_err(err("read web/pnpm-lock.yaml"))?;
+        ensure!(
+            modules_lock_matches(&gdir.join("web/node_modules"), &want),
+            "{target}: web/node_modules is missing or does not match web/pnpm-lock.yaml"
         );
     }
     Ok(sum)

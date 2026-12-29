@@ -1536,3 +1536,179 @@ fn configless_cargo_home_excludes_mirror_config_and_links_registry_and_git() {
     };
     assert!(!temp_path.exists(), "drop must clean up temp cargo home");
 }
+
+#[test]
+fn cannot_judge_missing_prerequisite_strikes_and_requeues_while_others_fallback() {
+    let stored_of = |verdict: &str, stdout: &str| {
+        let (m, log) = meta(
+            "gate-prereq",
+            1,
+            Some(6),
+            Some(verdict),
+            stdout,
+            "",
+            Some(&job_inputs()),
+        );
+        Stored { meta: m, log }
+    };
+    let given = job_inputs();
+
+    // 1. check-web.sh missing controller:web/node_modules/ (real gate.sh shape) -> strike + queued.
+    let web_missing = stored_of(
+        r#"{"v":1,"cannot_judge":true,"scenario":"check-web.sh","runs":"none: a prerequisite is missing","prerequisite":"controller:web/node_modules/"}"#,
+        "| preflight: check-web.sh needs controller:web/node_modules/ (/ctl/web/node_modules/), which the sandbox does not show\n\
+         | check-web: cannot judge here: the sandbox does not show controller:web/node_modules/ (/ctl/web/node_modules/)\n\
+         | preflight: a prerequisite is missing on this host: no build and no scenario was started; a fact about the host, not a verdict on the candidate\n",
+    );
+    let j = judge_stored(&web_missing, &given);
+    assert_eq!(
+        (j.evidence, j.strike, j.next),
+        ("cannot_judge", true, Some(FaultNext::Queued)),
+        "{j:?}"
+    );
+
+    // 2. Any other scenario missing a declared `# needs:` -> strike + queued.
+    let other_need = stored_of(
+        r#"{"v":1,"cannot_judge":true,"scenario":"check-custom.sh","runs":"none: a prerequisite is missing","prerequisite":"tool:ffmpeg"}"#,
+        "",
+    );
+    let j = judge_stored(&other_need, &given);
+    assert_eq!(
+        (j.evidence, j.strike, j.next),
+        ("cannot_judge", true, Some(FaultNext::Queued)),
+        "{j:?}"
+    );
+
+    // 3. Preflight log line alone (without JSON prerequisite key) -> strike + queued.
+    let log_only = stored_of(
+        r#"{"v":1,"cannot_judge":true,"scenario":"check-web.sh","reason":"missing"}"#,
+        "| preflight: a prerequisite is missing on this host: no build and no scenario was started\n",
+    );
+    let j = judge_stored(&log_only, &given);
+    assert_eq!(
+        (j.evidence, j.strike, j.next),
+        ("cannot_judge", true, Some(FaultNext::Queued)),
+        "{j:?}"
+    );
+
+    // 4. Reason naming missing web/node_modules -> strike + queued.
+    let reason_only = stored_of(
+        r#"{"v":1,"cannot_judge":true,"scenario":"check-web.sh","reason":"no web/node_modules"}"#,
+        "",
+    );
+    let j = judge_stored(&reason_only, &given);
+    assert_eq!(
+        (j.evidence, j.strike, j.next),
+        ("cannot_judge", true, Some(FaultNext::Queued)),
+        "{j:?}"
+    );
+
+    // 5. Load-sensitive check-web.sh (not missing dependency) -> unstruck fallback.
+    let load_web = stored_of(
+        r#"{"v":1,"cannot_judge":true,"scenario":"check-web.sh","runs":"1","load_sensitive":[{"scenario":"check-web.sh"}]}"#,
+        "| check-web: no node_modules mentioned here\n",
+    );
+    let j = judge_stored(&load_web, &given);
+    assert_eq!(
+        (j.evidence, j.strike, j.next),
+        ("cannot_judge", false, Some(FaultNext::FallbackLocal)),
+        "{j:?}"
+    );
+
+    // 6. Existing dependencies behavior stays strike + queued; t029.sh stays unstruck fallback.
+    let deps = stored_of(
+        r#"{"v":1,"cannot_judge":true,"scenario":"dependencies","reason":"offline crate missing"}"#,
+        "",
+    );
+    let j = judge_stored(&deps, &given);
+    assert_eq!(
+        (j.evidence, j.strike, j.next),
+        ("cannot_judge", true, Some(FaultNext::Queued)),
+        "{j:?}"
+    );
+    let t029 = stored_of(
+        r#"{"v":1,"cannot_judge":true,"scenario":"t029.sh","reason":"no user scopes"}"#,
+        "",
+    );
+    let j = judge_stored(&t029, &given);
+    assert_eq!(
+        (j.evidence, j.strike, j.next),
+        ("cannot_judge", false, Some(FaultNext::FallbackLocal)),
+        "{j:?}"
+    );
+}
+
+#[test]
+fn controller_pack_carries_web_node_modules_and_refuses_symlinks() {
+    let dir = Scratch::new("pack-web-nm");
+    let ctl = controller(&dir.0);
+    plant_synthetic_gate_slot(&ctl);
+    let artifacts = Artifacts::new(dir.0.join("artifacts"));
+    let (at, scenarios) = (Path::new("rsi/scenarios"), ctl.join("rsi/scenarios"));
+    let digest = super::super::inputs::scenarios_sha256(&scenarios).unwrap();
+
+    let key_absent = controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest).unwrap();
+    let fp_absent = pack_fingerprint(&ctl, &scenarios, CONTROLLER).unwrap();
+
+    let nm = ctl.join("web/node_modules");
+    std::fs::create_dir_all(nm.join(".pnpm")).unwrap();
+    std::fs::create_dir_all(nm.join("pkg")).unwrap();
+    std::fs::write(nm.join(".pnpm/lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    std::fs::write(nm.join("pkg/index.js"), "module.exports = 1;\n").unwrap();
+    std::os::unix::fs::symlink("pkg", nm.join("pkg-link")).unwrap();
+
+    let (key_with, published) = keyed_pack(&artifacts, &ctl, at);
+    let fp_with = pack_fingerprint(&ctl, &scenarios, CONTROLLER).unwrap();
+    assert_ne!(key_with, key_absent);
+    assert_ne!(fp_with, fp_absent);
+
+    let pack_path = artifacts.path_of(&published.digest);
+    assert_pack_entries(
+        &pack_path,
+        &[
+            (
+                "web/node_modules/.pnpm/lock.yaml",
+                "-rw-r--r--",
+                b"lockfileVersion: '9.0'\n",
+            ),
+            (
+                "web/node_modules/pkg/index.js",
+                "-rw-r--r--",
+                b"module.exports = 1;\n",
+            ),
+        ],
+    );
+    let out = Command::new("tar")
+        .args(["--numeric-owner", "-tvf"])
+        .arg(&pack_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let listing = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        listing.contains("web/node_modules/pkg-link -> pkg"),
+        "expected symlink preserved in pack, got:\n{listing}"
+    );
+
+    // Content change invalidates controller pack key.
+    std::fs::write(nm.join("pkg/index.js"), "module.exports = 2;\n").unwrap();
+    let key_mut = controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest).unwrap();
+    assert_ne!(key_mut, key_with);
+
+    // Top-level symlinked web/node_modules is refused, never followed.
+    std::fs::remove_dir_all(&nm).unwrap();
+    let outside = dir.0.join("outside-nm");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &nm).unwrap();
+    assert!(
+        controller_pack_key(&ctl, CONTROLLER, &scenarios, at, &digest)
+            .unwrap_err()
+            .contains("symbolic link")
+    );
+    assert!(
+        artifacts
+            .controller_pack(&ctl, &scenarios, at, None, &|| false)
+            .unwrap_err()
+            .contains("symbolic link")
+    );
+}

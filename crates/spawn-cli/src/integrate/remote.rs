@@ -1900,6 +1900,10 @@ impl Artifacts {
             copy_open(&mut lock, &stage.join(rel_path))?;
             members.push(PathBuf::from(rel_path));
         }
+        if let Some(nm) = controller_web_node_modules(controller)? {
+            copy(&nm, &stage.join("web/node_modules"))?;
+            members.push(PathBuf::from("web/node_modules"));
+        }
         for slot in verified.slots {
             write_staged_file(
                 &stage.join(slot.slot.relative),
@@ -2752,6 +2756,32 @@ fn controller_scripts(controller: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
+fn controller_web_node_modules(controller: &Path) -> Result<Option<PathBuf>, String> {
+    let web = controller.join("web");
+    match std::fs::symlink_metadata(&web) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a symbolic link: not followed",
+                web.display()
+            ));
+        }
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", web.display())),
+    }
+    let nm = web.join("node_modules");
+    match std::fs::symlink_metadata(&nm) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(format!("{} is a symbolic link: not followed", nm.display()))
+        }
+        Ok(m) if m.is_dir() => Ok(Some(nm)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", nm.display())),
+    }
+}
+
 pub(super) fn open_regular_within(
     root: &Path,
     components: &[&str],
@@ -2907,6 +2937,15 @@ fn encode_controller_pack_key(inputs: &ControllerKeyInputs<'_>) -> Result<String
     } else {
         key_field(&mut key, b"web-lock:absent");
     }
+    if let Some(nm) = controller_web_node_modules(inputs.controller)? {
+        key_field(&mut key, b"web-node-modules:present");
+        key_field(
+            &mut key,
+            pack_tree_digest(&nm, Path::new("web/node_modules"))?.as_bytes(),
+        );
+    } else {
+        key_field(&mut key, b"web-node-modules:absent");
+    }
     let has_verified = inputs.verified.is_some();
     for slot in GATE_SLOTS {
         let blob = inputs.verified.and_then(|v| {
@@ -3026,6 +3065,12 @@ fn pack_fingerprint(
     );
     if let Some((rel_path, _lock)) = open_web_lock(controller)? {
         metadata_fingerprint(&controller.join(rel_path), &mut hasher);
+    }
+    match controller_web_node_modules(controller)? {
+        Some(nm) => metadata_fingerprint(&nm, &mut hasher),
+        None => {
+            hasher.update(b"web-node-modules:absent");
+        }
     }
     Ok(hex(&hasher.finalize()))
 }
@@ -3574,7 +3619,7 @@ pub(super) fn judge_stored(stored: &Stored, inputs: &Value) -> Judged {
                 .as_str()
                 .filter(|v| matches!(*v, "accepted" | "rejected"))
                 .map(str::to_string);
-            route_failure(run.status.code(), failure, stated)
+            route_failure(run.status.code(), failure, stated, &line)
         }
     }
 }
@@ -3641,7 +3686,77 @@ fn judge_without_a_run(meta: &ResultMeta) -> Option<Judged> {
     })
 }
 
-fn route_failure(code: Option<i32>, failure: GateFailure, stated: Option<String>) -> Judged {
+fn is_missing_prerequisite(verdict_line: &Value, log: &str, load_sensitive: &[String]) -> bool {
+    if !load_sensitive.is_empty()
+        || verdict_line
+            .get("load_sensitive")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        return false;
+    }
+    let has_prereq = verdict_line
+        .get("prerequisite")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_prereq
+        || verdict_line
+            .get("runs")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s == "none: a prerequisite is missing")
+        || log.contains("preflight: a prerequisite is missing on this host")
+        || log.contains("cannot judge here: the sandbox does not show ")
+    {
+        return true;
+    }
+    let reason = verdict_line
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    (reason.contains("node_modules") || log.contains("node_modules"))
+        && (reason.contains("missing")
+            || reason.contains("no ")
+            || reason.contains("absent")
+            || log.contains("no node_modules")
+            || log.contains("cannot judge here"))
+}
+
+fn route_cannot_judge(
+    scenario: &str,
+    log: &str,
+    load_sensitive: &[String],
+    verdict_line: &Value,
+) -> Judged {
+    if scenario == "dependencies" {
+        Judged::fault(
+            "cannot_judge",
+            true,
+            FaultNext::Queued,
+            format!("the node cannot judge {scenario}"),
+        )
+    } else if is_missing_prerequisite(verdict_line, log, load_sensitive) {
+        Judged::fault(
+            "cannot_judge",
+            true,
+            FaultNext::Queued,
+            format!("the node cannot judge {scenario} (missing prerequisite)"),
+        )
+    } else {
+        Judged::fault(
+            "cannot_judge",
+            false,
+            FaultNext::FallbackLocal,
+            format!("the node cannot judge {scenario}"),
+        )
+    }
+}
+
+fn route_failure(
+    code: Option<i32>,
+    failure: GateFailure,
+    stated: Option<String>,
+    verdict_line: &Value,
+) -> Judged {
     let mut judged = match (&failure, code) {
         (GateFailure::NoRoom { short, .. }, _) => {
             let slot = matches!(short, Shortfall::Slot { .. });
@@ -3686,20 +3801,14 @@ fn route_failure(code: Option<i32>, failure: GateFailure, stated: Option<String>
             FaultNext::FallbackLocal,
             format!("main is red on {scenario} on the node"),
         ),
-        (GateFailure::CannotJudge { scenario, .. }, _) if scenario == "dependencies" => {
-            Judged::fault(
-                "cannot_judge",
-                true,
-                FaultNext::Queued,
-                format!("the node cannot judge {scenario}"),
-            )
-        }
-        (GateFailure::CannotJudge { scenario, .. }, _) => Judged::fault(
-            "cannot_judge",
-            false,
-            FaultNext::FallbackLocal,
-            format!("the node cannot judge {scenario}"),
-        ),
+        (
+            GateFailure::CannotJudge {
+                scenario,
+                log,
+                load_sensitive,
+            },
+            _,
+        ) => route_cannot_judge(scenario, log, load_sensitive, verdict_line),
         (_, Some(3)) => Judged::fault(
             "aborted",
             true,

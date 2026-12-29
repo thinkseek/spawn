@@ -709,6 +709,231 @@ fn controller_refuses_missing_gate_binary_when_pinned_and_rescues_from_prev() {
     let _ = remove_tree(&live);
 }
 
+const LOCK_A: &str = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n# A\n";
+const LOCK_B: &str = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n# B\n";
+const LOCK_C: &str = "lockfileVersion: '9.0'\nimporters:\n  .: {}\n# C\n";
+
+struct WebDepsFixture {
+    tmp: TestScratch,
+    bare: PathBuf,
+    live: PathBuf,
+    marker: PathBuf,
+    commits: [String; 4],
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn make_web_deps_fixture(case: &str) -> WebDepsFixture {
+    let tmp = TestScratch::new("ops", case);
+    let work = tmp.0.join("work");
+    let bare = tmp.0.join("live/missions/spawn.git");
+    let live = tmp.0.join("live");
+    let marker = tmp.0.join("installer-ran");
+    fs::create_dir_all(work.join("web")).unwrap();
+    fs::create_dir_all(work.join("scripts")).unwrap();
+    fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    fs::write(work.join("web/package.json"), r#"{"name":"web"}"#).unwrap();
+    fs::write(work.join("web/pnpm-workspace.yaml"), "packages: []\n").unwrap();
+    fs::write(work.join("web/pnpm-lock.yaml"), LOCK_A).unwrap();
+    write_exec(
+        &work.join("scripts/web-install.sh"),
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\n\
+             [ \"$2\" = \"--offline\" ] && [ \"$3\" = \"--strict=web\" ] || exit 2\n\
+             if grep -q '# C' \"$1/pnpm-lock.yaml\"; then\n\
+               echo 'ERR_PNPM_NO_OFFLINE_TARBALL: missing package' >&2\n\
+               echo \"web-install: pnpm install failed in $1\" >&2\n\
+               exit 1\n\
+             fi\n\
+             mkdir -p \"$1/node_modules/.pnpm\" \"$1/node_modules/fresh\"\n\
+             cp \"$1/pnpm-lock.yaml\" \"$1/node_modules/.pnpm/lock.yaml\"\n\
+             echo 'fresh' > \"$1/node_modules/fresh/index.js\"\n",
+            marker.display()
+        ),
+    );
+    git_in(&work, &["init", "-q", "-b", "main"]);
+    let commit = |msg: &str| {
+        git_in(&work, &["add", "-A"]);
+        git_in(&work, &["commit", "-q", "-m", msg]);
+        git_in(&work, &["rev-parse", "HEAD"])
+    };
+    let c1 = commit("c1");
+    fs::write(work.join("README.md"), "c2\n").unwrap();
+    let c2 = commit("c2");
+    fs::write(work.join("web/pnpm-lock.yaml"), LOCK_B).unwrap();
+    let c3 = commit("c3");
+    fs::write(work.join("web/pnpm-lock.yaml"), LOCK_C).unwrap();
+    let c4 = commit("c4");
+    git_in(
+        &tmp.0,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    WebDepsFixture {
+        tmp,
+        bare,
+        live,
+        marker,
+        commits: [c1, c2, c3, c4],
+    }
+}
+
+#[test]
+fn controller_web_node_modules_lock_inheritance_install_and_fail_closed() {
+    let f = make_web_deps_fixture("controller_web_deps");
+    let [c1, c2, c3, c4] = &f.commits;
+    let seed_nm = f.tmp.0.join("seed-nm");
+    fs::create_dir_all(seed_nm.join(".pnpm")).unwrap();
+    fs::create_dir_all(seed_nm.join("seeded")).unwrap();
+    fs::write(seed_nm.join(".pnpm/lock.yaml"), LOCK_A).unwrap();
+    fs::write(seed_nm.join("seeded/index.js"), "seed").unwrap();
+    let g1 = super::controller::update_with(
+        &f.live,
+        "spawn",
+        &f.bare,
+        c1,
+        Some(seed_nm.clone()),
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    assert!(g1.join("web/node_modules/seeded/index.js").is_file());
+    assert!(!f.marker.exists());
+
+    // Matching lock inherits without running installer; mismatched explicit nm is rejected.
+    let g2 = update_controller(&f.live, "spawn", &f.bare, c2).unwrap();
+    assert!(g2.join("web/node_modules/seeded/index.js").is_file());
+    assert!(!f.marker.exists());
+    assert!(verify_controller(&f.live, "spawn").unwrap().contains(c2));
+    let mismatch = super::controller::update_with(
+        &f.live,
+        "spawn",
+        &f.bare,
+        c3,
+        Some(seed_nm),
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(mismatch.contains("web/node_modules") && mismatch.contains("web/pnpm-lock.yaml"));
+
+    // Changed lock installs offline via hardened scripts/web-install.sh.
+    let g3 = update_controller(&f.live, "spawn", &f.bare, c3).unwrap();
+    assert!(!g3.join("web/node_modules/seeded").exists());
+    assert!(g3.join("web/node_modules/fresh/index.js").is_file());
+    assert_eq!(
+        fs::read_to_string(g3.join("web/node_modules/.pnpm/lock.yaml")).unwrap(),
+        LOCK_B
+    );
+    assert!(
+        fs::read_to_string(&f.marker)
+            .unwrap()
+            .contains("/web --offline --strict=web")
+    );
+
+    // Failed install refuses to publish, leaves active symlink on c3, and cleans temp dirs.
+    let err = update_controller(&f.live, "spawn", &f.bare, c4).unwrap_err();
+    assert!(err.contains("web/node_modules") && err.contains("ERR_PNPM_NO_OFFLINE_TARBALL"));
+    assert!(verify_controller(&f.live, "spawn").unwrap().contains(c3));
+    assert!(!f.live.join(format!("controllers/spawn-{c4}")).exists());
+    assert!(
+        fs::read_dir(f.live.join("controllers"))
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp."))
+    );
+    let _ = remove_tree(&f.live);
+}
+
+#[test]
+fn controller_web_node_modules_stale_prev_and_symlink_recovery() {
+    let f = make_web_deps_fixture("controller_web_recovery");
+    let c3 = &f.commits[2];
+    git_in(&f.bare, &["update-ref", "refs/heads/main", c3]);
+
+    // Module-less existing spawn-<c3> directory is never reused; fresh suffixed generation is built.
+    let stale = f.live.join(format!("controllers/spawn-{c3}"));
+    fs::create_dir_all(stale.join("web")).unwrap();
+    fs::write(stale.join(".controller"), format!("{c3}\n")).unwrap();
+    fs::write(stale.join("web/pnpm-lock.yaml"), LOCK_B).unwrap();
+    fs::set_permissions(stale.join("web"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o555)).unwrap();
+    let healed = update_controller(&f.live, "spawn", &f.bare, c3).unwrap();
+    assert_ne!(healed, stale);
+    assert!(healed.join("web/node_modules/fresh/index.js").is_file());
+    assert!(is_gen(
+        "spawn",
+        healed.file_name().unwrap().to_str().unwrap()
+    ));
+
+    // Current module-less + prev matching lock rescues from prev without running installer.
+    let _ = fs::remove_file(&f.marker);
+    let empty_cur = f.live.join("controllers/spawn-empty");
+    fs::create_dir_all(empty_cur.join("web")).unwrap();
+    fs::write(empty_cur.join(".controller"), format!("{c3}\n")).unwrap();
+    let _ = fs::remove_file(f.live.join("controllers/spawn.prev"));
+    let _ = fs::remove_file(f.live.join("controllers/spawn"));
+    symlink(
+        healed.file_name().unwrap(),
+        f.live.join("controllers/spawn.prev"),
+    )
+    .unwrap();
+    symlink("spawn-empty", f.live.join("controllers/spawn")).unwrap();
+    sync_spawn(&f.live).unwrap();
+    assert!(!f.marker.exists());
+    assert!(
+        f.live
+            .join("controllers/spawn/web/node_modules/fresh/index.js")
+            .is_file()
+    );
+
+    // Symlinked web/node_modules on current fails verify and is not trusted by sync_spawn.
+    let _ = fs::remove_file(&f.marker);
+    let _ = remove_tree(&f.live.join("controllers"));
+    let fake_nm = f.tmp.0.join("fake-nm");
+    fs::create_dir_all(fake_nm.join(".pnpm")).unwrap();
+    fs::write(fake_nm.join(".pnpm/lock.yaml"), LOCK_B).unwrap();
+    let sym_cur = f.live.join("controllers/spawn-sym");
+    fs::create_dir_all(sym_cur.join("web")).unwrap();
+    fs::write(sym_cur.join("web/pnpm-lock.yaml"), LOCK_B).unwrap();
+    symlink(&fake_nm, sym_cur.join("web/node_modules")).unwrap();
+    fs::write(sym_cur.join(".controller"), format!("{c3}\n")).unwrap();
+    symlink("spawn-sym", f.live.join("controllers/spawn")).unwrap();
+    assert!(
+        verify_controller(&f.live, "spawn")
+            .unwrap_err()
+            .contains("web/node_modules")
+    );
+    sync_spawn(&f.live).unwrap();
+    assert!(f.marker.exists());
+    assert!(
+        !fs::symlink_metadata(f.live.join("controllers/spawn/web/node_modules"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let _ = remove_tree(&f.live);
+}
+
 fn write_arch_fixture(server_dir: &Path, build_dir: impl FnOnce(&Path)) {
     fs::create_dir_all(server_dir).unwrap();
     if std::env::consts::ARCH == "aarch64" {
