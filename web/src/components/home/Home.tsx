@@ -72,7 +72,7 @@ import {
 } from "../ui";
 
 const TILE = cx(
-  "block rounded-control border border-surface-border/70 bg-inset px-3 py-2 text-left transition-colors hover:bg-surface-hover",
+  "block rounded-control bg-inset/65 px-3 py-2 text-left transition-colors hover:bg-surface-hover",
   FOCUS_RING_INSET,
 );
 const PILL = "inline-flex max-w-full items-center truncate rounded-chip px-2 py-0.5 text-micro font-medium";
@@ -623,7 +623,7 @@ export function SystemStatusHero(p: {
             <>
               {t(`共 ${agents.total} · 空闲 ${agents.idle}`, `${agents.total} total · ${agents.idle} idle`)}
               {agents.waiting_human > 0 && (
-                <span className="ml-1 font-medium text-warning">
+                <span className={cx("ml-1", bannerShown ? "text-muted-foreground" : "font-medium text-warning")}>
                   · {t(`等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`)}
                 </span>
               )}
@@ -960,10 +960,11 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
 
 export const SupervisorCard = memo(function SupervisorCard(p: {
   supervisor: SupervisorSummary;
+  bannerShown?: boolean;
   onOpenAgent: (session: string) => void;
   onOpenMaster?: () => void;
 }) {
-  const { supervisor, onOpenAgent, onOpenMaster } = p;
+  const { supervisor, bannerShown = false, onOpenAgent, onOpenMaster } = p;
   const { locale, t } = useLocale();
   const now = useNow(60_000);
   const [all, setAll] = useState(false);
@@ -999,7 +1000,7 @@ export const SupervisorCard = memo(function SupervisorCard(p: {
       }
     >
       <div data-testid="supervisor-card" data-state={state.kind} className="flex min-w-0 flex-wrap items-center gap-2">
-        <Badge tone={badge.tone} live={state.kind === "active"}>{badge.label}</Badge>
+        <Badge tone={bannerShown && state.kind === "needs_human" ? "neutral" : badge.tone} live={state.kind === "active"}>{badge.label}</Badge>
         {state.kind !== "not_started" && (
           <span className="tnum min-w-0 truncate text-micro text-faint-foreground" title={state.session_id}>
             {state.host} · {state.session_id === "session_supervisor" ? t("主控会话", "Master session") : state.session_id}
@@ -1013,9 +1014,11 @@ export const SupervisorCard = memo(function SupervisorCard(p: {
           "mt-2 break-words text-caption",
           state.kind === "unreachable" || (state.kind === "not_started" && state.reason.kind !== "not_configured")
             ? "text-destructive"
-            : state.kind === "needs_human"
+            : state.kind === "needs_human" && !bannerShown
               ? "text-warning"
-              : "text-foreground",
+              : state.kind === "needs_human"
+                ? "text-muted-foreground"
+                : "text-foreground",
         )}
       >
         {supervisorLine(state, locale, now)}

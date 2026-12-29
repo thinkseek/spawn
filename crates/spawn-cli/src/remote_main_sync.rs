@@ -337,7 +337,19 @@ fn merge_diverged(
     let work = EphemeralMerge::create(root, mirror)?;
     let work_dir = work.path();
     git_in(work_dir, &["checkout", "--detach", tip])?;
-    let merged = run_git(work_dir, &["merge", "--no-ff", "--no-commit", main]);
+    let merged = run_git(
+        work_dir,
+        &[
+            "-c",
+            &format!("user.name={MERGE_NAME}"),
+            "-c",
+            &format!("user.email={MERGE_EMAIL}"),
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            main,
+        ],
+    );
     let (merge_commit, sync) = finish_diverged_merge(work_dir, agent, tip, main, merged)?;
 
     let mirror_path = mirror.to_string_lossy().to_string();

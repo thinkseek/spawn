@@ -231,7 +231,7 @@ function ChannelGrid(p: {
           {t("当前分组暂无渠道记录。", "No channels in this category yet.")}
         </p>
       ) : (
-        <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-2.5 px-3 py-3 sm:grid-cols-2 sm:px-4 sm:py-3.5 lg:grid-cols-3">
           {p.channels.map((ch) => {
             const pct = ch.weekly_pct ?? ch.five_hour_pct;
             const low = pct !== null && pct <= 15;
@@ -251,7 +251,7 @@ function ChannelGrid(p: {
               <div
                 key={ch.id}
                 data-channel-card={ch.id}
-                className="flex min-w-0 flex-col gap-2 rounded-control border border-surface-border bg-surface p-3"
+                className="flex min-w-0 flex-col gap-2 rounded-control bg-inset/55 p-3"
               >
                 <div className="flex min-w-0 items-baseline justify-between gap-2 text-caption">
                   <span className="truncate font-mono font-medium text-foreground" title={ch.label}>
@@ -388,34 +388,34 @@ export function SubscriptionsView() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid="subscriptions-top-strip">
+                <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4" data-testid="subscriptions-top-strip">
                   {(qs
                     ? ([
                         [
-                          t("主力周余量均值", "Active weekly avg"),
+                          t("主力周余量", "Active weekly avg"),
                           formatQuotaPct(qs.active_weekly_pct),
                           t(
-                            `全部订阅均值 ${formatQuotaPct(qs.all_weekly_pct)}`,
-                            `All subscriptions ${formatQuotaPct(qs.all_weekly_pct)}`,
+                            `全部订阅 ${formatQuotaPct(qs.all_weekly_pct)} · 7d 窗口`,
+                            `All pools ${formatQuotaPct(qs.all_weekly_pct)} · 7d window`,
                           ),
                         ],
                         [
-                          t("最紧订阅瓶颈", "Tightest bottleneck"),
+                          t("最紧瓶颈", "Tightest bottleneck"),
                           qs.bottleneck ? `${qs.bottleneck.remaining_pct}%` : "—",
                           qs.bottleneck
                             ? `${qs.bottleneck.label}${qs.bottleneck.reset_at_ms !== null ? ` · ${t("重置 ", "resets ")}${relativeTime(qs.bottleneck.reset_at_ms, locale)}` : ""}`
                             : t("无活跃百分比受限池", "No active percentage bottleneck"),
                         ],
                         [
-                          t("核心模型余量", "Frontier core avg"),
+                          t("前沿主渠道", "Frontier core avg"),
                           formatQuotaPct(qs.frontier_active_weekly_pct),
                           t(
-                            `${frontier.length} 个去重渠道（含备用均值 ${formatQuotaPct(qs.frontier_all_weekly_pct)}）`,
-                            `${frontier.length} deduplicated channels (all ${formatQuotaPct(qs.frontier_all_weekly_pct)})`,
+                            `${frontier.length} 个主账号 · 含备用 ${formatQuotaPct(qs.frontier_all_weekly_pct)}`,
+                            `${frontier.length} primary · all ${formatQuotaPct(qs.frontier_all_weekly_pct)}`,
                           ),
                         ],
                         [
-                          t("其他 / 按量与备用", "Other / standby & PAYG"),
+                          t("备用与按量", "Standby & PAYG"),
                           `${other.length}`,
                           t(
                             `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 非按量活跃 ${qs.other_active_non_pct_count}`,
@@ -452,14 +452,14 @@ export function SubscriptionsView() {
                   <>
                     <ChannelGrid
                       testId="subscriptions-frontier-grid"
-                      title={t("核心前沿订阅（Claude · Codex · Google AGY）", "Frontier core subscriptions (Claude · Codex · Google AGY)")}
-                      subtitle={t(`${frontier.length} 个去重账号`, `${frontier.length} deduplicated`)}
+                      title={t("核心前沿订阅", "Frontier core")}
+                      subtitle={t(`Claude · Codex · AGY · ${frontier.length} 账号`, `Claude · Codex · AGY · ${frontier.length}`)}
                       channels={frontier}
                     />
                     <ChannelGrid
                       testId="subscriptions-other-grid"
-                      title={t("其他渠道（备用池 · 内部免费 · 按量 API · 已停用）", "Other channels (standby · internal free · PAYG API · deprecated)")}
-                      subtitle={t(`${other.length} 个渠道`, `${other.length} channels`)}
+                      title={t("其他渠道", "Other channels")}
+                      subtitle={t(`备用 · 按量 · ${other.length} 个`, `Standby · PAYG · ${other.length}`)}
                       channels={other}
                     />
                   </>
@@ -524,7 +524,7 @@ export function SubscriptionsView() {
                                   </span>
                                 </div>
                                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset">
-                                  <div className="h-full rounded-full bg-info" style={{ width: `${pct}%` }} />
+                                  <div className="h-full rounded-full bg-accent" style={{ width: `${pct}%` }} />
                                 </div>
                               </li>
                             );
@@ -542,7 +542,7 @@ export function SubscriptionsView() {
                   <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-3 text-caption font-medium text-foreground select-none hover:bg-surface-hover pointer-coarse:min-h-11">
                     <span className="flex items-center gap-2">
                       <ChevronDown size={14} className="text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
-                      {t("运维明细（Keep 拓扑 · 原始节点探针 · 额度池 · 预算账本 · 预设）", "Operational diagnostics (Keep topology · raw node probes · pools · budgets · presets)")}
+                      {t("运维明细", "Operational diagnostics")}
                     </span>
                     <span className="tnum text-micro text-muted-foreground">
                       {t(

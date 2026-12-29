@@ -533,7 +533,7 @@ function ScopeCard(p: {
       />
       <TrustHero trust={scope.trust} minN={minN} />
       <div data-sc-kpi-grid className="space-y-3 p-3 sm:space-y-4 sm:p-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 [&>*]:min-w-0">
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3 [&>*]:min-w-0">
           {PRIMARY_DIMENSIONS.map((key) => (
             <PrimaryDimensionTile
               key={key}
@@ -544,8 +544,8 @@ function ScopeCard(p: {
             />
           ))}
         </div>
-        <div className="min-w-0 rounded-card border border-surface-border bg-page-canvas/40">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-surface-border bg-inset/40 px-3.5 py-2 text-micro">
+        <div className="min-w-0 border-t border-surface-border pt-3">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-micro">
             <span className="font-medium text-foreground">
               {t("时效与稳定性细项", "Latency & reliability ledger")}
             </span>
@@ -779,8 +779,8 @@ function PrimaryDimensionTile(p: {
     <section
       aria-label={label}
       className={cx(
-        "flex min-w-0 flex-col gap-2 rounded-card border p-3.5 shadow-hairline sm:p-4",
-        isBad ? "border-destructive/35 bg-fail-tint/25" : "border-surface-border bg-surface",
+        "flex min-w-0 flex-col gap-2 rounded-control p-3 sm:p-3.5",
+        isBad ? "border border-destructive/35 bg-fail-tint/25" : "bg-inset/55",
       )}
     >
       <div className="flex min-w-0 items-center gap-1.5">
