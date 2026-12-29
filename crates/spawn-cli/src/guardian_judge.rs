@@ -221,7 +221,7 @@ impl GuardianJudge {
             last_error: s.last_error.clone(),
             ambiguity: Some(ambiguity),
             task: Some(format!(
-                "Node guardian on {node}: stand by; BLOCKED if API/quota error, CLI update/onboarding, or approval dialog"
+                "Node guardian on {node}: stand by; advisory closing notes or optional suggestions above an idle ready prompt are WAITING, only BLOCKED on API/quota/auth error, interactive CLI modal, or live permission dialog"
             )),
             screen_tail: Some(s.screen_tail),
             perpetual: true,

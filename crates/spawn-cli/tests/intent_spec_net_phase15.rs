@@ -1375,13 +1375,16 @@ assert.equal(nav.hashFor({ view: "settings", detail: "policies" }, "#/settings/p
 assert.equal(nav.hashFor({ view: "settings", detail: null }), "#/settings");
 
 const terminals = [
-  { address: "n1/t1", origin: { kind: "spawn_managed", owner_session: "s1", terminal_name: "t1", workspace: null } },
-  { address: "x1/t2", origin: { kind: "external" } },
+  { address: "n1/t1", origin: { kind: "spawn_managed", owner_session: "s1", terminal_name: "t1", workspace: null }, labels: {} },
+  { address: "x1/t2", origin: { kind: "external" }, labels: {} },
+  { address: "x1/t3", origin: { kind: "external" }, labels: { "spawn.source": "t3_code" } },
+  { address: "x1/t4", origin: { kind: "external" }, agent: "claude", labels: {} },
+  { address: "x1/t5", origin: { kind: "external" }, labels: { "spawn.source": "pa_wal" } },
 ];
 const viewer = { kind: "viewer", expiresAtMs: 1 };
 const operator = { kind: "operator" };
-assert.deepEqual(snapshot.visibleAgentsForRole(terminals, viewer).map((t) => t.address), ["n1/t1"]);
-assert.deepEqual(snapshot.visibleAgentsForRole(terminals, operator).map((t) => t.address), ["n1/t1", "x1/t2"]);
+assert.deepEqual(snapshot.visibleAgentsForRole(terminals, viewer).map((t) => t.address), ["n1/t1", "x1/t3", "x1/t4", "x1/t5"]);
+assert.deepEqual(snapshot.visibleAgentsForRole(terminals, operator).map((t) => t.address), ["n1/t1", "x1/t2", "x1/t3", "x1/t4", "x1/t5"]);
 "##;
 #[rustfmt::skip]
 fn assert_web_shell_navigation_source(root: &Path) {
@@ -1456,7 +1459,10 @@ fn assert_web_shell_agents_source(root: &Path) {
     assert_contains_all(
         &read_normalized(root, rel),
         rel,
-        &[r#"export const visibleAgentsForRole = ( agents: readonly DiscoveredTerminal[], role: SessionRole, ): DiscoveredTerminal[] => role.kind === "viewer" ? agents.filter((a) => a.origin.kind === "spawn_managed") : [...agents];"#],
+        &[
+            r#"export const isViewerVisibleAgent = ( a: Pick<DiscoveredTerminal, "origin" | "agent" | "labels">, ): boolean => a.origin.kind === "spawn_managed" || a.labels?.["spawn.source"] === "t3_code" || a.labels?.["spawn.source"] === "pa_wal" || Boolean(a.agent?.trim());"#,
+            r#"export const visibleAgentsForRole = ( agents: readonly DiscoveredTerminal[], role: SessionRole, ): DiscoveredTerminal[] => role.kind === "viewer" ? agents.filter(isViewerVisibleAgent) : [...agents];"#,
+        ],
     );
     let rel = "web/src/token.ts";
     assert_contains_all(
@@ -1637,8 +1643,13 @@ assert.equal(nav.routeFromHash("#/chat/sessions").view, "sessions");
 assert.equal(nav.routeFromHash("#/settings/policies").detail, "policies");
 assert.ok(nav.hashFor({ view: "agents", detail: "n1/t2" }).startsWith("#/agents?terminal="));
 assert.ok(!nav.hashFor({ view: "agents", detail: "n1/t2" }).startsWith("#/agents/n1"));
-const terms = [{ address: "n1/t1", origin: { kind: "spawn_managed" } }, { address: "x1/t2", origin: { kind: "external" } }];
-assert.deepEqual(snapshot.visibleAgentsForRole(terms, { kind: "viewer", expiresAtMs: 1 }).map((t) => t.address), ["n1/t1"]);
+const terms = [
+  { address: "n1/t1", origin: { kind: "spawn_managed" }, labels: {} },
+  { address: "x1/t2", origin: { kind: "external" }, labels: {} },
+  { address: "x1/t3", origin: { kind: "external" }, labels: { "spawn.source": "t3_code" } },
+  { address: "x1/t4", origin: { kind: "external" }, agent: "codex", labels: {} },
+];
+assert.deepEqual(snapshot.visibleAgentsForRole(terms, { kind: "viewer", expiresAtMs: 1 }).map((t) => t.address), ["n1/t1", "x1/t3", "x1/t4"]);
 "##;
 #[test]
 fn web_agents_two_screen_and_settings_refusal_contract() {

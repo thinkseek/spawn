@@ -2962,6 +2962,36 @@ pub(in crate::serve) fn agent_visibility(access: &AuthPrincipal) -> DiscoverySco
     }
 }
 
+pub(in crate::serve) fn is_viewer_visible_agent(
+    origin: &spawn_core::tui::TerminalOrigin,
+    agent: Option<&str>,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    matches!(origin, spawn_core::tui::TerminalOrigin::SpawnManaged { .. })
+        || labels
+            .get("spawn.source")
+            .is_some_and(|s| s == "t3_code" || s == "pa_wal")
+        || agent.is_some_and(|a| !a.trim().is_empty())
+}
+
+pub(in crate::serve) fn is_viewer_visible_raw_snapshot(
+    raw: &spawn_node_proto::terminal_bridge::RemoteRawSnapshot,
+) -> bool {
+    matches!(
+        raw.origin,
+        spawn_core::tui::TerminalOrigin::SpawnManaged { .. }
+    ) || matches!(raw.how.as_deref(), Some("t3_code" | "pa_wal"))
+        || raw.t3_json.is_some()
+        || raw.agent.as_deref().is_some_and(|a| !a.trim().is_empty())
+}
+
+pub(in crate::serve) fn viewer_forbidden_external(verb: &str, address: &str) -> (u16, String) {
+    (
+        403,
+        format!("forbidden: read-only viewer cannot {verb} external terminal {address}"),
+    )
+}
+
 pub(super) fn parse_agents_all_query(query: &str) -> Result<bool, String> {
     match query_param(query, "all") {
         None => Ok(false),
@@ -3161,13 +3191,17 @@ pub(in crate::serve) fn agent_list_answer_with_bridge(
     agent_leases: Option<&agent_lease::AgentLeaseStore>,
 ) -> Result<answers::Answer, (u16, String)> {
     let include_exited = parse_agents_all_query(query).map_err(|e| (400, e))?;
-    let visibility = agent_visibility(access);
     let local_res = SocketScope::resolve(agent_socket, discovery_env)
-        .and_then(|scope| HerdrGlobalClient::discover_in_scope(&scope, include_exited, visibility))
+        .and_then(|scope| {
+            HerdrGlobalClient::discover_in_scope(&scope, include_exited, DiscoveryScope::All)
+        })
         .map_err(agent_error_tuple);
-    let terminals = match gateway_bridge {
+    let mut terminals = match gateway_bridge {
         None => local_res?,
-        Some(bridge) => match (local_res, bridge.list_terminals(include_exited, visibility)) {
+        Some(bridge) => match (
+            local_res,
+            bridge.list_terminals(include_exited, DiscoveryScope::All),
+        ) {
             (Ok(mut local), Ok(remote)) => {
                 if !remote.is_empty() {
                     let mut seen: std::collections::HashSet<String> =
@@ -3188,6 +3222,9 @@ pub(in crate::serve) fn agent_list_answer_with_bridge(
             (Err(local_err), Err(_)) => return Err(local_err),
         },
     };
+    if !access.can_mutate() {
+        terminals.retain(|t| is_viewer_visible_agent(&t.origin, t.agent.as_deref(), &t.labels));
+    }
     let mut payload = agent_list_payload(&terminals);
     if let Some(leases) = agent_leases {
         leases.attach_to_agent_list(&mut payload["agents"], access);
@@ -3238,7 +3275,7 @@ pub(in crate::serve) fn agent_snapshot_answer_with_bridge(
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
     gateway_bridge: Option<&attach::GatewayBridgeClient>,
 ) -> Result<answers::Answer, (u16, String)> {
-    let visibility = agent_visibility(access);
+    let can_mutate = access.can_mutate();
     let target = agent_queue::QueueHerdrTarget {
         address,
         agent_socket,
@@ -3249,8 +3286,26 @@ pub(in crate::serve) fn agent_snapshot_answer_with_bridge(
         "/api/agents/*/snapshot",
         "agent snapshot",
         target,
-        |c| c.snapshot_scoped(address.as_str(), visibility),
-        |bridge, node, local| bridge.snapshot(node, local, visibility),
+        |c| {
+            let snap = c.snapshot_scoped(address.as_str(), DiscoveryScope::All)?;
+            if !can_mutate {
+                let (origin, labels) = c.terminal_labels(address.as_str())?;
+                if !is_viewer_visible_agent(&origin, snap.agent(), &labels) {
+                    return Err(GlobalHerdrError::new(
+                        spawn_host::herdr_global::GlobalErrorKind::ForbiddenExternal,
+                        viewer_forbidden_external("snapshot", address.as_str()).1,
+                    ));
+                }
+            }
+            Ok(snap)
+        },
+        |bridge, node, local| {
+            let raw = bridge.fetch_raw_snapshot(node, local, DiscoveryScope::All)?;
+            if !can_mutate && !is_viewer_visible_raw_snapshot(&raw) {
+                return Err(viewer_forbidden_external("snapshot", address.as_str()));
+            }
+            Ok(attach::GatewayBridgeClient::raw_snapshot_to_tui(node, raw))
+        },
     )
 }
 
@@ -3278,7 +3333,7 @@ pub(in crate::serve) fn agent_events_answer_with_bridge(
 ) -> Result<answers::Answer, (u16, String)> {
     let limit = parse_agent_events_limit_query(query).map_err(|e| (400, e))?;
     let after_key = parse_agent_after_key_query(query).map_err(|e| (400, e))?;
-    let visibility = agent_visibility(access);
+    let can_mutate = access.can_mutate();
     let target = agent_queue::QueueHerdrTarget {
         address,
         agent_socket,
@@ -3289,9 +3344,33 @@ pub(in crate::serve) fn agent_events_answer_with_bridge(
         "/api/agents/*/events",
         "agent events",
         target,
-        |c| c.events_scoped_since(address.as_str(), visibility, limit, after_key.as_deref()),
+        |c| {
+            let report = c.events_scoped_since(
+                address.as_str(),
+                DiscoveryScope::All,
+                limit,
+                after_key.as_deref(),
+            )?;
+            if !can_mutate {
+                let (origin, labels) = c.terminal_labels(address.as_str())?;
+                if !is_viewer_visible_agent(&origin, report.engine.as_deref(), &labels) {
+                    return Err(GlobalHerdrError::new(
+                        spawn_host::herdr_global::GlobalErrorKind::ForbiddenExternal,
+                        viewer_forbidden_external("inspect", address.as_str()).1,
+                    ));
+                }
+            }
+            Ok(report)
+        },
         |bridge, node, local| {
-            let exec_id = bridge.remote_job_execution_id(address.as_str(), local, visibility);
+            if !can_mutate {
+                let raw = bridge.fetch_raw_snapshot(node, local, DiscoveryScope::All)?;
+                if !is_viewer_visible_raw_snapshot(&raw) {
+                    return Err(viewer_forbidden_external("inspect", address.as_str()));
+                }
+            }
+            let exec_id =
+                bridge.remote_job_execution_id(address.as_str(), local, DiscoveryScope::All);
             let persisted = open_store()
                 .ok()
                 .and_then(|store| {
@@ -3307,7 +3386,7 @@ pub(in crate::serve) fn agent_events_answer_with_bridge(
                 .events_with_observed(
                     node,
                     local,
-                    visibility,
+                    DiscoveryScope::All,
                     limit,
                     after_key.as_deref(),
                     &persisted,

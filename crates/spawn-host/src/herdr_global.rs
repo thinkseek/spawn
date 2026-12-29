@@ -430,6 +430,16 @@ impl HerdrGlobalClient {
         Ok((info, labels, origin))
     }
 
+    /// Reads ownership and labels for `address` without viewer filtering.
+    pub fn terminal_labels(
+        &self,
+        address: &str,
+    ) -> Result<(TerminalOrigin, BTreeMap<String, String>), GlobalHerdrError> {
+        let (_, labels, origin) =
+            self.get_terminal_scoped(address, DiscoveryScope::All, "inspect")?;
+        Ok((origin, labels))
+    }
+
     /// Lightweight existence + visibility gate for the WebSocket observe path.
     pub fn check_observe_allowed(
         &self,

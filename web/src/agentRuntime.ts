@@ -45,6 +45,7 @@ export {
   snapshotFromState,
   terminalFetchFailure,
   visibleAgentsForRole,
+  mergeLiveAgentsIntoSummary,
   withStaleGuard,
   PLAIN_TEXT_GUARDED_MSG,
   type ActionCapabilities,
