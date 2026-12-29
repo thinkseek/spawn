@@ -5287,7 +5287,8 @@
         "web/test/e2eGeometry.test.ts",
         "web/e2e/memory.mjs",
         "web/e2e/memorySoak.mjs",
-        "web/test/e2eMemory.test.ts"
+        "web/test/e2eMemory.test.ts",
+        "web/test/uiEval.test.ts"
       ],
       "relations": [
         {
@@ -5379,6 +5380,7 @@
           "web/test/e2eGeometry.test.ts",
           "web/e2e/journeys.mjs",
           "web/test/e2eMemory.test.ts",
+          "web/test/uiEval.test.ts",
           "web/e2e/memorySoak.mjs",
           "scripts/verify-live-ui.mjs"
         ],
