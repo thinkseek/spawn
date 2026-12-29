@@ -6,17 +6,81 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   buildT3TimelineEntries, deriveT3StatusState,
-  type T3ApprovalOption, type T3MessageKind, type T3PendingRequest, type T3Plan,
-  type T3ProjectionMessage, type T3ThreadProjection, type T3TurnDiff,
-  type T3UserInputQuestion, type T3WorkItem,
+  type T3MessageKind, type T3PendingRequest, type T3Plan,
+  type T3ProjectionMessage, type T3RespondAnswerValue, type T3ThreadProjection,
+  type T3TurnDiff, type T3UserInputQuestion, type T3WorkItem,
 } from "../../agent-runtime/validators.ts";
 import { formatDuration, relativeTime } from "../../format.ts";
 import { tr, type Locale } from "../../i18n.ts";
 import { Markdown } from "../missions/Markdown.tsx";
 import { CopyTextButton, FOCUS_RING, JumpToLatestButton, ProgressBar, cx } from "../ui";
 import { Badge } from "../ui/badge";
+import { agentPhasePill } from "./agentConsoleHelpers";
 
-type RespondFn = (payload: { request_id: string; decision?: string; feedback?: string; answers?: Record<string, string> }) => Promise<string | null>;
+type RespondFn = (payload: {
+  request_id: string;
+  decision?: string;
+  feedback?: string;
+  answers?: Record<string, T3RespondAnswerValue>;
+}) => Promise<string | null>;
+
+export interface QuestionAnswerDraft {
+  selected: string[];
+  customText: string;
+}
+
+const EMPTY_QUESTION_DRAFT: QuestionAnswerDraft = { selected: [], customText: "" };
+
+export function toggleQuestionOption(
+  draft: QuestionAnswerDraft,
+  optionValue: string,
+  multi: boolean,
+): QuestionAnswerDraft {
+  if (multi) {
+    const exists = draft.selected.includes(optionValue);
+    return {
+      selected: exists
+        ? draft.selected.filter((x) => x !== optionValue)
+        : [...draft.selected, optionValue],
+      customText: draft.customText,
+    };
+  }
+  const exists = draft.selected.includes(optionValue);
+  return { selected: exists ? [] : [optionValue], customText: "" };
+}
+
+export function updateQuestionCustomText(
+  draft: QuestionAnswerDraft,
+  nextText: string,
+  multi: boolean,
+): QuestionAnswerDraft {
+  return multi
+    ? { selected: draft.selected, customText: nextText }
+    : { selected: [], customText: nextText };
+}
+
+export function serializeQuestionAnswers(
+  questions: readonly T3UserInputQuestion[],
+  drafts: Readonly<Record<string, QuestionAnswerDraft>>,
+  supportsMultiSelectAnswers: boolean,
+): Record<string, T3RespondAnswerValue> {
+  const out: Record<string, T3RespondAnswerValue> = {};
+  for (const q of questions) {
+    const draft = drafts[q.id];
+    if (!draft) continue;
+    if (q.multi_select) {
+      const trimmedCustom = draft.customText.trim();
+      const items = trimmedCustom ? [...draft.selected, trimmedCustom] : [...draft.selected];
+      if (items.length === 0) continue;
+      out[q.id] = supportsMultiSelectAnswers ? items : items.join("\n");
+    } else {
+      const value = draft.customText.trim() || draft.selected[0] || "";
+      if (!value) continue;
+      out[q.id] = value;
+    }
+  }
+  return out;
+}
 
 const WORK_ICONS: Record<string, typeof Terminal> = {
   command_execution: Terminal, file_change: FileDiff, file_search: Search,
@@ -24,11 +88,6 @@ const WORK_ICONS: Record<string, typeof Terminal> = {
 };
 const workIcon = (type: string) => WORK_ICONS[type] ?? Wrench;
 const workSummary = (item: T3WorkItem) => item.title || item.command || item.file_path || item.tool_name || item.type;
-const defaultApprovals = (locale: Locale): T3ApprovalOption[] => [
-  { decision: "accept", label: tr(locale, "允许一次", "Allow once") },
-  { decision: "acceptForSession", label: tr(locale, "本会话允许", "Allow for session") },
-  { decision: "decline", label: tr(locale, "拒绝", "Decline") },
-];
 const parseIsoMs = (iso?: string): number | null => {
   const ms = iso ? Date.parse(iso) : NaN;
   return Number.isFinite(ms) ? ms : null;
@@ -48,8 +107,12 @@ const T3_MODE_LABELS: Record<string, [string, string]> = {
 const T3_STATUS_LABELS: Record<string, [string, string]> = {
   running: ["运行中", "Working"], working: ["运行中", "Working"], starting: ["运行中", "Working"],
   preparing: ["运行中", "Working"], queued: ["运行中", "Working"], in_progress: ["运行中", "Working"],
-  waiting: ["等待确认", "Needs input"], waiting_input: ["等待确认", "Needs input"], blocked: ["等待确认", "Needs input"],
-  failed: ["执行失败", "Failed"], error: ["执行失败", "Failed"], idle: ["待命", "Idle"], completed: ["待命", "Idle"],
+  waiting: ["等待确认", "Needs input"], waiting_input: ["等待输入", "Needs input"],
+  waiting_approval: ["等待审批", "Needs approval"], rate_limited: ["已限流", "Rate limited"],
+  blocked: ["等待确认", "Needs input"],
+  failed: ["执行失败", "Failed"], error: ["执行异常", "Error"],
+  idle: ["待命", "Idle"], completed: ["待命", "Idle"],
+  unknown: ["未知", "Unknown"],
 };
 const PLAN_STATUS_LABELS: Record<string, [string, string]> = {
   draft: ["草稿", "Draft"], active: ["进行中", "Active"], completed: ["已完成", "Completed"], superseded: ["已替代", "Superseded"],
@@ -441,7 +504,8 @@ export function T3TimelineView({ projection, locale, optimisticMessage, showMeta
         ? tr(locale, `等待 ${t3State.backgroundTasks} 个后台任务`, `Waiting on ${t3State.backgroundTasks} background task(s)`)
         : tr(locale, "正在思考…", "Working…"));
   const modeChips = [localizeT3Mode(projection.interaction_mode, locale), localizeT3Mode(projection.runtime_mode, locale)].filter(Boolean) as string[];
-  const statusLabel = localizeT3Status(projection.status, locale);
+  const phasePill = projection.agent_phase ? agentPhasePill(projection.agent_phase, locale) : null;
+  const statusLabel = phasePill ? phasePill.label : localizeT3Status(projection.status, locale);
   const hasMeta = showMetaBar && Boolean(projection.model || projection.branch || modeChips.length > 0 || statusLabel);
 
   return (
@@ -458,7 +522,13 @@ export function T3TimelineView({ projection, locale, optimisticMessage, showMeta
               {projection.model && <span className={cx(META_CHIP, "font-mono text-foreground")}>{projection.model}</span>}
               {projection.branch && <span className={cx(META_CHIP, "inline-flex items-center gap-1 font-mono")}><GitBranch size={11} aria-hidden="true" /><span>{projection.branch}</span></span>}
               {modeChips.map((m) => <span key={m} className={META_CHIP}>{m}</span>)}
-              {statusLabel && <span className="px-1 text-muted-foreground">{statusLabel}</span>}
+              {phasePill ? (
+                <Badge tone={phasePill.tone} dot live={phasePill.live} size="sm" data-agent-phase={projection.agent_phase}>
+                  {phasePill.label}
+                </Badge>
+              ) : (
+                statusLabel && <span className="px-1 text-muted-foreground">{statusLabel}</span>
+              )}
             </div>
           )}
           {projection.error && <div className="rounded-xl border border-destructive/35 bg-fail-tint/60 px-3.5 py-2.5 text-caption text-destructive">{projection.error}</div>}
@@ -490,29 +560,14 @@ export function T3TimelineView({ projection, locale, optimisticMessage, showMeta
   );
 }
 
-function QuestionBlock({ question, value, onChange, locale }: { question: T3UserInputQuestion; value: string; onChange: (next: string) => void; locale: Locale }) {
-  const [selectedOpts, setSelectedOpts] = useState<string[]>([]);
-  const [customText, setCustomText] = useState("");
+function QuestionBlock({ question, draft, onChange, locale }: {
+  question: T3UserInputQuestion;
+  draft: QuestionAnswerDraft;
+  onChange: (next: QuestionAnswerDraft) => void;
+  locale: Locale;
+}) {
   const multi = Boolean(question.multi_select);
-  const emit = (opts: string[], custom: string) =>
-    onChange(multi ? [...opts, ...(custom.trim() ? [custom.trim()] : [])].join("\n") : custom.trim() ? custom : opts[0] ?? "");
-  const selectedSet = new Set(
-    selectedOpts.length > 0 || customText ? selectedOpts
-      : multi ? value.split("\n").map((s) => s.trim()).filter(Boolean) : value ? [value] : [],
-  );
-
-  const toggle = (v: string) => {
-    const next = multi
-      ? selectedSet.has(v) ? Array.from(selectedSet).filter((x) => x !== v) : [...selectedSet, v]
-      : selectedSet.has(v) ? [] : [v];
-    setSelectedOpts(next);
-    if (!multi) setCustomText("");
-    emit(next, multi ? customText : "");
-  };
-  const onCustomChange = (nextText: string) => {
-    setCustomText(nextText);
-    if (!multi) { setSelectedOpts([]); onChange(nextText); } else emit(Array.from(selectedSet), nextText);
-  };
+  const selectedSet = new Set(draft.selected);
 
   return (
     <div className="space-y-1.5">
@@ -524,7 +579,7 @@ function QuestionBlock({ question, value, onChange, locale }: { question: T3User
           {question.options.map((opt, idx) => {
             const v = opt.value || opt.label, active = selectedSet.has(v);
             return (
-              <button key={`${question.id}-${idx}`} type="button" aria-pressed={active} onClick={() => toggle(v)} title={opt.description}
+              <button key={`${question.id}-${idx}`} type="button" aria-pressed={active} onClick={() => onChange(toggleQuestionOption(draft, v, multi))} title={opt.description}
                 className={cx("min-h-9 rounded-lg border px-2.5 py-1.5 text-left text-caption transition-colors pointer-coarse:min-h-11",
                   active ? "border-info bg-info-tint text-foreground" : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING)}>
                 <span className="font-medium">{opt.label}</span>
@@ -535,7 +590,7 @@ function QuestionBlock({ question, value, onChange, locale }: { question: T3User
         </div>
       )}
       {(question.allow_custom_answer || question.options.length === 0) && (
-        <input type="text" value={multi ? customText : selectedOpts.length > 0 ? "" : customText || value} onChange={(e) => onCustomChange(e.target.value)}
+        <input type="text" value={draft.customText} onChange={(e) => onChange(updateQuestionCustomText(draft, e.target.value, multi))}
           placeholder={multi ? tr(locale, "补充其他回答（可与上方选项并存）…", "Add a custom answer (combined with selections)…") : tr(locale, "输入自定义回答…", "Type a custom answer…")}
           className={cx(FIELD_BOX, "h-9 bg-surface", FOCUS_RING)} />
       )}
@@ -543,15 +598,28 @@ function QuestionBlock({ question, value, onChange, locale }: { question: T3User
   );
 }
 
-function PendingRequestCard({ req, locale, onRespond }: { req: T3PendingRequest; locale: Locale; onRespond: RespondFn }) {
+function PendingRequestCard({ req, locale, onRespond, supportsMultiSelectAnswers = false }: {
+  req: T3PendingRequest;
+  locale: Locale;
+  onRespond: RespondFn;
+  supportsMultiSelectAnswers?: boolean;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, QuestionAnswerDraft>>({});
   const isUserInput = req.kind === "user_input" || req.questions.length > 0;
-  const options = req.options.length > 0 ? req.options : defaultApprovals(locale);
+  const serializedAnswers = useMemo(
+    () => serializeQuestionAnswers(req.questions, drafts, supportsMultiSelectAnswers),
+    [req.questions, drafts, supportsMultiSelectAnswers],
+  );
+  const hasAnyAnswer = Object.keys(serializedAnswers).length > 0;
 
-  const submit = async (payload: { decision?: string; feedback?: string; answers?: Record<string, string> }) => {
+  const submit = async (payload: {
+    decision?: string;
+    feedback?: string;
+    answers?: Record<string, T3RespondAnswerValue>;
+  }) => {
     if (busy) return;
     setBusy(true); setError(null);
     const err = await onRespond({ request_id: req.id, ...payload });
@@ -569,38 +637,67 @@ function PendingRequestCard({ req, locale, onRespond }: { req: T3PendingRequest;
       {req.prompt && <div className="mb-2.5 rounded-lg border border-surface-border bg-inset/70 px-2.5 py-2"><Markdown source={req.prompt} wide /></div>}
       {isUserInput ? (
         <div className="space-y-2.5">
-          {req.questions.map((q) => <QuestionBlock key={q.id} question={q} value={answers[q.id] ?? ""} onChange={(val) => setAnswers((prev) => ({ ...prev, [q.id]: val }))} locale={locale} />)}
+          {req.questions.map((q) => (
+            <QuestionBlock
+              key={q.id}
+              question={q}
+              draft={drafts[q.id] ?? EMPTY_QUESTION_DRAFT}
+              onChange={(next) => setDrafts((prev) => ({ ...prev, [q.id]: next }))}
+              locale={locale}
+            />
+          ))}
           <div className="flex flex-wrap items-center gap-2 pt-1">
-            <button type="button" data-testid="t3-request-submit" disabled={busy || Object.values(answers).every((v) => !v.trim())} onClick={() => void submit({ answers })}
+            <button type="button" data-testid="t3-request-submit" disabled={busy || !hasAnyAnswer} onClick={() => void submit({ answers: serializedAnswers })}
               className={cx(TOUCH_BTN, "bg-primary px-3 text-primary-foreground hover:opacity-90", FOCUS_RING)}><Check size={13} aria-hidden="true" /><span>{tr(locale, "提交回答", "Submit")}</span></button>
             <button type="button" data-testid="t3-request-dismiss" disabled={busy} onClick={() => void submit({ decision: "dismiss" })}
               className={cx(TOUCH_BTN, "border border-surface-border bg-inset px-2.5 font-normal text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING)}><X size={12} aria-hidden="true" /><span>{tr(locale, "忽略", "Dismiss")}</span></button>
           </div>
         </div>
-      ) : (
+      ) : req.options.length > 0 ? (
         <div className="space-y-2">
           <input type="text" value={feedback} disabled={busy} onChange={(e) => setFeedback(e.target.value)}
             placeholder={tr(locale, "可选补充说明…", "Optional feedback…")} className={cx(FIELD_BOX, "h-8 bg-inset", FOCUS_RING)} />
           <div className="flex flex-wrap gap-2">
-            {options.map((opt) => (
+            {req.options.map((opt) => (
               <button key={opt.decision} type="button" data-testid={`t3-decision-${opt.decision}`} disabled={busy} title={opt.warning}
                 onClick={() => void submit({ decision: opt.decision, ...(feedback.trim() ? { feedback: feedback.trim() } : {}) })}
                 className={cx(TOUCH_BTN, "border px-3", approvalTone(opt.decision), FOCUS_RING)}><span>{opt.label}</span></button>
             ))}
           </div>
         </div>
+      ) : (
+        <p data-testid="t3-approval-readonly-notice" className="text-micro text-muted-foreground">
+          {tr(
+            locale,
+            "服务端未返回可执行的审批选项，仅只读展示；请在源端 T3 Code 会话中处理此请求。",
+            "Read-only: the server did not provide actionable approval options. Handle this request in the source T3 Code session.",
+          )}
+        </p>
       )}
       {error && <p className="mt-1.5 text-micro text-destructive">{error}</p>}
     </div>
   );
 }
 
-export function T3PendingRequestsBar({ requests, locale, onRespond }: { requests: T3PendingRequest[]; locale: Locale; onRespond: RespondFn }) {
+export function T3PendingRequestsBar({ requests, locale, onRespond, supportsMultiSelectAnswers = false }: {
+  requests: T3PendingRequest[];
+  locale: Locale;
+  onRespond: RespondFn;
+  supportsMultiSelectAnswers?: boolean;
+}) {
   if (requests.length === 0) return null;
   return (
     <div data-testid="t3-pending-requests" className="max-h-[42dvh] shrink-0 overflow-y-auto border-t border-surface-border bg-inset/90 px-3 py-2.5 sm:max-h-72 sm:px-6">
       <div className="mx-auto max-w-3xl space-y-2">
-        {requests.map((req) => <PendingRequestCard key={req.id} req={req} locale={locale} onRespond={onRespond} />)}
+        {requests.map((req) => (
+          <PendingRequestCard
+            key={req.id}
+            req={req}
+            locale={locale}
+            onRespond={onRespond}
+            supportsMultiSelectAnswers={supportsMultiSelectAnswers}
+          />
+        ))}
       </div>
     </div>
   );

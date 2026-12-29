@@ -5,6 +5,8 @@ export type SessionDiscoveryStatus = ReturnType<typeof V.parseDiscoveryStatus>;
 export type TerminalLiveState = ReturnType<typeof V.parseLiveState>;
 export type DiscoveredTerminal = ReturnType<typeof V.parseDiscoveredTerminal>;
 export type AgentStatus = DiscoveredTerminal["agent_status"];
+export type AgentPhase = V.AgentPhase;
+export type T3RespondAnswerValue = V.T3RespondAnswerValue;
 export type AgentsListResponse = ReturnType<typeof V.parseAgentsListResponse>;
 
 export type TuiSnapshot = ReturnType<typeof V.parseTuiSnapshot>;
@@ -25,7 +27,7 @@ export type TuiAction =
   | { action: "send_keys"; keys: string[]; expected_guard?: string }
   | { action: "interrupt"; timeout_ms?: number }
   | { action: "wait_settled"; after_turn?: number; output_contains?: string; timeout_ms: number }
-  | { action: "respond_request"; request_id: string; decision?: string; feedback?: string; answers?: Record<string, string> };
+  | { action: "respond_request"; request_id: string; decision?: string; feedback?: string; answers?: Record<string, T3RespondAnswerValue> };
 
 export type AgentHttpError =
   | { kind: "unauthorized"; message: string }

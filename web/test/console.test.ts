@@ -1433,9 +1433,214 @@ test("parseT3Projection V2/V1 compat, T3TimelineView rich SSR, and localized T3P
     assert.ok(html.includes(s), `missing timeline token: ${s}`);
   }
   const zhReq = renderToStaticMarkup(createElement(T3PendingRequestsBar, { requests: v2.pending_requests, locale: "zh", onRespond: async () => null }));
-  assert.ok(zhReq.includes("允许一次") && !zhReq.includes("允许一次 / Allow") && zhReq.includes("git status") && zhReq.includes("Select targets") && zhReq.includes("t3-request-submit"));
+  assert.ok(!zhReq.includes("t3-decision-") && zhReq.includes("t3-approval-readonly-notice") && zhReq.includes("git status") && zhReq.includes("Select targets") && zhReq.includes("t3-request-submit"));
   const enReq = renderToStaticMarkup(createElement(T3PendingRequestsBar, { requests: [v2.pending_requests[0]], locale: "en", onRespond: async () => null }));
-  assert.ok(enReq.includes("Allow once") && enReq.includes("Decline"));
+  assert.ok(!enReq.includes("<button") && !enReq.includes("t3-decision-") && enReq.includes("t3-approval-readonly-notice") && enReq.includes("Read-only"));
+});
+
+test("T3PendingRequestsBar honest empty-options read-only, multi-select state isolation, Expand-Contract payload, and 7-state agent_phase", async () => {
+  const {
+    AGENT_PHASES,
+    parseDiscoveredTerminal,
+    parseT3Projection,
+    parseTuiSnapshot,
+    supportsMultiSelectAnswers,
+  } = await import("../src/agent-runtime/validators.ts");
+  const { reduceSnapshot } = await import("../src/agent-runtime/snapshot.ts");
+  const { postAgentRespondRequest, sanitizeAgentsListForCache } = await import("../src/globalAgents.ts");
+  const { agentPhasePill, terminalStatusPill } = await import("../src/components/agents/agentConsoleHelpers.ts");
+  const {
+    T3PendingRequestsBar,
+    T3TimelineView,
+    serializeQuestionAnswers,
+    toggleQuestionOption,
+    updateQuestionCustomText,
+  } = await import("../src/components/agents/T3ThreadPanel.tsx");
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+
+  // 1. Empty approval options render ZERO buttons (no forged accept/acceptForSession/decline) + honest read-only notice.
+  const emptyApprovalHtml = renderToStaticMarkup(
+    createElement(T3PendingRequestsBar, {
+      requests: [{ id: "req-empty", kind: "command", prompt: "Run `rm -rf`?", options: [], questions: [] }],
+      locale: "zh",
+      onRespond: async () => null,
+    }),
+  );
+  assert.ok(emptyApprovalHtml.includes("Run ") && emptyApprovalHtml.includes("rm -rf"));
+  assert.ok(emptyApprovalHtml.includes("t3-approval-readonly-notice"));
+  assert.ok(!emptyApprovalHtml.includes("<button"), "empty options must render zero buttons");
+  assert.ok(!emptyApprovalHtml.includes("t3-decision-"), "empty options must not forge approval decisions");
+  assert.ok(!emptyApprovalHtml.includes("允许一次") && !emptyApprovalHtml.includes("Allow once"));
+
+  // Explicit server options still render their exact buttons.
+  const explicitApprovalHtml = renderToStaticMarkup(
+    createElement(T3PendingRequestsBar, {
+      requests: [{
+        id: "req-explicit",
+        kind: "command",
+        prompt: "Approve deploy?",
+        options: [{ decision: "accept", label: "Ship it" }],
+        questions: [],
+      }],
+      locale: "en",
+      onRespond: async () => null,
+    }),
+  );
+  assert.ok(explicitApprovalHtml.includes("t3-decision-accept") && explicitApprovalHtml.includes("Ship it"));
+  assert.ok(!explicitApprovalHtml.includes("t3-approval-readonly-notice"));
+
+  // 2. QuestionBlock multi-select internal state handles embedded newlines without corruption or splitting.
+  const questions = [
+    {
+      id: "q_multi",
+      question: "Pick targets",
+      multi_select: true,
+      allow_custom_answer: true,
+      options: [
+        { label: "Web", value: "web\nfrontend" },
+        { label: "CLI", value: "cli\nbackend" },
+      ],
+    },
+    {
+      id: "q_single",
+      question: "Environment",
+      multi_select: false,
+      options: [{ label: "Prod", value: "prod" }],
+    },
+  ];
+  let multiDraft = { selected: [] as string[], customText: "" };
+  multiDraft = toggleQuestionOption(multiDraft, "web\nfrontend", true);
+  multiDraft = toggleQuestionOption(multiDraft, "cli\nbackend", true);
+  multiDraft = updateQuestionCustomText(multiDraft, "custom\nnote", true);
+  assert.deepEqual(multiDraft.selected, ["web\nfrontend", "cli\nbackend"]);
+  assert.equal(multiDraft.customText, "custom\nnote");
+  // Toggling off the newline-containing option removes ONLY that exact option without touching the other or customText.
+  const afterUntoggle = toggleQuestionOption(multiDraft, "web\nfrontend", true);
+  assert.deepEqual(afterUntoggle.selected, ["cli\nbackend"]);
+  assert.equal(afterUntoggle.customText, "custom\nnote");
+
+  const singleDraft = toggleQuestionOption({ selected: [], customText: "" }, "prod", false);
+  const drafts = { q_multi: multiDraft, q_single: singleDraft };
+
+  // Expand-Contract: capability enabled -> multi-select sends string[], single-select sends string.
+  assert.deepEqual(serializeQuestionAnswers(questions, drafts, true), {
+    q_multi: ["web\nfrontend", "cli\nbackend", "custom\nnote"],
+    q_single: "prod",
+  });
+  // Legacy node (capability absent) -> safe fallback to \n-joined string.
+  assert.deepEqual(serializeQuestionAnswers(questions, drafts, false), {
+    q_multi: "web\nfrontend\ncli\nbackend\ncustom\nnote",
+    q_single: "prod",
+  });
+
+  // Capability detection from projection (array / object) and terminal labels, defaulting false.
+  const projCapArr = parseT3Projection(JSON.stringify({ capabilities: ["multi_select_answers"], messages: [] }));
+  const projCapObj = parseT3Projection(JSON.stringify({ capabilities: { multi_select_answers: true }, messages: [] }));
+  const projLegacy = parseT3Projection(JSON.stringify({ messages: [] }));
+  assert.equal(supportsMultiSelectAnswers(projCapArr, null), true);
+  assert.equal(supportsMultiSelectAnswers(projCapObj, null), true);
+  assert.equal(supportsMultiSelectAnswers(projLegacy, null), false);
+  assert.equal(supportsMultiSelectAnswers(projLegacy, { labels: { "spawn.capabilities": "agent_phase, multi_select_answers" } }), true);
+  assert.equal(supportsMultiSelectAnswers(projLegacy, { labels: { "spawn.capability.multi_select_answers": "true" } }), true);
+
+  // postAgentRespondRequest sends string[] answers cleanly.
+  const origFetch = globalThis.fetch;
+  const sentBodies: unknown[] = [];
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    sentBodies.push(typeof init?.body === "string" ? JSON.parse(init.body) : null);
+    return new Response(JSON.stringify({ ok: true, outcome: "responded" }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const res = await postAgentRespondRequest("n252/proc-abc", {
+      request_id: "req-multi",
+      answers: { q_multi: ["web\nfrontend", "cli\nbackend"], q_single: "prod" },
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(sentBodies[0], {
+      action: "respond_request",
+      request_id: "req-multi",
+      answers: { q_multi: ["web\nfrontend", "cli\nbackend"], q_single: "prod" },
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. 7-state agent_phase parsing, badge differentiation, and legacy agent_status fallback.
+  const baseTerminal = {
+    address: "n252/t1",
+    machine: "n252",
+    name: "t1",
+    origin: { kind: "external" },
+    state: { state: "live", pid: 7 },
+    cwd: "/ws",
+    title: "T3",
+    argv: ["t3"],
+    labels: { "spawn.carrier": "t3_code" },
+    cols: 80,
+    rows: 24,
+    agent: "claude",
+    agent_status: "blocked",
+    turn: 1,
+    keep: false,
+  };
+  const legacyTerm = parseDiscoveredTerminal(baseTerminal, "legacy");
+  assert.equal(legacyTerm.agent_phase, undefined);
+  assert.equal(terminalStatusPill(legacyTerm, "en").label, "Needs input");
+
+  for (const phase of AGENT_PHASES) {
+    const parsed = parseDiscoveredTerminal({ ...baseTerminal, agent_phase: phase }, `term_${phase}`);
+    assert.equal(parsed.agent_phase, phase);
+    const pillEn = terminalStatusPill(parsed, "en");
+    assert.equal(pillEn.label, agentPhasePill(phase, "en").label);
+  }
+  assert.throws(() => parseDiscoveredTerminal({ ...baseTerminal, agent_phase: "bogus" }, "bad_phase"));
+
+  // Distinct badges instead of collapsing into generic blocked:
+  assert.equal(terminalStatusPill({ state: { state: "live", pid: 1 }, agent_status: "blocked", agent_phase: "waiting_approval" }, "zh").label, "等待审批");
+  assert.equal(terminalStatusPill({ state: { state: "live", pid: 1 }, agent_status: "blocked", agent_phase: "waiting_input" }, "zh").label, "等待输入");
+  assert.equal(terminalStatusPill({ state: { state: "live", pid: 1 }, agent_status: "blocked", agent_phase: "rate_limited" }, "zh").label, "已限流");
+  assert.equal(terminalStatusPill({ state: { state: "live", pid: 1 }, agent_status: "unknown", agent_phase: "error" }, "zh").label, "执行异常");
+  assert.equal(terminalStatusPill({ state: { state: "live", pid: 1 }, agent_status: "unknown", agent_phase: "error" }, "en").tone, "danger");
+
+  // sanitizeAgentsListForCache preserves agent_phase and spawn.capabilities.
+  const cachedWithPhase = sanitizeAgentsListForCache({
+    count: 1,
+    agents: [parseDiscoveredTerminal({ ...baseTerminal, agent_phase: "rate_limited", labels: { "spawn.carrier": "t3_code", "spawn.capabilities": "multi_select_answers" } }, "p")],
+  });
+  assert.equal(cachedWithPhase.agents[0]?.agent_phase, "rate_limited");
+  assert.equal(cachedWithPhase.agents[0]?.labels["spawn.capabilities"], "multi_select_answers");
+
+  // T3TimelineView renders agent_phase badge when present and falls back to status when absent.
+  const phaseProj = parseT3Projection(JSON.stringify({ agent_phase: "waiting_approval", status: "blocked", messages: [] }));
+  assert.equal(phaseProj?.agent_phase, "waiting_approval");
+  const phaseTimelineHtml = renderToStaticMarkup(createElement(T3TimelineView, { projection: phaseProj!, locale: "zh" }));
+  assert.ok(phaseTimelineHtml.includes('data-agent-phase="waiting_approval"') && phaseTimelineHtml.includes("等待审批"));
+
+  // parseTuiSnapshot parses optional agent_phase, rejects invalid values, and reduceSnapshot detects phase transitions.
+  const baseSnap = {
+    address: "n252/t1",
+    cols: 80,
+    rows: 24,
+    live_state: { state: "live", pid: 1 },
+    title: "T3",
+    fidelity: { fidelity: "plain_text_only", read_mode: { mode: "screen" }, complete: true },
+    plain_lines: ["line"],
+    agent: "claude",
+    agent_status: "blocked",
+    blocker_visible: true,
+    choices: [],
+    guard: "0x0123456789abcdef",
+  };
+  assert.equal(parseTuiSnapshot(baseSnap).agent_phase, null);
+  const snapApproval = parseTuiSnapshot({ ...baseSnap, agent_phase: "waiting_approval" });
+  const snapRateLimited = parseTuiSnapshot({ ...baseSnap, agent_phase: "rate_limited" });
+  assert.equal(snapApproval.agent_phase, "waiting_approval");
+  assert.throws(() => parseTuiSnapshot({ ...baseSnap, agent_phase: "invalid_phase" }));
+  const r1 = reduceSnapshot({ kind: "idle" }, { type: "fetch_succeeded", address: "n252/t1", snapshot: snapApproval, nowMs: 1000 });
+  const r2 = reduceSnapshot(r1, { type: "fetch_succeeded", address: "n252/t1", snapshot: snapRateLimited, nowMs: 1500 });
+  assert.equal(r2.kind, "ready");
+  if (r2.kind === "ready") assert.equal(r2.snapshot.agent_phase, "rate_limited");
 });
 
 test("T3 timeline ordering, synthetic system events, live work split, optimistic dedup & unified status", async () => {

@@ -3028,7 +3028,10 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
             feedback,
             answers,
         } => {
-            if request_id.trim().is_empty() || request_id.len() > 256 {
+            if request_id.trim().is_empty()
+                || request_id.len() > 256
+                || request_id.as_bytes().contains(&0)
+            {
                 return Err((400, format!("{BAD_REQUEST}invalid request_id")));
             }
             if decision.is_none() && answers.is_empty() {
@@ -3037,10 +3040,17 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
                     format!("{BAD_REQUEST}respond_request requires decision or answers"),
                 ));
             }
-            if feedback.as_deref().is_some_and(|f| f.len() > 8192) || answers.len() > 32 {
+            if feedback
+                .as_deref()
+                .is_some_and(|f| f.len() > 8192 || f.as_bytes().contains(&0))
+                || answers.len() > 32
+                || answers.iter().any(|(k, v)| {
+                    k.is_empty() || k.len() > 128 || k.as_bytes().contains(&0) || !v.is_valid()
+                })
+            {
                 return Err((
                     400,
-                    format!("{BAD_REQUEST}respond_request payload too large"),
+                    format!("{BAD_REQUEST}respond_request payload too large or invalid"),
                 ));
             }
             Ok(())

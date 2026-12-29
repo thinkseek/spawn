@@ -696,6 +696,92 @@ pub enum TerminalLiveState {
     },
 }
 
+/// Closed 7-state agent execution phase carried across the node bridge and UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPhase {
+    /// Agent is actively executing a turn or background work.
+    Working,
+    /// Agent is waiting for free-form or multiple-choice user input.
+    WaitingInput,
+    /// Agent is waiting for explicit operator approval on a pending request.
+    WaitingApproval,
+    /// Agent is temporarily paused by provider quota or rate limiting.
+    RateLimited,
+    /// Agent is idle at its prompt with no active work.
+    Idle,
+    /// Agent encountered an execution or runtime error.
+    Error,
+    /// Agent phase cannot be determined.
+    Unknown,
+}
+
+impl AgentPhase {
+    /// Map this fine-grained phase onto the legacy 4-state wire status string.
+    #[must_use]
+    pub const fn compat_legacy_status(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::WaitingInput | Self::WaitingApproval | Self::RateLimited => "blocked",
+            Self::Idle => "idle",
+            Self::Error | Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Maximum number of selections permitted in one multi-select answer value.
+pub const MAX_RESPOND_ANSWER_ITEMS: usize = 32;
+/// Maximum total Unicode scalar values permitted in one answer value.
+pub const MAX_RESPOND_ANSWER_CHARS: usize = 4096;
+/// Maximum total UTF-8 byte length permitted in one answer value.
+pub const MAX_RESPOND_ANSWER_BYTES: usize = MAX_RESPOND_ANSWER_CHARS * 4;
+
+/// Backwards-compatible typed answer value for `terminal.respond` `user_input` questions.
+///
+/// - [`RespondAnswerValue::Single`] serializes as a plain JSON string (100% compatible with legacy nodes).
+/// - [`RespondAnswerValue::Multi`] serializes as a JSON array of strings for multi-select questions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RespondAnswerValue {
+    /// Single string answer (single-select, free text, or legacy joined fallback).
+    Single(String),
+    /// Typed multi-select list of answers.
+    Multi(Vec<String>),
+}
+
+impl RespondAnswerValue {
+    /// Validate NUL absence, multi-select item cap (`<= 32`), and total length bounds.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Single(s) => {
+                !s.as_bytes().contains(&0)
+                    && s.len() <= MAX_RESPOND_ANSWER_BYTES
+                    && s.chars().count() <= MAX_RESPOND_ANSWER_CHARS
+            }
+            Self::Multi(xs) => {
+                xs.len() <= MAX_RESPOND_ANSWER_ITEMS
+                    && !xs.iter().any(|s| s.as_bytes().contains(&0))
+                    && xs.iter().map(String::len).sum::<usize>() <= MAX_RESPOND_ANSWER_BYTES
+                    && xs.iter().map(|s| s.chars().count()).sum::<usize>()
+                        <= MAX_RESPOND_ANSWER_CHARS
+            }
+        }
+    }
+}
+
+impl From<String> for RespondAnswerValue {
+    fn from(value: String) -> Self {
+        Self::Single(value)
+    }
+}
+
+impl From<Vec<String>> for RespondAnswerValue {
+    fn from(value: Vec<String>) -> Self {
+        Self::Multi(value)
+    }
+}
+
 /// Global terminal record discovered directly from `herdr-core` without label filtering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredTerminal {
@@ -731,6 +817,9 @@ pub struct DiscoveredTerminal {
     pub agent: Option<String>,
     /// Observed coarse agent activity status.
     pub agent_status: AgentStatus,
+    /// Optional fine-grained 7-state agent execution phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_phase: Option<AgentPhase>,
     /// Concise human-readable current activity line (<= 120 chars, no NUL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_activity: Option<String>,
@@ -2359,7 +2448,7 @@ pub enum TuiAction {
         feedback: Option<String>,
         /// Answers keyed by question identifier for `user_input` requests.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        answers: BTreeMap<String, String>,
+        answers: BTreeMap<String, RespondAnswerValue>,
     },
 }
 

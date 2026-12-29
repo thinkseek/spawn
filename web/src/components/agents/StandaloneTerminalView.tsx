@@ -14,7 +14,12 @@ import {
   terminalMachine,
   type AttachConnectionState,
 } from "../../agentAttach.ts";
-import { deriveT3StatusState, parseT3Projection } from "../../agent-runtime/validators.ts";
+import {
+  deriveT3StatusState,
+  parseT3Projection,
+  supportsMultiSelectAnswers,
+  type T3RespondAnswerValue,
+} from "../../agent-runtime/validators.ts";
 import {
   validateTerminalAddress,
   visibleAgentsForRole,
@@ -44,6 +49,7 @@ import {
   MONO_CHAR_ADVANCE_RATIO,
   SNAPSHOT_POLL_LIVE_MS,
   SNAPSHOT_POLL_MS,
+  agentPhasePill,
   attachModeBadgeLabel,
   fitScreenFontSize,
   formatEngineLabel,
@@ -215,21 +221,32 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     () => (isT3Carrier ? deriveT3StatusState(t3Projection, selectedSummary?.agent_status, snapshot?.agent_status) : null),
     [isT3Carrier, t3Projection, selectedSummary?.agent_status, snapshot?.agent_status],
   );
+  const explicitPhase =
+    t3Projection?.agent_phase ?? snapshot?.agent_phase ?? selectedSummary?.agent_phase ?? null;
+  const multiSelectAnswersSupported = useMemo(
+    () => supportsMultiSelectAnswers(t3Projection, selectedSummary),
+    [t3Projection, selectedSummary],
+  );
   const statusPill = useMemo(() => {
-    if (isT3Carrier && t3State && !capabilities.terminalExited) {
-      if (t3State.kind === "waiting_input") {
-        return { label: t("等待输入", "Needs input"), tone: "warning" as const, live: false, detail: null };
+    if (isT3Carrier && !capabilities.terminalExited) {
+      if (explicitPhase) {
+        return agentPhasePill(explicitPhase, locale);
       }
-      if (t3State.kind === "working") {
-        return { label: t("运行中", "Working"), tone: "info" as const, live: true, detail: null };
+      if (t3State) {
+        if (t3State.kind === "waiting_input") {
+          return { label: t("等待输入", "Needs input"), tone: "warning" as const, live: false, detail: null };
+        }
+        if (t3State.kind === "working") {
+          return { label: t("运行中", "Working"), tone: "info" as const, live: true, detail: null };
+        }
+        if (t3State.kind === "failed") {
+          return { label: t("执行失败", "Failed"), tone: "danger" as const, live: false, detail: null };
+        }
+        return { label: t("空闲", "Idle"), tone: "success" as const, live: false, detail: null };
       }
-      if (t3State.kind === "failed") {
-        return { label: t("执行失败", "Failed"), tone: "danger" as const, live: false, detail: null };
-      }
-      return { label: t("空闲", "Idle"), tone: "success" as const, live: false, detail: null };
     }
     return selectedSummary ? terminalStatusPill(selectedSummary, locale) : null;
-  }, [isT3Carrier, t3State, capabilities.terminalExited, selectedSummary, locale, t]);
+  }, [isT3Carrier, explicitPhase, t3State, capabilities.terminalExited, selectedSummary, locale, t]);
   const showStructuredT3 = isT3Carrier && t3Projection !== null && !showRawT3;
   const t3ChatMode =
     isT3Carrier &&
@@ -239,10 +256,12 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
 
   useXtermPreload(!t3ChatMode);
 
+  const t3Running = explicitPhase ? explicitPhase === "working" : t3State?.kind === "working";
+
   useEffect(() => {
-    const nextPoll = t3State?.kind === "working" ? 1_200 : 3_000;
+    const nextPoll = t3Running ? 1_200 : 3_000;
     setT3PollMs((prev) => (prev === nextPoll ? prev : nextPoll));
-  }, [t3State?.kind]);
+  }, [t3Running]);
 
   useEffect(() => {
     if (!optimisticMessage || !t3Projection) return;
@@ -269,14 +288,13 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     attachState.kind === "live" &&
     attachState.mode !== "observe";
   const effectiveTitle = t3Projection?.title || titleLabel;
-  const t3Running = t3State?.kind === "working";
   const showStopButton = t3Running && !composerText.trim();
   const handleT3Respond = useCallback(
     async (payload: {
       request_id: string;
       decision?: string;
       feedback?: string;
-      answers?: Record<string, string>;
+      answers?: Record<string, T3RespondAnswerValue>;
     }): Promise<string | null> => {
       if (!activeAddress) return t("无效终端地址", "Invalid terminal address");
       const epoch = selectionEpochRef.current;
@@ -479,7 +497,13 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
             ))}
           {statusPill && !capabilities.terminalExited && statusPill.label !== t("未知", "Unknown") && (
             <span className="hidden sm:inline-flex">
-              <Badge tone={statusPill.tone} dot live={statusPill.live} size="sm">
+              <Badge
+                tone={statusPill.tone}
+                dot
+                live={statusPill.live}
+                size="sm"
+                data-agent-phase={explicitPhase ?? undefined}
+              >
                 {statusPill.label}
               </Badge>
             </span>
@@ -646,6 +670,7 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
               requests={t3Projection.pending_requests}
               locale={locale}
               onRespond={handleT3Respond}
+              supportsMultiSelectAnswers={multiSelectAnswersSupported}
             />
           )}
 

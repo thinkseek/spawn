@@ -2242,6 +2242,7 @@ mod tests {
             rows: 24,
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
+            agent_phase: None,
             current_activity: None,
             screen_preview: None,
             session: None,

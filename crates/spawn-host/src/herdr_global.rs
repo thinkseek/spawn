@@ -587,6 +587,7 @@ impl HerdrGlobalClient {
                 .map(spawn_core::tui::sanitize_title)
                 .filter(|s| !s.is_empty()),
             agent_status: reading.status,
+            agent_phase: None,
             current_activity: None,
             screen_preview,
             session,

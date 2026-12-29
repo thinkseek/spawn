@@ -19,7 +19,11 @@ import { useStorePoll } from "../../storePoll";
 import { IDLE_ATTACH_STATE, type AttachConnectionState } from "../../agentAttach";
 import type { TerminalInputWriter } from "../../terminalInput";
 import { matchAgentTerminal } from "../../agentRoster";
-import { parseT3Projection } from "../../agent-runtime/validators.ts";
+import {
+  parseT3Projection,
+  supportsMultiSelectAnswers,
+  type T3RespondAnswerValue,
+} from "../../agent-runtime/validators.ts";
 import { peekGlobalAgents, postAgentRespondRequest } from "../../globalAgents";
 import { useToggleSet } from "../../hooks/useCommon";
 import { hashFor } from "../../navigation";
@@ -920,7 +924,7 @@ function AgentScreen(p: {
       request_id: string;
       decision?: string;
       feedback?: string;
-      answers?: Record<string, string>;
+      answers?: Record<string, T3RespondAnswerValue>;
     }): Promise<string | null> => {
       if (!liveAddress) return t("无效终端地址", "Invalid terminal address");
       const res = await postAgentRespondRequest(liveAddress, payload).catch((err) => ({
@@ -1102,6 +1106,7 @@ function AgentScreen(p: {
             requests={t3Projection.pending_requests}
             locale={locale}
             onRespond={handleT3Respond}
+            supportsMultiSelectAnswers={supportsMultiSelectAnswers(t3Projection, matchedTerminal)}
           />
         )}
       </Card>
