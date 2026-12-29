@@ -40,6 +40,7 @@ import { hasSystemFriction } from "../../systemFriction";
 import { ownerRunsTileNote, settlingNote, tileNote, type GateSpending } from "../../scorecardFormat";
 import { SectionLabel } from "../fleet/bits";
 import {
+  BTN_SUBTLE,
   Card,
   CardHeader,
   EmptyState,
@@ -64,6 +65,15 @@ import { FleetDecisions } from "./FleetDecisions";
 import { SystemFrictionPanel } from "./SystemFriction";
 
 const POLL_MS = 60_000;
+const PRIMARY_DIMENSIONS: readonly DimensionKey[] = ["throughput", "first_pass", "cost"];
+const SECONDARY_DIMENSIONS: readonly DimensionKey[] = [
+  "lead_time",
+  "report_to_live",
+  "rework",
+  "autonomy",
+  "reliability",
+  "gate_time",
+];
 const WINDOW_OPTIONS: ReadonlyArray<ViewOption<WindowPreset>> = WINDOW_PRESETS.map((p) => ({
   id: p,
   label: p,
@@ -205,6 +215,19 @@ export function ScorecardView({
       null,
     [scopes, mission],
   );
+  const activeScopes = useMemo(() => scopes.filter((s) => !isQuietScope(s)), [scopes]);
+  const quietScopes = useMemo(() => scopes.filter(isQuietScope), [scopes]);
+  const heroScope = useMemo(
+    () =>
+      mission === null
+        ? (primaryScope && !isQuietScope(primaryScope) ? primaryScope : (activeScopes[0] ?? null))
+        : null,
+    [mission, primaryScope, activeScopes],
+  );
+  const breakdownScopes = useMemo(
+    () => (mission === null ? activeScopes.filter((s) => s !== heroScope) : []),
+    [mission, activeScopes, heroScope],
+  );
   return (
     <PageShell
       repeatsNav
@@ -266,9 +289,25 @@ export function ScorecardView({
               </Card>
             ) : (
               <>
-                {scopes
-                  .filter((s) => !isQuietScope(s))
-                  .map((scope, index) => (
+                {mission === null ? (
+                  <>
+                    {heroScope && (
+                      <ScopeCard
+                        scope={heroScope}
+                        minN={data.min_n}
+                        title={heroScope.mission === null ? null : (titles.get(heroScope.mission) ?? null)}
+                        sinceMs={data.since_ms}
+                        ownerRunsFromMs={data.owner_runs_from_ms}
+                      />
+                    )}
+                    <MissionBreakdownCard
+                      scopes={breakdownScopes}
+                      titles={titles}
+                      onSelectMission={setMission}
+                    />
+                  </>
+                ) : (
+                  activeScopes.map((scope, index) => (
                     <ScopeCard
                       key={`${scope.scope}-${scope.mission ?? "all"}-${index}`}
                       scope={scope}
@@ -277,8 +316,9 @@ export function ScorecardView({
                       sinceMs={data.since_ms}
                       ownerRunsFromMs={data.owner_runs_from_ms}
                     />
-                  ))}
-                <QuietScopes scopes={scopes.filter(isQuietScope)} window={since} titles={titles} />
+                  ))
+                )}
+                <QuietScopes scopes={quietScopes} window={since} titles={titles} />
               </>
             )}
             {primaryScope && (
@@ -387,6 +427,79 @@ function QuietScopes(p: { scopes: ScorecardScope[]; window: WindowPreset; titles
   );
 }
 
+function MissionBreakdownCard(p: {
+  scopes: ScorecardScope[];
+  titles: Map<number, string>;
+  onSelectMission: (mission: number | null) => void;
+}) {
+  const { locale, t } = useLocale();
+  if (p.scopes.length === 0) return null;
+  return (
+    <Card className="min-w-0">
+      <CardHeader
+        icon={<Target size={14} />}
+        title={t("按项目拆分", "Per-mission breakdown")}
+        meta={
+          <span className="tnum text-caption text-muted-foreground">
+            {t(`${p.scopes.length} 个活跃项目`, `${p.scopes.length} active`)}
+          </span>
+        }
+      />
+      <ul className="divide-y divide-surface-border">
+        {p.scopes.map((scope, index) => {
+          const title = scope.mission === null ? null : (p.titles.get(scope.mission) ?? null);
+          const trustVal = scope.trust.enough && scope.trust.n > 0 ? scope.trust.value : null;
+          const landings = scope.dimensions.throughput.n;
+          const worseCount = DIMENSION_KEYS.filter(
+            (key) => trendMark(scope.dimensions[key].trend, scope.dimensions[key].better, locale)?.tone === "bad",
+          ).length;
+          return (
+            <li
+              key={`${scope.mission ?? "all"}-${index}`}
+              className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 text-caption"
+            >
+              <div className="flex min-w-0 flex-1 basis-48 items-baseline gap-2">
+                <span className="shrink-0 font-medium text-foreground">{scopeLabel(scope, locale)}</span>
+                {title && (
+                  <span className="min-w-0 truncate text-muted-foreground" title={title}>
+                    {title}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="tnum inline-flex items-baseline gap-1 text-micro text-muted-foreground">
+                  <span>{t("综合分", "Trust")}</span>
+                  <span className={cx("font-mono text-caption font-semibold", trustTone(trustVal).text)}>
+                    {trustVal === null ? "—" : `${(trustVal * 100).toFixed(1)}%`}
+                  </span>
+                </span>
+                <span className="tnum text-micro text-muted-foreground">
+                  {landings} {nUnit("throughput", landings, locale)}
+                </span>
+                {worseCount > 0 && (
+                  <span className="tnum inline-flex h-5 items-center rounded-md bg-fail-tint px-1.5 text-micro font-medium text-destructive ring-1 ring-inset ring-destructive/25">
+                    {t(`${worseCount} 项变差`, `${worseCount} worse`)}
+                  </span>
+                )}
+                {scope.mission !== null && (
+                  <button
+                    type="button"
+                    onClick={() => p.onSelectMission(scope.mission)}
+                    className={cx(BTN_SUBTLE, "h-7 bg-inset text-foreground pointer-coarse:min-h-11", FOCUS_RING)}
+                  >
+                    <span>{t("查看详情", "Inspect")}</span>
+                    <ArrowUpRight size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
+  );
+}
+
 function ScopeCard(p: {
   scope: ScorecardScope;
   minN: number;
@@ -397,6 +510,9 @@ function ScopeCard(p: {
   const { scope, minN, title } = p;
   const { locale, t } = useLocale();
   const landings = scope.dimensions.throughput.n;
+  const worseSecondary = SECONDARY_DIMENSIONS.filter(
+    (key) => trendMark(scope.dimensions[key].trend, scope.dimensions[key].better, locale)?.tone === "bad",
+  ).length;
   return (
     <Card className="min-w-0">
       <CardHeader
@@ -416,16 +532,45 @@ function ScopeCard(p: {
         }
       />
       <TrustHero trust={scope.trust} minN={minN} />
-      <div data-sc-kpi-grid className="grid grid-cols-1 gap-3 p-3 sm:grid-cols-2 sm:gap-4 sm:p-4 lg:grid-cols-3 [&>*]:min-w-0">
-        {DIMENSION_KEYS.map((key) => (
-          <DimensionTile
-            key={key}
-            dimKey={key}
-            dimensions={scope.dimensions}
-            minN={minN}
-            ownerNote={ownerRunsTileNote(key, p.sinceMs, p.ownerRunsFromMs, locale)}
-          />
-        ))}
+      <div data-sc-kpi-grid className="space-y-3 p-3 sm:space-y-4 sm:p-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 [&>*]:min-w-0">
+          {PRIMARY_DIMENSIONS.map((key) => (
+            <PrimaryDimensionTile
+              key={key}
+              dimKey={key}
+              dimensions={scope.dimensions}
+              minN={minN}
+              ownerNote={ownerRunsTileNote(key, p.sinceMs, p.ownerRunsFromMs, locale)}
+            />
+          ))}
+        </div>
+        <div className="min-w-0 rounded-card border border-surface-border bg-page-canvas/40">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-surface-border bg-inset/40 px-3.5 py-2 text-micro">
+            <span className="font-medium text-foreground">
+              {t("时效与稳定性细项", "Latency & reliability ledger")}
+            </span>
+            <span className={cx("tnum", worseSecondary > 0 ? "font-medium text-destructive" : "text-muted-foreground")}>
+              {worseSecondary > 0
+                ? t(`${worseSecondary} 项需关注`, `${worseSecondary} regressed`)
+                : t("全部平稳", "All steady")}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 divide-y divide-surface-border md:grid-cols-2 md:divide-y-0 [&>*]:min-w-0">
+            {SECONDARY_DIMENSIONS.map((key, idx) => (
+              <SecondaryDimensionRow
+                key={key}
+                dimKey={key}
+                dimensions={scope.dimensions}
+                minN={minN}
+                ownerNote={ownerRunsTileNote(key, p.sinceMs, p.ownerRunsFromMs, locale)}
+                className={cx(
+                  idx >= 2 && "md:border-t md:border-surface-border",
+                  idx % 2 === 1 && "md:border-l md:border-surface-border",
+                )}
+              />
+            ))}
+          </div>
+        </div>
       </div>
       {hasSystemFriction(scope.systemFriction) && (
         <div className="border-t border-surface-border px-4 py-3">
@@ -482,7 +627,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
             href="#/grading"
             className={cx("inline-flex items-center gap-0.5 text-micro text-info hover:underline pointer-coarse:min-h-11", FOCUS_RING)}
           >
-            <span>{t("看 Model × Harness 评估与 RSI 诊断", "Model × Harness Evaluator & RSI")}</span>
+            <span>{t("查看模型评估与路由", "Model evaluation & routing")}</span>
             <ArrowUpRight size={11} />
           </a>
         </div>
@@ -531,14 +676,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
   );
 }
 
-function DimensionTile(p: {
-  dimKey: DimensionKey;
-  dimensions: Dimensions;
-  minN: number;
-  ownerNote: string | null;
-}) {
-  const { dimKey, dimensions, minN, ownerNote } = p;
-  const { locale, t } = useLocale();
+function dimensionDisplay(dimKey: DimensionKey, dimensions: Dimensions, minN: number, locale: Locale) {
   const dimension = dimensions[dimKey];
   const info = DIMENSION_INFO[dimKey];
   const label = say(locale, info.label);
@@ -549,23 +687,78 @@ function DimensionTile(p: {
       ? { text: formatUsd(pgUsd), title: `$${pgUsd.toFixed(4)} / landing`, enough: true }
       : showValue(dimKey, dimension, minN, locale);
   const unitText =
-    pgUsd !== null
-      ? t("每次落地成本（USD）", "USD per landing")
-      : say(locale, info.unit);
+    pgUsd !== null ? tr(locale, "每次落地成本（USD）", "USD per landing") : say(locale, info.unit);
   const mark = trendMark(dimension.trend, dimension.better, locale);
-  const previous =
-    pgPrevUsd !== null ? formatUsd(pgPrevUsd) : formatValue(dimKey, dimension.previous);
+  const previous = pgPrevUsd !== null ? formatUsd(pgPrevUsd) : formatValue(dimKey, dimension.previous);
   const hasPrev = pgPrevUsd !== null || dimension.previous !== null;
   const groups = dimensionParts(dimKey, dimensions, locale);
   const note = tileNote(dimKey, dimension as GateSpending, locale);
+  return { dimension, label, shown, unitText, mark, previous, hasPrev, groups, note };
+}
+
+function DimensionBreakdown(p: {
+  groups: ReturnType<typeof dimensionParts>;
+  className?: string;
+}) {
+  const { t } = useLocale();
+  return (
+    <FoldSection title={t("构成", "Breakdown")} className={p.className}>
+      <div className="space-y-1.5">
+        {p.groups.map((g, i) => (
+          <div key={g.title ?? `own-${i}`}>
+            {g.title && <div className="text-micro text-faint-foreground">{g.title}</div>}
+            {g.parts.length === 0 ? (
+              <p className="text-micro text-faint-foreground">{t("无", "none")}</p>
+            ) : (
+              <dl className="space-y-px">
+                {g.parts.map((part) => (
+                  <div
+                    key={part.label}
+                    className={cx("flex min-w-0 flex-wrap items-baseline gap-x-2 text-caption", g.title && "pl-2")}
+                  >
+                    <dt className="max-w-full shrink-0 truncate text-muted-foreground" title={part.title ?? part.label}>
+                      {part.label}
+                    </dt>
+                    <dd className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground" title={part.title ?? part.value}>
+                      {part.value}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            )}
+          </div>
+        ))}
+      </div>
+    </FoldSection>
+  );
+}
+
+function PrimaryDimensionTile(p: {
+  dimKey: DimensionKey;
+  dimensions: Dimensions;
+  minN: number;
+  ownerNote: string | null;
+}) {
+  const { dimKey, dimensions, minN, ownerNote } = p;
+  const { locale, t } = useLocale();
+  const { dimension, label, shown, unitText, mark, previous, hasPrev, groups, note } = dimensionDisplay(
+    dimKey,
+    dimensions,
+    minN,
+    locale,
+  );
+  const isBad = mark?.tone === "bad";
 
   return (
     <section
       aria-label={label}
-      className="flex min-w-0 flex-col gap-2 rounded-md border border-surface-border bg-page-canvas/40 p-3 sm:p-4"
+      className={cx(
+        "flex min-w-0 flex-col gap-2 rounded-card border p-3.5 shadow-hairline sm:p-4",
+        isBad ? "border-destructive/35 bg-fail-tint/25" : "border-surface-border bg-surface",
+      )}
     >
       <div className="flex min-w-0 items-center gap-1.5">
-        <div className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={label}>
+        <div className="min-w-0 flex-1 truncate text-caption font-medium text-muted-foreground" title={label}>
           {label}
         </div>
         {mark && (
@@ -583,7 +776,7 @@ function DimensionTile(p: {
       </div>
       {shown.enough ? (
         <div
-          className="tnum truncate text-title-lg font-semibold text-foreground"
+          className={cx("tnum truncate font-mono text-display-sm font-semibold", isBad ? "text-destructive" : "text-foreground")}
           title={shown.title || shown.text}
         >
           {shown.text}
@@ -599,7 +792,7 @@ function DimensionTile(p: {
           {note}
         </div>
       )}
-      <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-micro text-faint-foreground">
+      <div className="mt-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-micro text-muted-foreground">
         <span className="tnum" title={`${dimension.n} ${nUnit(dimKey, dimension.n, locale)}`}>
           n {dimension.n}
         </span>
@@ -609,10 +802,7 @@ function DimensionTile(p: {
             title={`${t("上一窗口", "prev")} ${rawTitle(dimKey, dimension.previous) || previous}`}
           >
             {t("上一窗口", "prev")}{" "}
-            <span
-              className="text-muted-foreground"
-              title={rawTitle(dimKey, dimension.previous) || previous}
-            >
+            <span className="text-foreground/85" title={rawTitle(dimKey, dimension.previous) || previous}>
               {previous}
             </span>
           </span>
@@ -623,34 +813,94 @@ function DimensionTile(p: {
           {ownerNote}
         </p>
       )}
-      <FoldSection title={t("构成", "Breakdown")} className="border-t border-surface-border pt-1.5">
-        <div className="space-y-1.5">
-          {groups.map((g, i) => (
-            <div key={g.title ?? `own-${i}`}>
-              {g.title && <div className="text-micro text-faint-foreground">{g.title}</div>}
-              {g.parts.length === 0 ? (
-                <p className="text-micro text-faint-foreground">{t("无", "none")}</p>
-              ) : (
-                <dl className="space-y-px">
-                  {g.parts.map((p) => (
-                    <div
-                      key={p.label}
-                      className={cx("flex min-w-0 flex-wrap items-baseline gap-x-2 text-caption", g.title && "pl-2")}
-                    >
-                      <dt className="max-w-full shrink-0 truncate text-muted-foreground" title={p.title ?? p.label}>
-                        {p.label}
-                      </dt>
-                      <dd className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground" title={p.title ?? p.value}>
-                        {p.value}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
-              )}
-            </div>
-          ))}
+      <DimensionBreakdown groups={groups} className="border-t border-surface-border pt-1.5" />
+    </section>
+  );
+}
+
+function SecondaryDimensionRow(p: {
+  dimKey: DimensionKey;
+  dimensions: Dimensions;
+  minN: number;
+  ownerNote: string | null;
+  className?: string;
+}) {
+  const { dimKey, dimensions, minN, ownerNote, className } = p;
+  const { locale, t } = useLocale();
+  const { dimension, label, shown, unitText, mark, previous, hasPrev, groups, note } = dimensionDisplay(
+    dimKey,
+    dimensions,
+    minN,
+    locale,
+  );
+  const isBad = mark?.tone === "bad";
+
+  return (
+    <section
+      aria-label={label}
+      className={cx(
+        "flex min-w-0 flex-col gap-1 px-3.5 py-2.5",
+        isBad && "bg-fail-tint/30 shadow-[inset_3px_0_0_var(--fail-mark)]",
+        className,
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <div
+          className={cx(
+            "min-w-0 flex-1 truncate text-caption",
+            isBad ? "font-semibold text-foreground" : "font-medium text-muted-foreground",
+          )}
+          title={`${label} — ${unitText}`}
+        >
+          {label}
         </div>
-      </FoldSection>
+        {shown.enough ? (
+          <span
+            className={cx("tnum shrink-0 font-mono text-body font-semibold", isBad ? "text-destructive" : "text-foreground")}
+            title={shown.title || shown.text}
+          >
+            {shown.text}
+          </span>
+        ) : (
+          <span className="min-w-0 truncate text-micro text-muted-foreground" title={shown.text}>
+            {shown.text}
+          </span>
+        )}
+        {mark && (
+          <span
+            title={`${mark.label}${!hasPrev ? "" : ` (${t("上一窗口", "previous")} ${previous})`}`}
+            className={cx(
+              "inline-flex h-5 shrink-0 items-center gap-0.5 rounded-md px-1.5 text-micro font-medium ring-1 ring-inset",
+              TONE_STYLE[mark.tone],
+            )}
+          >
+            <span aria-hidden="true">{mark.arrow}</span>
+            <span>{mark.label}</span>
+          </span>
+        )}
+      </div>
+      <div className={cx("flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro", isBad ? "text-muted-foreground" : "text-faint-foreground")}>
+        <span className="tnum shrink-0" title={`${dimension.n} ${nUnit(dimKey, dimension.n, locale)}`}>
+          n {dimension.n}
+        </span>
+        {hasPrev && (
+          <span
+            className="tnum shrink-0"
+            title={`${t("上一窗口", "prev")} ${rawTitle(dimKey, dimension.previous) || previous}`}
+          >
+            {t("上期", "prev")} <span className="text-muted-foreground">{previous}</span>
+          </span>
+        )}
+        <span className="min-w-0 truncate" title={note ?? unitText}>
+          {note ?? unitText}
+        </span>
+      </div>
+      {ownerNote && (
+        <p className="text-micro text-warning" role="note" title={ownerNote}>
+          {ownerNote}
+        </p>
+      )}
+      <DimensionBreakdown groups={groups} className="pt-0.5" />
     </section>
   );
 }

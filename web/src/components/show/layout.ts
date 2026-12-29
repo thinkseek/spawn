@@ -20,18 +20,18 @@ export interface PlaceSpec extends Point {
   shape: Shape;
 }
 
-export const SOURCES: Point = { x: 1400, y: 560 };
-export const GITHUB_RADIUS = 92;
+export const SOURCES: Point = { x: 1390, y: 550 };
+export const GITHUB_RADIUS = 86;
 
 export const PLACE_SPECS: Record<Exclude<Place, "supervisor">, PlaceSpec> = {
-  gateway: { x: 210, y: 480, label: "gateway", labelZh: "网关", shape: "control" },
-  dispatcher: { x: 210, y: 650, label: "dispatcher", labelZh: "调度器", shape: "control" },
-  bridge: { x: 690, y: 770, label: "Bridge", labelZh: "桥接器", shape: "control" },
-  integrator: { x: 1060, y: 740, label: "integrator", labelZh: "集成器", shape: "control" },
-  gate: { x: 1230, y: 740, label: "gate", labelZh: "门禁", shape: "control" },
-  log: { x: 1110, y: 330, label: "event log", labelZh: "事件日志", shape: "storage" },
-  transcripts: { x: 1330, y: 250, label: "transcripts", labelZh: "会话记录", shape: "storage" },
-  workspace: { x: 1060, y: 560, label: "workspaces", labelZh: "工作区", shape: "storage" },
+  gateway: { x: 208, y: 480, label: "gateway", labelZh: "网关", shape: "control" },
+  dispatcher: { x: 208, y: 660, label: "dispatcher", labelZh: "调度器", shape: "control" },
+  bridge: { x: 680, y: 760, label: "Bridge", labelZh: "桥接器", shape: "control" },
+  integrator: { x: 1120, y: 745, label: "integrator", labelZh: "集成器", shape: "control" },
+  gate: { x: 1300, y: 745, label: "gate", labelZh: "门禁", shape: "control" },
+  log: { x: 1135, y: 345, label: "event log", labelZh: "事件日志", shape: "storage" },
+  transcripts: { x: 1385, y: 290, label: "transcripts", labelZh: "会话记录", shape: "storage" },
+  workspace: { x: 1120, y: 550, label: "workspaces", labelZh: "工作区", shape: "storage" },
   sources: { ...SOURCES, label: "mission sources", labelZh: "项目代码库", shape: "storage" },
   github: {
     x: SOURCES.x + GITHUB_RADIUS * Math.cos(-Math.PI / 5),
@@ -43,11 +43,13 @@ export const PLACE_SPECS: Record<Exclude<Place, "supervisor">, PlaceSpec> = {
 };
 
 export const COLUMNS = [
-  { x: 210, label: "control", labelZh: "控制面", zone: { x: 90, y: 185, width: 240, height: 635 } },
-  { x: 690, label: "compute", labelZh: "算力层", zone: { x: 400, y: 185, width: 580, height: 635 } },
-  { x: 1260, label: "storage", labelZh: "存储层", zone: { x: 1005, y: 185, width: 515, height: 635 } },
+  { x: 208, label: "control", labelZh: "控制面", zone: { x: 80, y: 180, width: 256, height: 645 } },
+  { x: 680, label: "compute", labelZh: "算力层", zone: { x: 386, y: 180, width: 588, height: 645 } },
+  { x: 1272, label: "storage", labelZh: "存储层", zone: { x: 1024, y: 180, width: 496, height: 645 } },
 ] as const;
-export const COLUMN_Y = 215;
+export const COLUMN_Y = 208;
+export const COLUMN_DIVIDER_Y = 224;
+export const COLUMN_FLOW_X = [361, 999] as const;
 
 export function localizeShowAgentLabel(agent: Pick<StageAgent, "role" | "label">, locale: Locale): string {
   if (agent.role === "supervisor") return tr(locale, "主控", "Supervisor");
@@ -59,9 +61,9 @@ export function localizeShowAgentLabel(agent: Pick<StageAgent, "role" | "label">
   return agent.label;
 }
 
-const SUPERVISOR: Point = { x: 210, y: 310 };
-const RESIDENT_ROW = { x: 590, y: 310, step: 200 };
-const WORKERS = { x: 470, y: 470, columns: 6, step: 88, rowStep: 84 };
+const SUPERVISOR: Point = { x: 208, y: 300 };
+const RESIDENT_ROW = { x: 570, y: 305, step: 220 };
+const WORKERS = { x: 454, y: 452, columns: 6, step: 82, rowStep: 88 };
 
 export function workerPoint(slot: number): Point {
   const column = slot % WORKERS.columns;
@@ -109,8 +111,20 @@ function bowed(points: Point[]): Point[] {
     const dy = b.y - a.y;
     const len = Math.hypot(dx, dy) || 1;
     const vertical = Math.abs(dx) < Math.abs(dy) * 0.5;
-    const bow = vertical ? Math.min(54, Math.max(42, len * 0.24)) : Math.min(56, len * 0.12);
-    const sign = vertical ? (dy >= 0 ? 1 : -1) : (dx >= 0 ? -1 : 1);
+    if (vertical) {
+      const bow = Math.min(62, Math.max(54, len * 0.32));
+      const sign = dy >= 0 ? 1 : -1;
+      const sx = -(dy / len) * bow * sign;
+      const sy = (dx / len) * bow * sign;
+      out.push(
+        { x: a.x + dx * 0.22 + sx * 0.85, y: a.y + dy * 0.22 + sy * 0.85 },
+        { x: a.x + dx * 0.78 + sx * 0.85, y: a.y + dy * 0.78 + sy * 0.85 },
+        b,
+      );
+      continue;
+    }
+    const bow = Math.min(54, len * 0.13);
+    const sign = dx >= 0 ? -1 : 1;
     out.push(
       { x: (a.x + b.x) / 2 - (dy / len) * bow * sign, y: (a.y + b.y) / 2 + (dx / len) * bow * sign },
       b,

@@ -32,8 +32,8 @@ export function JudgeBadge(p: { judge: string | null | undefined; compact?: bool
       ? {
           cls: "bg-judge-tint text-jev ring-jev/30",
           icon: <Sparkles size={11} />,
-          label: "Jev",
-          title: t("由模型判断（Jev）给出", "Decided by Jev, the model judge"),
+          label: t("模型", "Model"),
+          title: t("由模型判断给出", "Decided by the model judge"),
         }
       : kind === "rules"
         ? {
@@ -66,7 +66,7 @@ const ROLE_ZH: Record<Role, string> = {
   supervisor: "主控",
   node_guardian: "守护",
   worker: "工作者",
-  rsi: "RSI",
+  rsi: "自研迭代",
 };
 
 export function RoleBadge({ role }: { role: Role }) {
