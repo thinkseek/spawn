@@ -15,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import TypedDict
@@ -209,6 +211,51 @@ def has_real_call(body: str, module: str, fn_name: str) -> bool:
     return False
 
 
+def run_optional_cairnc_lint(ca_files: list[Path], errors: list[str]) -> str:
+    cairnc = shutil.which("cairnc")
+    if cairnc is None:
+        print("check-cairn-wiring: SKIP: cairnc not found in PATH; skipping cairnc lint check")
+        return "skipped"
+
+    checked = 0
+    for ca_path in ca_files:
+        rel = ca_path.relative_to(ROOT)
+        try:
+            proc = subprocess.run(
+                [cairnc, "lint", str(ca_path), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"cairnc lint {rel}: failed to execute cairnc: {exc}")
+            continue
+
+        checked += 1
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+            errors.append(f"cairnc lint {rel}: invalid JSON output ({detail})")
+            continue
+
+        warnings = payload.get("warnings")
+        if isinstance(warnings, list) and warnings:
+            for warn in warnings:
+                if isinstance(warn, dict):
+                    code = warn.get("code", "unknown")
+                    op = warn.get("op", "?")
+                    msg = warn.get("message", "")
+                    errors.append(f"cairnc lint {rel}: {code} in {op}: {msg}")
+                else:
+                    errors.append(f"cairnc lint {rel}: {warn}")
+        elif proc.returncode != 0 or payload.get("ok") is not True or not isinstance(warnings, list):
+            detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+            errors.append(f"cairnc lint {rel}: lint failed ({detail})")
+    return f"{checked}/{len(ca_files)}"
+
+
 def main() -> int:
     errors: list[str] = []
     cairn_dir = ROOT / "spec" / "cairn"
@@ -309,14 +356,19 @@ def main() -> int:
         if not re.search(r"between\s+10000\s+and\s+300000", schema):
             errors.append("sql-anchor: spawn_node_failover_policy bounds drifted from lease_fence.ca (10000..300000)")
 
-    intent_count = len(list((ROOT / "spec" / "intent").glob("*.ca")))
+    intent_ca_files = sorted((ROOT / "spec" / "intent").glob("*.ca"))
+    all_ca_files = sorted(cairn_dir.glob("*.ca")) + intent_ca_files
+    lint_status = run_optional_cairnc_lint(all_ca_files, errors)
+
+    intent_count = len(intent_ca_files)
     if errors:
         for e in errors:
             print(f"check-cairn-wiring: FAIL: {e}", file=sys.stderr)
         return 1
     print(
         f"check-cairn-wiring: OK (wired_kernels={len(KERNELS)}/{len(on_disk)}, "
-        f"sibling_go_checked={go_checked}, sql_anchors=2, spec_intent_audit_only={intent_count})"
+        f"sibling_go_checked={go_checked}, sql_anchors=2, spec_intent_audit_only={intent_count}, "
+        f"cairnc_lint={lint_status})"
     )
     return 0
 
