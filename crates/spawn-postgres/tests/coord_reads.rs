@@ -566,3 +566,64 @@ fn task_signing_context_and_chain_evidence_carry_producer_model() {
         Some("claude-sonnet-4-5")
     );
 }
+
+#[test]
+fn contracted_assign_prelocks_source_and_works_for_supervisor() {
+    let (store, schema) = store("coord_assign_lock");
+    let m = store.mission_add("Sup", &json!([SRC]), "human").unwrap();
+    let mut db = common::admin(schema.name());
+    let (sql_m, inline_m): (i32, i32) = db
+        .query_one(
+            "select spawn_mission_lock_key($1), \
+                    case when $1::bigint is null or $1 <= 0 then 0 \
+                         when $1 <= 2147483647 then $1::integer \
+                         else ((hashtext($1::text) & 2147483647) | 1) end",
+            &[&m],
+        )
+        .map(|r| (r.get(0), r.get(1)))
+        .unwrap();
+    let (sql_s, inline_s): (i32, i32) = db
+        .query_one(
+            "select spawn_coord_source_lock_key($1), (-1 - (hashtext($1::text) & 2147483647))",
+            &[&SRC],
+        )
+        .map(|r| (r.get(0), r.get(1)))
+        .unwrap();
+    assert_eq!((sql_m, sql_s), (inline_m, inline_s));
+
+    // Mismatched contract source is rejected before spawn_task_contract and rolls back the assign.
+    assert!(
+        store
+            .task_assign_contracted(
+                &Assignment::new(m, "ephemeral", "bad-src", "wrong source", "default"),
+                |id| {
+                    Ok(contract(
+                        id,
+                        m,
+                        "other-repo",
+                        1,
+                        &[lease("src/x/", Exclusive)],
+                    ))
+                },
+            )
+            .is_err()
+    );
+    let tasks: i64 = db
+        .query_one(
+            "select count(*) from mission_tasks where mission_id = $1",
+            &[&m],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(tasks, 0);
+
+    // Supervisor role can also execute contracted assignment cleanly.
+    let sup = common::login_store(schema.name(), "spawn_supervisor");
+    let res = sup
+        .task_assign_contracted(
+            &Assignment::new(m, "ephemeral", "sup-w", "supervisor task", "default"),
+            |id| Ok(contract(id, m, SRC, 1, &[lease("src/sup/", Exclusive)])),
+        )
+        .unwrap();
+    assert!(res.task > 0 && res.event > 0);
+}

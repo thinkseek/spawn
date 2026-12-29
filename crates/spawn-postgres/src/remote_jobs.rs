@@ -2464,21 +2464,7 @@ impl PostgresStore {
         if !reserved {
             return unheld(tx, task, job_id, lease_epoch, fence);
         }
-        tx.query_one(
-            crate::event_log::APPEND,
-            &[
-                &event.agent_id.as_str(),
-                &event.session_id.as_str(),
-                &event
-                    .execution_id
-                    .as_ref()
-                    .map(spawn_core::id::ExecutionId::as_str),
-                &event.source.as_str(),
-                &event.source_event_id,
-                &kind,
-            ],
-        )
-        .map_err(|e| backend(&e))?;
+        // Lock order: L3(session_control) via `spawn_task_reported_remote` before L3(agent) via `APPEND`.
         let reported = match sealed {
             Err(refused) => Err(refused),
             Ok(sealed) => {
@@ -2499,6 +2485,21 @@ impl PostgresStore {
                 }
             }
         };
+        tx.query_one(
+            crate::event_log::APPEND,
+            &[
+                &event.agent_id.as_str(),
+                &event.session_id.as_str(),
+                &event
+                    .execution_id
+                    .as_ref()
+                    .map(spawn_core::id::ExecutionId::as_str),
+                &event.source.as_str(),
+                &event.source_event_id,
+                &kind,
+            ],
+        )
+        .map_err(|e| backend(&e))?;
         tx.execute(
             "select spawn_task_remote_return_settled($1, $2, $3, $4)",
             &[&task, &job_id, &lease_epoch, &fence],

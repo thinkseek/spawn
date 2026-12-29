@@ -141,16 +141,70 @@ pub struct Contracted {
     pub contract: TaskContract,
 }
 
+const LOCK_ASSIGN_AND_CONTRACT: &str = "\
+    select pg_advisory_xact_lock_shared(1399957400, \
+             ((quote_ident(current_schema())::regnamespace)::oid::bigint \
+              - case when (quote_ident(current_schema())::regnamespace)::oid::bigint >= 2147483648 \
+                     then 4294967296 else 0 end)::integer), \
+           pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema())), \
+           pg_advisory_xact_lock(1399957402, \
+             case when $1::bigint is null or $1 <= 0 then 0 \
+                  when $1 <= 2147483647 then $1::integer \
+                  else ((hashtext($1::text) & 2147483647) | 1) end)";
+
+const LOCK_CONTRACT_SOURCES: &str = "\
+    with sources as ( \
+        select coalesce(m.sources ->> 0, 'default') as src \
+          from mission_missions m where m.id = $1 \
+        union \
+        select coalesce( \
+            (select m2.sources ->> 0 \
+               from mission_tasks k join mission_missions m2 on m2.id = k.mission_id \
+              where k.agent_id = r.agent_id \
+                and not exists (select 1 from spawn_events e \
+                                 where e.agent_id = k.agent_id and e.event_name = 'execution.started' \
+                                   and e.recorded_at_ms < coalesce(k.stolen_at_ms, k.created_at_ms)) \
+              order by coalesce(k.stolen_at_ms, k.created_at_ms), k.id limit 1), 'default') as src \
+          from mission_missions m \
+          join mission_residents r \
+            on r.name = coalesce($2::text, case when $3::boolean then m.objectives ->> 'resident' end) \
+           and r.state = 'approved' \
+         where m.id = $1 \
+    ), ordered as ( \
+        select src, (-1 - (hashtext(src) & 2147483647)) as lock_key \
+          from sources order by lock_key asc \
+    ) \
+    select src, pg_advisory_xact_lock(1399957402, lock_key) from ordered";
+
 impl PostgresStore {
     fn assign_and_contract(
         &self,
+        mission: i64,
+        resident: Option<&str>,
+        objective: bool,
         sql: &str,
         params: &crate::Params<'_>,
         contract: impl FnOnce(i64) -> Result<TaskContract, String>,
     ) -> Result<Contracted, StoreError> {
         self.in_tx(|tx| {
+            // Acquire L0 -> TOPO -> L2(mission) -> L2(source) before assign takes L3(session_control),
+            // so `spawn_task_contract` re-enters the held L2(source) instead of inverting L3 -> L2.
+            tx.execute(LOCK_ASSIGN_AND_CONTRACT, &[&mission])
+                .map_err(|e| backend(&e))?;
+            let locked_sources: Vec<String> = tx
+                .query(LOCK_CONTRACT_SOURCES, &[&mission, &resident, &objective])
+                .map_err(|e| backend(&e))?
+                .into_iter()
+                .map(|row| row.get(0))
+                .collect();
             let task: i64 = tx.query_one(sql, params).map_err(|e| backend(&e))?.get(0);
             let contract = contract(task).map_err(StoreError::Rejected)?;
+            if !locked_sources.iter().any(|s| s == contract.source.as_str()) {
+                return Err(StoreError::Rejected(format!(
+                    "contract source '{}' does not match mission {mission} locked source(s) {locked_sources:?}",
+                    contract.source.as_str()
+                )));
+            }
             let text = canonical_text("contract", &contract)?;
             let event: i64 = tx
                 .query_one("select spawn_task_contract($1)", &[&text])
@@ -201,7 +255,10 @@ impl PostgresStore {
         a: &Assignment<'_>,
         contract: impl FnOnce(i64) -> Result<TaskContract, String>,
     ) -> Result<Contracted, StoreError> {
-        a.bind(|params| self.assign_and_contract(ASSIGN, params, contract))
+        let resident = (a.kind == "resident").then_some(a.worker);
+        a.bind(|params| {
+            self.assign_and_contract(a.mission, resident, false, ASSIGN, params, contract)
+        })
     }
 
     /// Assign the objective task described by `a` and return its id.
@@ -215,6 +272,8 @@ impl PostgresStore {
         a: &ObjectiveAssignment<'_>,
         contract: impl FnOnce(i64) -> Result<TaskContract, String>,
     ) -> Result<Contracted, StoreError> {
-        a.bind(|params| self.assign_and_contract(OBJECTIVE_ASSIGN, params, contract))
+        a.bind(|params| {
+            self.assign_and_contract(a.mission, None, true, OBJECTIVE_ASSIGN, params, contract)
+        })
     }
 }

@@ -1334,6 +1334,15 @@ fn retry_concurrency<T>(
     )
 }
 
+fn retry_store_concurrency<T>(run: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
+    retry_with(
+        READ_RETRIES,
+        store_concurrency_failure,
+        |attempt| std::thread::sleep(read_retry_pause(attempt)),
+        run,
+    )
+}
+
 fn retry_pause(attempt: u32) -> std::time::Duration {
     let jitter = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1885,12 +1894,14 @@ impl PostgresStore {
     }
     fn in_migrated_tx<T>(
         &self,
-        run: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T, StoreError>,
+        mut run: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        self.in_tx(|tx| {
-            tx.execute("select spawn_lock_migrate_shared()", &[])
-                .map_err(|error| backend(&error))?;
-            run(tx)
+        retry_store_concurrency(|| {
+            self.in_tx(|tx| {
+                tx.execute("select spawn_lock_migrate_shared()", &[])
+                    .map_err(|error| backend(&error))?;
+                run(tx)
+            })
         })
     }
     fn execute_migrated(&self, sql: &str, params: &Params<'_>) -> Result<u64, StoreError> {
@@ -1910,23 +1921,18 @@ impl PostgresStore {
         &self,
         mut run: impl FnMut(&mut postgres::Transaction<'_>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        retry_with(
-            READ_RETRIES,
-            store_concurrency_failure,
-            |attempt| std::thread::sleep(read_retry_pause(attempt)),
-            || {
-                let mut client = self.lock();
-                let mut tx = client
-                    .build_transaction()
-                    .isolation_level(postgres::IsolationLevel::RepeatableRead)
-                    .read_only(true)
-                    .start()
-                    .map_err(|error| backend(&error))?;
-                let result = run(&mut tx)?;
-                tx.commit().map_err(|error| backend(&error))?;
-                Ok(result)
-            },
-        )
+        retry_store_concurrency(|| {
+            let mut client = self.lock();
+            let mut tx = client
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .map_err(|error| backend(&error))?;
+            let result = run(&mut tx)?;
+            tx.commit().map_err(|error| backend(&error))?;
+            Ok(result)
+        })
     }
     pub(crate) fn query_one_watermark(
         &self,
@@ -3407,6 +3413,32 @@ mod tests {
                 ),
                 *candidate
             );
+        }
+    }
+
+    #[test]
+    fn in_migrated_tx_retries_deadlock_and_serialization_failures() {
+        let schema = crate::testing::TestSchema::new("in_migrated_tx_retry");
+        let store = schema.store();
+        for sqlstate in ["40P01", "40001"] {
+            let mut attempts = 0u32;
+            let got = store
+                .in_migrated_tx(|tx| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        let sql = format!(
+                            "do $$ begin raise exception 'simulated race' using errcode = '{sqlstate}'; end $$;"
+                        );
+                        tx.batch_execute(&sql).map_err(|e| super::backend(&e))?;
+                    }
+                    let v: i32 = tx
+                        .query_one("select 42", &[])
+                        .map_err(|e| super::backend(&e))?
+                        .get(0);
+                    Ok(v)
+                })
+                .expect("retries concurrency sqlstate");
+            assert_eq!((got, attempts), (42, 2), "sqlstate {sqlstate}");
         }
     }
 }

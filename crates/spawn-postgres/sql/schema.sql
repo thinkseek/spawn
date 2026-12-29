@@ -222,15 +222,19 @@ create table if not exists spawn_session_state (
     observation_at_ms    bigint,
     tool_calls           bigint not null default 0,
     executions           bigint not null default 0);
-do $$ begin
-    if not exists (select 1 from pg_attribute
-                    where attrelid = 'spawn_session_state'::regclass and attname = 'tool_calls' and not attisdropped) then
-        alter table spawn_session_state
-            add column tool_calls bigint not null default 0,
-            add column executions bigint not null default 0;
+do $$
+declare
+    v_need_tool boolean := not exists (select 1 from pg_attribute
+        where attrelid = 'spawn_session_state'::regclass and attname = 'tool_calls' and not attisdropped);
+    v_need_exec boolean := not exists (select 1 from pg_attribute
+        where attrelid = 'spawn_session_state'::regclass and attname = 'executions' and not attisdropped);
+begin
+    alter table spawn_session_state add column if not exists tool_calls bigint not null default 0;
+    alter table spawn_session_state add column if not exists executions bigint not null default 0;
+    if v_need_tool or v_need_exec then
         update spawn_session_state p
-           set tool_calls = coalesce(c.tool_calls, 0),
-               executions = coalesce(c.executions, 0)
+           set tool_calls = case when v_need_tool then coalesce(c.tool_calls, 0) else p.tool_calls end,
+               executions = case when v_need_exec then coalesce(c.executions, 0) else p.executions end
           from (select session_id,
                        count(*) filter (where event_name = 'tool.started') as tool_calls,
                        count(*) filter (where event_name = 'execution.started') as executions
@@ -7406,16 +7410,44 @@ create index if not exists spawn_events_control_model_finals
       and (kind -> 'detail' -> 'record' ->> 'type') = 'execution.interrupted'
       and (kind -> 'detail' -> 'record' ->> 'path') = 'final'
       and (kind -> 'detail' -> 'record' ->> 'cause') in ('model_error', 'model_unavailable');
--- Consolidated control-record index by `(type, session_seq)` replacing 16 redundant single/few-type partial indexes.
+-- Consolidated control-record index by `(type, session_seq)` replacing redundant single/few-type partial indexes.
 create index if not exists spawn_events_control_type_seq
     on spawn_events ((kind -> 'detail' -> 'record' ->> 'type'), session_seq)
     where session_id = 'session_control' and event_name = 'control.recorded';
+-- Targeted partials preserved where ordering (`recorded_at_ms`), multi-type `session_seq`, or escalation selectivity matters.
+create index if not exists spawn_events_host_storage on spawn_events (recorded_at_ms)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' = 'host.storage';
+create index if not exists spawn_events_host_core_lines on spawn_events (recorded_at_ms)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' = 'host.core_lines';
+create index if not exists spawn_events_admission on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' in ('admission.waiting', 'admission.admitted');
+create index if not exists spawn_events_control_source_away on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' in ('alert.fired', 'alert.cleared')
+      and kind -> 'detail' -> 'record' ->> 'kind' = 'source_away';
+create index if not exists spawn_events_gate_room on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+      and kind -> 'detail' -> 'record' ->> 'verdict' = 'no_room'
+      and kind -> 'detail' -> 'record' ->> 'escalate' = 'true';
+create index if not exists spawn_events_gate_host_fault on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+      and kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
+      and kind -> 'detail' -> 'record' ->> 'escalate' = 'true';
+create index if not exists spawn_events_gate_base_disagrees on spawn_events (session_seq)
+    where session_id = 'session_control' and event_name = 'control.recorded'
+      and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated'
+      and kind -> 'detail' -> 'record' ->> 'verdict' = 'host_fault'
+      and kind -> 'detail' -> 'record' ->> 'evidence' = 'base_disagrees'
+      and kind -> 'detail' -> 'record' ->> 'alert' = 'true';
 drop index if exists
-    spawn_events_control_source_away, spawn_events_source_push, spawn_events_objective_solved,
-    spawn_events_host_disk, spawn_events_host_envelope, spawn_events_admission,
-    spawn_events_host_storage, spawn_events_host_core_lines, spawn_events_host_storage_bytes,
-    spawn_events_landing, spawn_events_backup, spawn_events_alert, spawn_events_source_moved,
-    spawn_events_gate_room, spawn_events_gate_host_fault, spawn_events_gate_base_disagrees;
+    spawn_events_source_push, spawn_events_objective_solved,
+    spawn_events_host_disk, spawn_events_host_envelope, spawn_events_host_storage_bytes,
+    spawn_events_landing, spawn_events_backup, spawn_events_alert, spawn_events_source_moved;
 
 -- The loop's own records, owner only, folded into no table.
 create or replace function spawn_host_record(p_record jsonb) returns bigint language plpgsql security definer as $$
