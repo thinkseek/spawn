@@ -1415,31 +1415,30 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
                   type="button"
                   onClick={() => onOpenAgent(agent.session_id)}
                   className={cx(
-                    "grid w-full grid-cols-1 items-baseline gap-x-3 rounded-control",
+                    "flex w-full flex-col gap-1.5 rounded-control",
                     "px-2 py-2 text-left hover:bg-surface-hover pointer-coarse:min-h-11",
-                    "sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,16rem)]",
                     FOCUS_RING_INSET,
                   )}
                 >
-                  <span className="inline-flex min-w-0 items-center gap-2">
-                    <PixelGridLoader tone={loaderTone} size="xs" />
-                    <span className="truncate text-label font-medium text-foreground" title={name}>{name}</span>
-                  </span>
-                  <span className="flex min-w-0 flex-col gap-0.5">
-                    <span className="truncate text-caption text-muted-foreground" title={title}>{title}</span>
-                    {nodeLine && (
-                      <span className="truncate font-mono text-micro text-faint-foreground" title={nodeLine}>
-                        {nodeLine}
-                      </span>
+                  <span className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="inline-flex min-w-0 items-center gap-2">
+                      <PixelGridLoader tone={loaderTone} size="xs" />
+                      <span className="truncate text-label font-medium text-foreground" title={name}>{name}</span>
+                    </span>
+                    {agent.since_ms !== null && (
+                      <span className="tnum shrink-0 text-micro text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>
                     )}
                   </span>
-                  <span className="tnum flex min-w-0 items-center gap-1.5 text-caption text-foreground sm:justify-end">
+                  <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-5">
                     <ToolChip
                       label={agent.bucket === "waiting_human" ? bucketWords(agent.bucket, locale) : doingText(agent, locale)}
                       tone="active"
                     />
-                    {agent.since_ms !== null && (
-                      <span className="shrink-0 text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>
+                    <span className="min-w-0 truncate text-caption text-muted-foreground" title={title}>{title}</span>
+                    {nodeLine && (
+                      <span className="truncate font-mono text-micro text-faint-foreground" title={nodeLine}>
+                        {nodeLine}
+                      </span>
                     )}
                   </span>
                 </button>
