@@ -1,0 +1,20 @@
+# Spec 58: Model-relay connection pool, single-pass JSON parsing, and circuit breaker
+# Anchors PR #1256 and PR #1258: scripts/model-relay.py pools persistent HTTP and
+# HTTPS connections with bounded idle TTL and discard rules, parses request JSON
+# once into a parsed dict threaded through routing and failover, and trips a
+# per-route failover circuit breaker with a wedge-proof half-open probe release.
+
+node model-relay-pool-single-pass-json-and-circuit-breaker
+  must_hold: model-relay ConnectionPool bounds idle sockets by POOL_MAX_IDLE 16 and POOL_IDLE_TTL 60s reuses keep-alive connections releases only complete non-broken non-will_close responses retries once on a stale reused socket and parse_target accepts only http and https schemes
+  must_hold: model-relay parses each request body once with parse_request_json and as_model_parsed threads the parsed dict through routing and failover without repeated json.loads and replace_model_parsed preserves the original body when parsing fails
+  must_hold: model-relay CircuitBreaker with threshold 2 cooldown 60s and trip statuses 429 502 529 tracks closed open half_open per route allows one probe after cooldown records probe failures re-opens wedged half-open probes via release_probe and never trips without failover
+  must_not: Return a pooled socket after a partial body stream cut or will_close response pool idle sockets without bound or create one connection per request without keep-alive reuse
+  must_not: Reparse request JSON multiple times per request mutate the parsed dict in place accept non-http schemes or drop the raw body when parsed is None
+  must_not: Leave a half-open probe held forever after a non-trip response or trip the breaker when no fallback exists or retry a failure while the circuit is open
+  positive p_relay_pool_source oracle=test:model_relay_pool_json_and_breaker_source_contract: Source contract pins connection pool idle bounds discard rules stale-retry parse_target single-pass JSON parse and circuit breaker handler wiring
+  positive p_relay_pool_behavior oracle=test:the_model_relay_passes_its_self_test: Relay self-test pins keep-alive reuse pool bounds partial body discard single-pass JSON parsing and circuit breaker transitions
+  positive p_relay_behavior oracle=test:model_relay_pool_json_and_breaker_behavior_oracle: Behavior oracle exercises parse_target single-pass JSON pool bounds TTL circuit breaker transitions release_probe and no-trip semantics
+  positive p_behavioral_oracle oracle=test:phase19_intent_spec_net_contract_oracle: Behavior contract keeps web prototype guards bounded parallel probes relay pool single-pass JSON and circuit breaker invariants
+  counterexample c_relay_pool_bypass oracle=test:model_relay_pool_json_and_breaker_refusal_contract: Socket reuse after partial body unbounded pools or per-request connections must never pass
+  counterexample c_relay_parse_bypass oracle=test:model_relay_pool_json_and_breaker_refusal_contract: Repeated JSON parsing in-place parsed mutation non-http schemes or dropped malformed-body fallback must never pass
+  counterexample c_relay_breaker_bypass oracle=test:model_relay_pool_json_and_breaker_refusal_contract: Wedged half-open probes breaker trips without failover or retries while open must never pass

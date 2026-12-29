@@ -5741,7 +5741,11 @@
         "crates/spawn-cli/tests/intent_spec_net_phase18.rs",
         "spec/intent/redact-cow-fast-path-rules-and-policy-scopes.intent",
         "spec/intent/feature-priority-fatality-heat-blast-scoring.intent",
-        "spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent"
+        "spec/intent/postgres-assign-source-prelock-and-remote-return-lock-order.intent",
+        "crates/spawn-cli/tests/intent_spec_net_phase19.rs",
+        "spec/intent/web-prototype-key-guard-and-own-dictionary-invariants.intent",
+        "spec/intent/feature-observe-bounded-parallel-probes-and-order-preservation.intent",
+        "spec/intent/model-relay-pool-single-pass-json-and-circuit-breaker.intent"
       ],
       "relations": [
         {

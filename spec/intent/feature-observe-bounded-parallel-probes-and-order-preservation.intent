@@ -1,0 +1,17 @@
+# Spec 57: Bounded parallel feature_observe effect probes with order preservation
+# Anchors PR #1257: probe_registry evaluates effect_probe targets through
+# evaluate_probes_bounded with MAX_PARALLEL_PROBES 8 scoped workers and atomic
+# index claiming while preserving target order and serde row alignment.
+
+node feature-observe-bounded-parallel-probes-and-order-preservation
+  must_hold: feature_observe evaluate_probes_bounded caps workers at items len min max_workers max 1 runs a single-worker direct map fast path returns empty for empty input and maps worker panics to probe worker panicked errors
+  must_hold: evaluate_probes_bounded claims indices with AtomicUsize fetch_add Ordering Relaxed over std::thread scope workers stores each outcome by original index and returns outcomes in target order while probe_registry evaluates effect probes through it with MAX_PARALLEL_PROBES 8 and zips outcomes to targets for counts and serde rows
+  must_hold: feature_observe unit test bounded_parallel_probes_preserve_order_and_bound_concurrency asserts peak concurrency is above one and at most MAX_PARALLEL_PROBES preserves per-index outcomes and accepts empty input
+  must_not: Evaluate effect probes sequentially in probe_registry spawn one unbounded thread per probe or lose original target order when collecting outcomes
+  must_not: Return fewer outcomes than targets drop worker join errors or sort outcomes instead of writing original index slots
+  must_not: Remove the bounded concurrency and order preservation unit test or raise MAX_PARALLEL_PROBES above 8 without a bound
+  positive p_parallel_source oracle=test:feature_observe_bounded_parallel_source_contract: Source contract pins MAX_PARALLEL_PROBES 8 atomic index claiming thread scope ordered slots panic mapping and probe_registry zip
+  positive p_parallel_unit oracle=test:bounded_parallel_probes_preserve_order_and_bound_concurrency: Unit test pins bounded peak concurrency ordered per-index outcomes and empty input for evaluate_probes_bounded
+  positive p_behavioral_oracle oracle=test:phase19_intent_spec_net_contract_oracle: Behavior contract keeps web prototype guards bounded parallel probes relay pool single-pass JSON and circuit breaker invariants
+  counterexample c_parallel_unbounded oracle=test:feature_observe_bounded_parallel_refusal_contract: Sequential probes unbounded threads or promoted MAX_PARALLEL_PROBES bounds must never pass
+  counterexample c_parallel_disorder oracle=test:feature_observe_bounded_parallel_refusal_contract: Lost target order dropped worker join errors or absent concurrency test coverage must never pass
