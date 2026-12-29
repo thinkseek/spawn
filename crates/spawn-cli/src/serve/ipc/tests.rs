@@ -201,6 +201,66 @@ fn ipc_pool_reuse_eviction_and_end_to_end_pg_routes() {
 }
 
 #[test]
+fn ipc_pool_zero_io_return_idle_probe_and_dead_eviction() {
+    let schema = spawn_postgres::testing::TestSchema::new("ipc_pool_evict");
+    let admin_store = schema.store();
+    let owner = spawn_postgres::testing::common::schema_url(&schema);
+    let reader_url = spawn_postgres::role_url_with_passfile(&owner, "spawn_reader", None).unwrap();
+
+    let pool = RoleConnPool::new(
+        "reads",
+        Zeroizing::new(reader_url),
+        2,
+        Duration::from_millis(200),
+    );
+
+    // 1. Fresh checkout + zero-I/O return + reuse keeps the same live backend PID.
+    let c1 = pool.checkout_verified().unwrap();
+    assert!(!c1.is_closed());
+    let pid1 = c1.backend_pid().unwrap();
+    drop(c1);
+    let c2 = pool.checkout_verified().unwrap();
+    assert!(c2.was_reused_for_test());
+    assert_eq!(c2.backend_pid().unwrap(), pid1);
+    assert_eq!(pool.open_conns(), 1);
+    assert_eq!(pool.peak_open_conns(), 1);
+
+    // 2. Closed connection is evicted by PoolSlot::drop via zero-I/O is_closed() even without mark_broken().
+    let mut admin = postgres::Client::connect(&owner, postgres::NoTls).unwrap();
+    admin
+        .execute("select pg_terminate_backend($1, 5000)", &[&pid1])
+        .unwrap();
+    assert!(c2.backend_pid().is_err());
+    assert!(c2.is_closed());
+    drop(c2);
+    assert_eq!(pool.stats(), (0, 0));
+    assert_eq!(pool.open_conns(), 0);
+
+    // 3. Freshly idle (<30s) connection terminated server-side is evicted and retried by with_read().
+    let c3 = pool.checkout_verified().unwrap();
+    let pid3 = c3.backend_pid().unwrap();
+    drop(c3);
+    admin
+        .execute("select pg_terminate_backend($1, 5000)", &[&pid3])
+        .unwrap();
+    let pid_after_retry =
+        super::with_read(&pool, spawn_postgres::PostgresStore::backend_pid).unwrap();
+    assert_ne!(pid_after_retry, pid3);
+    assert_eq!(pool.stats(), (0, 1));
+
+    // 4. Connection aged past IDLE_VERIFY_AFTER is probed on checkout_verified() and replaced if dead.
+    admin
+        .execute("select pg_terminate_backend($1, 5000)", &[&pid_after_retry])
+        .unwrap();
+    pool.age_idle_for_test(Duration::from_mins(1));
+    let c4 = pool.checkout_verified().unwrap();
+    assert!(!c4.was_reused_for_test());
+    let pid4 = c4.backend_pid().unwrap();
+    assert_ne!(pid4, pid_after_retry);
+    drop((c4, admin_store));
+}
+
+#[test]
 fn ipc_crlf_line_cap_and_connection_ceiling_are_bounded() {
     let dir = short_uds_sock_dir("ipc-hardening");
     let sock = dir.join("ipc.sock");

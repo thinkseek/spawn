@@ -535,6 +535,8 @@ create index if not exists spawn_commands_finished_at_ms on spawn_commands (fini
     where finished_at_ms is not null;
 create index if not exists spawn_commands_principal_idem_pattern on spawn_commands (principal, idempotency_key text_pattern_ops)
     where idempotency_key is not null;
+create index if not exists spawn_commands_human_intent on spawn_commands (created_at_ms, id)
+    where principal in ('human', 'spawn');
 
 -- A grant either lets a principal read an agent's views (`read`) or also submit commands for it (`all`).
 create table if not exists spawn_grants (
@@ -12427,6 +12429,7 @@ select r.at_ms, case r.type when 'mission.paused' then 'pause' else 'resume' end
        spawn_experience_int(r.record -> 'id'), null, null, null
 from spawn_experience_records r
 where r.type in ('mission.resumed', 'mission.paused', 'mission.unpaused') and spawn_experience_int(r.record -> 'id') is not null
+  and (r.type <> 'mission.resumed' or r.record ->> 'by' in ('human', 'owner'))
 union all
 select r.at_ms, 'owner_task', a.mission_id, a.task_id, null, null
   from spawn_experience_records r
