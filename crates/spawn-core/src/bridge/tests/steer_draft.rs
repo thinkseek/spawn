@@ -75,7 +75,11 @@ impl TerminalHost for SteerHost {
     ) -> Result<(), KeySendError> {
         self.inner
             .send_key_chords(terminal, workspace, keys, expected_guard)?;
-        let specs: Vec<String> = keys.as_slice().iter().map(KeyChord::to_herdr_spec).collect();
+        let specs: Vec<String> = keys
+            .as_slice()
+            .iter()
+            .map(KeyChord::to_herdr_spec)
+            .collect();
         for spec in &specs {
             if spec == "esc" && self.draft_after_escape && terminal == &self.target {
                 self.inner.set_pane(terminal, DRAFTED);
@@ -211,10 +215,7 @@ fn setup_running_session(
     drive_work(&mut bridge, &store, || {
         command_outcome(&store, start_id).is_some()
     });
-    assert_eq!(
-        command_outcome(&store, start_id),
-        Some(Outcome::Succeeded)
-    );
+    assert_eq!(command_outcome(&store, start_id), Some(Outcome::Succeeded));
     mark_turn_stopped(&store, start_id, "turn-0");
     store.set_pane(&terminal, initial_pane);
     (store, host, bridge, terminal)
@@ -263,7 +264,13 @@ fn master_steer_clears_multi_line_draft_within_bound_then_delivers() {
 #[test]
 fn master_steer_persistent_draft_is_bounded_and_keeps_attempt_ttl() {
     let (store, host, mut bridge, _) = setup_running_session(DRAFTED, 0, false, 2);
-    let cmd_id = submit_input(&store, "human", "steer-stuck", "still drafted", &["master:steer"]);
+    let cmd_id = submit_input(
+        &store,
+        "human",
+        "steer-stuck",
+        "still drafted",
+        &["master:steer"],
+    );
 
     drive_work(&mut bridge, &store, || {
         command_outcome(&store, cmd_id).is_some()
@@ -337,7 +344,13 @@ fn master_steer_clear_error_falls_back_to_waiting_without_infinite_loop() {
     mark_turn_stopped(&store, start_id, "turn-0");
     store.set_pane(&terminal, DRAFTED);
 
-    let cmd_id = submit_input(&store, "human", "steer-err", "retry later", &["master:steer"]);
+    let cmd_id = submit_input(
+        &store,
+        "human",
+        "steer-err",
+        "retry later",
+        &["master:steer"],
+    );
     drive_work(&mut bridge, &store, || {
         command_outcome(&store, cmd_id).is_some()
     });

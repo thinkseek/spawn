@@ -126,13 +126,7 @@ impl Bridge {
         } else {
             WaitHistory::Fresh
         };
-        self.type_when_ready(
-            claimed,
-            &active,
-            text,
-            shown,
-            InputMode { history, kind },
-        )
+        self.type_when_ready(claimed, &active, text, shown, InputMode { history, kind })
     }
 
     fn type_when_ready(
@@ -251,9 +245,7 @@ impl Bridge {
         };
         if self.terminal_gone(active) {
             if waits(&claimed.principal) {
-                return self
-                    .not_yet(claimed, active, shown, None, false)
-                    .map(Some);
+                return self.not_yet(claimed, active, shown, None, false).map(Some);
             }
             return Ok(Some(Handled::Finished(Outcome::Failed(format!(
                 "terminal disappeared: {error}"
