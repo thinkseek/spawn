@@ -11,7 +11,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 
 import {
   TRUTH_INFO,
@@ -66,16 +66,18 @@ const SIGNAL_TONE: Record<SpineWorkSignal["kind"], string> = {
   idle: "bg-muted text-muted-foreground",
 };
 
-export function TruthBadge(p: {
-  feature: Feature;
-  locale: FeatureLocale;
-  title?: string;
-  badgeAttr?: "data-single-truth" | "data-single-truth-badge";
-}) {
+function TruthBadge(p: { feature: Feature; locale: FeatureLocale; title?: string }) {
   const truth = p.feature.single_truth;
   const info = TRUTH_INFO[truth.kind];
-  const inner = (
-    <>
+  return (
+    <span
+      data-single-truth={truth.kind}
+      title={p.title ?? featureTruthDetail(truth, p.locale)}
+      className={cx(
+        "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
+        info.badge,
+      )}
+    >
       {truth.kind === "unverified_live_drift" ? (
         <ShieldAlert size={10} aria-hidden="true" />
       ) : truth.kind === "verified" || truth.kind === "live" ? (
@@ -84,25 +86,11 @@ export function TruthBadge(p: {
         <span className={cx("size-1.5 rounded-full", info.dot)} />
       )}
       {featureTruthLabel(truth.kind, p.locale)}
-    </>
-  );
-  const cls = cx(
-    "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
-    info.badge,
-  );
-  const tip = p.title ?? featureTruthDetail(truth, p.locale);
-  return p.badgeAttr === "data-single-truth-badge" ? (
-    <span data-single-truth-badge={truth.kind} title={tip} className={cls}>
-      {inner}
-    </span>
-  ) : (
-    <span data-single-truth={truth.kind} title={tip} className={cls}>
-      {inner}
     </span>
   );
 }
 
-export function TruthBar(p: { counts: SingleTruthCounts; className?: string; minWidth?: string }) {
+function TruthBar(p: { counts: SingleTruthCounts; className?: string; minWidth?: string }) {
   return (
     <span
       aria-hidden="true"
@@ -119,7 +107,7 @@ export function TruthBar(p: { counts: SingleTruthCounts; className?: string; min
   );
 }
 
-export function ActiveSpineView(p: ActiveSpineViewProps) {
+export const ActiveSpineView = memo(function ActiveSpineView(p: ActiveSpineViewProps) {
   const { mission, model, selectedNodeId, relationIndex, truthFilter = null } = p;
   const { onSelectTruthFilter, onSelectFeature, onResetFocus, onOpenSession } = p;
   const { locale, t } = useLocale();
@@ -164,7 +152,10 @@ export function ActiveSpineView(p: ActiveSpineViewProps) {
     );
   }, [focused, truthFilter, model.spine, mission.features, resolvedRelations]);
 
-  const totalCaps = landscapeGroups.reduce((s, g) => s + g.total, 0);
+  const totalCaps = useMemo(
+    () => landscapeGroups.reduce((s, g) => s + g.total, 0),
+    [landscapeGroups],
+  );
   const countText =
     totalCaps < mission.features.length
       ? t(
@@ -624,4 +615,4 @@ export function ActiveSpineView(p: ActiveSpineViewProps) {
       </div>
     </div>
   );
-}
+});

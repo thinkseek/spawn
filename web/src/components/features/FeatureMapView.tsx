@@ -91,14 +91,16 @@ import {
   validateFeatureGraph,
 } from "../../featuresGraph";
 import { Card, Drawer, FOCUS_RING, LiveStatus, PageHeader, TONE_CHIP, chip, cx, tr, useLocale } from "../ui";
-import { ActiveSpineView } from "./ActiveSpineView";
 import { FeatureInspector } from "./FeatureInspector";
 import { FeatureMindMap } from "./FeatureMindMap";
 import { RootIntentBar } from "./RootIntentBar";
 
-// Coverage reads its own APIs and is the less visited tab: its own chunk.
+// Coverage and Dependencies (ActiveSpineView) are secondary tabs: keep them in their own lazy chunks.
 const CoveragePage = retryableLazy(() =>
   import("./CoveragePage").then((module) => ({ default: module.CoveragePage })),
+);
+const ActiveSpineView = retryableLazy(() =>
+  import("./ActiveSpineView").then((module) => ({ default: module.ActiveSpineView })),
 );
 
 export type ViewMode = "spine" | "mindmap" | "columns";
@@ -125,6 +127,10 @@ interface FeatureMapViewProps {
  * map (dependencies, mind map, state columns); a click on any capability
  * opens its inspector. States remain strictly server-derived from Spawn's
  * event log. */
+const EMPTY_AB_MAP: ReadonlyMap<string, FeatureAbRollup> = new Map();
+const EMPTY_FILE_INDEX = buildFileIndex([]);
+const EMPTY_RELATION_INDEX = buildRelationIndex([]);
+
 export function FeatureMapView({
   onOpenSession,
   coverage,
@@ -132,7 +138,7 @@ export function FeatureMapView({
   initialMissionId = null,
   readOnly = true,
 }: FeatureMapViewProps) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   // The map paints at once from the page's last read, then reads again; a
   // landing or task change (the stream's "missions") reads it sooner.
   const poll = useStorePoll("features", fetchFeatureMap, 15_000, {
@@ -175,42 +181,58 @@ export function FeatureMapView({
   );
 
   const data = poll.data;
-  const mission =
-    data?.missions.find((entry) => entry.id === chosen) ?? data?.missions[0] ?? null;
-  // The columns view's root-intent slice and its own single-truth counts: a
-  // filtered column header must never show the whole mission's totals, while
-  // the unfiltered view keeps the server's own counts.
+  const mission = useMemo(
+    () => data?.missions.find((entry) => entry.id === chosen) ?? data?.missions[0] ?? null,
+    [data, chosen],
+  );
+  // The columns view's root-intent slice and its own single-truth counts.
   const intentFeatures = useMemo(
-    () => (mission ? featuresForIntent(mission.features, intentFilter) : []),
-    [mission, intentFilter],
+    () => (!coverage && mission ? featuresForIntent(mission.features, intentFilter) : []),
+    [coverage, mission, intentFilter],
   );
-  const activeIntentClause =
-    mission && intentFilter.kind === "clause"
-      ? (mission.intent.find((clause) => clause.id === intentFilter.clause_id) ?? null)
-      : null;
+  const activeIntentClause = useMemo(
+    () =>
+      !coverage && mission && intentFilter.kind === "clause"
+        ? (mission.intent.find((clause) => clause.id === intentFilter.clause_id) ?? null)
+        : null,
+    [coverage, mission, intentFilter],
+  );
   const intentMatchedIds = useMemo(
-    () => (intentFilter.kind === "clause" ? new Set(intentFeatures.map((f) => f.id)) : null),
-    [intentFilter.kind, intentFeatures],
+    () => (!coverage && intentFilter.kind === "clause" ? new Set(intentFeatures.map((f) => f.id)) : null),
+    [coverage, intentFilter.kind, intentFeatures],
   );
-  const intentTruthCounts =
-    mission && intentFilter.kind === "all"
-      ? mission.graph.single_truth_counts
-      : countSingleTruth(intentFeatures);
+  const intentTruthCounts = useMemo(
+    () =>
+      mission && intentFilter.kind === "all"
+        ? mission.graph.single_truth_counts
+        : countSingleTruth(intentFeatures),
+    [mission, intentFilter.kind, intentFeatures],
+  );
+  const isColumns = !coverage && viewMode === "columns";
   const columnFeatures = useMemo(() => {
-    const filtered = intentFeatures.filter((f) => {
-      if (priorityFilter === "main") return f.priority?.chain === "main";
-      if (priorityFilter === "p01") return f.priority?.band === "P0" || f.priority?.band === "P1";
-      return true;
-    });
+    if (!isColumns) return [];
+    const filtered =
+      priorityFilter === "all"
+        ? intentFeatures
+        : intentFeatures.filter((f) =>
+            priorityFilter === "main"
+              ? f.priority?.chain === "main"
+              : f.priority?.band === "P0" || f.priority?.band === "P1",
+          );
     return [...filtered].sort(
       (a, b) => (b.priority?.priority_score ?? -1) - (a.priority?.priority_score ?? -1),
     );
-  }, [intentFeatures, priorityFilter]);
-  const columnTruthCounts =
-    priorityFilter === "all" ? intentTruthCounts : countSingleTruth(columnFeatures);
+  }, [isColumns, intentFeatures, priorityFilter]);
+  const columnTruthCounts = useMemo(
+    () => (!isColumns || priorityFilter === "all" ? intentTruthCounts : countSingleTruth(columnFeatures)),
+    [isColumns, priorityFilter, intentTruthCounts, columnFeatures],
+  );
+  const truthColumns = useMemo(
+    () => (isColumns ? groupByTruth(columnFeatures) : []),
+    [isColumns, columnFeatures],
+  );
 
-  // Non-blocking read-only enrichment from `/api/features/truth`: the map
-  // renders without it, and the header says when it is missing or vacuous.
+  // Non-blocking read-only enrichment from `/api/features/truth`.
   const missionId = mission?.id ?? null;
   const abUrl = missionId !== null ? `/api/scorecard?mission=${missionId}&since=90d` : "/api/scorecard?since=90d";
   const abPoll = useStorePoll(
@@ -220,12 +242,12 @@ export function FeatureMapView({
     { initial: () => peekApi(abUrl, normalizeScorecardAbScopes) },
   );
   const abByFeature = useMemo(() => {
-    if (!mission || !abPoll.data) return new Map<string, FeatureAbRollup>();
+    if (coverage || !mission || !abPoll.data) return EMPTY_AB_MAP;
     const scope =
       abPoll.data.find((s) => s.mission === mission.id) ??
       abPoll.data.find((s) => s.scope === "fleet");
-    return scope ? rollupAbByFeature(scope.abExperiments, buildFeatureLookup([mission])) : new Map<string, FeatureAbRollup>();
-  }, [mission, abPoll.data]);
+    return scope ? rollupAbByFeature(scope.abExperiments, buildFeatureLookup([mission])) : EMPTY_AB_MAP;
+  }, [coverage, mission, abPoll.data]);
   // A clause selected on one mission never filters another mission's map.
   useEffect(() => {
     setIntentFilter((prev) => (prev.kind === "all" ? prev : { kind: "all" }));
@@ -301,20 +323,20 @@ export function FeatureMapView({
   }, [missionId, truthSupported]);
 
   const tree = useMemo(
-    () => (mission ? buildFeatureMindMapTree(mission, { groupingMode }) : null),
-    [mission, groupingMode],
+    () => (!coverage && mission ? buildFeatureMindMapTree(mission, { groupingMode }) : null),
+    [coverage, mission, groupingMode],
   );
   const fileIndex = useMemo(
-    () => buildFileIndex(mission?.features ?? []),
-    [mission?.features],
+    () => (!coverage && selectedNodeId !== null && mission ? buildFileIndex(mission.features) : EMPTY_FILE_INDEX),
+    [coverage, selectedNodeId !== null, mission],
   );
   const relationIndex = useMemo(
-    () => buildRelationIndex(mission?.features ?? []),
-    [mission?.features],
+    () => (!coverage && mission ? buildRelationIndex(mission.features) : EMPTY_RELATION_INDEX),
+    [coverage, mission],
   );
   const graphIssues = useMemo(
-    () => validateFeatureGraph(mission?.features ?? []),
-    [mission?.features],
+    () => (!coverage && mission ? validateFeatureGraph(mission.features) : []),
+    [coverage, mission],
   );
 
   // Clear selection if the selected node no longer exists in the active mission tree.
@@ -328,6 +350,9 @@ export function FeatureMapView({
     setSelectedNodeId(nodeId);
     setFocusTrigger((n) => n + 1);
   }, []);
+  const handleCloseInspector = useCallback(() => setSelectedNodeId(null), []);
+  const handleClearIntentFilter = useCallback(() => setIntentFilter({ kind: "all" }), []);
+  const handleToggleFullscreen = useCallback(() => setMindMapFullscreen((on) => !on), []);
 
   const selectedNode = selectedNodeId && tree ? (tree.nodes[selectedNodeId] ?? null) : null;
   const fullscreen = mindMapFullscreen && viewMode === "mindmap" && !coverage;
@@ -361,8 +386,11 @@ export function FeatureMapView({
   }, [fullscreen, inspectorOpen]);
   const focusFeatureId = selectedNode?.feature?.id ?? null;
   const activeSpine = useMemo(
-    () => (mission ? buildActiveSpineModel(mission, relationIndex, focusFeatureId) : null),
-    [mission, relationIndex, focusFeatureId],
+    () =>
+      !coverage && viewMode === "spine" && mission
+        ? buildActiveSpineModel(mission, relationIndex, focusFeatureId)
+        : null,
+    [coverage, viewMode, mission, relationIndex, focusFeatureId],
   );
 
   const intentBar = mission && mission.intent.length > 0 && (
@@ -389,22 +417,21 @@ export function FeatureMapView({
         truthRead?.kind === "unavailable"),
   );
   const liveUpdatedLabel = data
-    ? tr(
-        locale,
+    ? t(
         `更新于 ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
         `Updated ${relativeTime(freshAt(data.generated_at_ms, poll.checkedAt), locale)}`,
       )
-    : tr(locale, "连接中", "Connecting");
+    : t("连接中", "Connecting");
   const liveTotal = mission ? mission.features.length : 0;
   const liveReady = mission ? mission.graph.single_truth_counts.live : 0;
   const verifiedReady = mission ? mission.graph.single_truth_counts.verified : 0;
   const truthBadge = (() => {
     if (coverage || truthRead?.kind !== "loaded") return null;
-    const t = truthRead.truth;
-    const verdict = truthVerdict(t);
+    const trd = truthRead.truth;
+    const verdict = truthVerdict(trd);
     if (verdict.kind === "unchecked") return null;
-    const issues = t.counts.enforced_violations + t.purity.counts.error + t.projection.unowned;
-    const clean = verdict.kind === "match" && t.purity.clean && t.projection.unowned === 0;
+    const issues = trd.counts.enforced_violations + trd.purity.counts.error + trd.projection.unowned;
+    const clean = verdict.kind === "match" && trd.purity.clean && trd.projection.unowned === 0;
     return (
       <button
         type="button"
@@ -412,15 +439,13 @@ export function FeatureMapView({
         onClick={onOpenCoverage}
         title={
           clean
-            ? tr(
-                locale,
-                `全量扫描已通过：${t.graph.files} 个代码文件 / ${t.graph.edges} 条依赖边 · 0 未归属 · 0 违规 · 纯度干净（点击查看覆盖与依赖真值）`,
-                `Full scan clean: ${t.graph.files} code files / ${t.graph.edges} edges · 0 unowned · 0 violations · purity clean (open Coverage)`,
+            ? t(
+                `全量扫描已通过：${trd.graph.files} 个代码文件 / ${trd.graph.edges} 条依赖边 · 0 未归属 · 0 违规 · 纯度干净（点击查看覆盖与依赖真值）`,
+                `Full scan clean: ${trd.graph.files} code files / ${trd.graph.edges} edges · 0 unowned · 0 violations · purity clean (open Coverage)`,
               )
-            : tr(
-                locale,
-                `代码接线存在 ${issues} 项问题（违规 ${t.counts.enforced_violations} / 纯度 ${t.purity.counts.error} / 未归属 ${t.projection.unowned}），点击排查`,
-                `${issues} wiring issue(s) (violations ${t.counts.enforced_violations} / purity ${t.purity.counts.error} / unowned ${t.projection.unowned})`,
+            : t(
+                `代码接线存在 ${issues} 项问题（违规 ${trd.counts.enforced_violations} / 纯度 ${trd.purity.counts.error} / 未归属 ${trd.projection.unowned}），点击排查`,
+                `${issues} wiring issue(s) (violations ${trd.counts.enforced_violations} / purity ${trd.purity.counts.error} / unowned ${trd.projection.unowned})`,
               )
         }
         className={cx(
@@ -430,9 +455,7 @@ export function FeatureMapView({
         )}
       >
         {clean ? <ShieldCheck size={12} aria-hidden="true" /> : <OctagonAlert size={12} aria-hidden="true" />}
-        {clean
-          ? tr(locale, `接线已验 · ${t.graph.files} 文件`, `Wired · ${t.graph.files} files`)
-          : tr(locale, `接线异常 ${issues}`, `${issues} link issues`)}
+        {clean ? t(`接线已验 · ${trd.graph.files} 文件`, `Wired · ${trd.graph.files} files`) : t(`接线异常 ${issues}`, `${issues} link issues`)}
       </button>
     );
   })();
@@ -451,41 +474,49 @@ export function FeatureMapView({
       )}
     >
       <ListTree size={13} aria-hidden="true" />
-      <span>
-        {mission.intent.length > 0
-          ? tr(locale, `根意图 ${mission.intent.length}`, `Intent ${mission.intent.length}`)
-          : tr(locale, "详情", "Details")}
-      </span>
+      <span>{mission.intent.length > 0 ? t(`根意图 ${mission.intent.length}`, `Intent ${mission.intent.length}`) : t("详情", "Details")}</span>
       {liveTotal > 0 && (
         <span
           className={cx(
             "hidden rounded-chip px-1.5 py-px text-micro font-medium sm:inline",
-            liveReady > 0
-              ? "bg-ok-tint text-success"
-              : verifiedReady > 0
-                ? "bg-info-tint text-info"
-                : "bg-muted text-muted-foreground",
+            liveReady > 0 ? "bg-ok-tint text-success" : verifiedReady > 0 ? "bg-info-tint text-info" : "bg-muted text-muted-foreground",
           )}
         >
           {liveReady > 0
             ? verifiedReady > 0
-              ? tr(locale, `已上线 ${liveReady} · 已验 ${verifiedReady}/${liveTotal}`, `${liveReady} live · ${verifiedReady}/${liveTotal} verified`)
-              : tr(locale, `已上线 ${liveReady}/${liveTotal}`, `${liveReady}/${liveTotal} live`)
+              ? t(`已上线 ${liveReady} · 已验 ${verifiedReady}/${liveTotal}`, `${liveReady} live · ${verifiedReady}/${liveTotal} verified`)
+              : t(`已上线 ${liveReady}/${liveTotal}`, `${liveReady}/${liveTotal} live`)
             : verifiedReady > 0
-              ? tr(locale, `已验证 ${verifiedReady}/${liveTotal}`, `${verifiedReady}/${liveTotal} verified`)
-              : tr(locale, `待证明 ${liveTotal}`, `0/${liveTotal} proven`)}
+              ? t(`已验证 ${verifiedReady}/${liveTotal}`, `${verifiedReady}/${liveTotal} verified`)
+              : t(`待证明 ${liveTotal}`, `0/${liveTotal} proven`)}
         </span>
       )}
       {mission.unmapped.length > 0 && (
         <span className="hidden sm:inline text-faint-foreground">
-          {tr(locale, `· 未映射 ${mission.unmapped.length}`, `· ${mission.unmapped.length} unmapped`)}
+          {t(`· 未映射 ${mission.unmapped.length}`, `· ${mission.unmapped.length} unmapped`)}
         </span>
       )}
-      {hasMapIssues && (
-        <OctagonAlert size={13} className="text-destructive" aria-label={tr(locale, "查看异常", "View issues")} />
-      )}
+      {hasMapIssues && <OctagonAlert size={13} className="text-destructive" aria-label={t("查看异常", "View issues")} />}
     </button>
   ) : null;
+
+  const selectedAbRollup = selectedNode?.feature ? (abByFeature.get(selectedNode.feature.id) ?? null) : null;
+  const inspectorCommon =
+    mission && tree && selectedNode
+      ? {
+          mission,
+          node: selectedNode,
+          tree,
+          fileIndex,
+          relationIndex,
+          truth: truthData,
+          abRollup: selectedAbRollup,
+          onSelectNode: handleJumpToNode,
+          onOpenSession,
+          onClose: handleCloseInspector,
+        }
+      : null;
+  const mainChainCount = mission?.priority_summary?.chains.find((c) => c.tier === "main")?.capabilities ?? 0;
 
   return (
     <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
@@ -539,39 +570,29 @@ export function FeatureMapView({
           </h1>
         }
         leading={
-          /* View mode toggle: Mind Map (default) vs Dependencies vs States vs Coverage */
           <div
             className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
             role="group"
-            aria-label={tr(locale, "能力地图视图模式", "Feature map view mode")}
+            aria-label={t("能力地图视图模式", "Feature map view mode")}
           >
-            <button
-              type="button"
-              onClick={() => showMap("mindmap")}
-              aria-pressed={!coverage && viewMode === "mindmap"}
-              className={cx(chip(!coverage && viewMode === "mindmap"), "shrink-0", FOCUS_RING)}
-            >
-              <Network size={13} />
-              {tr(locale, "导图", "Mind map")}
-            </button>
-            <button
-              type="button"
-              onClick={() => showMap("spine")}
-              aria-pressed={!coverage && viewMode === "spine"}
-              className={cx(chip(!coverage && viewMode === "spine"), "shrink-0", FOCUS_RING)}
-            >
-              <GitBranch size={13} />
-              {tr(locale, "依赖", "Dependencies")}
-            </button>
-            <button
-              type="button"
-              onClick={() => showMap("columns")}
-              aria-pressed={!coverage && viewMode === "columns"}
-              className={cx(chip(!coverage && viewMode === "columns"), "shrink-0", FOCUS_RING)}
-            >
-              <LayoutGrid size={13} />
-              {tr(locale, "状态", "States")}
-            </button>
+            {(
+              [
+                ["mindmap", Network, t("导图", "Mind map")],
+                ["spine", GitBranch, t("依赖", "Dependencies")],
+                ["columns", LayoutGrid, t("状态", "States")],
+              ] as const
+            ).map(([mode, Icon, label]) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => showMap(mode)}
+                aria-pressed={!coverage && viewMode === mode}
+                className={cx(chip(!coverage && viewMode === mode), "shrink-0", FOCUS_RING)}
+              >
+                <Icon size={13} />
+                {label}
+              </button>
+            ))}
             <button
               type="button"
               onClick={onOpenCoverage}
@@ -579,7 +600,7 @@ export function FeatureMapView({
               className={cx(chip(coverage), "shrink-0", FOCUS_RING)}
             >
               <FileSearch size={13} />
-              {tr(locale, "覆盖", "Coverage")}
+              {t("覆盖", "Coverage")}
             </button>
           </div>
         }
@@ -667,16 +688,17 @@ export function FeatureMapView({
         <div className="relative z-[60]">
           <Drawer
             width="max-w-xl"
-            header={<h2 className="text-body font-semibold">{tr(locale, "地图详情", "Map details")}</h2>}
+            header={<h2 className="text-body font-semibold">{t("地图详情", "Map details")}</h2>}
             onClose={() => setMapInfoOpen(false)}
           >
             <div className="flex min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain p-4">
               {intentBar}
               <TruthNote read={truthRead} noBacklog={mission.backlog_mode === "none"} />
-              <MissionHeaderStack
+              {mission.backlog_error && <BacklogError mission={mission} />}
+              {mission.mapping.error && <MappingError mission={mission} />}
+              <MissionHead
                 mission={mission}
                 graphIssues={graphIssues}
-                showBlocker={false}
                 truthFilter={truthFilter}
                 onSelectTruthFilter={viewMode === "spine" || viewMode === "columns" ? setTruthFilter : undefined}
                 onOpenCoverage={() => {
@@ -708,42 +730,30 @@ export function FeatureMapView({
               )
             : tr(locale, "正在读取能力地图…", "Reading the map…")}
         </div>
-      ) : !mission || !tree || !activeSpine ? (
+      ) : !mission || !tree ? (
         <div className="grid flex-1 place-items-center px-6 text-center text-label text-muted-foreground">
-          {tr(locale, "当前没有包含能力地图的开放任务。", "No open objective mission has a capability map.")}
+          {t("当前没有包含能力地图的开放任务。", "No open objective mission has a capability map.")}
         </div>
-      ) : viewMode === "spine" ? (
+      ) : viewMode === "spine" && activeSpine ? (
         <div
           data-spine-scroll-shell="true"
           className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 py-3 sm:px-5 xl:overflow-y-hidden"
         >
           <div className="flex shrink-0 flex-col gap-3 xl:min-h-0 xl:flex-1 xl:shrink xl:flex-row">
-            <ActiveSpineView
-              mission={mission}
-              model={activeSpine}
-              selectedNodeId={selectedNodeId}
-              relationIndex={relationIndex}
-              truthFilter={truthFilter}
-              onSelectTruthFilter={setTruthFilter}
-              onSelectFeature={handleJumpToNode}
-              onResetFocus={() => setSelectedNodeId(null)}
-              onOpenSession={onOpenSession}
-            />
-            {selectedNode && (
-              <InspectorDrawer
+            <Suspense fallback={<div className="min-h-0 flex-1" />}>
+              <ActiveSpineView
                 mission={mission}
-                node={selectedNode}
-                tree={tree}
-                fileIndex={fileIndex}
+                model={activeSpine}
+                selectedNodeId={selectedNodeId}
                 relationIndex={relationIndex}
-                truth={truthData}
-                abRollup={selectedNode.feature ? (abByFeature.get(selectedNode.feature.id) ?? null) : null}
-                desktopBreakpoint="xl"
-                onSelectNode={handleJumpToNode}
+                truthFilter={truthFilter}
+                onSelectTruthFilter={setTruthFilter}
+                onSelectFeature={handleJumpToNode}
+                onResetFocus={handleCloseInspector}
                 onOpenSession={onOpenSession}
-                onClose={() => setSelectedNodeId(null)}
               />
-            )}
+            </Suspense>
+            {inspectorCommon && <InspectorDrawer {...inspectorCommon} desktopBreakpoint="xl" />}
           </div>
         </div>
       ) : viewMode === "mindmap" ? (
@@ -765,36 +775,19 @@ export function FeatureMapView({
             onSelectNode={setSelectedNodeId}
             focusTrigger={focusTrigger}
             fullscreen={fullscreen}
-            onToggleFullscreen={() => setMindMapFullscreen((on) => !on)}
+            onToggleFullscreen={handleToggleFullscreen}
             fullscreenDetailsButton={fullscreen ? detailsButton : null}
             intentClause={activeIntentClause}
             intentMatchedIds={intentMatchedIds}
-            onClearIntentFilter={() => setIntentFilter({ kind: "all" })}
+            onClearIntentFilter={handleClearIntentFilter}
             abByFeature={abByFeature}
             canvasOverlay={
-              // The inspector floats over the canvas, in and out of
-              // fullscreen: opening it never resizes the map, and the map
-              // pans the selected card into the part left in view. A sheet
-              // from the bottom on a phone, a panel on the right above.
-              selectedNode ? (
+              inspectorCommon ? (
                 <div
                   data-mindmap-overlay-drawer="true"
                   className="absolute inset-x-0 bottom-0 z-30 flex h-[56%] flex-col overflow-hidden rounded-t-card border-t border-surface-border bg-surface shadow-raised md:inset-x-auto md:inset-y-0 md:right-0 md:h-auto md:w-[400px] md:max-w-[92vw] md:rounded-none md:border-t-0 md:border-l"
                 >
-                  <FeatureInspector
-                    mission={mission}
-                    node={selectedNode}
-                    tree={tree}
-                    fileIndex={fileIndex}
-                    relationIndex={relationIndex}
-                    truth={truthData}
-                    abRollup={selectedNode.feature ? (abByFeature.get(selectedNode.feature.id) ?? null) : null}
-                    wideAt="lg"
-                    overlay
-                    onSelectNode={handleJumpToNode}
-                    onOpenSession={onOpenSession}
-                    onClose={() => setSelectedNodeId(null)}
-                  />
+                  <FeatureInspector {...inspectorCommon} wideAt="lg" overlay />
                 </div>
               ) : null
             }
@@ -817,19 +810,9 @@ export function FeatureMapView({
                 >
                   {(
                     [
-                      ["all", tr(locale, "全部", "All")],
-                      [
-                        "main",
-                        tr(
-                          locale,
-                          `主线 (${mission.priority_summary.chains.find((c) => c.tier === "main")?.capabilities ?? 0})`,
-                          `Main (${mission.priority_summary.chains.find((c) => c.tier === "main")?.capabilities ?? 0})`,
-                        ),
-                      ],
-                      [
-                        "p01",
-                        `P0/P1 (${mission.priority_summary.p0_count + mission.priority_summary.p1_count})`,
-                      ],
+                      ["all", t("全部", "All")],
+                      ["main", t(`主线 (${mainChainCount})`, `Main (${mainChainCount})`)],
+                      ["p01", `P0/P1 (${mission.priority_summary.p0_count + mission.priority_summary.p1_count})`],
                     ] as const
                   ).map(([key, label]) => (
                     <button
@@ -858,7 +841,7 @@ export function FeatureMapView({
                   truthFilter === null && "md:grid-cols-2 xl:grid-cols-5",
                 )}
               >
-                {groupByTruth(columnFeatures)
+                {truthColumns
                   .filter((column) => truthFilter === null || column.kind === truthFilter)
                   .map((column) => (
                     <section
@@ -888,7 +871,7 @@ export function FeatureMapView({
                       </header>
                       {column.features.length === 0 ? (
                         <p className="rounded-card border border-dashed border-surface-border px-3 py-3 text-caption text-faint-foreground">
-                          {tr(locale, "暂无", "None")}
+                          {t("暂无", "None")}
                         </p>
                       ) : (
                         column.features.map((feature) => (
@@ -905,20 +888,9 @@ export function FeatureMapView({
                     </section>
                   ))}
               </div>
-              {selectedNode && (
+              {inspectorCommon && (
                 <div className="lg:sticky lg:top-0">
-                  <InspectorDrawer
-                    mission={mission}
-                    node={selectedNode}
-                    tree={tree}
-                    fileIndex={fileIndex}
-                    relationIndex={relationIndex}
-                    truth={truthData}
-                    abRollup={selectedNode.feature ? (abByFeature.get(selectedNode.feature.id) ?? null) : null}
-                    onSelectNode={handleJumpToNode}
-                    onOpenSession={onOpenSession}
-                    onClose={() => setSelectedNodeId(null)}
-                  />
+                  <InspectorDrawer {...inspectorCommon} />
                 </div>
               )}
             </div>
@@ -941,9 +913,9 @@ function TruthFilter({
   selected: FeatureTruthKind | null;
   onSelect: (next: FeatureTruthKind | null) => void;
 }) {
-  const { locale } = useLocale();
+  const { locale, t } = useLocale();
   const options: Array<{ id: FeatureTruthKind | null; label: string; total: number }> = [
-    { id: null, label: tr(locale, "全部", "All"), total: features.length },
+    { id: null, label: t("全部", "All"), total: features.length },
     ...FEATURE_TRUTH_KINDS.map((kind) => ({
       id: kind,
       label: featureTruthLabel(kind, locale),
@@ -951,7 +923,7 @@ function TruthFilter({
     })),
   ];
   return (
-    <div role="group" aria-label={tr(locale, "单一真值状态筛选", "Single-truth state filter")} className="flex flex-wrap gap-1.5">
+    <div role="group" aria-label={t("单一真值状态筛选", "Single-truth state filter")} className="flex flex-wrap gap-1.5">
       {options.map((option) => {
         const on = selected === option.id;
         const isDriftAlert = option.id === "unverified_live_drift" && option.total > 0;
@@ -967,48 +939,13 @@ function TruthFilter({
               FOCUS_RING,
             )}
           >
-            {option.id && (
-              <span className={cx("size-1.5 rounded-full", TRUTH_INFO[option.id].dot)} />
-            )}
+            {option.id && <span className={cx("size-1.5 rounded-full", TRUTH_INFO[option.id].dot)} />}
             {option.label}
             <span className="tnum ml-1">{option.total}</span>
           </button>
         );
       })}
     </div>
-  );
-}
-
-/** Above every view: the mission's real problems (only when there are any),
- * then its visual executive status head. */
-function MissionHeaderStack({
-  mission,
-  graphIssues,
-  onOpenCoverage,
-  showBlocker = true,
-  truthFilter = null,
-  onSelectTruthFilter,
-}: {
-  mission: FeatureMission;
-  graphIssues: GraphValidationIssue[];
-  onOpenCoverage: () => void;
-  showBlocker?: boolean;
-  truthFilter?: FeatureTruthKind | null;
-  onSelectTruthFilter?: (next: FeatureTruthKind | null) => void;
-}) {
-  return (
-    <>
-      {showBlocker && mission.blocker && <MissionBlocker mission={mission} />}
-      {mission.backlog_error && <BacklogError mission={mission} />}
-      {mission.mapping.error && <MappingError mission={mission} />}
-      <MissionHead
-        mission={mission}
-        graphIssues={graphIssues}
-        onOpenCoverage={onOpenCoverage}
-        truthFilter={truthFilter}
-        onSelectTruthFilter={onSelectTruthFilter}
-      />
-    </>
   );
 }
 
@@ -1077,25 +1014,18 @@ function InspectorDrawer({
 const UNMAPPED_PREVIEW_LIMIT = 10;
 
 function UnmappedNotice({ mission }: { mission: FeatureMission }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   const [expanded, setExpanded] = useState(false);
-  useEffect(() => {
-    setExpanded(false);
-  }, [mission.id]);
+  useEffect(() => setExpanded(false), [mission.id]);
   if (mission.unmapped.length === 0) return null;
   const count = mission.unmapped.length;
   const overflow = count > UNMAPPED_PREVIEW_LIMIT;
-  const shown =
-    expanded || !overflow ? mission.unmapped : mission.unmapped.slice(0, UNMAPPED_PREVIEW_LIMIT);
+  const shown = expanded || !overflow ? mission.unmapped : mission.unmapped.slice(0, UNMAPPED_PREVIEW_LIMIT);
   const remaining = count - UNMAPPED_PREVIEW_LIMIT;
   return (
     <div className="flex shrink-0 flex-wrap items-baseline gap-x-1.5 gap-y-1 rounded-card border border-surface-border bg-surface px-3 py-2 text-caption text-muted-foreground">
       <span className="font-medium text-foreground">
-        {tr(
-          locale,
-          `${count} 个目标尚未映射到任何能力：`,
-          `${count} objective${count === 1 ? "" : "s"} not in the mapping:`,
-        )}
+        {t(`${count} 个目标尚未映射到任何能力：`, `${count} objective${count === 1 ? "" : "s"} not in the mapping:`)}
       </span>
       <span className="min-w-0 break-words">
         {shown.map((objective) => objectiveName(mission.id, objective.id)).join(", ")}
@@ -1104,14 +1034,9 @@ function UnmappedNotice({ mission }: { mission: FeatureMission }) {
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
-          className={cx(
-            "shrink-0 rounded-chip px-1.5 py-px text-caption font-medium text-info hover:underline",
-            FOCUS_RING,
-          )}
+          className={cx("shrink-0 rounded-chip px-1.5 py-px text-caption font-medium text-info hover:underline", FOCUS_RING)}
         >
-          {expanded
-            ? tr(locale, "收起", "Show less")
-            : tr(locale, `展开其余 ${remaining} 个`, `Show ${remaining} more`)}
+          {expanded ? t("收起", "Show less") : t(`展开其余 ${remaining} 个`, `Show ${remaining} more`)}
         </button>
       )}
     </div>
@@ -1153,53 +1078,45 @@ function MissionBlocker({ mission }: { mission: FeatureMission }) {
   );
 }
 
-function BacklogError({ mission }: { mission: FeatureMission }) {
-  const { locale } = useLocale();
+function WarningBanner({ message, detail }: { message: string; detail: string }) {
   return (
     <div className="flex shrink-0 items-start gap-3 rounded-card border border-warning/30 bg-wait-tint px-4 py-2.5">
       <OctagonAlert size={16} className="mt-0.5 shrink-0 text-warning" />
       <div className="min-w-0 break-words text-label text-foreground">
-        {backlogExplanation(mission, locale)}
-        {tr(locale, "：", ": ")}
-        <span className="font-mono text-caption">{mission.backlog_error}</span>
+        {message}
+        <span className="font-mono text-caption">{detail}</span>
       </div>
     </div>
   );
+}
+
+function BacklogError({ mission }: { mission: FeatureMission }) {
+  const { locale, t } = useLocale();
+  return <WarningBanner message={`${backlogExplanation(mission, locale)}${t("：", ": ")}`} detail={mission.backlog_error ?? ""} />;
 }
 
 function MappingError({ mission }: { mission: FeatureMission }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   return (
-    <div className="flex shrink-0 items-start gap-3 rounded-card border border-warning/30 bg-wait-tint px-4 py-2.5">
-      <OctagonAlert size={16} className="mt-0.5 shrink-0 text-warning" />
-      <div className="min-w-0 break-words text-label text-foreground">
-        {tr(
-          locale,
-          `映射文件 ${mission.mapping.path ?? ""} 无法读取，因此改为逐条展示 backlog 目标：`,
-          `The mapping ${mission.mapping.path ?? ""} could not be read, so each backlog objective is shown instead: `,
-        )}
-        <span className="font-mono text-caption">{mission.mapping.error}</span>
-      </div>
-    </div>
+    <WarningBanner
+      message={t(
+        `映射文件 ${mission.mapping.path ?? ""} 无法读取，因此改为逐条展示 backlog 目标：`,
+        `The mapping ${mission.mapping.path ?? ""} could not be read, so each backlog objective is shown instead: `,
+      )}
+      detail={mission.mapping.error ?? ""}
+    />
   );
 }
 
-function verdictTone(verdict: MissionStatusVerdictKind): string {
-  switch (verdict) {
-    case "all_live":
-      return "bg-ok-tint text-success";
-    case "partial_live":
-      return "bg-info-tint text-info";
-    case "baseline_pending":
-      return "bg-wait-tint text-warning";
-    case "drift":
-    case "blocked":
-      return "bg-fail-tint text-destructive";
-    case "undefined_only":
-    case "empty":
-      return "bg-muted text-muted-foreground";
-  }
-}
+const VERDICT_TONE: Record<MissionStatusVerdictKind, string> = {
+  all_live: "bg-ok-tint text-success",
+  partial_live: "bg-info-tint text-info",
+  baseline_pending: "bg-wait-tint text-warning",
+  drift: "bg-fail-tint text-destructive",
+  blocked: "bg-fail-tint text-destructive",
+  undefined_only: "bg-muted text-muted-foreground",
+  empty: "bg-muted text-muted-foreground",
+};
 
 /** The mission's scannable status strip: verdict, interactive 5-state bar,
  * plain-language diagnosis, and alerts only when active. */
@@ -1290,7 +1207,7 @@ function MissionHead({
             data-mission-verdict={summary.verdict}
             className={cx(
               "tnum inline-flex shrink-0 items-center rounded-chip px-2 py-0.5 text-micro font-semibold",
-              verdictTone(summary.verdict),
+              VERDICT_TONE[summary.verdict],
             )}
           >
             {locale === "zh" ? summary.badgeZh : summary.badgeEn}
@@ -1552,24 +1469,20 @@ function FeatureCard({
   );
 }
 
-/** The four evidence kinds on one line, each named: deploy version,
- *  task-line baseline, verification source, runtime observation. A missing
- *  runtime reading says unknown, never "failed". */
-function FeatureReleaseEvidenceLine({
-  feature,
-  locale,
-}: {
-  feature: Feature;
-  locale: "zh" | "en";
-}) {
+const formatDeployText = (deploy: Feature["release_evidence"]["deploy"], locale: "zh" | "en", emptyZh: string) =>
+  deploy
+    ? tr(locale, `部署 #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`, `deploy #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`)
+    : tr(locale, emptyZh, "deploy: none");
+
+const formatBaselineText = (baseline: Feature["release_evidence"]["baseline"], locale: "zh" | "en") => {
+  if (!baseline) return tr(locale, "基线：无", "baseline: none");
+  const ttl = baselineTtlLabel(baseline, locale);
+  const sha = baseline.commit.slice(0, 8);
+  return tr(locale, `基线 ${sha}（${ttl}）`, `baseline ${sha} (${ttl})`);
+};
+
+function FeatureReleaseEvidenceLine({ feature, locale }: { feature: Feature; locale: "zh" | "en" }) {
   const ev = feature.release_evidence;
-  const deploy = ev.deploy;
-  const baseline = ev.baseline;
-  const baselineTag = baseline
-    ? locale === "zh"
-      ? `（${baselineTtlLabel(baseline, locale)}）`
-      : ` (${baselineTtlLabel(baseline, locale)})`
-    : "";
   const runtime =
     ev.runtime.state === "unknown"
       ? ev.runtime.stale
@@ -1584,24 +1497,8 @@ function FeatureReleaseEvidenceLine({
       data-runtime-state={ev.runtime.state}
       className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-faint-foreground"
     >
-      <span>
-        {deploy
-          ? tr(
-              locale,
-              `部署 #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
-              `deploy #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
-            )
-          : tr(locale, "部署：无", "deploy: none")}
-      </span>
-      <span>
-        {baseline
-          ? tr(
-              locale,
-              `基线 ${baseline.commit.slice(0, 8)}${baselineTag}`,
-              `baseline ${baseline.commit.slice(0, 8)}${baselineTag}`,
-            )
-          : tr(locale, "基线：无", "baseline: none")}
-      </span>
+      <span>{formatDeployText(ev.deploy, locale, "部署：无")}</span>
+      <span>{formatBaselineText(ev.baseline, locale)}</span>
       <span>
         {tr(
           locale,
@@ -1609,34 +1506,23 @@ function FeatureReleaseEvidenceLine({
           `proof: ${ev.verification.source}`,
         )}
       </span>
-      <span
-        className={
-          ev.runtime.state === "red"
-            ? "text-destructive"
-            : ev.runtime.state === "healthy"
-              ? "text-success"
-              : undefined
-        }
-      >
+      <span className={ev.runtime.state === "red" ? "text-destructive" : ev.runtime.state === "healthy" ? "text-success" : undefined}>
         {runtime}
       </span>
     </p>
   );
 }
 
-/** A mission's four evidence kinds, kept apart from its capability verdicts:
- *  deploy version, task-line baseline, verification counts/source, runtime. */
-function MissionEvidenceLine({
-  mission,
-  locale,
-}: {
-  mission: FeatureMission;
-  locale: "zh" | "en";
-}) {
+const VERIFY_STATE_ZH: Record<string, string> = {
+  verified: "已验证",
+  failed: "未通过",
+  stale: "已过期",
+  unverified: "未验证",
+};
+
+function MissionEvidenceLine({ mission, locale }: { mission: FeatureMission; locale: "zh" | "en" }) {
   const ev = mission.release_evidence;
-  const deploy = ev.deploy;
-  const baseline = ev.baseline;
-  const runtime = ev.runtime;
+  const { runtime } = ev;
   const failureCount = runtime.failures?.length ?? 0;
   const runtimeText =
     runtime.state === "unknown"
@@ -1653,33 +1539,11 @@ function MissionEvidenceLine({
       data-mission-release-evidence="true"
       className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-micro text-faint-foreground"
     >
-      <span data-evidence-kind="deploy">
-        {deploy
-          ? tr(
-              locale,
-              `部署 #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
-              `deploy #${deploy.event ?? "?"}@${(deploy.head ?? "").slice(0, 8)}`,
-            )
-          : tr(locale, "部署：无记录", "deploy: none")}
-      </span>
-      <span data-evidence-kind="baseline">
-        {baseline
-          ? tr(
-              locale,
-              `基线 ${baseline.commit.slice(0, 8)}（${baselineTtlLabel(baseline, locale)}）`,
-              `baseline ${baseline.commit.slice(0, 8)} (${baselineTtlLabel(baseline, locale)})`,
-            )
-          : tr(locale, "基线：无", "baseline: none")}
-      </span>
+      <span data-evidence-kind="deploy">{formatDeployText(ev.deploy, locale, "部署：无记录")}</span>
+      <span data-evidence-kind="baseline">{formatBaselineText(ev.baseline, locale)}</span>
       <span data-evidence-kind="verification">
-        {tr(
-          locale,
-          `验证：${ev.verification.state === "verified" ? "已验证" : ev.verification.state === "failed" ? "未通过" : ev.verification.state === "stale" ? "已过期" : ev.verification.state === "unverified" ? "未验证" : ev.verification.state}`,
-          `verification: ${ev.verification.state}`,
-        )}
-        {ev.verification.source !== "none"
-          ? ` · ${locale === "zh" && ev.verification.source === "gate" ? "门禁" : ev.verification.source}`
-          : ""}
+        {tr(locale, `验证：${VERIFY_STATE_ZH[ev.verification.state] ?? ev.verification.state}`, `verification: ${ev.verification.state}`)}
+        {ev.verification.source !== "none" ? ` · ${locale === "zh" && ev.verification.source === "gate" ? "门禁" : ev.verification.source}` : ""}
       </span>
       <span
         data-evidence-kind="runtime"
@@ -1702,16 +1566,6 @@ function FeatureTruthCardMeta({
   const st = feature.single_truth;
   switch (st.kind) {
     case "live":
-      return (
-        <p
-          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-faint-foreground"
-          title={`${st.commit}\n${st.proof_hash}`}
-        >
-          <span>{st.commit.slice(0, 8)}</span>
-          <span className="tnum">deploy #{st.deploy_event}</span>
-          <span className="truncate">{st.proof_hash.slice(0, 15)}…</span>
-        </p>
-      );
     case "verified":
       return (
         <p
@@ -1719,6 +1573,7 @@ function FeatureTruthCardMeta({
           title={`${st.commit}\n${st.proof_hash}`}
         >
           <span>{st.commit.slice(0, 8)}</span>
+          {st.kind === "live" && <span className="tnum">deploy #{st.deploy_event}</span>}
           <span className="truncate">{st.proof_hash.slice(0, 15)}…</span>
         </p>
       );
@@ -1785,13 +1640,11 @@ function OwnerLine({
   feature: Feature;
   onOpenSession: (sessionId: string) => void;
 }) {
-  const owner = feature.owner;
-  const last = feature.last_owner;
-  const session = owner?.session_id ?? last?.session_id ?? null;
-  const { locale } = useLocale();
+  const { t } = useLocale();
+  const session = feature.owner?.session_id ?? feature.last_owner?.session_id ?? null;
   const theText =
-    ownerText(owner) ??
-    (last ? `${tr(locale, "最近负责人：", "Last: ")}${ownerText(last) ?? ""}` : null);
+    ownerText(feature.owner) ??
+    (feature.last_owner ? `${t("最近负责人：", "Last: ")}${ownerText(feature.last_owner) ?? ""}` : null);
   if (theText === null) return null;
   return (
     <p className="flex min-w-0 items-center gap-1 text-micro text-faint-foreground">
@@ -1800,33 +1653,30 @@ function OwnerLine({
         <button
           type="button"
           onClick={() => onOpenSession(session)}
-          className={cx(
-            "relative z-10 inline-flex shrink-0 items-center gap-0.5 rounded-chip px-1 text-micro text-info hover:underline",
-            FOCUS_RING,
-          )}
+          className={cx("relative z-10 inline-flex shrink-0 items-center gap-0.5 rounded-chip px-1 text-micro text-info hover:underline", FOCUS_RING)}
         >
-          {tr(locale, "会话", "Session")} <ArrowUpRight size={10} aria-hidden="true" />
+          {t("会话", "Session")} <ArrowUpRight size={10} aria-hidden="true" />
         </button>
       )}
     </p>
   );
 }
 
-/** The header's word on the dependency checks behind the map: shown only
- *  when there is no report to stand on (the read failed), the report
- *  checked nothing (zero code units analysed), or the active mission is a
- *  non-code objectives mission with no registry to check. */
 function TruthNote({ read, noBacklog }: { read: TruthRead | null; noBacklog: boolean }) {
-  const { locale } = useLocale();
+  const { t } = useLocale();
   if (read === null) return null;
-  if (read.kind === "unsupported") {
-    const text = noBacklog
-      ? tr(locale, "main 上尚无特性注册表：由同步任务生成", "No feature registry on main yet: a sync task generates one")
-      : tr(
-          locale,
-          "非代码任务：未配置代码特性注册表，依赖校验不适用",
-          "Non-code mission: no code feature registry configured; dependency checks do not apply",
-        );
+  const unsupported = read.kind === "unsupported";
+  const text = unsupported
+    ? noBacklog
+      ? t("main 上尚无特性注册表：由同步任务生成", "No feature registry on main yet: a sync task generates one")
+      : t("非代码任务：未配置代码特性注册表，依赖校验不适用", "Non-code mission: no code feature registry configured; dependency checks do not apply")
+    : read.kind === "unavailable"
+      ? t(`依赖校验不可用：${read.reason}`, `Dependency checks unavailable: ${read.reason}`)
+      : truthVerdict(read.truth).kind === "unchecked"
+        ? t("依赖未校验：本部署分析了 0 个代码单元", "Dependencies not checked: 0 code units")
+        : null;
+  if (text === null) return null;
+  if (unsupported) {
     return (
       <span
         data-testid="feature-truth-note"
@@ -1838,13 +1688,6 @@ function TruthNote({ read, noBacklog }: { read: TruthRead | null; noBacklog: boo
       </span>
     );
   }
-  const text =
-    read.kind === "unavailable"
-      ? tr(locale, `依赖校验不可用：${read.reason}`, `Dependency checks unavailable: ${read.reason}`)
-      : truthVerdict(read.truth).kind === "unchecked"
-        ? tr(locale, "依赖未校验：本部署分析了 0 个代码单元", "Dependencies not checked: 0 code units")
-        : null;
-  if (text === null) return null;
   return (
     <span
       data-testid="feature-truth-note"

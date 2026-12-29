@@ -7,6 +7,7 @@ import {
   MISSION_BADGE,
   bucketWords,
   clusterWords,
+  diagnosticHref,
   gib,
   homeAgentName,
   normalizeHome,
@@ -211,4 +212,19 @@ test("shared home-recovery-blocked fixture aligns blocked, handler ADTs, and upg
   const blocked = home.action_required.items[3];
   assert.equal(subjectWords(blocked, "zh", home.generated_at_ms).detail, "API 429 on primary pool");
   assert.equal(home.upgrade?.last?.kind, "trial_prepared");
+});
+
+test("diagnosticHref and reasonWords map every route and locale cleanly", () => {
+  assert.equal(diagnosticHref("cost_budget"), "#/cost");
+  assert.equal(diagnosticHref("unverified_landings"), "#/features");
+  assert.equal(diagnosticHref("gate_degradation"), "#/hardware");
+  assert.equal(diagnosticHref("gate_toolchain_unhealthy"), "#/hardware");
+  assert.equal(diagnosticHref("load_high"), "#/hardware");
+  assert.equal(diagnosticHref("unrecognized_alert"), "#/fleet");
+
+  assert.equal(reasonWords({ kind: "node_offline", nodes: ["n1", "n2"] }, "zh").text, "节点离线：n1、n2");
+  assert.equal(reasonWords({ kind: "node_offline", nodes: ["n1", "n2"] }, "en").text, "Node offline: n1, n2");
+  assert.equal(reasonWords({ kind: "freshness_stale", sources: ["nodes", "missions"] }, "zh").text, "部分数据未读到：节点、任务");
+  assert.equal(reasonWords({ kind: "freshness_stale", sources: ["nodes", "missions"] }, "en").text, "Not read now: nodes, missions");
+  assert.match(reasonWords({ kind: "low_disk", label: "/data01", free_bytes: 2 * 1024 ** 3, warn_bytes: 10 * 1024 ** 3 }, "en").text, /2\.0 GiB free/);
 });
