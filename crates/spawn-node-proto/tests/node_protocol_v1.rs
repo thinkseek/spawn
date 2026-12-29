@@ -1469,9 +1469,7 @@ fn agent_phase_seven_states_and_summary_backwards_compat() {
 #[test]
 fn respond_answer_value_single_multi_and_validation_bounds() {
     use spawn_core::tui::TuiAction;
-    use spawn_node_proto::terminal_bridge::{
-        MAX_RESPOND_ANSWER_CHARS, MAX_RESPOND_ANSWER_ITEMS, RespondAnswerValue,
-    };
+    use spawn_node_proto::terminal_bridge::RespondAnswerValue;
 
     // Single serializes as plain JSON string (100% legacy compatible); Multi serializes as JSON array.
     let mut answers = BTreeMap::new();
@@ -1518,6 +1516,13 @@ fn respond_answer_value_single_multi_and_validation_bounds() {
             ]),
         }
     );
+}
+
+#[test]
+fn respond_answer_value_validation_bounds() {
+    use spawn_node_proto::terminal_bridge::{
+        MAX_RESPOND_ANSWER_CHARS, MAX_RESPOND_ANSWER_ITEMS, RespondAnswerValue,
+    };
 
     // Boundary checks: exact max items (32) and exact max chars (4096) succeed.
     let max_items_cmd = BridgeRpcCommand::RespondRequest {
