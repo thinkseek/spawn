@@ -3,14 +3,22 @@
 #![cfg(test)]
 #![allow(clippy::disallowed_methods)]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use spawn_core::node_proto::codec::sha256_hex;
 
 use super::agent_lease::{
     AgentLeaseStore, LEASE_TTL, LeaseAction, MAX_TRACKED_AGENTS, MAX_VIEWERS_PER_AGENT,
     PRESENCE_TTL, actor_of,
+};
+use super::agent_lease_verified::{
+    SpawnAgentControlLeaseControlAction as ControlAction,
+    SpawnAgentControlLeaseHolderRelation as HolderRelation,
+    SpawnAgentControlLeaseLeaseDecision as LeaseDecision,
+    spawn_agent_control_lease_compute_expiry_ms, spawn_agent_control_lease_decide_control_lease,
 };
 use super::auth_token::{AuthPrincipal, READONLY_MUTATION_ERROR, mint_viewer_token};
 use super::device_auth::TestDeviceStore;
@@ -459,4 +467,189 @@ fn parse_agent_lease_route_and_http_roundtrip() {
     assert_eq!(ans.status, 200, "{ans:?}");
     assert_eq!(ans.body["holder"]["label"], "Bob");
     assert_eq!(ans.body["you"]["is_holder"], false);
+}
+
+#[test]
+fn cairn_agent_control_lease_proof_sha256_matches_source_and_rust_artifact() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let proof_raw = std::fs::read_to_string(root.join("spec/cairn/agent_control_lease.proof.json"))
+        .expect("proof");
+    let proof: serde_json::Value = serde_json::from_str(&proof_raw).expect("parse proof json");
+    assert_eq!(proof["schema"], "cairn.proof.v1");
+    assert_eq!(proof["extern_policy"], "require_real");
+    assert_eq!(proof["sources"][0]["path"], "agent_control_lease.ca");
+    assert!(proof["verified_cases"].as_u64().unwrap_or(0) >= 100);
+
+    let ca_bytes = std::fs::read(root.join("spec/cairn/agent_control_lease.ca")).expect("read .ca");
+    let want_ca = proof["sources"][0]["sha256"]
+        .as_str()
+        .expect("source sha256");
+    assert_eq!(
+        sha256_hex(&ca_bytes),
+        want_ca,
+        "spec/cairn/agent_control_lease.ca drifted from agent_control_lease.proof.json"
+    );
+
+    let rs_bytes = std::fs::read(root.join("crates/spawn-cli/src/serve/agent_lease_verified.rs"))
+        .expect("read generated rust");
+    let want_rs = proof["rust_sha256"].as_str().expect("rust_sha256");
+    assert_eq!(
+        sha256_hex(&rs_bytes),
+        want_rs,
+        "agent_lease_verified.rs drifted from agent_control_lease.proof.json"
+    );
+}
+
+fn expected_decision(
+    action: ControlAction,
+    can_mutate: bool,
+    holder: HolderRelation,
+) -> LeaseDecision {
+    match action {
+        ControlAction::Heartbeat => LeaseDecision::AllowHeartbeat,
+        _ if !can_mutate => LeaseDecision::DenyReadOnly403,
+        ControlAction::Takeover => LeaseDecision::AllowTakeover,
+        _ if holder == HolderRelation::OtherActor => LeaseDecision::DenyConflict409,
+        ControlAction::Release => LeaseDecision::AllowRelease,
+        ControlAction::Acquire | ControlAction::Renew if holder == HolderRelation::SameActor => {
+            LeaseDecision::AllowRenew
+        }
+        ControlAction::Acquire | ControlAction::Renew => LeaseDecision::AllowAcquire,
+    }
+}
+
+fn lease_action_for(control: ControlAction, reason: &str) -> LeaseAction {
+    match control {
+        ControlAction::Acquire => LeaseAction::Acquire {},
+        ControlAction::Renew => LeaseAction::Renew {},
+        ControlAction::Release => LeaseAction::Release {},
+        ControlAction::Takeover => LeaseAction::Takeover {
+            reason: Some(reason.into()),
+        },
+        ControlAction::Heartbeat => LeaseAction::Heartbeat {},
+    }
+}
+
+#[test]
+fn cairn_agent_control_lease_decision_matrix_matches_store_and_contract() {
+    let (t0, wall, reason) = (Instant::now(), 10_000_i64, "matrix");
+    assert!(ControlAction::from_i32(5).is_none());
+    assert!(HolderRelation::from_i32(3).is_none());
+    assert!(LeaseDecision::from_i32(7).is_none());
+
+    for action_code in 0..=4 {
+        let control = ControlAction::from_i32(action_code).expect("control action");
+        for can_mutate in [false, true] {
+            let actor = if can_mutate { op_a() } else { viewer_c() };
+            for holder_code in 0..=2 {
+                let holder = HolderRelation::from_i32(holder_code).expect("holder relation");
+                let decision =
+                    spawn_agent_control_lease_decide_control_lease(control, can_mutate, holder);
+                assert_eq!(
+                    decision,
+                    expected_decision(control, can_mutate, holder),
+                    "control={control:?} can_mutate={can_mutate} holder={holder:?}"
+                );
+
+                let store = AgentLeaseStore::default();
+                let addr = format!("n1/m{action_code}_{can_mutate}_{holder_code}");
+                match holder {
+                    HolderRelation::OtherActor => {
+                        store
+                            .apply_at(&addr, &op_b(), LeaseAction::Acquire {}, (t0, 1_000))
+                            .unwrap();
+                    }
+                    // Only operators can ever hold a lease; viewers are always denied first.
+                    HolderRelation::SameActor if can_mutate => {
+                        store
+                            .apply_at(&addr, &op_a(), LeaseAction::Acquire {}, (t0, 1_000))
+                            .unwrap();
+                    }
+                    HolderRelation::NoHolder | HolderRelation::SameActor => {}
+                }
+                let result =
+                    store.apply_at(&addr, &actor, lease_action_for(control, reason), (t0, wall));
+
+                match decision {
+                    LeaseDecision::DenyReadOnly403 => {
+                        let (status, body) = result.expect_err("read-only denied");
+                        assert_eq!(status, 403);
+                        assert_eq!(body["error"], READONLY_MUTATION_ERROR);
+                    }
+                    LeaseDecision::DenyConflict409 => {
+                        let (status, body) = result.expect_err("conflict denied");
+                        assert_eq!(status, 409);
+                        assert_eq!(body["code"], "lease_held");
+                    }
+                    LeaseDecision::AllowHeartbeat => {
+                        let view = result.expect("heartbeat allowed");
+                        let expected = match holder {
+                            HolderRelation::OtherActor => Some("device:dev_bob"),
+                            HolderRelation::SameActor if can_mutate => Some("device:dev_alice"),
+                            HolderRelation::NoHolder | HolderRelation::SameActor => None,
+                        };
+                        assert_eq!(view["holder"]["actor_id"].as_str(), expected);
+                    }
+                    LeaseDecision::AllowRelease => {
+                        let view = result.expect("release allowed");
+                        assert!(view["holder"].is_null());
+                    }
+                    LeaseDecision::AllowAcquire
+                    | LeaseDecision::AllowRenew
+                    | LeaseDecision::AllowTakeover => {
+                        let view = result.expect("mutation allowed");
+                        assert_eq!(view["holder"]["actor_id"], "device:dev_alice");
+                        assert_eq!(
+                            view["holder"]["expires_at_ms"],
+                            spawn_agent_control_lease_compute_expiry_ms(wall, 60_000)
+                        );
+                        let acquired_at = if decision == LeaseDecision::AllowRenew {
+                            1_000
+                        } else {
+                            wall
+                        };
+                        assert_eq!(view["holder"]["acquired_at_ms"], acquired_at);
+                        let want_reason =
+                            (decision == LeaseDecision::AllowTakeover).then_some(reason);
+                        assert_eq!(
+                            view["holder"]
+                                .get("last_takeover_reason")
+                                .and_then(|v| v.as_str()),
+                            want_reason
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cairn_agent_control_lease_expiry_saturates_without_overflow() {
+    let f = spawn_agent_control_lease_compute_expiry_ms;
+    assert_eq!(f(1_000, 60_000), 61_000);
+    assert_eq!(f(21_000, 60_000), 81_000);
+    assert_eq!(f(i64::MAX - 60_000, 60_000), i64::MAX);
+    assert_eq!(f(i64::MAX, 60_000), i64::MAX);
+    assert_eq!(f(i64::MIN, -60_000), i64::MIN);
+    for (wall, ttl) in [
+        (0, 0),
+        (1_000, 60_000),
+        (i64::MAX - 1, 1),
+        (i64::MAX, 1),
+        (i64::MAX - 60_000, 60_000),
+        (i64::MIN, -1),
+        (i64::MIN + 5, -60_000),
+        (-5, 5),
+    ] {
+        assert_eq!(
+            f(wall, ttl),
+            wall.saturating_add(ttl),
+            "wall={wall} ttl={ttl}"
+        );
+    }
 }

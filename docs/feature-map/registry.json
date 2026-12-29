@@ -3717,6 +3717,7 @@
         "crates/spawn-cli/src/serve.rs",
         "crates/spawn-cli/src/serve/agent_lease.rs",
         "crates/spawn-cli/src/serve/agent_lease_tests.rs",
+        "crates/spawn-cli/src/serve/agent_lease_verified.rs",
         "crates/spawn-cli/src/serve/agent_queue.rs",
         "crates/spawn-cli/src/serve/agent_status.rs",
         "crates/spawn-cli/src/serve/answers.rs",
@@ -3885,7 +3886,9 @@
         "rsi/scenarios/nightly/matrix-dispatch-missions.sh",
         "rsi/scenarios/nightly/matrix-home-core-lines.sh",
         "rsi/scenarios/nightly/matrix-serve-home-needs.sh",
-        "rsi/scenarios/nightly/matrix-storage-gc.sh"
+        "rsi/scenarios/nightly/matrix-storage-gc.sh",
+        "spec/cairn/agent_control_lease.ca",
+        "spec/cairn/agent_control_lease.proof.json"
       ],
       "relations": [
         {

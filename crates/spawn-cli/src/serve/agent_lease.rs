@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::agent_lease_verified::{
+    SpawnAgentControlLeaseControlAction as ControlAction,
+    SpawnAgentControlLeaseHolderRelation as HolderRelation,
+    SpawnAgentControlLeaseLeaseDecision as LeaseDecision,
+    spawn_agent_control_lease_compute_expiry_ms, spawn_agent_control_lease_decide_control_lease,
+};
 use super::auth_token::{self, AuthPrincipal, current_epoch_ms};
 use super::lock::lock;
 
@@ -182,7 +188,22 @@ impl AgentLeaseStore {
         act: LeaseAction,
         (now, wall): (Instant, i64),
     ) -> LeaseResult {
-        if !matches!(act, LeaseAction::Heartbeat {}) && !p.can_mutate() {
+        let (action, reason) = match act {
+            LeaseAction::Acquire {} => (ControlAction::Acquire, None),
+            LeaseAction::Renew {} => (ControlAction::Renew, None),
+            LeaseAction::Release {} => (ControlAction::Release, None),
+            LeaseAction::Takeover { reason } => (ControlAction::Takeover, reason),
+            LeaseAction::Heartbeat {} => (ControlAction::Heartbeat, None),
+        };
+        // Read-only denial is independent of holder state and must precede presence tracking.
+        if matches!(
+            spawn_agent_control_lease_decide_control_lease(
+                action,
+                p.can_mutate(),
+                HolderRelation::NoHolder
+            ),
+            LeaseDecision::DenyReadOnly403
+        ) {
             return Err((403, json!({ "error": auth_token::READONLY_MUTATION_ERROR })));
         }
         let (a, mut map) = (actor_of(p), lock(&self.agents));
@@ -203,32 +224,26 @@ impl AgentLeaseStore {
         s.1.insert(a.0.clone(), (a.clone(), wall, now));
         let (exp, exp_ms) = (
             now.checked_add(LEASE_TTL).unwrap_or(now),
-            wall.saturating_add(60_000),
+            spawn_agent_control_lease_compute_expiry_ms(wall, 60_000),
         );
-        if !matches!(
-            act,
-            LeaseAction::Heartbeat {} | LeaseAction::Takeover { .. }
-        ) && let Some(h) = s.0.as_ref().filter(|h| h.0.0 != a.0)
-        {
-            return Err((
-                409,
-                json!({
-                    "error": format!("control lease is held by {}; take over control before sending actions", h.0.1),
-                    "code": "lease_held", "holder": holder_json(h), "control_lease": view_json(s.0.as_ref(), &s.1, p, &a),
-                }),
-            ));
-        }
-        match act {
-            LeaseAction::Heartbeat {} => {}
-            LeaseAction::Release {} => s.0 = None,
-            LeaseAction::Acquire {} | LeaseAction::Renew {} => match s.0.as_mut() {
-                Some(h) => {
+        let holder = match s.0.as_ref() {
+            None => HolderRelation::NoHolder,
+            Some(h) if h.0.0 == a.0 => HolderRelation::SameActor,
+            Some(_) => HolderRelation::OtherActor,
+        };
+        match spawn_agent_control_lease_decide_control_lease(action, p.can_mutate(), holder) {
+            LeaseDecision::AllowHeartbeat => {}
+            LeaseDecision::AllowRelease => s.0 = None,
+            LeaseDecision::AllowAcquire => {
+                s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, None));
+            }
+            LeaseDecision::AllowRenew => {
+                if let Some(h) = s.0.as_mut() {
                     h.0.1.clone_from(&a.1);
                     (h.2, h.3) = (exp_ms, exp);
                 }
-                None => s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, None)),
-            },
-            LeaseAction::Takeover { reason } => {
+            }
+            LeaseDecision::AllowTakeover => {
                 s.0 = Some(Holder(
                     a.clone(),
                     wall,
@@ -236,6 +251,20 @@ impl AgentLeaseStore {
                     exp,
                     clean_reason(reason.as_deref()),
                 ));
+            }
+            LeaseDecision::DenyReadOnly403 => {
+                return Err((403, json!({ "error": auth_token::READONLY_MUTATION_ERROR })));
+            }
+            LeaseDecision::DenyConflict409 => {
+                if let Some(h) = s.0.as_ref().filter(|h| h.0.0 != a.0) {
+                    return Err((
+                        409,
+                        json!({
+                            "error": format!("control lease is held by {}; take over control before sending actions", h.0.1),
+                            "code": "lease_held", "holder": holder_json(h), "control_lease": view_json(s.0.as_ref(), &s.1, p, &a),
+                        }),
+                    ));
+                }
             }
         }
         Ok(view_json(s.0.as_ref(), &s.1, p, &a))

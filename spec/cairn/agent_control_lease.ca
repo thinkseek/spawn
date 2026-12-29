@@ -1,0 +1,80 @@
+// Formally verified multi-operator control-lease authorization & transition kernel
+// for `crates/spawn-cli/src/serve/agent_lease.rs` (`spawn serve` agent lease store).
+// Mirrors single-holder control lease semantics: read-only principals can never
+// acquire/renew/release/takeover (403), cross-operator mutations conflict unless
+// explicitly taking over (409), heartbeats never steal or mutate an active lease,
+// and expiry timestamps saturate at i64 bounds without overflow.
+
+unit spawn.agent_control_lease v1
+
+// Closed control action set matching `LeaseAction`.
+type ControlAction = Acquire | Renew | Release | Takeover | Heartbeat
+
+// Closed holder relation: no active holder, requester holds the lease, or another actor holds it.
+type HolderRelation = NoHolder | SameActor | OtherActor
+
+// Closed exhaustive authorization/transition disposition.
+type LeaseDecision = AllowHeartbeat
+  | AllowAcquire
+  | AllowRenew
+  | AllowRelease
+  | AllowTakeover
+  | DenyReadOnly403
+  | DenyConflict409
+
+// Exhaustive control-lease authorization decision.
+// Read-only principals (can_mutate == false) may only heartbeat; takeover is always
+// permitted for operators; cross-operator non-heartbeat/non-takeover actions conflict.
+op decide_control_lease(
+  action: ControlAction,
+  can_mutate: bool,
+  holder: HolderRelation
+) -> LeaseDecision
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when action != ControlAction.Heartbeat && !can_mutate => out == LeaseDecision.DenyReadOnly403
+  rule   when action == ControlAction.Heartbeat => out == LeaseDecision.AllowHeartbeat
+  rule   when action == ControlAction.Takeover && can_mutate => out == LeaseDecision.AllowTakeover
+  rule   when can_mutate && action != ControlAction.Heartbeat && action != ControlAction.Takeover && holder == HolderRelation.OtherActor => out == LeaseDecision.DenyConflict409
+  rule   when can_mutate && action == ControlAction.Release && (holder == HolderRelation.NoHolder || holder == HolderRelation.SameActor) => out == LeaseDecision.AllowRelease
+  rule   when can_mutate && (action == ControlAction.Acquire || action == ControlAction.Renew) && holder == HolderRelation.SameActor => out == LeaseDecision.AllowRenew
+  rule   when can_mutate && (action == ControlAction.Acquire || action == ControlAction.Renew) && holder == HolderRelation.NoHolder => out == LeaseDecision.AllowAcquire
+{
+  if action != ControlAction.Heartbeat && !can_mutate {
+    return LeaseDecision.DenyReadOnly403;
+  }
+  if action == ControlAction.Heartbeat {
+    return LeaseDecision.AllowHeartbeat;
+  }
+  if action == ControlAction.Takeover {
+    return LeaseDecision.AllowTakeover;
+  }
+  if holder == HolderRelation.OtherActor {
+    return LeaseDecision.DenyConflict409;
+  }
+  if action == ControlAction.Release {
+    return LeaseDecision.AllowRelease;
+  }
+  if holder == HolderRelation.SameActor {
+    return LeaseDecision.AllowRenew;
+  }
+  return LeaseDecision.AllowAcquire;
+}
+
+// Saturating expiry timestamp (ms): wall_ms + ttl_ms clamped to [i64::MIN, i64::MAX].
+op compute_expiry_ms(wall_ms: i64, ttl_ms: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when ttl_ms > 0i64 && wall_ms > 9223372036854775807i64 - ttl_ms => out == 9223372036854775807i64
+  rule   when ttl_ms < 0i64 && wall_ms < -9223372036854775807i64 - 1i64 - ttl_ms => out == -9223372036854775807i64 - 1i64
+  rule   when ttl_ms >= 0i64 && wall_ms <= 9223372036854775807i64 - ttl_ms => out == wall_ms + ttl_ms
+  rule   when ttl_ms < 0i64 && wall_ms >= -9223372036854775807i64 - 1i64 - ttl_ms => out == wall_ms + ttl_ms
+{
+  if ttl_ms > 0i64 && wall_ms > 9223372036854775807i64 - ttl_ms {
+    return 9223372036854775807i64;
+  }
+  if ttl_ms < 0i64 && wall_ms < -9223372036854775807i64 - 1i64 - ttl_ms {
+    return -9223372036854775807i64 - 1i64;
+  }
+  return wall_ms + ttl_ms;
+}

@@ -32,6 +32,14 @@ class KernelSpec(TypedDict, total=False):
 
 
 KERNELS: dict[str, KernelSpec] = {
+    "agent_control_lease": {
+        "rust": "crates/spawn-cli/src/serve/agent_lease_verified.rs",
+        "module": "agent_lease_verified",
+        "required_fns": (
+            "spawn_agent_control_lease_decide_control_lease",
+            "spawn_agent_control_lease_compute_expiry_ms",
+        ),
+    },
     "cas_gc_fence": {
         "rust": "crates/spawn-cas/src/cas_gc_fence_verified.rs",
         "module": "cas_gc_fence_verified",

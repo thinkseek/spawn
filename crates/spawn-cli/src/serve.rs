@@ -3,6 +3,8 @@
 pub(crate) mod agent_lease;
 #[cfg(test)]
 mod agent_lease_tests;
+#[rustfmt::skip]
+pub mod agent_lease_verified;
 pub(crate) mod agent_queue;
 mod agent_status;
 mod answers;
