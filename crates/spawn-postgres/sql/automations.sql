@@ -156,6 +156,12 @@ begin
         raise exception '% may not manage automations', session_user using errcode = '42501';
     end if;
 
+    -- L1 landing hold is outermost: take it before L0 and the per-mission L2
+    -- lock so the four-tier order stays L1 -> L0 -> L2 -> L3.
+    if p_op in ('pause', 'cancel', 'revoke_auth') then
+        v_landing_free := pg_try_advisory_xact_lock(1399957337);
+    end if;
+
     perform spawn_lock_migrate_shared();
 
     if p_payload is null or jsonb_typeof(p_payload) <> 'object' then
@@ -279,7 +285,6 @@ begin
         end if;
 
         -- Atomically cancel every in-flight run and its linked open mission task -> zero ghost tasks.
-        v_landing_free := pg_try_advisory_xact_lock(1399957337);
         for v_run in
             select * from spawn_automation_runs
              where automation_id = v_id
