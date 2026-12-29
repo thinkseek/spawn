@@ -48,6 +48,12 @@ const TRUTH_CODES = [
 
 const SEVERITIES: Array<"all" | TruthSeverity> = ["all", "error", "warn", "info"];
 const SEV_TONE: Record<TruthSeverity, Tone> = { error: "fail", warn: "warn", info: "info" };
+const SEV_LABEL: Record<"all" | TruthSeverity, readonly [string, string]> = {
+  all: ["全部", "All"],
+  error: ["阻断", "error"],
+  warn: ["警告", "warn"],
+  info: ["提示", "info"],
+};
 const VERDICT_META = {
   violations: { tone: "fail" as Tone, Icon: ShieldAlert },
   warnings: { tone: "warn" as Tone, Icon: AlertTriangle },
@@ -75,6 +81,10 @@ export function DependencyTruthPanel(p: {
   const filteredPurity = useMemo(
     () => (data ? filterPurityFindings(data.purity.findings, { severity, query }) : []),
     [data, severity, query],
+  );
+  const presentCodes = useMemo(
+    () => (data ? TRUTH_CODES.filter((k) => (data.counts.by_code[k] ?? 0) > 0) : []),
+    [data],
   );
 
   if (!data) {
@@ -104,7 +114,6 @@ export function DependencyTruthPanel(p: {
 
   const { counts, purity, projection, graph } = data;
   const verdict = truthVerdict(data);
-  const presentCodes = TRUTH_CODES.filter((k) => (counts.by_code[k] ?? 0) > 0);
   const { tone: verdictTone, Icon: VerdictIcon } = VERDICT_META[verdict.kind];
   const verdictLabel =
     verdict.kind === "violations"
@@ -167,13 +176,7 @@ export function DependencyTruthPanel(p: {
                       : "bg-muted text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  {item === "all"
-                    ? t("全部", "All")
-                    : item === "error"
-                      ? t("阻断", "error")
-                      : item === "warn"
-                        ? t("警告", "warn")
-                        : t("提示", "info")}
+                  {t(...SEV_LABEL[item])}
                 </button>
               ))}
             </div>
@@ -235,9 +238,7 @@ export function DependencyTruthPanel(p: {
                     className="space-y-1.5 px-4 py-3"
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <ToneChip tone={SEV_TONE[f.severity]}>
-                      {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
-                    </ToneChip>
+                      <ToneChip tone={SEV_TONE[f.severity]}>{t(...SEV_LABEL[f.severity])}</ToneChip>
                       <span className={cx("font-mono text-foreground", CHIP_MUTED)}>{f.code}</span>
                       {isEnforcedTruthFinding(f) && <ToneChip tone="fail">{t("强制门禁", "enforced")}</ToneChip>}
                       {f.waived && (
@@ -314,9 +315,7 @@ export function DependencyTruthPanel(p: {
               {filteredPurity.map((f, idx) => (
                 <li key={`${f.code}:${f.feature_id}:${idx}`} className="space-y-1.5 px-4 py-3">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <ToneChip tone={SEV_TONE[f.severity]}>
-                      {f.severity === "error" ? t("阻断", "error") : f.severity === "warn" ? t("警告", "warn") : t("提示", "info")}
-                    </ToneChip>
+                    <ToneChip tone={SEV_TONE[f.severity]}>{t(...SEV_LABEL[f.severity])}</ToneChip>
                     <span className={cx("font-mono text-foreground", CHIP_MUTED)}>
                       {purityCodeLabel(f.code)}
                     </span>

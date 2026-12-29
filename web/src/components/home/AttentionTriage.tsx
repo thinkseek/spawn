@@ -23,7 +23,7 @@ export function useAttentionTriage(
   agents: readonly HomeAgentSummary[],
 ) {
   const [shown, setShown] = useState<ReadonlyMap<string, AttentionBucket>>(() => new Map());
-  useEffect(() => setShown(new Map()), [items]);
+  useEffect(() => setShown((prev) => (prev.size === 0 ? prev : new Map())), [items]);
   const bucketed = useMemo(
     () =>
       shown.size === 0
@@ -35,7 +35,8 @@ export function useAttentionTriage(
   const [returned, setReturned] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => {
     const read = triageSections(items, agents, new Set());
-    const asking = new Set(read.active.flatMap((i) => (i.session_id ? [i.session_id] : [])));
+    const asking = new Set<string>();
+    for (const i of read.active) if (i.session_id) asking.add(i.session_id);
     const wasWorking = working.current;
     setReturned((before) => returnedFromWorking(before, wasWorking, asking));
     working.current = new Set(read.working.map((a) => a.session_id));

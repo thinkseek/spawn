@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity,
   ArrowRight,
@@ -122,12 +122,14 @@ const MetricBar = (p: { label: string; value: string; pct: number | null; fill: 
   </>
 );
 
-const compactHeartbeatAge = (ms: number | null, locale: Locale): string =>
-  ms === null || !Number.isFinite(ms) || ms <= 0 ? tr(locale, "未上报", "never") : relativeTime(ms, locale);
+const TASK_ROW_BTN = cx(
+  "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
+  FOCUS_RING_INSET,
+);
 
 function HeartbeatAge({ ms, locale }: { ms: number | null; locale: Locale }) {
   useNow(1_000);
-  return compactHeartbeatAge(ms, locale);
+  return ms === null || !Number.isFinite(ms) || ms <= 0 ? tr(locale, "未上报", "never") : relativeTime(ms, locale);
 }
 
 function SinceAge({ ms, locale }: { ms: number; locale: Locale }) {
@@ -135,28 +137,15 @@ function SinceAge({ ms, locale }: { ms: number; locale: Locale }) {
   return sinceText(ms, locale);
 }
 
-function HandlerBadge({ disp }: { disp: { label: string; tone: "ok" | "info" | "wait" | "fail" } }) {
-  return (
-    <span
-      className={cx(
-        "inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-micro font-medium ring-1 ring-inset",
-        recoveryToneClass(disp.tone),
-      )}
-    >
-      {disp.label}
-    </span>
-  );
-}
+const HandlerBadge = ({ disp }: { disp: { label: string; tone: "ok" | "info" | "wait" | "fail" } }) => (
+  <span className={cx("inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-micro font-medium ring-1 ring-inset", recoveryToneClass(disp.tone))}>
+    {disp.label}
+  </span>
+);
 
-function AutoRetryHandlerBadge({
-  handler,
-  locale,
-}: {
-  handler: Extract<HandlerKind, { kind: "auto_retry" }>;
-  locale: Locale;
-}) {
-  return <HandlerBadge disp={handlerDisplay(handler, locale, useNow(1_000))} />;
-}
+const AutoRetryHandlerBadge = ({ handler, locale }: { handler: Extract<HandlerKind, { kind: "auto_retry" }>; locale: Locale }) => (
+  <HandlerBadge disp={handlerDisplay(handler, locale, useNow(1_000))} />
+);
 
 function nodeStateTone(node: HomeNodeSummary) {
   if (node.state === "lost" && nodeAvailability(node).kind === "intermittent") {
@@ -176,10 +165,19 @@ export function AttentionEntryBanner(p: {
   const { items, actCount, supervisor, onOpenInbox } = p;
   const { locale, t } = useLocale();
   const now = useNow(60_000);
-  const activeActs = items.filter((i) => i.tone === "act" && i.attention.kind === "active");
-  const count = Math.max(actCount, activeActs.length);
+  const { activeCount, lead } = useMemo(() => {
+    let activeCount = 0;
+    let first: HomeActionItem | null = null;
+    for (const i of items) {
+      if (i.tone === "act" && i.attention.kind === "active") {
+        activeCount += 1;
+        if (!first) first = i;
+      }
+    }
+    return { activeCount, lead: first };
+  }, [items]);
+  const count = Math.max(actCount, activeCount);
   if (count <= 0) return null;
-  const lead = activeActs[0] ?? null;
   const words = lead ? subjectWords(lead, locale, now) : null;
   const supQuestion =
     lead &&
@@ -336,6 +334,15 @@ export function SystemStatusHero(p: {
   const linkHealth = useLinkHealth();
   const linkTone = deriveLinkTone(linkHealth);
   const opsHandling = status.ops_handling ?? [];
+  const expandedReasons = useMemo(
+    () =>
+      status.reasons.flatMap((reason) =>
+        reason.kind === "ops_alert" || reason.kind === "outage_alert"
+          ? reason.alerts.map((alert) => ({ ...reason, alerts: [alert] }))
+          : [reason],
+      ),
+    [status.reasons],
+  );
   const toneMeta = SYSTEM_TONE_META[status.tone] ?? SYSTEM_TONE_META.healthy;
   const nodes = clusterWords(cluster.topology, locale);
   const { memory, disk } = status.host_resources;
@@ -354,6 +361,17 @@ export function SystemStatusHero(p: {
     .join(" · ");
   const diagLinkCls = cx(LINK_MUTED, "text-muted-foreground", FOCUS_RING);
   const waitPillCls = cx(PILL, TONE_CHIP.warn, "hover:underline", FOCUS_RING);
+  const opsToggle = (label: string) => (
+    <button
+      type="button"
+      data-testid="ops-handling-toggle"
+      aria-expanded={opsOpen}
+      onClick={() => setOpsOpen((v) => !v)}
+      className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline", FOCUS_RING)}
+    >
+      {label}
+    </button>
+  );
 
   if (compact && !hasDiagIssue && status.reasons.length === 0) {
     const statBtn = cx("tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
@@ -370,17 +388,7 @@ export function SystemStatusHero(p: {
             {toneMeta.icon}
             {t(toneMeta.zh, toneMeta.en)}
           </span>
-          {opsHandling.length > 0 && (
-            <button
-              type="button"
-              data-testid="ops-handling-toggle"
-              aria-expanded={opsOpen}
-              onClick={() => setOpsOpen((v) => !v)}
-              className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline", FOCUS_RING)}
-            >
-              {t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`)}
-            </button>
-          )}
+          {opsHandling.length > 0 && opsToggle(t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`))}
           <a href="#/hardware" data-testid="tile-nodes" title={nodes.line} className={statBtn}>
             <Server size={12} className="shrink-0 text-faint-foreground" aria-hidden="true" />
             <span className="font-semibold text-foreground">{nodes.figure}</span>
@@ -449,13 +457,9 @@ export function SystemStatusHero(p: {
         </div>
       </div>
 
-      {status.reasons.length > 0 && (
+      {expandedReasons.length > 0 && (
         <ul aria-label={t("原因", "Reasons")} data-testid="system-reasons" className="mt-2.5 flex flex-wrap gap-1.5">
-          {status.reasons.flatMap((reason) =>
-            reason.kind === "ops_alert" || reason.kind === "outage_alert"
-              ? reason.alerts.map((alert) => ({ ...reason, alerts: [alert] }))
-              : [reason],
-          ).map((reason, index) => {
+          {expandedReasons.map((reason, index) => {
             const words = reasonWords(reason, locale);
             const pill = cx(
               PILL,
@@ -469,11 +473,7 @@ export function SystemStatusHero(p: {
             return (
               <li key={`${reason.kind}:${index}`} className="min-w-0 max-w-full">
                 {words.href ? (
-                  <a
-                    href={words.href}
-                    title={words.text}
-                    className={cx(pill, "hover:underline", FOCUS_RING)}
-                  >
+                  <a href={words.href} title={words.text} className={cx(pill, "hover:underline", FOCUS_RING)}>
                     {words.text}
                   </a>
                 ) : (
@@ -489,17 +489,11 @@ export function SystemStatusHero(p: {
 
       {opsHandling.length > 0 && (
         <div className="mt-2">
-          <button
-            type="button"
-            data-testid="ops-handling-toggle"
-            aria-expanded={opsOpen}
-            onClick={() => setOpsOpen((v) => !v)}
-            className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline", FOCUS_RING)}
-          >
-            {status.reasons.length > 0
+          {opsToggle(
+            status.reasons.length > 0
               ? t(`另有 ${opsHandling.length} 项运维自愈中`, `${opsHandling.length} more auto-handling`)
-              : t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`)}
-          </button>
+              : t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`),
+          )}
           {opsOpen && <OpsHandlingPanel items={opsHandling} />}
         </div>
       )}
@@ -662,18 +656,27 @@ export function QuickRequestBar(p: {
 }) {
   const { missions, onOpenDetailed, onOpenMission } = p;
   const { t } = useLocale();
-  const selectable = missions.filter((m): m is MissionsSummary["items"][number] & { id: number } => m.id !== null);
-  const defaultId =
-    selectable.find((m) => m.status.kind === "active")?.id ?? selectable[0]?.id ?? null;
+  const { selectable, byId, defaultId } = useMemo(() => {
+    const list: Array<MissionsSummary["items"][number] & { id: number }> = [];
+    const map = new Map<number, MissionsSummary["items"][number] & { id: number }>();
+    let activeId: number | null = null;
+    for (const m of missions) {
+      if (m.id === null) continue;
+      const item = m as MissionsSummary["items"][number] & { id: number };
+      list.push(item);
+      map.set(item.id, item);
+      if (activeId === null && item.status.kind === "active") activeId = item.id;
+    }
+    return { selectable: list, byId: map, defaultId: activeId ?? list[0]?.id ?? null };
+  }, [missions]);
   const [missionId, setMissionId] = useState<number | null>(defaultId);
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState<{ missionId: number | null; woke: boolean } | null>(null);
 
-  const effectiveId =
-    missionId !== null && selectable.some((m) => m.id === missionId) ? missionId : defaultId;
-  const chosen = selectable.find((m) => m.id === effectiveId) ?? null;
+  const effectiveId = missionId !== null && byId.has(missionId) ? missionId : defaultId;
+  const chosen = effectiveId !== null ? (byId.get(effectiveId) ?? null) : null;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -824,7 +827,7 @@ export function QuickRequestBar(p: {
   );
 }
 
-export function ClusterNodesStrip(p: {
+export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
   cluster: ClusterNodesSummary;
   onShowHardware: (nodeName?: string) => void;
 }) {
@@ -841,12 +844,20 @@ export function ClusterNodesStrip(p: {
       active = false;
     };
   }, [cluster.nodes.length]);
-  if (cluster.nodes.length === 0) return null;
-  const hwByName = new Map<string, HardwareNode>((cachedHardware?.nodes ?? []).map((e) => [e.name, e]));
-  const liveCount = cluster.nodes.filter((n) => n.state === "live").length;
-  const allWell = cluster.nodes.every(
-    (n) => n.state === "live" || (n.state === "lost" && nodeAvailability(n).kind === "intermittent"),
+  const hwByName = useMemo(
+    () => new Map<string, HardwareNode>((cachedHardware?.nodes ?? []).map((e) => [e.name, e])),
+    [cachedHardware],
   );
+  const { liveCount, allWell } = useMemo(() => {
+    let live = 0;
+    let well = true;
+    for (const n of cluster.nodes) {
+      if (n.state === "live") live += 1;
+      else if (!(n.state === "lost" && nodeAvailability(n).kind === "intermittent")) well = false;
+    }
+    return { liveCount: live, allWell: well };
+  }, [cluster.nodes]);
+  if (cluster.nodes.length === 0) return null;
 
   return (
     <HomeCard
@@ -931,9 +942,9 @@ export function ClusterNodesStrip(p: {
       </div>
     </HomeCard>
   );
-}
+});
 
-export function SupervisorCard(p: {
+export const SupervisorCard = memo(function SupervisorCard(p: {
   supervisor: SupervisorSummary;
   onOpenAgent: (session: string) => void;
   onOpenMaster?: () => void;
@@ -1044,9 +1055,40 @@ export function SupervisorCard(p: {
       )}
     </HomeCard>
   );
+});
+
+type MissionTaskEntry =
+  | { kind: "single"; task: MissionsSummary["items"][number]["in_flight"][number] }
+  | { kind: "group"; title: string; tasks: MissionsSummary["items"][number]["in_flight"][number][] };
+
+function groupInFlight(inFlight: MissionsSummary["items"][number]["in_flight"]) {
+  const grouped: MissionTaskEntry[] = [];
+  const seenByTitle = new Map<string, number>();
+  for (const tk of inFlight) {
+    const isReady = REVIEW_STATE_LABELS.has(tk.state_label);
+    const cleanTitle = (tk.title ?? "").trim();
+    const canGroup = !isReady && !tk.conflicts && !tk.handler && cleanTitle.length > 0;
+    const key = canGroup ? `${tk.state_label}::${cleanTitle}` : null;
+    const existingIdx = key !== null ? seenByTitle.get(key) : undefined;
+    if (existingIdx !== undefined) {
+      const prev = grouped[existingIdx];
+      if (prev.kind === "single") grouped[existingIdx] = { kind: "group", title: cleanTitle, tasks: [prev.task, tk] };
+      else prev.tasks.push(tk);
+    } else {
+      if (key !== null) seenByTitle.set(key, grouped.length);
+      grouped.push({ kind: "single", task: tk });
+    }
+  }
+  const shown = grouped.slice(0, 5);
+  let hiddenCount = 0;
+  for (let i = 5; i < grouped.length; i += 1) {
+    const e = grouped[i];
+    hiddenCount += e.kind === "single" ? 1 : e.tasks.length;
+  }
+  return { shown, hiddenCount };
 }
 
-export function MissionCompletionCard(p: {
+export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
   model: MissionsSummary;
   onShowMissions: () => void;
   onOpenMission?: (missionId: number) => void;
@@ -1055,15 +1097,35 @@ export function MissionCompletionCard(p: {
 }) {
   const { model, onShowMissions, onOpenMission, onOpenTask, onOpenNewTask } = p;
   const { locale, t } = useLocale();
-  const visible = model.items.filter(
-    (r) => r.status.kind === "active" || r.status.kind === "halted" || r.total_tasks > 0,
-  );
-  const quiet = model.items.filter((r) => !visible.includes(r));
-  const readyTasks = visible.flatMap((row) =>
-    row.in_flight
-      .filter((tk) => REVIEW_STATE_LABELS.has(tk.state_label))
-      .map((tk) => ({ missionId: row.id, missionName: row.name, task: tk })),
-  );
+  const { visibleRows, quiet, readyTasks } = useMemo(() => {
+    const vis: Array<{ row: MissionsSummary["items"][number]; shown: MissionTaskEntry[]; hiddenCount: number }> = [];
+    const qt: MissionsSummary["items"][number][] = [];
+    const ready: Array<{
+      missionId: number | null;
+      missionName: string;
+      task: MissionsSummary["items"][number]["in_flight"][number];
+    }> = [];
+    for (const r of model.items) {
+      if (r.status.kind === "active" || r.status.kind === "halted" || r.total_tasks > 0) {
+        const { shown, hiddenCount } = groupInFlight(r.in_flight);
+        vis.push({ row: r, shown, hiddenCount });
+        for (const tk of r.in_flight) {
+          if (REVIEW_STATE_LABELS.has(tk.state_label)) {
+            ready.push({ missionId: r.id, missionName: r.name, task: tk });
+          }
+        }
+      } else {
+        qt.push(r);
+      }
+    }
+    return { visibleRows: vis, quiet: qt, readyTasks: ready };
+  }, [model.items]);
+
+  const sep = locale === "zh" ? "、" : ", ";
+  const pausedSuffix = t("（已暂停）", " (paused)");
+  const quietNames = quiet.length > 0
+    ? quiet.map((r) => `${r.id !== null ? `#${r.id} ` : ""}${r.name}${r.status.kind === "paused" ? pausedSuffix : ""}`).join(sep)
+    : "";
 
   return (
     <HomeCard
@@ -1110,7 +1172,7 @@ export function MissionCompletionCard(p: {
           </div>
         </div>
       )}
-      {visible.length === 0 ? (
+      {visibleRows.length === 0 ? (
         <div className="space-y-1">
           <p className="text-caption text-muted-foreground">{t("当前没有进行中的任务。", "No active missions with tasks right now.")}</p>
           {model.completed > 0 && (
@@ -1121,30 +1183,9 @@ export function MissionCompletionCard(p: {
         </div>
       ) : (
         <ul className="divide-y divide-surface-border">
-          {visible.map((row) => {
+          {visibleRows.map(({ row, shown, hiddenCount }) => {
             const pct = row.completion_pct ?? 0;
             const meta = MISSION_BADGE[row.status.kind];
-            type TaskEntry =
-              | { kind: "single"; task: (typeof row.in_flight)[number] }
-              | { kind: "group"; title: string; tasks: (typeof row.in_flight)[number][] };
-            const grouped: TaskEntry[] = [];
-            const seenByTitle = new Map<string, number>();
-            for (const tk of row.in_flight) {
-              const isReady = REVIEW_STATE_LABELS.has(tk.state_label);
-              const cleanTitle = (tk.title ?? "").trim();
-              const canGroup = !isReady && !tk.conflicts && !tk.handler && cleanTitle.length > 0;
-              const existingIdx = canGroup ? seenByTitle.get(`${tk.state_label}::${cleanTitle}`) : undefined;
-              if (existingIdx !== undefined) {
-                const prev = grouped[existingIdx];
-                if (prev.kind === "single") grouped[existingIdx] = { kind: "group", title: cleanTitle, tasks: [prev.task, tk] };
-                else prev.tasks.push(tk);
-              } else {
-                if (canGroup) seenByTitle.set(`${tk.state_label}::${cleanTitle}`, grouped.length);
-                grouped.push({ kind: "single", task: tk });
-              }
-            }
-            const shown = grouped.slice(0, 5);
-            const hiddenCount = grouped.slice(5).reduce((n, e) => n + (e.kind === "single" ? 1 : e.tasks.length), 0);
             const openProject = () =>
               row.id !== null && onOpenMission ? onOpenMission(row.id) : onShowMissions();
             return (
@@ -1210,14 +1251,7 @@ export function MissionCompletionCard(p: {
                         const ids = entry.tasks.map((tk) => (tk.task_id !== null ? `T${tk.task_id}` : "T?")).join("·");
                         return (
                           <li key={`grp:${entry.title}:${ids}`}>
-                            <button
-                              type="button"
-                              onClick={openProject}
-                              className={cx(
-                                "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
-                                FOCUS_RING_INSET,
-                              )}
-                            >
+                            <button type="button" onClick={openProject} className={TASK_ROW_BTN}>
                               <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro font-semibold text-muted-foreground">
                                 ×{entry.tasks.length}
                               </span>
@@ -1227,12 +1261,7 @@ export function MissionCompletionCard(p: {
                               </span>
                               <span className="tnum shrink-0 text-muted-foreground">
                                 {taskLabelText(first.state_label, locale)}
-                                {oldestMs !== null && (
-                                  <>
-                                    {" "}
-                                    <SinceAge ms={oldestMs} locale={locale} />
-                                  </>
-                                )}
+                                {oldestMs !== null && <> <SinceAge ms={oldestMs} locale={locale} /></>}
                               </span>
                             </button>
                           </li>
@@ -1241,23 +1270,13 @@ export function MissionCompletionCard(p: {
                       const task = entry.task;
                       const conflict = conflictText(task.conflicts, task.earlier_conflicts, locale);
                       const readyToVerify = REVIEW_STATE_LABELS.has(task.state_label);
-                      const openTask = () => {
-                        if (row.id !== null && task.task_id !== null && onOpenTask) {
-                          onOpenTask(row.id, task.task_id);
-                        } else {
-                          openProject();
-                        }
-                      };
+                      const openTask = () =>
+                        row.id !== null && task.task_id !== null && onOpenTask
+                          ? onOpenTask(row.id, task.task_id)
+                          : openProject();
                       return (
                         <li key={task.task_id ?? task.title}>
-                          <button
-                            type="button"
-                            onClick={openTask}
-                            className={cx(
-                              "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
-                              FOCUS_RING_INSET,
-                            )}
-                          >
+                          <button type="button" onClick={openTask} className={TASK_ROW_BTN}>
                             <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
                               {task.task_id !== null ? `T${task.task_id}` : "T?"}
                             </span>
@@ -1283,12 +1302,7 @@ export function MissionCompletionCard(p: {
                             ) : (
                               <span className="tnum shrink-0 text-muted-foreground">
                                 {taskLabelText(task.state_label, locale)}
-                                {task.since_ms !== null && (
-                                  <>
-                                    {" "}
-                                    <SinceAge ms={task.since_ms} locale={locale} />
-                                  </>
-                                )}
+                                {task.since_ms !== null && <> <SinceAge ms={task.since_ms} locale={locale} /></>}
                               </span>
                             )}
                           </button>
@@ -1307,42 +1321,44 @@ export function MissionCompletionCard(p: {
           })}
         </ul>
       )}
-      {(quiet.length > 0 || model.completed > 0) && visible.length > 0 && (
+      {(quiet.length > 0 || model.completed > 0) && visibleRows.length > 0 && (
         <p className="border-t border-surface-border pt-2 text-caption text-faint-foreground">
-          {quiet.length > 0 &&
-            t(
-              `待命：${quiet.map((r) => `${r.id !== null ? `#${r.id} ` : ""}${r.name}${r.status.kind === "paused" ? "（已暂停）" : ""}`).join("、")}`,
-              `Idle: ${quiet.map((r) => `${r.id !== null ? `#${r.id} ` : ""}${r.name}${r.status.kind === "paused" ? " (paused)" : ""}`).join(", ")}`,
-            )}
-          {quiet.length > 0 && model.completed > 0 && " · "}
+          {quietNames && t(`待命：${quietNames}`, `Idle: ${quietNames}`)}
+          {quietNames && model.completed > 0 && " · "}
           {model.completed > 0 && t(`${model.completed} 个已结束`, `${model.completed} closed`)}
         </p>
       )}
     </HomeCard>
   );
-}
+});
 
 const remoteNodeLine = (agent: AgentsSummary["items"][number]): string | null =>
   agent.remote
     ? [agent.remote.node, [agent.remote.engine, agent.remote.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") || null
     : null;
 
-export function AgentsNowCard(p: {
+export const AgentsNowCard = memo(function AgentsNowCard(p: {
   model: AgentsSummary;
   excludeSessionId?: string | null;
   onOpenAgent: (session: string) => void;
 }) {
   const { model, excludeSessionId = null, onOpenAgent } = p;
   const { locale, t } = useLocale();
-  const visibleItems = excludeSessionId
-    ? model.items.filter((a) => a.session_id !== excludeSessionId)
-    : model.items;
-  if (visibleItems.length === 0) return null;
-  const rows = visibleItems.filter(
-    (a) => a.bucket === "running" || a.bucket === "queued" || a.bucket === "waiting_human",
-  );
-  const idle = visibleItems.filter((a) => a.bucket === "idle");
-  const unreachable = visibleItems.filter((a) => a.bucket === "unreachable");
+  const { total, rows, idle, unreachable } = useMemo(() => {
+    const active: AgentsSummary["items"][number][] = [];
+    const idleList: AgentsSummary["items"][number][] = [];
+    const unreach: AgentsSummary["items"][number][] = [];
+    let count = 0;
+    for (const a of model.items) {
+      if (excludeSessionId && a.session_id === excludeSessionId) continue;
+      count += 1;
+      if (a.bucket === "idle") idleList.push(a);
+      else if (a.bucket === "unreachable") unreach.push(a);
+      else active.push(a);
+    }
+    return { total: count, rows: active, idle: idleList, unreachable: unreach };
+  }, [model.items, excludeSessionId]);
+  if (total === 0) return null;
   const foldedLine = (agents: typeof idle, label: string, tone: string, title?: string) =>
     agents.length > 0 && (
       <p
@@ -1376,6 +1392,7 @@ export function AgentsNowCard(p: {
         <ul className="divide-y divide-surface-border">
           {rows.map((agent) => {
             const nodeLine = remoteNodeLine(agent);
+            const name = homeAgentName(agent, locale);
             const title = agent.task?.title ?? agent.label ?? t("未绑定任务", "No task");
             const loaderTone = agent.bucket === "running" ? "success" : agent.bucket === "queued" ? "accent" : "warning";
             return (
@@ -1392,7 +1409,7 @@ export function AgentsNowCard(p: {
                 >
                   <span className="inline-flex min-w-0 items-center gap-2">
                     <PixelGridLoader tone={loaderTone} size="xs" />
-                    <span className="truncate text-label font-medium text-foreground" title={homeAgentName(agent, locale)}>{homeAgentName(agent, locale)}</span>
+                    <span className="truncate text-label font-medium text-foreground" title={name}>{name}</span>
                   </span>
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span className="truncate text-caption text-muted-foreground" title={title}>{title}</span>
@@ -1429,4 +1446,4 @@ export function AgentsNowCard(p: {
       )}
     </HomeCard>
   );
-}
+});

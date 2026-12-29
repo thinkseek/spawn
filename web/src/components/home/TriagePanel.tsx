@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 import { useTypingHold } from "../../composerTypingGuard.ts";
 import { focusOf } from "../../keys.ts";
@@ -43,7 +43,8 @@ export function useInboxNav(
 ) {
   const listRef = useRef<HTMLUListElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
-  const held = useTypingHold(queue.map((i) => i.key));
+  const queueKeys = useMemo(() => queue.map((i) => i.key), [queue]);
+  const held = useTypingHold(queueKeys);
   useEffect(() => {
     if (!selected) return;
     const onKey = (event: KeyboardEvent) => {
