@@ -1,6 +1,6 @@
 //! Multi-operator live presence and single-holder control lease store for `spawn serve`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ pub(super) const LEASE_TTL: Duration = Duration::from_mins(1);
 pub(super) const PRESENCE_TTL: Duration = Duration::from_secs(45);
 pub(super) const MAX_TRACKED_AGENTS: usize = 512;
 pub(super) const MAX_VIEWERS_PER_AGENT: usize = 32;
+pub(super) const MAX_LEASE_EVENTS: usize = 12;
 pub(super) type LeaseResult = Result<Value, (u16, Value)>;
 pub(super) type Actor = (String, String, &'static str);
 
@@ -64,7 +65,61 @@ pub(super) fn actor_of(p: &AuthPrincipal) -> Actor {
 
 struct Holder(Actor, i64, i64, Instant, Option<String>);
 type Viewer = (Actor, i64, Instant);
-struct State(Option<Holder>, HashMap<String, Viewer>, Instant);
+#[derive(Debug, Clone)]
+struct LeaseEvent {
+    kind: &'static str,
+    actor_id: String,
+    label: String,
+    previous_actor_id: Option<String>,
+    previous_label: Option<String>,
+    reason: Option<String>,
+    ts_ms: i64,
+}
+struct State(
+    Option<Holder>,
+    HashMap<String, Viewer>,
+    Instant,
+    VecDeque<LeaseEvent>,
+);
+
+fn record_event(
+    events: &mut VecDeque<LeaseEvent>,
+    kind: &'static str,
+    actor: &Actor,
+    prev: Option<&Holder>,
+    reason: Option<String>,
+    ts_ms: i64,
+) {
+    events.push_front(LeaseEvent {
+        kind,
+        actor_id: actor.0.clone(),
+        label: actor.1.clone(),
+        previous_actor_id: prev.map(|h| h.0.0.clone()),
+        previous_label: prev.map(|h| h.0.1.clone()),
+        reason,
+        ts_ms,
+    });
+    events.truncate(MAX_LEASE_EVENTS);
+}
+
+fn event_json(ev: &LeaseEvent) -> Value {
+    let mut v = json!({
+        "kind": ev.kind,
+        "actor_id": ev.actor_id,
+        "label": ev.label,
+        "ts_ms": ev.ts_ms,
+    });
+    if let Some(pid) = &ev.previous_actor_id {
+        v["previous_actor_id"] = json!(pid);
+    }
+    if let Some(pl) = &ev.previous_label {
+        v["previous_label"] = json!(pl);
+    }
+    if let Some(r) = &ev.reason {
+        v["reason"] = json!(r);
+    }
+    v
+}
 
 fn holder_json(h: &Holder) -> Value {
     let mut v =
@@ -78,6 +133,7 @@ fn holder_json(h: &Holder) -> Value {
 fn view_json(
     h: Option<&Holder>,
     viewers: &HashMap<String, Viewer>,
+    events: &VecDeque<LeaseEvent>,
     p: &AuthPrincipal,
     a: &Actor,
 ) -> Value {
@@ -87,15 +143,27 @@ fn view_json(
         .into_iter()
         .map(|v| json!({ "actor_id": v.0.0, "label": v.0.1, "role": v.0.2, "last_seen_ms": v.1 }))
         .collect();
-    json!({
+    let mut out = json!({
         "holder": h.map(holder_json), "viewers": list,
         "you": { "actor_id": a.0, "label": a.1, "role": a.2, "can_control": p.can_mutate(), "is_holder": h.is_some_and(|x| x.0.0 == a.0) }
-    })
+    });
+    if !events.is_empty() {
+        out["recent_events"] = Value::Array(
+            events
+                .iter()
+                .take(MAX_LEASE_EVENTS)
+                .map(event_json)
+                .collect(),
+        );
+    }
+    out
 }
 
-fn prune(s: &mut State, now: Instant) -> bool {
-    if s.0.as_ref().is_some_and(|h| h.3 <= now) {
-        s.0 = None;
+fn prune(s: &mut State, now: Instant, wall: i64) -> bool {
+    if s.0.as_ref().is_some_and(|h| h.3 <= now)
+        && let Some(expired) = s.0.take()
+    {
+        record_event(&mut s.3, "expired", &expired.0, None, None, wall);
     }
     s.1.retain(|_, v| now.saturating_duration_since(v.2) < PRESENCE_TTL);
     s.0.is_some() || !s.1.is_empty()
@@ -111,15 +179,19 @@ fn evict_oldest<V>(m: &mut HashMap<String, V>, ts: impl Fn(&V) -> Instant) {
     }
 }
 
-fn clean_reason(raw: Option<&str>) -> Option<String> {
-    let s: String = raw?
-        .trim()
+fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    raw.trim()
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(120)
-        .collect();
-    let t = s.trim();
-    (!t.is_empty()).then(|| t.to_string())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn clean_reason(raw: Option<&str>) -> Option<String> {
+    let t = sanitize_text(raw?, 120);
+    (!t.is_empty()).then_some(t)
 }
 
 #[derive(Default)]
@@ -129,18 +201,29 @@ pub(super) struct AgentLeaseStore {
 
 impl AgentLeaseStore {
     pub(super) fn view(&self, addr: &str, p: &AuthPrincipal) -> Value {
-        self.view_at(addr, p, Instant::now())
+        self.view_at_wall(addr, p, Instant::now(), current_epoch_ms().unwrap_or(0))
     }
 
+    #[cfg(test)]
     pub(super) fn view_at(&self, addr: &str, p: &AuthPrincipal, now: Instant) -> Value {
-        let (a, mut map) = (actor_of(p), lock(&self.agents));
+        self.view_at_wall(addr, p, now, current_epoch_ms().unwrap_or(0))
+    }
+
+    pub(super) fn view_at_wall(
+        &self,
+        addr: &str,
+        p: &AuthPrincipal,
+        now: Instant,
+        wall: i64,
+    ) -> Value {
+        let (a, mut map, empty) = (actor_of(p), lock(&self.agents), VecDeque::new());
         if let Some(s) = map.get_mut(addr) {
-            if prune(s, now) {
-                return view_json(s.0.as_ref(), &s.1, p, &a);
+            if prune(s, now, wall) {
+                return view_json(s.0.as_ref(), &s.1, &s.3, p, &a);
             }
             map.remove(addr);
         }
-        view_json(None, &HashMap::new(), p, &a)
+        view_json(None, &HashMap::new(), &empty, p, &a)
     }
 
     pub(super) fn attach_to_agent_list(&self, agents: &mut Value, p: &AuthPrincipal) {
@@ -150,16 +233,19 @@ impl AgentLeaseStore {
         if map.is_empty() {
             return;
         }
-        let (now, a) = (Instant::now(), actor_of(p));
+        let (now, wall, a) = (Instant::now(), current_epoch_ms().unwrap_or(0), actor_of(p));
         for item in items {
             let Some(addr) = item.get("address").and_then(Value::as_str) else {
                 continue;
             };
             let Some(s) = map.get_mut(addr) else { continue };
-            if !prune(s, now) {
+            if !prune(s, now, wall) {
                 map.remove(addr);
             } else if let Some(o) = item.as_object_mut() {
-                o.insert("control_lease".into(), view_json(s.0.as_ref(), &s.1, p, &a));
+                o.insert(
+                    "control_lease".into(),
+                    view_json(s.0.as_ref(), &s.1, &s.3, p, &a),
+                );
             }
         }
     }
@@ -208,15 +294,15 @@ impl AgentLeaseStore {
         }
         let (a, mut map) = (actor_of(p), lock(&self.agents));
         if !map.contains_key(addr) && map.len() >= MAX_TRACKED_AGENTS {
-            map.retain(|_, s| prune(s, now));
+            map.retain(|_, s| prune(s, now, wall));
             if map.len() >= MAX_TRACKED_AGENTS {
                 evict_oldest(&mut map, |s| s.2);
             }
         }
         let s = map
             .entry(addr.into())
-            .or_insert_with(|| State(None, HashMap::new(), now));
-        prune(s, now);
+            .or_insert_with(|| State(None, HashMap::new(), now, VecDeque::new()));
+        prune(s, now, wall);
         s.2 = now;
         if !s.1.contains_key(&a.0) && s.1.len() >= MAX_VIEWERS_PER_AGENT {
             evict_oldest(&mut s.1, |v| v.2);
@@ -233,8 +319,13 @@ impl AgentLeaseStore {
         };
         match spawn_agent_control_lease_decide_control_lease(action, p.can_mutate(), holder) {
             LeaseDecision::AllowHeartbeat => {}
-            LeaseDecision::AllowRelease => s.0 = None,
+            LeaseDecision::AllowRelease => {
+                if s.0.take().is_some() {
+                    record_event(&mut s.3, "released", &a, None, None, wall);
+                }
+            }
             LeaseDecision::AllowAcquire => {
+                record_event(&mut s.3, "acquired", &a, None, None, wall);
                 s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, None));
             }
             LeaseDecision::AllowRenew => {
@@ -244,13 +335,24 @@ impl AgentLeaseStore {
                 }
             }
             LeaseDecision::AllowTakeover => {
-                s.0 = Some(Holder(
-                    a.clone(),
+                let prev = s.0.take();
+                let clean = clean_reason(reason.as_deref());
+                eprintln!(
+                    "serve: agent_lease takeover addr={} actor={} prev={} reason={}",
+                    sanitize_text(addr, 120),
+                    sanitize_text(&a.0, 120),
+                    sanitize_text(prev.as_ref().map_or("none", |h| h.0.0.as_str()), 120),
+                    clean.as_deref().unwrap_or("-"),
+                );
+                record_event(
+                    &mut s.3,
+                    "taken_over",
+                    &a,
+                    prev.as_ref(),
+                    clean.clone(),
                     wall,
-                    exp_ms,
-                    exp,
-                    clean_reason(reason.as_deref()),
-                ));
+                );
+                s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, clean));
             }
             LeaseDecision::DenyReadOnly403 => {
                 return Err((403, json!({ "error": auth_token::READONLY_MUTATION_ERROR })));
@@ -261,12 +363,12 @@ impl AgentLeaseStore {
                         409,
                         json!({
                             "error": format!("control lease is held by {}; take over control before sending actions", h.0.1),
-                            "code": "lease_held", "holder": holder_json(h), "control_lease": view_json(s.0.as_ref(), &s.1, p, &a),
+                            "code": "lease_held", "holder": holder_json(h), "control_lease": view_json(s.0.as_ref(), &s.1, &s.3, p, &a),
                         }),
                     ));
                 }
             }
         }
-        Ok(view_json(s.0.as_ref(), &s.1, p, &a))
+        Ok(view_json(s.0.as_ref(), &s.1, &s.3, p, &a))
     }
 }

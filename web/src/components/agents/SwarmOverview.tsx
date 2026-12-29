@@ -21,6 +21,7 @@ import {
   type Roster,
   type RosterAgent,
 } from "../../agentRoster.ts";
+import type { AgentControlLease } from "../../agent-runtime/validators.ts";
 import type { DiscoveredTerminal } from "../../agentRuntime.ts";
 import { statusSince, statusWords } from "../../agentStatus.ts";
 import { relativeTime } from "../../format.ts";
@@ -110,6 +111,7 @@ export interface SwarmAgentItem {
   sessionId: string | null;
   interactive: boolean;
   isT3?: boolean;
+  controlLease?: AgentControlLease | null;
   searchHaystack: string;
 }
 
@@ -178,6 +180,48 @@ function shortPresenceBadge(kind: AgentPresenceKind, verb: string, locale: Local
         ? tr(locale, "未上岗", "Standby")
         : tr(locale, "离线", "Offline");
   }
+}
+
+export function formatSwarmLeaseBadge(
+  lease: AgentControlLease | null | undefined,
+  locale: Locale,
+): { label: string; state: "held_self" | "held_other" | "watching"; title: string } | null {
+  if (!lease) return null;
+  const viewers = lease.viewers.length;
+  if (!lease.holder && viewers <= 1) return null;
+  if (lease.holder) {
+    const holder = lease.holder.label;
+    const label = viewers > 1
+      ? tr(locale, `${holder} 控制 · ${viewers}人`, `${holder} · ${viewers}`)
+      : tr(locale, `${holder} 控制`, `Held: ${holder}`);
+    const reason = lease.holder.last_takeover_reason ? ` · ${lease.holder.last_takeover_reason}` : "";
+    return {
+      label,
+      state: lease.you.is_holder ? "held_self" : "held_other",
+      title: tr(locale, `由 ${holder} 控制中（${viewers} 人观看）${reason}`, `Controlled by ${holder} (${viewers} watching)${reason}`),
+    };
+  }
+  return {
+    label: tr(locale, `${viewers}人观看`, `${viewers} watching`),
+    state: "watching",
+    title: tr(locale, `${viewers} 名操作员正在查看`, `${viewers} operators watching`),
+  };
+}
+
+function SwarmLeaseBadge({ lease, locale }: { lease: AgentControlLease | null | undefined; locale: Locale }) {
+  const badge = formatSwarmLeaseBadge(lease, locale);
+  if (!badge) return null;
+  const tone =
+    badge.state === "held_self"
+      ? "bg-success/10 text-success ring-success/25"
+      : badge.state === "held_other"
+        ? "bg-wait-tint text-warning ring-warning/25"
+        : "bg-inset text-muted-foreground ring-surface-border";
+  return (
+    <span data-swarm-lease={badge.state} title={badge.title} className={cx("shrink-0 rounded px-1.5 py-px text-[10px] font-medium ring-1 ring-inset", tone)}>
+      {badge.label}
+    </span>
+  );
 }
 
 function PresenceStatusPill({ presence, locale }: { presence: AgentPresence; locale: Locale }) {
@@ -696,6 +740,7 @@ export function deriveActiveSwarm(
       sessionId: agent.session_id,
       interactive,
       isT3: isT3CodeTerminal(terminal),
+      ...(terminal?.control_lease ? { controlLease: terminal.control_lease } : {}),
       searchHaystack: [
         displayName,
         agent.agent_id,
@@ -760,6 +805,7 @@ export function deriveActiveSwarm(
       sessionId: ownerSession || null,
       interactive: !isObserveOnlyTerminal(t),
       isT3: isT3CodeTerminal(t),
+      ...(t.control_lease ? { controlLease: t.control_lease } : {}),
       searchHaystack: [displayName, labelAgentId ?? "", row.title, t.address, node, activity, ...(screenPreview ?? []), t.agent, engine, t.cwd, source, source?.replaceAll("_", " "), t.session?.native_session_id]
         .join(" ")
         .toLowerCase(),
@@ -1491,6 +1537,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     {item.node}
                   </span>
                   <PresenceStatusPill presence={presence} locale={locale} />
+                  <SwarmLeaseBadge lease={item.controlLease} locale={locale} />
                   {presence.target ? (
                     <span
                       data-presence-target=""
@@ -1587,6 +1634,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       <span className="truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-faint-foreground">
                         {item.node}
                       </span>
+                      <SwarmLeaseBadge lease={item.controlLease} locale={locale} />
                       {item.terminalAddress && (!item.interactive || isReadOnly) && (
                         <span className="shrink-0 rounded bg-inset px-1 py-px text-[10px] text-faint-foreground">
                           {t("只读", "Read-only")}

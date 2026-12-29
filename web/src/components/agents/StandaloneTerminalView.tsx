@@ -298,6 +298,18 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const showStopButton = t3Running && !composerText.trim();
   const lease = liveLease ?? selectedSummary?.control_lease ?? null;
   const canControl = !isReadOnly && (lease?.you.can_control ?? true);
+  const latestLeaseEvent = lease?.recent_events?.[0];
+  const takeoverAuditText =
+    latestLeaseEvent?.kind === "taken_over"
+      ? [
+          latestLeaseEvent.previous_label
+            ? t(`${latestLeaseEvent.label} 接管自 ${latestLeaseEvent.previous_label}`, `${latestLeaseEvent.label} took over from ${latestLeaseEvent.previous_label}`)
+            : t(`${latestLeaseEvent.label} 接管`, `${latestLeaseEvent.label} took over`),
+          latestLeaseEvent.reason ?? lease?.holder?.last_takeover_reason,
+        ].filter(Boolean).join(" · ")
+      : lease?.holder?.last_takeover_reason
+        ? `${t(`${lease.holder.label} 接管`, `${lease.holder.label} took over`)} · ${lease.holder.last_takeover_reason}`
+        : null;
   const syncLease = useCallback((target: string, epoch: number) => {
     void postAgentLease(target, "heartbeat").then((r) => { if (r.ok && mountedRef.current && selectionEpochRef.current === epoch) setLiveLease(r.data); }).catch(() => undefined);
   }, []);
@@ -549,6 +561,11 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                 </>
               )}
               {lease.viewers.length > 0 && <Badge tone="neutral" size="sm" className="hidden sm:inline-flex" data-lease-viewers={lease.viewers.length}>{t(`${lease.viewers.length} 人观看`, `${lease.viewers.length} watching`)}</Badge>}
+              {takeoverAuditText && (
+                <span data-lease-audit="" title={takeoverAuditText} className="hidden max-w-[220px] truncate text-[11px] text-muted-foreground md:inline">
+                  {takeoverAuditText}
+                </span>
+              )}
             </>
           )}
           {activeAddress && !interactiveCapable && (
