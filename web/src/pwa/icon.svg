@@ -1,11 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Spawn">
-  <rect width="512" height="512" rx="112" fill="#09090b"/>
-  <g transform="scale(8)">
-    <polygon points="12,51 21,51 23.2,34.5 14.2,34.5" fill="#52525b"/>
-    <polygon points="25,51 34,51 36.2,34.5 27.2,34.5" fill="#71717a"/>
-    <polygon points="38,51 47,51 49.2,34.5 40.2,34.5" fill="#52525b"/>
-    <polygon points="14.8,29.5 23.8,29.5 26,13 17,13" fill="#a1a1aa"/>
-    <polygon points="27.8,29.5 36.8,29.5 39,13 30,13" fill="#fafafa"/>
-    <polygon points="40.8,29.5 49.8,29.5 52,13 43,13" fill="#fafafa"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ThinkSeek Spawn">
+  <rect width="512" height="512" rx="112" fill="#161a18"/>
+  <rect x="12" y="12" width="488" height="488" rx="100" fill="none" stroke="#2d3532" stroke-width="24"/>
+  <rect x="112" y="128" width="72" height="256" rx="20" fill="#79d29f"/>
+  <path d="M232 184h168M232 256h120M232 328h72" stroke="#eaece9" stroke-width="38" stroke-linecap="round"/>
 </svg>

@@ -45,20 +45,20 @@
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --page: oklch(0.160 0.006 250);
-  --canvas: oklch(0.192 0.006 250);
-  --surface: oklch(0.242 0.007 250);
-  --inset: oklch(0.280 0.008 250);
-  --hover: oklch(0.300 0.008 250);
-  --selected: oklch(0.330 0.009 250);
-  --line: oklch(0.335 0.008 250);
-  --line-strong: oklch(0.405 0.009 250);
-  --ink: oklch(0.93 0.004 250);
-  --ink-2: oklch(0.80 0.008 250);
-  --ink-3: oklch(0.74 0.01 250);
-  --accent: oklch(0.72 0.055 245);
-  --accent-fg: oklch(0.20 0.01 250);
-  --accent-ink: oklch(0.78 0.05 245);
+  --page: oklch(0.185 0.005 160);
+  --canvas: oklch(0.212 0.006 160);
+  --surface: oklch(0.246 0.007 160);
+  --inset: oklch(0.282 0.008 160);
+  --hover: oklch(0.305 0.008 160);
+  --selected: oklch(0.335 0.009 160);
+  --line: oklch(0.330 0.009 160);
+  --line-strong: oklch(0.400 0.010 160);
+  --ink: oklch(0.940 0.004 160);
+  --ink-2: oklch(0.790 0.009 160);
+  --ink-3: oklch(0.715 0.011 160);
+  --accent: oklch(0.805 0.105 155);
+  --accent-fg: oklch(0.195 0.025 155);
+  --accent-ink: oklch(0.820 0.100 155);
   --ok-ink: oklch(0.82 0.05 150);
   --ok-tint: oklch(0.30 0.025 150);
   --ok-mark: oklch(0.72 0.06 150);
@@ -100,30 +100,30 @@
     0 1px 3px oklch(0 0 0 / 0.16);
   --shadow-overlay: 0 0 0 1px var(--line-strong), 0 12px 32px oklch(0 0 0 / 0.40), 0 4px 12px oklch(0 0 0 / 0.26);
   --shadow-inset-field: inset 0 1px 2px oklch(0 0 0 / 0.26);
-  --scrollbar-thumb: oklch(0.93 0.004 250 / 0.12);
-  --scrollbar-thumb-hover: oklch(0.93 0.004 250 / 0.22);
-  --tooltip: oklch(0.15 0.006 250);
-  --tooltip-foreground: oklch(0.93 0.004 250);
-  --selection: oklch(0.72 0.055 245 / 0.28);
+  --scrollbar-thumb: oklch(0.94 0.004 160 / 0.12);
+  --scrollbar-thumb-hover: oklch(0.94 0.004 160 / 0.22);
+  --tooltip: oklch(0.16 0.006 160);
+  --tooltip-foreground: oklch(0.94 0.004 160);
+  --selection: oklch(0.805 0.105 155 / 0.26);
 }
 
 /* Light. */
 [data-theme="light"] {
   color-scheme: light;
-  --page: oklch(0.975 0.003 250);
-  --canvas: oklch(0.955 0.004 250);
-  --surface: oklch(0.995 0.002 250);
-  --inset: oklch(0.965 0.004 250);
-  --hover: oklch(0.955 0.005 250);
-  --selected: oklch(0.925 0.006 250);
-  --line: oklch(0.915 0.005 250);
-  --line-strong: oklch(0.86 0.006 250);
-  --ink: oklch(0.25 0.01 250);
-  --ink-2: oklch(0.44 0.012 250);
-  --ink-3: oklch(0.50 0.012 250);
-  --accent: oklch(0.50 0.055 245);
-  --accent-fg: oklch(0.985 0.002 250);
-  --accent-ink: oklch(0.45 0.055 245);
+  --page: oklch(0.973 0.003 155);
+  --canvas: oklch(0.954 0.004 155);
+  --surface: oklch(0.996 0.002 155);
+  --inset: oklch(0.958 0.005 155);
+  --hover: oklch(0.945 0.005 155);
+  --selected: oklch(0.918 0.007 155);
+  --line: oklch(0.908 0.006 155);
+  --line-strong: oklch(0.840 0.008 155);
+  --ink: oklch(0.215 0.010 155);
+  --ink-2: oklch(0.425 0.012 155);
+  --ink-3: oklch(0.480 0.012 155);
+  --accent: oklch(0.485 0.095 158);
+  --accent-fg: oklch(0.990 0.002 155);
+  --accent-ink: oklch(0.455 0.095 158);
   --ok-ink: oklch(0.44 0.05 150);
   --ok-tint: oklch(0.95 0.018 150);
   --ok-mark: oklch(0.58 0.06 150);
@@ -166,11 +166,11 @@
     0 2px 4px 0 oklch(0.3 0.02 250 / 0.03);
   --shadow-overlay: 0 0 0 1px var(--line), 0 10px 30px oklch(0.3 0.02 250 / 0.10), 0 3px 10px oklch(0.3 0.02 250 / 0.05);
   --shadow-inset-field: inset 0 1px 2px oklch(0 0 0 / 0.07);
-  --scrollbar-thumb: oklch(0.25 0.01 250 / 0.14);
-  --scrollbar-thumb-hover: oklch(0.25 0.01 250 / 0.24);
-  --tooltip: oklch(0.28 0.01 250);
-  --tooltip-foreground: oklch(0.97 0.003 250);
-  --selection: oklch(0.50 0.055 245 / 0.18);
+  --scrollbar-thumb: oklch(0.215 0.01 155 / 0.14);
+  --scrollbar-thumb-hover: oklch(0.215 0.01 155 / 0.24);
+  --tooltip: oklch(0.24 0.01 155);
+  --tooltip-foreground: oklch(0.97 0.003 155);
+  --selection: oklch(0.485 0.095 158 / 0.18);
 }
 
 :root,
