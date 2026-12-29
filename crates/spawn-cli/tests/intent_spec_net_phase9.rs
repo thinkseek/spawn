@@ -112,56 +112,34 @@ const PUSH_MUST_NOT: &[&[&str]] = &[
     &["c_device_auth_proto_spoof"],
     &["c_swe_dataset_symlink"],
 ];
-fn witness_maps(
-    label: &str,
-) -> (
-    &'static [&'static [&'static str]],
-    &'static [&'static [&'static str]],
-) {
+#[rustfmt::skip]
+fn witness_maps(label: &str) -> (&'static [&'static [&'static str]], &'static [&'static [&'static str]]) {
     match label {
         "spec/intent/integrate-owner-and-loop-bounds.intent" => (OWNER_HOLDS, OWNER_MUST_NOT),
-        "spec/intent/automations-outbound-cas-and-spend-cap.intent" => {
-            (AUTOMATION_HOLDS, AUTOMATION_MUST_NOT)
-        }
+        "spec/intent/automations-outbound-cas-and-spend-cap.intent" => (AUTOMATION_HOLDS, AUTOMATION_MUST_NOT),
         "spec/intent/cli-push-ssrf-and-archive-safety.intent" => (PUSH_HOLDS, PUSH_MUST_NOT),
         other => panic!("unexpected spec {other}"),
     }
 }
-fn parse_chain(source: &str) -> IntentChain {
-    parse_intent_dsl(source).expect("spec must parse as .intent DSL")
-}
-fn single_spec(chain: &IntentChain) -> IntentSpec {
-    assert_eq!(chain.nodes.len(), 1);
-    chain.nodes[0].clone()
-}
-fn chain_of(spec: IntentSpec) -> IntentChain {
-    IntentChain {
-        nodes: NonEmpty::new(vec![spec]).expect("non-empty nodes"),
-        edges: Vec::new(),
-    }
-}
+#[rustfmt::skip]
+fn parse_chain(source: &str) -> IntentChain { parse_intent_dsl(source).expect("spec must parse as .intent DSL") }
+#[rustfmt::skip]
+fn single_spec(chain: &IntentChain) -> IntentSpec { assert_eq!(chain.nodes.len(), 1); chain.nodes[0].clone() }
+#[rustfmt::skip]
+fn chain_of(spec: IntentSpec) -> IntentChain { IntentChain { nodes: NonEmpty::new(vec![spec]).expect("non-empty nodes"), edges: Vec::new() } }
+#[rustfmt::skip]
 fn expect_violation(chain: &IntentChain, label: &str) -> Vec<IntentViolation> {
-    verify_intent_chain(chain, true)
-        .err()
-        .unwrap_or_else(|| panic!("{label}: mutated spec must be rejected"))
+    verify_intent_chain(chain, true).err().unwrap_or_else(|| panic!("{label}: mutated spec must be rejected"))
 }
+#[rustfmt::skip]
 fn collect_rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
+    let Ok(entries) = fs::read_dir(dir) else { return; };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if !matches!(name, ".git" | "target" | "node_modules") {
-                collect_rust_sources(&path, out);
-            }
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if !matches!(name, ".git" | "target" | "node_modules") { collect_rust_sources(&path, out); }
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") { out.push(path); }
     }
 }
 fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -211,32 +189,22 @@ fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     }
     (fns, targets)
 }
+#[rustfmt::skip]
 fn real_check_names(root: &Path) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     if let Ok(gate) = fs::read_to_string(root.join("gate.toml")) {
         for raw in gate.lines() {
             let line = raw.trim();
             for key in ["id = \"", "name = \""] {
-                if let Some(rest) = line.strip_prefix(key)
-                    && let Some(value) = rest.split('"').next()
-                    && !value.is_empty()
-                {
-                    names.insert(value.to_string());
-                }
+                if let Some(rest) = line.strip_prefix(key) && let Some(value) = rest.split('"').next() && !value.is_empty() { names.insert(value.to_string()); }
             }
         }
     }
     for sub in ["scripts", "scripts/blackbox"] {
-        let Ok(entries) = fs::read_dir(root.join(sub)) else {
-            continue;
-        };
+        let Ok(entries) = fs::read_dir(root.join(sub)) else { continue; };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file()
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
-                names.insert(stem.to_string());
-            }
+            if path.is_file() && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) { names.insert(stem.to_string()); }
         }
     }
     names
@@ -650,16 +618,11 @@ fn assert_in_order(haystack: &str, anchors: &[&str]) {
         at = pos + needle.len();
     }
 }
+#[rustfmt::skip]
 fn parse_const_value<'a>(source: &'a str, name: &str, ty: &str, rel: &str) -> &'a str {
     let marker = format!("const {name}: {ty} = ");
-    source
-        .split(&marker)
-        .nth(1)
-        .and_then(|rest| rest.split(';').next())
-        .map_or_else(
-            || panic!("{rel} must declare const {name}: {ty}"),
-            str::trim,
-        )
+    source.split(&marker).nth(1).and_then(|rest| rest.split(';').next())
+        .map_or_else(|| panic!("{rel} must declare const {name}: {ty}"), str::trim)
 }
 fn parse_usize_const(source: &str, name: &str, rel: &str) -> usize {
     parse_const_value(source, name, "usize", rel)
@@ -709,7 +672,7 @@ fn assert_owner_symlink_containment(root: &Path) {
     assert_contains_packed(
         &owner,
         rel,
-        "fn land_abort( store: &PostgresStore, ctx: &OwnerCandidate<'_>, graft_pushed: bool, error: String, again: bool, ) -> Judged { let verdict = |why: String| {\u{1f}if !graft_pushed { return verdict(error); } match super::upstream::rollback_owner_to_graft( ctx.request.source.as_str(), ctx.branch, ctx.candidate, ctx.main, ) {\u{1f}\"{error}; the owner landing reached Graft but remote rollback to {} did not run\"\u{1f}\"{error}; the owner landing reached Graft at {} and remote rollback to {} failed: {rb}\"",
+        "fn land_abort( store: &PostgresStore, ctx: &OwnerCandidate<'_>, graft_pushed: bool, local_moved: bool, error: String, again: bool, ) -> Judged { let verdict = |why: String| {\u{1f}if !graft_pushed || local_moved { return verdict(error); } match super::upstream::rollback_owner_to_graft( ctx.request.source.as_str(), ctx.branch, ctx.candidate, ctx.main, ) {\u{1f}\"{error}; the owner landing reached Graft but remote rollback to {} did not run\"\u{1f}\"{error}; the owner landing reached Graft at {} and remote rollback to {} failed: {rb}\"",
     );
     assert_absent(&owner, rel, &["let _ = git_in("]);
     assert_eq!(
@@ -720,7 +683,7 @@ fn assert_owner_symlink_containment(root: &Path) {
     assert_contains_packed(
         &owner,
         rel,
-        "if let Err(error) = git_in( &mirror_path, &[\"update-ref\", \"refs/heads/main\", ctx.candidate], ) { return land_abort( store, ctx, graft_pushed, format!(\"update the mirror's main to {}: {error}\", ctx.candidate), false, ); }",
+        "if let Err(error) = git_in( &mirror_path, &[\"update-ref\", \"refs/heads/main\", ctx.candidate], ) { return land_abort( store, ctx, graft_pushed, true, format!(\"update the mirror's main to {}: {error}\", ctx.candidate), false, ); }",
     );
     let rel = "crates/spawn-cli/src/integrate/retained.rs";
     let retained = read_normalized(root, rel);
@@ -744,7 +707,7 @@ fn assert_owner_symlink_containment(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn candidate_scenarios_refuses_a_symlinked_protected_file() {\u{1f}assert!(err.contains(\"not a regular file\"), \"{err}\");\u{1f}fn land_owner_does_not_ignore_a_mirror_update_ref_failure() {\u{1f}assert!(why.contains(\"update the mirror's main\"), \"{why}\");",
+        "fn candidate_scenarios_refuses_a_symlinked_protected_file() {\u{1f}assert!(err.contains(\"not a regular file\"), \"{err}\");\u{1f}fn land_owner_does_not_ignore_a_mirror_update_ref_failure() {\u{1f}assert!(why.contains(\"update the mirror's main\"), \"{why}\");\u{1f}fn land_abort_never_rolls_back_graft_after_local_source_main_moved() {\u{1f}assert!(store.source_push_outcome(7).unwrap().is_none());",
     );
     let rel = "crates/spawn-cli/src/integrate/landing_tests.rs";
     let tests = read_normalized(root, rel);
@@ -907,14 +870,14 @@ fn assert_outbound_cas(root: &Path) {
     assert_contains_packed(
         &core,
         rel,
-        "const MAX_OUTBOUND_ATTEMPTS: u32 = 5;\u{1f}Outbound send claimed under an atomic DB fence; outcome not recorded yet. Sending {\u{1f}OutboundState::OutcomeUnknown { idempotency_key, channel, recipient, draft_ref, verify_attempts, .. } | OutboundState::Sending { idempotency_key, channel, recipient, draft_ref, verify_attempts, .. } => match verify_outcome {\u{1f}Some(OutboundVerifyOutcome::ConfirmedNotDelivered {}) if *verify_attempts >= MAX_OUTBOUND_ATTEMPTS => { OutboundDecision::NeedsDecision { reason: format!( \"outbound retry limit reached for {channel}:{recipient} ({idempotency_key})\" ), } }",
+        "const MAX_OUTBOUND_ATTEMPTS: u32 = 5;\u{1f}pub const OUTBOUND_SEND_LEASE_MS: i64 = 120_000;\u{1f}Outbound send claimed under an atomic DB fence; outcome not recorded yet. Sending {\u{1f}OutboundState::Sending { idempotency_key, channel, recipient, draft_ref, attempted_at_ms, verify_attempts, } => { if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS { OutboundDecision::SendInFlight { idempotency_key: idempotency_key.clone(), channel: channel.clone(), recipient: recipient.clone(), attempted_at_ms: *attempted_at_ms, } } else { decide_unknown( outbound_auth, (channel, recipient, idempotency_key, draft_ref), verify_attempts.saturating_add(1), verify_outcome, now_ms, ) } }\u{1f}Some(OutboundVerifyOutcome::ConfirmedNotDelivered {}) if verify_attempts >= MAX_OUTBOUND_ATTEMPTS => { OutboundDecision::NeedsDecision { reason: format!( \"outbound retry limit reached for {channel}:{recipient} ({idempotency_key})\" ), } }",
     );
     let rel = "crates/spawn-cli/src/automations.rs";
     let auto = read_normalized(root, rel);
     assert_contains_packed(
         &auto,
         rel,
-        "let transition = |prev: &OutboundState, next: &OutboundState, note: Option<&str>| { store .update_run_outbound_state(run.id, auto.auth_epoch, auto.generation, prev, next, note) .map_err(|e| e.to_string()) };\u{1f}let attempts = prior_attempts(&run.outbound_state); let claim = OutboundState::Sending { idempotency_key: idempotency_key.clone(), channel: channel.clone(), recipient: recipient.clone(), draft_ref: draft_ref.clone(), attempted_at_ms: now_ms, verify_attempts: attempts, }; if !transition(&run.outbound_state, &claim, None)? { return Err(\"automation outbound send claim refused\".to_string()); }\u{1f}let (state, note) = send_outcome( adapter.send(&channel, &recipient, &idempotency_key, &draft_ref), &idempotency_key, &channel, &recipient, &draft_ref, attempts, now_ms, ); if !transition(&claim, &state, note.as_deref())? { return Err(\"automation outbound send outcome refused\".to_string()); } return Ok(state);\u{1f}fn prior_attempts(state: &OutboundState) -> u32 { match state { OutboundState::OutcomeUnknown { verify_attempts, .. } | OutboundState::Sending { verify_attempts, .. } => *verify_attempts, _ => 0, } }\u{1f}OutboundDecision::SendAuthorized { .. } => (current.clone(), None),\u{1f}verify_attempts: attempts.saturating_add(1),\u{1f}if !transition(&run.outbound_state, &next_state, decision_note.as_deref())? { return Err(\"automation auth_epoch changed during outbound step\".to_string()); }",
+        "let transition = |prev: &OutboundState, next: &OutboundState, note: Option<&str>| { store .update_run_outbound_state(run.id, auto.auth_epoch, auto.generation, prev, next, note) .map_err(|e| e.to_string()) };\u{1f}if let OutboundState::Sending { idempotency_key, channel, recipient, draft_ref, attempted_at_ms, verify_attempts, } = &run.outbound_state { if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS { return Ok(run.outbound_state.clone()); }\u{1f}let stale = OutboundState::OutcomeUnknown { idempotency_key: idempotency_key.clone(), channel: channel.clone(), recipient: recipient.clone(), draft_ref: draft_ref.clone(), attempted_at_ms: *attempted_at_ms, verify_attempts: verify_attempts.saturating_add(1), };\u{1f}let note = \"outbound send claim lease expired; verifying outcome before retry\"; if !transition(&run.outbound_state, &stale, Some(note))? { return Err(\"automation outbound send lease recovery refused\".to_string()); } return Ok(stale);\u{1f}let attempts = prior_attempts(&run.outbound_state); let claim = OutboundState::Sending { idempotency_key: idempotency_key.clone(), channel: channel.clone(), recipient: recipient.clone(), draft_ref: draft_ref.clone(), attempted_at_ms: now_ms, verify_attempts: attempts, }; if !transition(&run.outbound_state, &claim, None)? { return Err(\"automation outbound send claim refused\".to_string()); }\u{1f}let (state, note) = send_outcome( adapter.send(&channel, &recipient, &idempotency_key, &draft_ref), &idempotency_key, &channel, &recipient, &draft_ref, attempts, now_ms, ); if !transition(&claim, &state, note.as_deref())? { return Err(\"automation outbound send outcome refused\".to_string()); } return Ok(state);\u{1f}fn prior_attempts(state: &OutboundState) -> u32 { match state { OutboundState::OutcomeUnknown { verify_attempts, .. } | OutboundState::Sending { verify_attempts, .. } => *verify_attempts, _ => 0, } }\u{1f}OutboundDecision::SendInFlight { idempotency_key, channel, recipient, attempted_at_ms, } => ( current.clone(), Some(format!( \"outbound send for {channel}:{recipient} ({idempotency_key}) is in flight since\u{1f}OutboundDecision::SendAuthorized { .. } => { unreachable!(\"SendAuthorized is claimed in step_outbound_delivery\") }\u{1f}verify_attempts: attempts.saturating_add(1),\u{1f}if !transition(&run.outbound_state, &next_state, decision_note.as_deref())? { return Err(\"automation auth_epoch changed during outbound step\".to_string()); }",
     );
     let claim = offset_of(
         &auto,
@@ -976,7 +939,7 @@ fn assert_outbound_cas(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn outbound_delivery_claim_prevents_duplicate_send_and_pause_race() {\u{1f}assert!(step_outbound_delivery(&store, &auto, &run, &mut duplicate, t0 + 3).is_err()); assert_eq!(duplicate.sends, 0);\u{1f}assert!(matches!( second, OutboundState::OutcomeUnknown { verify_attempts: 2, .. } ));\u{1f}assert_eq!(paused[\"auth_epoch\"].as_i64(), Some(2));",
+        "fn outbound_delivery_claim_prevents_duplicate_send_and_pause_race() {\u{1f}assert!(step_outbound_delivery(&store, &auto, &run, &mut duplicate, t0 + 3).is_err()); assert_eq!(duplicate.sends, 0);\u{1f}assert!(matches!( second, OutboundState::OutcomeUnknown { verify_attempts: 2, .. } ));\u{1f}assert_eq!(paused[\"auth_epoch\"].as_i64(), Some(2));\u{1f}fn outbound_fresh_sending_claim_rejects_concurrent_reclaim() {\u{1f}assert_eq!(waited, sending); assert_eq!(concurrent.sends, 0);\u{1f}fn outbound_expired_sending_lease_recovers_with_incremented_attempt() {\u{1f}claimed_at + OUTBOUND_SEND_LEASE_MS,",
     );
     let rel = "crates/spawn-core/src/automation/schedule_tests.rs";
     let tests = read_normalized(root, rel);
@@ -1053,7 +1016,7 @@ fn assert_cancel_gated_landing(root: &Path) {
     assert_contains_packed(
         &sql,
         rel,
-        "update spawn_automations set state = 'paused', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, updated_at_ms = v_now\u{1f}update spawn_automations set state = 'cancelled', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = v_now\u{1f}if p_op in ('pause', 'cancel', 'revoke_auth') then v_landing_free := pg_try_advisory_xact_lock(1399957337); end if; perform spawn_lock_migrate_shared();\u{1f}select k.id, k.state into v_task_id, v_task_state from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = v_run.task_id and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) and (k.state in ('assigned', 'delivered', 'reported', 'revise') or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and v_landing_free));\u{1f}'from_landing', case when v_task_state = 'landing' then true end, 'reason', case when v_task_state = 'landing' then v_reason end)));",
+        "update spawn_automations set state = 'paused', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, updated_at_ms = v_now\u{1f}update spawn_automations set state = 'cancelled', state_reason = v_reason, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = v_now\u{1f}if p_op in ('pause', 'cancel', 'revoke_auth') then v_landing_free := pg_try_advisory_xact_lock(1399957337); end if; perform spawn_lock_migrate_shared();\u{1f}set status = 'cancelled', block_reason = v_reason, finished_at_ms = v_now, cost_usd_micros = 0\u{1f}select k.id, k.state into v_task_id, v_task_state from mission_tasks k join mission_missions m on m.id = k.mission_id where k.id = v_run.task_id and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) and (k.state in ('assigned', 'delivered', 'reported', 'revise') or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and v_landing_free));\u{1f}'from_landing', case when v_task_state = 'landing' then true end, 'reason', case when v_task_state = 'landing' then v_reason end)));",
     );
     assert_in_order(
         &sql,
@@ -1069,7 +1032,7 @@ fn assert_cancel_gated_landing(root: &Path) {
     assert_contains_packed(
         &pg,
         rel,
-        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4\u{1f}fn cancel_inflight_runs( tx: &mut postgres::Transaction<'_>, automation_id: i64, reason: &str, now_ms: i64, landing_free: bool, ) -> Result<(), StoreError> { let rows = tx .query(\u{1f}or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))\", &[&tid, &landing_free], )\u{1f}if state == \"landing\" { rec[\"from_landing\"] = json!(true); rec[\"reason\"] = json!(reason); }",
+        "update spawn_automations set state = 'stopped', state_reason = $2, generation = generation + 1, auth_epoch = auth_epoch + 1, next_due_ms = null, updated_at_ms = $3 where id = $1 and state = 'active' and generation = $4\u{1f}fn cancel_inflight_runs( tx: &mut postgres::Transaction<'_>, automation_id: i64, reason: &str, now_ms: i64, landing_free: bool, ) -> Result<(), StoreError> { let rows = tx .query(\u{1f}set status = 'cancelled', block_reason = $2, finished_at_ms = $3,\u{1f}cost_usd_micros = 0\u{1f}or (k.state = 'accepted' and m.gate is not null) or (k.state = 'landing' and $2))\", &[&tid, &landing_free], )\u{1f}if state == \"landing\" { rec[\"from_landing\"] = json!(true); rec[\"reason\"] = json!(reason); }",
     );
     let stop = offset_of(&pg, "pub fn stop_automation_guardrail(", "stop guardrail");
     assert_in_order(
@@ -1086,7 +1049,7 @@ fn assert_cancel_gated_landing(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn automation_cancel_ops_clear_gated_accepted_and_landing_tasks() {\u{1f}assert_eq!(task_state(&mut db, pause_task), \"cancelled\");\u{1f}assert_eq!( ( cancelled[\"auth_epoch\"].as_i64(), cancelled[\"cancelled_tasks\"].as_i64() ), (Some(2), Some(1)) );\u{1f}assert_eq!(task_state(&mut db, landing_task), \"cancelled\");\u{1f}assert!(from_landing);",
+        "fn automation_cancel_ops_clear_gated_accepted_and_landing_tasks() {\u{1f}assert_eq!(task_state(&mut db, pause_task), \"cancelled\");\u{1f}assert_eq!( ( cancelled[\"auth_epoch\"].as_i64(), cancelled[\"cancelled_tasks\"].as_i64() ), (Some(2), Some(1)) );\u{1f}assert_eq!(task_state(&mut db, landing_task), \"cancelled\");\u{1f}assert!(from_landing);\u{1f}fn automation_cancelled_run_does_not_subtract_uncounted_estimate_from_spent() {\u{1f}(cancelled.status, cancelled.cost_usd_micros), (RunStatus::Cancelled, 0)\u{1f}fn automation_guardrail_cancel_resets_uncounted_estimate() {\u{1f}assert_eq!((run.status, run.cost_usd_micros), (RunStatus::Cancelled, 0));",
     );
 }
 fn assert_cron_bounds(root: &Path) {
@@ -1728,7 +1691,7 @@ fn owner_symlink_escape_and_landing_abort_refusal_contract() {
     assert_contains_packed(
         &owner,
         rel,
-        "if !copy.starts_with(&root) {\u{1f}!meta.is_file()\u{1f}if !graft_pushed { return verdict(error); }",
+        "if !copy.starts_with(&root) {\u{1f}!meta.is_file() {\u{1f}if !graft_pushed || local_moved { return verdict(error); }",
     );
     let rel = "crates/spawn-cli/src/integrate/retained.rs";
     let retained = read_normalized(&root, rel);
