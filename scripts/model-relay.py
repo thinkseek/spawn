@@ -40,6 +40,28 @@ POOL_IDLE_TTL = 60.0
 
 def is_failover_status(status, has_model):
     return status in FAILOVER_ERRORS or (status == 404 and has_model)
+
+
+POLICY_BLOCKED_PEEK_LIMIT = 8192
+
+
+def is_policy_blocked_400(body):
+    try:
+        parsed = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    err = parsed.get("error")
+    if not isinstance(err, dict):
+        return False
+    if err.get("type") == "policy_blocked":
+        return True
+    msg = err.get("message")
+    if isinstance(msg, str):
+        low = msg.lower()
+        return "prompt screening" in low or "policy_blocked" in low
+    return False
 DEEPSEEK_SILENCE = 60
 STREAM_BUDGET = 120
 CREDENTIAL = "deepseek.api-key"
@@ -557,6 +579,24 @@ def handler(settings, pool=None, breaker=None):
                             response.mark_broken()
                             response.close()
                             open_fallback(f"{route} {status}")
+                        elif can_failover and not self._started and status == 400:
+                            raw_len = response.headers.get("Content-Length")
+                            can_peek = True
+                            if raw_len not in (None, ""):
+                                try:
+                                    can_peek = int(raw_len) <= POLICY_BLOCKED_PEEK_LIMIT
+                                except ValueError:
+                                    can_peek = False
+                            prefix = response.read(POLICY_BLOCKED_PEEK_LIMIT + 1) if can_peek else b""
+                            if can_peek and len(prefix) <= POLICY_BLOCKED_PEEK_LIMIT and is_policy_blocked_400(prefix):
+                                self._error_head = prefix[:300]
+                                response.mark_broken()
+                                response.close()
+                                open_fallback(f"{route} 400 policy_blocked")
+                            else:
+                                if can_failover and status < 500:
+                                    breaker.record_success(cb_key)
+                                self._pass(response, status, prefix=prefix)
                         else:
                             if can_failover and status < 500:
                                 breaker.record_success(cb_key)
@@ -587,10 +627,18 @@ def handler(settings, pool=None, breaker=None):
                 f"{len(body)}B in {self._sent}B out{err_part}{att_part}{cut_part}\n"
             )
 
-        def _pass(self, response, status):
+        def _pass(self, response, status, prefix=b""):
             with response:
                 length = response.headers.get("Content-Length")
                 self._start_upstream_response(status, response.headers, length)
+                if prefix:
+                    if status >= 400 and len(self._error_head) < 300:
+                        self._error_head += prefix[: 300 - len(self._error_head)]
+                    self._sent += len(prefix)
+                    if length is None:
+                        self._chunk(prefix)
+                    else:
+                        self._send(prefix)
                 while True:
                     chunk = response.read1(CHUNK)
                     if not chunk:

@@ -961,7 +961,8 @@ impl GatewayBridgeClient {
                     )
                 },
             )
-            .with_t3_json(raw.t3_json);
+            .with_t3_json(raw.t3_json)
+            .with_agent_phase(raw.agent_phase);
         }
         let plain_text = raw.raw_text.as_deref().unwrap_or("");
         let (agent, agent_status, rule, blocker_visible) = if is_t3 {
@@ -996,6 +997,7 @@ impl GatewayBridgeClient {
             blocker_visible,
         })
         .with_t3_json(raw.t3_json)
+        .with_agent_phase(raw.agent_phase)
     }
 
     pub(crate) fn snapshot(
@@ -5383,6 +5385,62 @@ mod tests {
         let snap = GatewayBridgeClient::raw_snapshot_to_tui("n252", raw);
         assert_eq!(snap.agent_status(), spawn_core::port::AgentStatus::Working);
         assert!(!snap.blocker_visible());
+    }
+
+    #[test]
+    fn raw_snapshot_to_tui_serializes_agent_phase_when_present_and_omits_when_none() {
+        let make =
+            |raw_vt: Option<&str>, phase: Option<spawn_core::tui::AgentPhase>| RemoteRawSnapshot {
+                local: "t1".into(),
+                origin: TerminalOrigin::External {},
+                state: TerminalLiveState::Live { pid: Some(7) },
+                cols: 80,
+                rows: 24,
+                title: Some("Claude".into()),
+                raw_vt: raw_vt.map(str::to_string),
+                raw_text: Some("ready\n".into()),
+                how: None,
+                complete: true,
+                why: None,
+                osc_status: None,
+                agent: Some("claude".into()),
+                agent_status: spawn_core::port::AgentStatus::Idle,
+                agent_phase: phase,
+                turn: 1,
+                t3_json: None,
+            };
+        let styled_some = GatewayBridgeClient::raw_snapshot_to_tui(
+            "n252",
+            make(
+                Some("ok"),
+                Some(spawn_core::tui::AgentPhase::WaitingApproval),
+            ),
+        );
+        let styled_json = serde_json::to_value(&styled_some).expect("serialize styled");
+        assert_eq!(styled_json["agent_phase"], "waiting_approval");
+        assert_eq!(
+            styled_some.agent_phase(),
+            Some(spawn_core::tui::AgentPhase::WaitingApproval)
+        );
+
+        let plain_some = GatewayBridgeClient::raw_snapshot_to_tui(
+            "n252",
+            make(None, Some(spawn_core::tui::AgentPhase::Working)),
+        );
+        let plain_json = serde_json::to_value(&plain_some).expect("serialize plain");
+        assert_eq!(plain_json["agent_phase"], "working");
+
+        let plain_none = GatewayBridgeClient::raw_snapshot_to_tui("n252", make(None, None));
+        let none_json = serde_json::to_value(&plain_none).expect("serialize none");
+        assert!(none_json.get("agent_phase").is_none());
+        assert_eq!(plain_none.agent_phase(), None);
+
+        let roundtrip: TuiSnapshot =
+            serde_json::from_value(styled_json).expect("roundtrip with agent_phase");
+        assert_eq!(
+            roundtrip.agent_phase(),
+            Some(spawn_core::tui::AgentPhase::WaitingApproval)
+        );
     }
 }
 

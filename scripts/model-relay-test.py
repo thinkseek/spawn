@@ -78,7 +78,7 @@ class Upstream:
                 elif req.get("unauthorized"):
                     self._json(401, {"type": "error", "error": {"type": "authentication_error"}})
                 elif req.get("fail_on") == up.name:
-                    self._json(req.get("fail_status", 503), {"type": "error", "error": {"type": "no_account"}})
+                    self._json(req.get("fail_status", 503), req.get("fail_body") or {"type": "error", "error": {"type": "no_account"}})
                 elif req.get("partial_body"):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -493,6 +493,66 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(st, 404)
         self.assertEqual(len(self.gateway.requests), 1)
         self.assertEqual(backup.requests, [])
+
+    def test_policy_blocked_400_failover_without_tripping_breaker(self):
+        backup = Upstream("backup")
+        self.addCleanup(backup.close)
+        fb_srv = self.start_relay(
+            self.gateway.url,
+            self.deepseek.url + "/anthropic",
+            fallback_upstream=backup.url,
+            fallback_model="passthrough/deepseek-v4-1-flash-261214",
+        )
+        blocked_body = {
+            "error": {
+                "message": "Request blocked by AsterGate (prompt screening).",
+                "type": "policy_blocked",
+            },
+            "type": "error",
+        }
+        self.gateway.requests.clear(); backup.requests.clear()
+        st, _, pay = self.req(
+            "POST",
+            "/v1/messages",
+            {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 400, "fail_body": blocked_body},
+            srv=fb_srv,
+        )
+        self.assertEqual(st, 200)
+        got = json.loads(pay)
+        self.assertEqual((got["from"], got["model"]), ("backup", "passthrough/deepseek-v4-1-flash-261214"))
+        self.assertEqual((len(self.gateway.requests), len(backup.requests)), (1, 1))
+        self.assertEqual(fb_srv.breaker.state(("upstream", self.gateway.url)), "closed")
+
+        # Repeated policy_blocked 400s must still never trip the circuit breaker.
+        for _ in range(3):
+            st, _, _ = self.req(
+                "POST",
+                "/v1/messages",
+                {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 400, "fail_body": blocked_body},
+                srv=fb_srv,
+            )
+            self.assertEqual(st, 200)
+        self.assertEqual(fb_srv.breaker.state(("upstream", self.gateway.url)), "closed")
+
+        # Normal 400 invalid_request_error must NOT fail over and must pass through verbatim.
+        invalid_body = {
+            "error": {
+                "message": "messages: invalid role",
+                "type": "invalid_request_error",
+            },
+            "type": "error",
+        }
+        self.gateway.requests.clear(); backup.requests.clear()
+        st, _, pay = self.req(
+            "POST",
+            "/v1/messages",
+            {"model": "claude-opus-5-5", "fail_on": "gateway", "fail_status": 400, "fail_body": invalid_body},
+            srv=fb_srv,
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(pay), invalid_body)
+        self.assertEqual((len(self.gateway.requests), backup.requests), (1, []))
+        self.assertEqual(fb_srv.breaker.state(("upstream", self.gateway.url)), "closed")
 
     def test_keepalive_reuse_discard_on_error_and_pool_bounds(self):
         # 5 sequential POSTs reuse 1 persistent HTTP keep-alive connection.

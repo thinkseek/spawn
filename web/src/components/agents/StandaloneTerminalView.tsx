@@ -182,11 +182,11 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     const res = await fetchGlobalAgents(false, signal);
     if (!signal.aborted && res.ok) setTerminals(visibleAgentsForRole(res.data.agents, role));
   }, [activeAddress, role, refreshSeq]);
-  useVisiblePoll(activeAddress !== null, 20_000, async (signal) => {
-    if (!activeAddress) return;
+  useVisiblePoll(activeAddress !== null && !isReadOnly, 20_000, async (signal) => {
+    if (!activeAddress || isReadOnly) return;
     const res = await postAgentLease(activeAddress, "heartbeat", undefined, signal).catch(() => null);
     if (!signal.aborted && res?.ok) setLiveLease(res.data);
-  }, [activeAddress, role, refreshSeq]);
+  }, [activeAddress, isReadOnly, role, refreshSeq]);
 
   const { activeSnapshot: snapshot, parsedStyledLines: styledLines, capabilities } = snap;
   const machine = activeAddress

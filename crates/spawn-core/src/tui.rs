@@ -1241,6 +1241,7 @@ pub struct TuiSnapshot {
     plain_lines: Vec<String>,
     agent: Option<String>,
     agent_status: AgentStatus,
+    agent_phase: Option<AgentPhase>,
     rule: Option<String>,
     blocker_visible: bool,
     choices: Vec<TuiChoice>,
@@ -1270,6 +1271,7 @@ impl TuiSnapshot {
                 .map(|s| sanitize_title(&s))
                 .filter(|s| !s.is_empty()),
             agent_status: obs.agent_status,
+            agent_phase: None,
             rule: obs
                 .rule
                 .map(|s| sanitize_title(&s))
@@ -1294,6 +1296,19 @@ impl TuiSnapshot {
     /// Optional structured T3 Code projection JSON carried alongside plain lines.
     pub fn t3_json(&self) -> Option<&str> {
         self.t3_json.as_deref()
+    }
+
+    /// Attaches optional fine-grained agent execution phase to this snapshot.
+    #[must_use]
+    pub fn with_agent_phase(mut self, agent_phase: Option<AgentPhase>) -> Self {
+        self.agent_phase = agent_phase;
+        self.snapshot_hash = hash_snapshot_parts(&self);
+        self
+    }
+
+    /// Optional fine-grained agent execution phase reported alongside status.
+    pub const fn agent_phase(&self) -> Option<AgentPhase> {
+        self.agent_phase
     }
 
     /// Builds a [`TuiSnapshot`] from framed `terminal.attach(observe: true)` VT output
@@ -1605,6 +1620,8 @@ struct TuiSnapshotWire<'a> {
     plain_lines: Cow<'a, [String]>,
     agent: Option<Cow<'a, str>>,
     agent_status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_phase: Option<AgentPhase>,
     rule: Option<Cow<'a, str>>,
     blocker_visible: bool,
     choices: Cow<'a, [TuiChoice]>,
@@ -1626,6 +1643,7 @@ impl Serialize for TuiSnapshot {
             plain_lines: Cow::Borrowed(&self.plain_lines),
             agent: self.agent.as_deref().map(Cow::Borrowed),
             agent_status: self.agent_status,
+            agent_phase: self.agent_phase,
             rule: self.rule.as_deref().map(Cow::Borrowed),
             blocker_visible: self.blocker_visible,
             choices: Cow::Borrowed(&self.choices),
@@ -1650,6 +1668,7 @@ impl<'de> Deserialize<'de> for TuiSnapshot {
             plain_lines: wire.plain_lines.into_owned(),
             agent: wire.agent.map(Cow::into_owned),
             agent_status: wire.agent_status,
+            agent_phase: wire.agent_phase,
             rule: wire.rule.map(Cow::into_owned),
             blocker_visible: wire.blocker_visible,
             choices: wire.choices.into_owned(),
@@ -2246,6 +2265,17 @@ fn hash_snapshot_parts(snap: &TuiSnapshot) -> u64 {
         AgentStatus::Working => 2,
         AgentStatus::Blocked => 3,
         AgentStatus::Unknown => 4,
+    }]);
+    h.str("agent_phase");
+    h.bytes(&[match snap.agent_phase {
+        None => 0,
+        Some(AgentPhase::Working) => 1,
+        Some(AgentPhase::WaitingInput) => 2,
+        Some(AgentPhase::WaitingApproval) => 3,
+        Some(AgentPhase::RateLimited) => 4,
+        Some(AgentPhase::Idle) => 5,
+        Some(AgentPhase::Error) => 6,
+        Some(AgentPhase::Unknown) => 7,
     }]);
     h.str("rule");
     h.opt_str(snap.rule.as_deref());
