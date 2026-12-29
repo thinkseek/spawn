@@ -1470,7 +1470,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   }}
                   title={rowTitle}
                   className={cx(
-                    "presence-card group flex min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left",
+                    "presence-card group flex min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11",
                     "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/40",
                     FOCUS_RING,
                   )}
@@ -1644,7 +1644,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     title={term.address}
                     onClick={() => p.onSelectTerminal(term.address)}
                     className={cx(
-                      "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface/70 px-2.5 text-left transition-colors hover:bg-surface-hover",
+                      "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface/70 px-2.5 text-left transition-colors hover:bg-surface-hover pointer-coarse:h-11",
                       FOCUS_RING,
                     )}
                   >
@@ -1685,7 +1685,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       : p.onOpenAgent(entry.agent.session_id)
                   }
                   className={cx(
-                    "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover",
+                    "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover pointer-coarse:h-11",
                     FOCUS_RING,
                   )}
                 >
@@ -1707,7 +1707,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   title={term.address}
                   onClick={() => p.onSelectTerminal(term.address)}
                   className={cx(
-                    "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover",
+                    "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover pointer-coarse:h-11",
                     FOCUS_RING,
                   )}
                 >

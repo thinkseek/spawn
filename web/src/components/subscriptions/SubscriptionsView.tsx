@@ -297,7 +297,7 @@ function ChannelGrid(p: {
                       )}
                     </span>
                   )}
-                  {pct === null && ch.note && <span className="truncate font-mono">{ch.note}</span>}
+                  {pct === null && ch.note && <span className="truncate font-mono" title={ch.note}>{ch.note}</span>}
                 </div>
                 <div className="mt-auto flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-micro text-faint-foreground">
                   <div className="flex flex-wrap items-center gap-1">
@@ -510,7 +510,7 @@ export function SubscriptionsView() {
                             return (
                               <li key={row.model} className="space-y-1">
                                 <div className="flex items-baseline justify-between gap-2 text-micro">
-                                  <span className="truncate font-mono text-foreground">{row.model}</span>
+                                  <span className="truncate font-mono text-foreground" title={row.model}>{row.model}</span>
                                   <span className="tnum shrink-0 text-muted-foreground">
                                     {formatTokenVolume(row.total_tokens)}
                                     {" · "}
@@ -600,7 +600,7 @@ export function SubscriptionsView() {
                           <span className="font-mono text-foreground">{lease.entry_id}</span>
                           <span className={TAG_CLS}>{lease.provider}</span>
                           <span className="font-mono text-micro text-muted-foreground">{lease.lease_id}</span>
-                          <span className="min-w-0 truncate text-muted-foreground">{lease.session ?? lease.route}</span>
+                          <span className="min-w-0 truncate text-muted-foreground" title={lease.session ?? lease.route}>{lease.session ?? lease.route}</span>
                           {lease.node && <span className="text-micro text-faint-foreground">{lease.node}</span>}
                           <span className="tnum ml-auto text-micro text-faint-foreground">
                             {t("到期 ", "expires ")}
@@ -656,7 +656,7 @@ export function SubscriptionsView() {
                     return (
                       <div key={`${q.node}-${q.engine}-${q.profile}-${q.family}`} className="min-w-0 space-y-2 rounded-control border border-surface-border bg-surface p-3">
                         <div className="flex items-baseline justify-between gap-2 text-caption">
-                          <span className="truncate font-mono font-medium text-foreground">
+                          <span className="truncate font-mono font-medium text-foreground" title={familyLabel ? `${q.node} · ${familyLabel}` : q.node}>
                             {familyLabel ? `${q.node} · ${familyLabel}` : q.node}
                           </span>
                           <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>{q.disabled ? t("已禁用", "disabled") : knownPct === null ? "—" : `${pct}%`}</span>
@@ -774,7 +774,7 @@ export function SubscriptionsView() {
                         </div>
                       )}
                       {pool.accounts.length > 0 && (
-                        <div className="mt-1 truncate font-mono text-micro text-muted-foreground">
+                        <div className="mt-1 truncate font-mono text-micro text-muted-foreground" title={`${t("账号 ", "accounts ")}${pool.accounts.join(", ")}`}>
                           {t("账号 ", "accounts ")}
                           {pool.accounts.join(", ")}
                         </div>

@@ -228,7 +228,7 @@ async function launchBrowser() {
         const res = await send("Network.setCookie", c);
         if (res?.success === false) throw new Error(`Network.setCookie rejected cookie ${c.name}`);
       }
-      const clsInit = `window.__uiEvalCls=0;try{new PerformanceObserver(l=>{for(const e of l.getEntries())if(!e.hadRecentInput)window.__uiEvalCls+=e.value||0;}).observe({type:"layout-shift",buffered:true});}catch{}`;
+      const clsInit = `window.__uiEvalCls=0;window.__uiEvalClsBase=0;try{new PerformanceObserver(l=>{for(const e of l.getEntries())if(!e.hadRecentInput)window.__uiEvalCls+=e.value||0;}).observe({type:"layout-shift",buffered:true});}catch{}`;
       await send("Page.addScriptToEvaluateOnNewDocument", { source: `${clsInit}\n${initJs}` });
       await send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: vp.scale, mobile: vp.mobile, screenWidth: vp.width, screenHeight: vp.height });
       await send("Emulation.setTouchEmulationEnabled", { enabled: vp.mobile, maxTouchPoints: vp.mobile ? 5 : 1 });
@@ -244,6 +244,10 @@ async function launchBrowser() {
           errors.length = 0; httpErrors.length = 0;
           const nextDoc = docKey(url);
           if (currentDoc && nextDoc === currentDoc && url.includes("#")) {
+            await evalJs(() => {
+              window.__uiEvalCls = 0;
+              try { window.__uiEvalClsBase = (performance.getEntriesByType("layout-shift") || []).filter((e) => !e.hadRecentInput).reduce((s, e) => s + (e.value || 0), 0); } catch { window.__uiEvalClsBase = 0; }
+            });
             const nav = await send("Page.navigate", { url });
             if (nav.errorText) throw new Error(`navigate ${redactUrl(url)}: ${nav.errorText}`);
             await sleep(Math.min(waitMs, 650));
@@ -413,7 +417,10 @@ function domProbeFn(isMobile) {
     }
   }
   let cls = Number(window.__uiEvalCls || 0);
-  try { cls = Math.max(cls, (performance.getEntriesByType("layout-shift") || []).filter((e) => !e.hadRecentInput).reduce((s, e) => s + (e.value || 0), 0)); } catch { /* ignore */ }
+  try {
+    const total = (performance.getEntriesByType("layout-shift") || []).filter((e) => !e.hadRecentInput).reduce((s, e) => s + (e.value || 0), 0);
+    cls = Math.max(cls, Math.max(0, total - Number(window.__uiEvalClsBase || 0)));
+  } catch { /* ignore */ }
   const txt = (document.body?.innerText || "").trim();
   const leaks = [/```pa-card/, /pa-card\s*\{/, /\bHTTP\s+404\b/i, /API endpoint not found/i, /Invalid .* response/, /Something went wrong/i, /\bNaN\b/, /AbortError/, /MiniMonitor/].filter((re) => re.test(txt)).map(String);
   return {

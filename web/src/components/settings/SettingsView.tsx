@@ -147,7 +147,7 @@ export function SettingsView(p: {
                       </p>
                     </div>
                     {policy.gate && (
-                      <span className="max-w-xs truncate rounded-chip bg-inset px-2 py-0.5 font-mono text-micro text-muted-foreground">
+                      <span title={policy.gate} className="max-w-xs truncate rounded-chip bg-inset px-2 py-0.5 font-mono text-micro text-muted-foreground">
                         {policy.gate}
                       </span>
                     )}

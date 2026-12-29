@@ -70,17 +70,21 @@ function HomeSkeleton({ error }: { error: string | null }) {
           </div>
         </NoticeBanner>
       )}
-      <Loading label={t("正在加载系统总览…", "Loading system overview…")} className="flex flex-col gap-5">
-        <div className="rounded-card border border-surface-border bg-surface p-4 shadow-card sm:p-5">
-          <div className="flex items-center justify-between gap-3 border-b border-surface-border pb-3">
-            <Skeleton width={180} height={18} />
-            <Skeleton width={130} height={20} radius={999} />
+      <Loading label={t("正在加载系统总览…", "Loading system overview…")} className="flex flex-col gap-4">
+        <div className="flex h-10 items-center justify-between gap-3 rounded-card border border-surface-border bg-surface px-3.5 shadow-card">
+          <Skeleton width={220} height={18} />
+          <Skeleton width={110} height={16} radius={999} />
+        </div>
+        <div className="flex h-12 items-center gap-2 rounded-card border border-surface-border bg-surface px-3.5 shadow-card">
+          <Skeleton width="100%" height={24} radius={8} />
+        </div>
+        <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
+          <div className="flex flex-col gap-4 lg:col-span-7">
+            <Skeleton width="100%" height={340} radius={12} />
           </div>
-          <Skeleton width="100%" height={28} className="mt-3" />
-          <div className="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {[0, 1, 2, 3].map((i) => (
-              <Skeleton key={i} width="100%" height={76} radius={10} />
-            ))}
+          <div className="flex flex-col gap-4 lg:col-span-5">
+            <Skeleton width="100%" height={148} radius={12} />
+            <Skeleton width="100%" height={176} radius={12} />
           </div>
         </div>
         <div className="rounded-card border border-surface-border bg-surface p-4 shadow-card">
@@ -92,16 +96,6 @@ function HomeSkeleton({ error }: { error: string | null }) {
             {[0, 1, 2].map((i) => (
               <Skeleton key={i} width="100%" height={104} radius={10} />
             ))}
-          </div>
-        </div>
-        <div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-12">
-          <div className="flex flex-col gap-3 lg:col-span-7">
-            <Skeleton width="100%" height={132} radius={12} />
-            <Skeleton width="100%" height={220} radius={12} />
-          </div>
-          <div className="flex flex-col gap-3 lg:col-span-5">
-            <Skeleton width="100%" height={180} radius={12} />
-            <Skeleton width="100%" height={180} radius={12} />
           </div>
         </div>
       </Loading>
