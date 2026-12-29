@@ -40,6 +40,23 @@ const sGuard = (v: unknown, p: string): string => {
   return v;
 };
 const AGENT_STATUSES = ["idle", "working", "blocked", "unknown"] as const;
+export const AGENT_PHASES = [
+  "working",
+  "waiting_input",
+  "waiting_approval",
+  "rate_limited",
+  "idle",
+  "error",
+  "unknown",
+] as const;
+export type AgentPhase = (typeof AGENT_PHASES)[number];
+export type T3RespondAnswerValue = string | string[];
+const AGENT_PHASE_SET = new Set<string>(AGENT_PHASES);
+const parseOptAgentPhase = (v: unknown, label: string): AgentPhase | undefined => {
+  if (v == null) return undefined;
+  if (typeof v === "string" && AGENT_PHASE_SET.has(v)) return v as AgentPhase;
+  throw new Error(`invalid ${label}: ${String(v)}`);
+};
 const FILE_FORMATS = [
   "claude_jsonl",
   "codex_rollout_jsonl",
@@ -142,6 +159,7 @@ const parseTerminalBase = S.obj({
 });
 
 type DiscoveredTerminalParsed = ReturnType<typeof parseTerminalBase> & {
+  agent_phase?: AgentPhase | null;
   current_activity?: string | null;
   screen_preview?: string[] | null;
   session?: ReturnType<typeof parseSessionAttachment> | null;
@@ -161,12 +179,14 @@ function parseOptScreenPreview(v: unknown, label: string): string[] | null {
 
 export function parseDiscoveredTerminal(v: unknown, label: string): DiscoveredTerminalParsed {
   const r = R(v, label);
+  const agentPhase = parseOptAgentPhase(r.o.agent_phase, `${label}.agent_phase`);
   const currentActivity = r.optStr("current_activity");
   const screenPreview = parseOptScreenPreview(r.o.screen_preview, `${label}.screen_preview`);
   const session = r.opt("session", parseSessionAttachment);
   const telemetry = r.opt("telemetry", parseTelemetrySummary);
   return {
     ...parseTerminalBase(v, label),
+    ...(agentPhase ? { agent_phase: agentPhase } : {}),
     ...(currentActivity ? { current_activity: currentActivity } : {}),
     ...(screenPreview ? { screen_preview: screenPreview } : {}),
     ...(session ? { session } : {}),
@@ -214,6 +234,7 @@ const parseSnapshotSchema = S.obj({
   plain_lines: "s[]",
   agent: "s?",
   agent_status: S.oneOf(AGENT_STATUSES),
+  agent_phase: S.opt(S.oneOf(AGENT_PHASES)),
   rule: "s?",
   blocker_visible: "b",
   choices: S.arr(parseTuiChoice),
@@ -252,7 +273,9 @@ export interface T3Plan {
 interface T3TurnDiffFile { path: string; additions?: number; deletions?: number }
 export interface T3TurnDiff { run_id: string; files_count: number; additions: number; deletions: number; files?: T3TurnDiffFile[] }
 export interface T3ThreadProjection {
-  schema_version?: number; title?: string; status?: string; active_run_id?: string;
+  schema_version?: number; title?: string; status?: string; agent_phase?: AgentPhase;
+  capabilities?: string[];
+  active_run_id?: string;
   running_subagent_count?: number; pending_background_tasks?: number;
   model?: string; error?: string;
   branch?: string; worktree_path?: string; runtime_mode?: string; interaction_mode?: string;
@@ -270,6 +293,31 @@ const optList = <T>(xs: T[]): T[] | undefined => (xs.length > 0 ? xs : undefined
 const T3_MESSAGE_KINDS = new Set<T3MessageKind>(["notification", "delegated_completion", "scheduled", "system_trigger"]);
 const parseT3MessageKind = (v: unknown): T3MessageKind | undefined =>
   typeof v === "string" && T3_MESSAGE_KINDS.has(v as T3MessageKind) ? (v as T3MessageKind) : undefined;
+const parseT3Capabilities = (raw: unknown): string[] | undefined => {
+  if (Array.isArray(raw)) {
+    const xs = raw.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim());
+    return xs.length > 0 ? xs : undefined;
+  }
+  if (isRecord(raw)) {
+    const xs = Object.entries(raw).filter(([, v]) => v === true).map(([k]) => k.trim()).filter(Boolean);
+    return xs.length > 0 ? xs : undefined;
+  }
+  return undefined;
+};
+
+export function supportsMultiSelectAnswers(
+  projection?: Pick<T3ThreadProjection, "capabilities"> | null,
+  terminal?: { labels?: Record<string, string> } | null,
+): boolean {
+  if (projection?.capabilities?.includes("multi_select_answers")) return true;
+  const labels = terminal?.labels;
+  if (!labels) return false;
+  if (labels["spawn.capability.multi_select_answers"] === "true" || labels["spawn.capability.multi_select_answers"] === "1") {
+    return true;
+  }
+  const caps = labels["spawn.capabilities"];
+  return typeof caps === "string" && caps.split(",").map((c) => c.trim()).includes("multi_select_answers");
+}
 
 export function parseT3Projection(raw: string | null | undefined): T3ThreadProjection | null {
   if (!raw) return null;
@@ -339,8 +387,16 @@ export function parseT3Projection(raw: string | null | undefined): T3ThreadProje
     return { run_id, files_count: n(d.files_count) ?? files?.length ?? 0, additions: n(d.additions) ?? 0, deletions: n(d.deletions) ?? 0, files };
   }));
 
+  const agent_phase =
+    typeof p.agent_phase === "string" && AGENT_PHASE_SET.has(p.agent_phase)
+      ? (p.agent_phase as AgentPhase)
+      : undefined;
+  const capabilities = parseT3Capabilities(p.capabilities);
+
   return {
     schema_version: n(p.schema_version), title: s(p.title), status: s(p.status),
+    ...(agent_phase ? { agent_phase } : {}),
+    ...(capabilities ? { capabilities } : {}),
     active_run_id: s(p.active_run_id),
     running_subagent_count: n(p.running_subagent_count),
     pending_background_tasks: n(p.pending_background_tasks),

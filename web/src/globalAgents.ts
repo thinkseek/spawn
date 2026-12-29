@@ -13,6 +13,7 @@ import type {
   AgentFetch,
   AgentResult,
   AgentsListResponse,
+  T3RespondAnswerValue,
 } from "./agent-runtime/types.ts";
 import { recordReadCancel, recordReadFailure, recordReadStart, recordReadSuccess } from "./linkHealth.ts";
 import { loadSnapshots, removeSnapshot, saveSnapshot, snapshotStorage, tokenScope } from "./snapshotCache.ts";
@@ -40,6 +41,10 @@ export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsList
     const labels: Record<string, string> = {};
     if (item.labels["spawn.carrier"]) labels["spawn.carrier"] = item.labels["spawn.carrier"];
     if (item.labels["spawn.source"]) labels["spawn.source"] = item.labels["spawn.source"];
+    if (item.labels["spawn.capabilities"]) labels["spawn.capabilities"] = item.labels["spawn.capabilities"];
+    if (item.labels["spawn.capability.multi_select_answers"]) {
+      labels["spawn.capability.multi_select_answers"] = item.labels["spawn.capability.multi_select_answers"];
+    }
     return {
       address: item.address,
       machine: item.machine,
@@ -62,6 +67,7 @@ export function sanitizeAgentsListForCache(data: AgentsListResponse): AgentsList
       rows: item.rows,
       agent: item.agent,
       agent_status: item.agent_status,
+      ...(item.agent_phase ? { agent_phase: item.agent_phase } : {}),
       turn: item.turn,
       keep: item.keep,
     };
@@ -447,7 +453,7 @@ export function postAgentRespondRequest(
     request_id: string;
     decision?: string;
     feedback?: string;
-    answers?: Record<string, string>;
+    answers?: Record<string, T3RespondAnswerValue>;
   },
   signal?: AbortSignal,
 ): Promise<AgentResult<AgentActionResponse>> {

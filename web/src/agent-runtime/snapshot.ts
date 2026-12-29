@@ -88,6 +88,7 @@ function snapshotsEquivalent(a: TuiSnapshot, b: TuiSnapshot): boolean {
   if (
     a.guard !== b.guard ||
     a.agent_status !== b.agent_status ||
+    a.agent_phase !== b.agent_phase ||
     a.live_state.state !== b.live_state.state ||
     a.cols !== b.cols ||
     a.rows !== b.rows ||

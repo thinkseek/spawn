@@ -1,5 +1,6 @@
 import {
   type AgentHttpError,
+  type AgentPhase,
   type AgentStatus,
   type AnsiColorTone,
   type DiscoveredTerminal,
@@ -327,6 +328,21 @@ const AGENT_STATUS_META: Record<AgentStatus, [string, string, BadgeTone, boolean
   unknown: ["未知", "Unknown", "neutral", false],
 };
 
+const AGENT_PHASE_META: Record<AgentPhase, [string, string, BadgeTone, boolean]> = {
+  working: ["运行中", "Working", "info", true],
+  waiting_input: ["等待输入", "Needs input", "warning", false],
+  waiting_approval: ["等待审批", "Needs approval", "warning", false],
+  rate_limited: ["已限流", "Rate limited", "warning", false],
+  idle: ["空闲", "Idle", "success", false],
+  error: ["执行异常", "Error", "danger", false],
+  unknown: ["未知", "Unknown", "neutral", false],
+};
+
+export function agentPhasePill(phase: AgentPhase, locale: Locale): AgentStatusPill {
+  const [zh, en, tone, live] = AGENT_PHASE_META[phase];
+  return { label: tr(locale, zh, en), tone, live, detail: null };
+}
+
 function agentStatusLabel(status: AgentStatus, locale: Locale): AgentStatusPill {
   const [zh, en, tone, live] = AGENT_STATUS_META[status];
   return { label: tr(locale, zh, en), tone, live, detail: null };
@@ -361,13 +377,15 @@ function exitedLabel(
 }
 
 export const terminalStatusPill = (
-  t: Pick<DiscoveredTerminal, "state" | "agent_status">,
+  t: Pick<DiscoveredTerminal, "state" | "agent_status"> & { agent_phase?: AgentPhase | null },
   locale: Locale,
 ): AgentStatusPill => {
   const pill =
     t.state.state === "exited"
       ? exitedLabel(t.state.cause, locale)
-      : agentStatusLabel(t.agent_status, locale);
+      : t.agent_phase
+        ? agentPhasePill(t.agent_phase, locale)
+        : agentStatusLabel(t.agent_status, locale);
   return {
     ...pill,
     detail: t.state.state === "live" && t.state.pid !== null ? `PID ${t.state.pid}` : null,
@@ -586,6 +604,7 @@ export function terminalSidebarRow(
     | "turn"
     | "state"
     | "agent_status"
+    | "agent_phase"
     | "labels"
   >,
   locale: Locale,
@@ -616,8 +635,11 @@ export function terminalSidebarRow(
   push(terminal.cwd);
   if (meta.length === before) push(shortAddress);
   const rawStatus = terminalStatusPill(terminal, locale);
+  const effectiveUnknown = terminal.agent_phase
+    ? terminal.agent_phase === "unknown"
+    : terminal.agent_status === "unknown";
   const status =
-    terminal.state.state === "live" && terminal.agent_status === "unknown" ? null : rawStatus;
+    terminal.state.state === "live" && effectiveUnknown ? null : rawStatus;
   const tooltip = [
     terminal.address,
     `${terminal.cols}×${terminal.rows} · T${terminal.turn}`,

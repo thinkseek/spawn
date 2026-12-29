@@ -639,6 +639,7 @@ fn assert_redacted_terminal_behavior() {
         rows: 24,
         agent: Some(format!("claude {secret}")),
         agent_status: AgentStatus::Idle,
+        agent_phase: None,
         current_activity: Some(format!("act {secret}")),
         screen_preview: Some(vec![format!("screen {secret}")]),
         session: Some(SessionAttachment {

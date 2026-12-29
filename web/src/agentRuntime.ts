@@ -3,6 +3,7 @@ export type {
   AgentEtagEntry,
   AgentFetch,
   AgentHttpError,
+  AgentPhase,
   AgentResponseLike,
   AgentResult,
   AgentsListResponse,
