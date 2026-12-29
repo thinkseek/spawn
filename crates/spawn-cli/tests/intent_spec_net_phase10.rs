@@ -747,7 +747,7 @@ fn assert_env_hygiene_and_redaction(root: &Path) {
     assert_contains_packed(
         &redact,
         rel,
-        "pub fn redact_strings(value: &mut Value) {\u{1f}Value::Object(fields) => { let original = std::mem::take(fields); for (key, mut child) in original { redact_strings(&mut child); let base = redact(&key); let mut unique = base.clone(); let mut suffix = 1usize; while fields.contains_key(&unique) { unique = format!(\"{base}#{suffix}\"); suffix += 1; } fields.insert(unique, child); } }",
+        "pub fn redact_strings(value: &mut Value) {\u{1f}Value::Object(fields) => { if fields .keys() .all(|key| matches!(run_cow(key, Policy::Log, None), Cow::Borrowed(_))) { fields.values_mut().for_each(redact_strings); return; } for (key, mut child) in std::mem::take(fields) { redact_strings(&mut child); let mut unique = match run_cow(&key, Policy::Log, None) { Cow::Owned(out) => out, Cow::Borrowed(_) => key, }; if fields.contains_key(&unique) { let base = unique; let mut suffix = 1usize; unique = format!(\"{base}#{suffix}\"); while fields.contains_key(&unique) { suffix += 1; unique = format!(\"{base}#{suffix}\"); } } fields.insert(unique, child); } }",
     );
     let rel = "crates/spawn-core/src/tui.rs";
     let tui = read_normalized(root, rel);
