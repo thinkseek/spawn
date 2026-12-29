@@ -2860,6 +2860,7 @@
         "crates/spawn-postgres/tests/node_usage.rs",
         "crates/spawn-postgres/tests/nodes.rs",
         "crates/spawn-postgres/tests/raw_sessions.rs",
+        "crates/spawn-postgres/tests/checkpoint_handoff.rs",
         "crates/spawn-postgres/tests/remote_jobs.rs",
         "deploy/systemd/spawn-node-edge.path",
         "deploy/systemd/spawn-node-gateway.path",

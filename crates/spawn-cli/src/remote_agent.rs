@@ -1096,8 +1096,16 @@ fn recover_cross_host(
                 .as_deref()
                 .or_else(|| old_job.spec["inputs"]["model"].as_str())
                 .unwrap_or("default");
+            let approved = store
+                .latest_approved_checkpoint_handoff(
+                    old_job.task_id,
+                    old_job_id,
+                    &selected.row.snapshot_digest,
+                )
+                .map_err(|e| e.to_string())?;
             Some(handoff::build_and_validate_handoff(
                 old_job,
+                approved.as_ref(),
                 &selected.row,
                 destination,
                 engine,

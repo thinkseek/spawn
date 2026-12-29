@@ -183,6 +183,25 @@ impl PostgresStore {
         }
     }
 
+    /// Latest human/owner handoff recorded for this exact source checkpoint.
+    pub fn latest_approved_checkpoint_handoff(
+        &self,
+        task_id: Option<i64>,
+        job_id: &str,
+        snapshot_digest: &str,
+    ) -> Result<Option<Value>, StoreError> {
+        self.query_opt_json(
+            "select record -> 'handoff' from (\
+                 select id, kind #> '{detail,record}' as record from spawn_events \
+                 where session_id = 'session_control' and source = 'control' and event_name = 'node.recorded'\
+             ) events where record ->> 'type' = 'checkpoint.action' and record ->> 'action' = 'handoff' \
+               and record ->> 'job_id' = $2 and record ->> 'snapshot_digest' = $3 \
+               and ($1::bigint is null or record -> 'task_id' = to_jsonb($1::bigint)) and record ? 'handoff' \
+             order by id desc limit 1",
+            &[&task_id, &job_id, &snapshot_digest],
+        )
+    }
+
     /// Full confirmed checkpoint history and sync-risk assessment for `task_id`.
     pub fn task_checkpoint_view(
         &self,
