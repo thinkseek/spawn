@@ -500,3 +500,58 @@ fn guardian_ensure_error_still_invalidates_live_managed_terminals_cache() {
     );
     server.join().expect("mock bridge");
 }
+
+#[test]
+fn live_managed_terminals_propagates_bridge_errors_without_caching() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _guard = LIVE_TERMINALS_TEST_LOCK.lock().expect("serialize test");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bridge");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let server = std::thread::spawn(move || {
+        for i in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if i == 0 {
+                (
+                    "503 Service Unavailable",
+                    json!({"error": "bridge unavailable"}).to_string(),
+                )
+            } else {
+                ("200 OK", json!({"terminals": []}).to_string())
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    let bridge =
+        super::attach::GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config_file::SecretString::new("test-bridge-token-123456"),
+        })
+        .expect("bridge client");
+    super::LIVE_MANAGED_TERMINALS.invalidate_all();
+
+    let err = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge))
+        .expect_err("configured bridge failure must propagate");
+    assert!(err.contains("bridge unavailable"), "{err}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge))
+        .expect("failed bridge load must not poison the cache");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "the next shared call must retry the bridge"
+    );
+    server.join().expect("mock bridge");
+}

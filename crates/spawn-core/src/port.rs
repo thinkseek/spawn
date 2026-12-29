@@ -31,6 +31,16 @@ pub enum StoreError {
     /// The backend failed.
     #[error("storage backend failure: {0}")]
     Backend(String),
+    /// The backend failed with a transaction-concurrency SQLSTATE, carrying
+    /// the real PostgreSQL code so retry classification does not depend on
+    /// message text that user data could forge.
+    #[error("storage backend failure: {message}")]
+    BackendRetry {
+        /// Rendered backend message (the same shape as [`Self::Backend`]).
+        message: String,
+        /// The PostgreSQL SQLSTATE (`40P01` deadlock or `40001` serialization failure).
+        sqlstate: String,
+    },
     /// The database could not be reached: no server answered, the
     #[error("{UNREACHABLE}: {0}")]
     Unreachable(String),
@@ -44,6 +54,10 @@ impl StoreError {
             Self::Rejected(message) => Self::Rejected(format!("{what}: {message}")),
             Self::Corrupt(message) => Self::Corrupt(format!("{what}: {message}")),
             Self::Backend(message) => Self::Backend(format!("{what}: {message}")),
+            Self::BackendRetry { message, sqlstate } => Self::BackendRetry {
+                message: format!("{what}: {message}"),
+                sqlstate,
+            },
             Self::Unreachable(message) => Self::Unreachable(format!("{what}: {message}")),
             lost @ Self::LeaseLost { .. } => lost,
         }

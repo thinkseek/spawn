@@ -604,3 +604,91 @@ fn landing_hold_releases_l1_when_sql_fails_after_acquire() {
         .expect("abort-landing must not fail with 55P03 when L1 is free");
     assert_eq!(task_state(&mut inspect, t_landing), "cancelled");
 }
+
+#[test]
+fn task_release_takes_topo_mission_and_session_locks_before_row_lock() {
+    let (store, schema) = store("ctrl_task_release_lock_order");
+    let mission = store
+        .mission_add("release", &json!(["/srv/a.git"]), "human")
+        .unwrap();
+    let task = deliver_and_report(&store, mission, "agent_w");
+    let mut client = admin(&schema);
+    client
+        .execute(
+            "update mission_tasks set gate_parked_pushed = $2, gate_load_sensitive_pushed = $2,
+                    gate_load_sensitive_scenarios = '[\"099.sh\", \"046.sh\"]'::jsonb where id = $1",
+            &[&task, &"a1"],
+        )
+        .unwrap();
+
+    let release_store = schema.store();
+
+    // Hold the schema's shared-topology lock exclusively. task_release must
+    // queue on TOPO before it takes the task row lock (and before L2/L3).
+    client.batch_execute("begin").unwrap();
+    client
+        .execute(
+            "select pg_advisory_xact_lock(1399957405, hashtext(current_schema()))",
+            &[],
+        )
+        .unwrap();
+
+    let handle = std::thread::spawn(move || release_store.task_release(task, "human", "release"));
+    let mut waiting = false;
+    for _ in 0..200 {
+        let count: i64 = client
+            .query_one(
+                "select count(*) from pg_locks l
+                  where l.locktype = 'advisory' and not l.granted
+                    and l.classid::bigint = 1399957405
+                    and l.objid::bigint = (hashtext(current_schema())::bigint & 4294967295)",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        if count > 0 {
+            waiting = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        waiting,
+        "task_release must wait on the TOPO lock before taking the row lock"
+    );
+
+    // The task row is still free while task_release is blocked on TOPO.
+    client
+        .batch_execute("set local lock_timeout = '500ms'")
+        .unwrap();
+    client
+        .execute(
+            "update mission_tasks set updated_at_ms = updated_at_ms where id = $1",
+            &[&task],
+        )
+        .unwrap();
+    client.batch_execute("commit").unwrap();
+
+    let released = handle
+        .join()
+        .expect("task_release thread")
+        .expect("task_release succeeds after TOPO is released");
+    assert_eq!(released["task"], json!(task));
+    assert_eq!(released["pushed"], json!("a1"));
+    assert_eq!(released["scenarios"], json!(["099.sh", "046.sh"]));
+    assert!(released["event"].as_i64().expect("event id") > 0);
+    let cleared: Value = client
+        .query_one(
+            "select jsonb_build_object('parked', gate_parked_pushed,
+                    'sensitive', gate_load_sensitive_pushed,
+                    'scenarios', gate_load_sensitive_scenarios)
+               from mission_tasks where id = $1",
+            &[&task],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        cleared,
+        json!({"parked": null, "sensitive": null, "scenarios": null})
+    );
+}

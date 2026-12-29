@@ -703,5 +703,7 @@ const PURITY_CODE_LABELS: Record<string, string> = {
   unrelated_directory_span: "Unrelated directory span",
 };
 
-export const truthCodeLabel = (code: string): string => TRUTH_CODE_LABELS[code] ?? code;
-export const purityCodeLabel = (code: string): string => PURITY_CODE_LABELS[code] ?? code;
+export const truthCodeLabel = (code: string): string =>
+  Object.hasOwn(TRUTH_CODE_LABELS, code) ? TRUTH_CODE_LABELS[code] : code;
+export const purityCodeLabel = (code: string): string =>
+  Object.hasOwn(PURITY_CODE_LABELS, code) ? PURITY_CODE_LABELS[code] : code;
