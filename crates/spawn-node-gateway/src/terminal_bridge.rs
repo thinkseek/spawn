@@ -1605,8 +1605,15 @@ impl NodeLoopState {
     }
 
     fn handle_text_frame(&mut self, bytes: &[u8]) -> bool {
-        let Ok(frame) = parse_bridge_frame(bytes) else {
-            return false;
+        let frame = match parse_bridge_frame(bytes) {
+            Ok(frame) => frame,
+            Err(err) => {
+                eprintln!(
+                    "spawn-node-gateway: bridge {} rejected text frame: {err}",
+                    self.session.node_name
+                );
+                return false;
+            }
         };
         match frame {
             BridgeFrame::Runtime(frame) => return self.runtime_frame(frame),
@@ -2273,6 +2280,7 @@ mod tests {
             osc_status: None,
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
+            agent_phase: None,
             turn,
             t3_json: None,
         }
