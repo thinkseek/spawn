@@ -129,11 +129,14 @@ export function useStorePoll<T>(
     (liveTopics?.length ?? 0) > 0,
     options.keepInterval === true,
   );
+  const specKey = `${intervalMs}\u0000${sseIntervalMs}\u0000${liveTopicsKey}`;
 
   const projectionRef = useRef(new Map<string, PollProjection<T>>());
-  const activeHolderRef = useRef<{ storeKey: string; holder: { load: (signal: AbortSignal) => Promise<T> } } | null>(
-    null,
-  );
+  const activeHolderRef = useRef<{
+    storeKey: string;
+    specKey: string;
+    holder: { load: (signal: AbortSignal) => Promise<T> };
+  } | null>(null);
   const syntheticRef = useRef(new Map<string, { resetCount: number; snapshot: ResourceSnapshot<T> }>());
 
   const getSyntheticSnapshot = (): ResourceSnapshot<T> => {
@@ -167,12 +170,17 @@ export function useStorePoll<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storeKey, checked]);
 
+  const subscribe = useCallback(
+    (onChange: () => void) => appStore.subscribe(onChange, storeKey),
+    [storeKey],
+  );
+
   useEffect(() => {
     if (!enabled) return undefined;
     pruneExcept(projectionRef.current, storeKey);
     pruneExcept(syntheticRef.current, storeKey);
     const holder = { load };
-    activeHolderRef.current = { storeKey, holder };
+    activeHolderRef.current = { storeKey, specKey, holder };
     appStore.register<T>({
       key: storeKey,
       load: (signal: AbortSignal) => holder.load(signal),
@@ -197,8 +205,13 @@ export function useStorePoll<T>(
 
   useEffect(() => {
     const active = activeHolderRef.current;
-    if (!active || active.storeKey !== storeKey) return;
-    active.holder.load = load;
+    if (active && active.storeKey === storeKey) active.holder.load = load;
+  }, [storeKey, load]);
+
+  useEffect(() => {
+    const active = activeHolderRef.current;
+    if (!active || active.storeKey !== storeKey || active.specKey === specKey) return;
+    active.specKey = specKey;
     appStore.register<T>({
       key: storeKey,
       load: (signal: AbortSignal) => active.holder.load(signal),
@@ -207,13 +220,9 @@ export function useStorePoll<T>(
       liveIntervalMs: sseIntervalMs,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storeKey, load, intervalMs, sseIntervalMs, liveTopicsKey, enabled]);
+  }, [storeKey, intervalMs, sseIntervalMs, liveTopicsKey, enabled]);
 
-  return useSyncExternalStore(
-    (onChange) => appStore.subscribe(onChange, storeKey),
-    getSnapshot,
-    getSnapshot,
-  );
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 export function useStoreResetCount(): number {

@@ -22,7 +22,7 @@ import { masterBody, masterVerdict } from "../../master";
 import { formatPct, relativeTime } from "../../format";
 import type { HardwareNode, HardwareResponse } from "../../hardware";
 import { alertTitle, conflictText, localizeHaltReason, taskLabelText } from "../../home";
-import { handlerDisplay, recoveryToneClass } from "../../taskRecovery";
+import { handlerDisplay, recoveryToneClass, type HandlerKind } from "../../taskRecovery";
 import {
   MISSION_BADGE,
   bucketWords,
@@ -128,6 +128,34 @@ const compactHeartbeatAge = (ms: number | null, locale: Locale): string =>
 function HeartbeatAge({ ms, locale }: { ms: number | null; locale: Locale }) {
   useNow(1_000);
   return compactHeartbeatAge(ms, locale);
+}
+
+function SinceAge({ ms, locale }: { ms: number; locale: Locale }) {
+  useNow(1_000);
+  return sinceText(ms, locale);
+}
+
+function HandlerBadge({ disp }: { disp: { label: string; tone: "ok" | "info" | "wait" | "fail" } }) {
+  return (
+    <span
+      className={cx(
+        "inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-micro font-medium ring-1 ring-inset",
+        recoveryToneClass(disp.tone),
+      )}
+    >
+      {disp.label}
+    </span>
+  );
+}
+
+function AutoRetryHandlerBadge({
+  handler,
+  locale,
+}: {
+  handler: Extract<HandlerKind, { kind: "auto_retry" }>;
+  locale: Locale;
+}) {
+  return <HandlerBadge disp={handlerDisplay(handler, locale, useNow(1_000))} />;
 }
 
 function nodeStateTone(node: HomeNodeSummary) {
@@ -1027,7 +1055,6 @@ export function MissionCompletionCard(p: {
 }) {
   const { model, onShowMissions, onOpenMission, onOpenTask, onOpenNewTask } = p;
   const { locale, t } = useLocale();
-  const now = useNow();
   const visible = model.items.filter(
     (r) => r.status.kind === "active" || r.status.kind === "halted" || r.total_tasks > 0,
   );
@@ -1200,7 +1227,12 @@ export function MissionCompletionCard(p: {
                               </span>
                               <span className="tnum shrink-0 text-muted-foreground">
                                 {taskLabelText(first.state_label, locale)}
-                                {oldestMs !== null && ` ${sinceText(oldestMs, locale)}`}
+                                {oldestMs !== null && (
+                                  <>
+                                    {" "}
+                                    <SinceAge ms={oldestMs} locale={locale} />
+                                  </>
+                                )}
                               </span>
                             </button>
                           </li>
@@ -1208,7 +1240,6 @@ export function MissionCompletionCard(p: {
                       }
                       const task = entry.task;
                       const conflict = conflictText(task.conflicts, task.earlier_conflicts, locale);
-                      const disp = task.handler ? handlerDisplay(task.handler, locale, now) : null;
                       const readyToVerify = REVIEW_STATE_LABELS.has(task.state_label);
                       const openTask = () => {
                         if (row.id !== null && task.task_id !== null && onOpenTask) {
@@ -1233,16 +1264,12 @@ export function MissionCompletionCard(p: {
                             <span className="min-w-0 flex-1 truncate text-foreground">
                               {task.title ?? t("未命名任务", "untitled")}
                             </span>
-                            {disp && (
-                              <span
-                                className={cx(
-                                  "inline-flex shrink-0 items-center rounded px-1.5 py-0.5 text-micro font-medium ring-1 ring-inset",
-                                  recoveryToneClass(disp.tone),
-                                )}
-                              >
-                                {disp.label}
-                              </span>
-                            )}
+                            {task.handler &&
+                              (task.handler.kind === "auto_retry" ? (
+                                <AutoRetryHandlerBadge handler={task.handler} locale={locale} />
+                              ) : (
+                                <HandlerBadge disp={handlerDisplay(task.handler, locale, 0)} />
+                              ))}
                             {conflict && (
                               <span className="min-w-0 max-w-[35%] truncate font-medium text-warning" title={conflict}>
                                 {conflict}
@@ -1256,7 +1283,12 @@ export function MissionCompletionCard(p: {
                             ) : (
                               <span className="tnum shrink-0 text-muted-foreground">
                                 {taskLabelText(task.state_label, locale)}
-                                {task.since_ms !== null && ` ${sinceText(task.since_ms, locale)}`}
+                                {task.since_ms !== null && (
+                                  <>
+                                    {" "}
+                                    <SinceAge ms={task.since_ms} locale={locale} />
+                                  </>
+                                )}
                               </span>
                             )}
                           </button>
