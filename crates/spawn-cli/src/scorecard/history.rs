@@ -189,6 +189,7 @@ pub(crate) struct Record {
     pub(crate) gate_ms: Value,
     pub(crate) mission: Value,
     pub(crate) stage_ms: Value,
+    pub(crate) review_job_ms: Value,
     pub(crate) table: Value,
     pub(crate) state: Value,
     pub(crate) created_at_ms: Value,
@@ -502,8 +503,13 @@ impl Fold {
                     record.by.as_str(),
                 );
                 if let Some(t) = self.history.tasks.get_mut(&task) {
-                    let anchor = t.last_review_anchor_ms.unwrap_or(t.assigned_at);
-                    let wasted_ms = record.at.saturating_sub(anchor).clamp(0, 86_400_000);
+                    let wasted_ms = int(&record.review_job_ms).map_or_else(
+                        || {
+                            let anchor = t.last_review_anchor_ms.unwrap_or(t.assigned_at);
+                            record.at.saturating_sub(anchor).clamp(0, 86_400_000)
+                        },
+                        |ms| ms.max(0),
+                    );
                     let wasted_secs = u64::try_from(wasted_ms / 1000).unwrap_or(0);
                     t.sent_back = true;
                     t.record_failure(failure, wasted_secs);

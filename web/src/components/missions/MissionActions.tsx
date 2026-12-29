@@ -215,7 +215,7 @@ export function CopyCommand({ command }: { command: string }) {
   const { locale, t } = useLocale();
   return (
     <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
-      <code className="min-w-0 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground select-all">
+      <code title={command} className="min-w-0 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground select-all">
         {command}
       </code>
       <CopyTextButton locale={locale} text={command} label={t("复制", "Copy")} />

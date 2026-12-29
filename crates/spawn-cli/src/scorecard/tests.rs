@@ -432,13 +432,18 @@ fn review_handoff_schema_reject_records_elapsed_wasted_secs_capped_at_day() {
             at(0) + 45_000 + 90_000_000,
             json!({"type": "task.reviewed", "id": 30, "accepted": false, "by": "remote-report-refused", "note": "handoff too large"}),
         )
+        .rec(
+            at(0) + 45_000 + 90_100_000,
+            json!({"type": "task.reviewed", "id": 30, "accepted": false, "by": "remote-report-refused", "review_job_ms": 12_500, "note": "handoff too large"}),
+        )
         .task(30, "task.landed", at(0) + 91_000_000);
     let h = story.history();
     let f = &h.tasks[&30].frictions;
-    assert_eq!(f.len(), 2);
+    assert_eq!(f.len(), 3);
     assert_eq!(f[0].bucket.as_str(), "handoff_schema_reject");
     assert_eq!(f[0].wasted_secs, 35);
     assert_eq!(f[1].wasted_secs, 86_400);
+    assert_eq!(f[2].wasted_secs, 12);
 }
 
 #[test]

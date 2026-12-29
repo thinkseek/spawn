@@ -584,7 +584,7 @@ export function CopyTextButton(p: {
       {...(p.dataAttr ? { [p.dataAttr]: "" } : {})}
       onClick={() => void copyText(p.text).then((ok) => setCopied(ok ? "ok" : "fail"))}
       className={cx(
-        "inline-flex shrink-0 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 py-0.5 text-micro font-medium text-foreground hover:bg-surface-hover",
+        "inline-flex min-h-7 shrink-0 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 py-0.5 text-micro font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:px-3",
         FOCUS_RING,
       )}
     >
@@ -823,7 +823,7 @@ export const ShowMoreButton = (p: {
     aria-expanded={p.expanded}
     onClick={p.onToggle}
     className={cx(
-      "inline-flex items-center gap-1 text-caption font-medium text-muted-foreground",
+      "inline-flex min-h-7 items-center gap-1 text-caption font-medium text-muted-foreground pointer-coarse:min-h-11",
       "transition-colors hover:text-foreground",
       FOCUS_RING,
       p.className,

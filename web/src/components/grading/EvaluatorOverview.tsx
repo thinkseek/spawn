@@ -113,7 +113,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
             </span>
           }
           meta={
-            <a href="#/scorecard" className={cx("inline-flex items-center gap-1 text-caption text-info hover:underline", FOCUS_RING)}>
+            <a href="#/scorecard" className={cx("inline-flex items-center gap-1 text-caption text-info hover:underline pointer-coarse:min-h-11", FOCUS_RING)}>
               <span>{t("查看系统交付评分卡", "Open System Scorecard")}</span>
               <ArrowUpRight size={12} />
             </a>
