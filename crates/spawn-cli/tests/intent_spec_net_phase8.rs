@@ -2,7 +2,7 @@
 //! serve-transport-ipc-rbac-gateway-bounds, drift-unpause-producer-model-protected-boundaries,
 //! and ops-deploy-secret-scrub-relay-checkers.
 //!
-//! Verifies all 28 workspace `.intent` specifications through the real
+//! Verifies all 31 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-const ALL_SPECS: [&str; 28] = [
+const ALL_SPECS: [&str; 31] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -46,6 +46,9 @@ const ALL_SPECS: [&str; 28] = [
     "spec/intent/integrate-owner-and-loop-bounds.intent",
     "spec/intent/automations-outbound-cas-and-spend-cap.intent",
     "spec/intent/cli-push-ssrf-and-archive-safety.intent",
+    "spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent",
+    "spec/intent/intent-signed-reviewer-and-env-hygiene.intent",
+    "spec/intent/automations-cancel-spend-and-sending-lease.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -393,7 +396,7 @@ fn phase8_all_25_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 28);
+    assert_eq!(ALL_SPECS.len(), 31);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
@@ -1861,29 +1864,23 @@ fn gateway_raw_session_refusal_contract() {
     assert!(key < parse);
 }
 #[test]
-fn terminal_bridge_framing_and_listener_state_contract() {
-    assert_terminal_bridge(&repo_root());
-}
+#[rustfmt::skip]
+fn terminal_bridge_framing_and_listener_state_contract() { assert_terminal_bridge(&repo_root()); }
 #[test]
-fn drift_retry_and_idle_drain_attempt_keys_contract() {
-    assert_drift_retry(&repo_root());
-}
+#[rustfmt::skip]
+fn drift_retry_and_idle_drain_attempt_keys_contract() { assert_drift_retry(&repo_root()); }
 #[test]
-fn unpause_single_shot_retry_and_fleet_retention_contract() {
-    assert_unpause_retry(&repo_root());
-}
+#[rustfmt::skip]
+fn unpause_single_shot_retry_and_fleet_retention_contract() { assert_unpause_retry(&repo_root()); }
 #[test]
-fn thin_chain_producer_model_binding_contract() {
-    assert_thin_chain_producer_model(&repo_root());
-}
+#[rustfmt::skip]
+fn thin_chain_producer_model_binding_contract() { assert_thin_chain_producer_model(&repo_root()); }
 #[test]
-fn protected_path_component_boundaries_contract() {
-    assert_protected_boundaries(&repo_root());
-}
+#[rustfmt::skip]
+fn protected_path_component_boundaries_contract() { assert_protected_boundaries(&repo_root()); }
 #[test]
-fn deploy_secret_scrubbing_and_controller_bounds_contract() {
-    assert_deploy_secret_scrub(&repo_root());
-}
+#[rustfmt::skip]
+fn deploy_secret_scrubbing_and_controller_bounds_contract() { assert_deploy_secret_scrub(&repo_root()); }
 #[test]
 fn model_relay_reload_chain_contract() {
     assert_model_relay_chain(&repo_root());
@@ -1974,15 +1971,9 @@ fn phase8_intent_spec_net_contract_oracle() {
 }
 
 #[test]
+#[rustfmt::skip]
 fn audit95_witness_scanner_raw_boundary_attributes_and_ignore_whitespace() {
-    for prefix in ["foo_r", "foo_br", "foo_cr"] {
-        let src = format!("let s = {prefix}#\"x\"; /* #[test] fn hidden() {{}} */\n");
-        assert!(!strip_block_comments(&src).contains("hidden"), "{prefix}");
-    }
-    let mut fns = BTreeSet::new();
-    scan_rust_test_fns(
-        "#[cfg( any() )]\n#[test]\nfn spaced_cfg() {}\n#[cfg(\n any()\n)]\n#[test]\nfn multiline_cfg() {}\n#[cfg_attr(feature = \"x\", cfg(any()))]\n#[test]\nfn cfg_attr_any() {}\n# [ignore]\n#[test]\nfn spaced_ignore() {}\n#[test]\nfn visible_test() {}\n",
-        &mut fns,
-    );
+    for prefix in ["foo_r", "foo_br", "foo_cr"] { let src = format!("let s = {prefix}#\"x\"; /* #[test] fn hidden() {{}} */\n"); assert!(!strip_block_comments(&src).contains("hidden"), "{prefix}"); }
+    let mut fns = BTreeSet::new(); scan_rust_test_fns("#[cfg( any() )]\n#[test]\nfn spaced_cfg() {}\n#[cfg(\n any()\n)]\n#[test]\nfn multiline_cfg() {}\n#[cfg_attr(feature = \"x\", cfg(any()))]\n#[test]\nfn cfg_attr_any() {}\n# [ignore]\n#[test]\nfn spaced_ignore() {}\n#[test]\nfn visible_test() {}\n", &mut fns);
     assert_eq!(fns, BTreeSet::from(["visible_test".to_string()]));
 }

@@ -1,0 +1,34 @@
+# Spec 30: Intent signed-reviewer binding, DSL limits, witness scanner/RuleMap invariants, env hygiene, ANSI-OSC remote redaction, and CRLF protected lists
+# Anchors PR #1204, #1205, #1209: reviewer independence binds signed producers
+# and tightness authors, parser/refinement structural limits and cover caps,
+# hardened witness scanner and early RuleMap coverage, ADR-013 regex and SQL
+# dollar-quote env scanning, CRLF protected lists, redacted JSON keys, and
+# ANSI/OSC-free titles, activity, previews, and bridge control validation.
+
+node intent-signed-reviewer-and-env-hygiene
+  must_hold: Intent review refuses missing or unparseable producer_model or reviewer identities, rejects same-model-family reviewers against producer_model or TightnessCheck author families in verify_reviewer_independence and verify_review_intent, and requires a signed producer_model whenever intent contracts exist
+  must_hold: The intent DSL parser and verifier enforce MAX_DSL_BYTES lines tokens total clauses, clause witness tightness cover and violation limits, duplicate refine rejection, cover target deduplication, and alias-aware model family parsing
+  must_hold: Spec-net witness scanners strip nested block comments respecting raw-string prefixes, ignore #[ignore] and cfg(any()) disabled tests, parse multiline attributes, and early phase7 phase8 RuleMap tables bind every must_hold and must_not rule to declared witnesses
+  must_hold: env_hygiene scans JS/TS raw fail-closed on regex-hidden test env tokens, strips shell backticks and SQL dollar-quoted bodies, ProtectedList parses CRLF with lines, redact_strings redacts JSON keys uniquely, and sanitize_title strips ANSI/OSC controls and credentials from titles, activity, previews, guardian errors, and bridge fields while canonicalize_styled_line keeps only numeric SGR parameters
+  must_not: Accept an intent review or reviewer without a parseable signed producer_model, allow same-model-family review against producer or tightness author, bypass structural limits or violation budgets, accept duplicate refine edges, or keep duplicate cover targets or unparseable model families
+  must_not: Discover hidden tests inside block comments or raw strings, count #[ignore] or cfg(any()) tests as live oracles, or allow RuleMap entries to drift from spec rules or omit witness mappings
+  must_not: Let JS/TS regex literals hide production test env tokens, treat CRLF protected list lines as different from LF, leave credentials in JSON keys, preserve ANSI OSC control bytes or non-digit SGR control parameters in titles activity previews guardian errors or bridge fields, or accept controlled bridge fields
+  positive p_signed_reviewer_binding oracle=test:signed_reviewer_independence_binds_producer_and_tightness_author_families: Test pins signed reviewer family checks against producer_model and tightness author
+  positive p_review_intent_binding oracle=test:verify_review_intent_binds_signed_reviewer_to_producer_and_author_families: Test pins verify_review_intent refusal of unparseable identities and same-family producers or authors
+  positive p_refinement_budget oracle=test:refinement_budget_clause_caps_and_duplicate_edges_fail_closed: Test pins normalized clause dedup, clause caps, violation budget, and duplicate refine rejection
+  positive p_cover_targets oracle=test:cover_targets_are_capped_deduplicated_and_indexed_by_polarity: Test pins cover target and key caps, deduplication, and polarity-indexed witness lookup
+  positive p_dsl_limits oracle=test:dsl_parser_enforces_structural_limits_early_and_indexes_inherit: Test pins DSL byte line token node clause witness tightness edge limits and indexed inherit
+  positive p_witness_scanner oracle=test:audit95_witness_scanner_raw_boundary_attributes_and_ignore_whitespace: Test pins raw-string boundary block comment stripping, multiline attributes, cfg(any()), and ignore exclusion
+  positive p_rule_map_early oracle=test:phase7_early_specs_verify_and_anchor_every_rule: Test pins early RuleMap coverage against every spec rule and witness
+  positive p_model_family_alias oracle=test:audit95_model_family_aliases_effort_qualifiers_and_clause_cap: Test pins model family aliases, effort qualifiers, SQL dollar quotes, shell backticks, and total clause cap
+  positive p_adr013_regex oracle=test:adr013_js_regex_literal_cannot_hide_production_test_env: Test pins fail-closed JS/TS regex-literal env hygiene scanning
+  positive p_protected_crlf oracle=test:protected_list_parses_crlf_like_lf: Test pins CRLF and LF protected list equivalence
+  positive p_redact_json_keys oracle=test:redact_strings_redacts_json_keys_and_keeps_collisions: Test pins JSON key redaction with collision-safe unique suffixes
+  positive p_remote_preview_redaction oracle=test:activity_and_guardian_beat_preview_redact_credentials_and_controls: Test pins remote guardian activity and screen preview credential and control scrubbing
+  positive p_activity_ansi_redact oracle=test:audit95_sanitize_activity_line_strips_ansi_before_redact: Test pins ANSI stripping before activity redaction
+  positive p_guardian_error_redact oracle=test:audit95_guardian_last_error_redacts_remote_secrets: Test pins remote guardian last_error credential and control scrubbing
+  positive p_bridge_control_redaction oracle=test:audit95_bridge_control_sgr_and_remote_inventory_redaction: Test pins bridge control rejection, SGR parameter filtering, and remote inventory redaction
+  positive p_behavioral_oracle oracle=test:phase10_intent_spec_net_contract_oracle: Source and behavior contracts keep reviewer binding, DSL limits, scanner hardening, env hygiene, CRLF protected lists, and ANSI/OSC redaction
+  counterexample c_signed_reviewer_bypass oracle=test:intent_signed_reviewer_and_dsl_limit_refusal_contract: Missing or unparseable producer_model or reviewer, same-family review, bypassed DSL limits, duplicate refine edges, or duplicate cover targets must never pass
+  counterexample c_scanner_rule_map_bypass oracle=test:witness_scanner_and_rule_map_refusal_contract: Hidden tests in block comments or raw strings, ignored tests counted as oracles, or RuleMap drift must never pass
+  counterexample c_env_hygiene_control_redaction oracle=test:env_hygiene_remote_redaction_and_crlf_refusal_contract: Regex-hidden production test env tokens, CRLF protected list drift, unredacted JSON keys, ANSI/OSC control leaks, or controlled bridge fields must never pass

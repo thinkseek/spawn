@@ -1,0 +1,26 @@
+# Spec 29: Serve ui-eval upgrade/body cap refusal, transport and IPC replay deadlines, bridge listener guard, and raw-session per-key write locks
+# Anchors PR #1208 (Audit 93): upgrade-framed ui-eval ingest refusal before body
+# read, declared Content-Length body cap, Passthrough request read deadlines
+# cleared only at upgrade grant, bounded NDJSON/SSE replay, panic-safe bridge
+# listener startup wait, and keyed raw-session write lock serialization.
+
+node serve-upgrade-ipc-and-raw-session-lock
+  must_hold: ui_eval ingest_request rejects Connection/Upgrade requests with 400 before reading any body, rejects declared Content-Length above MAX_FILE_BYTES with 413 before reading, and otherwise caps the body reader at the declared length or MAX_FILE_BYTES plus one
+  must_hold: serve transport treats ClientFraming::Passthrough as awaiting request bytes and keeps request_read_deadline armed until upgrade_grant clears it, so a Passthrough upgrade expires and severs its socket if the grant never arrives
+  must_hold: IPC emit_ndjson_replay and emit_sse_replay check StreamDeadline before the ready line and every replayed line or frame, and terminal bridge waits for listener startup are bounded by LISTENER_STARTUP_WAIT with a guard that resets listener state and wakes waiters on panic
+  must_hold: raw_sessions serializes storage, ledger, and refusal cleanup per object key through ref-counted keyed locks in SEGMENT_WRITE_LOCKS, so unrelated keys never contend and released entries are removed from the map
+  must_not: Read or ingest an upgrade-framed ui-eval body before rejecting it, accept a declared body over MAX_FILE_BYTES, or read past the declared content length
+  must_not: Clear the request read deadline for Passthrough before upgrade_grant, let a Passthrough upgrade ignore read expiry, or emit NDJSON or SSE replay bytes after StreamDeadline expiry
+  must_not: Block listener startup waiters past the timeout, leave listener state Starting after a startup panic, or allow send_and_wait callers to miss startup completion
+  must_not: Bucket unrelated raw-session keys onto one shared write lock, allow concurrent writes for the same key, or retain released lock map entries
+  positive p_ui_eval_upgrade_body oracle=test:upgrade_framed_ingest_is_refused_before_reading_declared_body: Test pins upgrade-framed ui-eval 400 refusal and oversized Content-Length 413 refusal before reading
+  positive p_ui_eval_source oracle=test:serve_upgrade_body_cap_and_upgrade_refusal_contract: Source contract keeps upgrade rejection, body_length cap, and limited reader ordering
+  positive p_transport_read_deadline oracle=test:upgrade_passthrough_keeps_request_read_deadline_until_grant: Test pins Passthrough request read deadline kept until upgrade grant then severed on expiry
+  positive p_ipc_replay_deadline oracle=test:replay_emits_stop_when_stream_deadline_expires: Test pins expired NDJSON and SSE replay emit no bytes
+  positive p_bridge_listener_panic oracle=test:listener_startup_guard_resets_state_and_wakes_waiters_on_panic: Test pins listener startup guard resetting state and waking waiters on panic
+  positive p_bridge_wait_bounded oracle=test:listener_startup_wait_is_bounded_and_wakes_on_completion: Test pins bounded listener startup wait and wake on completion
+  positive p_raw_session_lock oracle=test:segment_write_locks_are_keyed_and_clean_up_after_release: Test pins per-key raw-session lock separation, same-key serialization, and release cleanup
+  positive p_behavioral_oracle oracle=test:phase10_intent_spec_net_contract_oracle: Source and behavior contracts keep upgrade refusal, deadline bounds, listener guard, and raw-session keyed locks
+  counterexample c_ui_eval_upgrade_body oracle=test:serve_upgrade_body_cap_refusal_contract: Upgrade-framed bodies, oversized declared bodies, or reads beyond declared length must never be accepted
+  counterexample c_transport_ipc_deadline oracle=test:serve_replay_deadline_refusal_contract: Upgrades clearing read deadlines early, replay bytes after deadline expiry, or unbounded listener startup waits must never pass
+  counterexample c_raw_session_lock oracle=test:raw_session_per_key_lock_refusal_contract: Shared hash-bucket locks, concurrent same-key writes, or retained lock map entries must never pass
