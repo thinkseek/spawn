@@ -41,6 +41,7 @@ interface FleetViewProps {
   fleet: PollResult<Fleet>;
   context: FleetContext;
   readOnly?: boolean;
+  authPending?: boolean;
   role?: SessionRole;
   onShowMissions: () => void;
   onOpenMission?: (missionId: number) => void;
@@ -109,6 +110,7 @@ export function FleetView(p: FleetViewProps) {
     fleet,
     context,
     readOnly = true,
+    authPending = false,
     role,
     selectedId,
     onSelect,
@@ -171,7 +173,7 @@ export function FleetView(p: FleetViewProps) {
           </h1>
         }
       >
-        {!data ? (
+        {!data || authPending ? (
           <HomeSkeleton error={safeHomeError} />
         ) : (
           (() => {
