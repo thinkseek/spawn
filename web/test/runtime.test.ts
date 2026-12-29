@@ -14,6 +14,7 @@ import {
   reduceSnapshot,
   validateTerminalAddress,
   visibleAgentsForRole,
+  mergeLiveAgentsIntoSummary,
 } from "../src/agentRuntime.ts";
 import { classifyTokenRole } from "../src/token.ts";
 import * as RT from "../src/agentRuntime.ts";
@@ -101,10 +102,26 @@ test("snapshot address scoping, action guards and role visibility", () => {
   assert.equal(caps.canMutate, false);
   assert.equal(caps.guarded.allowed, false);
   assert.equal(reduceSnapshot(ready, { type: "cleared" }).kind, "idle");
-  const managed = { address: "a", origin: { kind: "spawn_managed" } } as never;
-  const external = { address: "b", origin: { kind: "external" } } as never;
-  assert.equal(visibleAgentsForRole([managed, external], { kind: "viewer", expiresAtMs: 9e12 }).length, 1);
-  assert.equal(visibleAgentsForRole([managed, external], { kind: "operator" }).length, 2);
+  const managed = { address: "a", origin: { kind: "spawn_managed", owner_session: "s1", terminal_name: "a", workspace: null }, labels: {}, state: { state: "live", pid: 1 }, agent: "claude", agent_status: "working" } as never;
+  const external = { address: "b", origin: { kind: "external" }, labels: {}, state: { state: "live", pid: 2 }, agent: null, agent_status: "idle" } as never;
+  const t3 = { address: "n1/t3", origin: { kind: "external" }, labels: { "spawn.source": "t3_code" }, state: { state: "live", pid: 3 }, agent: "codex", agent_status: "working", agent_phase: "working" } as never;
+  const pa = { address: "n1/pa", origin: { kind: "external" }, labels: { "spawn.source": "pa_wal" }, state: { state: "live", pid: 4 }, agent: null, agent_status: "idle" } as never;
+  const identified = { address: "n1/c1", origin: { kind: "external" }, labels: {}, state: { state: "live", pid: 5 }, agent: "claude", agent_status: "blocked" } as never;
+  const guardian = { address: "n1/g1", origin: { kind: "spawn_managed", owner_session: "session_guardian_n1", terminal_name: "g1", workspace: null }, labels: { spawn_role: "node_guardian" }, state: { state: "live", pid: 6 }, agent: "claude", agent_status: "idle" } as never;
+  assert.deepEqual(
+    visibleAgentsForRole([managed, external, t3, pa, identified], { kind: "viewer", expiresAtMs: 9e12 }).map((a) => a.address),
+    ["a", "n1/t3", "n1/pa", "n1/c1"],
+  );
+  assert.equal(visibleAgentsForRole([managed, external, t3, pa, identified], { kind: "operator" }).length, 5);
+  const merged = mergeLiveAgentsIntoSummary(
+    { running: 0, idle: 0, waiting_human: 0, total: 1, items: [{ session_id: "s1" }] },
+    [managed, external, t3, pa, identified, guardian],
+    { kind: "viewer", expiresAtMs: 9e12 },
+  );
+  assert.deepEqual(
+    { running: merged.running, idle: merged.idle, waiting_human: merged.waiting_human, total: merged.total },
+    { running: 1, idle: 1, waiting_human: 1, total: 4 },
+  );
   const held = { address: "t1", snapshot: snap, seq: 3 };
   assert.equal(RT.isStaleSnapshotFetch(held, "t1", 2), true);
   assert.equal(RT.isStaleSnapshotFetch(held, "t1", 3), false);

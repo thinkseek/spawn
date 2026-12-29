@@ -1,5 +1,9 @@
-import { Suspense, useCallback, useMemo } from "react";
+import { Suspense, useCallback, useMemo, useState } from "react";
 
+import { mergeLiveAgentsIntoSummary } from "../../agent-runtime/snapshot";
+import type { DiscoveredTerminal } from "../../agent-runtime/types";
+import { fetchGlobalAgents, peekGlobalAgents } from "../../globalAgents";
+import { useVisiblePoll } from "../../hooks/useCommon";
 import type { PollResult } from "../../storePoll";
 import type { Fleet } from "../../fleet";
 import { relativeTime } from "../../format";
@@ -140,6 +144,27 @@ export function FleetView(p: FleetViewProps) {
   const agents = fleet.data?.agents;
   const selected = agents?.find((agent) => agent.session_id === selectedId) ?? null;
   const names = useMemo(() => agentNames(agents ?? [], context), [agents, context]);
+  const [liveTerminals, setLiveTerminals] = useState<DiscoveredTerminal[] | null>(
+    () => peekGlobalAgents()?.agents ?? null,
+  );
+  const pollLiveAgents = !authPending && Boolean(data);
+  useVisiblePoll(
+    pollLiveAgents,
+    15_000,
+    async (signal) => {
+      const res = await fetchGlobalAgents(false, signal);
+      if (res.ok && !signal.aborted) setLiveTerminals(res.data.agents);
+    },
+    [pollLiveAgents],
+  );
+  const effectiveRole: SessionRole = useMemo(
+    () => role ?? (readOnly ? { kind: "viewer", expiresAtMs: 0 } : { kind: "operator" }),
+    [role, readOnly],
+  );
+  const unifiedAgents = useMemo(
+    () => (data ? mergeLiveAgentsIntoSummary(data.agents, liveTerminals, effectiveRole) : null),
+    [data, liveTerminals, effectiveRole],
+  );
   const freshness =
     data === null
       ? null
@@ -203,7 +228,7 @@ export function FleetView(p: FleetViewProps) {
                 status={data.system_status}
                 cluster={data.cluster}
                 alwaysOn={data.always_on}
-                agents={data.agents}
+                agents={unifiedAgents ?? data.agents}
                 missions={data.missions}
                 freshness={data.freshness}
                 freshnessLabel={freshnessLabel}

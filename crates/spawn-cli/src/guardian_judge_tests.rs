@@ -649,3 +649,27 @@ fn slow_timeout_urgent_blocked_node_does_not_starve_changed_nodes() {
     assert_eq!(t2[1].0, "session_guardian_c1");
     assert!(t2[1].1 > Duration::ZERO);
 }
+
+#[test]
+fn judge_task_prompt_marks_idle_advisory_notes_as_waiting() {
+    let now = 1_800_000_000_000;
+    let log = MemLog::default();
+    let (calls, judge) = blocked_judge();
+    let mut gj = GuardianJudge::default();
+    let nodes = [node_preview(
+        "desktop",
+        now,
+        "idle",
+        Some(&["检查完毕，是否需要提修复单，请你决定。", "❯"]),
+    )];
+    assert_eq!(gj.tick_nodes(&nodes, &log, &judge, now).unwrap(), 1);
+    let captured = calls.lock().unwrap();
+    let task = captured[0].task.as_deref().expect("task prompt");
+    assert!(task.contains("advisory closing notes"), "{task}");
+    assert!(task.contains("WAITING"), "{task}");
+    assert!(
+        task.contains("only BLOCKED on API/quota/auth error"),
+        "{task}"
+    );
+    assert!(captured[0].perpetual);
+}

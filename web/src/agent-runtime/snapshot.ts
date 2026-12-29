@@ -143,13 +143,69 @@ export function reduceSnapshot(state: SnapshotLoadState, event: SnapshotEvent): 
   );
 }
 
+export const isViewerVisibleAgent = (
+  a: Pick<DiscoveredTerminal, "origin" | "agent" | "labels">,
+): boolean =>
+  a.origin.kind === "spawn_managed" ||
+  a.labels?.["spawn.source"] === "t3_code" ||
+  a.labels?.["spawn.source"] === "pa_wal" ||
+  Boolean(a.agent?.trim());
+
 export const visibleAgentsForRole = (
   agents: readonly DiscoveredTerminal[],
   role: SessionRole,
 ): DiscoveredTerminal[] =>
-  role.kind === "viewer"
-    ? agents.filter((a) => a.origin.kind === "spawn_managed")
-    : [...agents];
+  role.kind === "viewer" ? agents.filter(isViewerVisibleAgent) : [...agents];
+
+export interface HomeAgentCountSummary {
+  running: number;
+  idle: number;
+  waiting_human: number;
+  total: number;
+  items: readonly { session_id: string }[];
+}
+
+export function mergeLiveAgentsIntoSummary<T extends HomeAgentCountSummary>(
+  summary: T,
+  liveTerminals: readonly DiscoveredTerminal[] | null,
+  role: SessionRole,
+): T {
+  if (!liveTerminals || liveTerminals.length === 0) return summary;
+  const knownSessions = new Set(summary.items.map((a) => a.session_id));
+  const seenAddresses = new Set<string>();
+  let { running, idle, waiting_human, total } = summary;
+  let changed = false;
+  for (const t of visibleAgentsForRole(liveTerminals, role)) {
+    if (t.state.state !== "live" || !isViewerVisibleAgent(t)) continue;
+    if (t.labels?.["spawn_role"] === "node_guardian") continue;
+    if (seenAddresses.has(t.address)) continue;
+    const owner = t.origin.kind === "spawn_managed" ? t.origin.owner_session : null;
+    const labelSid = t.labels?.["spawn_session_id"];
+    if ((owner && knownSessions.has(owner)) || (labelSid && knownSessions.has(labelSid))) {
+      seenAddresses.add(t.address);
+      continue;
+    }
+    seenAddresses.add(t.address);
+    total += 1;
+    changed = true;
+    const phase = t.agent_phase;
+    if (
+      phase === "waiting_input" ||
+      phase === "waiting_approval" ||
+      phase === "rate_limited" ||
+      phase === "error"
+    ) {
+      waiting_human += 1;
+    } else if (phase === "working" || (!phase && t.agent_status === "working")) {
+      running += 1;
+    } else if (phase === "idle" || (!phase && t.agent_status === "idle")) {
+      idle += 1;
+    } else if (!phase && t.agent_status === "blocked") {
+      waiting_human += 1;
+    }
+  }
+  return changed ? { ...summary, running, idle, waiting_human, total } : summary;
+}
 
 export type GuardedDisableReason =
   | "none"

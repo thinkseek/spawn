@@ -2212,10 +2212,29 @@ fn open_attach(
     cols: u16,
     rows: u16,
 ) -> Result<UpstreamAttach, (u16, String)> {
+    let viewer_observe = !mode.is_interactive() && visibility == DiscoveryScope::SpawnManagedOnly;
     let local_err = match resolve_local_client(shared, address) {
         Ok(client) => {
             let check = if mode.is_interactive() {
                 client.check_interactive_allowed(address, visibility)
+            } else if viewer_observe {
+                client
+                    .terminal_labels(address)
+                    .and_then(|(origin, labels)| {
+                        if super::is_viewer_visible_agent(&origin, None, &labels) {
+                            Ok(())
+                        } else {
+                            let snap = client.snapshot_scoped(address, DiscoveryScope::All)?;
+                            if super::is_viewer_visible_agent(&origin, snap.agent(), &labels) {
+                                Ok(())
+                            } else {
+                                Err(GlobalHerdrError::new(
+                                    GlobalErrorKind::ForbiddenExternal,
+                                    super::viewer_forbidden_external("observe", address).1,
+                                ))
+                            }
+                        }
+                    })
             } else {
                 client.check_observe_allowed(address, visibility)
             };
@@ -2240,8 +2259,17 @@ fn open_attach(
         && let Some(bridge) = shared.gateway_bridge.as_ref()
         && let Some((node, local)) = GatewayBridgeClient::split_remote_address(address)
     {
+        let remote_scope = if viewer_observe {
+            let raw = bridge.fetch_raw_snapshot(node, local, DiscoveryScope::All)?;
+            if !super::is_viewer_visible_raw_snapshot(&raw) {
+                return Err(super::viewer_forbidden_external("observe", address));
+            }
+            DiscoveryScope::All
+        } else {
+            visibility
+        };
         return bridge
-            .open_attach(node, local, visibility, cols, rows, mode)
+            .open_attach(node, local, remote_scope, cols, rows, mode)
             .map(UpstreamAttach::Remote);
     }
     Err(local_err)
@@ -5112,6 +5140,81 @@ mod tests {
             pane_json_payload(true, Some("n252/t60"), &lines, true)["source"],
             "observed"
         );
+    }
+
+    #[test]
+    fn viewer_visibility_allows_t3_pa_and_identified_agents_only() {
+        use std::collections::BTreeMap;
+        let managed = TerminalOrigin::SpawnManaged {
+            owner_session: "s1".into(),
+            terminal_name: "t1".into(),
+            workspace: None,
+        };
+        let ext = TerminalOrigin::External {};
+        let empty = BTreeMap::new();
+        let t3 = BTreeMap::from([("spawn.source".into(), "t3_code".into())]);
+        let pa = BTreeMap::from([("spawn.source".into(), "pa_wal".into())]);
+        let other = BTreeMap::from([("spawn.source".into(), "bash".into())]);
+        assert!(super::super::is_viewer_visible_agent(
+            &managed, None, &empty
+        ));
+        assert!(super::super::is_viewer_visible_agent(&ext, None, &t3));
+        assert!(super::super::is_viewer_visible_agent(&ext, None, &pa));
+        assert!(super::super::is_viewer_visible_agent(
+            &ext,
+            Some("claude"),
+            &empty
+        ));
+        assert!(!super::super::is_viewer_visible_agent(&ext, None, &empty));
+        assert!(!super::super::is_viewer_visible_agent(
+            &ext,
+            Some("  "),
+            &other
+        ));
+
+        let base = RemoteRawSnapshot {
+            local: "ext1".into(),
+            origin: TerminalOrigin::External {},
+            state: TerminalLiveState::Live { pid: Some(1) },
+            cols: 80,
+            rows: 24,
+            title: None,
+            raw_vt: None,
+            raw_text: None,
+            how: None,
+            complete: true,
+            why: None,
+            osc_status: None,
+            agent: None,
+            agent_status: spawn_core::port::AgentStatus::Unknown,
+            turn: 0,
+            t3_json: None,
+        };
+        assert!(!super::super::is_viewer_visible_raw_snapshot(&base));
+        assert!(super::super::is_viewer_visible_raw_snapshot(
+            &RemoteRawSnapshot {
+                how: Some("t3_code".into()),
+                ..base.clone()
+            }
+        ));
+        assert!(super::super::is_viewer_visible_raw_snapshot(
+            &RemoteRawSnapshot {
+                how: Some("pa_wal".into()),
+                ..base.clone()
+            }
+        ));
+        assert!(super::super::is_viewer_visible_raw_snapshot(
+            &RemoteRawSnapshot {
+                t3_json: Some("{}".into()),
+                ..base.clone()
+            }
+        ));
+        assert!(super::super::is_viewer_visible_raw_snapshot(
+            &RemoteRawSnapshot {
+                agent: Some("codex".into()),
+                ..base
+            }
+        ));
     }
 
     #[test]

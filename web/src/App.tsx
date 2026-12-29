@@ -232,6 +232,7 @@ function warmInitialRouteData(route: Route, signal: AbortSignal): void {
       void warmGlobalAgents();
       return;
     case "fleet":
+      void warmGlobalAgents();
       warmBootRead(HOME_URL, (s) => readApi(HOME_URL, s, normalizeHome), signal);
       if (route.detail !== null) {
         warmBootRead("/api/fleet", fetchFleet, signal);
