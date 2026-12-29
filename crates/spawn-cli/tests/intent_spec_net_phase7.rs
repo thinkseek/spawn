@@ -2,7 +2,7 @@
 //! web-security-and-pty-bounds, cli-credential-and-verify-isolation, and
 //! core-toml-producer-model-glob-and-lock-order.
 //!
-//! Verifies all 25 workspace `.intent` specifications through the real
+//! Verifies all 28 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,109 +24,36 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 25] = [
-    (
-        "spec/intent/delivery-conservation.intent",
-        include_str!("../../../spec/intent/delivery-conservation.intent"),
-    ),
-    (
-        "spec/intent/task-lifecycle.intent",
-        include_str!("../../../spec/intent/task-lifecycle.intent"),
-    ),
-    (
-        "spec/intent/quota-routing.intent",
-        include_str!("../../../spec/intent/quota-routing.intent"),
-    ),
-    (
-        "spec/intent/d6-cas-integrity.intent",
-        include_str!("../../../spec/intent/d6-cas-integrity.intent"),
-    ),
-    (
-        "spec/intent/integrate-land.intent",
-        include_str!("../../../spec/intent/integrate-land.intent"),
-    ),
-    (
-        "spec/intent/node-gateway-lease.intent",
-        include_str!("../../../spec/intent/node-gateway-lease.intent"),
-    ),
-    (
-        "spec/intent/backup-restore-drill.intent",
-        include_str!("../../../spec/intent/backup-restore-drill.intent"),
-    ),
-    (
-        "spec/intent/gateway-rate-limit-and-cas-quota.intent",
-        include_str!("../../../spec/intent/gateway-rate-limit-and-cas-quota.intent"),
-    ),
-    (
-        "spec/intent/serve-auth-and-attach-isolation.intent",
-        include_str!("../../../spec/intent/serve-auth-and-attach-isolation.intent"),
-    ),
-    (
-        "spec/intent/objective-frontier-and-budget.intent",
-        include_str!("../../../spec/intent/objective-frontier-and-budget.intent"),
-    ),
-    (
-        "spec/intent/ops-secret-and-backup-hygiene.intent",
-        include_str!("../../../spec/intent/ops-secret-and-backup-hygiene.intent"),
-    ),
-    (
-        "spec/intent/cas-merkle-and-gc-safety.intent",
-        include_str!("../../../spec/intent/cas-merkle-and-gc-safety.intent"),
-    ),
-    (
-        "spec/intent/serve-auth-and-attach-bounds.intent",
-        include_str!("../../../spec/intent/serve-auth-and-attach-bounds.intent"),
-    ),
-    (
-        "spec/intent/reissue-and-model-family-independence.intent",
-        include_str!("../../../spec/intent/reissue-and-model-family-independence.intent"),
-    ),
-    (
-        "spec/intent/d6-workspace-and-observe-only-isolation.intent",
-        include_str!("../../../spec/intent/d6-workspace-and-observe-only-isolation.intent"),
-    ),
-    (
-        "spec/intent/automations-cost-and-monitor-csrf.intent",
-        include_str!("../../../spec/intent/automations-cost-and-monitor-csrf.intent"),
-    ),
-    (
-        "spec/intent/bridge-cursor-and-scoped-memory.intent",
-        include_str!("../../../spec/intent/bridge-cursor-and-scoped-memory.intent"),
-    ),
-    (
-        "spec/intent/host-cas-merkle-depth-and-gc-isolation.intent",
-        include_str!("../../../spec/intent/host-cas-merkle-depth-and-gc-isolation.intent"),
-    ),
-    (
-        "spec/intent/cli-mission-push-and-scratch-fencing.intent",
-        include_str!("../../../spec/intent/cli-mission-push-and-scratch-fencing.intent"),
-    ),
-    (
-        "spec/intent/web-security-and-pty-bounds.intent",
-        include_str!("../../../spec/intent/web-security-and-pty-bounds.intent"),
-    ),
-    (
-        "spec/intent/cli-credential-and-verify-isolation.intent",
-        include_str!("../../../spec/intent/cli-credential-and-verify-isolation.intent"),
-    ),
-    (
-        "spec/intent/core-toml-producer-model-glob-and-lock-order.intent",
-        include_str!("../../../spec/intent/core-toml-producer-model-glob-and-lock-order.intent"),
-    ),
-    (
-        "spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent",
-        include_str!("../../../spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent"),
-    ),
-    (
-        "spec/intent/drift-unpause-producer-model-protected-boundaries.intent",
-        include_str!(
-            "../../../spec/intent/drift-unpause-producer-model-protected-boundaries.intent"
-        ),
-    ),
-    (
-        "spec/intent/ops-deploy-secret-scrub-relay-checkers.intent",
-        include_str!("../../../spec/intent/ops-deploy-secret-scrub-relay-checkers.intent"),
-    ),
+#[rustfmt::skip]
+const ALL_SPECS: [(&str, &str); 28] = [
+    ("spec/intent/delivery-conservation.intent", include_str!("../../../spec/intent/delivery-conservation.intent")),
+    ("spec/intent/task-lifecycle.intent", include_str!("../../../spec/intent/task-lifecycle.intent")),
+    ("spec/intent/quota-routing.intent", include_str!("../../../spec/intent/quota-routing.intent")),
+    ("spec/intent/d6-cas-integrity.intent", include_str!("../../../spec/intent/d6-cas-integrity.intent")),
+    ("spec/intent/integrate-land.intent", include_str!("../../../spec/intent/integrate-land.intent")),
+    ("spec/intent/node-gateway-lease.intent", include_str!("../../../spec/intent/node-gateway-lease.intent")),
+    ("spec/intent/backup-restore-drill.intent", include_str!("../../../spec/intent/backup-restore-drill.intent")),
+    ("spec/intent/gateway-rate-limit-and-cas-quota.intent", include_str!("../../../spec/intent/gateway-rate-limit-and-cas-quota.intent")),
+    ("spec/intent/serve-auth-and-attach-isolation.intent", include_str!("../../../spec/intent/serve-auth-and-attach-isolation.intent")),
+    ("spec/intent/objective-frontier-and-budget.intent", include_str!("../../../spec/intent/objective-frontier-and-budget.intent")),
+    ("spec/intent/ops-secret-and-backup-hygiene.intent", include_str!("../../../spec/intent/ops-secret-and-backup-hygiene.intent")),
+    ("spec/intent/cas-merkle-and-gc-safety.intent", include_str!("../../../spec/intent/cas-merkle-and-gc-safety.intent")),
+    ("spec/intent/serve-auth-and-attach-bounds.intent", include_str!("../../../spec/intent/serve-auth-and-attach-bounds.intent")),
+    ("spec/intent/reissue-and-model-family-independence.intent", include_str!("../../../spec/intent/reissue-and-model-family-independence.intent")),
+    ("spec/intent/d6-workspace-and-observe-only-isolation.intent", include_str!("../../../spec/intent/d6-workspace-and-observe-only-isolation.intent")),
+    ("spec/intent/automations-cost-and-monitor-csrf.intent", include_str!("../../../spec/intent/automations-cost-and-monitor-csrf.intent")),
+    ("spec/intent/bridge-cursor-and-scoped-memory.intent", include_str!("../../../spec/intent/bridge-cursor-and-scoped-memory.intent")),
+    ("spec/intent/host-cas-merkle-depth-and-gc-isolation.intent", include_str!("../../../spec/intent/host-cas-merkle-depth-and-gc-isolation.intent")),
+    ("spec/intent/cli-mission-push-and-scratch-fencing.intent", include_str!("../../../spec/intent/cli-mission-push-and-scratch-fencing.intent")),
+    ("spec/intent/web-security-and-pty-bounds.intent", include_str!("../../../spec/intent/web-security-and-pty-bounds.intent")),
+    ("spec/intent/cli-credential-and-verify-isolation.intent", include_str!("../../../spec/intent/cli-credential-and-verify-isolation.intent")),
+    ("spec/intent/core-toml-producer-model-glob-and-lock-order.intent", include_str!("../../../spec/intent/core-toml-producer-model-glob-and-lock-order.intent")),
+    ("spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent", include_str!("../../../spec/intent/serve-transport-ipc-rbac-gateway-bounds.intent")),
+    ("spec/intent/drift-unpause-producer-model-protected-boundaries.intent", include_str!("../../../spec/intent/drift-unpause-producer-model-protected-boundaries.intent")),
+    ("spec/intent/ops-deploy-secret-scrub-relay-checkers.intent", include_str!("../../../spec/intent/ops-deploy-secret-scrub-relay-checkers.intent")),
+    ("spec/intent/integrate-owner-and-loop-bounds.intent", include_str!("../../../spec/intent/integrate-owner-and-loop-bounds.intent")),
+    ("spec/intent/automations-outbound-cas-and-spend-cap.intent", include_str!("../../../spec/intent/automations-outbound-cas-and-spend-cap.intent")),
+    ("spec/intent/cli-push-ssrf-and-archive-safety.intent", include_str!("../../../spec/intent/cli-push-ssrf-and-archive-safety.intent")),
 ];
 
 const NEW_SPECS: [SpecSource; 3] = [
@@ -727,7 +654,7 @@ fn phase7_all_22_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 25);
+    assert_eq!(ALL_SPECS.len(), 28);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

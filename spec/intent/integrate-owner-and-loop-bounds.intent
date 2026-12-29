@@ -1,0 +1,41 @@
+# Spec 26: Owner symlink containment, YAML tab lockfiles, loop watermark retries, handoff ls-tree -z, and remote/follow-up bounds
+# Anchors PR #1194 (Audit 44): candidate protected-file symlink containment and
+# retained log symlink refusal, landing abort rollback on mirror update-ref
+# failure, tab-separated YAML lockfile rejection, disabled-step and recovery/
+# budget watermark retry safety, ls-tree -z handoff stripping, remote settlement
+# fail-closed and chunked/wait overflow bounds, and per-agent follow-up limits.
+
+node integrate-owner-and-loop-bounds
+  must_hold: Owner candidate extraction canonicalizes the candidate tree and target copy, refuses escaping copies and non-regular or symlinked protected targets, opens protected with O_NOFOLLOW, retained log dirs reject symlinks or foreign owners and open logs NOFOLLOW, and post-push owner landing failures roll back or refuse via land_abort instead of ignoring mirror update-ref errors
+  must_hold: YAML lockfile scalar scanning treats tabs after colon, comma, or list-dash separators as scalar starts and trims tab indentation, so tab-separated version, merge, and alias values cannot bypass the registry check
+  must_hold: Loop steps never spin or poison watermarks: disabled steps defer due by DISABLED_STEP_RETRY_MS, recovery_signal leaves the watermark untouched on read errors and retries next pass, recovery_step advances only when not forced and signals are absent, and budget reconcile returns errors and retries after COST_RETRY_MS while reporting failures
+  must_hold: Handoff stripping reads nested trees with git ls-tree -z and splits on NUL so non-ASCII paths are removed, remote settlement_refusal refuses unapplied valid or fault settlements and settlement errors, decode_chunked_body rejects overflowing chunk lengths and missing CRLF, queue_wait caps at MAX_QUEUE_WAIT_SECS, and deadline_after caps overflow to one hour
+  must_hold: Follow-up collection bounds each agent to MAX_FILES_PER_AGENT 64 request files and MAX_BYTES_PER_AGENT 2 MiB total, truncating names and retaining overflow bytes for later passes while refusing single requests above REQUEST_LIMIT
+  must_not: Extract candidate protected files through symlinks or escaping copies, truncate host files via symlink targets, accept foreign-owned or symlinked retained log dirs, follow symlinks when opening logs, or silently ignore a failed mirror update-ref after a Graft push without rollback or refusal
+  must_not: Allow tab-separated YAML values to skip scalar-start detection and bypass lockfile registry, merge-key, or alias checks
+  must_not: Schedule disabled steps with zero delay or leave them always due, advance the recovery watermark after a read error, run recovery reads when forced, or swallow budget reconcile errors and retry them immediately without backoff
+  must_not: Parse ls-tree nested paths by lines so non-ASCII or whitespace names are lost, believe a node verdict whose settlement was not applied or errored, overflow chunk lengths or accept chunk data without CRLF, or allow unbounded remote queue waits or overflowing deadlines
+  must_not: Collect unbounded follow-up files or bytes per agent, truncate a single oversized request in place, or discard overflow requests instead of retaining them for a later pass
+  positive p_owner_symlink_containment oracle=test:owner_candidate_symlink_and_landing_rollback_contract: Candidate extraction canonicalizes copies, refuses escaping or symlinked protected targets with NOFOLLOW opens, retained dirs/logs reject symlinks, and land_abort rolls back or refuses failed owner landings
+  positive p_unit_owner_symlink oracle=test:candidate_scenarios_refuses_a_symlinked_protected_file: Unit test pins symlinked protected-list refusal without touching the host victim
+  positive p_owner_landing_abort oracle=test:land_owner_does_not_ignore_a_mirror_update_ref_failure: Unit test pins failed mirror update-ref surfacing and preserved remote main
+  positive p_retained_symlink_unit oracle=test:retained_dirs_and_logs_refuse_symlinks: Unit test pins retained directory ownership checks and NOFOLLOW log writes
+  positive p_yaml_tab_lockfile oracle=test:lockfile_tab_separator_validation_contract: YAML scalar scanning and trimming handle tab separators after colons, commas, and list dashes
+  positive p_unit_yaml_tab oracle=test:lockfile_tab_separators_do_not_bypass_the_registry_check: Unit test pins tab-separated version, merge, and alias lockfile refusals
+  positive p_loops_spin_recovery oracle=test:loops_disabled_step_recovery_and_budget_retry_contract: Disabled steps defer due, recovery_signal preserves the watermark on read errors, and budget reconcile retries after backoff with errors reported
+  positive p_unit_disabled_step oracle=test:disabled_step_defers_due_so_schedule_never_pins_zero_delay: Unit test pins disabled step due deferral instead of zero-delay spin
+  positive p_unit_recovery_signal oracle=test:recovery_signal_error_keeps_watermark_for_retry: Unit test pins recovery watermark preservation after signal read errors
+  positive p_unit_budget_reconcile oracle=test:budget_reconcile_error_is_returned_and_retried_after_backoff: Unit test pins budget reconcile error return and retry backoff
+  positive p_handoff_ls_tree_z oracle=test:handoff_ls_tree_z_strip_contract: Handoff stripping reads git ls-tree -z and splits NUL-delimited paths
+  positive p_unit_handoff_strip oracle=test:stripping_handoff_removes_non_ascii_tree_paths: Unit test pins removal of non-ASCII handoff tree paths
+  positive p_remote_settlement_bounds oracle=test:remote_settlement_and_chunked_wait_bounds_contract: Remote settlement refuses unapplied settlements and bounds chunked bodies, queue waits, and deadlines
+  positive p_unit_remote_settlement oracle=test:remote_settlement_not_applied_is_never_believed: Unit test pins fail-closed remote settlement belief
+  positive p_unit_chunked_bounds oracle=test:chunked_body_and_remote_wait_bounds_reject_overflow: Unit test pins overflow rejection for chunked bodies, queue waits, and deadline arithmetic
+  positive p_follow_up_bounds oracle=test:follow_up_per_agent_bounds_contract: Follow-up collection enforces per-agent file count and byte budgets while retaining overflow
+  positive p_unit_follow_up oracle=test:collect_bounds_file_count_and_bytes_per_agent: Unit test pins 64-file cap and per-agent byte budget retention
+  positive p_behavioral_oracle oracle=test:phase9_intent_spec_net_contract_oracle: Source and behavior contracts keep owner containment, YAML tab rejection, loop watermarks, handoff stripping, remote bounds, and follow-up limits
+  counterexample c_owner_symlink_escape oracle=test:owner_symlink_escape_and_landing_abort_refusal_contract: Symlinked protected targets, escaping copies, foreign retained dirs, NOFOLLOW-less logs, or ignored update-ref failures must never pass
+  counterexample c_yaml_tab_bypass oracle=test:lockfile_tab_bypass_refusal_contract: Tab-separated YAML separators must never bypass scalar-start scanning or registry, merge-key, and alias refusal
+  counterexample c_loops_zero_delay_watermark oracle=test:loops_spin_and_poisoned_watermark_refusal_contract: Disabled steps must never spin at zero delay, recovery must never advance watermarks on read errors, and reconcile errors must never be swallowed
+  counterexample c_handoff_remote_settlement oracle=test:handoff_ls_tree_and_remote_settlement_refusal_contract: Line-based ls-tree parsing, unapplied or errored settlements believed, overflowing chunk lengths, missing CRLF, or unbounded waits and deadlines must never pass
+  counterexample c_follow_up_unbounded oracle=test:follow_up_unbounded_retention_refusal_contract: Unbounded follow-up files or bytes, oversized in-place truncation, or discarded overflow must never pass

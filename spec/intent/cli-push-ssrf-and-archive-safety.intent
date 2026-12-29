@@ -1,0 +1,46 @@
+# Spec 28: Push SSRF and curl option injection, raw archive containment, UTF-8 boundary safety, device auth fail-closed, and dataset symlink refusal
+# Anchors PR #1198 (Audit 60): Web Push endpoint SSRF and curl option injection
+# rejection with key bounds and --proto/-- curl flags, raw_archive bounded key
+# reads, NOFOLLOW private writes, traversal-safe storage keys, UTF-8 boundary
+# safe slicing in alerts, gc, upgrade state, and controller generation checks,
+# fail-closed HTTPS/Origin detection, and private symlink-refusing dataset
+# writes.
+
+node cli-push-ssrf-and-archive-safety
+  must_hold: Push endpoints and keys validate before storage and curl use: https-only bounded length rejecting dash prefixes, controls, whitespace, userinfo, fragment, backslash, localhost, .local, private, loopback, link-local, mapped IPv6, numeric host, and bad base64url keys; origin_of returns Result, CurlTransport sends --proto =https and -- before endpoint, and bearer_token rejects curl-config escapes
+  must_hold: Raw archive containment: key reads reject input over MAX_KEY_BYTES and group or other mode bits, open keys NOFOLLOW NONBLOCK as regular files, storage keys refuse empty, absolute, backslash, NUL, dot, and parent segments, outputs and decrypts write 0600 NOFOLLOW synced, parent dirs are 0700, and exports truncate stale tails once while refusing symlink destinations
+  must_hold: UTF-8 boundary safety holds across alerts scrub, gc release digest scanning, ops upgrade_state redact_line, and ops controller is_gen so non-ASCII bytes at slice boundaries never panic, while upgrade atomic_write opens temp files NOFOLLOW with 0600 then 0644, syncs, renames, and cleans up on failure
+  must_hold: Device auth fails closed on HTTPS and Origin scheme: X-Forwarded-Proto accepts only http and https and Forwarded proto parsing rejects unknown, malformed, or duplicate schemes, is_https_request returns false on any invalid value, and origin_names_host only applies default ports for https requests with https origins or non-https requests with http origins
+  must_hold: SWE dataset writes create 0700 directories and 0600 files with NOFOLLOW, truncate, and sync, and refuse a symlinked or non-directory output directory or symlinked output file without touching the victim
+  must_not: Store or send a push endpoint with a non-https scheme, dash option prefix, control or whitespace characters, userinfo, fragment, backslash, localhost or private or metadata or mapped or numeric host, oversized or non-base64url keys, curl without --proto =https or --, or a bearer token with curl-config escapes
+  must_not: Read raw archive secret keys without size or mode checks, follow symlinked or non-regular key files, join absolute or parent-traversal storage keys, write exports or decryptions through symlinks or with broad modes, or append stale tails to existing exports
+  must_not: Slice strings on byte offsets that split multi-byte UTF-8 characters in alerts scrub, gc digest scanning, upgrade redact_line, or controller is_gen, or write upgrade state through symlinks without sync or failure cleanup
+  must_not: Treat unknown, malformed, empty, or duplicate forwarded proto values as HTTPS, mix https origins with http requests or http origins with https requests for default ports, or return true from origin_names_host for spoofed schemes
+  must_not: Create or write dataset outputs through a symlinked or non-directory path, follow symlinked dataset files, or write dataset directories or files with permissive modes
+  positive p_push_endpoint_validation oracle=test:push_ssrf_and_curl_option_validation_contract: Push endpoint validation blocks SSRF, option injection, malformed hosts, and suite transport fences origin and curl args
+  positive p_push_keys_bounds oracle=test:push_ssrf_and_curl_option_validation_contract: Push key validation enforces base64url charset and p256dh and auth length limits
+  positive p_unit_push_ssrf oracle=test:audit60_push_endpoint_validation_blocks_ssrf_and_option_injection: Unit test pins SSRF and curl option injection endpoint refusal and key bounds
+  positive p_unit_bearer_token oracle=test:audit60_bearer_token_rejects_curl_config_escapes: Unit test pins bearer token rejection of curl-config escape characters
+  positive p_raw_archive_key_bounds oracle=test:raw_archive_private_files_and_traversal_contract: Raw archive bounds key reads, refuses insecure key modes and symlinks, and rejects traversal storage keys
+  positive p_unit_key_oversized oracle=test:audit60_load_secret_key_rejects_oversized_input: Unit test pins oversized raw archive key input rejection
+  positive p_unit_storage_traversal oracle=test:audit60_safe_local_storage_path_rejects_traversal: Unit test pins traversal and unsafe storage key rejection
+  positive p_raw_archive_private_writes oracle=test:raw_archive_private_write_and_export_contract: Raw archive writes private 0600 NOFOLLOW outputs, 0700 dirs, and truncates stale export tails without following symlinks
+  positive p_unit_raw_export oracle=test:audit60_export_and_decrypt_are_private_and_reject_symlinks: Unit test pins private export and decrypt writes that refuse symlinks and truncate stale tails
+  positive p_unit_raw_key_mode oracle=test:load_secret_key_derives_deterministically_from_existing_backup_key_file: Unit test pins insecure 0644 key mode and symlink secret key refusal
+  positive p_utf8_boundary_safety oracle=test:utf8_boundary_truncation_and_upgrade_atomic_contract: Alerts scrub, gc digest scanning, upgrade redact_line, and controller is_gen slice on char or byte-safe boundaries
+  positive p_unit_alerts_utf8 oracle=test:alerts_cli_time_scrub_host_and_task_notice_contract: Unit test pins alert URL scrubbing with Unicode whitespace prefixes
+  positive p_unit_gc_utf8 oracle=test:audit60_collect_digests_handles_non_ascii_at_64_byte_boundary: Unit test pins gc digest scanning at non-ASCII 64-byte boundaries
+  positive p_unit_redact_utf8 oracle=test:audit60_redact_line_handles_unicode_prefix_without_panic: Unit test pins upgrade redact_line with Unicode prefixes
+  positive p_unit_controller_utf8 oracle=test:audit60_is_gen_rejects_utf8_boundary_without_panic: Unit test pins controller generation name checks at UTF-8 boundaries
+  positive p_unit_atomic_write oracle=test:audit60_atomic_write_is_nofollow_atomic_and_synced: Unit test pins atomic 0644 NOFOLLOW synced upgrade state writes that replace symlinks
+  positive p_device_auth_fail_closed oracle=test:device_auth_https_and_origin_fail_closed_contract: HTTPS detection and Origin scheme matching fail closed on invalid proto values and cross-scheme default ports
+  positive p_unit_device_auth oracle=test:audit60_https_detection_and_origin_scheme_fail_closed: Unit test pins fail-closed HTTPS detection and origin scheme matching
+  positive p_swe_dataset_private oracle=test:swe_dataset_private_and_symlink_contract: SWE dataset writes enforce 0700 dirs, 0600 NOFOLLOW synced files, and symlink refusal
+  positive p_unit_swe_private oracle=test:audit60_write_dataset_creates_private_files_and_dir: Unit test pins private 0700 dataset dir and 0600 dataset files
+  positive p_unit_swe_symlink oracle=test:audit60_write_dataset_refuses_symlinked_dir_and_file: Unit test pins symlinked dataset directory and file refusal without touching victims
+  positive p_behavioral_oracle oracle=test:phase9_intent_spec_net_contract_oracle: Source and behavior contracts keep push SSRF rejection, raw archive containment, UTF-8 boundary safety, device auth fail-closed, and dataset symlink refusal
+  counterexample c_push_ssrf_curl_injection oracle=test:push_ssrf_and_curl_option_refusal_contract: Non-https, dash-prefixed, userinfo, fragment, localhost, private, metadata, mapped, numeric, oversized, or non-base64url push endpoints and keys, permissive curl args, or unsafe bearer tokens must never pass
+  counterexample c_raw_archive_traversal_symlink oracle=test:raw_archive_traversal_and_symlink_refusal_contract: Oversized or world-readable key files, symlinked or non-regular keys, absolute or parent-traversal storage keys, and symlink or broad-mode exports and decryptions must never pass
+  counterexample c_utf8_slice_panic oracle=test:utf8_boundary_and_archive_refusal_contract: Byte-offset slicing that splits multi-byte UTF-8 characters in scrub, digest scanning, redaction, or is_gen, or non-atomic symlink-following upgrade writes, must never pass
+  counterexample c_device_auth_proto_spoof oracle=test:device_auth_https_and_origin_refusal_contract: Unknown, malformed, empty, or duplicate forwarded proto schemes or cross-scheme origin default ports must never be treated as trusted HTTPS
+  counterexample c_swe_dataset_symlink oracle=test:swe_dataset_symlink_refusal_contract: Symlinked or non-directory dataset paths, symlinked output files, or permissive modes must never be accepted or overwrite victims
