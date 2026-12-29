@@ -692,7 +692,7 @@ fn request_read_deadline_arms_for_partial_requests_and_closes_both_sockets() {
         (&b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n"[..], None),
         (
             &b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
-            None,
+            Some(base + Duration::from_millis(50)),
         ),
     ] {
         let (mut open, mut peer, _backend) = relayed(StreamDeadline::Unbounded, b"");
@@ -751,7 +751,7 @@ fn request_read_deadline_arms_for_partial_requests_and_closes_both_sockets() {
 }
 
 #[test]
-fn upgrade_passthrough_clears_request_read_deadline_before_grant() {
+fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {
     let base = Instant::now();
     let mut scratch = vec![0u8; SCRATCH];
     let mut clock = || Clocks {
@@ -768,12 +768,15 @@ fn upgrade_passthrough_clears_request_read_deadline_before_grant() {
         Step::Keep
     ));
     assert!(matches!(open.framing, ClientFraming::Passthrough));
-    assert_eq!(open.request_read_deadline, None);
+    assert_eq!(
+        open.request_read_deadline,
+        Some(base + Duration::from_millis(50))
+    );
     let gate = Arc::clone(&open.gate);
     let mut relay = relay_of(open);
     relay.expire(base + Duration::from_millis(51));
-    assert!(relay.connections.contains_key(&0));
-    assert!(!gate.severed());
+    assert!(!relay.connections.contains_key(&0));
+    assert!(gate.severed());
 }
 
 #[test]

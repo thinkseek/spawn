@@ -34,7 +34,7 @@ export function cardFromHash(hash: string): PushCard | null {
   const encoded = params.get("p");
   if (!encoded) return null;
   try {
-    return normalizeCard(JSON.parse(decodeURIComponent(encoded)));
+    return normalizeCard(JSON.parse(encoded));
   } catch { return null; }
 }
 

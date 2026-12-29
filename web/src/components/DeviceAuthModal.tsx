@@ -62,6 +62,7 @@ export interface DeviceAuthModalProps {
   session: AuthSessionInfo | null;
   hasStoredToken: boolean;
   appSigningOut?: boolean;
+  readOnly?: boolean;
   onClose: () => void;
   onSessionChanged: () => void;
   onSignOut: (options?: { revokeCurrent?: boolean }) => Promise<SignOutResult>;
@@ -99,9 +100,9 @@ const roleWord = (role: DeviceRole, locale: "zh" | "en"): string =>
   role === "operator" ? tr(locale, "可操控", "Can operate") : tr(locale, "仅查看", "View only");
 
 export function DeviceAuthModal(p: DeviceAuthModalProps) {
-  const { session, hasStoredToken, appSigningOut = false, onClose, onSessionChanged, onSignOut } = p;
+  const { session, hasStoredToken, appSigningOut = false, readOnly = false, onClose, onSessionChanged, onSignOut } = p;
   const { locale, t } = useLocale();
-  const canMutate = Boolean(session?.can_mutate);
+  const canMutate = Boolean(session?.can_mutate) && !readOnly;
 
   const [devices, setDevices] = useState<DeviceTokenRecord[]>(() => cachedDevices(session, false) ?? []);
   const [includeRevoked, setIncludeRevoked] = useState(false);
@@ -128,6 +129,7 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadSeqRef = useRef(0);
   const mintAbortRef = useRef<AbortController | null>(null);
+  const renameAbortRef = useRef<AbortController | null>(null);
   const sessionKey = sessionCacheKey(session);
   const lastSessionKeyRef = useRef(sessionKey);
   const defaultLabel = useMemo(
@@ -143,6 +145,8 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
     loadSeqRef.current += 1;
     mintAbortRef.current?.abort();
     mintAbortRef.current = null;
+    renameAbortRef.current?.abort();
+    renameAbortRef.current = null;
     clearDeviceListCache();
     setDevices([]);
     setLoadingDevices(false);
@@ -159,6 +163,8 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
       loadSeqRef.current += 1;
       mintAbortRef.current?.abort();
       mintAbortRef.current = null;
+      renameAbortRef.current?.abort();
+      renameAbortRef.current = null;
     },
     [],
   );
@@ -171,6 +177,8 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
     loadSeqRef.current += 1;
     mintAbortRef.current?.abort();
     mintAbortRef.current = null;
+    renameAbortRef.current?.abort();
+    renameAbortRef.current = null;
     clearDeviceListCache();
     setDevices([]);
     setMinted(null);
@@ -344,20 +352,39 @@ export function DeviceAuthModal(p: DeviceAuthModalProps) {
 
   const handleSaveRename = async (deviceId: string) => {
     const trimmed = editLabel.trim();
-    if (!trimmed || savingRenameId) return;
+    if (!trimmed || savingRenameId || !canMutate) return;
+    renameAbortRef.current?.abort();
+    const controller = new AbortController();
+    renameAbortRef.current = controller;
+    const epochBefore = getAuthEpoch();
+    const syncBefore = getAuthSyncEpoch();
+    const isCurrent = () =>
+      mountedRef.current && !controller.signal.aborted && authSame(epochBefore, syncBefore);
     setSavingRenameId(deviceId);
     setActionError(null);
-    const res = await renameBoundDevice(deviceId, trimmed);
-    setSavingRenameId(null);
-    if (!res.ok) {
-      setActionError(res.message);
-      return;
+    try {
+      const res = await renameBoundDevice(deviceId, trimmed, controller.signal);
+      if (!isCurrent()) return;
+      if (!res.ok) {
+        setActionError(res.message);
+        return;
+      }
+      setEditingId(null);
+      setDevices((prev) =>
+        prev.map((d) => (d.id === deviceId ? { ...res.data, is_current: d.is_current } : d)),
+      );
+      if (session?.device?.id === deviceId) onSessionChanged();
+    } catch (cause) {
+      if (!isCurrent()) return;
+      setActionError(
+        cause instanceof Error
+          ? cause.message
+          : t("重命名设备失败，请稍后重试。", "Could not rename device; try again."),
+      );
+    } finally {
+      if (renameAbortRef.current === controller) renameAbortRef.current = null;
+      if (mountedRef.current) setSavingRenameId(null);
     }
-    setEditingId(null);
-    setDevices((prev) =>
-      prev.map((d) => (d.id === deviceId ? { ...res.data, is_current: d.is_current } : d)),
-    );
-    if (session?.device?.id === deviceId) onSessionChanged();
   };
 
   const handleRevoke = async (device: DeviceTokenRecord) => {

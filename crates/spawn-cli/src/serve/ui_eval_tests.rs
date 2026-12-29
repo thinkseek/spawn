@@ -123,3 +123,29 @@ fn atomic_write_read_roundtrip_and_redaction() {
     assert_eq!(mode, 0o600);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn upgrade_framed_ingest_is_refused_before_reading_declared_body() {
+    use tiny_http::{Header, Method, TestRequest};
+    let raw: tiny_http::Request = TestRequest::new()
+        .with_method(Method::Post)
+        .with_path("/api/grading/ui-eval")
+        .with_header(Header::from_bytes("Connection", "Upgrade").unwrap())
+        .with_header(Header::from_bytes("Content-Length", "2").unwrap())
+        .into();
+    let mut request = raw;
+    let (status, msg) = ingest_request(&mut request).expect_err("upgrade framed ingest refused");
+    assert_eq!(status, 400, "{msg}");
+    assert!(msg.contains("upgrade"), "{msg}");
+
+    let raw: tiny_http::Request = TestRequest::new()
+        .with_method(Method::Post)
+        .with_path("/api/grading/ui-eval")
+        .with_header(
+            Header::from_bytes("Content-Length", (MAX_FILE_BYTES + 1).to_string()).unwrap(),
+        )
+        .into();
+    let mut request = raw;
+    let (status, _) = ingest_request(&mut request).expect_err("oversized ingest refused");
+    assert_eq!(status, 413);
+}

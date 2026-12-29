@@ -372,3 +372,33 @@ fn ipc_streams_reject_unauthorized_principals_and_expired_deadlines() {
     drop(held);
     assert!(super::events::acquire_stream_slot(&mut probe).is_some());
 }
+
+#[test]
+fn replay_emits_stop_when_stream_deadline_expires() {
+    use super::events::{EventTimedWriter, emit_ndjson_replay, emit_sse_replay};
+    use crate::serve::auth_token::StreamDeadline;
+    use crate::serve::stream::Frame;
+    let deadline = StreamDeadline::WallClock { expires_at_ms: 0 };
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut writer = EventTimedWriter::new(server, Duration::from_millis(200));
+    assert!(!emit_ndjson_replay(
+        &mut writer,
+        "{\"type\":\"ready\"}",
+        &["{\"type\":\"event\"}".to_string()],
+        1,
+        deadline
+    ));
+    let frame = Frame {
+        id: Some(1),
+        event: "event".to_string(),
+        data: "{}".to_string(),
+    };
+    assert!(!emit_sse_replay(&mut writer, &[Arc::new(frame)], deadline));
+    drop(writer);
+    let mut sent = Vec::new();
+    let _ = client.read_to_end(&mut sent);
+    assert!(sent.is_empty(), "expired replay emitted bytes: {sent:?}");
+}

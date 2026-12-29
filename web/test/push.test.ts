@@ -49,3 +49,14 @@ test("PushSection renders Spawn Card with accessible switch and centered track",
   assert.match(html, /aria-label="[^"]+"/);
   assert.match(html, /h-6 w-11 items-center rounded-full/);
 });
+
+test("card payload preserves literal percent sequences through the hash parser", () => {
+  const card = normalizeCard({
+    title: "100% ready %20",
+    status: "delivered",
+    cost_micro_usd: 5,
+    link: "/#/missions?task=2",
+  });
+  const href = `#/push?p=${encodeURIComponent(JSON.stringify(card))}`;
+  assert.deepEqual(cardFromHash(href), card);
+});

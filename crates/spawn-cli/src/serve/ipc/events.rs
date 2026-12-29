@@ -55,14 +55,14 @@ pub(super) fn acquire_stream_slot(stream: &mut UnixStream) -> Option<StreamSlot>
     None
 }
 
-struct EventTimedWriter {
+pub(super) struct EventTimedWriter {
     chunks: SyncSender<Vec<u8>>,
     done: mpsc::Receiver<std::io::Result<()>>,
     timeout: Duration,
 }
 
 impl EventTimedWriter {
-    fn new(mut stream: UnixStream, timeout: Duration) -> Self {
+    pub(super) fn new(mut stream: UnixStream, timeout: Duration) -> Self {
         let _ = stream.set_write_timeout(Some(timeout));
         let (chunks, take) = mpsc::sync_channel::<Vec<u8>>(CLIENT_BUFFER);
         let (report, done) = mpsc::sync_channel(CLIENT_BUFFER);
@@ -338,6 +338,30 @@ fn open_stream<T>(
     Some((EventTimedWriter::new(stream, WRITE_TIMEOUT), live, data))
 }
 
+pub(super) fn emit_ndjson_replay(
+    writer: &mut EventTimedWriter,
+    ready: &str,
+    pending_lines: &[String],
+    cursor_id: u64,
+    deadline: StreamDeadline,
+) -> bool {
+    !deadline_expired(deadline)
+        && writer.emit_line(ready).is_ok()
+        && pending_lines
+            .iter()
+            .all(|line| !deadline_expired(deadline) && writer.emit_or_resync(line, Some(cursor_id)))
+}
+
+pub(super) fn emit_sse_replay(
+    writer: &mut EventTimedWriter,
+    frames: &[Arc<Frame>],
+    deadline: StreamDeadline,
+) -> bool {
+    frames.iter().all(|frame| {
+        !deadline_expired(deadline) && writer.emit_raw(frame.render().as_bytes()).is_ok()
+    })
+}
+
 pub(super) fn serve_ndjson_events(
     mut stream: UnixStream,
     query: &str,
@@ -376,13 +400,8 @@ pub(super) fn serve_ndjson_events(
         "recorded_at_ms": latest_ts, "replayed": replayed,
     })
     .to_string();
-    if writer.emit_line(&ready).is_err() {
+    if !emit_ndjson_replay(&mut writer, &ready, &pending_lines, cursor_id, deadline) {
         return;
-    }
-    for line in &pending_lines {
-        if !writer.emit_or_resync(line, Some(cursor_id)) {
-            return;
-        }
     }
     let mut last_hb = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
@@ -501,10 +520,8 @@ pub(super) fn serve_api_sse(
     else {
         return;
     };
-    for frame in &first {
-        if writer.emit_raw(frame.render().as_bytes()).is_err() {
-            return;
-        }
+    if !emit_sse_replay(&mut writer, &first, deadline) {
+        return;
     }
     stream_sse_live(&mut writer, &live, shutdown, deadline, sent);
 }

@@ -352,34 +352,35 @@ function classifyActiveLine(raw: string | undefined): ActiveClassification | nul
 }
 
 function buildActivePresence(hit: ActiveClassification, locale: Locale): AgentPresence {
+  const target = hit.target ? redactPresenceText(hit.target) : undefined;
   switch (hit.kind) {
     case "editing":
       return {
         kind: "editing",
         verb: tr(locale, "正在写代码", "Writing"),
         detail: tr(locale, "修改文件与代码实现", "Editing source files and code"),
-        ...(hit.target ? { target: hit.target } : {}),
+        ...(target ? { target } : {}),
       };
     case "reading":
       return {
         kind: "reading",
         verb: tr(locale, "正在看文件", "Reading"),
         detail: tr(locale, "查阅源码与上下文", "Inspecting source files and context"),
-        ...(hit.target ? { target: hit.target } : {}),
+        ...(target ? { target } : {}),
       };
     case "running":
       return {
         kind: "running",
         verb: tr(locale, "正在跑命令", "Running"),
         detail: tr(locale, "执行命令与测试验证", "Executing commands and checks"),
-        ...(hit.target ? { target: hit.target } : {}),
+        ...(target ? { target } : {}),
       };
     case "searching":
       return {
         kind: "searching",
         verb: tr(locale, "正在查资料", "Searching"),
         detail: tr(locale, "检索代码库与资料", "Searching codebase and references"),
-        ...(hit.target ? { target: hit.target } : {}),
+        ...(target ? { target } : {}),
       };
     case "thinking":
       return {
