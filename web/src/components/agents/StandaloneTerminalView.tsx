@@ -29,8 +29,10 @@ import {
   fetchGlobalAgents,
   peekGlobalAgents,
   postAgentInterrupt,
+  postAgentLease,
   postAgentRespondRequest,
   postAgentSendText,
+  type AgentControlLease,
 } from "../../globalAgents";
 import {
   useAuthReset,
@@ -42,6 +44,7 @@ import type { TerminalInputWriter } from "../../terminalInput.ts";
 import type { SessionRole } from "../../token.ts";
 import { EmptyState, FOCUS_RING, NoticeBanner, cx, useLocale } from "../ui";
 import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
 import { Loading, Skeleton } from "../ui/skeleton";
 import {
   DARK_BTN,
@@ -107,6 +110,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
   const [composerError, setComposerError] = useState<string | null>(null);
   const [optimisticMessage, setOptimisticMessage] = useState<{ text: string; sentAtMs: number } | null>(null);
   const [showRawT3, setShowRawT3] = useState(false);
+  const [liveLease, setLiveLease] = useState<AgentControlLease | null>(null);
+  const [leaseBusy, setLeaseBusy] = useState(false);
 
   const activeAddress = useMemo(
     () => (address && validateTerminalAddress(address) ? address : null),
@@ -155,6 +160,8 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     setComposerText("");
     setComposerBusy(false);
     setComposerError(null);
+    setLiveLease(null);
+    setLeaseBusy(false);
   });
 
   const prevAddressRef = useRef(activeAddress);
@@ -167,19 +174,19 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     setComposerText("");
     setComposerBusy(false);
     setComposerError(null);
+    setLiveLease(null);
+    setLeaseBusy(false);
   }
 
-  useVisiblePoll(
-    activeAddress !== null,
-    DISCOVERY_POLL_MS,
-    async (signal) => {
-      const res = await fetchGlobalAgents(false, signal);
-      if (!signal.aborted && res.ok) {
-        setTerminals(visibleAgentsForRole(res.data.agents, role));
-      }
-    },
-    [activeAddress, role, refreshSeq],
-  );
+  useVisiblePoll(activeAddress !== null, DISCOVERY_POLL_MS, async (signal) => {
+    const res = await fetchGlobalAgents(false, signal);
+    if (!signal.aborted && res.ok) setTerminals(visibleAgentsForRole(res.data.agents, role));
+  }, [activeAddress, role, refreshSeq]);
+  useVisiblePoll(activeAddress !== null, 20_000, async (signal) => {
+    if (!activeAddress) return;
+    const res = await postAgentLease(activeAddress, "heartbeat", undefined, signal).catch(() => null);
+    if (!signal.aborted && res?.ok) setLiveLease(res.data);
+  }, [activeAddress, role, refreshSeq]);
 
   const { activeSnapshot: snapshot, parsedStyledLines: styledLines, capabilities } = snap;
   const machine = activeAddress
@@ -289,6 +296,20 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     attachState.mode !== "observe";
   const effectiveTitle = t3Projection?.title || titleLabel;
   const showStopButton = t3Running && !composerText.trim();
+  const lease = liveLease ?? selectedSummary?.control_lease ?? null;
+  const canControl = !isReadOnly && (lease?.you.can_control ?? true);
+  const syncLease = useCallback((target: string, epoch: number) => {
+    void postAgentLease(target, "heartbeat").then((r) => { if (r.ok && mountedRef.current && selectionEpochRef.current === epoch) setLiveLease(r.data); }).catch(() => undefined);
+  }, []);
+  const handleLease = useCallback(async (action: "takeover" | "release") => {
+    if (!activeAddress || leaseBusy) return;
+    const epoch = selectionEpochRef.current; setLeaseBusy(true);
+    const res = await postAgentLease(activeAddress, action).catch(() => null);
+    if (!mountedRef.current || selectionEpochRef.current !== epoch) return;
+    setLeaseBusy(false);
+    if (res?.ok) { setLiveLease(res.data); if (action === "takeover") { setComposerError(null); setRefreshSeq((s) => s + 1); } }
+  }, [activeAddress, leaseBusy]);
+
   const handleT3Respond = useCallback(
     async (payload: {
       request_id: string;
@@ -304,11 +325,14 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
         error: { kind: "network" as const, message: err instanceof Error ? err.message : String(err) },
       }));
       if (!mountedRef.current || selectionEpochRef.current !== epoch) return null;
-      if (!res.ok) return res.error.message;
+      if (!res.ok) {
+        if (res.error.kind === "state_conflict") syncLease(targetAddress, epoch);
+        return res.error.message;
+      }
       setRefreshSeq((s) => s + 1);
       return null;
     },
-    [activeAddress, t],
+    [activeAddress, syncLease, t],
   );
   const handleT3Send = useCallback(async () => {
     const text = composerText.trim();
@@ -329,10 +353,11 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
       setOptimisticMessage(null);
       setComposerText(text);
       setComposerError(res.error.message);
+      if (res.error.kind === "state_conflict") syncLease(targetAddress, epoch);
       return;
     }
     setRefreshSeq((s) => s + 1);
-  }, [activeAddress, composerBusy, composerText]);
+  }, [activeAddress, composerBusy, composerText, syncLease]);
   const handleT3Interrupt = useCallback(async () => {
     if (!activeAddress || composerBusy) return;
     const epoch = selectionEpochRef.current;
@@ -347,10 +372,11 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
     setComposerBusy(false);
     if (!res.ok) {
       setComposerError(res.error.message);
+      if (res.error.kind === "state_conflict") syncLease(targetAddress, epoch);
       return;
     }
     setRefreshSeq((s) => s + 1);
-  }, [activeAddress, composerBusy]);
+  }, [activeAddress, composerBusy, syncLease]);
   const fitFontSize =
     containerWidthPx > 0 && snapshot
       ? fitScreenFontSize(containerWidthPx, snapshot.cols, MONO_CHAR_ADVANCE_RATIO)
@@ -507,6 +533,23 @@ export function StandaloneTerminalView(p: StandaloneTerminalViewProps) {
                 {statusPill.label}
               </Badge>
             </span>
+          )}
+          {activeAddress && lease && (
+            <>
+              {lease.holder && !lease.you.is_holder && (
+                <>
+                  <Badge tone="warning" dot size="sm" data-lease-state="held_other">{t(`由 ${lease.holder.label} 控制中`, `Controlled by ${lease.holder.label}`)}</Badge>
+                  {canControl && <Button variant="secondary" size="sm" loading={leaseBusy} data-lease-takeover="" onClick={() => void handleLease("takeover")}>{t("接管控制权", "Take over")}</Button>}
+                </>
+              )}
+              {lease.holder && lease.you.is_holder && (
+                <>
+                  <Badge tone="success" dot size="sm" data-lease-state="held_self">{t("控制中", "In control")}</Badge>
+                  {canControl && <Button variant="ghost" size="sm" loading={leaseBusy} data-lease-release="" onClick={() => void handleLease("release")}>{t("释放", "Release")}</Button>}
+                </>
+              )}
+              {lease.viewers.length > 0 && <Badge tone="neutral" size="sm" className="hidden sm:inline-flex" data-lease-viewers={lease.viewers.length}>{t(`${lease.viewers.length} 人观看`, `${lease.viewers.length} watching`)}</Badge>}
+            </>
           )}
           {activeAddress && !interactiveCapable && (
             <span className="hidden sm:inline-flex">

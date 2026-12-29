@@ -1,0 +1,243 @@
+//! Multi-operator live presence and single-holder control lease store for `spawn serve`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::auth_token::{self, AuthPrincipal, current_epoch_ms};
+use super::lock::lock;
+
+pub(super) const LEASE_TTL: Duration = Duration::from_mins(1);
+pub(super) const PRESENCE_TTL: Duration = Duration::from_secs(45);
+pub(super) const MAX_TRACKED_AGENTS: usize = 512;
+pub(super) const MAX_VIEWERS_PER_AGENT: usize = 32;
+pub(super) type LeaseResult = Result<Value, (u16, Value)>;
+pub(super) type Actor = (String, String, &'static str);
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum LeaseAction {
+    Acquire {},
+    Renew {},
+    Release {},
+    Takeover {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    Heartbeat {},
+}
+
+pub(super) fn actor_of(p: &AuthPrincipal) -> Actor {
+    let (id, raw, fb, role) = match p {
+        AuthPrincipal::LocalOwner => ("local_owner".into(), "Owner (local)", "", "operator"),
+        AuthPrincipal::AdminToken => ("admin".into(), "Admin", "", "operator"),
+        AuthPrincipal::DeviceOperator {
+            device_id, label, ..
+        } => (
+            format!("device:{device_id}"),
+            label.as_str(),
+            device_id.as_str(),
+            "operator",
+        ),
+        AuthPrincipal::DeviceViewer {
+            device_id, label, ..
+        } => (
+            format!("device:{device_id}"),
+            label.as_str(),
+            device_id.as_str(),
+            "viewer",
+        ),
+        AuthPrincipal::ReadOnlyViewer { .. } => ("viewer".into(), "Viewer", "", "viewer"),
+    };
+    let t = raw.trim();
+    (id, if t.is_empty() { fb } else { t }.into(), role)
+}
+
+struct Holder(Actor, i64, i64, Instant, Option<String>);
+type Viewer = (Actor, i64, Instant);
+struct State(Option<Holder>, HashMap<String, Viewer>, Instant);
+
+fn holder_json(h: &Holder) -> Value {
+    let mut v =
+        json!({ "actor_id": h.0.0, "label": h.0.1, "acquired_at_ms": h.1, "expires_at_ms": h.2 });
+    if let Some(r) = &h.4 {
+        v["last_takeover_reason"] = json!(r);
+    }
+    v
+}
+
+fn view_json(
+    h: Option<&Holder>,
+    viewers: &HashMap<String, Viewer>,
+    p: &AuthPrincipal,
+    a: &Actor,
+) -> Value {
+    let mut vs: Vec<&Viewer> = viewers.values().collect();
+    vs.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.0.cmp(&y.0.0)));
+    let list: Vec<Value> = vs
+        .into_iter()
+        .map(|v| json!({ "actor_id": v.0.0, "label": v.0.1, "role": v.0.2, "last_seen_ms": v.1 }))
+        .collect();
+    json!({
+        "holder": h.map(holder_json), "viewers": list,
+        "you": { "actor_id": a.0, "label": a.1, "role": a.2, "can_control": p.can_mutate(), "is_holder": h.is_some_and(|x| x.0.0 == a.0) }
+    })
+}
+
+fn prune(s: &mut State, now: Instant) -> bool {
+    if s.0.as_ref().is_some_and(|h| h.3 <= now) {
+        s.0 = None;
+    }
+    s.1.retain(|_, v| now.saturating_duration_since(v.2) < PRESENCE_TTL);
+    s.0.is_some() || !s.1.is_empty()
+}
+
+fn evict_oldest<V>(m: &mut HashMap<String, V>, ts: impl Fn(&V) -> Instant) {
+    if let Some(k) = m
+        .iter()
+        .min_by_key(|(k, v)| (ts(v), *k))
+        .map(|(k, _)| k.clone())
+    {
+        m.remove(&k);
+    }
+}
+
+fn clean_reason(raw: Option<&str>) -> Option<String> {
+    let s: String = raw?
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect();
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+#[derive(Default)]
+pub(super) struct AgentLeaseStore {
+    agents: Mutex<HashMap<String, State>>,
+}
+
+impl AgentLeaseStore {
+    pub(super) fn view(&self, addr: &str, p: &AuthPrincipal) -> Value {
+        self.view_at(addr, p, Instant::now())
+    }
+
+    pub(super) fn view_at(&self, addr: &str, p: &AuthPrincipal, now: Instant) -> Value {
+        let (a, mut map) = (actor_of(p), lock(&self.agents));
+        if let Some(s) = map.get_mut(addr) {
+            if prune(s, now) {
+                return view_json(s.0.as_ref(), &s.1, p, &a);
+            }
+            map.remove(addr);
+        }
+        view_json(None, &HashMap::new(), p, &a)
+    }
+
+    pub(super) fn attach_to_agent_list(&self, agents: &mut Value, p: &AuthPrincipal) {
+        let (Some(items), mut map) = (agents.as_array_mut(), lock(&self.agents)) else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        let (now, a) = (Instant::now(), actor_of(p));
+        for item in items {
+            let Some(addr) = item.get("address").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(s) = map.get_mut(addr) else { continue };
+            if !prune(s, now) {
+                map.remove(addr);
+            } else if let Some(o) = item.as_object_mut() {
+                o.insert("control_lease".into(), view_json(s.0.as_ref(), &s.1, p, &a));
+            }
+        }
+    }
+
+    pub(super) fn guard(&self, addr: &str, p: &AuthPrincipal) -> LeaseResult {
+        self.apply(addr, p, LeaseAction::Acquire {})
+    }
+
+    pub(super) fn heartbeat(&self, addr: &str, p: &AuthPrincipal) {
+        let _ = self.apply(addr, p, LeaseAction::Heartbeat {});
+    }
+
+    pub(super) fn apply(&self, addr: &str, p: &AuthPrincipal, act: LeaseAction) -> LeaseResult {
+        self.apply_at(
+            addr,
+            p,
+            act,
+            (Instant::now(), current_epoch_ms().unwrap_or(0)),
+        )
+    }
+
+    pub(super) fn apply_at(
+        &self,
+        addr: &str,
+        p: &AuthPrincipal,
+        act: LeaseAction,
+        (now, wall): (Instant, i64),
+    ) -> LeaseResult {
+        if !matches!(act, LeaseAction::Heartbeat {}) && !p.can_mutate() {
+            return Err((403, json!({ "error": auth_token::READONLY_MUTATION_ERROR })));
+        }
+        let (a, mut map) = (actor_of(p), lock(&self.agents));
+        if !map.contains_key(addr) && map.len() >= MAX_TRACKED_AGENTS {
+            map.retain(|_, s| prune(s, now));
+            if map.len() >= MAX_TRACKED_AGENTS {
+                evict_oldest(&mut map, |s| s.2);
+            }
+        }
+        let s = map
+            .entry(addr.into())
+            .or_insert_with(|| State(None, HashMap::new(), now));
+        prune(s, now);
+        s.2 = now;
+        if !s.1.contains_key(&a.0) && s.1.len() >= MAX_VIEWERS_PER_AGENT {
+            evict_oldest(&mut s.1, |v| v.2);
+        }
+        s.1.insert(a.0.clone(), (a.clone(), wall, now));
+        let (exp, exp_ms) = (
+            now.checked_add(LEASE_TTL).unwrap_or(now),
+            wall.saturating_add(60_000),
+        );
+        if !matches!(
+            act,
+            LeaseAction::Heartbeat {} | LeaseAction::Takeover { .. }
+        ) && let Some(h) = s.0.as_ref().filter(|h| h.0.0 != a.0)
+        {
+            return Err((
+                409,
+                json!({
+                    "error": format!("control lease is held by {}; take over control before sending actions", h.0.1),
+                    "code": "lease_held", "holder": holder_json(h), "control_lease": view_json(s.0.as_ref(), &s.1, p, &a),
+                }),
+            ));
+        }
+        match act {
+            LeaseAction::Heartbeat {} => {}
+            LeaseAction::Release {} => s.0 = None,
+            LeaseAction::Acquire {} | LeaseAction::Renew {} => match s.0.as_mut() {
+                Some(h) => {
+                    h.0.1.clone_from(&a.1);
+                    (h.2, h.3) = (exp_ms, exp);
+                }
+                None => s.0 = Some(Holder(a.clone(), wall, exp_ms, exp, None)),
+            },
+            LeaseAction::Takeover { reason } => {
+                s.0 = Some(Holder(
+                    a.clone(),
+                    wall,
+                    exp_ms,
+                    exp,
+                    clean_reason(reason.as_deref()),
+                ));
+            }
+        }
+        Ok(view_json(s.0.as_ref(), &s.1, p, &a))
+    }
+}

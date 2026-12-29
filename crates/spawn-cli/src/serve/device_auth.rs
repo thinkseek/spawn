@@ -1304,6 +1304,7 @@ mod tests {
             local_open: false,
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             device_cache: Arc::new(DeviceAuthCache::new()),
+            agent_leases: Arc::new(crate::serve::agent_lease::AgentLeaseStore::default()),
             gateway_bridge: None,
             cookie_domain: domain.map(str::to_string),
             test_devices: devices,

@@ -3714,6 +3714,8 @@
         "crates/spawn-cli/src/nodes/power.rs",
         "crates/spawn-cli/src/nodes/rollout.rs",
         "crates/spawn-cli/src/serve.rs",
+        "crates/spawn-cli/src/serve/agent_lease.rs",
+        "crates/spawn-cli/src/serve/agent_lease_tests.rs",
         "crates/spawn-cli/src/serve/agent_queue.rs",
         "crates/spawn-cli/src/serve/agent_status.rs",
         "crates/spawn-cli/src/serve/answers.rs",

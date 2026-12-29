@@ -1841,3 +1841,31 @@ test("deriveActiveSwarm localizes role label prefixes in zh without dropping act
   assert.equal(zhWorker.fullId, "agent_worker_7");
   assert.equal(filterSwarmItems([zhWorker], "all", "all", "agent_worker_7").length, 1);
 });
+
+test("parseDiscoveredTerminal normalizes control_lease and StandaloneTerminalView supports takeover", async (t) => {
+  const base = { address: "n252/t3-lease", machine: "n252", name: "t3-lease", origin: { kind: "external" }, state: { state: "live" }, cwd: "/home/tiger", title: "lease", argv: ["t3"], labels: { "spawn.carrier": "t3_code" }, cols: 80, rows: 24, agent: "codex", agent_status: "idle", turn: 1, keep: true };
+  const held = { holder: { actor_id: "device:a", label: "Alice", acquired_at_ms: 1000, expires_at_ms: 61000 }, viewers: [{ actor_id: "device:a", label: "Alice", role: "operator", last_seen_ms: 1000 }, { actor_id: "device:b", label: "Bob", role: "operator", last_seen_ms: 1100 }], you: { actor_id: "device:b", label: "Bob", role: "operator", can_control: true, is_holder: false } };
+  const taken = { ...held, holder: { actor_id: "device:b", label: "Bob", acquired_at_ms: 2000, expires_at_ms: 62000 }, you: { ...held.you, is_holder: true } };
+  assert.equal(parseDiscoveredTerminal({ ...base, control_lease: held }, "item").control_lease?.holder?.label, "Alice");
+  assert.equal(parseDiscoveredTerminal({ ...base, control_lease: "bad" }, "item").control_lease, undefined);
+  const { installMiniDom, MiniElement, miniFire, miniSettle } = await import("./harness/miniDom.ts");
+  const win = installMiniDom();
+  Object.assign(MiniElement.prototype, { getBoundingClientRect: () => ({ width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600 }), scrollIntoView: () => {}, focus: () => {}, animate: () => ({}) });
+  Object.assign(win, { matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }) });
+  if (typeof globalThis.ResizeObserver === "undefined") Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: class { observe() {} disconnect() {} } });
+  const [{ createElement }, { createRoot }, { StandaloneTerminalView }, { setLocale }] = await Promise.all([import("react"), import("react-dom/client"), import("../src/components/agents/StandaloneTerminalView.tsx"), import("../src/i18n.ts")]);
+  setLocale("en");
+  const calls: string[] = []; let state = held;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/lease")) { const b = init?.body ? JSON.parse(String(init.body)) : {}; calls.push(String(b.action ?? "")); if (b.action === "takeover") state = taken; return Response.json(state); }
+    if (url.includes("/api/agents") && !url.includes("/snapshot")) return Response.json({ agents: [{ ...base, control_lease: state }], count: 1 });
+    return Response.json({ address: base.address, cols: 80, rows: 24, live_state: { state: "live" }, title: "lease", fidelity: { fidelity: "styled_vt", alt_screen: false, styled_lines: [] }, plain_lines: [], agent: "codex", agent_status: "idle", blocker_visible: false, choices: [], guard: "0".repeat(64), t3_json: JSON.stringify({ title: "lease", status: "idle", messages: [], pending_requests: [] }) });
+  });
+  const container = win.document.body.appendChild(win.document.createElement("div"));
+  const root = createRoot(container as never); t.after(() => root.unmount());
+  root.render(createElement(StandaloneTerminalView, { address: base.address, role: { kind: "owner" }, onBackToConsole: () => {} }));
+  await miniSettle(); assert.match(container.textContent, /Controlled by Alice.*2 watching/);
+  miniFire(container.find("takeover", (el) => el.getAttribute("data-lease-takeover") !== null), "click"); await miniSettle();
+  assert.ok(calls.includes("takeover")); assert.match(container.textContent, /In control/);
+});

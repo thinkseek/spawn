@@ -158,12 +158,32 @@ const parseTerminalBase = S.obj({
   keep: "b",
 });
 
+export interface AgentControlLease {
+  holder: { actor_id: string; label: string; acquired_at_ms: number; expires_at_ms: number; last_takeover_reason?: string } | null;
+  viewers: Array<{ actor_id: string; label: string; role: "operator" | "viewer"; last_seen_ms: number }>;
+  you: { actor_id: string; label: string; role: "operator" | "viewer"; can_control: boolean; is_holder: boolean };
+}
+
+export function parseControlLease(v: unknown): AgentControlLease | undefined {
+  if (!isRecord(v) || !isRecord(v.you)) return undefined;
+  const y = v.you;
+  if (typeof y.actor_id !== "string" || typeof y.label !== "string" || typeof y.can_control !== "boolean" || typeof y.is_holder !== "boolean") return undefined;
+  const role = (r: unknown): "operator" | "viewer" => (r === "operator" ? "operator" : "viewer");
+  const num = (n: unknown): number => (typeof n === "number" ? n : 0);
+  const h = isRecord(v.holder) && typeof v.holder.actor_id === "string" && typeof v.holder.label === "string"
+    ? { actor_id: v.holder.actor_id, label: v.holder.label, acquired_at_ms: num(v.holder.acquired_at_ms), expires_at_ms: num(v.holder.expires_at_ms), ...(typeof v.holder.last_takeover_reason === "string" && v.holder.last_takeover_reason ? { last_takeover_reason: v.holder.last_takeover_reason } : {}) }
+    : null;
+  const viewers = Array.isArray(v.viewers) ? v.viewers.flatMap((x) => (isRecord(x) && typeof x.actor_id === "string" && typeof x.label === "string" ? [{ actor_id: x.actor_id, label: x.label, role: role(x.role), last_seen_ms: num(x.last_seen_ms) }] : [])) : [];
+  return { holder: h, viewers, you: { actor_id: y.actor_id, label: y.label, role: role(y.role), can_control: y.can_control, is_holder: y.is_holder } };
+}
+
 type DiscoveredTerminalParsed = ReturnType<typeof parseTerminalBase> & {
   agent_phase?: AgentPhase | null;
   current_activity?: string | null;
   screen_preview?: string[] | null;
   session?: ReturnType<typeof parseSessionAttachment> | null;
   telemetry?: ReturnType<typeof parseTelemetrySummary> | null;
+  control_lease?: AgentControlLease;
 };
 
 function parseOptScreenPreview(v: unknown, label: string): string[] | null {
@@ -184,6 +204,7 @@ export function parseDiscoveredTerminal(v: unknown, label: string): DiscoveredTe
   const screenPreview = parseOptScreenPreview(r.o.screen_preview, `${label}.screen_preview`);
   const session = r.opt("session", parseSessionAttachment);
   const telemetry = r.opt("telemetry", parseTelemetrySummary);
+  const controlLease = parseControlLease(r.o.control_lease);
   return {
     ...parseTerminalBase(v, label),
     ...(agentPhase ? { agent_phase: agentPhase } : {}),
@@ -191,6 +212,7 @@ export function parseDiscoveredTerminal(v: unknown, label: string): DiscoveredTe
     ...(screenPreview ? { screen_preview: screenPreview } : {}),
     ...(session ? { session } : {}),
     ...(telemetry ? { telemetry } : {}),
+    ...(controlLease ? { control_lease: controlLease } : {}),
   };
 }
 
