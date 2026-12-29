@@ -92,7 +92,14 @@ export function RawArchiveView() {
           <ToneChip tone="idle">{t(`${totals?.sessions ?? 0} 条原始会话`, `${totals?.sessions ?? 0} raw sessions`)}</ToneChip>
           <span>{t(`${totals?.segments ?? 0} 分片`, `${totals?.segments ?? 0} segments`)}</span>
           <span className="text-faint-foreground">·</span>
-          <span>{formatBytes(totals?.plain_bytes ?? 0)}</span>
+          <span>
+            {totals && totals.ciphertext_bytes > 0 && totals.ciphertext_bytes < totals.plain_bytes
+              ? t(
+                  `${formatBytes(totals.ciphertext_bytes)} 密文 / ${formatBytes(totals.plain_bytes)} 原文`,
+                  `${formatBytes(totals.ciphertext_bytes)} stored / ${formatBytes(totals.plain_bytes)} raw`,
+                )
+              : formatBytes(totals?.plain_bytes ?? 0)}
+          </span>
         </div>
         <div className="relative min-w-[12rem] flex-1 max-w-xs">
           <Search size={13} aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-faint-foreground" />
@@ -183,7 +190,11 @@ export function RawArchiveView() {
                     {shortPath(s.logical_path)}
                   </div>
                   <div className="flex items-center gap-2 text-micro text-muted-foreground tnum">
-                    <span>{formatBytes(s.plain_bytes)}</span>
+                    <span>
+                      {s.ciphertext_bytes > 0 && s.ciphertext_bytes < s.plain_bytes
+                        ? `${formatBytes(s.ciphertext_bytes)} / ${formatBytes(s.plain_bytes)}`
+                        : formatBytes(s.plain_bytes)}
+                    </span>
                     <span>·</span>
                     <span>{t(`${s.segment_count} 分片`, `${s.segment_count} segs`)}</span>
                     {s.job_id && <span className="truncate font-mono text-faint-foreground">{s.job_id}</span>}

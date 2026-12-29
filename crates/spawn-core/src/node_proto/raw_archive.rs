@@ -24,6 +24,15 @@ pub const SRW1_MAGIC: [u8; 4] = *b"SRW1";
 /// `magic[4] || flags[1] || reserved[3] || recipient_key_id[8] || ephemeral_pub[32] || nonce_prefix[4]`.
 pub const SRW1_HEADER_LEN: usize = 52;
 
+/// Header flag indicating the decrypted payload is RFC 1952 `gzip`-compressed plaintext.
+pub const SRW1_FLAG_GZIP: u8 = 0x01;
+
+/// Bitmask of all `SRW1` header flags understood by this build.
+pub const SRW1_KNOWN_FLAGS: u8 = SRW1_FLAG_GZIP;
+
+/// Maximum allowed plaintext length after decompressing an `SRW1_FLAG_GZIP` container (`16 MiB`).
+pub const MAX_SRW1_DECOMPRESSED_BYTES: usize = MAX_RAW_SESSION_CIPHERTEXT_BYTES;
+
 /// Plaintext chunk size (64 KiB) used by `SRW1` chunked AES-256-GCM sealing.
 pub const SRW1_CHUNK_PLAIN_BYTES: usize = 64 * 1024;
 
@@ -296,7 +305,7 @@ pub fn inspect_srw1_header(header: &[u8]) -> Result<String, Error> {
     if header[0..4] != SRW1_MAGIC {
         return Err(Error::Body("srw1 bad magic"));
     }
-    if header[4] != 0 || header[5..8] != [0, 0, 0] {
+    if (header[4] & !SRW1_KNOWN_FLAGS) != 0 || header[5..8] != [0, 0, 0] {
         return Err(Error::Body("srw1 unsupported flags"));
     }
     let mut id = String::with_capacity(16);
@@ -349,6 +358,16 @@ mod tests {
         hdr[0..4].copy_from_slice(&SRW1_MAGIC);
         hdr[8..16].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
         assert_eq!(inspect_srw1_header(&hdr).unwrap(), "0123456789abcdef");
+        hdr[4] = SRW1_FLAG_GZIP;
+        assert_eq!(inspect_srw1_header(&hdr).unwrap(), "0123456789abcdef");
+        for bad in [0x02u8, 0xff] {
+            hdr[4] = bad;
+            assert!(inspect_srw1_header(&hdr).is_err());
+        }
+        hdr[4] = SRW1_FLAG_GZIP;
+        hdr[5] = 1;
+        assert!(inspect_srw1_header(&hdr).is_err());
+        hdr[5] = 0;
 
         let meta = RawSessionSegmentMeta {
             v: VERSION,

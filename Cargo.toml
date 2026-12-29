@@ -67,6 +67,8 @@ signal-hook = { version = "0.3", default-features = false }
 # deploy/systemd/*.socket), taken without unsafe code; only the binaries that
 # serve (`spawn-cli`, `spawn-node-gateway`) use it.
 listenfd = "1"
+# Pure-Rust gzip compression for `SRW1_FLAG_GZIP` raw session archives (`spawn-node-proto`).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.dev]
 incremental = false

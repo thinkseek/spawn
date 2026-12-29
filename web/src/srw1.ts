@@ -4,6 +4,9 @@ const A24 = 121665n;
 const BASEPOINT = new Uint8Array([9, ...new Array<number>(31).fill(0)]);
 const HEADER_LEN = 52;
 const MAGIC = [0x53, 0x52, 0x57, 0x31] as const;
+const FLAG_GZIP = 0x01;
+const KNOWN_FLAGS = FLAG_GZIP;
+const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 const ENC = new TextEncoder();
 
 export interface ArchiveKey {
@@ -78,11 +81,43 @@ export async function parseArchiveKey(input: string): Promise<ArchiveKey> {
   return { priv, pub, keyId: (await sha256Hex(pub)).slice(0, 16) };
 }
 
+async function gunzipBounded(data: Uint8Array, maxBytes: number): Promise<Uint8Array> {
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const writePromise = writer.write(asBuf(data)).then(() => writer.close());
+  writePromise.catch(() => {});
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel("SRW1 decompressed payload exceeds limit");
+        throw new Error("SRW1 解压后超出大小上限");
+      }
+      chunks.push(value);
+    }
+    await writePromise;
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { out.set(c, off); off += c.length; }
+  return out;
+}
+
 /** Decrypts one verified `SRW1` ciphertext blob locally via WebCrypto AES-256-GCM. */
 export async function openSrw1(key: ArchiveKey, blob: Uint8Array): Promise<Uint8Array> {
   if (blob.length < HEADER_LEN) throw new Error("SRW1 分片长度不足");
   if (!MAGIC.every((m, i) => blob[i] === m)) throw new Error("不是有效的 SRW1 密文格式");
-  if ((blob[4] | blob[5] | blob[6] | blob[7]) !== 0) throw new Error("不支持的 SRW1 标志位");
+  const flags = blob[4]!;
+  if ((flags & ~KNOWN_FLAGS) !== 0 || (blob[5]! | blob[6]! | blob[7]!) !== 0) {
+    throw new Error("不支持的 SRW1 标志位");
+  }
   const wantId = toHex(blob.subarray(8, 16));
   if (wantId !== key.keyId) throw new Error(`密钥指纹不匹配（需要 ${wantId}，当前 ${key.keyId}）`);
   const [ephPub, noncePrefix] = [blob.subarray(16, 48), blob.subarray(48, 52)];
@@ -120,7 +155,7 @@ export async function openSrw1(key: ArchiveKey, blob: Uint8Array): Promise<Uint8
   const out = new Uint8Array(total);
   let off = 0;
   for (const c of chunks) { out.set(c, off); off += c.length; }
-  return out;
+  return (flags & FLAG_GZIP) !== 0 ? await gunzipBounded(out, MAX_DECOMPRESSED_BYTES) : out;
 }
 
 /** Verifies each decrypted segment's SHA-256 and reassembles by byte offset. */

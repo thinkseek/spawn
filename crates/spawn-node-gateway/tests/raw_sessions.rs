@@ -195,6 +195,70 @@ fn post_segment(
     send_signed(addr, node, RAW_SESSION_SEGMENTS_PATH, seq, &line, &body)
 }
 
+fn assert_dedup_and_gzip_upload(
+    addr: SocketAddr,
+    node: &NodeSigner,
+    secret_key: &ArchiveSecretKey,
+    raw_dir: &std::path::Path,
+    orig: (&[u8], &RawSessionSegmentMeta, &RawSessionSegmentAnswer),
+) {
+    let (plain, good_meta, orig_ans) = orig;
+    let public_key = secret_key.public_key();
+    // 4b. Re-sealed identical plaintext (different ephemeral key -> different object_key)
+    //     must deduplicate to original storage_key and delete the redundant newly written blob.
+    let resealed = seal(&public_key, plain).unwrap();
+    assert_ne!(sha256_hex(&resealed), good_meta.ciphertext_sha256);
+    let resealed_meta = RawSessionSegmentMeta {
+        ciphertext_bytes: resealed.len() as u64,
+        ciphertext_sha256: sha256_hex(&resealed),
+        ..good_meta.clone()
+    };
+    let (st_re, re_body) = post_segment(addr, node, 5, &resealed_meta, &resealed);
+    assert_eq!(
+        st_re,
+        200,
+        "resealed dup: {}",
+        String::from_utf8_lossy(&re_body)
+    );
+    let re_ans: RawSessionSegmentAnswer = serde_json::from_slice(&re_body).unwrap();
+    assert!(re_ans.deduplicated);
+    assert_eq!(re_ans.segment_id, orig_ans.segment_id);
+    assert_eq!(re_ans.storage_key, orig_ans.storage_key);
+    assert_eq!(
+        count_files(raw_dir),
+        1,
+        "dedup hit with new object_key must delete redundant newly written blob"
+    );
+
+    // 4c. Gzip-compressed SRW1_FLAG_GZIP segment uploads, shrinks ciphertext, and decrypts verbatim.
+    let gz_plain =
+        b"{\"role\":\"assistant\",\"content\":\"repeat-for-gzip-e2e-verification-0123456789\"}\n"
+            .repeat(16);
+    let gz_sealed = seal(&public_key, &gz_plain).unwrap();
+    assert_eq!(gz_sealed[4], spawn_node_proto::raw_archive::SRW1_FLAG_GZIP);
+    assert!(gz_sealed.len() < gz_plain.len());
+    let gz_meta = RawSessionSegmentMeta {
+        session_key: "job:agent-1:native-gz".into(),
+        logical_path: "jobs/agent-1/1/native-gz.jsonl".into(),
+        plain_bytes: gz_plain.len() as u64,
+        plain_sha256: sha256_hex(&gz_plain),
+        ciphertext_bytes: gz_sealed.len() as u64,
+        ciphertext_sha256: sha256_hex(&gz_sealed),
+        ..good_meta.clone()
+    };
+    let (st_gz, gz_body) = post_segment(addr, node, 6, &gz_meta, &gz_sealed);
+    assert_eq!(
+        st_gz,
+        200,
+        "gzip upload: {}",
+        String::from_utf8_lossy(&gz_body)
+    );
+    let gz_ans: RawSessionSegmentAnswer = serde_json::from_slice(&gz_body).unwrap();
+    let gz_stored = std::fs::read(raw_dir.join(&gz_ans.storage_key)).unwrap();
+    assert_eq!(open(secret_key, &gz_stored).unwrap(), gz_plain);
+    assert_eq!(count_files(raw_dir), 2);
+}
+
 #[test]
 fn raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection() {
     let schema = TestSchema::new("raw_sessions_e2e");
@@ -268,6 +332,14 @@ fn raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection() {
     assert!(dup_ans.deduplicated);
     assert_eq!(dup_ans.segment_id, ans.segment_id);
 
+    assert_dedup_and_gzip_upload(
+        addr,
+        &node,
+        &secret_key,
+        &raw_dir,
+        (plain, &good_meta, &ans),
+    );
+
     // 5. Verify Owner query + stored ciphertext contains zero plaintext + decrypts byte-for-byte.
     let rows = owner
         .list_raw_session_segments(&RawSessionFilter {
@@ -277,8 +349,9 @@ fn raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection() {
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    let stored_bytes = std::fs::read(raw_dir.join(&rows[0].storage_key)).unwrap();
+    assert_eq!(rows.len(), 2);
+    let orig_row = rows.iter().find(|r| r.id == ans.segment_id).unwrap();
+    let stored_bytes = std::fs::read(raw_dir.join(&orig_row.storage_key)).unwrap();
     assert!(!stored_bytes.windows(6).any(|w| w == b"sk-ant"));
     assert_eq!(open(&secret_key, &stored_bytes).unwrap().as_slice(), plain);
 
@@ -292,7 +365,7 @@ fn raw_session_segment_srw1_e2e_and_fail_closed_plaintext_rejection() {
         ..good_meta
     };
     assert_eq!(
-        post_segment(addr, &node, 5, &foreign_meta, &foreign_ct).0,
+        post_segment(addr, &node, 7, &foreign_meta, &foreign_ct).0,
         400
     );
 
