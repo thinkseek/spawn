@@ -1196,9 +1196,12 @@ function DashboardShellBody(p: {
     active: boolean,
     ctx?: Partial<RouteContext>,
     badge?: number | null,
+    shortZh?: string,
+    shortEn?: string,
   ) => ({
     id,
     label: t(zh, en),
+    shortLabel: shortZh || shortEn ? t(shortZh ?? zh, shortEn ?? en) : undefined,
     href: ctx ? withRouteContext(hashFor(target), ctx) : hashFor(target),
     active,
     badge,
@@ -1268,12 +1271,12 @@ function DashboardShellBody(p: {
           ? {
               label: t("设置分区", "Settings sections"),
               tabs: [
-                makeTab("subscriptions", "订阅", "Subscriptions", { view: "settings", detail: "subscriptions" }, view === "settings" && route.detail !== "policies"),
-                makeTab("policies", "策略与访问", "Policies & Access", { view: "settings", detail: "policies" }, view === "settings" && route.detail === "policies"),
+                makeTab("subscriptions", "订阅", "Subscriptions", { view: "settings", detail: "subscriptions" }, view === "settings" && route.detail !== "policies", undefined, undefined, "订阅", "Subs"),
+                makeTab("policies", "策略与访问", "Policies & Access", { view: "settings", detail: "policies" }, view === "settings" && route.detail === "policies", undefined, undefined, "策略", "Policies"),
                 makeTab("cost", "费用", "Cost", { view: "cost", detail: null }, view === "cost"),
-                makeTab("hardware", "硬件", "Hardware", { view: "hardware", detail: null }, view === "hardware"),
-                makeTab("grading", "评估与路由", "Evaluator", { view: "grading", detail: null }, view === "grading"),
-                makeTab("scorecard", "系统评分卡", "Scorecard", { view: "scorecard", detail: null }, view === "scorecard"),
+                makeTab("hardware", "硬件", "Hardware", { view: "hardware", detail: null }, view === "hardware", undefined, undefined, "硬件", "Nodes"),
+                makeTab("grading", "评估与路由", "Evaluator", { view: "grading", detail: null }, view === "grading", undefined, undefined, "评估", "Eval"),
+                makeTab("scorecard", "系统评分卡", "Scorecard", { view: "scorecard", detail: null }, view === "scorecard", undefined, undefined, "评分卡", "Score"),
               ],
             }
           : null;

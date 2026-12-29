@@ -522,7 +522,7 @@ export function projectConfig(name, opts = {}) {
   const linuxUrl = clean(process.env.LINUX_EVAL_URL || "https://linux.chenllm.com");
   const spawnRoutes = ["fleet", "inbox", "agents", "missions", "graft", "hardware", "cost", "grading", "features", "scorecard", "sessions", "automation", "settings", "show"]
     .map((id) => ({ id, path: `/#/${id}`, dark: ["fleet", "agents", "grading", "missions"].includes(id) }));
-  const chenRoutes = [{ id: "home", path: "/" }, ...(opts.includeLinux ? [{ id: "linux", base: linuxUrl, path: "/" }] : [])];
+  const chenRoutes = [{ id: "home", path: "/", light: true }, ...(opts.includeLinux ? [{ id: "linux", base: linuxUrl, path: "/" }] : [])];
   return {
     spawn: { url: spawnUrl, initJs: originGuardedStorage(spawnUrl, [["spawn.locale", "zh"], ["spawn.serve.token", spawnTok]]), routes: spawnRoutes },
     pa: { url: clean(process.env.PA_EVAL_URL || "https://pa.chenllm.com"), initJs: "", routes: [{ id: "home", path: paTok ? `/#k=${encodeURIComponent(paTok)}` : "/", dark: true }] },

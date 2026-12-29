@@ -9,6 +9,7 @@ import { FOCUS_RING, cx, useLocale } from "./ui";
 export interface SubnavTab {
   id: string;
   label: string;
+  shortLabel?: string;
   href: string;
   active: boolean;
   badge?: number | null;
@@ -58,7 +59,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
       : undefined;
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-4 py-2 sm:px-5">
+    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-3 py-2 sm:px-5">
       <nav
         ref={navRef}
         aria-label={p.label}
@@ -66,24 +67,32 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
         data-fade-left={fade.left || undefined}
         data-fade-right={fade.right || undefined}
         style={fadeMask ? { WebkitMaskImage: fadeMask, maskImage: fadeMask } : undefined}
-        className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex min-w-0 flex-nowrap items-center gap-0.5 overflow-x-auto sm:gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {p.tabs.map((tab) => (
           <a
             key={tab.id}
             ref={tab.active ? activeRef : undefined}
             href={tab.href}
+            title={tab.label}
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
-              "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center",
+              "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2 text-caption font-medium transition-colors sm:px-2.5 pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center",
               tab.active
                 ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
             )}
           >
-            <span>{tab.label}</span>
+            {tab.shortLabel ? (
+              <>
+                <span className="sm:hidden">{tab.shortLabel}</span>
+                <span className="hidden sm:inline">{tab.label}</span>
+              </>
+            ) : (
+              <span>{tab.label}</span>
+            )}
             {tab.badge != null && tab.badge > 0 && (
               <span className="tnum inline-flex h-4 min-w-4 items-center justify-center rounded-chip bg-wait-tint px-1 text-micro font-semibold text-warning">
                 {tab.badge > 99 ? "99+" : tab.badge}
