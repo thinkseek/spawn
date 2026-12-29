@@ -188,7 +188,7 @@ function MissionsBody(
   );
   const deepMissionId = taskOwnerMissionId ?? target.missionId;
   useEffect(() => {
-    if (deepMissionId !== null) setPicked(deepMissionId);
+    setPicked(deepMissionId);
   }, [deepMissionId]);
   const focus = focusedMission(data.missions, picked);
   const guards = useMemo(() => {

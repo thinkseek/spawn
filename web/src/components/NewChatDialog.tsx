@@ -36,8 +36,10 @@ export function NewChatDialog(p: {
     () => missions.filter((e): e is Mission & { id: number } => e.id !== null),
     [missions],
   );
-  const [selectedMissionId, setSelectedMissionId] = useState<number | null>(
-    () => initialMissionId ?? selectable[0]?.id ?? null,
+  const [selectedMissionId, setSelectedMissionId] = useState<number | null>(() =>
+    initialMissionId !== null && selectable.some((e) => e.id === initialMissionId)
+      ? initialMissionId
+      : null,
   );
   const activeMission = useMemo(
     () => selectable.find((e) => e.id === selectedMissionId) ?? null,

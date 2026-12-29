@@ -90,7 +90,7 @@ import {
   type RouteContext,
 } from "./navigation";
 import { ProjectContextBar, WorkspaceSubnav } from "./components/WorkspaceChrome";
-import { fleetContext, focusedMission, missionOwnerOfTask } from "./ordering";
+import { fleetContext, projectsNewRequestMissionId } from "./ordering";
 import { agentNames } from "./home";
 import { useHomePoll } from "./homeResource";
 import { runSpeculativePreload } from "./chunkReloadGuard";
@@ -979,9 +979,11 @@ function DashboardShellBody(p: {
   );
 
   const openNewChat = useCallback(
-    (missionId: number | null = null) => {
+    (missionId?: number | null) => {
       if (readOnlyRef.current) return;
-      setNewChatMissionId(missionId ?? routeContext.missionId ?? activeProjectId);
+      setNewChatMissionId(
+        missionId === undefined ? (routeContext.missionId ?? activeProjectId) : missionId,
+      );
       setNewChatOpen(true);
     },
     [routeContext.missionId, activeProjectId, readOnlyRef],
@@ -1214,13 +1216,12 @@ function DashboardShellBody(p: {
         {t(zh, en)}
       </button>
     );
-  const focusedProjectId = useMemo(() => {
-    const list = missions.data?.missions;
-    if (!list) return routeContext.missionId ?? activeProjectId;
-    const explicit =
-      missionOwnerOfTask(list, routeContext.taskId) ?? routeContext.missionId ?? activeProjectId;
-    return focusedMission(list, explicit)?.id ?? null;
-  }, [missions.data, routeContext.missionId, routeContext.taskId, activeProjectId]);
+  const focusedProjectId = projectsNewRequestMissionId(
+    view,
+    missions.data?.missions,
+    routeContext,
+    activeProjectId,
+  );
   const primaryEntry = primaryEntryOf(view);
   const subnavConfig =
     primaryEntry === "home"

@@ -479,3 +479,17 @@ export function focusedMission(
   const open = missions.filter((m) => missionClass(m) !== "closed");
   return open.length === 1 ? open[0] : null;
 }
+
+export function projectsNewRequestMissionId(
+  view: string,
+  missions: readonly Mission[] | undefined,
+  routeContext: { missionId: number | null; taskId: number | null },
+  activeProjectId: number | null,
+): number | null {
+  const explicit =
+    view === "missions"
+      ? (missions ? missionOwnerOfTask(missions, routeContext.taskId) : null) ?? routeContext.missionId
+      : (routeContext.missionId ?? activeProjectId);
+  if (!missions) return explicit;
+  return focusedMission(missions, explicit)?.id ?? null;
+}

@@ -652,6 +652,33 @@ test("#738 Automation, Settings, NewChatDialog and ProjectContextBar honour read
   i18n.setLocale("en");
 });
 
+test("NewChatDialog preserves null initialMissionId instead of defaulting to first closed mission", () => {
+  const closed10 = { ...missionFixture(10, []), state: "closed" };
+  const open4 = { ...missionFixture(4, []), state: "open" };
+  const open5 = { ...missionFixture(5, []), state: "open" };
+  const list = [closed10, open4, open5];
+
+  const noneHtml = renderAt("zh", NewChatDialog, {
+    missions: list,
+    initialMissionId: null,
+    catalog: null,
+    role: { kind: "operator" },
+    onClose: noop,
+  });
+  hasAll(noneHtml, ['<option value="" selected="">未绑定项目（使用全局默认策略）</option>']);
+  lacksAll(noneHtml, ['<option value="10" selected="">']);
+
+  const pickedHtml = renderAt("zh", NewChatDialog, {
+    missions: list,
+    initialMissionId: 4,
+    catalog: null,
+    role: { kind: "operator" },
+    onClose: noop,
+  });
+  hasAll(pickedHtml, ['<option value="4" selected="">']);
+  i18n.setLocale("en");
+});
+
 test("SwarmOverview renders anonymized production dirty payloads across all 3 engines and states without leaks", () => {
   const mkNode = (
     name: string,

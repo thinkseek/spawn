@@ -14,7 +14,7 @@ import * as EP from "../src/episodes.ts";
 import * as PP from "../src/projectPolicy.ts";
 import * as SG from "../src/shiftGuard.ts";
 import * as TR from "../src/taskRemote.ts";
-import { focusedMission, missionOwnerOfTask } from "../src/ordering.ts";
+import { focusedMission, missionOwnerOfTask, projectsNewRequestMissionId } from "../src/ordering.ts";
 
 test("missions vocabulary and command/label builders", () => {
   assert.ok(M.TASK_STATES.length >= 8);
@@ -282,4 +282,25 @@ test("focusedMission and missionOwnerOfTask align auto-focus with new request ta
   assert.equal(missionOwnerOfTask([closed, open4, open5], 401), 4);
   assert.equal(missionOwnerOfTask([closed, open4, open5], 999), null);
   assert.equal(missionOwnerOfTask([closed, open4, open5], null), null);
+
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4], { missionId: null, taskId: null }, 10),
+    4,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4, open5], { missionId: null, taskId: null }, 10),
+    null,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4, open5], { missionId: 10, taskId: null }, 4),
+    10,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("missions", [closed, open4, open5], { missionId: null, taskId: 401 }, 10),
+    4,
+  );
+  assert.equal(
+    projectsNewRequestMissionId("features", [closed, open4, open5], { missionId: null, taskId: null }, 10),
+    10,
+  );
 });
