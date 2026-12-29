@@ -147,7 +147,11 @@ fn hot_query_index_plans_database_size_and_backfill_skip_priced() {
         &[],
     )
     .unwrap();
-    db.batch_execute("analyze").unwrap();
+    db.batch_execute(
+        "analyze spawn_events; analyze mission_task_stage_facts; \
+         analyze spawn_remote_jobs; analyze spawn_commands; analyze mission_tasks",
+    )
+    .unwrap();
 
     assert_hot_index_plans(&mut db, t, &node);
 
@@ -230,8 +234,11 @@ fn assert_hot_index_plans(db: &mut Client, t: i64, node: &str) {
 
 #[test]
 fn steady_state_claim_runtime_and_beat_do_not_block_on_contended_locks() {
-    let (store, schema) = store("hp_locks");
-    let mut db = admin(&schema);
+    // Dedicated database so database-scoped L2/L3 advisory locks never contend with sibling shards.
+    let test_db = spawn_postgres::testing::TestDatabase::new("hp_locks");
+    let store = test_db.store();
+    let url = test_db.url().to_string();
+    let mut db = Client::connect(&url, postgres::NoTls).unwrap();
     let m = store
         .mission_add("Locks", &json!(["/tmp/l.git"]), "human")
         .unwrap();
@@ -272,25 +279,19 @@ fn steady_state_claim_runtime_and_beat_do_not_block_on_contended_locks() {
         json!(true)
     );
 
-    assert_non_blocking_under_locks(&schema, node, sid, beat_with_lease);
+    assert_non_blocking_under_locks(&url, node, sid, beat_with_lease);
 }
 
-fn assert_non_blocking_under_locks(
-    schema: &str,
-    node: String,
-    sid: String,
-    beat_with_lease: Value,
-) {
+fn assert_non_blocking_under_locks(url: &str, node: String, sid: String, beat_with_lease: Value) {
     // 1. Steady-state spawn_claim_core succeeds while another tx holds SHARED topology lock 1399957405.
-    let url = common::schema_url(schema);
-    let mut holder_topo = admin(schema);
+    let mut holder_topo = Client::connect(url, postgres::NoTls).unwrap();
     let mut tx_topo = holder_topo.transaction().unwrap();
     tx_topo
         .batch_execute(
             "select pg_advisory_xact_lock_shared(1399957405, hashtext(current_schema()))",
         )
         .unwrap();
-    let claim_url = url.clone();
+    let claim_url = url.to_string();
     let claim_cnt = run_with_timeout(
         move || {
             let mut c = Client::connect(&claim_url, postgres::NoTls).unwrap();
@@ -307,12 +308,12 @@ fn assert_non_blocking_under_locks(
     tx_topo.rollback().unwrap();
 
     // 2. Non-delegate spawn_node_gw_runtime and steady-state spawn_node_gw_beat succeed while session_control L3 is held.
-    let mut holder_l3 = admin(schema);
+    let mut holder_l3 = Client::connect(url, postgres::NoTls).unwrap();
     let mut tx_l3 = holder_l3.transaction().unwrap();
     tx_l3
         .batch_execute("select pg_advisory_xact_lock(1399957401, hashtext('session_control'))")
         .unwrap();
-    let (runtime_url, runtime_node) = (url.clone(), node.clone());
+    let (runtime_url, runtime_node) = (url.to_string(), node.clone());
     let rt_ok = run_with_timeout(
         move || {
             let mut c = Client::connect(&runtime_url, postgres::NoTls).unwrap();
@@ -336,7 +337,7 @@ fn assert_non_blocking_under_locks(
     );
     assert!(rt_ok);
 
-    let (beat_url, beat_node) = (url, node);
+    let (beat_url, beat_node) = (url.to_string(), node);
     let beat_ok = run_with_timeout(
         move || {
             let mut c = Client::connect(&beat_url, postgres::NoTls).unwrap();
