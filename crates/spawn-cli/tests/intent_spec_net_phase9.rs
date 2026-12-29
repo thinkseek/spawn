@@ -2,7 +2,7 @@
 //! integrate-owner-and-loop-bounds, automations-outbound-cas-and-spend-cap, and
 //! cli-push-ssrf-and-archive-safety.
 //!
-//! Verifies all 31 workspace `.intent` specifications through the real
+//! Verifies all 34 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -18,7 +18,7 @@ use spawn_core::coord::{
     parse_intent_dsl, verify_intent_chain,
 };
 
-const ALL_SPECS: [&str; 31] = [
+const ALL_SPECS: [&str; 34] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -50,6 +50,9 @@ const ALL_SPECS: [&str; 31] = [
     "spec/intent/serve-upgrade-ipc-and-raw-session-lock.intent",
     "spec/intent/intent-signed-reviewer-and-env-hygiene.intent",
     "spec/intent/automations-cancel-spend-and-sending-lease.intent",
+    "spec/intent/postgres-pgpass-lock-order-and-retry.intent",
+    "spec/intent/ansi-dcs-bidi-protected-and-codegraph-caps.intent",
+    "spec/intent/deploy-heredoc-git-config-and-push-hardening.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -305,7 +308,7 @@ fn phase9_all_28_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 31);
+    assert_eq!(ALL_SPECS.len(), 34);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

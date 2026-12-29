@@ -1,0 +1,30 @@
+# Spec 33: Braced cfg(test) item skipping, ANSI control-string and bidi sanitization, protected-list separators, and codegraph source caps
+# Anchors PR #1218 (Audit 115): brace-aware skip_rust_item for braced cfg(test) modules,
+# DCS/SOS/PM/APC/C1-ST and malformed-SGR stripping in screen/tui plus Unicode bidi and
+# zero-width display-format control removal, bare CR and Unicode line-separator splitting
+# with malformed-rule rejection in protected lists, and MAX_SOURCE_BYTES enforcement.
+
+node ansi-dcs-bidi-protected-and-codegraph-caps
+  must_hold: coord/env_hygiene.rs skip_rust_item decrements brace depth before checking zero so a braced cfg(test) mod cannot swallow following production code, a later production test env reference is still reported, and test-only modules stay clean
+  must_hold: screen.rs scan_ansi and strip_ansi consume and drop DCS SOS PM APC ESC P X ^ _ and C1 90 98 9e 9f control strings, OSC terminators BEL C1 ST and ST, standalone C1 ST 9c, and malformed CSI/SGR; consume_csi accepts only final m without intermediates and is_valid_sgr_params restricts parameter bytes to 0x30..0x3f
+  must_hold: tui.rs is_display_format_control filters Unicode bidi overrides isolates and zero-width display-format controls from clean_plain_line clean_preview_line titles previews and styled lines, while canonicalize_styled_line keeps only valid SGR parameters
+  must_hold: coord/protected.rs splits rules on newline bare CR U+2028 U+2029 and U+0085, validate_rule rejects empty paths or components dot and dot-dot components leading slash control characters and surrounding whitespace, and bare ! remains tolerated
+  must_hold: spawn-codegraph enforces MAX_SOURCE_BYTES 2 MiB in go::parse before lexing and in build before parser dispatch, dropping oversized sources and emitting DiagnosticCode::Skipped diagnostics
+  must_not: Let braced cfg(test) module braces hide production test env tokens or falsely flag test-only modules
+  must_not: Emit C1 control bytes control-string payloads OSC or DCS data or malformed SGR from scan_ansi strip_ansi canonicalize_styled_line titles or previews, or preserve Unicode bidi overrides and zero-width display-format controls
+  must_not: Split protected rules only on newline or accept malformed rules with empty paths or components dot or dot-dot components leading slash control characters or surrounding whitespace
+  must_not: Dispatch oversized sources to any codegraph language parser in build or go::parse, or omit the Skipped diagnostics
+  positive p_env_hygiene_braced oracle=test:braced_cfg_test_module_does_not_hide_following_production_env_ref: Unit test pins braced cfg(test) module not hiding a following production env reference
+  positive p_env_hygiene_clean oracle=test:cfg_test_module_containing_only_test_refs_stays_clean: Unit test pins test-only cfg(test) modules staying clean
+  positive p_ansi_controls oracle=test:ansi_control_strings_c1_and_malformed_sgr_contract: Unit test pins DCS SOS PM APC and C1-ST stripping with malformed SGR rejection
+  positive p_tui_bidi oracle=test:display_format_controls_are_stripped_from_title_and_preview: Unit test pins bidi and zero-width control stripping from title preview and styled line
+  positive p_tui_sgr oracle=test:canonicalize_styled_line_drops_malformed_sgr_controls: Unit test pins malformed SGR removal from canonicalized styled lines
+  positive p_protected_separators oracle=test:bare_cr_and_unicode_line_separators_split_rules: Unit test pins bare CR U+2028 U+2029 and U+0085 protected-list splitting
+  positive p_protected_malformed oracle=test:malformed_rules_are_rejected_instead_of_failing_open: Unit test pins malformed protected-rule rejection and bare ! tolerance
+  positive p_codegraph_caps oracle=test:oversized_sources_are_skipped_before_language_parsers: Unit test pins go::parse and build skipping oversized sources with Skipped diagnostics
+  positive p_source_contract oracle=test:ansi_protected_and_codegraph_caps_source_contract: Source and behavior contract pins cfg(test) brace depth ANSI C1 bidi protected separators and codegraph caps
+  positive p_behavioral_oracle oracle=test:phase11_intent_spec_net_contract_oracle: Source and behavior contracts keep cfg(test) skipping ANSI bidi sanitization protected separators and codegraph source caps
+  counterexample c_env_hygiene_brace_hide oracle=test:ansi_protected_and_codegraph_caps_refusal_contract: Braced cfg(test) modules hiding production env tokens or falsely flagging test-only modules must never pass
+  counterexample c_ansi_control_leak oracle=test:ansi_protected_and_codegraph_caps_refusal_contract: C1 control-string payloads malformed SGR or bidi and zero-width controls leaking from sanitizers must never pass
+  counterexample c_protected_fail_open oracle=test:ansi_protected_and_codegraph_caps_refusal_contract: Protected lists splitting only on newline or accepting malformed rules must never pass
+  counterexample c_codegraph_oversize_dispatch oracle=test:ansi_protected_and_codegraph_caps_refusal_contract: Oversized codegraph sources dispatched to language parsers without Skipped diagnostics must never pass

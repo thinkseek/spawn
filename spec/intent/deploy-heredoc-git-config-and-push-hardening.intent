@@ -1,0 +1,27 @@
+# Spec 34: Shell heredoc tokenizer, gitconfig normalization, boundary glob, sandbox fetch, raw archive, and push curl hardening
+# Anchors PR #1212 (Audit 102): ANSI-C locale and backtick-aware shell tokenization with
+# pipeline-correct heredoc detection and fail-closed unterminated heredocs, quoted gitconfig
+# value normalization rejecting includes and bad escapes, empty-segment boundary glob
+# rejection, relative TMPDIR and custom CARGO_HOME sandbox fetch masking, symlink-safe raw
+# archive paths with bounded ciphertext and curl config, and -q redirect-pinned push curl args.
+
+node deploy-heredoc-git-config-and-push-hardening
+  must_hold: scripts/check-code-health.py normalizes ANSI-C locale and backtick shell quotes, computes heredoc offsets across pipeline segments, recognizes shell reserved words timeout nice and long sudo options, treats source and dot with /dev/fd or process substitution as shell, scans unterminated heredocs fail-closed as code, and joins continuations only on uncommented backslashes
+  must_hold: deploy/docker/run-inherit.sh keeps leading comment lines out of continuations and normalize_git_value rejects unknown escapes and unbalanced quotes while gitconfig_is_safe rejects include and includeIf sections and keys secret keys and shell helper values
+  must_hold: Boundary glob matching in feature_coverage.rs and check-docs.py rejects empty path segments in exclusion patterns and trims trailing slashes for directory rules, while sandbox_fetch resolves relative TMPDIR fetch homes to absolute paths, masks custom CARGO_HOME outside HOME, and bounds ancestor traversal
+  must_hold: Raw archive verify_no_symlink_ancestors guards ensure_parent local reads storage paths and S3 env files, safe_local_storage_path rejects traversal, check_ciphertext_len bounds segment ciphertext before fetch, S3Reader::get_object streams bounded SigV4 curl config, and push curl_args starts with -q and pins --proto-redir =https and --max-redirs 0
+  must_not: Treat ANSI-C locale or backtick-quoted heredocs or unterminated heredocs as non-shell, miscompute pipeline offsets, ignore timeout nice or long options, or let comment continuations hide shell heredocs
+  must_not: Join gitconfig continuations across comments, accept unknown escapes or unbalanced quotes, or allow include includeIf secret or shell-helper directives in the host gitconfig
+  must_not: Accept empty segments or over-broad exclusion patterns, leave relative TMPDIR or host custom CARGO_HOME accessible in fetch sandboxes, or loop forever on ancestor traversal
+  must_not: Follow symlinked ancestors for raw archive paths, fetch or serve oversized ciphertext, let curl read global config or follow redirects in push transport, or accept malformed boundary patterns
+  positive p_heredoc_tokenizer oracle=test:deploy_heredoc_gitconfig_boundary_contract: Source contract pins shell quote normalization heredoc pipeline offsets wrappers fail-closed scan and continuation comments
+  positive p_gitconfig_normalize oracle=test:deploy_heredoc_gitconfig_boundary_contract: Source contract pins continuation comments normalize_git_value and include secret helper rejection
+  positive p_boundary_glob oracle=test:boundary_patterns_reject_empty_segments: Unit test pins empty-segment boundary exclusion rejection in feature_coverage
+  positive p_boundary_source oracle=test:deploy_heredoc_gitconfig_boundary_contract: Source contract pins check-docs empty-segment rejection trailing slash trim and sandbox fetch masking
+  positive p_raw_archive_bounds oracle=test:raw_archive_and_push_curl_hardening_contract: Source contract pins symlink ancestor checks ciphertext cap bounded S3 curl config and push curl flags
+  positive p_unit_raw_archive oracle=test:audit102_guards: Unit test pins raw archive symlink ancestor and ciphertext length refusal
+  positive p_unit_push_curl oracle=test:curl_isolated: Unit test pins -q and redirect-pinned push curl args
+  positive p_behavioral_oracle oracle=test:phase11_intent_spec_net_contract_oracle: Source and behavior contracts keep heredoc tokenizer gitconfig normalization boundary glob sandbox fetch raw archive and push hardening
+  counterexample c_heredoc_or_gitconfig_bypass oracle=test:deploy_heredoc_gitconfig_and_push_refusal_contract: Quoted or unterminated heredoc bypasses pipeline offset drift wrapper misses and include or bad-escape gitconfigs must never pass
+  counterexample c_boundary_or_sandbox_bypass oracle=test:deploy_heredoc_gitconfig_and_push_refusal_contract: Empty-segment boundary patterns relative TMPDIR unmasked custom CARGO_HOME and unbounded ancestor loops must never pass
+  counterexample c_raw_archive_or_push_curl_bypass oracle=test:deploy_heredoc_gitconfig_and_push_refusal_contract: Symlinked raw archive ancestors oversized ciphertext permissive curl args or malformed boundary patterns must never pass
