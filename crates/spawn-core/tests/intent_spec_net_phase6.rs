@@ -2,7 +2,7 @@
 //! bridge-cursor-and-scoped-memory, host-cas-merkle-depth-and-gc-isolation,
 //! and cli-mission-push-and-scratch-fencing.
 //!
-//! Verifies all 58 workspace `.intent` specifications through the real
+//! Verifies all 61 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 58] = [
+const ALL_SPECS: [(&str, &str); 61] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -293,6 +293,20 @@ const ALL_SPECS: [(&str, &str); 58] = [
         "spec/intent/model-relay-pool-single-pass-json-and-circuit-breaker.intent",
         include_str!(
             "../../../spec/intent/model-relay-pool-single-pass-json-and-circuit-breaker.intent"
+        ),
+    ),
+    (
+        "spec/intent/serve-attach-tokenless-owner-uid-guard.intent",
+        include_str!("../../../spec/intent/serve-attach-tokenless-owner-uid-guard.intent"),
+    ),
+    (
+        "spec/intent/serve-answers-canonical-query-key-and-slot-cap.intent",
+        include_str!("../../../spec/intent/serve-answers-canonical-query-key-and-slot-cap.intent"),
+    ),
+    (
+        "spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent",
+        include_str!(
+            "../../../spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent"
         ),
     ),
 ];
@@ -653,7 +667,7 @@ fn phase6_all_19_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 58);
+    assert_eq!(ALL_SPECS.len(), 61);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

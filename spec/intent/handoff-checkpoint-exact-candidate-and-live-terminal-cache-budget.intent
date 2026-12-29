@@ -1,0 +1,24 @@
+# Spec 61: Handoff exact checkpoint candidate row and live terminal cache byte budget
+# Anchors PR #1264 (Audit 184 P2-12/P2-13) and PR #1248 (Audit 165):
+# remote_agent handoff selects the verified checkpoint row by full seven-field
+# CheckpointCandidate equality, while serve LIVE_MANAGED_TERMINALS enforces a
+# KEPT_BYTES_MAX byte budget and entry cap, invalidates on terminal mutations
+# and guardian failures, and propagates bridge loader errors without caching.
+
+node handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget
+  must_hold: remote_agent handoff row_to_candidate maps all seven CheckpointCandidate fields turn_seq lease_epoch snapshot_digest tree_digest context_bundle_digest transcript_tail_digest and recorded_at_ms and select_checkpoint_from_cas finds the selected row by full row_to_candidate equality
+  must_hold: serve discovered_terminals_bytes bounds LIVE_MANAGED_TERMINALS under input_cache KEPT_BYTES_MAX summing struct size strings options labels origin argv and screen_preview with saturation and rejecting more than 4096 entries or totals above the cap by returning cap plus one
+  must_hold: serve invalidates LIVE_MANAGED_TERMINALS around guardian ensure even on error and after terminal queue and restart mutations and live_managed_terminals_for_fleet propagates bridge listing errors instead of caching an empty result
+  must_not: Select a handoff checkpoint row by matching only snapshot_digest and turn_seq so duplicate candidates can return a different row than the verified CheckpointCandidate
+  must_not: Size LIVE_MANAGED_TERMINALS entries by vector length count only accept over 4096 entries or bytes above KEPT_BYTES_MAX or count an oversized screen_preview as one unit
+  must_not: Swallow terminal cache loader errors as an empty list skip invalidation on failed guardian ensure or terminal mutations or cache a failed bridge load
+  positive p_handoff_source oracle=test:handoff_checkpoint_exact_candidate_source_contract: Source contract pins seven-field row_to_candidate equality selection and exact field mappings
+  positive p_handoff_behavior oracle=test:handoff_checkpoint_exact_candidate_behavior_oracle: Behavior oracle runs real select_checkpoint_from_cas with duplicate turn and snapshot rows and selects the exact verified row
+  positive p_handoff_unit oracle=test:select_checkpoint_from_cas_picks_exact_verified_row_among_duplicate_turn_and_snapshot: Unit test pins fallback selection of the exact verified duplicate row fields
+  positive p_cache_source oracle=test:live_terminal_cache_byte_budget_source_contract: Source contract pins discovered_terminals_bytes byte accounting entry cap KEPT_BYTES_MAX TtlCache sizing invalidation call sites and error propagation
+  positive p_cache_unit oracle=test:discovered_terminals_bytes_bounds_entries_and_byte_budget: Unit test pins byte budget oversized preview rejection and 4096 entry bound
+  positive p_cache_invalidation_unit oracle=test:guardian_ensure_error_still_invalidates_live_managed_terminals_cache: Unit test pins invalidation after guardian ensure error
+  positive p_cache_loader_unit oracle=test:live_managed_terminals_propagates_bridge_errors_without_caching: Unit test pins bridge error propagation without caching failure
+  positive p_behavioral_oracle oracle=test:phase20_intent_spec_net_contract_oracle: Phase-20 contract oracle keeps attach owner-UID answers canonical key slot cap handoff exact candidate and terminal cache invariants
+  counterexample c_handoff_dup_bypass oracle=test:handoff_checkpoint_exact_candidate_refusal_contract: Snapshot-only or turn-only duplicate matching that returns a damaged or wrong row must never pass
+  counterexample c_cache_budget_bypass oracle=test:live_terminal_cache_byte_budget_refusal_contract: Count-only cache sizing unbounded entries swallowed loader errors or skipped invalidation must never pass

@@ -1,0 +1,20 @@
+# Spec 59: Tokenless loopback interactive attach-ticket owner-UID guard
+# Anchors PR #1264 (Audit 184 P1-1): with no SPAWN_SERVE_TOKEN configured,
+# LocalOwner interactive attach-ticket minting requires owners_client to prove
+# the request peer is a loopback socket owned by the server process UID before
+# any ensure_interactive_target or open_attach side effect.
+
+node serve-attach-tokenless-owner-uid-guard
+  must_hold: serve attach mint_ticket_body rejects read-only principals and for LocalOwner with shared token none requires owners_client on the request peer before ensure_interactive_target or open_attach runs with a 403 forbidden response
+  must_hold: serve owners_client reads /proc/net/tcp and /proc/net/tcp6 maps the plain loopback peer socket local address and server port through peer_uid to its socket UID and admits local_exemption only when enabled the peer is loopback owner_uid is present and peer_uid equals owner_uid
+  must_hold: attach ticket matrix and auth guard regression tests pin unknown-port tokenless interactive 403 viewer read-only 403 observe_only 409 operator 200 and reject disabled or mismatched local_exemption UIDs and missing peer_uid ports
+  must_not: Mint an interactive attach ticket for LocalOwner without SPAWN_SERVE_TOKEN when the peer is absent non-loopback from another UID or unverified or allow viewer credentials to open interactive mode
+  must_not: Exempt a loopback peer without comparing its socket UID to the server owner UID or treat missing proc tables or missing owner UID as an owner exemption
+  must_not: Open attach slots or interactive targets before the tokenless owner-UID guard rejects or drop the unknown-port mismatch and read-only regression assertions
+  positive p_attach_guard_source oracle=test:serve_attach_owner_uid_source_contract: Source contract pins the local owner tokenless guard ordering proc socket UID lookup local exemption predicates and 403 error text
+  positive p_guard_behavior oracle=test:serve_attach_owner_uid_behavior_oracle: Behavior contract verifies guard position ordering and ticket test refusal cases
+  positive p_ticket_matrix oracle=test:ticket_authorization_matrix_viewer_403_observe_only_409_operator_200: Attach ticket authorization matrix pins unknown-port owner-UID refusal viewer read-only 403 observe-only 409 and operator 200
+  positive p_uid_matrix oracle=test:auth_proc_open_networks_and_token_guards_matrix: Serve auth matrix pins proc socket peer UID lookup owner UID presence and loopback local_exemption UID equality
+  positive p_behavioral_oracle oracle=test:phase20_intent_spec_net_contract_oracle: Phase-20 contract oracle keeps attach owner-UID answers canonical key slot cap handoff exact candidate and terminal cache invariants
+  counterexample c_tokenless_bypass oracle=test:serve_attach_owner_uid_refusal_contract: Tokenless loopback interactive guard bypass or reordered side effects must never pass
+  counterexample c_uid_exemption_bypass oracle=test:serve_attach_owner_uid_refusal_contract: Loopback-only exemption without owner UID equality or dropped refusal tests must never pass

@@ -1,0 +1,20 @@
+# Spec 60: Serve answers canonical query keys and hard MAX_SLOTS cache cap
+# Anchors PR #1264 (Audit 184 P2-10): answers cache keys are derived from the
+# route's allowed query parameters with token and unknown keys dropped and the
+# retained key=value pairs sorted, and the slot map enforces a hard MAX_SLOTS
+# 256 cap by evicting idle unpinned slots independent of SHARE_FOR.
+
+node serve-answers-canonical-query-key-and-slot-cap
+  must_hold: answers allowed_query_params scopes query parameters per route and key keeps only key=value pairs whose key is allowed drops token and unknown keys and sorts retained pairs so equivalent queries share one cache key
+  must_hold: answers pin_slot sweeps once slots reach SWEEP_PAST enforces a hard MAX_SLOTS 256 cap independent of SHARE_FOR by evicting idle unpinned slots oldest validated time first and returns an uncached slot when still at the cap
+  must_hold: answers unit and regression tests pin canonical keys across routes ignored noise token stripping the 256 slot bound under 400 keys and sharing stamping coalescing and helper behavior
+  must_not: Build cache keys from raw query text preserve token noise parameter order or separatorless fragments or merge routes with different allowed query sets
+  must_not: Let the answers slot map grow beyond MAX_SLOTS or evict pinned in-flight or actively loading slots when enforcing the cap
+  must_not: Regress canonical key filtering sorting or the hard slot cap test or cache keys that include token
+  positive p_answers_source oracle=test:serve_answers_canonical_key_source_contract: Source contract pins allowed_query_params key filtering and sorting MAX_SLOTS 256 and pin_slot eviction conditions
+  positive p_answers_behavior oracle=test:serve_answers_canonical_key_behavior_oracle: Behavior oracle runs real answers key canonicalization and 400-key slot cap against the production module
+  positive p_answers_unit oracle=test:answers_cache_canonicalizes_keys_and_enforces_hard_slot_cap: Unit test pins canonical keys per route ignored noise stripping and the 256 slot cap under 400 keys
+  positive p_answers_helpers_unit oracle=test:answers_cache_sharing_stamps_coalescing_and_helpers: Unit test pins sharing stamps coalescing and canonical key helper expectations
+  positive p_behavioral_oracle oracle=test:phase20_intent_spec_net_contract_oracle: Phase-20 contract oracle keeps attach owner-UID answers canonical key slot cap handoff exact candidate and terminal cache invariants
+  counterexample c_raw_key_bypass oracle=test:serve_answers_canonical_key_refusal_contract: Raw query cache keys token retention or unsorted or unfiltered parameters must never pass
+  counterexample c_slot_cap_bypass oracle=test:serve_answers_canonical_key_refusal_contract: Unbounded slot maps or eviction of pinned in-flight slots must never pass

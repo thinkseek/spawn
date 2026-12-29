@@ -5748,7 +5748,11 @@
         "crates/spawn-cli/tests/intent_spec_net_phase19.rs",
         "spec/intent/web-prototype-key-guard-and-own-dictionary-invariants.intent",
         "spec/intent/feature-observe-bounded-parallel-probes-and-order-preservation.intent",
-        "spec/intent/model-relay-pool-single-pass-json-and-circuit-breaker.intent"
+        "spec/intent/model-relay-pool-single-pass-json-and-circuit-breaker.intent",
+        "crates/spawn-cli/tests/intent_spec_net_phase20.rs",
+        "spec/intent/serve-attach-tokenless-owner-uid-guard.intent",
+        "spec/intent/serve-answers-canonical-query-key-and-slot-cap.intent",
+        "spec/intent/handoff-checkpoint-exact-candidate-and-live-terminal-cache-budget.intent"
       ],
       "relations": [
         {
