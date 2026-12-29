@@ -3247,14 +3247,222 @@ pub(crate) fn server_major(version: &str) -> u32 {
         .unwrap_or(0)
 }
 
+enum RestoreLine<'a> {
+    Keep(&'a str),
+    Replace(String),
+    Drop,
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn eat_keyword_ci(bytes: &[u8], i: usize, kw: &[u8]) -> Option<usize> {
+    let i = skip_ws(bytes, i);
+    let end = i.checked_add(kw.len())?;
+    if !bytes.get(i..end)?.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    Some(end)
+}
+
+fn eat_ident(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut i = skip_ws(bytes, i);
+    if bytes.get(i) == Some(&b'"') {
+        i += 1;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                } else {
+                    return Some(i + 1);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return None;
+    }
+    let start = i;
+    while bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii())
+    {
+        i += 1;
+    }
+    (i > start).then_some(i)
+}
+
+fn eat_table_name(bytes: &[u8], i: usize) -> Option<usize> {
+    let mut end = eat_ident(bytes, i)?;
+    let mut next = skip_ws(bytes, end);
+    while bytes.get(next) == Some(&b'.') {
+        end = eat_ident(bytes, next + 1)?;
+        next = skip_ws(bytes, end);
+    }
+    Some(end)
+}
+
+fn split_options(opts: &str) -> Option<Vec<&str>> {
+    let bytes = opts.as_bytes();
+    let mut parts = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    let mut quote: Option<u8> = None;
+    while let Some(&b) = bytes.get(i) {
+        match quote {
+            Some(q) if b == q => {
+                if bytes.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            None if matches!(b, b'\'' | b'"') => quote = Some(b),
+            None if b == b',' => {
+                parts.push(&opts[start..i]);
+                start = i + 1;
+            }
+            Some(_) | None => {}
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    parts.push(&opts[start..]);
+    Some(parts)
+}
+
+fn is_copy_from_stdin(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_suffix(';') else {
+        return false;
+    };
+    let rest = rest.trim_end().as_bytes();
+    eat_keyword_ci(rest, 0, b"COPY").is_some()
+        && rest.len() > 10
+        && rest[rest.len() - 10..].eq_ignore_ascii_case(b"FROM stdin")
+        && rest[rest.len() - 11].is_ascii_whitespace()
+}
+
+fn strip_pg_attver_line(line: &str) -> RestoreLine<'_> {
+    if !contains_ascii_ci(line, b"pg_attver") {
+        return RestoreLine::Keep(line);
+    }
+    let trimmed = line.trim_end();
+    let bytes = trimmed.as_bytes();
+    let Some(after_alter_kw) = eat_keyword_ci(bytes, 0, b"ALTER") else {
+        return RestoreLine::Keep(line);
+    };
+    let Some(after_table_kw) = eat_keyword_ci(bytes, after_alter_kw, b"TABLE") else {
+        return RestoreLine::Keep(line);
+    };
+    let after_only = eat_keyword_ci(bytes, after_table_kw, b"ONLY").unwrap_or(after_table_kw);
+    let Some(after_table) = eat_table_name(bytes, after_only) else {
+        return RestoreLine::Keep(line);
+    };
+    let Some(after_alter) = eat_keyword_ci(bytes, after_table, b"ALTER") else {
+        return RestoreLine::Keep(line);
+    };
+    let Some(after_col_kw) = eat_keyword_ci(bytes, after_alter, b"COLUMN") else {
+        return RestoreLine::Keep(line);
+    };
+    let Some(after_col) = eat_ident(bytes, after_col_kw) else {
+        return RestoreLine::Keep(line);
+    };
+    let Some(after_set) = eat_keyword_ci(bytes, after_col, b"SET") else {
+        return RestoreLine::Keep(line);
+    };
+    let open = skip_ws(bytes, after_set);
+    if bytes.get(open) != Some(&b'(') {
+        return RestoreLine::Keep(line);
+    }
+    let Some(rest) = trimmed.strip_suffix(';') else {
+        return RestoreLine::Keep(line);
+    };
+    let Some(close) = rest.trim_end().len().checked_sub(1) else {
+        return RestoreLine::Keep(line);
+    };
+    if bytes.get(close) != Some(&b')') || close <= open {
+        return RestoreLine::Keep(line);
+    }
+    let Some(opts) = split_options(&trimmed[open + 1..close]) else {
+        return RestoreLine::Keep(line);
+    };
+    let mut kept = Vec::with_capacity(opts.len());
+    let mut stripped = false;
+    for opt in opts {
+        let opt = opt.trim();
+        let is_pg_attver = opt.split_once('=').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("pg_attver") && !v.trim().is_empty()
+        });
+        if is_pg_attver {
+            stripped = true;
+        } else if !opt.is_empty() {
+            kept.push(opt);
+        }
+    }
+    if !stripped {
+        return RestoreLine::Keep(line);
+    }
+    if kept.is_empty() {
+        RestoreLine::Drop
+    } else {
+        RestoreLine::Replace(format!(
+            "{}{}{}",
+            &trimmed[..=open],
+            kept.join(", "),
+            &trimmed[close..]
+        ))
+    }
+}
+
 pub(crate) fn without_transaction_timeout(sql: &str, major: u32) -> String {
-    if major >= 17 {
+    if major >= 18 {
         return sql.to_string();
     }
+    let drop_transaction_timeout = major < 17;
+    let mut in_copy = false;
     let mut kept = String::with_capacity(sql.len());
     for line in sql.lines() {
-        if line.trim() != "SET transaction_timeout = 0;" {
+        if in_copy {
+            if line == "\\." {
+                in_copy = false;
+            }
             let _ = writeln!(kept, "{line}");
+            continue;
+        }
+        if is_copy_from_stdin(line) {
+            in_copy = true;
+            let _ = writeln!(kept, "{line}");
+            continue;
+        }
+        if drop_transaction_timeout && line.trim() == "SET transaction_timeout = 0;" {
+            continue;
+        }
+        match strip_pg_attver_line(line) {
+            RestoreLine::Keep(original) => {
+                let _ = writeln!(kept, "{original}");
+            }
+            RestoreLine::Replace(rewritten) => {
+                let _ = writeln!(kept, "{rewritten}");
+            }
+            RestoreLine::Drop => {}
         }
     }
     kept
@@ -3287,9 +3495,9 @@ fn restore_into(
         .arg(dump);
     run_ok(cmd, "pg_restore", "pg_restore")?;
     let major = server_major(&version);
-    // PG >= 17 understands `SET transaction_timeout`, so feed the dump straight to psql instead
-    // of loading it twice through in-memory Strings for a rewrite that changes nothing.
-    let filtered = if major >= 17 {
+    // PG >= 18 understands both `SET transaction_timeout` and `pg_attver`, so feed the dump
+    // straight to psql instead of loading it twice through in-memory Strings for a no-op rewrite.
+    let filtered = if major >= 18 {
         None
     } else {
         let sql = fs::read_to_string(&script).map_err(|e| format!("{}: {e}", script.display()))?;
@@ -3577,6 +3785,101 @@ mod tests {
         let filt = Path::new("/tmp/restore.filtered.sql");
         assert_eq!(restore_script_path(raw, None), raw);
         assert_eq!(restore_script_path(raw, Some(filt)), filt);
+    }
+
+    #[test]
+    fn restore_filter_strips_pg_attver_for_older_servers() {
+        let failing =
+            "ALTER TABLE ONLY public.spawn_agent_queue ALTER COLUMN id SET (pg_attver=1547231960);";
+        let mixed_first =
+            "ALTER TABLE ONLY public.t ALTER COLUMN a SET (pg_attver=1547231960, n_distinct=10);";
+        let mixed_last =
+            "ALTER TABLE ONLY public.t ALTER COLUMN b SET (n_distinct=-0.5, pg_attver=1547231960);";
+        let mixed_middle = "ALTER TABLE ONLY public.t ALTER COLUMN c SET (n_distinct=-0.5, pg_attver = 1547231960, n_distinct_inherited=1);";
+        let other_only = "ALTER TABLE ONLY public.t ALTER COLUMN d SET (n_distinct=4);";
+        let lookalike = "ALTER TABLE ONLY public.t ALTER COLUMN e SET (pg_attver_note=1);";
+        let copy_row = "COPY public.notes (body) FROM stdin;\nALTER TABLE ONLY public.spawn_agent_queue ALTER COLUMN id SET (pg_attver=1547231960);\n\\.";
+        let sql = [
+            "SET statement_timeout = 0;",
+            "SET transaction_timeout = 0;",
+            failing,
+            mixed_first,
+            mixed_last,
+            mixed_middle,
+            other_only,
+            lookalike,
+            copy_row,
+            "",
+        ]
+        .join("\n");
+
+        let pg16_failing = without_transaction_timeout(failing, 16);
+        assert_eq!(pg16_failing, "", "single pg_attver line must be dropped");
+
+        let pg16 = without_transaction_timeout(&sql, 16);
+        let (pg16_ddl, pg16_copy) = pg16
+            .split_once("COPY public.notes (body) FROM stdin;")
+            .expect("COPY header kept");
+        assert!(!pg16_ddl.contains("transaction_timeout"), "{pg16_ddl}");
+        assert!(
+            pg16_ddl.contains("SET statement_timeout = 0;"),
+            "{pg16_ddl}"
+        );
+        assert!(
+            !pg16_ddl.contains("ALTER COLUMN id SET"),
+            "single pg_attver statement must be dropped: {pg16_ddl}"
+        );
+        assert!(
+            pg16_ddl.contains("ALTER TABLE ONLY public.t ALTER COLUMN a SET (n_distinct=10);"),
+            "{pg16_ddl}"
+        );
+        assert!(
+            pg16_ddl.contains("ALTER TABLE ONLY public.t ALTER COLUMN b SET (n_distinct=-0.5);"),
+            "{pg16_ddl}"
+        );
+        assert!(
+            pg16_ddl.contains(
+                "ALTER TABLE ONLY public.t ALTER COLUMN c SET (n_distinct=-0.5, n_distinct_inherited=1);"
+            ),
+            "{pg16_ddl}"
+        );
+        assert!(pg16_ddl.contains(other_only), "{pg16_ddl}");
+        assert!(pg16_ddl.contains(lookalike), "{pg16_ddl}");
+        assert!(
+            !pg16_ddl.contains("pg_attver="),
+            "filtered PG16 DDL must drop all pg_attver options: {pg16_ddl}"
+        );
+        assert!(
+            !pg16_ddl.contains("pg_attver ="),
+            "filtered PG16 DDL must drop spaced pg_attver options: {pg16_ddl}"
+        );
+        assert_eq!(
+            format!("COPY public.notes (body) FROM stdin;{pg16_copy}"),
+            format!("{copy_row}\n")
+        );
+
+        let pg17 = without_transaction_timeout(&sql, 17);
+        let (pg17_ddl, pg17_copy) = pg17
+            .split_once("COPY public.notes (body) FROM stdin;")
+            .expect("COPY header kept");
+        assert!(
+            pg17_ddl.contains("SET transaction_timeout = 0;"),
+            "{pg17_ddl}"
+        );
+        assert!(!pg17_ddl.contains("ALTER COLUMN id SET"), "{pg17_ddl}");
+        assert!(
+            pg17_ddl.contains("ALTER TABLE ONLY public.t ALTER COLUMN a SET (n_distinct=10);"),
+            "{pg17_ddl}"
+        );
+        assert!(!pg17_ddl.contains("pg_attver="), "{pg17_ddl}");
+        assert!(!pg17_ddl.contains("pg_attver ="), "{pg17_ddl}");
+        assert_eq!(
+            format!("COPY public.notes (body) FROM stdin;{pg17_copy}"),
+            format!("{copy_row}\n")
+        );
+
+        assert_eq!(without_transaction_timeout(&sql, 18), sql);
+        assert_eq!(without_transaction_timeout(&sql, 19), sql);
     }
 
     #[test]
