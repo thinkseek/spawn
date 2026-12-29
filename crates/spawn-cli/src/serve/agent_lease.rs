@@ -204,11 +204,6 @@ impl AgentLeaseStore {
         self.view_at_wall(addr, p, Instant::now(), current_epoch_ms().unwrap_or(0))
     }
 
-    #[cfg(test)]
-    pub(super) fn view_at(&self, addr: &str, p: &AuthPrincipal, now: Instant) -> Value {
-        self.view_at_wall(addr, p, now, current_epoch_ms().unwrap_or(0))
-    }
-
     pub(super) fn view_at_wall(
         &self,
         addr: &str,
@@ -370,5 +365,12 @@ impl AgentLeaseStore {
             }
         }
         Ok(view_json(s.0.as_ref(), &s.1, &s.3, p, &a))
+    }
+}
+
+#[cfg(test)]
+impl AgentLeaseStore {
+    pub(super) fn view_at(&self, addr: &str, p: &AuthPrincipal, now: Instant) -> Value {
+        self.view_at_wall(addr, p, now, current_epoch_ms().unwrap_or(0))
     }
 }
