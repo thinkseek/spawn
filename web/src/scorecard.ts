@@ -384,7 +384,7 @@ const PART_ZH: Record<string, string> = {
 };
 
 export const partLabel = (key: string, locale: Locale = "en"): string =>
-  locale === "zh" ? (PART_ZH[key] ?? key.replace(/_/g, " ")) : key.replace(/_/g, " ");
+  locale === "zh" ? (Object.hasOwn(PART_ZH, key) ? PART_ZH[key] : key.replace(/_/g, " ")) : key.replace(/_/g, " ");
 const countParts = (map: Record<string, number>, locale: Locale = "en"): Part[] =>
   Object.entries(map).map(([k, count]) => ({
     label: partLabel(k, locale),

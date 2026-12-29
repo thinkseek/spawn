@@ -15,7 +15,8 @@ const PRINCIPAL_LABEL_ZH: Record<string, string> = {
 };
 
 export function principalWords(principal: string, locale: "zh" | "en" = "en"): string {
-  return (locale === "zh" ? PRINCIPAL_LABEL_ZH : PRINCIPAL_LABEL)[principal] ?? principal;
+  const table = locale === "zh" ? PRINCIPAL_LABEL_ZH : PRINCIPAL_LABEL;
+  return Object.hasOwn(table, principal) ? table[principal] : principal;
 }
 
 const DIGEST_HEADER = /^Spawn dispatcher: \d+ updates? for you\b/;
@@ -45,7 +46,7 @@ export const KEY_LABEL: Record<string, string> = {
 };
 
 export function commandSummary(action: string, text: string | null): string | null {
-  return action === "key" ? (text ? (KEY_LABEL[text] ?? text) : null) : commandGist(text);
+  return action === "key" ? (text ? (Object.hasOwn(KEY_LABEL, text) ? KEY_LABEL[text] : text) : null) : commandGist(text);
 }
 
 export function commandHead(principal: string, action: string, to?: string | null): string {

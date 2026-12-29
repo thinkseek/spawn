@@ -37,7 +37,7 @@ export function judgeName(judge: string, locale: Lang = "en"): string {
 }
 
 const stateWord = (state: string, locale: Lang = "en"): string =>
-  locale === "zh" ? (STATE_ZH[state.toUpperCase()] ?? state.toLowerCase()) : state.toLowerCase();
+  locale === "zh" ? (Object.hasOwn(STATE_ZH, state.toUpperCase()) ? STATE_ZH[state.toUpperCase()] : state.toLowerCase()) : state.toLowerCase();
 
 export const judgementSpeaks = (j: JudgementLike): boolean =>
   (j.rules_state !== null && j.rules_state !== j.state) || j.attention === true;
@@ -48,7 +48,7 @@ export function judgementLine(
   locale: Lang = "en",
 ): string {
   const head = `${judgeName(j.judge, locale)}: ${stateWord(j.state, locale)}`;
-  const reason = j.reason ? (SHORT_REASON[j.reason] ?? reasonWords(j.reason)) : null;
+  const reason = j.reason ? (Object.hasOwn(SHORT_REASON, j.reason) ? SHORT_REASON[j.reason] : reasonWords(j.reason)) : null;
   return reason ? `${head} · ${reason.charAt(0).toLowerCase()}${reason.slice(1)}` : head;
 }
 

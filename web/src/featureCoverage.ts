@@ -309,14 +309,14 @@ export function accountingIdentitiesHold(report: ScanReport): boolean {
   }
   const wildSet = new Set(report.unassociated_files.map((i) => i.path));
   return report.excluded_files.every(
-    (ex) => !wildSet.has(ex.path) && !(ex.path in report.bidirectional_index.file_to_features),
+    (ex) => !wildSet.has(ex.path) && !Object.hasOwn(report.bidirectional_index.file_to_features, ex.path),
   );
 }
 
 export const fileAssociatedFeatures = (r: ScanReport, path: string): string[] =>
-  r.bidirectional_index.file_to_features[path] ?? [];
+  Object.hasOwn(r.bidirectional_index.file_to_features, path) ? r.bidirectional_index.file_to_features[path] : [];
 export const featureAssociatedFiles = (r: ScanReport, featureId: string): string[] =>
-  r.bidirectional_index.feature_to_files[featureId] ?? [];
+  Object.hasOwn(r.bidirectional_index.feature_to_files, featureId) ? r.bidirectional_index.feature_to_files[featureId] : [];
 
 export const coverageUrl = (path: string, mission: number | null): string =>
   mission === null ? path : `${path}?mission=${encodeURIComponent(String(mission))}`;
@@ -474,7 +474,7 @@ function normalizeTruthCounts(value: unknown, findings: readonly TruthFinding[])
   const cc = (code: string) =>
     typeof r[code] === "number" && Number.isFinite(r[code])
       ? (r[code] as number)
-      : code in by_code
+      : Object.hasOwn(by_code, code)
         ? by_code[code]
         : findings.filter((i) => i.code === code).length;
   return {

@@ -411,7 +411,7 @@ const REASON_TEXT: Record<string, string> = {
 };
 
 export const allowedStates = (ambiguity: string | null): FleetState[] | null =>
-  ambiguity ? (ALLOWED_BY_AMBIGUITY[ambiguity] ?? null) : null;
+  ambiguity && Object.hasOwn(ALLOWED_BY_AMBIGUITY, ambiguity) ? ALLOWED_BY_AMBIGUITY[ambiguity] : null;
 
 const humanize = (code: string): string => {
   const words = code.replace(/[_-]+/g, " ").trim().toLowerCase();
@@ -420,12 +420,12 @@ const humanize = (code: string): string => {
 
 export function ambiguityText(ambiguity: string | null): string | null {
   if (!ambiguity) return null;
-  const known = AMBIGUITY_COPY[ambiguity]?.[0];
+  const known = Object.hasOwn(AMBIGUITY_COPY, ambiguity) ? AMBIGUITY_COPY[ambiguity][0] : undefined;
   return known ? known.charAt(0).toUpperCase() + known.slice(1) : humanize(ambiguity);
 }
 
 export const ambiguityQuestion = (ambiguity: string | null): string | null =>
-  ambiguity ? (AMBIGUITY_COPY[ambiguity]?.[1] ?? null) : null;
+  ambiguity && Object.hasOwn(AMBIGUITY_COPY, ambiguity) ? AMBIGUITY_COPY[ambiguity][1] : null;
 
 export const onOwnJob = (agent: FleetAgent): boolean =>
   agent.live && agent.judgement?.reason === "WAITING_FOR_BACKGROUND_JOB";
@@ -446,7 +446,7 @@ export function jobsText(jobs: BackgroundJob[]): string | null {
 }
 
 export const reasonText = (reason: string | null): string | null =>
-  reason ? (REASON_TEXT[reason] ?? humanize(reason)) : null;
+  reason ? (Object.hasOwn(REASON_TEXT, reason) ? REASON_TEXT[reason] : humanize(reason)) : null;
 
 export const ROLE_LABEL: Record<Role, string> = {
   supervisor: "Supervisor",
@@ -463,7 +463,7 @@ const FLEET_STATE_ZH: Record<string, string> = {
 };
 export const stateLabelUpper = (state: FleetState, locale: "zh" | "en" = "en"): string =>
   locale === "zh"
-    ? (FLEET_STATE_ZH[state] ?? state)
+    ? (Object.hasOwn(FLEET_STATE_ZH, state) ? FLEET_STATE_ZH[state] : state)
     : state.charAt(0) + state.slice(1).toLowerCase();
 
 export const percent = (value: number | null | undefined): string =>

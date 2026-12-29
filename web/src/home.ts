@@ -146,7 +146,7 @@ export function localizeEscalationLabel(label: string, locale: Locale = "en"): s
     .split(" · ")
     .map((part) => {
       const trimmed = part.trim();
-      const hit = LABEL_SEGMENT_ZH[trimmed.toLowerCase()];
+      const hit = Object.hasOwn(LABEL_SEGMENT_ZH, trimmed.toLowerCase()) ? LABEL_SEGMENT_ZH[trimmed.toLowerCase()] : undefined;
       if (hit) return hit;
       if (/^resident\s+/i.test(trimmed)) return `常驻 ${trimmed.replace(/^resident\s+/i, "")}`;
       if (/^last:\s*/i.test(trimmed)) return `最近：${trimmed.replace(/^last:\s*/i, "")}`;
@@ -157,7 +157,7 @@ export function localizeEscalationLabel(label: string, locale: Locale = "en"): s
 
 export const escalationTitle = (why: string, locale: Locale): string =>
   locale === "zh"
-    ? (ESCALATION_WHY_ZH[why.trim().toLowerCase()] ?? why)
+    ? (Object.hasOwn(ESCALATION_WHY_ZH, why.trim().toLowerCase()) ? ESCALATION_WHY_ZH[why.trim().toLowerCase()] : why)
     : why.charAt(0).toUpperCase() + why.slice(1);
 
 export function haltWords(
@@ -239,7 +239,7 @@ export function alertTitle(
 ): string {
   const evidence = (alert.evidence ?? null) as { read_since_typed?: unknown } | null;
   const unread = alert.kind === "message_not_taken" && evidence?.read_since_typed === 0;
-  const pair = unread ? UNREAD_TITLE : ALERT_TITLES[alert.kind];
+  const pair = unread ? UNREAD_TITLE : (Object.hasOwn(ALERT_TITLES, alert.kind) ? ALERT_TITLES[alert.kind] : undefined);
   const title = pair ? pair[locale === "zh" ? 1 : 0] : alert.kind.replaceAll("_", " ");
   return `${title} · ${named ?? alert.subject}`;
 }

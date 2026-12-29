@@ -14,6 +14,11 @@ export const emptyStateCounts = (): Record<FeatureState, number> => ({
   live: 0,
 });
 
+function ownList<T>(map: Record<string, T[]>, key: string): T[] {
+  if (!Object.hasOwn(map, key)) Object.defineProperty(map, key, { value: [], enumerable: true, configurable: true, writable: true });
+  return map[key];
+}
+
 export function firstLine(text: string): string {
   const line = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
   return line.length > 96 ? `${line.slice(0, 95)}…` : line;
@@ -24,13 +29,13 @@ export function buildFileIndex(features: Feature[]): FileIndex {
   for (const f of [...features].sort((a, b) => a.id.localeCompare(b.id))) {
     for (const file of new Set(f.files)) {
       if (!file) continue;
-      (fileToFeatures[file] ??= []).push(f);
+      ownList(fileToFeatures, file).push(f);
     }
   }
   const allFiles = Object.keys(fileToFeatures).sort((a, b) => a.localeCompare(b));
   const sharedFiles: Record<string, Feature[]> = {};
   for (const file of allFiles)
-    if (fileToFeatures[file].length > 1) sharedFiles[file] = fileToFeatures[file];
+    if (fileToFeatures[file].length > 1) Object.defineProperty(sharedFiles, file, { value: fileToFeatures[file], enumerable: true, configurable: true, writable: true });
   return { fileToFeatures, sharedFiles, allFiles };
 }
 
@@ -39,7 +44,7 @@ export function getSharedCoOwners(
   filePath: string,
   excludeFeatureId: string,
 ): Feature[] {
-  const owners = index.fileToFeatures[filePath];
+  const owners = Object.hasOwn(index.fileToFeatures, filePath) ? index.fileToFeatures[filePath] : undefined;
   return !owners || owners.length <= 1 ? [] : owners.filter((o) => o.id !== excludeFeatureId);
 }
 
@@ -53,8 +58,8 @@ export function buildRelationIndex(features: Feature[]): RelationIndex {
   >;
   let total = 0;
   for (const f of features) {
-    outgoing[f.id] = [];
-    incoming[f.id] ??= [];
+    Object.defineProperty(outgoing, f.id, { value: [], enumerable: true, configurable: true, writable: true });
+    ownList(incoming, f.id);
   }
   for (const f of features) {
     for (const r of f.relations) {
@@ -64,13 +69,13 @@ export function buildRelationIndex(features: Feature[]): RelationIndex {
         label: r.label,
         targetFeature: byId.get(r.target) ?? null,
       });
-      (incoming[r.target] ??= []).push({
+      ownList(incoming, r.target).push({
         kind: r.kind,
         source: f.id,
         label: r.label,
         sourceFeature: f,
       });
-      countsByKind[r.kind] += 1;
+      if (Object.hasOwn(countsByKind, r.kind)) countsByKind[r.kind] += 1;
       total += 1;
     }
   }

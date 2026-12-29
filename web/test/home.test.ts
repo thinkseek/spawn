@@ -32,6 +32,7 @@ import {
   taskLabelText,
 } from "../src/home.ts";
 import { coreLinesView, spanWords, trendView, unitWords } from "../src/coreLines.ts";
+import { navLabel, trKey } from "../src/i18n.ts";
 import { lastParagraph, needsHuman, normalizeAttention } from "../src/attention.ts";
 import { normalizeGraftMonitor } from "../src/graftMonitor.ts";
 
@@ -79,6 +80,8 @@ test("home age/conflict/id/line formatters", () => {
   for (const key of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
     assert.equal(taskLabelText(key, "en"), key);
     assert.equal(taskLabelText(key, "zh"), key);
+    assert.equal(localizeEscalationLabel(key, "zh"), key); assert.equal(escalationTitle(key, "zh"), key); assert.equal(navLabel(key, "en"), key);
+    assert.equal(alertTitle({ kind: key, subject: "s" }, null, "en"), `${key.replaceAll("_", " ")} · s`); assert.equal(trKey("en", { a: ["甲", "A"] } as Record<string, readonly [string, string]>, key), key);
   }
 });
 
