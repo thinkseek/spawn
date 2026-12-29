@@ -71,8 +71,11 @@ test("loadEvalCookies scopes cookies strictly to spawn and matching hosts", () =
     assert.deepEqual(filtered.map((x) => [x.name, x.domain]), [["ok", "spawn.chenllm.com"]]);
 
     const bad = path.join(dir, "bad.json");
-    fs.writeFileSync(bad, "{\"value\":\"leaked_secret_999\"");
-    assert.throws(() => loadEvalCookies("spawn", "https://spawn.chenllm.com", bad), (e: Error) => !e.message.includes("leaked_secret_999"));
+    fs.writeFileSync(bad, "[leaked_secret_999]");
+    assert.throws(() => loadEvalCookies("spawn", "https://spawn.chenllm.com", bad), {
+      name: "Error",
+      message: "invalid JSON in SPAWN_EVAL_COOKIE_FILE",
+    });
     assert.throws(() => loadEvalCookies("spawn", "https://spawn.chenllm.com", path.join(dir, "missing")));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
