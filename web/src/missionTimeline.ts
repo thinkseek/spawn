@@ -210,7 +210,7 @@ export function taskBar(
         break;
       }
       default:
-        if (record.stage in TERMINAL) {
+        if (Object.hasOwn(TERMINAL, record.stage)) {
           outcome = TERMINAL[record.stage];
           end = at;
         }
@@ -267,7 +267,7 @@ function legacyBar(
         : "open";
   const end = outcome === "open" ? null : Math.max(task.updated_at_ms ?? start, start);
   const phase: Phase =
-    LEGACY_PHASE[task.state ?? ""] ??
+    (Object.hasOwn(LEGACY_PHASE, task.state ?? "") ? LEGACY_PHASE[task.state ?? ""] : undefined) ??
     (task.state === "reported"
       ? mission.gate !== null && mission.accept === "gate"
         ? "gate"
@@ -562,4 +562,4 @@ const VERDICT_COLORS: Record<string, string> = {
   host_fault: "var(--info)",
 };
 export const verdictColor = (verdict: string): string =>
-  VERDICT_COLORS[verdict] ?? "var(--muted-foreground)";
+  verdict && Object.hasOwn(VERDICT_COLORS, verdict) ? VERDICT_COLORS[verdict] : "var(--muted-foreground)";

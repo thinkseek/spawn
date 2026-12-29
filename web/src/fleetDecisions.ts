@@ -67,7 +67,7 @@ const WINDOW_WORDS: Record<string, string> = {
   "30d": "30 d",
   "90d": "90 d",
 };
-export const windowWords = (window: string): string => WINDOW_WORDS[window] ?? window;
+export const windowWords = (window: string): string => (Object.hasOwn(WINDOW_WORDS, window) ? WINDOW_WORDS[window] : window);
 
 function buildDecisionWindow(params: {
   judgementWindow: string;
@@ -124,7 +124,7 @@ export function decisionsFromApi(answer: unknown): DecisionWindow {
   const judged = record(raw.judgements);
   const byKind: Record<string, number> = {};
   for (const [kind, n] of Object.entries(record(record(raw.interventions).by_kind))) {
-    byKind[kind] = num(n);
+    Object.defineProperty(byKind, kind, { value: num(n), enumerable: true, configurable: true, writable: true });
   }
   const missions = Array.isArray(raw.missions) ? raw.missions : [];
   return {

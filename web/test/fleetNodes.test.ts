@@ -1,6 +1,7 @@
 // Fleet, nodes, ordering, hardware, link-health, and host-pressure contracts.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import "./harness/tsxLoader.ts";
 import * as O from "../src/ordering.ts";
 import * as N from "../src/nodes.ts";
 import * as H from "../src/hardware.ts";
@@ -116,4 +117,13 @@ test("host pressure parsing, mutes and top offenders", () => {
   assert.equal(HP.readMutes(store).length, 1);
   assert.deepEqual(HP.topOffenders({ name: "node-a", kind: "worker", os: "linux" }, "memory", []), []);
   assert.equal(HP.HOST_PRESSURE_MUTES_KEY, "spawn.hostPressure.mutes.v1");
+});
+
+test("fleet, commands and agent page ignore Object.prototype keys", async () => {
+  const [FL, AP, CMD] = await Promise.all([import("../src/fleet.ts"), import("../src/agentPage.ts"), import("../src/commands.ts")]);
+  for (const key of ["constructor", "toString", "__proto__", "valueOf"]) {
+    assert.equal(FL.allowedStates(key), null); assert.equal(FL.ambiguityQuestion(key), null); assert.equal(typeof FL.reasonText(key), "string"); assert.equal(FL.stateLabelUpper(key as never, "zh"), key);
+    assert.equal(CMD.principalWords(key, "zh"), key); assert.equal(CMD.commandSummary("key", key), key); assert.equal(FD.windowWords(key), key);
+    assert.equal(AP.judgementLine({ judge: "rules", state: "working", reason: key, rules_state: null, attention: false }, (r) => r, "en"), `Rules: working · ${key}`); assert.equal(AP.judgementLine({ judge: "rules", state: key, reason: null, rules_state: null, attention: false }, (r) => r, "zh"), `规则: ${key.toLowerCase()}`);
+  }
 });

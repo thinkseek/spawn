@@ -46,7 +46,7 @@ const VERDICT_LABELS: Record<string, [string, string]> = {
 };
 
 export const verdictLabel = (verdict: string, locale: Locale): string => {
-  const pair = VERDICT_LABELS[verdict];
+  const pair = Object.hasOwn(VERDICT_LABELS, verdict) ? VERDICT_LABELS[verdict] : undefined;
   return pair ? tr(locale, pair[0], pair[1]) : verdict;
 };
 
@@ -67,7 +67,7 @@ const TASK_STATE_LABELS: Record<string, [string, string]> = {
 };
 
 export const taskStateLabel = (state: string, locale: Locale): string => {
-  const pair = TASK_STATE_LABELS[state];
+  const pair = Object.hasOwn(TASK_STATE_LABELS, state) ? TASK_STATE_LABELS[state] : undefined;
   return pair ? tr(locale, pair[0], pair[1]) : state;
 };
 

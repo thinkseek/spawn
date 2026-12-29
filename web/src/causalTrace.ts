@@ -84,7 +84,7 @@ const VERDICT_TONE: Record<string, CausalTone> = {
 };
 
 export function verdictTone(verdict: string | null | undefined): CausalTone {
-  return verdict ? (VERDICT_TONE[verdict.trim().toLowerCase()] ?? "muted") : "muted";
+  return verdict && Object.hasOwn(VERDICT_TONE, verdict.trim().toLowerCase()) ? VERDICT_TONE[verdict.trim().toLowerCase()] : "muted";
 }
 
 export function shortSha(value: string | null | undefined, len = 7): string | null {

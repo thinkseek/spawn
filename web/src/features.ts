@@ -992,7 +992,7 @@ export function sourceLabel(source: FeatureSource): string {
     pr: `PR ${hash}${bare}`,
     request: "Owner request",
   };
-  return map[source.kind] ?? `${source.kind} ${bare}`;
+  return Object.hasOwn(map, source.kind) ? map[source.kind] : `${source.kind} ${bare}`;
 }
 
 export const isExternal = (source: FeatureSource): boolean => !source.native && source.url !== null;

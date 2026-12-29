@@ -195,11 +195,11 @@ function directNeighbors(
   const outEdge: DependencyEdgeKind = up ? "depends_on" : "blocks";
   const incKind = up ? "blocks" : "depends_on";
   const incEdge: DependencyEdgeKind = up ? "blocked_by" : "required_by";
-  for (const r of relIdx.outgoing[featureId] ?? []) {
+  for (const r of (Object.hasOwn(relIdx.outgoing, featureId) ? relIdx.outgoing[featureId] : [])) {
     if (r.kind === outKind && byId.has(r.target))
       edges.push({ nextId: r.target, edgeKind: outEdge, viaFeatureId: featureId, label: r.label });
   }
-  for (const r of relIdx.incoming[featureId] ?? []) {
+  for (const r of (Object.hasOwn(relIdx.incoming, featureId) ? relIdx.incoming[featureId] : [])) {
     if (r.kind === incKind && byId.has(r.source))
       edges.push({ nextId: r.source, edgeKind: incEdge, viaFeatureId: featureId, label: r.label });
   }
@@ -477,14 +477,14 @@ export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLoca
   const task = (id: number | null, prefix: string) => (id === null ? "" : ` · ${prefix}${id}`);
   switch (signal.kind) {
     case "blocked": {
-      const lbl = BLOCKER_KIND[signal.blockerKind]?.[zh ? 0 : 1] ?? signal.blockerKind;
+      const lbl = (Object.hasOwn(BLOCKER_KIND, signal.blockerKind) ? BLOCKER_KIND[signal.blockerKind] : undefined)?.[zh ? 0 : 1] ?? signal.blockerKind;
       return zh
         ? `已阻塞（${lbl}）${signal.reason ? `：${signal.reason}` : ""}`
         : `blocked (${lbl})${signal.reason ? `: ${signal.reason}` : ""}`;
     }
     case "active_owner":
       return zh
-        ? `推进中 · ${signal.agentId ?? "负责人"}${task(signal.taskId, "任务 #")}（${TASK_STATE_ZH[signal.taskState] ?? signal.taskState}）`
+        ? `推进中 · ${signal.agentId ?? "负责人"}${task(signal.taskId, "任务 #")}（${Object.hasOwn(TASK_STATE_ZH, signal.taskState) ? TASK_STATE_ZH[signal.taskState] : signal.taskState}）`
         : `in progress · ${signal.agentId ?? "owner"}${task(signal.taskId, "task #")} (${signal.taskState})`;
     case "active_tasks":
       return zh
@@ -492,7 +492,7 @@ export function spineWorkSignalText(signal: SpineWorkSignal, locale: FeatureLoca
         : `${signal.activeTaskCount} active task${signal.activeTaskCount === 1 ? "" : "s"}${task(signal.taskId, "#")}${signal.agentId ? ` (${signal.agentId})` : ""}`;
     case "recent_owner":
       return zh
-        ? `最近负责人：${signal.agentId ?? "智能体"}${task(signal.taskId, "#")}（${TASK_STATE_ZH[signal.taskState] ?? signal.taskState}）`
+        ? `最近负责人：${signal.agentId ?? "智能体"}${task(signal.taskId, "#")}（${Object.hasOwn(TASK_STATE_ZH, signal.taskState) ? TASK_STATE_ZH[signal.taskState] : signal.taskState}）`
         : `last owner: ${signal.agentId ?? "agent"}${task(signal.taskId, "#")} (${signal.taskState})`;
     case "unowned":
       return zh ? "待认领 · 暂无在途任务" : "unowned · no task in flight";
@@ -518,8 +518,8 @@ export function mindMapNodeTitle(
   if (node.nodeKind === "mission") return firstLine(missionHeading ?? "") || node.title;
   if (node.clusterState)
     return locale === "zh"
-      ? STATE_ZH_LABEL[node.clusterState]
-      : STATE_INFO[node.clusterState].label;
+      ? (Object.hasOwn(STATE_ZH_LABEL, node.clusterState) ? STATE_ZH_LABEL[node.clusterState] : node.title)
+      : (Object.hasOwn(STATE_INFO, node.clusterState) ? STATE_INFO[node.clusterState].label : node.title);
   if (locale !== "zh") return node.title;
   if (node.title === "General Capabilities") return "通用能力";
   const range = /^Objectives? (.+)$/.exec(node.title);

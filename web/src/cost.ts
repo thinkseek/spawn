@@ -315,7 +315,7 @@ export function fold(dollars: number[], noun: string, top = TOP_ROWS, locale: Lo
     usd,
     text: tr(
       locale,
-      `另 ${COUNT.format(rest.length)} 个${NOUN_ZH[noun] ?? noun} · ${formatUsd(sum)}`,
+      `另 ${COUNT.format(rest.length)} 个${Object.hasOwn(NOUN_ZH, noun) ? NOUN_ZH[noun] : noun} · ${formatUsd(sum)}`,
       `${COUNT.format(rest.length)} more ${noun}${rest.length === 1 ? "" : "s"} · ${formatUsd(sum)}`,
     ),
   };
@@ -917,7 +917,7 @@ const REC_STATUS: Record<string, [string, string]> = {
   unreconciled_unpriced: ["未对账（用量未定价）", "Unreconciled (unpriced)"],
 };
 const recStatus = (s: string, locale: Locale) =>
-  (REC_STATUS[s] ?? ["未对账", "Unreconciled"])[locale === "zh" ? 0 : 1];
+  (Object.hasOwn(REC_STATUS, s) ? REC_STATUS[s] : ["未对账", "Unreconciled"])[locale === "zh" ? 0 : 1];
 const fmtOptUsd = (v: number | null | undefined) => formatUsd(v ?? null);
 const fmtSignedUsd = (v: number | null | undefined) =>
   typeof v !== "number" || !Number.isFinite(v)
