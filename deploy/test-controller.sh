@@ -12,7 +12,7 @@
 #   - #677 baseline smoke check on build/update/activate (not switch rollback)
 set -euo pipefail
 
-repo=$(git rev-parse --show-toplevel)
+repo=$(git rev-parse --show-toplevel 2>/dev/null || (cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P))
 script=${TEST_CONTROLLER_SCRIPT:-$repo/deploy/controller.sh}
 # shellcheck source=deploy/test-common.sh
 . "$repo/deploy/test-common.sh"
