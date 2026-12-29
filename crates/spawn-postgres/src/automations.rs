@@ -607,7 +607,7 @@ impl PostgresStore {
                     None => 0,
                 };
                 let explicit = req.cost_usd_micros.max(0);
-                let cost = if ledger_cost > 0 {
+                let cost = if req.status == RunStatus::Cancelled || ledger_cost > 0 {
                     ledger_cost
                 } else if explicit > 0 {
                     explicit

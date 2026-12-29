@@ -1131,3 +1131,35 @@ fn phase5_automations_cost_and_monitor_csrf_oracle() {
     assert_automation_dedup_and_paid_cap();
     assert_scorecard_and_serve_source_contracts(&root);
 }
+
+#[test]
+fn same_model_family_fails_closed_on_multi_token_and_unknown_size_suffixes() {
+    assert!(same_model_family("gpt-claude-opus-4", "gpt-5"));
+    assert!(same_model_family("gpt-claude-opus-4", "claude-sonnet-4"));
+    assert!(same_model_family(
+        "anthropic/claude-opus-4/openai",
+        "claude-sonnet-4"
+    ));
+    assert!(same_model_family("anthropic/claude-opus-4/openai", "gpt-5"));
+    assert!(same_model_family("claude/gemini-3-pro", "claude-sonnet-4"));
+    assert!(same_model_family("claude/gemini-3-pro", "gemini-4-neon"));
+    assert!(same_model_family("nova-pro", "nova-lite"));
+    assert!(!same_model_family("nova-pro", "claude-sonnet-4"));
+    for variant in [
+        "acme-llm-70b",
+        "acme-llm-8b",
+        "acme-llm-3.5b",
+        "acme-llm-rev2",
+    ] {
+        assert!(
+            same_model_family(variant, "acme-llm"),
+            "{variant} must share unknown family with acme-llm"
+        );
+        assert!(
+            same_model_family(variant, "acme-llm-70b"),
+            "{variant} must share unknown family with acme-llm-70b"
+        );
+    }
+    assert!(!same_model_family("acme-llm-70b", "other-llm-70b"));
+    assert!(!same_model_family("model-a", "model-b"));
+}

@@ -798,18 +798,7 @@ fn apply_outbound_decision(
             ),
         },
         OutboundDecision::NeedsDecision { reason } => (bump_verify_attempts(current), Some(reason)),
-        OutboundDecision::SendInFlight {
-            idempotency_key,
-            channel,
-            recipient,
-            attempted_at_ms,
-        } => (
-            current.clone(),
-            Some(format!(
-                "outbound send for {channel}:{recipient} ({idempotency_key}) is in flight since \
-                 {attempted_at_ms}; waiting for the claim lease"
-            )),
-        ),
+        OutboundDecision::SendInFlight { .. } => (current.clone(), None),
         OutboundDecision::SendAuthorized { .. } => {
             unreachable!("SendAuthorized is claimed in step_outbound_delivery")
         }

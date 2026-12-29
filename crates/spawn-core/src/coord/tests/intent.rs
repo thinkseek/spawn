@@ -1348,10 +1348,8 @@ fn model_family_normalizes_provider_prefixes_and_effort_suffixes() {
         "google/gemini-4-neon",
         "anthropic/claude-opus-4-5"
     ));
-    assert!(!crate::coord::same_model_family(
-        "openai/o3",
-        "openai/gpt-5"
-    ));
+    assert!(!crate::coord::same_model_family("o3", "gpt-5"));
+    assert!(crate::coord::same_model_family("openai/o3", "openai/gpt-5"));
     assert!(!crate::coord::same_model_family(
         "deepseek/deepseek-r1",
         "anthropic/claude-opus-4"
@@ -1384,7 +1382,7 @@ fn model_family_blocks_delimited_and_nested_self_review_bypasses() {
             "expected same family: {a} vs {b}"
         );
     }
-    assert!(!crate::coord::same_model_family(
+    assert!(crate::coord::same_model_family(
         "claude-sonnet-4",
         "claude/gemini-3-pro"
     ));

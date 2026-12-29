@@ -401,4 +401,14 @@ fn scorecard_kept_mutex_not_held_across_sql_and_survives_transient_error() {
         landed.iter().any(|r| r["id"] == 1) && landed.iter().any(|r| r["id"] == 2),
         "KEPT was wiped on transient SQL error: {landed:?}"
     );
+
+    // Extreme overlap values must saturate cleanly without underflow/panic.
+    let huge_overlap = store_b
+        .scorecard_facts_with_overlap(3_000, i64::MAX)
+        .unwrap();
+    assert!(
+        by_type(&huge_overlap, "task.landed")
+            .iter()
+            .any(|r| r["id"] == 2)
+    );
 }

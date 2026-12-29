@@ -257,7 +257,26 @@ fn ipc_pool_zero_io_return_idle_probe_and_dead_eviction() {
     assert!(!c4.was_reused_for_test());
     let pid4 = c4.backend_pid().unwrap();
     assert_ne!(pid4, pid_after_retry);
-    drop((c4, admin_store));
+    drop(c4);
+
+    // 5. with_write() probes freshly idle (<30s) connections and reconnects if killed server-side.
+    admin
+        .execute("select pg_terminate_backend($1, 5000)", &[&pid4])
+        .unwrap();
+    let pid5 = super::with_write(&pool, spawn_postgres::PostgresStore::backend_pid).unwrap();
+    assert_ne!(pid5, pid4);
+    assert_eq!(pool.stats(), (0, 1));
+
+    // 6. PoolSlot::ensure_connected() probes aged idle slots directly (serve.rs open_store path).
+    admin
+        .execute("select pg_terminate_backend($1, 5000)", &[&pid5])
+        .unwrap();
+    pool.age_idle_for_test(Duration::from_mins(1));
+    let mut slot = pool.acquire().unwrap();
+    let pid6 = slot.ensure_connected().unwrap().backend_pid().unwrap();
+    assert!(!slot.was_reused());
+    assert_ne!(pid6, pid5);
+    drop((slot, admin_store));
 }
 
 #[test]

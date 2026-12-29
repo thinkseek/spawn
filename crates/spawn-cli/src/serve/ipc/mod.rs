@@ -210,36 +210,51 @@ pub(crate) struct PoolSlot {
     pool: Arc<RoleConnPool>,
     conn: Option<PostgresStore>,
     reused: bool,
-    idle_for: Option<Duration>,
     broken: AtomicBool,
 }
 
 impl PoolSlot {
-    pub(crate) fn ensure_connected(&mut self) -> Result<&PostgresStore, PoolError> {
+    fn ensure_connected_inner(&mut self, force_probe: bool) -> Result<&PostgresStore, PoolError> {
         if self.conn.is_none() {
-            let popped = self.pool.lock_state().idle.pop();
-            if let Some(idle) = popped {
-                self.reused = true;
-                self.idle_for = Some(idle.returned_at.elapsed());
-                self.conn = Some(idle.store);
-            } else {
-                let store = PostgresStore::connect_with_options(
-                    &self.pool.url,
-                    &crate::config::pg_connect_options(Some(STATEMENT_TIMEOUT)),
-                )
-                .map_err(|e| PoolError::Backend(e.to_string()))?;
+            for _ in 0..self.pool.max {
+                let popped = { self.pool.lock_state().idle.pop() };
+                let Some(idle) = popped else {
+                    break;
+                };
+                let needs_probe = force_probe || idle.returned_at.elapsed() >= IDLE_VERIFY_AFTER;
+                if !idle.store.is_closed() && (!needs_probe || idle.store.backend_pid().is_ok()) {
+                    self.reused = true;
+                    self.conn = Some(idle.store);
+                    return Ok(self.conn.as_ref().expect("connection populated"));
+                }
+                drop(idle.store);
                 #[cfg(test)]
-                self.pool.record_open_conn();
-                self.reused = false;
-                self.idle_for = None;
-                self.conn = Some(store);
+                self.pool.record_close_conn();
             }
+            let store = PostgresStore::connect_with_options(
+                &self.pool.url,
+                &crate::config::pg_connect_options(Some(STATEMENT_TIMEOUT)),
+            )
+            .map_err(|e| PoolError::Backend(e.to_string()))?;
+            #[cfg(test)]
+            self.pool.record_open_conn();
+            self.reused = false;
+            self.conn = Some(store);
         }
         Ok(self.conn.as_ref().expect("connection populated"))
     }
 
+    pub(crate) fn ensure_connected(&mut self) -> Result<&PostgresStore, PoolError> {
+        self.ensure_connected_inner(false)
+    }
+
     pub(crate) fn into_connected(mut self) -> Result<CheckedOutConn, PoolError> {
         self.ensure_connected()?;
+        Ok(CheckedOutConn { slot: self })
+    }
+
+    fn into_probed(mut self) -> Result<CheckedOutConn, PoolError> {
+        self.ensure_connected_inner(true)?;
         Ok(CheckedOutConn { slot: self })
     }
 
@@ -321,10 +336,6 @@ impl CheckedOutConn {
 
     pub(crate) fn was_reused(&self) -> bool {
         self.slot.reused
-    }
-
-    fn idle_for(&self) -> Option<Duration> {
-        self.slot.idle_for
     }
 
     #[cfg(test)]
@@ -440,7 +451,6 @@ impl RoleConnPool {
             pool: Arc::clone(self),
             conn: None,
             reused: false,
-            idle_for: None,
             broken: AtomicBool::new(false),
         })
     }
@@ -454,33 +464,11 @@ impl RoleConnPool {
     }
 
     pub(crate) fn checkout_verified(self: &Arc<Self>) -> Result<CheckedOutConn, PoolError> {
-        self.checkout_verified_inner(false)
+        self.checkout()
     }
 
     fn checkout_probed(self: &Arc<Self>) -> Result<CheckedOutConn, PoolError> {
-        self.checkout_verified_inner(true)
-    }
-
-    fn checkout_verified_inner(
-        self: &Arc<Self>,
-        force_probe: bool,
-    ) -> Result<CheckedOutConn, PoolError> {
-        for _ in 0..=self.max {
-            let conn = self.checkout()?;
-            if !conn.was_reused() {
-                return Ok(conn);
-            }
-            let needs_probe = force_probe
-                || conn
-                    .idle_for()
-                    .is_some_and(|idle| idle >= IDLE_VERIFY_AFTER);
-            if !conn.is_closed() && (!needs_probe || conn.backend_pid().is_ok()) {
-                return Ok(conn);
-            }
-            conn.mark_broken();
-            drop(conn);
-        }
-        self.checkout()
+        self.acquire_slot(self.wait_timeout)?.into_probed()
     }
 
     #[cfg(test)]
@@ -547,7 +535,7 @@ pub(crate) fn with_write<T>(
     op: impl FnOnce(&PostgresStore) -> Result<T, StoreError>,
 ) -> Result<T, (u16, String)> {
     let conn = pool
-        .checkout_verified()
+        .checkout_probed()
         .map_err(PoolError::status_and_message)?;
     op(&conn).map_err(|err| {
         conn.mark_broken();

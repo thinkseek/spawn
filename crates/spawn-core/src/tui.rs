@@ -849,13 +849,15 @@ impl DiscoveredTerminal {
 
     /// Redact embedded credentials and sanitize display text in discovered metadata.
     pub fn redact_metadata(&mut self) {
-        let clean = crate::redact::redact;
-        let clean_opt = |value: &mut Option<String>| {
+        let clean = |raw: &str| sanitize_metadata_field(raw, MAX_METADATA_FIELD_CHARS);
+        let clean_opt = |value: &mut Option<String>, cap: usize| {
             if let Some(text) = value {
-                *text = clean(text);
+                *text = sanitize_metadata_field(text, cap);
             }
         };
-        clean_opt(&mut self.driver_kind);
+        clean_opt(&mut self.driver_kind, MAX_TUI_TITLE_CHARS);
+        self.address = sanitize_metadata_field(&self.address, MAX_TUI_TITLE_CHARS);
+        clean_opt(&mut self.machine, MAX_TUI_TITLE_CHARS);
         self.name = self.name.as_deref().map(sanitize_title);
         self.cwd = clean(&self.cwd);
         self.title = sanitize_title(&self.title);
@@ -885,9 +887,9 @@ impl DiscoveredTerminal {
                 terminal_name,
                 workspace,
             } => {
-                *owner_session = clean(owner_session);
-                *terminal_name = clean(terminal_name);
-                clean_opt(workspace);
+                *owner_session = sanitize_metadata_field(owner_session, MAX_TUI_TITLE_CHARS);
+                *terminal_name = sanitize_metadata_field(terminal_name, MAX_TUI_TITLE_CHARS);
+                clean_opt(workspace, MAX_METADATA_FIELD_CHARS);
             }
             TerminalOrigin::External {} => {}
         }
@@ -901,11 +903,11 @@ impl DiscoveredTerminal {
         }
         if let Some(session) = &mut self.session {
             session.path = clean(&session.path);
-            clean_opt(&mut session.native_session_id);
-            clean_opt(&mut session.cwd);
+            clean_opt(&mut session.native_session_id, MAX_TUI_TITLE_CHARS);
+            clean_opt(&mut session.cwd, MAX_METADATA_FIELD_CHARS);
         }
         if let Some(telemetry) = &mut self.telemetry {
-            clean_opt(&mut telemetry.active_command);
+            clean_opt(&mut telemetry.active_command, MAX_METADATA_FIELD_CHARS);
             if let crate::agent_events::SessionDiscoveryStatus::ReadFailed { reason } =
                 &mut telemetry.discovery_status
             {
@@ -921,6 +923,14 @@ pub const SCREEN_PREVIEW_MAX_LINES: usize = 8;
 pub const SCREEN_PREVIEW_MAX_LINE_CHARS: usize = 120;
 /// Maximum character count of a sanitized terminal title.
 pub const MAX_TUI_TITLE_CHARS: usize = 256;
+const MAX_METADATA_FIELD_CHARS: usize = 4096;
+
+fn sanitize_metadata_field(raw: &str, max_chars: usize) -> String {
+    crate::redact::redact(&clean_plain_line(raw))
+        .chars()
+        .take(max_chars)
+        .collect()
+}
 
 /// Whether `c` is a Unicode bidi override/isolate or invisible display-format control.
 fn is_display_format_control(c: char) -> bool {

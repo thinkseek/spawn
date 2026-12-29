@@ -629,6 +629,11 @@ fn outbound_fresh_sending_claim_rejects_concurrent_reclaim() {
         .find(|run| run.id == claimed_run.id)
         .unwrap();
     assert_eq!(unchanged.outbound_state, sending);
+    assert!(
+        unchanged.decision_needed.is_none(),
+        "in-flight Sending lease must not pollute decision_needed: {:?}",
+        unchanged.decision_needed
+    );
     store
         .human_automation("pause", &json!({ "id": auto.id, "reason": "hold" }))
         .unwrap();

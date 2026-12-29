@@ -352,6 +352,7 @@ fn live_managed_terminals_for_fleet_caches_hits_invalidates_and_expires() {
             rows: 24,
             agent: Some("claude".into()),
             agent_status: spawn_core::port::AgentStatus::from_herdr("idle"),
+            agent_phase: None,
             current_activity: None,
             screen_preview: None,
             session: None,
