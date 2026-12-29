@@ -5584,10 +5584,14 @@
         "scripts/blackbox/test-e2e-stub.sh",
         "scripts/e2e.sh",
         "crates/spawn-core/src/task_recovery.rs",
+        "crates/spawn-core/src/task_recovery_tests.rs",
+        "crates/spawn-core/src/task_recovery_verified.rs",
         "crates/spawn-postgres/src/task_recovery.rs",
         "crates/spawn-cli/src/agent_jobs/recovery.rs",
         "crates/spawn-cli/src/agent_jobs/recovery_tests.rs",
-        "crates/spawn-postgres/tests/recovery.rs"
+        "crates/spawn-postgres/tests/recovery.rs",
+        "spec/cairn/task_recovery_aimd.ca",
+        "spec/cairn/task_recovery_aimd.proof.json"
       ],
       "relations": [
         {

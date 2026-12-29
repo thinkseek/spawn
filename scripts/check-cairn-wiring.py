@@ -80,6 +80,18 @@ KERNELS: dict[str, KernelSpec] = {
         ),
         "go_sibling": "result/result_outcome_verified.go",
     },
+    "task_recovery_aimd": {
+        "rust": "crates/spawn-core/src/task_recovery_verified.rs",
+        "module": "task_recovery_verified",
+        "required_fns": (
+            "spawn_task_recovery_aimd_clamp_cooldown_ms",
+            "spawn_task_recovery_aimd_aimd_cap_clamp",
+            "spawn_task_recovery_aimd_aimd_step_on_success",
+            "spawn_task_recovery_aimd_aimd_step_on_throttle",
+            "spawn_task_recovery_aimd_should_trigger_reauth",
+            "spawn_task_recovery_aimd_decide_auto_retry",
+        ),
+    },
     "tier_watermarks": {
         "rust": "crates/spawn-core/src/node_proto/tier_watermarks_verified.rs",
         "module": "tier_watermarks_verified",
