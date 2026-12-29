@@ -263,6 +263,19 @@ fn field_violations(bytes: &[u8]) -> Vec<String> {
     violations
 }
 
+#[rustfmt::skip]
+fn read_regular_file_capped(path: &std::path::Path, cap: usize, what: &str) -> std::io::Result<Vec<u8>> {
+    let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC;
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"); let file = match rustix::fs::open(path, flags, rustix::fs::Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd), Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => return Err(bad()), Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.file_type().is_file() { return Err(bad()); }
+    let (mut bytes, limit) = (Vec::new(), u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1));
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes).map_err(|e| std::io::Error::new(e.kind(), format!("read {what}: {e}")))?;
+    if bytes.len() > cap { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} is at most {cap} bytes"))); }
+    Ok(bytes)
+}
+
 pub(crate) fn preflight_file(
     path: &std::path::Path,
     held: Option<Sha256>,
@@ -273,7 +286,7 @@ pub(crate) fn preflight_file(
             violations: vec![why],
         })
     };
-    let bytes = match crate::coord_cli::read_regular_file_capped(path, RECORD_CAP, "a handoff") {
+    let bytes = match read_regular_file_capped(path, RECORD_CAP, "a handoff") {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return invalid(format!("there is no `{shown}`"));
