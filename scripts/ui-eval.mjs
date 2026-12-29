@@ -111,7 +111,7 @@ export function loadEvalCookies(project, targetUrl, cookieFile = process.env.SPA
   const host = url.hostname, secure = url.protocol === "https:";
   if (raw.startsWith("[") || raw.startsWith("{")) {
     let parsed;
-    try { parsed = JSON.parse(raw); } catch (e) { throw new Error(`invalid JSON in SPAWN_EVAL_COOKIE_FILE: ${e.message}`); }
+    try { parsed = JSON.parse(raw); } catch { throw new Error("invalid JSON in SPAWN_EVAL_COOKIE_FILE"); }
     if (!Array.isArray(parsed)) throw new Error("SPAWN_EVAL_COOKIE_FILE JSON must be an array");
     const out = [];
     for (const c of parsed) {
@@ -119,7 +119,7 @@ export function loadEvalCookies(project, targetUrl, cookieFile = process.env.SPA
       const dom = typeof c.domain === "string" && c.domain.trim() ? c.domain.trim() : host;
       if (!domainMatchesHost(dom, host)) continue;
       registerSecret(c.value);
-      out.push({ name: c.name.trim(), value: c.value, domain: dom, path: c.path || "/", secure: c.secure ?? secure, httpOnly: Boolean(c.httpOnly) });
+      out.push({ name: c.name.trim(), value: c.value, domain: host, path: c.path || "/", secure: c.secure ?? secure, httpOnly: Boolean(c.httpOnly) });
     }
     return out;
   }
