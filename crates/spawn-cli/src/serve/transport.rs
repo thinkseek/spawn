@@ -1244,7 +1244,8 @@ impl ClientFraming {
     #[cfg(test)]
     fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), FrameError> {
         let mut close_latch = false;
-        self.feed_tracked(input, out, &mut close_latch)
+        let mut head_done = false;
+        self.feed_tracked(input, out, &mut close_latch, &mut head_done)
     }
 
     fn feed_tracked(
@@ -1252,10 +1253,11 @@ impl ClientFraming {
         input: &[u8],
         out: &mut Vec<u8>,
         close_latch: &mut bool,
+        head_done: &mut bool,
     ) -> Result<(), FrameError> {
         let mut rest = input;
         while !rest.is_empty() {
-            let consumed = self.feed_slice(rest, out, close_latch)?;
+            let consumed = self.feed_slice(rest, out, close_latch, head_done)?;
             if consumed == 0 {
                 break;
             }
@@ -1269,11 +1271,13 @@ impl ClientFraming {
         input: &[u8],
         out: &mut Vec<u8>,
         close_latch: &mut bool,
+        head_done: &mut bool,
     ) -> Result<usize, FrameError> {
         match self {
             ClientFraming::Headers { buf } => {
                 let (n, next) = feed_headers(buf, input, out, close_latch)?;
                 if let Some(next) = next {
+                    *head_done = true;
                     *self = next;
                 }
                 Ok(n)
@@ -1462,9 +1466,8 @@ impl Open {
     fn awaiting_request_bytes(&self) -> bool {
         match &self.framing {
             ClientFraming::Headers { buf } => !buf.is_empty(),
-            ClientFraming::FixedBody { .. }
-            | ClientFraming::Chunked(_)
-            | ClientFraming::Passthrough => true,
+            ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true,
+            ClientFraming::Passthrough => false,
         }
     }
 
@@ -1564,11 +1567,17 @@ impl Open {
                     self.idle_deadline = None;
                 }
                 let mut framed = Vec::with_capacity(read);
+                let mut head_done = false;
                 let frame_result = self.framing.feed_tracked(
                     &scratch[..read],
                     &mut framed,
                     &mut self.bridge_will_close,
+                    &mut head_done,
                 );
+                if head_done {
+                    self.response_state = ResponseState::Pending;
+                    self.idle_deadline = None;
+                }
                 if !framed.is_empty() {
                     self.bridge_used = true;
                     match send(self.bridge.stream(), &framed) {
@@ -2707,8 +2716,7 @@ impl Relay {
     }
 
     fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> {
-        let mut open = up.open;
-        open.request_read_deadline = None;
+        let open = up.open;
         let Open {
             client,
             up: pending_up,

@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use rustix::fs::OFlags;
 use serde_json::Value;
@@ -22,6 +23,30 @@ use crate::gateway::{Answer, BAD, Call, Flow, Gateway};
 use crate::http::Request;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SEGMENT_WRITE_LOCKS: LazyLock<[Mutex<()>; 64]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(())));
+
+/// Serializes storage+ledger+cleanup per key so refusal cannot delete a concurrent upload.
+fn segment_write_lock(object_key: &str) -> std::sync::MutexGuard<'static, ()> {
+    let hash = object_key.bytes().fold(0usize, |h, b| {
+        h.wrapping_mul(31).wrapping_add(usize::from(b))
+    });
+    SEGMENT_WRITE_LOCKS[hash % SEGMENT_WRITE_LOCKS.len()]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Only verified definitive refusals remove a segment; transient/ambiguous keep it.
+fn refused_cleanup_allowed(verified: bool, error: &Answer) -> bool {
+    verified
+        && matches!(
+            error,
+            Answer::Refuse(r) if !matches!(
+                r,
+                Refusal::BadSignature | Refusal::Unavailable | Refusal::RateLimited | Refusal::ClockSkew
+            )
+        )
+}
 
 impl Gateway {
     pub(crate) fn handle_raw_session_segment(
@@ -48,11 +73,10 @@ impl Gateway {
         if len < header_and_nl {
             return Err(BAD);
         }
-        let rest = len - header_and_nl;
         if meta.ciphertext_bytes > MAX_RAW_SESSION_CIPHERTEXT_BYTES as u64 {
             return Err(Refusal::TooLarge.into());
         }
-        if rest != meta.ciphertext_bytes {
+        if len - header_and_nl != meta.ciphertext_bytes {
             return Err(BAD);
         }
         if meta.recipient_key_id != expected_key_id {
@@ -87,6 +111,7 @@ impl Gateway {
             return Err(BAD);
         }
 
+        let _segment_lock = segment_write_lock(&object_key);
         let (storage_backend, newly_written) = if let Some(s3) = self.raw_sessions_s3() {
             let created = s3
                 .put_raw_object(&object_key, &tmp_path, &meta.ciphertext_sha256)
@@ -115,8 +140,10 @@ impl Gateway {
             l.node_gw_raw_session_segment(&env.node_id, &env.boot_id, &db_meta, c)
         }) {
             Ok(called) => called,
-            Err((_, err)) => {
-                self.cleanup_refused_segment(storage_backend, &object_key, newly_written);
+            Err((verified, err)) => {
+                if refused_cleanup_allowed(verified, &err) {
+                    self.cleanup_refused_segment(storage_backend, &object_key, newly_written);
+                }
                 return Err(err);
             }
         };
@@ -264,3 +291,7 @@ fn sanitize_key_component(raw: &str) -> String {
         clean
     }
 }
+
+#[cfg(test)]
+#[path = "raw_sessions_tests.rs"]
+mod raw_sessions_tests;

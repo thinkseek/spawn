@@ -490,13 +490,13 @@ impl S3Offload {
             uri_encode(&self.raw_path(digest), false)
         );
         let head_headers = self.sign_headers("HEAD", digest, EMPTY_SHA256, current_unix_secs());
-        let head_status = self.run_curl(&url, None, &head_headers)?;
+        let head_status = self.run_curl("HEAD", &url, None, &head_headers)?;
         if !matches!(head_status, 200 | 204) {
             if !matches!(head_status, 403 | 404) {
                 return Err(format!("S3 HEAD {digest} returned HTTP {head_status}"));
             }
             let put_headers = self.sign_headers("PUT", digest, digest.hex(), current_unix_secs());
-            let put_status = self.run_curl(&url, Some(local_path), &put_headers)?;
+            let put_status = self.run_curl("PUT", &url, Some(local_path), &put_headers)?;
             if !matches!(put_status, 200 | 201 | 204) {
                 return Err(format!("S3 PUT {digest} returned HTTP {put_status}"));
             }
@@ -525,7 +525,7 @@ impl S3Offload {
             EMPTY_SHA256,
             current_unix_secs(),
         );
-        let head_status = self.run_curl(&url, None, &head_headers)?;
+        let head_status = self.run_curl("HEAD", &url, None, &head_headers)?;
         if matches!(head_status, 200 | 204) {
             return Ok(false);
         }
@@ -540,7 +540,7 @@ impl S3Offload {
             payload_sha256_hex,
             current_unix_secs(),
         );
-        let put_status = self.run_curl(&url, Some(local_path), &put_headers)?;
+        let put_status = self.run_curl("PUT", &url, Some(local_path), &put_headers)?;
         if !matches!(put_status, 200 | 201 | 204) {
             return Err(format!("S3 PUT {object_key} returned HTTP {put_status}"));
         }
@@ -559,8 +559,11 @@ impl S3Offload {
             EMPTY_SHA256,
             current_unix_secs(),
         );
-        let status = self.run_curl(&url, None, &headers)?;
-        Ok(matches!(status, 200 | 204 | 404))
+        let status = self.run_curl("DELETE", &url, None, &headers)?;
+        if !matches!(status, 200 | 204 | 404) {
+            return Err(format!("S3 DELETE {object_key} returned HTTP {status}"));
+        }
+        Ok(true)
     }
 
     fn record_mirrored(&self, digest: &Digest) {
@@ -580,10 +583,22 @@ impl S3Offload {
 
     fn run_curl(
         &self,
+        method: &str,
         url: &str,
         upload_path: Option<&Path>,
         headers: &[(String, String)],
     ) -> Result<u16, String> {
+        let cfg = self.build_curl_config(method, url, upload_path, headers)?;
+        run_curl_with_config(&cfg)
+    }
+
+    fn build_curl_config(
+        &self,
+        method: &str,
+        url: &str,
+        upload_path: Option<&Path>,
+        headers: &[(String, String)],
+    ) -> Result<Zeroizing<String>, String> {
         let mut cfg = Zeroizing::new(String::with_capacity(512));
         cfg.push_str("silent\nshow-error\n");
         if !self.allow_http() {
@@ -600,6 +615,9 @@ impl S3Offload {
             );
         }
         if let Some(path) = upload_path {
+            if method != "PUT" {
+                return Err(format!("curl upload method must be PUT, got {method}"));
+            }
             let path_str = path
                 .to_str()
                 .ok_or_else(|| "artifact path is not valid UTF-8".to_string())?;
@@ -607,10 +625,16 @@ impl S3Offload {
             let _ = writeln!(cfg, "upload-file = \"{}\"", escape_curl_value(path_str)?);
             cfg.push_str("header = \"Expect:\"\nconnect-timeout = 10\nmax-time = 600\n");
         } else {
-            cfg.push_str("head\nconnect-timeout = 10\nmax-time = 20\n");
+            match method {
+                "HEAD" => cfg.push_str("head\nconnect-timeout = 10\nmax-time = 20\n"),
+                "DELETE" => {
+                    cfg.push_str("request = \"DELETE\"\nconnect-timeout = 10\nmax-time = 20\n");
+                }
+                other => return Err(format!("unsupported curl method {other}")),
+            }
         }
         cfg.push_str("output = \"/dev/null\"\nwrite-out = \"%{http_code}\"\n");
-        run_curl_with_config(&cfg)
+        Ok(cfg)
     }
 }
 
@@ -890,3 +914,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "s3_offload_tests.rs"]
+mod s3_offload_tests;

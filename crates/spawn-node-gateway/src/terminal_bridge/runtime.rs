@@ -1,7 +1,7 @@
 //! Structured driver traffic shares the authenticated bridge and its bounded ACK waiters.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::{Condvar, Mutex, Weak, mpsc};
+use std::sync::{Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::time::Instant;
 
 use super::{
@@ -54,10 +54,18 @@ struct RetryQueue {
     stop: bool,
 }
 
+#[derive(Default)]
+struct ListenerStartup {
+    generation: u64,
+    completed: u64,
+    succeeded: bool,
+}
+
 pub(super) struct RuntimePool {
     shards: Vec<mpsc::SyncSender<ShardJob>>,
     dispatch: mpsc::SyncSender<DispatchJob>,
     retries: Arc<(Mutex<RetryQueue>, Condvar)>,
+    startup: Arc<(Mutex<ListenerStartup>, Condvar)>,
 }
 
 impl RuntimePool {
@@ -152,6 +160,7 @@ impl RuntimePool {
             shards,
             dispatch: dispatch_tx,
             retries,
+            startup: Arc::new((Mutex::new(ListenerStartup::default()), Condvar::new())),
         }
     }
 
@@ -319,39 +328,67 @@ impl BridgeInner {
 
     pub(super) fn listen(self: &Arc<Self>) -> Option<bool> {
         let pool = self.runtime.as_ref()?;
-        {
-            let mut state = lock(&self.listener);
-            match &*state {
-                ListenerState::Running(t) if !t.is_finished() => return Some(false),
-                ListenerState::Starting => return Some(false),
-                ListenerState::Running(_) | ListenerState::None => {}
-            }
-            *state = ListenerState::Starting;
+        let startup = lock(&self.runtime_pool)
+            .as_ref()
+            .map(|pool| Arc::clone(&pool.startup))?;
+        let (mu, cv) = &*startup;
+        let mut wait = lock(mu);
+        loop {
+            let mine = {
+                let mut state = lock(&self.listener);
+                match &*state {
+                    ListenerState::Running(t) if !t.is_finished() => return Some(false),
+                    ListenerState::Starting => None,
+                    ListenerState::Running(_) | ListenerState::None => {
+                        *state = ListenerState::Starting;
+                        wait.generation = wait.generation.wrapping_add(1);
+                        Some(wait.generation)
+                    }
+                }
+            };
+            let Some(mine) = mine else {
+                let target = wait.generation;
+                while wait.completed < target {
+                    wait = cv.wait(wait).unwrap_or_else(PoisonError::into_inner);
+                }
+                if wait.completed == target {
+                    return wait.succeeded.then_some(false);
+                }
+                continue;
+            };
+            drop(wait);
+            let acquired = pool
+                .acquire()
+                .ok()
+                .and_then(|db| db.get().listen_runtime().ok());
+            let mut wait = lock(mu);
+            let ok = if let Some(mut events) = acquired {
+                let weak = Arc::downgrade(self);
+                let handle = thread::spawn(move || {
+                    while weak.strong_count() > 0 {
+                        let Ok(notice) = events.next_session(Duration::from_secs(2)) else {
+                            break;
+                        };
+                        let (Some(sid), Some(inner)) = (notice, weak.upgrade()) else {
+                            continue;
+                        };
+                        inner.enqueue_dispatch(sid, false);
+                    }
+                });
+                *lock(&self.listener) = ListenerState::Running(handle);
+                true
+            } else {
+                let mut state = lock(&self.listener);
+                if matches!(&*state, ListenerState::Starting) {
+                    *state = ListenerState::None;
+                }
+                false
+            };
+            wait.completed = mine;
+            wait.succeeded = ok;
+            cv.notify_all();
+            return ok.then_some(true);
         }
-        let Ok(mut events) = pool
-            .acquire()
-            .and_then(|db| db.get().listen_runtime().map_err(|e| e.to_string()))
-        else {
-            let mut state = lock(&self.listener);
-            if matches!(&*state, ListenerState::Starting) {
-                *state = ListenerState::None;
-            }
-            return None;
-        };
-        let weak = Arc::downgrade(self);
-        let handle = thread::spawn(move || {
-            while weak.strong_count() > 0 {
-                let Ok(notice) = events.next_session(Duration::from_secs(2)) else {
-                    break;
-                };
-                let (Some(sid), Some(inner)) = (notice, weak.upgrade()) else {
-                    continue;
-                };
-                inner.enqueue_dispatch(sid, false);
-            }
-        });
-        *lock(&self.listener) = ListenerState::Running(handle);
-        Some(true)
     }
 }
 
@@ -788,6 +825,7 @@ mod tests {
                 shards,
                 dispatch,
                 retries,
+                startup: Arc::new((Mutex::new(ListenerStartup::default()), Condvar::new())),
             },
             receivers,
         )

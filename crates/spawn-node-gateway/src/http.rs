@@ -59,13 +59,6 @@ impl Default for Timeouts {
     }
 }
 
-impl Timeouts {
-    /// Deadline budget for a body of `len` bytes.
-    pub fn body(&self, len: u64) -> Duration {
-        self.body_base + Duration::from_secs(len / self.body_min_rate.max(1))
-    }
-}
-
 #[derive(Clone, Copy)]
 struct BodyProgress {
     started: Instant,

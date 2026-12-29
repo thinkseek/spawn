@@ -293,3 +293,30 @@ fn upgrade_framed_logout_without_declared_body_length_is_refused_promptly() {
     drop(client);
     worker.join().expect("handler");
 }
+
+#[test]
+fn upgrade_framed_logout_with_declared_body_length_is_refused_without_reading_it() {
+    use std::io::{Read, Write};
+    let server = BoundServer::bind("127.0.0.1:0").expect("listen");
+    let port = server.address().port();
+    let shared = test_shared(&server);
+    let worker = std::thread::spawn(move || {
+        let request = server.recv().expect("request");
+        handle(request, &shared).expect("answered");
+    });
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    write!(
+        client,
+        "POST /api/auth/logout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\nContent-Length: 2\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = [0u8; 512];
+    let n = client.read(&mut buf).expect("answer before timeout");
+    let text = String::from_utf8_lossy(&buf[..n]);
+    assert!(text.starts_with("HTTP/1.1 400"), "got: {text:?}");
+    drop(client);
+    worker.join().expect("handler");
+}

@@ -249,3 +249,126 @@ fn ipc_viewer_role_cannot_post_api_mutations() {
     let (st, _, _) = exchange_raw(&sock, logout.as_bytes());
     assert_eq!(st, 404);
 }
+
+#[test]
+fn ipc_principal_rejects_expired_viewer_tokens_and_unknown_roles() {
+    use super::routes::ipc_agent_principal;
+    use crate::serve::auth_token::AuthPrincipal;
+    let req = |headers: Vec<(&str, &str)>| super::http::IpcRequest {
+        method: "GET".into(),
+        path: "/api/stream".into(),
+        query: String::new(),
+        headers: headers
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into()))
+            .collect(),
+        idempotency_key: None,
+        body: Vec::new(),
+        close: false,
+    };
+    assert_eq!(
+        ipc_agent_principal(&req(vec![])),
+        Ok(AuthPrincipal::LocalOwner)
+    );
+    assert_eq!(
+        ipc_agent_principal(&req(vec![("x-spawn-role", "admin")])),
+        Ok(AuthPrincipal::LocalOwner)
+    );
+    assert!(ipc_agent_principal(&req(vec![("x-spawn-role", "root")])).is_err());
+    assert_eq!(
+        ipc_agent_principal(&req(vec![("x-spawn-role", "viewer")])),
+        Ok(AuthPrincipal::ReadOnlyViewer {
+            expires_at_ms: i64::MAX
+        })
+    );
+    let now = crate::serve::auth_token::current_epoch_secs().unwrap();
+    let future = now + 3_600;
+    let token = format!("Bearer sv1.{future}.sig");
+    assert_eq!(
+        ipc_agent_principal(&req(vec![("authorization", &token)])),
+        Ok(AuthPrincipal::ReadOnlyViewer {
+            expires_at_ms: i64::try_from(future).unwrap() * 1_000
+        })
+    );
+    for bad in [
+        format!("Bearer sv1.{}.sig", now.saturating_sub(10)),
+        "Bearer sv1.bad.sig".to_string(),
+        format!("Bearer sv1.0{future}.sig"),
+    ] {
+        assert!(
+            ipc_agent_principal(&req(vec![("authorization", &bad)])).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn ipc_streams_reject_unauthorized_principals_and_expired_deadlines() {
+    use crate::serve::auth_token::StreamDeadline;
+    use std::sync::atomic::AtomicBool;
+    let dir = short_uds_sock_dir("ipc-stream-auth");
+    let state = Arc::new(super::IpcState::with_test_wait_timeout(
+        RoleUrls::from_explicit(
+            "postgres://spawn_reader@127.0.0.1:1/spawn".into(),
+            "postgres://spawn_human@127.0.0.1:1/spawn".into(),
+            "postgres://spawn_node_gateway@127.0.0.1:1/spawn".into(),
+        ),
+        dir.join("cas"),
+        None,
+        Duration::ZERO,
+    ));
+    let shutdown = AtomicBool::new(false);
+    let now = crate::serve::auth_token::current_epoch_secs().unwrap();
+    for path in ["/ipc/v1/events", "/api/stream"] {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = super::http::IpcRequest {
+            method: "GET".into(),
+            path: path.into(),
+            query: String::new(),
+            headers: std::collections::BTreeMap::from([(
+                "authorization".to_string(),
+                format!("Bearer sv1.{}.sig", now.saturating_sub(10)),
+            )]),
+            idempotency_key: None,
+            body: Vec::new(),
+            close: false,
+        };
+        assert!(
+            !super::routes::handle_connection_request(&req, &mut server, &state, &shutdown)
+                .unwrap()
+        );
+        drop(server);
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 401"), "{path}: {resp:?}");
+    }
+    for ndjson in [false, true] {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let expired = StreamDeadline::WallClock { expires_at_ms: 0 };
+        if ndjson {
+            super::events::serve_ndjson_events(server, "", &state, &shutdown, expired);
+        } else {
+            super::events::serve_api_sse(server, "", None, &state, &shutdown, expired);
+        }
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 401"),
+            "ndjson={ndjson}: {resp:?}"
+        );
+    }
+    let slots = crate::serve::stream::SSE_SLOTS;
+    let (mut probe, _peer) = UnixStream::pair().unwrap();
+    let held: Vec<_> = (0..slots)
+        .map(|_| super::events::acquire_stream_slot(&mut probe).unwrap())
+        .collect();
+    assert!(super::events::acquire_stream_slot(&mut probe).is_none());
+    drop(held);
+    assert!(super::events::acquire_stream_slot(&mut probe).is_some());
+}

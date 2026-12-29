@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -113,4 +113,45 @@ fn listener_alive_does_not_block_during_slow_listener_startup() {
         "listener_alive blocked for {elapsed:?}"
     );
     assert_eq!(listening.join().unwrap(), None);
+}
+
+#[test]
+fn concurrent_listen_waiters_observe_real_startup_failure() {
+    let entered = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&entered);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let connector: crate::Connector = Arc::new(move || {
+        count.fetch_add(1, Ordering::Relaxed);
+        flag.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(300));
+        Err("database unavailable".to_string())
+    });
+    let pool = Arc::new(PgPool::with_acquire_timeout(
+        connector,
+        1,
+        Duration::from_secs(2),
+    ));
+    let bridge = TerminalBridge::new().with_runtime(pool);
+    let inner = Arc::clone(&bridge.inner);
+    let first = {
+        let inner = Arc::clone(&inner);
+        thread::spawn(move || inner.listen())
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !entered.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let waited = inner.listen();
+    let elapsed = started.elapsed();
+    assert_eq!(waited, None, "waiting caller must observe startup failure");
+    assert!(
+        elapsed >= Duration::from_millis(150),
+        "concurrent wait returned before startup finished: {elapsed:?}"
+    );
+    assert_eq!(first.join().unwrap(), None);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!inner.listener_alive());
 }

@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
@@ -15,12 +15,45 @@ use spawn_postgres::{LogEntry, PostgresStore};
 
 use super::http::{MAX_IPC_BODY_BYTES, write_json_error};
 use super::{IpcState, WRITE_TIMEOUT};
+use crate::serve::auth_token::{Clocks, StreamDeadline, StreamWindow, stream_window};
 use crate::serve::stream::{
-    CLIENT_BUFFER, Frame, PROBE, PROBE_FRAME, REPLAY_MAX, Subscription, cursor,
+    CLIENT_BUFFER, Frame, PROBE, PROBE_FRAME, REPLAY_MAX, SSE_SLOTS, Subscription, cursor,
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_WAIT: Duration = Duration::from_millis(500);
+pub(super) struct StreamSlot;
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        IPC_STREAM_SLOTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static IPC_STREAM_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+fn deadline_expired(deadline: StreamDeadline) -> bool {
+    stream_window(deadline, Clocks::now()) == StreamWindow::Expired
+}
+
+fn bounded_wait(deadline: StreamDeadline, max: Duration) -> Option<Duration> {
+    match stream_window(deadline, Clocks::now()) {
+        StreamWindow::Expired => None,
+        StreamWindow::Unbounded => Some(max),
+        StreamWindow::Remaining(left) => Some(max.min(left)),
+    }
+}
+
+pub(super) fn acquire_stream_slot(stream: &mut UnixStream) -> Option<StreamSlot> {
+    let outcome = IPC_STREAM_SLOTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        (n < SSE_SLOTS).then_some(n + 1)
+    });
+    if outcome.is_ok() {
+        return Some(StreamSlot);
+    }
+    let _ = write_json_error(stream, 503, "busy", "busy: too many streams at once", true);
+    None
+}
 
 struct EventTimedWriter {
     chunks: SyncSender<Vec<u8>>,
@@ -277,8 +310,13 @@ fn open_stream<T>(
     mut stream: UnixStream,
     state: &Arc<IpcState>,
     head: &str,
+    deadline: StreamDeadline,
     catch_up: impl FnMut(&PostgresStore) -> Result<(T, i64), StoreError>,
 ) -> Option<(EventTimedWriter, Subscription, T)> {
+    if deadline_expired(deadline) {
+        let _ = write_json_error(&mut stream, 401, "unauthorized", "unauthorized", true);
+        return None;
+    }
     let live = state.pools.events_hub.subscribe();
     state.pools.ensure_stream_listener();
     let (data, floor) = match super::with_read(&state.pools.reader, catch_up) {
@@ -289,6 +327,10 @@ fn open_stream<T>(
             return None;
         }
     };
+    if deadline_expired(deadline) {
+        let _ = write_json_error(&mut stream, 401, "unauthorized", "unauthorized", true);
+        return None;
+    }
     live.floor(floor);
     if stream.write_all(head.as_bytes()).is_err() || stream.flush().is_err() {
         return None;
@@ -301,7 +343,11 @@ pub(super) fn serve_ndjson_events(
     query: &str,
     state: &Arc<IpcState>,
     shutdown: &AtomicBool,
+    deadline: StreamDeadline,
 ) {
+    let Some(_slot) = acquire_stream_slot(&mut stream) else {
+        return;
+    };
     let start = match parse_events_query(query) {
         Ok(start) => start,
         Err(why) => {
@@ -315,7 +361,7 @@ pub(super) fn serve_ndjson_events(
         mut writer,
         live,
         (latest_id, latest_ts, pending_lines, mut cursor_id, mut cursor_ts, replayed),
-    )) = open_stream(stream, state, head, |conn| {
+    )) = open_stream(stream, state, head, deadline, |conn| {
         let (latest_id, latest_ts) = latest_cursor(conn)?;
         let (pending, cid, cts, replayed) =
             collect_ndjson_catchup(conn, start, latest_id, latest_ts)?;
@@ -340,7 +386,10 @@ pub(super) fn serve_ndjson_events(
     }
     let mut last_hb = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
-        match live.recv_timeout(POLL_WAIT) {
+        let Some(wait) = bounded_wait(deadline, POLL_WAIT) else {
+            return;
+        };
+        match live.recv_timeout(wait) {
             Ok(frame) => {
                 let prev = cursor_id;
                 if !emit_ndjson_live_frame(&mut writer, &frame, &mut cursor_id, &mut cursor_ts) {
@@ -351,6 +400,9 @@ pub(super) fn serve_ndjson_events(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                if deadline_expired(deadline) {
+                    return;
+                }
                 if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
                     let hb = json!({
                         "type": "hb", "latest_id": cursor_id, "recorded_at_ms": cursor_ts,
@@ -375,11 +427,15 @@ fn stream_sse_live(
     writer: &mut EventTimedWriter,
     live: &Subscription,
     shutdown: &AtomicBool,
+    deadline: StreamDeadline,
     mut sent: i64,
 ) {
     let mut last_hb = Instant::now();
     while !shutdown.load(Ordering::Acquire) {
-        match live.recv_timeout(PROBE) {
+        let Some(wait) = bounded_wait(deadline, PROBE) else {
+            return;
+        };
+        match live.recv_timeout(wait) {
             Ok(frame) => {
                 if frame.id.is_some_and(|id| id <= sent) {
                     continue;
@@ -391,6 +447,9 @@ fn stream_sse_live(
                 last_hb = Instant::now();
             }
             Err(RecvTimeoutError::Timeout) => {
+                if deadline_expired(deadline) {
+                    return;
+                }
                 let bytes = if last_hb.elapsed() >= HEARTBEAT_INTERVAL {
                     last_hb = Instant::now();
                     b": keepalive\n\n".as_slice()
@@ -420,7 +479,11 @@ pub(super) fn serve_api_sse(
     last_event_id: Option<&str>,
     state: &Arc<IpcState>,
     shutdown: &AtomicBool,
+    deadline: StreamDeadline,
 ) {
+    let Some(_slot) = acquire_stream_slot(&mut stream) else {
+        return;
+    };
     let wanted = match cursor(last_event_id, query) {
         Ok(wanted) => wanted,
         Err(why) => {
@@ -430,10 +493,12 @@ pub(super) fn serve_api_sse(
     };
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
                 Cache-Control: no-cache, no-store\r\nConnection: close\r\n\r\nretry: 3000\n\n";
-    let Some((mut writer, live, (first, sent))) = open_stream(stream, state, head, |conn| {
-        let (first, sent) = crate::serve::stream::catch_up_store(conn, wanted)?;
-        Ok(((first, sent), sent))
-    }) else {
+    let Some((mut writer, live, (first, sent))) =
+        open_stream(stream, state, head, deadline, |conn| {
+            let (first, sent) = crate::serve::stream::catch_up_store(conn, wanted)?;
+            Ok(((first, sent), sent))
+        })
+    else {
         return;
     };
     for frame in &first {
@@ -441,5 +506,5 @@ pub(super) fn serve_api_sse(
             return;
         }
     }
-    stream_sse_live(&mut writer, &live, shutdown, sent);
+    stream_sse_live(&mut writer, &live, shutdown, deadline, sent);
 }
