@@ -1653,8 +1653,14 @@ fn controller_pack_carries_web_node_modules_and_refuses_symlinks() {
     let nm = ctl.join("web/node_modules");
     std::fs::create_dir_all(nm.join(".pnpm")).unwrap();
     std::fs::create_dir_all(nm.join("pkg")).unwrap();
-    std::fs::write(nm.join(".pnpm/lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-    std::fs::write(nm.join("pkg/index.js"), "module.exports = 1;\n").unwrap();
+    for (rel, bytes) in [
+        (".pnpm/lock.yaml", &b"lockfileVersion: '9.0'\n"[..]),
+        ("pkg/index.js", &b"module.exports = 1;\n"[..]),
+    ] {
+        let p = nm.join(rel);
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     std::os::unix::fs::symlink("pkg", nm.join("pkg-link")).unwrap();
 
     let (key_with, published) = keyed_pack(&artifacts, &ctl, at);
