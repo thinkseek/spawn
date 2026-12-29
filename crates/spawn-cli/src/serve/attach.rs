@@ -4896,6 +4896,7 @@ mod tests {
             herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
             gateway_bridge: None,
             device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
+            agent_leases: Arc::new(crate::serve::agent_lease::AgentLeaseStore::default()),
             test_devices: None,
             cookie_domain: None,
             peers: server.peers(),

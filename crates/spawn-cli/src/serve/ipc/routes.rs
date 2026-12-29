@@ -518,7 +518,8 @@ fn handle_agent_ipc_route(
             &json!({ "error": format!("{BAD_REQUEST}invalid queue item id") }),
         ),
         serve::AgentRoute::List => ipc_agent_get(req, || {
-            serve::agent_list_answer_with_bridge(&req.query, access, sock, &discovery_env, bridge)
+            let e = &discovery_env;
+            serve::agent_list_answer_with_bridge(&req.query, access, sock, e, bridge, None)
         }),
         serve::AgentRoute::Snapshot { address } => ipc_agent_get(req, || {
             serve::agent_snapshot_answer_with_bridge(&address, access, sock, &discovery_env, bridge)
@@ -549,8 +550,13 @@ fn handle_agent_ipc_route(
                 sock,
                 &discovery_env,
                 bridge,
+                None,
             )
         }),
+        serve::AgentRoute::Lease { .. } => IpcResponse::json(
+            405,
+            &json!({ "error": "control leases require HTTP serve" }),
+        ),
         serve::AgentRoute::Queue(queue_route) => {
             handle_agent_ipc_queue_route(queue_route, req, state, access, &discovery_env)
         }

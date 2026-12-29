@@ -1,5 +1,8 @@
 //! HTTP API, SSE/WS dispatch, and static file server for `spawn serve`.
 
+pub(crate) mod agent_lease;
+#[cfg(test)]
+mod agent_lease_tests;
 pub(crate) mod agent_queue;
 mod agent_status;
 mod answers;
@@ -320,14 +323,14 @@ fn serve(flags: &Flags) -> Result<i32, String> {
         local_open: crate::config::serve_local_open(),
         herdr_discovery,
         device_cache: Arc::new(device_auth::DeviceAuthCache::new()),
+        agent_leases: Arc::new(agent_lease::AgentLeaseStore::default()),
         gateway_bridge,
         cookie_domain,
         #[cfg(test)]
         test_devices: None,
         peers: server.peers(),
     };
-    let bound = server.address().to_string();
-    let listen = listen.again(server.address());
+    let (bound, listen) = (server.address().to_string(), listen.again(server.address()));
     let streams = Slots::with_per_peer(limits.slots, Some(limits.per_peer));
     let warm_pools = settings.pools.as_ref().ok().and_then(Clone::clone);
     hardware::start_sampler(warm_pools.as_ref().map(|p| Arc::clone(&p.reader)));
@@ -539,6 +542,7 @@ struct Shared {
     local_open: bool,
     herdr_discovery: spawn_host::HerdrDiscoveryEnv,
     device_cache: Arc<device_auth::DeviceAuthCache>,
+    agent_leases: Arc<agent_lease::AgentLeaseStore>,
     gateway_bridge: Option<attach::GatewayBridgeClient>,
     cookie_domain: Option<String>,
     #[cfg(test)]
@@ -2676,7 +2680,9 @@ fn handle_api_request(
             device_auth::respond_auth_route(r, auth_route, query, &access, shared)
         });
     }
-    if !access.can_mutate() && !is_read_method(guarded.request()) {
+    let is_agent_lease_post = *guarded.request().method() == Method::Post
+        && matches!(parse_agent_route(path), Some(AgentRoute::Lease { .. }));
+    if !access.can_mutate() && !is_read_method(guarded.request()) && !is_agent_lease_post {
         return finish(guarded, refuse_readonly_mutation);
     }
     if path == "/api/push/config" {
@@ -2872,6 +2878,7 @@ pub(super) enum AgentRoute {
     Events { address: TerminalAddress },
     EventsSync { address: TerminalAddress },
     Action { address: TerminalAddress },
+    Lease { address: TerminalAddress },
     Queue(AgentQueueRoute),
     InvalidAddress,
     InvalidQueueId,
@@ -2929,6 +2936,7 @@ pub(super) fn parse_agent_route(path: &str) -> Option<AgentRoute> {
         ("/events/sync", |address| AgentRoute::EventsSync { address }),
         ("/events", |address| AgentRoute::Events { address }),
         ("/action", |address| AgentRoute::Action { address }),
+        ("/lease", |address| AgentRoute::Lease { address }),
         ("/queue/drain", |address| {
             AgentRoute::Queue(AgentQueueRoute::Drain { address })
         }),
@@ -3148,6 +3156,7 @@ pub(in crate::serve) fn agent_list_answer_with_bridge(
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
     gateway_bridge: Option<&attach::GatewayBridgeClient>,
+    agent_leases: Option<&agent_lease::AgentLeaseStore>,
 ) -> Result<answers::Answer, (u16, String)> {
     let include_exited = parse_agents_all_query(query).map_err(|e| (400, e))?;
     let visibility = agent_visibility(access);
@@ -3177,11 +3186,11 @@ pub(in crate::serve) fn agent_list_answer_with_bridge(
             (Err(local_err), Err(_)) => return Err(local_err),
         },
     };
-    Ok(answers::answer(
-        "/api/agents",
-        Ok(agent_list_payload(&terminals)),
-        BAD_REQUEST,
-    ))
+    let mut payload = agent_list_payload(&terminals);
+    if let Some(leases) = agent_leases {
+        leases.attach_to_agent_list(&mut payload["agents"], access);
+    }
+    Ok(answers::answer("/api/agents", Ok(payload), BAD_REQUEST))
 }
 
 fn remote_bridge_for_err<'a>(
@@ -3312,6 +3321,7 @@ pub(in crate::serve) fn agent_action_checked_bytes_with_bridge(
     agent_socket: Option<&Path>,
     discovery_env: &spawn_host::HerdrDiscoveryEnv,
     gateway_bridge: Option<&attach::GatewayBridgeClient>,
+    lease_guard: Option<(&agent_lease::AgentLeaseStore, &AuthPrincipal)>,
 ) -> Result<(u16, Value), (u16, String)> {
     let action: TuiAction = serde_json::from_slice(raw_body).map_err(|e| {
         (
@@ -3320,6 +3330,12 @@ pub(in crate::serve) fn agent_action_checked_bytes_with_bridge(
         )
     })?;
     validate_agent_action(&action)?;
+    if !matches!(action, TuiAction::WaitSettled { .. })
+        && let Some((l, p)) = lease_guard
+        && let Err(c) = l.guard(address.as_str(), p)
+    {
+        return Ok(c);
+    }
     let scope = SocketScope::resolve(agent_socket, discovery_env).map_err(agent_error_tuple)?;
     let remote_target = gateway_bridge.and_then(|bridge| {
         attach::GatewayBridgeClient::split_remote_address(address.as_str())
@@ -3432,6 +3448,8 @@ fn respond_agent_route(
 ) -> Result<(), String> {
     let sock = shared.agent_socket.as_deref();
     let bridge = shared.gateway_bridge.as_ref();
+    let env = &shared.herdr_discovery;
+    let leases = &shared.agent_leases;
     match route {
         AgentRoute::InvalidAddress => respond_error(
             request,
@@ -3442,26 +3460,15 @@ fn respond_agent_route(
             respond_error(request, 400, &format!("{BAD_REQUEST}invalid queue item id"))
         }
         AgentRoute::List => respond_agent_get(request, || {
-            agent_list_answer_with_bridge(query, access, sock, &shared.herdr_discovery, bridge)
+            agent_list_answer_with_bridge(query, access, sock, env, bridge, Some(leases))
         }),
         AgentRoute::Snapshot { address } => respond_agent_get(request, || {
-            agent_snapshot_answer_with_bridge(
-                &address,
-                access,
-                sock,
-                &shared.herdr_discovery,
-                bridge,
-            )
+            let ans = agent_snapshot_answer_with_bridge(&address, access, sock, env, bridge)?;
+            leases.heartbeat(address.as_str(), access);
+            Ok(ans)
         }),
         AgentRoute::Events { address } => respond_agent_get(request, || {
-            agent_events_answer_with_bridge(
-                &address,
-                query,
-                access,
-                sock,
-                &shared.herdr_discovery,
-                bridge,
-            )
+            agent_events_answer_with_bridge(&address, query, access, sock, env, bridge)
         }),
         AgentRoute::EventsSync { address } => respond_post(request, |req| {
             let raw = optional_json_mutation_body(req, access, shared, "an agent events sync")?;
@@ -3474,13 +3481,47 @@ fn respond_agent_route(
                 &raw,
                 &address,
                 sock,
-                &shared.herdr_discovery,
+                env,
                 bridge,
+                Some((leases, access)),
             )
         }),
+        AgentRoute::Lease { address } => respond_agent_lease(request, &address, access, shared),
         AgentRoute::Queue(queue_route) => {
             respond_agent_queue_route(request, queue_route, query, access, shared)
         }
+    }
+}
+
+fn respond_agent_lease(
+    request: Request,
+    address: &TerminalAddress,
+    access: &AuthPrincipal,
+    shared: &Shared,
+) -> Result<(), String> {
+    let (addr, leases) = (address.as_str(), &shared.agent_leases);
+    match request.method() {
+        Method::Get | Method::Head => respond_json(request, 200, &leases.view(addr, access)),
+        Method::Post => respond_post(request, |req| {
+            let raw = read_optional_json_bytes(
+                req,
+                "agent lease",
+                "agent lease expects application/json",
+            )?;
+            let act: agent_lease::LeaseAction = serde_json::from_slice(&raw)
+                .map_err(|e| (400, format!("{BAD_REQUEST}invalid LeaseAction: {e}")))?;
+            if matches!(act, agent_lease::LeaseAction::Heartbeat {}) {
+                if access.is_cookie_auth() && !device_auth::cookie_request_is_same_origin(req) {
+                    return Err((403, "forbidden: cookie heartbeat needs same Origin".into()));
+                }
+            } else {
+                authorize_mutation_request(req, access, shared, "an agent control lease")?;
+            }
+            Ok(leases
+                .apply(addr, access, act)
+                .map_or_else(|e| e, |v| (200, v)))
+        }),
+        _ => respond_not_allowed(request, "GET, HEAD, POST"),
     }
 }
 
