@@ -772,7 +772,8 @@ impl PostgresStore {
             .and_then(|()| self.migrate_schema(database.client_mut()))
             .and_then(|()| Self::node_index(database.client_mut()))
             .and_then(|()| Self::remote_execution_index(database.client_mut()))
-            .and_then(|()| Self::dispatch_watermark_index(database.client_mut()));
+            .and_then(|()| Self::dispatch_watermark_index(database.client_mut()))
+            .and_then(|()| Self::control_record_task_index(database.client_mut()));
         let released = database.release();
         if let ServerMigrationLock::Held(client) = server {
             let _ = client.close();
@@ -814,7 +815,8 @@ impl PostgresStore {
             .and_then(|()| self.migrate_schema(database.client_mut()))
             .and_then(|()| Self::node_index(database.client_mut()))
             .and_then(|()| Self::remote_execution_index(database.client_mut()))
-            .and_then(|()| Self::dispatch_watermark_index(database.client_mut()));
+            .and_then(|()| Self::dispatch_watermark_index(database.client_mut()))
+            .and_then(|()| Self::control_record_task_index(database.client_mut()));
         let released = database.release();
         if let ServerMigrationLock::Held(client) = server {
             let _ = client.close();

@@ -71,24 +71,24 @@ from (
     s.started_at_ms,
     s.ended_at_ms,
     s.launch,
-    (select jsonb_build_object(
-              'cause', x.kind -> 'detail' ->> 'cause',
-              'exit_code', (x.kind -> 'detail' ->> 'exit_code')::integer,
-              'signal', (x.kind -> 'detail' ->> 'signal')::integer,
-              'evidence', x.kind -> 'detail' ->> 'evidence')
-       from spawn_events x
-      where s.execution_id is not null
-        and x.session_id = s.session_id and x.execution_id = s.execution_id
-        and x.event_name = 'execution.ended' and x.source = 'bridge'
-      order by x.id limit 1) as ended,
-    (select max(e.recorded_at_ms) from spawn_events e
-      where s.live and e.session_id = s.session_id
-        and e.event_name = 'execution.end_stalled' and e.execution_id = s.execution_id)
-      as end_stalled_at_ms,
-    (select jsonb_build_object('id', k.id, 'may_reassign', spawn_task_may_reassign(k.id))
-       from mission_tasks k
-      where k.agent_id = s.agent_id and k.session_id = s.session_id and k.state = 'delivered'
-      order by k.id desc limit 1) as delivered_task,
+    case when s.ended_at_ms is not null and s.remote_job_id is null then
+      (select jsonb_build_object(
+                'cause', x.kind -> 'detail' ->> 'cause',
+                'exit_code', (x.kind -> 'detail' ->> 'exit_code')::integer,
+                'signal', (x.kind -> 'detail' ->> 'signal')::integer,
+                'evidence', x.kind -> 'detail' ->> 'evidence')
+         from spawn_events x
+        where s.execution_id is not null
+          and x.session_id = s.session_id and x.execution_id = s.execution_id
+          and x.event_name = 'execution.ended' and x.source = 'bridge'
+        order by x.id limit 1)
+    end as ended,
+    case when s.live then
+      (select max(e.recorded_at_ms) from spawn_events e
+        where e.session_id = s.session_id
+          and e.event_name = 'execution.end_stalled' and e.execution_id = s.execution_id)
+    end as end_stalled_at_ms,
+    case when dt.id is not null then jsonb_build_object('id', dt.id, 'may_reassign', spawn_task_may_reassign(dt.id)) end as delivered_task,
     case when starts_with(s.agent_id, 'agent_resident_')
               and not coalesce(s.live, false)
               and s.remote_job_id is null
@@ -104,23 +104,25 @@ from (
     supervisor_attention_expr!(),
     r" as attention,
     case when s.remote_job_id is not null then s.started_at_ms else
-    (select min(j.recorded_at_ms) from agent_judgements j
-      where j.session_id = s.session_id
-        and j.recorded_at_ms > coalesce((
-              select k.recorded_at_ms from agent_judgements k
-               where k.session_id = s.session_id and k.state is distinct from s.state
-               order by k.recorded_at_ms desc limit 1), 0)
-    ) end as state_since_ms,
+      (select j.recorded_at_ms from agent_judgements j
+        where j.session_id = s.session_id
+          and j.recorded_at_ms > coalesce((
+                select k.recorded_at_ms from agent_judgements k
+                 where k.session_id = s.session_id and k.state is distinct from s.state
+                 order by k.recorded_at_ms desc limit 1), 0)
+        order by j.recorded_at_ms asc limit 1)
+    end as state_since_ms,
     case when ",
     supervisor_attention_expr!(),
     r" then
-      (select min(j.recorded_at_ms) from agent_judgements j
+      (select j.recorded_at_ms from agent_judgements j
         where j.session_id = s.session_id
           and j.recorded_at_ms > coalesce((
                 select k.recorded_at_ms from agent_judgements k
                  where k.session_id = s.session_id
                    and not coalesce((k.observation ->> 'attention')::boolean, false)
-                 order by k.recorded_at_ms desc limit 1), 0))
+                 order by k.recorded_at_ms desc limit 1), 0)
+        order by j.recorded_at_ms asc limit 1)
     end as attention_since_ms,
     (select left(coalesce(c.action ->> 'prompt', c.action ->> 'text'), 600)
        from spawn_commands c
@@ -132,12 +134,7 @@ from (
       'current_tool', ot.tool_name,
       'current_tool_at_ms', ot.started_at_ms,
       'current_tool_summary', ot.summary,
-      'jobs', (select coalesce(jsonb_agg(jsonb_build_object(
-                 'id', j.job_id, 'kind', j.job_kind, 'started_at_ms', j.started_at_ms,
-                 'age_ms', spawn_now_ms() - j.started_at_ms) order by j.session_seq), '[]'::jsonb)
-                 from agent_open_jobs j
-                where j.session_id = s.session_id
-                  and j.execution_id = s.execution_id and s.live),
+      'jobs', coalesce(jb.jobs, '[]'::jsonb),
       'last_event_name', le.event_name,
       'last_event_at_ms', case when s.remote_job_id is not null
                                then greatest(le.recorded_at_ms, (s.vouch ->> 'vouched_at_ms')::bigint, s.started_at_ms)
@@ -154,16 +151,31 @@ from (
     ) as activity
   from spawn_agent_runtime s
   left join spawn_session_state p on p.session_id = s.session_id and s.remote_job_id is null
+  left join (
+    select distinct on (k.session_id, k.agent_id) k.session_id, k.agent_id, k.id
+      from mission_tasks k
+     where k.state = 'delivered'
+     order by k.session_id, k.agent_id, k.id desc) dt
+    on dt.agent_id = s.agent_id and dt.session_id = s.session_id
+  left join (
+    select j.session_id, j.execution_id,
+           jsonb_agg(jsonb_build_object(
+             'id', j.job_id, 'kind', j.job_kind, 'started_at_ms', j.started_at_ms,
+             'age_ms', spawn_now_ms() - j.started_at_ms) order by j.session_seq) as jobs
+      from agent_open_jobs j
+     group by j.session_id, j.execution_id) jb
+    on s.live and jb.session_id = s.session_id and jb.execution_id = s.execution_id
   left join lateral (
     select e.event_name, e.recorded_at_ms, e.session_seq from spawn_events e
-     where s.live and e.session_id = s.session_id and e.execution_id = s.execution_id
+     where s.live and s.remote_job_id is null and e.session_id = s.session_id and e.execution_id = s.execution_id
        and e.event_name in ('message.received', 'turn.stopped', 'turn.failed')
      order by e.session_seq desc limit 1) t on true
   left join lateral (
     select o.tool_name, o.started_at_ms, e.kind -> 'detail' ->> 'summary' as summary
       from agent_open_tools o
       join spawn_events e on e.session_id = o.session_id and e.session_seq = o.session_seq
-     where s.live and o.session_id = s.session_id and o.execution_id = s.execution_id
+     where s.live and s.remote_job_id is null and coalesce(p.tool_calls, 0) > 0
+       and o.session_id = s.session_id and o.execution_id = s.execution_id
        and o.session_seq > coalesce(t.session_seq, 0)
      order by o.session_seq desc limit 1) ot on true
   left join lateral (
@@ -173,7 +185,7 @@ from (
   left join lateral (
     select e.kind -> 'detail' ->> 'state' as state, e.session_seq, e.recorded_at_ms
       from spawn_events e
-     where s.live and e.session_id = s.session_id and e.event_name = 'screen.observed'
+     where s.live and s.remote_job_id is null and e.session_id = s.session_id and e.event_name = 'screen.observed'
        and e.execution_id = s.execution_id
      order by e.id desc limit 1) sc on true
 ) a"
@@ -181,16 +193,55 @@ from (
 
 pub(crate) const FLEET_HEALTH: &str = r"
 with
-  now as (select spawn_now_ms() as ms),
+  now as materialized (select spawn_now_ms() as ms),
+  recent_human as materialized (
+    select c.id, c.principal, c.session_id, c.action, c.created_at_ms, c.finished_at_ms, c.succeeded
+      from spawn_commands c, now
+     where c.principal in ('human', 'spawn')
+       and c.created_at_ms >= now.ms - 86400000 and c.created_at_ms < now.ms),
+  human_marked as (
+    select w.id, w.principal, w.session_id, w.action, w.created_at_ms,
+           not coalesce(lag(w.succeeded) over k is false and lag(w.finished_at_ms) over k <= w.created_at_ms
+                        and w.created_at_ms - lag(w.finished_at_ms) over k <= 3600000, false) as starts
+      from (select * from recent_human union all
+            select p.id, p.principal, p.session_id, p.action, p.created_at_ms, p.finished_at_ms, p.succeeded
+              from (select principal, session_id, action, min(id) as first_id from recent_human group by 1, 2, 3) g
+             cross join lateral (select c.id, c.principal, c.session_id, c.action, c.created_at_ms, c.finished_at_ms, c.succeeded
+                                   from spawn_commands c
+                                  where c.session_id = g.session_id and c.principal = g.principal and c.id < g.first_id and c.action = g.action
+                                  order by c.id desc limit 1) p) w
+    window k as (partition by w.principal, w.session_id, w.action order by w.id)),
+  human_intents_24h as materialized (
+    select count(*) as n
+      from (select 1 from (select m.principal, m.session_id, m.action, m.created_at_ms,
+                                  sum(case when m.starts then 1 else 0 end) over (partition by m.principal, m.session_id, m.action order by m.id) as chain
+                             from human_marked m) c, now
+             group by principal, session_id, action, chain, now.ms
+            having min(created_at_ms) >= now.ms - 86400000 and min(created_at_ms) < now.ms) x),
   decided as (
-    select d.tier, count(*) as n
-      from spawn_decisions d
-     where d.at_ms >= (select ms from now) - 86400000 and d.at_ms < (select ms from now)
-     group by d.tier),
-  hour as (
+    select t.tier, sum(t.n)::bigint as n
+      from (
+        select case when j.observation ->> 'judge' = 'rules' then 'rules' else 'model' end as tier, count(*) as n
+          from agent_judgements j, now
+         where j.recorded_at_ms >= now.ms - 86400000 and j.recorded_at_ms < now.ms
+         group by 1
+        union all
+        select case c.principal when 'spawn-dispatch' then 'dispatcher'
+                                when 'spawn_supervisor' then 'supervisor'
+                                when 'spawn-liveness' then 'liveness'
+                                else c.principal end as tier, count(*) as n
+          from spawn_commands c, now
+         where c.principal not in ('human', 'spawn')
+           and c.created_at_ms >= now.ms - 86400000 and c.created_at_ms < now.ms
+         group by 1
+        union all
+        select 'human' as tier, n from human_intents_24h where n > 0
+      ) t
+     group by t.tier),
+  hour as materialized (
     select j.observation
-      from agent_judgements j
-     where j.recorded_at_ms > (select ms from now) - 3600000),
+      from agent_judgements j, now
+     where j.recorded_at_ms > now.ms - 3600000),
   live_ms as (
     select coalesce(sum(greatest(0,
              least(coalesce(x.ended_at_ms, now.ms), now.ms)
@@ -198,12 +249,14 @@ with
       from agent_executions x, now
      where coalesce(x.ended_at_ms, now.ms) > now.ms - 86400000),
   intervened as (
-    select count(*) as n from spawn_interventions v
-     where v.at_ms >= (select ms from now) - 86400000 and v.at_ms < (select ms from now)),
-  events as (
-    select e.event_name from spawn_events e
+    select (select n from human_intents_24h)
+         + (select count(*) from spawn_interventions v
+             where v.kind <> 'command'
+               and v.at_ms >= (select ms from now) - 86400000 and v.at_ms < (select ms from now)) as n),
+  events as materialized (
+    select e.event_name from spawn_events e, now
      where e.event_name in ('tool.started', 'tool.failed', 'turn.failed')
-       and e.recorded_at_ms > (select ms from now) - 3600000),
+       and e.recorded_at_ms > now.ms - 3600000),
   status as materialized (
     select live, coalesce(state, 'UNKNOWN') as state
       from agent_status)

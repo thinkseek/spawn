@@ -446,43 +446,32 @@ select jsonb_build_object('streaks', coalesce((
 // on a healthy non-degraded node, until the fault ages past 4 hours (preventing permanent
 // starvation deadlocks when `gate_fault_strikes` routes subsequent gates to other nodes).
 pub(crate) const NODE_GATE_HOST_FAULTS: &str = r"
-with gate_jobs as (
-  select j.job_id, j.node_id, j.task_id, j.mission_id, j.kind, j.finished_at_ms,
-         spawn_jsonb_or_null(j.result ->> 'verdict_raw') as verdict
-    from spawn_remote_jobs j
-   where j.kind in ('gate', 'gate_shadow')
-     and j.node_id is not null
-     and j.finished_at_ms is not null
-),
-classified as (
-  select *,
-         (verdict ->> 'host_fault' = 'true'
-          and verdict ->> 'on' = 'candidate and base'
-          and coalesce(verdict ->> 'evidence', '') is distinct from 'validator_defect')
-           as candidate_base_fault
-    from gate_jobs
-),
-numbered as (
-  select c.*,
-         row_number() over (partition by node_id order by finished_at_ms desc, job_id desc) as rn
-    from classified c
-),
+with now as (select spawn_now_ms() as ms),
 latest as (
-  select * from numbered where rn = 1 and candidate_base_fault
-),
-recent as (
-  select node_id,
-         count(*) filter (where candidate_base_fault
-                          and finished_at_ms >= spawn_now_ms() - 86_400_000) as faults_24h,
-         coalesce(jsonb_agg(distinct nullif(verdict ->> 'scenario', '') order by nullif(verdict ->> 'scenario', ''))
-                    filter (where candidate_base_fault
-                             and finished_at_ms >= spawn_now_ms() - 86_400_000), '[]'::jsonb) as scenarios_24h
-    from classified
-   group by node_id
+  select n.name, n.node_id, n.gate_fault_strikes, n.degraded,
+         l.job_id, l.task_id, l.mission_id, l.kind, l.finished_at_ms, l.verdict
+    from spawn_node_state n
+    cross join now
+    cross join lateral (
+      select j.job_id, j.task_id, j.mission_id, j.kind, j.finished_at_ms,
+             spawn_jsonb_or_null(j.result ->> 'verdict_raw') as verdict
+        from spawn_remote_jobs j
+       where j.node_id = n.node_id
+         and j.kind in ('gate', 'gate_shadow')
+         and j.node_id is not null
+         and j.finished_at_ms is not null
+       order by j.finished_at_ms desc, j.job_id desc
+       limit 1
+    ) l
+   where n.node_id is not null
+     and l.verdict ->> 'host_fault' = 'true'
+     and l.verdict ->> 'on' = 'candidate and base'
+     and coalesce(l.verdict ->> 'evidence', '') is distinct from 'validator_defect'
+     and (l.finished_at_ms >= now.ms - 14_400_000 or n.degraded)
 )
 select jsonb_build_object('nodes', coalesce((
   select jsonb_agg(jsonb_build_object(
-           'node', n.name,
+           'node', l.name,
            'node_id', l.node_id,
            'job_id', l.job_id,
            'job_kind', l.kind,
@@ -493,13 +482,29 @@ select jsonb_build_object('nodes', coalesce((
            'runs', l.verdict ->> 'runs',
            'reason', l.verdict ->> 'reason',
            'faults_24h', coalesce(r.faults_24h, 0),
-           'scenarios_24h', r.scenarios_24h,
-           'gate_fault_strikes', n.gate_fault_strikes,
-           'degraded', n.degraded) order by n.name)
+           'scenarios_24h', coalesce(r.scenarios_24h, '[]'::jsonb),
+           'gate_fault_strikes', l.gate_fault_strikes,
+           'degraded', l.degraded) order by l.name)
     from latest l
-    join spawn_node_state n on n.node_id = l.node_id
-    left join recent r on r.node_id = l.node_id
-   where l.finished_at_ms >= spawn_now_ms() - 14_400_000 or n.degraded
+    cross join now
+    left join lateral (
+      select count(*) filter (where c.fault) as faults_24h,
+             coalesce(jsonb_agg(distinct nullif(c.verdict ->> 'scenario', '') order by nullif(c.verdict ->> 'scenario', ''))
+                        filter (where c.fault), '[]'::jsonb) as scenarios_24h
+        from (
+          select v.verdict,
+                 (v.verdict ->> 'host_fault' = 'true'
+                  and v.verdict ->> 'on' = 'candidate and base'
+                  and coalesce(v.verdict ->> 'evidence', '') is distinct from 'validator_defect') as fault
+            from spawn_remote_jobs j
+            cross join lateral (select spawn_jsonb_or_null(j.result ->> 'verdict_raw') as verdict) v
+           where j.node_id = l.node_id
+             and j.kind in ('gate', 'gate_shadow')
+             and j.node_id is not null
+             and j.finished_at_ms is not null
+             and j.finished_at_ms >= now.ms - 86_400_000
+        ) c
+    ) r on true
 ), '[]'::jsonb)) as payload";
 
 pub(crate) const DEPLOYS: &str = concat!(

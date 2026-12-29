@@ -115,6 +115,10 @@ const NODE_INDEX: &str = "((kind -> 'detail' -> 'record' ->> 'type'), (kind -> '
 const REMOTE_EXECUTION_INDEX: &str = "(execution_id, id) where execution_id is not null and (source = 'usage' or event_name = 'agent.observed')";
 const DISPATCH_WATERMARK_INDEX: &str = "(commit_xid, id) where event_name <> 'agent.observed' \
     and not (event_name = 'node.recorded' and kind -> 'detail' -> 'record' ->> 'type' = 'node.heartbeat')";
+const CONTROL_RECORD_TASK_INDEX: &str = "((kind -> 'detail' -> 'record' ->> 'task'), session_seq) \
+    where session_id = 'session_control' and event_name = 'control.recorded' \
+      and (kind -> 'detail' -> 'record' ->> 'id') is null \
+      and (kind -> 'detail' -> 'record' ->> 'task') is not null";
 
 pub(crate) const INDEX_LOCK: i32 = 1_399_957_405;
 const INDEX_LOCK_WAIT: Duration = Duration::from_mins(2);
@@ -172,6 +176,10 @@ impl PostgresStore {
             ("spawn_events_node", NODE_INDEX),
             ("spawn_events_remote_execution", REMOTE_EXECUTION_INDEX),
             ("spawn_events_dispatch_watermark", DISPATCH_WATERMARK_INDEX),
+            (
+                "spawn_events_control_record_task",
+                CONTROL_RECORD_TASK_INDEX,
+            ),
         ] {
             tx.batch_execute(&format!(
                 "create index if not exists {name} on spawn_events {spec}"
@@ -199,6 +207,16 @@ impl PostgresStore {
             client,
             "spawn_events_dispatch_watermark",
             DISPATCH_WATERMARK_INDEX,
+        )
+    }
+
+    pub(crate) fn control_record_task_index(
+        client: &mut postgres::Client,
+    ) -> Result<(), StoreError> {
+        Self::concurrent_index(
+            client,
+            "spawn_events_control_record_task",
+            CONTROL_RECORD_TASK_INDEX,
         )
     }
 

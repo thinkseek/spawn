@@ -103,7 +103,7 @@ begin
             select q.id, q.session_id
               from spawn_agent_queue q
              where q.status = 'delivering' and coalesce(q.claimed_at_ms, q.updated_at_ms) + q.lease_ms <= v_now
-             order by q.session_id, q.id limit v_max_row_deletes
+             order by hashtext(q.session_id), q.session_id, q.id limit v_max_row_deletes
         loop
             if v_last_session is distinct from v_q.session_id then
                 perform pg_advisory_xact_lock(1399957401, hashtext(v_q.session_id));
