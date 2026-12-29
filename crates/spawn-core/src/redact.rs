@@ -52,46 +52,61 @@ impl Trace {
 
 /// `text` with every credential of an obvious shape replaced by
 pub fn redact(text: &str) -> String {
-    run(text, Policy::Log, None)
+    run_cow(text, Policy::Log, None).into_owned()
 }
 
 /// Redact a structured record's string value with the precision policy used by
 /// the handoff/contract credential gate. See [`Policy::Record`].
 pub fn redact_record(text: &str) -> String {
-    run(text, Policy::Record, None)
+    run_cow(text, Policy::Record, None).into_owned()
 }
 
 /// [`redact`] plus the rule and exact span each replacement matched.
 pub fn redact_traced(text: &str) -> (String, Vec<RedactionHit>) {
     let mut trace = Trace::default();
-    let out = run(text, Policy::Log, Some(&mut trace));
+    let out = run_cow(text, Policy::Log, Some(&mut trace)).into_owned();
     (out, trace.hits)
 }
 
 /// [`redact_record`] plus the rule and exact span each replacement matched.
 pub fn redact_record_traced(text: &str) -> (String, Vec<RedactionHit>) {
     let mut trace = Trace::default();
-    let out = run(text, Policy::Record, Some(&mut trace));
+    let out = run_cow(text, Policy::Record, Some(&mut trace)).into_owned();
     (out, trace.hits)
 }
 
-fn run(text: &str, policy: Policy, mut trace: Option<&mut Trace>) -> String {
-    let text = private_keys(text, policy, trace.as_deref_mut());
-    let text = prefixed_keys(&text, trace.as_deref_mut());
-    let text = bearer(&text, trace.as_deref_mut());
-    let text = headers(&text, trace.as_deref_mut());
-    let text = userinfo(&text, trace.as_deref_mut());
-    let text = json_keys(&text, trace.as_deref_mut());
-    let text = flags(&text, trace.as_deref_mut());
-    assignments(&text, trace)
+fn apply(input: Cow<'_, str>, step: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'_, str> {
+    if let Cow::Owned(out) = step(&input) {
+        return Cow::Owned(out);
+    }
+    input
+}
+
+fn run_cow<'a>(text: &'a str, policy: Policy, mut trace: Option<&mut Trace>) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(text);
+    text = apply(text, |s| private_keys(s, policy, trace.as_deref_mut()));
+    text = apply(text, |s| prefixed_keys(s, trace.as_deref_mut()));
+    text = apply(text, |s| bearer(s, trace.as_deref_mut()));
+    text = apply(text, |s| headers(s, trace.as_deref_mut()));
+    text = apply(text, |s| userinfo(s, trace.as_deref_mut()));
+    text = apply(text, |s| json_keys(s, trace.as_deref_mut()));
+    text = apply(text, |s| flags(s, trace.as_deref_mut()));
+    apply(text, |s| assignments(s, trace))
+}
+
+fn redact_in_place(text: &mut String) -> bool {
+    if let Cow::Owned(out) = run_cow(text, Policy::Log, None) {
+        *text = out;
+        return true;
+    }
+    false
 }
 
 /// Redact the free-text fields of `kind`: engine and command errors,
 pub fn redact_event(kind: &mut EventKind) {
-    let clean = |text: &mut String| *text = redact(text);
     let clean_opt = |opt: &mut Option<String>| {
         if let Some(text) = opt {
-            clean(text);
+            redact_in_place(text);
         }
     };
     match kind {
@@ -104,19 +119,17 @@ pub fn redact_event(kind: &mut EventKind) {
         | EventKind::ToolCompleted {
             output_preview: Some(error),
             ..
-        } => clean(error),
-        EventKind::ScreenObserved { evidence, .. } => clean(evidence),
+        } => {
+            redact_in_place(error);
+        }
+        EventKind::ScreenObserved { evidence, .. } => {
+            redact_in_place(evidence);
+        }
         EventKind::ToolStarted {
             summary: Some(summary),
             summary_whole,
             ..
-        } => {
-            let before = summary.clone();
-            clean(summary);
-            if *summary != before {
-                *summary_whole = false;
-            }
-        }
+        } => *summary_whole &= !redact_in_place(summary),
         EventKind::ObservationRecorded { observation } => {
             clean_opt(&mut observation.human_question);
             clean_opt(&mut observation.attention_reason);
@@ -134,7 +147,7 @@ pub fn redact_event(kind: &mut EventKind) {
             message_id, model, ..
         } => {
             *message_id = safe_key(message_id);
-            clean(model);
+            redact_in_place(model);
         }
         EventKind::AgentQueueUpdated { summary, error, .. } => {
             clean_opt(summary);
@@ -153,9 +166,13 @@ fn key_digest(text: &str) -> String {
 }
 
 pub(crate) fn safe_key(text: &str) -> String {
-    if redact(text) != text {
+    if matches!(run_cow(text, Policy::Log, None), Cow::Owned(_)) {
         redacted_key(text)
-    } else if text.starts_with(&format!("{REDACTED}:")) || text.starts_with("literal:") {
+    } else if text
+        .strip_prefix(REDACTED)
+        .is_some_and(|rest| rest.starts_with(':'))
+        || text.starts_with("literal:")
+    {
         format!("literal:sha256:{}", key_digest(text))
     } else {
         text.to_string()
@@ -165,18 +182,32 @@ pub(crate) fn safe_key(text: &str) -> String {
 /// Apply credential redaction to every string key and value in a JSON payload.
 pub fn redact_strings(value: &mut Value) {
     match value {
-        Value::String(text) => *text = redact(text),
+        Value::String(text) => {
+            redact_in_place(text);
+        }
         Value::Array(items) => items.iter_mut().for_each(redact_strings),
         Value::Object(fields) => {
-            let original = std::mem::take(fields);
-            for (key, mut child) in original {
+            if fields
+                .keys()
+                .all(|key| matches!(run_cow(key, Policy::Log, None), Cow::Borrowed(_)))
+            {
+                fields.values_mut().for_each(redact_strings);
+                return;
+            }
+            for (key, mut child) in std::mem::take(fields) {
                 redact_strings(&mut child);
-                let base = redact(&key);
-                let mut unique = base.clone();
-                let mut suffix = 1usize;
-                while fields.contains_key(&unique) {
+                let mut unique = match run_cow(&key, Policy::Log, None) {
+                    Cow::Owned(out) => out,
+                    Cow::Borrowed(_) => key,
+                };
+                if fields.contains_key(&unique) {
+                    let base = unique;
+                    let mut suffix = 1usize;
                     unique = format!("{base}#{suffix}");
-                    suffix += 1;
+                    while fields.contains_key(&unique) {
+                        suffix += 1;
+                        unique = format!("{base}#{suffix}");
+                    }
                 }
                 fields.insert(unique, child);
             }
@@ -187,6 +218,17 @@ pub fn redact_strings(value: &mut Value) {
 
 fn word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn ends_with_ignore_ascii_case(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn contains_ignore_ascii_case(bytes: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && bytes
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn word_boundary(bytes: &[u8], at: usize) -> bool {
@@ -201,37 +243,40 @@ fn skip_hspace(bytes: &[u8], at: usize) -> usize {
     skip_while(bytes, at, |b| b == b' ' || b == b'\t')
 }
 
-fn text_of(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes)
-        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
-}
-
-fn rewrite_bytes(
-    text: &str,
+fn rewrite_bytes<'a>(
+    text: &'a str,
     rule: &'static str,
     mut trace: Option<&mut Trace>,
+    trigger: impl Fn(u8) -> bool,
     mut step: impl FnMut(&[u8], usize) -> Result<(usize, usize), usize>,
-) -> String {
+) -> Cow<'a, str> {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while at < bytes.len() {
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut at = 0usize;
+    while let Some(offset) = bytes[at..].iter().position(|&b| trigger(b)) {
+        at += offset;
         match step(bytes, at) {
             Ok((keep_to, skip_to)) => {
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.push(rule, &bytes[keep_to..skip_to]);
                 }
-                out.extend_from_slice(&bytes[at..keep_to]);
-                out.extend_from_slice(REDACTED.as_bytes());
+                let buf = out.get_or_insert_with(|| String::with_capacity(bytes.len()));
+                buf.push_str(&text[copied..keep_to]);
+                buf.push_str(REDACTED);
+                copied = skip_to;
                 at = skip_to;
             }
-            Err(n) => {
-                out.extend_from_slice(&bytes[at..at + n]);
-                at += n;
-            }
+            Err(n) => at += n,
         }
     }
-    text_of(out)
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn redact_span(bytes: &[u8], start: usize, end: usize) -> Option<(usize, usize)> {
@@ -250,6 +295,9 @@ const KEY_RUN: usize = 2;
 const STRAY_KEY_ROW: usize = 60;
 
 fn private_keys<'a>(text: &'a str, policy: Policy, mut trace: Option<&mut Trace>) -> Cow<'a, str> {
+    if text.len() < 25 {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::new();
     let mut copied = 0;
     let mut cut = |start: usize, stop: usize| {
@@ -522,7 +570,7 @@ fn gutter(c: char) -> bool {
         || "\u{2502}\u{2503}\u{2551}|\u{23bf}".contains(c)
 }
 
-fn prefixed_keys(text: &str, trace: Option<&mut Trace>) -> String {
+fn prefixed_keys<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
     const PREFIXES: [(&str, usize); 7] = [
         ("github_pat_", 20),
         ("ghp_", 20),
@@ -532,7 +580,8 @@ fn prefixed_keys(text: &str, trace: Option<&mut Trace>) -> String {
         ("ghr_", 20),
         ("sk-", 16),
     ];
-    rewrite_bytes(text, "prefixed-key", trace, |bytes, at| {
+    let trigger = |b| matches!(b, b'g' | b's' | b'A');
+    rewrite_bytes(text, "prefixed-key", trace, trigger, |bytes, at| {
         if word_boundary(bytes, at) {
             let length = PREFIXES.iter().find_map(|(prefix, least)| {
                 let rest = bytes[at..].strip_prefix(prefix.as_bytes())?;
@@ -578,8 +627,9 @@ pub fn elided_sk_key_len(bytes: &[u8]) -> Option<usize> {
     (tail >= 4).then_some(3 + head + dots + tail)
 }
 
-fn bearer(text: &str, trace: Option<&mut Trace>) -> String {
-    rewrite_bytes(text, "bearer-token", trace, |bytes, at| {
+fn bearer<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
+    let trigger = |b| matches!(b, b'b' | b'B');
+    rewrite_bytes(text, "bearer-token", trace, trigger, |bytes, at| {
         if word_boundary(bytes, at) && starts_with_ignoring_case(bytes, at, "bearer") {
             let start = skip_hspace(bytes, at + 6);
             let end = skip_while(bytes, start, |b| {
@@ -826,17 +876,19 @@ enum CredentialHeader {
 }
 
 fn classify_credential_header(name: impl AsRef<[u8]>) -> Option<CredentialHeader> {
-    let name = name.as_ref().to_ascii_lowercase();
-    match name.as_slice() {
-        b"authorization" | b"proxy-authorization" => Some(CredentialHeader::SchemeCarrying),
-        b"cookie" => Some(CredentialHeader::BareValue),
-        rest if [&b"-token"[..], b"-key", b"-secret", b"-password"]
+    let name = name.as_ref();
+    if name.eq_ignore_ascii_case(b"authorization")
+        || name.eq_ignore_ascii_case(b"proxy-authorization")
+    {
+        Some(CredentialHeader::SchemeCarrying)
+    } else if name.eq_ignore_ascii_case(b"cookie")
+        || [b"-token".as_slice(), b"-key", b"-secret", b"-password"]
             .iter()
-            .any(|suffix| rest.ends_with(suffix)) =>
-        {
-            Some(CredentialHeader::BareValue)
-        }
-        _ => None,
+            .any(|suffix| ends_with_ignore_ascii_case(name, suffix))
+    {
+        Some(CredentialHeader::BareValue)
+    } else {
+        None
     }
 }
 
@@ -888,9 +940,13 @@ fn bare_value_end(bytes: &[u8], start: usize, opening_quote: Option<u8>) -> usiz
     }
 }
 
-fn headers(text: &str, trace: Option<&mut Trace>) -> String {
+fn headers<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
+    if !text.as_bytes().iter().any(|&b| b == b':' || b == b'=') {
+        return Cow::Borrowed(text);
+    }
     let mut authority_host_start: Option<usize> = None;
-    rewrite_bytes(text, "credential-header", trace, |bytes, at| {
+    let trigger = |b: u8| b == b':' || b == b'-' || b.is_ascii_alphanumeric();
+    rewrite_bytes(text, "credential-header", trace, trigger, |bytes, at| {
         if let Some(host_start) = authority_host_start_at(bytes, at) {
             authority_host_start = Some(host_start);
         }
@@ -1102,8 +1158,12 @@ fn userinfo_token_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
-fn userinfo(text: &str, trace: Option<&mut Trace>) -> String {
-    rewrite_bytes(text, "url-userinfo", trace, |bytes, at| {
+fn userinfo<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
+    if !text.as_bytes().contains(&b'@') {
+        return Cow::Borrowed(text);
+    }
+    let trigger = |b| b == b':';
+    rewrite_bytes(text, "url-userinfo", trace, trigger, |bytes, at| {
         if bytes[at..].starts_with(b"://") {
             let start = at + 3;
             let token = &bytes[start..userinfo_token_end(bytes, start)];
@@ -1182,30 +1242,30 @@ fn scan_double_quoted_end(bytes: &[u8], start: usize) -> usize {
 fn secret_name(name: &[u8]) -> bool {
     const ENDINGS: [&str; 6] = ["TOKEN", "SECRET", "KEY", "AUTH", "CREDENTIALS", "COOKIE"];
     const WITHIN: [&str; 2] = ["PASS", "PWD"];
-    let upper = name.to_ascii_uppercase();
-    ENDINGS.iter().any(|w| upper.ends_with(w.as_bytes()))
+    ENDINGS
+        .iter()
+        .any(|ending| ends_with_ignore_ascii_case(name, ending.as_bytes()))
         || WITHIN
             .iter()
-            .any(|w| upper.windows(w.len()).any(|win| win == w.as_bytes()))
+            .any(|within| contains_ignore_ascii_case(name, within.as_bytes()))
 }
 
-fn json_keys(text: &str, trace: Option<&mut Trace>) -> String {
-    rewrite_bytes(text, "json-secret-key", trace, |bytes, at| {
-        if bytes[at] == b'"' {
-            let close = skip_while(bytes, at + 1, word_byte);
-            if close > at + 1
-                && bytes.get(close) == Some(&b'"')
-                && secret_name(&bytes[at + 1..close])
-            {
-                let colon = skip_hspace(bytes, close + 1);
-                if bytes.get(colon) == Some(&b':') {
-                    let quote = skip_hspace(bytes, colon + 1);
-                    if bytes.get(quote) == Some(&b'"') {
-                        let value = quote + 1;
-                        let end = scan_double_quoted_end(bytes, value);
-                        if let Some(span) = redact_span(bytes, value, end) {
-                            return Ok(span);
-                        }
+fn json_keys<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
+    if !text.as_bytes().contains(&b':') {
+        return Cow::Borrowed(text);
+    }
+    let trigger = |b| b == b'"';
+    rewrite_bytes(text, "json-secret-key", trace, trigger, |bytes, at| {
+        let close = skip_while(bytes, at + 1, word_byte);
+        if close > at + 1 && bytes.get(close) == Some(&b'"') && secret_name(&bytes[at + 1..close]) {
+            let colon = skip_hspace(bytes, close + 1);
+            if bytes.get(colon) == Some(&b':') {
+                let quote = skip_hspace(bytes, colon + 1);
+                if bytes.get(quote) == Some(&b'"') {
+                    let value = quote + 1;
+                    let end = scan_double_quoted_end(bytes, value);
+                    if let Some(span) = redact_span(bytes, value, end) {
+                        return Ok(span);
                     }
                 }
             }
@@ -1214,68 +1274,65 @@ fn json_keys(text: &str, trace: Option<&mut Trace>) -> String {
     })
 }
 
-fn flags(text: &str, trace: Option<&mut Trace>) -> String {
-    let lower = text.to_ascii_lowercase();
-    let mut line_start = 0;
-    rewrite_bytes(text, "credential-flag", trace, |bytes, at| {
-        if bytes[at] == b'\n' {
-            line_start = at + 1;
+fn scan_flag_arg(bytes: &[u8], line_start: usize, raw: usize) -> Option<(usize, usize)> {
+    let first_q = bytes.get(raw).copied().filter(|b| b"\"'".contains(b));
+    let outer_quote = open_quote_on_line(bytes, line_start, raw);
+    let mut end = raw;
+    let mut first_end = None;
+    while end < bytes.len() && !bytes[end].is_ascii_whitespace() && !b";&|)><".contains(&bytes[end])
+    {
+        if let Some(&q @ (b'"' | b'\'')) = bytes.get(end).filter(|b| b"\"'".contains(b)) {
+            if outer_quote == Some(q)
+                && (end > raw
+                    || bytes
+                        .get(raw + 1)
+                        .is_none_or(|b| b.is_ascii_whitespace() || b",;})]".contains(b)))
+            {
+                break;
+            }
+            let inner_start = end + 1;
+            let inner_end = match q {
+                b'"' => scan_double_quoted_end(bytes, inner_start),
+                _ => skip_while(bytes, inner_start, |b| {
+                    b != q && !matches!(b, b'\n' | b'\r')
+                }),
+            };
+            if end > raw && bytes.get(inner_end) != Some(&q) {
+                break;
+            }
+            let close = inner_end + usize::from(bytes.get(inner_end) == Some(&q));
+            if first_end.is_none() && end == raw {
+                first_end = Some((inner_start, inner_end, close));
+            }
+            end = close;
+        } else if bytes[end] == b'\\'
+            && end + 1 < bytes.len()
+            && !matches!(bytes[end + 1], b'\n' | b'\r')
+        {
+            end += 2;
+        } else {
+            end += 1;
         }
-        if (at == 0 || bytes[at - 1].is_ascii_whitespace()) && bytes[at] == b'-' {
+    }
+    if first_q.is_some()
+        && let Some((s, e, close)) = first_end
+        && close == end
+    {
+        return (e > s).then_some((s, e));
+    }
+    (end > raw).then_some((raw, end))
+}
+
+fn flags<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
+    let trigger = |b| b == b'-';
+    rewrite_bytes(text, "credential-flag", trace, trigger, |bytes, at| {
+        if at == 0 || bytes[at - 1].is_ascii_whitespace() {
             let flag_end = skip_while(bytes, at, |b| !b.is_ascii_whitespace() && b != b'=');
             let flag = &bytes[at..flag_end];
-            let line = &lower[line_start..at];
-            let scan_arg = |raw: usize| -> Option<(usize, usize)> {
-                let first_q = bytes.get(raw).copied().filter(|b| b"\"'".contains(b));
-                let outer_quote = open_quote_on_line(bytes, line_start, raw);
-                let mut end = raw;
-                let mut first_end = None;
-                while end < bytes.len()
-                    && !bytes[end].is_ascii_whitespace()
-                    && !b";&|)><".contains(&bytes[end])
-                {
-                    if let Some(&q @ (b'"' | b'\'')) = bytes.get(end).filter(|b| b"\"'".contains(b))
-                    {
-                        if outer_quote == Some(q)
-                            && (end > raw
-                                || bytes.get(raw + 1).is_none_or(|b| {
-                                    b.is_ascii_whitespace() || b",;})]".contains(b)
-                                }))
-                        {
-                            break;
-                        }
-                        let inner_start = end + 1;
-                        let inner_end = match q {
-                            b'"' => scan_double_quoted_end(bytes, inner_start),
-                            _ => skip_while(bytes, inner_start, |b| {
-                                b != q && !matches!(b, b'\n' | b'\r')
-                            }),
-                        };
-                        if end > raw && bytes.get(inner_end) != Some(&q) {
-                            break;
-                        }
-                        let close = inner_end + usize::from(bytes.get(inner_end) == Some(&q));
-                        if first_end.is_none() && end == raw {
-                            first_end = Some((inner_start, inner_end, close));
-                        }
-                        end = close;
-                    } else if bytes[end] == b'\\'
-                        && end + 1 < bytes.len()
-                        && !matches!(bytes[end + 1], b'\n' | b'\r')
-                    {
-                        end += 2;
-                    } else {
-                        end += 1;
-                    }
-                }
-                if first_q.is_some()
-                    && let Some((s, e, close)) = first_end
-                    && close == end
-                {
-                    return (e > s).then_some((s, e));
-                }
-                (end > raw).then_some((raw, end))
-            };
+            let line_start = bytes[..at]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |n| n + 1);
             let next = || -> Option<(usize, usize)> {
                 let raw = if bytes.get(flag_end) == Some(&b'=') {
                     flag_end + 1
@@ -1283,8 +1340,9 @@ fn flags(text: &str, trace: Option<&mut Trace>) -> String {
                     skip_while(bytes, flag_end, |b| b == b' ' || b == b'\t')
                 };
                 (raw > flag_end).then_some(())?;
-                scan_arg(raw)
+                scan_flag_arg(bytes, line_start, raw)
             };
+            let line = &bytes[line_start..at];
             let secret = match flag {
                 b"-u" | b"--user" => next().and_then(|(s, e)| {
                     let colon = bytes[s..e].iter().position(|&b| b == b':')?;
@@ -1297,13 +1355,21 @@ fn flags(text: &str, trace: Option<&mut Trace>) -> String {
                     (s + colon + 1 < e).then_some((s + colon + 1, e))
                 }),
                 b"--password" | b"--passwd" => next(),
-                b"-p" if line.trim_end().ends_with("sshpass") => next(),
+                b"-p"
+                    if ends_with_ignore_ascii_case(
+                        text[line_start..at].trim_end().as_bytes(),
+                        b"sshpass",
+                    ) =>
+                {
+                    next()
+                }
                 _ if (flag.len() > 2 || (flag == b"-p" && bytes.get(flag_end) == Some(&b'=')))
                     && flag.starts_with(b"-p")
                     && !flag.starts_with(b"--")
-                    && (line.contains("mysql") || line.contains("mariadb")) =>
+                    && (contains_ignore_ascii_case(line, b"mysql")
+                        || contains_ignore_ascii_case(line, b"mariadb")) =>
                 {
-                    scan_arg(at + 2)
+                    scan_flag_arg(bytes, line_start, at + 2)
                 }
                 _ => None,
             };
@@ -1317,23 +1383,89 @@ fn flags(text: &str, trace: Option<&mut Trace>) -> String {
     })
 }
 
-fn assignments(text: &str, trace: Option<&mut Trace>) -> String {
-    rewrite_bytes(text, "secret-assignment", trace, |bytes, at| {
-        if bytes[at] == b'=' {
-            let name = assignment_ident_suffix(&bytes[..at]);
-            if !name.is_empty() && secret_name(name) {
-                let quote = bytes.get(at + 1).copied().filter(|b| b"\"'".contains(b));
-                let start = at + 1 + usize::from(quote.is_some());
-                let end = match quote {
-                    Some(b'"') => scan_double_quoted_end(bytes, start),
-                    Some(q) => skip_while(bytes, start, |b| b != q && !matches!(b, b'\n' | b'\r')),
-                    None => value_end(bytes, start, b"\"',;&"),
-                };
-                if let Some(span) = redact_span(bytes, start, end) {
-                    return Ok(span);
-                }
+fn assignments<'a>(text: &'a str, trace: Option<&mut Trace>) -> Cow<'a, str> {
+    let trigger = |b| b == b'=';
+    rewrite_bytes(text, "secret-assignment", trace, trigger, |bytes, at| {
+        let name = assignment_ident_suffix(&bytes[..at]);
+        if !name.is_empty() && secret_name(name) {
+            let quote = bytes.get(at + 1).copied().filter(|b| b"\"'".contains(b));
+            let start = at + 1 + usize::from(quote.is_some());
+            let end = match quote {
+                Some(b'"') => scan_double_quoted_end(bytes, start),
+                Some(q) => skip_while(bytes, start, |b| b != q && !matches!(b, b'\n' | b'\r')),
+                None => value_end(bytes, start, b"\"',;&"),
+            };
+            if let Some(span) = redact_span(bytes, start, end) {
+                return Ok(span);
             }
         }
         Err(1)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_text_passes_through_unallocated_and_unchanged() {
+        for text in [
+            "engine failed: exit status 1 while reading /tmp/session.log",
+            "{\"event\":\"turn_completed\",\"session\":\"s-1\",\"duration_ms\":42}",
+            "no credentials here — unicode ünïcödé stays as it is",
+            "",
+        ] {
+            assert_eq!(redact(text), text);
+            assert!(
+                matches!(run_cow(text, Policy::Log, None), Cow::Borrowed(_)),
+                "clean text must stay borrowed through every pass"
+            );
+            let mut owned = text.to_string();
+            let ptr = owned.as_ptr();
+            assert!(!redact_in_place(&mut owned));
+            assert_eq!(owned.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn case_insensitive_header_flag_and_assignment_redaction() {
+        assert_eq!(
+            redact("AuThOrIzAtIoN: Bearer abcdefgh12345678"),
+            "AuThOrIzAtIoN: Bearer [redacted]"
+        );
+        assert_eq!(redact("X-Api-KeY: abc123def"), "X-Api-KeY: [redacted]");
+        assert_eq!(
+            redact("SSHPASS -p s3cr3t host"),
+            "SSHPASS -p [redacted] host"
+        );
+        assert_eq!(
+            redact("MYSQL -uroot -psecret db"),
+            "MYSQL -uroot -p[redacted] db"
+        );
+        assert_eq!(
+            redact(r#"{"PassWord": "hunter2"}"#),
+            r#"{"PassWord": "[redacted]"}"#
+        );
+        assert_eq!(redact("api_TOKEN=abc123"), "api_TOKEN=[redacted]");
+    }
+
+    #[test]
+    fn json_object_key_redaction_keeps_collision_suffixes() {
+        let mut clean = serde_json::json!({"event": "turn_completed", "nested": {"k": "v"}});
+        let before = clean.clone();
+        redact_strings(&mut clean);
+        assert_eq!(clean, before);
+
+        let mut value = serde_json::json!({
+            "sk-ant-0123456789abcdef": 1,
+            "sk-ant-fedcba9876543210": 2,
+            "keep": {"sk-ant-0123456789abcdef": "x"},
+        });
+        redact_strings(&mut value);
+        let map = value.as_object().unwrap();
+        assert_eq!(map.len(), 3);
+        assert_eq!(map["[redacted]"], 1);
+        assert_eq!(map["[redacted]#1"], 2);
+        assert_eq!(map["keep"]["[redacted]"], "x");
+    }
 }
