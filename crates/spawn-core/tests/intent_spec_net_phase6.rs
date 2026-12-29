@@ -2,7 +2,7 @@
 //! bridge-cursor-and-scoped-memory, host-cas-merkle-depth-and-gc-isolation,
 //! and cli-mission-push-and-scratch-fencing.
 //!
-//! Verifies all 49 workspace `.intent` specifications through the real
+//! Verifies all 52 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -24,7 +24,7 @@ struct SpecSource {
     source: &'static str,
 }
 
-const ALL_SPECS: [(&str, &str); 49] = [
+const ALL_SPECS: [(&str, &str); 52] = [
     (
         "spec/intent/delivery-conservation.intent",
         include_str!("../../../spec/intent/delivery-conservation.intent"),
@@ -243,6 +243,24 @@ const ALL_SPECS: [(&str, &str); 49] = [
         "spec/intent/fleet-rollout-loopback-https-and-sync-node-redaction.intent",
         include_str!(
             "../../../spec/intent/fleet-rollout-loopback-https-and-sync-node-redaction.intent"
+        ),
+    ),
+    (
+        "spec/intent/model-family-and-probe-segment-fail-closed-matching.intent",
+        include_str!(
+            "../../../spec/intent/model-family-and-probe-segment-fail-closed-matching.intent"
+        ),
+    ),
+    (
+        "spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent",
+        include_str!(
+            "../../../spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent"
+        ),
+    ),
+    (
+        "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent",
+        include_str!(
+            "../../../spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent"
         ),
     ),
 ];
@@ -603,7 +621,7 @@ fn phase6_all_19_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 49);
+    assert_eq!(ALL_SPECS.len(), 52);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();

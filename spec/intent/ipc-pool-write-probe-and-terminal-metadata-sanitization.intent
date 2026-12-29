@@ -1,0 +1,22 @@
+# Spec 51: IPC pool write-probe and closed-slot eviction with terminal metadata ANSI/bidi bounds sanitization
+# Anchors PR #1241 (Audit 151 P2-1/P2-5): PoolSlot probes aged idle and closed
+# connections on ensure_connected and with_write uses checkout_probed, and
+# DiscoveredTerminal::redact_metadata strips ANSI/control/bidi text, redacts
+# secrets, and bounds every metadata field and screen preview tail.
+
+node ipc-pool-write-probe-and-terminal-metadata-sanitization
+  must_hold: serve/ipc PoolSlot ensure_connected drains closed idle stores and probes entries aged past IDLE_VERIFY_AFTER 30s into_probed forces probes with_write uses checkout_probed while PoolSlot drop evicts broken panicking or closed slots with zero-I/O is_closed and keeps idle bounded
+  must_hold: with_read marks broken and retries checkout_probed only for reused StoreError::Unreachable and ipc pool unit tests pin reuse zero-I/O eviction 30s age probe with_write probe and ensure_connected probe paths
+  must_hold: DiscoveredTerminal::redact_metadata sanitizes address machine driver_kind name title cwd argv labels origin exit reason session and telemetry stripping ANSI control bidi and zero-width characters and redacting credentials across every field while filtering empty agent activity and previews
+  must_hold: sanitize_metadata_field composes redact(clean_plain_line(raw)) with character caps 256 title and 4096 metadata clean_preview_line strips control and display-format controls redacts trims end and caps 120 chars and sanitize_screen_preview keeps only the last 8 non-empty lines
+  must_hold: agent ls Herdr global discovery and node bridge to_discovered all invoke DiscoveredTerminal::redact_metadata before returning discovered terminals
+  must_not: Skip write-path forced probing reuse closed or aged dead connections probe inside PoolSlot::drop omit with_read retry or allow unbounded idle pool growth
+  must_not: Return metadata fields containing ANSI OSC DCS C1 control bidi or zero-width characters unbounded text or unredacted secrets from any DiscoveredTerminal field
+  must_not: Skip redact_metadata at CLI Herdr or bridge discovery boundaries or emit previews longer than 8 lines or 120 chars or keep blank lines
+  positive p_pool_unit oracle=test:ipc_pool_zero_io_return_idle_probe_and_dead_eviction: Pool unit test pins zero-I/O drop eviction reuse retry 30s age probe with_write probe and ensure_connected probe
+  positive p_pool_source oracle=test:ipc_pool_and_terminal_metadata_source_contract: Source contract pins ensure_connected draining probing into_probed with_write checkout_probed with_read retry and zero-I/O drop
+  positive p_terminal_behavior oracle=test:terminal_metadata_ansi_bidi_bounds_behavior_oracle: Behavior oracle pins ANSI control bidi stripping secret redaction and field bounds across DiscoveredTerminal metadata
+  positive p_terminal_source oracle=test:ipc_pool_and_terminal_metadata_source_contract: Source contract pins sanitize_metadata_field clean_preview_line preview tail bounds and discovery redact_metadata calls
+  positive p_behavioral_oracle oracle=test:phase17_intent_spec_net_contract_oracle: Behavior contract keeps pool write-probe and terminal metadata sanitization
+  counterexample c_pool_probe_bypass oracle=test:ipc_pool_and_terminal_metadata_refusal_contract: Skipped write probes reused dead connections Drop probes omitted retries or unbounded idle pools must never pass
+  counterexample c_terminal_sanitize_bypass oracle=test:ipc_pool_and_terminal_metadata_refusal_contract: Leaked ANSI control bidi or zero-width text unbounded fields unredacted secrets or oversized previews must never pass

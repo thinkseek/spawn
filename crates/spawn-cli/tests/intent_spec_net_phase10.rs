@@ -2,7 +2,7 @@
 //! serve-upgrade-ipc-and-raw-session-lock, intent-signed-reviewer-and-env-hygiene,
 //! and automations-cancel-spend-and-sending-lease.
 //!
-//! Verifies all 49 workspace `.intent` specifications through the real
+//! Verifies all 52 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALL_SPECS: [&str; 49] = [
+const ALL_SPECS: [&str; 52] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -67,6 +67,9 @@ const ALL_SPECS: [&str; 49] = [
     "spec/intent/controller-git-askpass-upstream-config-and-receive-pack-hooks.intent",
     "spec/intent/backup-r2-curl-utf8-shard-and-sync-dir-durability.intent",
     "spec/intent/fleet-rollout-loopback-https-and-sync-node-redaction.intent",
+    "spec/intent/model-family-and-probe-segment-fail-closed-matching.intent",
+    "spec/intent/ipc-pool-write-probe-and-terminal-metadata-sanitization.intent",
+    "spec/intent/ttl-cache-singleflight-and-closed-adt-state-contracts.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -411,7 +414,7 @@ fn phase10_all_31_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 49);
+    assert_eq!(ALL_SPECS.len(), 52);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
