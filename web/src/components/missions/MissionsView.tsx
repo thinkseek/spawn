@@ -21,7 +21,7 @@ import {
   withRouteContext,
   type MissionTarget,
 } from "../../navigation";
-import { effectiveSnapshotFreshness, localizeHaltReason, missionClass, missionName } from "../../ordering";
+import { effectiveSnapshotFreshness, focusedMission, localizeHaltReason, missionName, missionOwnerOfTask } from "../../ordering";
 import { fetchDashboard, peekDashboard } from "../../rsi";
 import { useStorePoll, type PollResult } from "../../storePoll";
 import { freshAt } from "../../validated";
@@ -171,7 +171,9 @@ function MissionsBody(
 ) {
   const { data, target, readOnly } = p;
   const { t } = useLocale();
-  const [picked, setPicked] = useState<number | null>(() => target.missionId);
+  const [picked, setPicked] = useState<number | null>(
+    () => missionOwnerOfTask(data.missions, target.taskId) ?? target.missionId,
+  );
   const selectMission = (next: number | null) => {
     setPicked(next);
     p.onSelectMission?.(next);
@@ -180,21 +182,15 @@ function MissionsBody(
     live: ["missions"],
     initial: peekDashboard,
   });
-  const open = data.missions.filter((m) => missionClass(m) !== "closed");
   const taskOwnerMissionId = useMemo(
-    () =>
-      target.taskId === null
-        ? null
-        : (data.missions.find((m) => m.tasks.some((tk) => tk.id === target.taskId))?.id ?? null),
+    () => missionOwnerOfTask(data.missions, target.taskId),
     [data.missions, target.taskId],
   );
   const deepMissionId = taskOwnerMissionId ?? target.missionId;
   useEffect(() => {
     if (deepMissionId !== null) setPicked(deepMissionId);
   }, [deepMissionId]);
-  const focus =
-    data.missions.find((m) => m.id !== null && m.id === picked) ??
-    (picked === null && open.length === 1 ? open[0] : null);
+  const focus = focusedMission(data.missions, picked);
   const guards = useMemo(() => {
     const map = new Map<number, HaltGuards>();
     for (const m of objectives.data?.missions ?? []) {

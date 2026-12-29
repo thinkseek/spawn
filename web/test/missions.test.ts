@@ -14,6 +14,7 @@ import * as EP from "../src/episodes.ts";
 import * as PP from "../src/projectPolicy.ts";
 import * as SG from "../src/shiftGuard.ts";
 import * as TR from "../src/taskRemote.ts";
+import { focusedMission, missionOwnerOfTask } from "../src/ordering.ts";
 
 test("missions vocabulary and command/label builders", () => {
   assert.ok(M.TASK_STATES.length >= 8);
@@ -268,4 +269,17 @@ test("AutomationsView clears stale busy state when switching actions", async (t)
   assert.equal(approve().textContent?.trim(), "Approve publish");
   assert.equal(approve().hasAttribute("disabled"), false);
   assert.equal(pause().hasAttribute("disabled"), false);
+});
+
+test("focusedMission and missionOwnerOfTask align auto-focus with new request target", () => {
+  const closed = { id: 10, state: "closed", halted: null, gate: null, tasks: [], created_at_ms: 10, updated_at_ms: 10 } as never;
+  const open4 = { id: 4, state: "open", halted: null, gate: null, tasks: [{ id: 401 }], created_at_ms: 4, updated_at_ms: 4 } as never;
+  const open5 = { id: 5, state: "open", halted: null, gate: null, tasks: [], created_at_ms: 5, updated_at_ms: 5 } as never;
+
+  assert.equal(focusedMission([closed, open4], null)?.id, 4);
+  assert.equal(focusedMission([closed, open4], 10)?.id, 10);
+  assert.equal(focusedMission([closed, open4, open5], null), null);
+  assert.equal(missionOwnerOfTask([closed, open4, open5], 401), 4);
+  assert.equal(missionOwnerOfTask([closed, open4, open5], 999), null);
+  assert.equal(missionOwnerOfTask([closed, open4, open5], null), null);
 });

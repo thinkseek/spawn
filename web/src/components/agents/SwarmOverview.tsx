@@ -566,6 +566,22 @@ function swarmBucketLabel(bucket: SwarmPulseBucket, locale: Locale): string {
   }
 }
 
+const ROLE_PREFIX_ZH: Record<string, string> = {
+  supervisor: "主控",
+  worker: "代理",
+  resident: "常驻",
+};
+
+function localizeAgentLabel(rawLabel: string, locale: Locale): string {
+  const trimmed = rawLabel.trim();
+  if (!trimmed || locale !== "zh") return trimmed;
+  const match = /^(supervisor|worker|resident)\b(.*)$/i.exec(trimmed);
+  if (!match) return trimmed;
+  const rest = match[2];
+  if (!rest.replace(/^[·•:：\-—/|\s]+/, "")) return "";
+  return `${ROLE_PREFIX_ZH[match[1].toLowerCase()] ?? match[1]}${rest}`;
+}
+
 export function deriveActiveSwarm(
   rosterAgents: readonly RosterAgent[] | null,
   unmatchedTerminals: readonly DiscoveredTerminal[],
@@ -626,10 +642,7 @@ export function deriveActiveSwarm(
     const interactive =
       terminal !== null && terminal.state.state === "live" && !isObserveOnlyTerminal(terminal);
     const rawLabel = agent.label?.trim() || "";
-    const localizedLabel =
-      rawLabel && !(locale === "zh" && /^(?:Supervisor|Worker|Resident)\b/i.test(rawLabel))
-        ? rawLabel
-        : "";
+    const localizedLabel = localizeAgentLabel(rawLabel, locale);
     const activity =
       terminal?.current_activity?.trim() ||
       agent.current_activity?.trim() ||
@@ -668,6 +681,7 @@ export function deriveActiveSwarm(
         agent.session_id,
         node,
         activity,
+        rawLabel,
         ...(screenPreview ?? []),
         terminalAddress ?? "",
         engineHint ?? "",
