@@ -1157,6 +1157,7 @@ fn materialize_in_source(
     reference: &str,
     in_repo: bool,
 ) -> Result<(), String> {
+    crate::sources::reject_local_push_hooks(source)?;
     if in_repo {
         let refspec = format!("{commit}:{reference}");
         let pushed = crate::sources::controller_git()

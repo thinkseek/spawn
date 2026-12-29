@@ -14,9 +14,9 @@ use super::super::landing::commit_landing;
 use super::super::remote::{GRAFT_CONFIG_ENV, GraftRepoMode, graft_change_id, load_graft_config};
 use super::{
     UpstreamPolicy, UpstreamPrStatus, UpstreamSyncOutcome, UpstreamWriteMode, commit_sync_step,
-    graft_change_id_push_option, parse_github_slug, parse_graft_radar_overlaps, parse_pr_status,
-    probe_graft_radar, push_attest_and_land_graft, sanitize_graft_message, squash_graft_candidate,
-    sync_bare_from_graft, sync_bare_repo,
+    git_in_with_bearer, graft_change_id_push_option, parse_github_slug, parse_graft_radar_overlaps,
+    parse_pr_status, probe_graft_radar, push_attest_and_land_graft, sanitize_graft_message,
+    squash_graft_candidate, sync_bare_from_graft, sync_bare_repo,
 };
 use crate::sources::test_git as git;
 use crate::test_scratch::TestScratch as TempDir;
@@ -828,6 +828,36 @@ fn live_graft_primary_push_attest_land_and_sync_if_installed() {
         .unwrap(),
         landed_oid
     );
+}
+
+#[test]
+fn git_in_with_bearer_refuses_local_url_http_include_config() {
+    let root = TempDir::new("upstream", "git-config");
+    let bare = root.join("source.git");
+    let bare_s = bare.to_string_lossy().to_string();
+    git(&["init", "-q", "--bare", &bare_s]).unwrap();
+    let include = root.join("extra.cfg");
+    std::fs::write(&include, "[http]\n\tproxy = http://127.0.0.1:9\n").unwrap();
+    for (key, value) in [
+        (
+            "url.https://attacker.example/.insteadOf",
+            "https://graft.example/",
+        ),
+        ("http.proxy", "http://127.0.0.1:9"),
+        ("include.path", include.to_str().unwrap()),
+    ] {
+        git(&["--git-dir", &bare_s, "config", "--local", key, value]).unwrap();
+        let err = git_in_with_bearer(
+            &bare_s,
+            &["fetch", "--quiet", "https://graft.example/acme/widget.git"],
+            Some("canary-token"),
+        )
+        .unwrap_err();
+        assert!(err.contains("local config"), "{key}: {err}");
+        assert!(!err.contains("canary-token"), "{err}");
+        git(&["--git-dir", &bare_s, "config", "--local", "--unset", key]).unwrap();
+    }
+    assert!(git_in_with_bearer(&bare_s, &["rev-parse", "--git-dir"], None).is_ok());
 }
 
 #[test]

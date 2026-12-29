@@ -50,7 +50,7 @@ is_url() { [[ "$1" == https://* ]]; }
 reject_plaintext_url() {
   [[ "$1" != http://* ]] || die "refusing plaintext http URL (use https): $(redact_url "$1")"
 }
-shown() { is_url "$1" && redact_url "$1" || printf '%s' "$1"; }
+shown() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]] && redact_url "$1" || printf '%s' "$1"; }
 init_sha256_tools
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/fleet-sync-node.XXXXXX") lock_dir=""
@@ -102,7 +102,7 @@ fi
 [ -n "$artifacts" ] || die "no artifact source"
 reject_plaintext_url "$artifacts"
 if is_url "$artifacts"; then [ "$have_checksums" = 1 ] || die "URL artifacts need checksums"
-else [ -d "$artifacts" ] || die "artifact directory not found: $artifacts"; fi
+else [ -d "$artifacts" ] || die "artifact directory not found: $(shown "$artifacts")"; fi
 
 binaries=(spawn-node); [ "$mode" != full ] || binaries+=(spawn spawn-hc)
 state_file="$bin_dir/.fleet-sync.state" current=""

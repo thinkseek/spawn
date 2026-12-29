@@ -54,7 +54,7 @@ fi
 if [[ "$home_url" == *"/api/home"* ]]; then agents_url="${home_url/\/api\/home/\/api\/agents}"
 elif [[ "$truth_url" == *"/api/features/truth"* ]]; then agents_url="${truth_url/\/api\/features\/truth/\/api\/agents}"
 else agents_url="http://127.0.0.1:8787/api/agents"; fi
-is_loopback_http() { [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])([:/]|$) ]]; }
+is_loopback_http() { [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[^[:space:]]*)?$ ]]; }
 require_https_url() {
   local label=$1 url=$2
   [[ "$url" == https://* ]] && return 0
@@ -199,12 +199,14 @@ if [ -f "$token_file" ] && [ ! -L "$token_file" ]; then
     case "$tok" in \"*\") tok=${tok#\"}; tok=${tok%\"} ;; \'*\') tok=${tok#\'}; tok=${tok%\'} ;; esac
   else tok=$(tr -d '\r\n' <"$token_file"); fi
 fi
+case "$tok" in *\"*|*\\*|*$'\r'*|*$'\n'*) echo "truth alignment: serve token contains unsafe characters" >&2; exit 1 ;; esac
 body=$(mktemp "${TMPDIR:-/tmp}/fleet-align.XXXXXX"); trap 'rm -f -- "$body"' EXIT
-proto_for() { [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])([:/]|$) ]] && printf '=https,http' || printf '=https'; }
+proto_for() { [[ "$1" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[^[:space:]]*)?$ ]] && printf '=https,http' || printf '=https'; }
 curl_get() {
-  local proto; proto=$(proto_for "$1")
-  if [ -n "$tok" ]; then printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -q -sS --proto "$proto" --proto-redir '=https' --max-redirs 3 --connect-timeout 5 --max-time 15 -K - -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true
-  else curl -q -sS --proto "$proto" --proto-redir '=https' --max-redirs 3 --connect-timeout 5 --max-time 15 -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true; fi
+  local proto extra=(); proto=$(proto_for "$1")
+  [ "$proto" = "=https,http" ] && extra=(--noproxy '*')
+  if [ -n "$tok" ]; then printf 'header = "Authorization: Bearer %s"\n' "$tok" | curl -q -sS --proto "$proto" --proto-redir '=https' --max-redirs 3 "${extra[@]+"${extra[@]}"}" --connect-timeout 5 --max-time 15 -K - -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true
+  else curl -q -sS --proto "$proto" --proto-redir '=https' --max-redirs 3 "${extra[@]+"${extra[@]}"}" --connect-timeout 5 --max-time 15 -o "$body" -w '%{http_code}' "$1" 2>/dev/null || true; fi
 }
 code=$(curl_get "$url"); [ "$code" = "200" ] || { echo "truth alignment: HTTP $code" >&2; exit 1; }
 snap=$(jq -r '.snapshot_head // empty' "$body" 2>/dev/null || true) clean=$(jq -r '.purity.clean // empty' "$body" 2>/dev/null || true)

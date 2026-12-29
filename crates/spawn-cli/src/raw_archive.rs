@@ -17,7 +17,7 @@ use spawn_postgres::{RawSessionFilter, RawSessionSegmentRow};
 use zeroize::Zeroizing;
 
 use crate::Flags;
-use crate::config::{curl_config_quoted, curl_proto_for, open_store};
+use crate::config::{curl_config_quoted, curl_proto_for, is_loopback_http, open_store};
 
 pub(crate) const USAGE: &str = "\
 usage: spawn raw-archive pubkey --from <existing-key-file|->
@@ -122,6 +122,16 @@ fn read_local_segment(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+struct SyncParent<'a>(&'a Path);
+
+impl Drop for SyncParent<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::File::open(p).and_then(|f| f.sync_all());
+        }
+    }
+}
+
 fn write_private_file(dest: &Path, data: &[u8]) -> Result<(), String> {
     ensure_parent(dest)?;
     let name = dest
@@ -133,6 +143,7 @@ fn write_private_file(dest: &Path, data: &[u8]) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let tmp = dest.with_file_name(format!(".{name}.tmp.{stamp}"));
+    let _sync_parent = SyncParent(dest);
     let flags = (OFlags::NOFOLLOW | OFlags::CLOEXEC).bits().cast_signed();
     let attempt = (|| {
         let mut f = OpenOptions::new()
@@ -530,8 +541,9 @@ impl S3Reader {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let headers = SigV4 { host: &self.host, region: &self.region, service: "s3", access_key_id: &self.access_key, secret_access_key: &self.secret_key }
             .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
+        let noproxy = if is_loopback_http(&self.endpoint) { "noproxy = \"*\"\n" } else { "" };
         let mut cfg = Zeroizing::new(format!(
-            "silent\nshow-error\nfail\nconnect-timeout = 15\nmax-time = 600\nmax-filesize = {MAX_CIPHERTEXT_BYTES}\nurl = {}\nheader = {}\n",
+            "silent\nshow-error\nfail\nconnect-timeout = 15\nmax-time = 600\nmax-filesize = {MAX_CIPHERTEXT_BYTES}\n{noproxy}url = {}\nheader = {}\n",
             curl_config_quoted("S3 url", &url)?, curl_config_quoted("S3 Host header", &format!("Host: {}", self.host))?
         ));
         for (k, v) in headers { let _ = writeln!(cfg, "header = {}", curl_config_quoted("S3 header", &format!("{k}: {v}"))?); }

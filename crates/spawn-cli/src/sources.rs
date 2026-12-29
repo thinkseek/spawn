@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -251,6 +252,8 @@ pub(crate) fn controller_git() -> Command {
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
+            "core.askPass=",
+            "-c",
             "core.sshCommand=ssh",
             "-c",
             "credential.helper=",
@@ -260,6 +263,8 @@ pub(crate) fn controller_git() -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env_remove("GIT_DIR")
@@ -2134,6 +2139,59 @@ fn host_directory(source: &str) -> bool {
     !source.contains("://") && path.is_absolute() && (path.is_dir() || !path.exists())
 }
 
+pub(crate) fn reject_local_push_hooks(source: &str) -> Result<(), String> {
+    if source.contains("://") || !Path::new(source).is_absolute() {
+        return Ok(());
+    }
+    let run = |args: &[&str]| -> Result<std::process::Output, String> {
+        controller_git()
+            .args(args)
+            .output()
+            .map_err(|e| format!("check push target {source}: {e}"))
+    };
+    let why = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let cfg = run(&["-C", source, "config", "--local", "--get", "core.hooksPath"])?;
+    match cfg.status.code() {
+        Some(0) => {
+            return Err(format!(
+                "refusing push into {source}: local core.hooksPath set"
+            ));
+        }
+        Some(1) => {}
+        _ => return Err(format!("cannot verify push target {source}: {}", why(&cfg))),
+    }
+    let git_dir = run(&["-C", source, "rev-parse", "--git-common-dir"])?;
+    if !git_dir.status.success() {
+        return Err(format!(
+            "cannot verify push target {source}: {}",
+            why(&git_dir)
+        ));
+    }
+    let common = String::from_utf8_lossy(&git_dir.stdout);
+    let hooks = Path::new(source).join(common.trim()).join("hooks");
+    let entries = match std::fs::read_dir(&hooks) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot read {}: {e}", hooks.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", hooks.display()))?;
+        let name = entry.file_name();
+        if name.to_string_lossy().ends_with(".sample") {
+            continue;
+        }
+        let meta = std::fs::metadata(entry.path())
+            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
+        if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+            return Err(format!(
+                "refusing to push into {source}: executable hook {}",
+                name.to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
+}
+
 static TAKE_BACK_FAILED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 
 pub(crate) fn source_readable(source: &str) -> bool {
@@ -3601,6 +3659,52 @@ mod tests {
         .unwrap();
         assert!(inv.iter().any(|e| e.path == "new.txt"));
         assert!(!marker.exists(), "collect_inventory ran repo fsmonitor");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn controller_git_neutralizes_repo_askpass() {
+        use std::io::Write as _;
+        let base = tmp_base("controller-git-askpass");
+        let (repo, marker, helper) = (
+            base.join("repo"),
+            base.join("askpass-ran"),
+            base.join("askpass.sh"),
+        );
+        std::fs::create_dir_all(&repo).expect("repo");
+        let repo_s = repo.to_string_lossy().to_string();
+        git(&["init", "-q", &repo_s]).expect("init");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ntouch '{}'\necho secret\n", marker.display()),
+        )
+        .expect("askpass");
+        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        git(&[
+            "-C",
+            &repo_s,
+            "config",
+            "core.askPass",
+            helper.to_str().unwrap(),
+        ])
+        .unwrap();
+        let mut cmd = super::controller_git();
+        cmd.arg("-C")
+            .arg(&repo)
+            .args(["credential", "fill"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol=https\nhost=example.com\n\n")
+            .unwrap();
+        assert!(!child.wait().unwrap().success(), "askpass must be refused");
+        assert!(!marker.exists(), "controller_git ran repo askpass");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

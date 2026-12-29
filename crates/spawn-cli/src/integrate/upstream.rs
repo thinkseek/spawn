@@ -1160,21 +1160,47 @@ fn load_graft_token() -> Result<Option<Zeroizing<String>>, String> {
     Ok(load_graft_config(&raw)?.token)
 }
 
+fn reject_local_network_config(dir: &str) -> Result<(), String> {
+    let out = crate::sources::controller_git()
+        .arg("--git-dir")
+        .arg(dir)
+        .args([
+            "config",
+            "--local",
+            "--get-regexp",
+            r"^(url|http|include)\.",
+        ])
+        .output()
+        .map_err(|e| format!("read local config: {e}"))?;
+    let why = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    match out.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => Err(format!(
+            "refusing network git with redirecting local config: {}",
+            why(&out.stdout)
+        )),
+        _ => Err(format!("cannot verify local config: {}", why(&out.stderr))),
+    }
+}
+
 fn git_in_with_bearer(dir: &str, args: &[&str], token: Option<&str>) -> Result<String, String> {
+    reject_local_network_config(dir)?;
     let mut cmd = crate::sources::controller_git();
-    cmd.arg("--git-dir").arg(dir).args(args);
+    cmd.arg("--git-dir").arg(dir);
     let is_loopback = args.iter().any(|a| a.starts_with("http://"))
         && args
             .iter()
             .filter(|a| a.starts_with("http://"))
             .all(|a| crate::config::is_loopback_http(a));
     if is_loopback {
-        cmd.env("GIT_ALLOW_PROTOCOL", "file:https:ssh:http")
+        cmd.args(["-c", "http.proxy="])
+            .env("GIT_ALLOW_PROTOCOL", "file:https:ssh:http")
             .env_remove("http_proxy")
             .env_remove("https_proxy")
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY");
     }
+    cmd.args(args);
     if let Some(tok) = token {
         cmd.env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "http.extraHeader")

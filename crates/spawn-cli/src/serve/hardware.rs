@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -580,6 +582,23 @@ fn ensure_private_parent(dir: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: parent is not private or owned by this user",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::File::open(parent)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -625,7 +644,8 @@ pub(super) fn write_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        sync_parent_dir(path)
     })();
     if attempt.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -1783,7 +1803,13 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let (victim, dest) = (dir.join("victim"), dir.join("ring.json"));
+        let loose = dir.join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_atomic_0600(&loose.join("x.json"), b"x").is_err());
+        assert!(!loose.join("x.json").exists());
         fs::write(&victim, b"keep").unwrap();
         let legacy_tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
         symlink(&victim, &legacy_tmp).unwrap();

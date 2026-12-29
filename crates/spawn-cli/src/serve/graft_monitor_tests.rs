@@ -1,4 +1,10 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt as _;
+
+fn private_dir(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
 
 fn sample(host: &str, at_ms: i64, rss_mib: f64) -> WatchdogSample {
     let mut extra = Map::new();
@@ -31,7 +37,7 @@ fn sample(host: &str, at_ms: i64, rss_mib: f64) -> WatchdogSample {
 fn graft_monitor_ingest_and_payload_assembly() {
     let dir =
         std::env::temp_dir().join(format!("spawn-gm-test-{}-{}", std::process::id(), now_ms()));
-    let _ = fs::create_dir_all(&dir);
+    private_dir(&dir);
     assert!(ingest_sample_into(&dir, sample("../evil", 1_000, 30.0), 1_000).is_err());
     assert!(ingest_sample_into(&dir, sample("", 1_000, 30.0), 1_000).is_err());
 
@@ -69,10 +75,33 @@ fn graft_monitor_ingest_and_payload_assembly() {
 }
 
 #[test]
+fn load_host_samples_rejects_symlinked_jsonl() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-gm-symlink-read-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    private_dir(&dir);
+    let now = 1_798_200_000_000_i64;
+    let real = dir.join("real.jsonl");
+    let body = serde_json::to_string(&sample("n252", now, 30.0)).unwrap();
+    fs::write(&real, format!("{body}\n")).unwrap();
+    assert!(load_host_samples(&real).is_some());
+    let symlink_path = dir.join("linked.jsonl");
+    std::os::unix::fs::symlink(&real, &symlink_path).unwrap();
+    assert!(
+        load_host_samples(&symlink_path).is_none(),
+        "symlinked jsonl must be refused"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn graft_monitor_redaction_byte_cap_and_token_file() {
     let dir =
         std::env::temp_dir().join(format!("spawn-gm-sec-{}-{}", std::process::id(), now_ms()));
-    let _ = fs::create_dir_all(&dir);
+    private_dir(&dir);
     let repo = map_live_repo(&json!({
         "repo": "thinkseek/spawn", "mode": "primary", "open_changes": 0,
         "peer": {
@@ -140,7 +169,7 @@ fn graft_monitor_desired_alerts_and_staged_fields() {
         std::process::id(),
         now_ms()
     ));
-    let _ = fs::create_dir_all(&dir);
+    private_dir(&dir);
     let now = 1_798_100_000_000_i64;
 
     // 1. Fresh healthy host with >24 extra fields (obs_checked, pr_verify_ok, dp_repos_mib) survives ingest.
@@ -190,7 +219,7 @@ fn graft_monitor_host_cache_and_answer_invalidation() {
         std::process::id(),
         now_ms()
     ));
-    let _ = fs::create_dir_all(&dir);
+    private_dir(&dir);
     let now = 1_798_200_000_000_i64;
     let e0 = ingest_epoch_for(&dir);
 
