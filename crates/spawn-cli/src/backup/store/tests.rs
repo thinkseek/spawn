@@ -976,3 +976,26 @@ fn store_name_key_requires_private_regular_file_without_following_links() {
     std::os::unix::fs::symlink(&key, &link).unwrap();
     assert!(name_key_of(&link).is_err());
 }
+
+#[test]
+fn store_key_and_credential_files_refuse_oversized_reads() {
+    let cd = scratch("oversized");
+    let huge_key = "k".repeat(crate::config::MAX_CREDENTIAL_BYTES + 1);
+    let key = cd.join("backup.key.k1");
+    fs::write(&key, &huge_key).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = super::name_key_of(&key).unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+    let huge_env = format!(
+        "R2_ENDPOINT=https://made-up.example\nR2_ACCESS_KEY_ID=made-up-id\nR2_SECRET_ACCESS_KEY=made-up-secret\nR2_BUCKETS=b-store\n{}",
+        "#".repeat(crate::config::MAX_CREDENTIAL_BYTES)
+    );
+    let env_f = cd.join("r2-store.env");
+    fs::write(&env_f, &huge_env).unwrap();
+    fs::set_permissions(&env_f, fs::Permissions::from_mode(0o600)).unwrap();
+    let err = store_r2(&env_f, Some("b-store")).unwrap_err();
+    assert!(
+        err.contains("exceeds") && !err.contains("made-up-secret"),
+        "{err}"
+    );
+}

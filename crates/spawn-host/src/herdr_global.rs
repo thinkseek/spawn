@@ -1182,7 +1182,7 @@ impl HerdrAttachStream {
                 "herdr-core refused the framed hello (result.framed != true)",
             ));
         };
-        let (channel, _) = read_attach_channel_reply(&mut stream, deadline, ctx)?;
+        let channel = read_attach_channel_reply(&mut stream, deadline, ctx)?;
         stream
             .set_nonblocking(true)
             .map_err(|err| GlobalHerdrError::internal(format!("{ctx}: set nonblocking: {err}")))?;
@@ -1509,7 +1509,7 @@ fn open_framed_attach(
 fn parse_attach_channel_reply(
     payload: &[u8],
     ctx: &str,
-) -> Result<Result<(u32, bool), RpcFailure>, GlobalHerdrError> {
+) -> Result<Result<u32, RpcFailure>, GlobalHerdrError> {
     let reply: Value = serde_json::from_slice(payload).map_err(|err| {
         GlobalHerdrError::internal(format!(
             "{ctx} invalid JSON reply: {}",
@@ -1535,19 +1535,14 @@ fn parse_attach_channel_reply(
                 bounded_attach_text(&reply.to_string(), ATTACH_ERROR_TEXT_MAX_CHARS)
             ))
         })?;
-    Ok(Ok((
-        ch,
-        reply["result"]["resize_notifications"]
-            .as_bool()
-            .unwrap_or(false),
-    )))
+    Ok(Ok(ch))
 }
 
 fn read_attach_channel_reply(
     stream: &mut UnixStream,
     deadline: Instant,
     ctx: &str,
-) -> Result<(u32, bool), GlobalHerdrError> {
+) -> Result<u32, GlobalHerdrError> {
     loop {
         let Some((channel, kind, payload)) = read_wire_frame_deadline(stream, deadline)? else {
             return Err(GlobalHerdrError::unavailable(format!(
@@ -1758,7 +1753,7 @@ fn read_attach_first_paint(
     while let Some((channel, kind, payload)) = read_wire_frame_deadline(stream, deadline)? {
         if channel == 0 && kind == WIRE_DATA {
             match parse_attach_channel_reply(&payload, ctx)? {
-                Ok((ch, _)) => target_channel = Some(ch),
+                Ok(ch) => target_channel = Some(ch),
                 Err(RpcFailure::Refused { ref kind, .. })
                     if matches!(kind.as_str(), "finished" | "not_found" | "needs_framed") =>
                 {

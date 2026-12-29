@@ -83,3 +83,58 @@ fn bridge_drop_detaches_hung_mount_worker_within_bounded_drain() {
         "drop waited {elapsed:?}"
     );
 }
+
+#[test]
+fn bridge_drop_clamps_overflowing_drain_and_reaps_detached_mount() {
+    let store = Arc::new(crate::memory::MemoryStore::new(
+        "test",
+        Arc::new(crate::time::SystemClock),
+    ));
+    let mut config = crate::bridge::BridgeConfig::new("tester");
+    config.mount_drain = Duration::MAX;
+    let mut bridge = crate::bridge::Bridge::new(
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        store.clone(),
+        config,
+    );
+    let (unblock, wait) = std::sync::mpsc::channel::<()>();
+    let handle = std::thread::spawn(
+        move || -> Result<WorkspaceId, crate::port::WorkspaceError> {
+            let _ = wait.recv();
+            WorkspaceId::new("1:/workspaces/1")
+                .map_err(|error| crate::port::WorkspaceError::Unavailable(error.to_string()))
+        },
+    );
+    bridge.mounting.insert(
+        CommandId(1),
+        PendingMount {
+            agent_id: AgentId::new("agent_1").expect("agent"),
+            session_id: SessionId::new("session_1").expect("session"),
+            branch: BranchName::new("main").expect("branch"),
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle,
+            cancelled: false,
+        },
+    );
+    let started = std::time::Instant::now();
+    drop(bridge);
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "drop waited {:?}",
+        started.elapsed()
+    );
+    unblock.send(()).expect("unblock worker");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if store.workspace_calls().iter().any(|c| c == "unmount") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!(
+        "detached mount worker result was never cleaned up: {:?}",
+        store.workspace_calls()
+    );
+}

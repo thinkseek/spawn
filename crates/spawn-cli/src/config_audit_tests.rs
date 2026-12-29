@@ -73,3 +73,18 @@ fn credential_loading_refuses_symlinks_and_non_private_modes() {
             .contains("must be a regular file")
     );
 }
+
+#[test]
+fn oversized_credentials_are_rejected_before_reading() {
+    let dir = TestScratch::new("config", "audit-credential-cap");
+    let name = "oversized.cred";
+    let body = "x".repeat(crate::config::MAX_CREDENTIAL_BYTES + 1);
+    write_mode(&dir.join(name), &body, 0o600);
+    let err = load_credential_secret(Some(&dir), name).unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+    let err = open_credential_file(Some(&dir), name).unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+    let boundary = "x".repeat(crate::config::MAX_CREDENTIAL_BYTES);
+    write_mode(&dir.join("max.cred"), &boundary, 0o600);
+    assert!(load_credential_secret(Some(&dir), "max.cred").is_ok());
+}

@@ -105,3 +105,50 @@ fn scan_counts_include_duplicates_and_invalid_paths_in_invalid_relations() {
     assert_eq!(report.consistency.duplicate_feature_ids, vec!["dup"]);
     assert!(!report.consistency.invalid_paths.is_empty());
 }
+
+#[test]
+fn glob_repeated_trailing_double_star_is_iterative_and_bounded() {
+    let pattern = format!("x{}", "/**".repeat(100_000));
+    let started = std::time::Instant::now();
+    assert!(glob_matches(&pattern, "x"));
+    assert!(glob_matches(&pattern, "x/a/b/c"));
+    assert!(!glob_matches(&pattern, "y"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "elapsed {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn registry_validation_rejects_oversized_exclusion_patterns() {
+    let mut registry = registry(vec![node("cap", FeatureKind::Domain, None, &[], vec![])]);
+    let long = format!("x{}", "/**".repeat(3000));
+    let segments = (0..65).map(|_| "seg").collect::<Vec<_>>().join("/");
+    for (id, pattern) in [("too-long", long), ("too-deep", segments)] {
+        registry.boundary.exclusions.push(ExclusionRule {
+            id: id.to_string(),
+            pattern,
+            category: "test".to_string(),
+            reason: "test".to_string(),
+        });
+    }
+    let compiled = CompiledBoundary::new(&registry.boundary);
+    let report = validate_registry_with(&registry, &compiled);
+    assert!(
+        report
+            .invalid_paths
+            .iter()
+            .any(|entry| entry.contains("boundary exclusion rule \"too-long\"")),
+        "{:?}",
+        report.invalid_paths
+    );
+    assert!(
+        report
+            .invalid_paths
+            .iter()
+            .any(|entry| entry.contains("boundary exclusion rule \"too-deep\"")),
+        "{:?}",
+        report.invalid_paths
+    );
+}

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -16,6 +16,22 @@ pub(crate) use crate::config_file::SecretString;
 pub(crate) use spawn_host::WorkspaceBackend;
 
 pub(crate) const CREDENTIAL_EXIT_CODE: i32 = 78;
+/// Hard upper bound for credential and key material read by the CLI.
+pub(crate) const MAX_CREDENTIAL_BYTES: usize = 64 * 1024;
+
+/// Read at most [`MAX_CREDENTIAL_BYTES`] from `reader`, failing closed on overflow.
+pub(crate) fn read_capped(mut reader: impl Read, what: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_CREDENTIAL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{what}: {e}"))?;
+    if bytes.len() > MAX_CREDENTIAL_BYTES {
+        return Err(format!("{what}: exceeds {MAX_CREDENTIAL_BYTES} bytes"));
+    }
+    Ok(bytes)
+}
 
 pub(crate) fn open_credential_file(
     cred_dir: Option<&Path>,
@@ -54,6 +70,11 @@ pub(crate) fn open_credential_file(
     if meta.len() == 0 {
         return Err(format!("credential {id} is empty"));
     }
+    if meta.len() > MAX_CREDENTIAL_BYTES as u64 {
+        return Err(format!(
+            "credential {id} exceeds {MAX_CREDENTIAL_BYTES} bytes"
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -81,9 +102,7 @@ pub(crate) fn load_credential_secret(
     let Some((_, mut file)) = open_credential_file(cred_dir, id)? else {
         return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("credential {id}: {e}"))?;
+    let bytes = read_capped(&mut file, &format!("credential {id}"))?;
     let raw =
         String::from_utf8(bytes).map_err(|_| format!("credential {id} is not valid UTF-8"))?;
     let trimmed = raw

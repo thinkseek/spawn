@@ -1569,7 +1569,7 @@ impl CasMerkleStore {
             matcher,
             entries: Vec::new(),
         };
-        scanner.walk_dir(workspace_dir, b"", false)?;
+        scanner.walk_dir(workspace_dir, b"", false, 0)?;
         scanner
             .entries
             .sort_by(|a, b| a.0.path.as_bytes().cmp(b.0.path.as_bytes()));
@@ -2158,7 +2158,13 @@ impl WorkspaceScanner<'_> {
         dir: &Path,
         rel_dir: &[u8],
         parent_ignored: bool,
+        depth: usize,
     ) -> Result<(), D6StoreError> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(D6StoreError::InvalidInput(format!(
+                "workspace directory depth exceeds maximum {MAX_TREE_DEPTH}"
+            )));
+        }
         let pushed = !parent_ignored
             && self
                 .matcher
@@ -2196,7 +2202,7 @@ impl WorkspaceScanner<'_> {
                 let dir_ignored =
                     parent_ignored || self.matcher.is_ignored(&rel_path, true).is_some();
                 if !dir_ignored || has_base_or_pending {
-                    self.walk_dir(&entry.path(), &rel_path, dir_ignored)?;
+                    self.walk_dir(&entry.path(), &rel_path, dir_ignored, depth + 1)?;
                 }
             } else if ftype.is_symlink() || ftype.is_file() {
                 let in_base = self.base_map.contains_key(&rel_path) || self.pending_has(&rel_path);
@@ -3320,3 +3326,7 @@ mod tests {
         handle.join().expect("2 MiB stack thread panicked");
     }
 }
+
+#[cfg(test)]
+#[path = "cas_merkle_walk_tests.rs"]
+mod walk_tests;

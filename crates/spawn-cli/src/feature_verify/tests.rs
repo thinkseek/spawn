@@ -255,6 +255,49 @@ fn scenario_env_and_selection_contract() {
 }
 
 #[test]
+fn scenario_env_passes_non_secret_gate_variables_and_still_strips_secrets() {
+    let gate_vars = [
+        ("SPAWN_GATE_SANDBOX", "1"),
+        ("SPAWN_GATE_TEST_TMPDIR", "/data01/tmp/gate"),
+        ("SPAWN_GATE_CACHE", "/home/tester/.cache/spawn-gate"),
+        ("SPAWN_GATE_SCENARIOS", "/repo/rsi/scenarios"),
+        ("SPAWN_GATE_MIN_FREE_MEMORY_MB", "4096"),
+        ("SPAWN_GATE_IMPACTED_CRATES", "spawn-core,spawn-cli"),
+    ];
+    let secrets = [
+        ("SPAWN_SERVE_TOKEN", "serve-token-secret"),
+        ("DATABASE_URL", "postgres://owner:owner-secret@db/spawn"),
+        ("GITHUB_TOKEN", "github-secret"),
+        ("SPAWN_GATE_SIGNING_KEY_FILE", "/keys/gate.key"),
+        ("SPAWN_GATE_ADMIN_TOKEN", "gate-admin-secret"),
+    ];
+    let lookup = |name: &str| {
+        gate_vars
+            .iter()
+            .chain(secrets.iter())
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| std::ffi::OsString::from(*value))
+    };
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "env"]);
+    scenario_env_with(&mut cmd, None, lookup);
+    let out = cmd.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for (name, value) in gate_vars {
+        assert!(
+            text.lines().any(|line| line == format!("{name}={value}")),
+            "{name} missing from the scenario environment:\n{text}"
+        );
+    }
+    for (name, value) in secrets {
+        assert!(
+            !text.contains(name) && !text.contains(value),
+            "{name} leaked into the scenario environment:\n{text}"
+        );
+    }
+}
+
+#[test]
 fn scenario_env_allowlist_strips_controller_secrets_from_commands() {
     let allowed = [
         ("PATH", "/usr/bin:/bin"),

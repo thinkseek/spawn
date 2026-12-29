@@ -88,12 +88,16 @@ fn serve_ticket_mock(conn: &mut std::os::unix::net::UnixStream, attach_count: &A
 }
 
 fn send_upgrade_request(port: u16, origin: &str, token: &str) -> u16 {
+    send_upgrade_request_for(port, origin, token, "t1")
+}
+
+fn send_upgrade_request_for(port: u16, origin: &str, token: &str, address_path: &str) -> u16 {
     let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let raw = format!(
-        "GET /api/agents/t1/attach HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: spawn-terminal.v1, spawn-attach-ticket-{token}\r\n\r\n"
+        "GET /api/agents/{address_path}/attach HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: spawn-terminal.v1, spawn-attach-ticket-{token}\r\n\r\n"
     );
     client.write_all(raw.as_bytes()).unwrap();
     client.flush().unwrap();
@@ -274,4 +278,162 @@ fn open_attach_interactive_rechecks_observe_only_after_ticket_mint() {
     drop(shared);
     stop.store(true, Ordering::Relaxed);
     let _ = mock.join();
+}
+
+fn spawn_gateway_inventory_mock(mode: u8) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = Arc::clone(&stop);
+    let h = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Relaxed) {
+            let Ok((mut sock, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&buf);
+            let line = head.lines().next().unwrap_or_default();
+            let (status, body) = if line.contains("/internal/v1/terminals?") {
+                match mode {
+                    1 => (
+                        200,
+                        json!({"terminals": [{
+                            "address": "orb/t1",
+                            "origin": {"kind": "external"},
+                            "state": {"state": "live", "pid": 7},
+                            "cwd": "", "title": "", "argv": [],
+                            "labels": {"spawn.control": "observe_only"},
+                            "cols": 80, "rows": 24, "agent_status": "unknown",
+                            "turn": 1, "keep": true
+                        }]})
+                        .to_string(),
+                    ),
+                    2 => (500, json!({"error": "inventory unavailable"}).to_string()),
+                    _ => (
+                        200,
+                        json!({"terminals": [{
+                            "address": "orb/t1",
+                            "origin": {"kind": "external"},
+                            "state": {"state": "live", "pid": 7},
+                            "cwd": "", "title": "", "argv": [],
+                            "labels": {},
+                            "cols": 80, "rows": 24, "agent_status": "unknown",
+                            "turn": 1, "keep": true
+                        }]})
+                        .to_string(),
+                    ),
+                }
+            } else {
+                (
+                    500,
+                    json!({"error": "unexpected attach relay call"}).to_string(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    (port, stop, h)
+}
+
+fn gateway_client_for(port: u16) -> GatewayBridgeClient {
+    GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+        url: format!("http://127.0.0.1:{port}"),
+        token: crate::config::SecretString::new("attach-ticket-bridge-token-0123456789"),
+    })
+    .unwrap()
+}
+
+fn shared_with_gateway(port: u16, server: &BoundServer) -> Shared {
+    Shared {
+        web: std::env::temp_dir(),
+        token: None,
+        port: Some(server.address().port()),
+        hosts: crate::serve::server_hosts("127.0.0.1:0", server.address().port()),
+        open: Vec::new(),
+        pools: Ok(None),
+        agent_socket: None,
+        local_open: false,
+        herdr_discovery: spawn_host::HerdrDiscoveryEnv::default(),
+        device_cache: Arc::new(crate::serve::device_auth::DeviceAuthCache::new()),
+        test_devices: None,
+        gateway_bridge: Some(gateway_client_for(port)),
+        cookie_domain: None,
+        peers: server.peers(),
+    }
+}
+
+#[test]
+fn remote_observe_only_inventory_error_fails_closed() {
+    let (port, stop, mock) = spawn_gateway_inventory_mock(2);
+    let client = gateway_client_for(port);
+    let err = client
+        .is_observe_only_remote("orb", "t1")
+        .expect_err("inventory error must fail closed, not report interactive");
+    assert_eq!(err.0, 500, "{err:?}");
+    let server = BoundServer::bind("127.0.0.1:0").unwrap();
+    let shared = shared_with_gateway(port, &server);
+    let err = ensure_interactive_target(&shared, "orb/t1", DiscoveryScope::All)
+        .expect_err("inventory error must refuse interactive attach");
+    assert_eq!(err.0, 500, "{err:?}");
+    stop.store(true, Ordering::Relaxed);
+    let _ = mock.join();
+}
+
+#[test]
+fn remote_interactive_ticket_redeem_rechecks_observe_only_and_fails_closed() {
+    for (mode, expected) in [(1u8, 409u16), (2, 500)] {
+        let (gw_port, stop, mock) = spawn_gateway_inventory_mock(mode);
+        let server = BoundServer::bind("127.0.0.1:0").unwrap();
+        let port = server.address().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let shared = Arc::new(shared_with_gateway(gw_port, &server));
+        let token = mint_ticket_token();
+        let now = Instant::now();
+        lock(&TICKETS).insert(
+            token.clone(),
+            Ticket {
+                origin: origin.clone(),
+                address: "orb/t1".to_owned(),
+                mode: AttachMode::Interactive,
+                visibility: DiscoveryScope::All,
+                deadline: StreamDeadline::Unbounded,
+                device_hash: None,
+                expires: now + TICKET_TTL,
+            },
+            now,
+        );
+        let client_port = port;
+        let (client_origin, client_token) = (origin.clone(), token.clone());
+        let client = std::thread::spawn(move || {
+            send_upgrade_request_for(client_port, &client_origin, &client_token, "orb%2Ft1")
+        });
+        let request = server.recv().expect("upgrade request");
+        handle_stream(
+            crate::serve::GuardedRequest::test_wrap(request),
+            "",
+            "orb%2Ft1",
+            &shared,
+        )
+        .unwrap();
+        let status = client.join().unwrap();
+        assert_eq!(status, expected, "mode {mode} status");
+        stop.store(true, Ordering::Relaxed);
+        let _ = mock.join();
+    }
 }

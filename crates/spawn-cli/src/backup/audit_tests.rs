@@ -69,3 +69,71 @@ fn backup_r2_credentials_refuse_symlinks_and_executable_modes() {
         );
     }
 }
+
+#[test]
+fn backup_credentials_refuse_oversized_key_and_env_files() {
+    let dir = TestScratch::new("backup", "audit-credential-cap");
+    let (cred, home) = (dir.join("cred"), dir.join("home"));
+    fs::create_dir_all(&cred).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let huge = format!(
+        "SPAWN_R2_ENDPOINT=https://r2.example\nSPAWN_R2_BUCKET=spawn-store\nSPAWN_R2_ACCESS_KEY_ID=id1\nSPAWN_R2_SECRET_ACCESS_KEY=s3cret-r2\n{}",
+        "#".repeat(crate::config::MAX_CREDENTIAL_BYTES)
+    );
+    write_mode(&cred.join(CRED_R2), &huge, 0o600);
+    let err = resolve_backup_r2(Some(&cred), None, &home, |_| None).unwrap_err();
+    assert!(
+        err.contains("exceeds") && !err.contains("s3cret-r2"),
+        "{err}"
+    );
+    fs::remove_file(cred.join(CRED_R2)).unwrap();
+    let env_file = home.join("r2.env");
+    write_mode(&env_file, &huge, 0o600);
+    let err = resolve_backup_r2(None, Some(env_file.clone()), &home, |_| None).unwrap_err();
+    assert!(
+        err.contains("exceeds") && !err.contains("s3cret-r2"),
+        "{err}"
+    );
+    let key = home.join("backup.key.k1");
+    write_mode(
+        &key,
+        &"k".repeat(crate::config::MAX_CREDENTIAL_BYTES + 1),
+        0o600,
+    );
+    let err = super::private_file(&key, "the backup key").unwrap_err();
+    assert!(err.contains("exceeds"), "{err}");
+}
+
+#[test]
+fn gpg_uses_the_validated_key_fd_and_rejects_symlinked_keys() {
+    use super::{Key, decrypt_with, encrypt_with};
+    let dir = TestScratch::new("backup", "audit-gpg-fd");
+    let key_file = dir.join("backup.key.k1");
+    write_mode(&key_file, "made-up-gpg-passphrase-0123456789", 0o600);
+    let key = Key {
+        name: "k1".into(),
+        file: key_file.clone(),
+    };
+    let raw = dir.join("raw.bin");
+    let encrypted = dir.join("raw.gpg");
+    let back = dir.join("back.bin");
+    fs::write(&raw, b"payload for gpg passphrase fd").unwrap();
+    if std::process::Command::new("gpg")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    encrypt_with(&key, &raw, &encrypted).expect("encrypt via passphrase fd");
+    decrypt_with(&key, &encrypted, &back).expect("decrypt via passphrase fd");
+    assert_eq!(fs::read(&back).unwrap(), fs::read(&raw).unwrap());
+    let link = dir.join("link.key");
+    symlink(&key_file, &link).unwrap();
+    let linked = Key {
+        name: "k1".into(),
+        file: link,
+    };
+    let err = encrypt_with(&linked, &raw, &dir.join("linked.gpg")).unwrap_err();
+    assert!(err.contains("link.key"), "{err}");
+}

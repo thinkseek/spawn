@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::Path;
 
 use serde::Deserialize;
-use spawn_cas::{CAS_MARKER, Digest, OnDamage, TreeEntry, TreeEntryKind};
+use spawn_cas::{CAS_MARKER, Digest, MAX_TREE_DEPTH, OnDamage, TreeEntry, TreeEntryKind};
 use spawn_core::coord::{
     FileMode, MerkleFileChange, ProductionSource, RepoPath, Sha256, TrustPolicy,
     is_documentation_path, is_pure_binary_asset,
@@ -151,7 +151,14 @@ pub(crate) fn compute_d6_merkle_changes(
             .map_err(|e| format!("read D6 tree {base_digest}: {e}"))?;
         return Ok(out);
     }
-    diff_trees(cas, "", Some(&base_digest), Some(&result_digest), &mut out)?;
+    diff_trees(
+        cas,
+        "",
+        Some(&base_digest),
+        Some(&result_digest),
+        &mut out,
+        0,
+    )?;
     out.sort_by(|l, r| l.path().cmp(r.path()));
     Ok(out)
 }
@@ -180,6 +187,7 @@ fn emit_subtree_leaf_or_dir(
     entry: &TreeEntry,
     is_added: bool,
     out: &mut Vec<MerkleFileChange>,
+    depth: usize,
 ) -> Result<(), String> {
     let path = join_repo_path(prefix, &entry.name)?;
     match entry.kind {
@@ -190,7 +198,7 @@ fn emit_subtree_leaf_or_dir(
             } else {
                 (Some(&sub), None)
             };
-            diff_trees(cas, path.as_str(), b, r, out)
+            diff_trees(cas, path.as_str(), b, r, out, depth + 1)
         }
         TreeEntryKind::File | TreeEntryKind::Executable => {
             let blob = entry_blob_sha256(entry)?;
@@ -228,6 +236,7 @@ fn diff_matching_entries(
     base: &TreeEntry,
     res: &TreeEntry,
     out: &mut Vec<MerkleFileChange>,
+    depth: usize,
 ) -> Result<(), String> {
     let path = join_repo_path(prefix, &base.name)?;
     match (base.kind, res.kind) {
@@ -238,6 +247,7 @@ fn diff_matching_entries(
             Some(&Digest::from_raw_sha256(base.id)),
             Some(&Digest::from_raw_sha256(res.id)),
             out,
+            depth + 1,
         ),
         (
             TreeEntryKind::File | TreeEntryKind::Executable,
@@ -264,8 +274,8 @@ fn diff_matching_entries(
             Ok(())
         }
         (TreeEntryKind::Dir, _) | (_, TreeEntryKind::Dir) => {
-            emit_subtree_leaf_or_dir(cas, prefix, base, false, out)?;
-            emit_subtree_leaf_or_dir(cas, prefix, res, true, out)
+            emit_subtree_leaf_or_dir(cas, prefix, base, false, out, depth)?;
+            emit_subtree_leaf_or_dir(cas, prefix, res, true, out, depth)
         }
         _ if base.kind == res.kind && base.id == res.id && base.size == res.size => Ok(()),
         _ => Err(format!(
@@ -295,32 +305,46 @@ fn diff_trees(
     base: Option<&Digest>,
     result: Option<&Digest>,
     out: &mut Vec<MerkleFileChange>,
+    depth: usize,
 ) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "D6 Merkle diff exceeds maximum tree depth {MAX_TREE_DEPTH}"
+        ));
+    }
     let base_entries = read_entries(cas, "base", base)?;
     let result_entries = read_entries(cas, "result", result)?;
-    let (mut bi, mut ri) = (0usize, 0usize);
+    let mut bi = 0usize;
+    let mut ri = 0usize;
     while bi < base_entries.len() && ri < result_entries.len() {
         match base_entries[bi].name.cmp(&result_entries[ri].name) {
             Ordering::Less => {
-                emit_subtree_leaf_or_dir(cas, prefix, &base_entries[bi], false, out)?;
+                emit_subtree_leaf_or_dir(cas, prefix, &base_entries[bi], false, out, depth)?;
                 bi += 1;
             }
             Ordering::Greater => {
-                emit_subtree_leaf_or_dir(cas, prefix, &result_entries[ri], true, out)?;
+                emit_subtree_leaf_or_dir(cas, prefix, &result_entries[ri], true, out, depth)?;
                 ri += 1;
             }
             Ordering::Equal => {
-                diff_matching_entries(cas, prefix, &base_entries[bi], &result_entries[ri], out)?;
+                diff_matching_entries(
+                    cas,
+                    prefix,
+                    &base_entries[bi],
+                    &result_entries[ri],
+                    out,
+                    depth,
+                )?;
                 bi += 1;
                 ri += 1;
             }
         }
     }
     for b in &base_entries[bi..] {
-        emit_subtree_leaf_or_dir(cas, prefix, b, false, out)?;
+        emit_subtree_leaf_or_dir(cas, prefix, b, false, out, depth)?;
     }
     for r in &result_entries[ri..] {
-        emit_subtree_leaf_or_dir(cas, prefix, r, true, out)?;
+        emit_subtree_leaf_or_dir(cas, prefix, r, true, out, depth)?;
     }
     Ok(())
 }
@@ -464,6 +488,10 @@ pub(crate) fn read_d6_production_sources(
     }
     Ok(sources)
 }
+
+#[cfg(test)]
+#[path = "keys_tests.rs"]
+mod audit_tests;
 
 #[cfg(test)]
 mod tests {
