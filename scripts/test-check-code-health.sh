@@ -216,6 +216,99 @@ bash \
 eval "$x"
 BODY
 EOF
+hd_case reserved_if_then <<'EOF'
+#!/bin/sh
+set -eu
+if true; then bash <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case timeout_wrapper <<'EOF'
+#!/bin/sh
+set -eu
+timeout 5 bash <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case nice_wrapper <<'EOF'
+#!/bin/sh
+set -eu
+nice -n 5 bash <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case sudo_long_user <<'EOF'
+#!/bin/sh
+set -eu
+sudo --user root bash <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case pipe_segment_offset <<'EOF'
+#!/bin/sh
+set -eu
+foo | bar | bash <<'BODY' | cat
+eval "$x"
+BODY
+EOF
+hd_case ansi_c_delim <<'EOF'
+#!/bin/sh
+set -eu
+bash <<$'BO\x44Y'
+eval "$x"
+BODY
+EOF
+hd_case locale_delim <<'EOF'
+#!/bin/sh
+set -eu
+bash <<$"BODY"
+eval "$x"
+BODY
+EOF
+hd_case backtick_cmdsubst <<'EOF'
+#!/bin/sh
+set -eu
+x=`bash <<'BODY'`
+eval "$x"
+BODY
+EOF
+hd_case unterminated_heredoc <<'EOF'
+#!/bin/sh
+set -eu
+cat <<'NEVER'
+eval "$x"
+EOF
+hd_case comment_continuation <<'EOF'
+#!/bin/sh
+set -eu
+true # trailing comment \
+bash <<'BODY'
+eval "$x"
+BODY
+EOF
+hd_case source_procsub <<'EOF'
+#!/bin/sh
+set -eu
+source <(cat <<'BODY'
+eval "$x"
+BODY
+)
+EOF
+hd_case dot_procsub <<'EOF'
+#!/bin/sh
+set -eu
+. <(cat <<'BODY'
+eval "$x"
+BODY
+)
+EOF
+hd_case dot_devfd <<'EOF'
+#!/bin/sh
+set -eu
+. /dev/fd/3 <<'BODY'
+eval "$x"
+BODY
+EOF
 # 5. Python bare except & except-pass fail, then pass with # risk-audit: / # noqa / allowlist
 clone_fx py_risk
 printf 'try:\n pass\nexcept:\n pass\ntry:\n pass\nexcept ValueError:\n pass\n' > "$D/scripts/bad.py"

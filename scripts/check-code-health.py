@@ -62,8 +62,41 @@ SHELL_RULES = (
 )
 
 
+def _ansi_c_decode(body: str) -> str | None:
+    if re.search(r"\\(?:[^abefnrtvE\\'\"?0-7xuU]|$)", body): return None
+    try: return ast.literal_eval("'" + body.replace(r"\e", r"\x1b").replace(r"\E", r"\x1b").replace(r"\?", "?") + "'")
+    except (SyntaxError, ValueError): return None
+def _normalize_shell_quotes(line: str) -> str:
+    if "$'" not in line and '$"' not in line and "`" not in line: return line
+    out, i, n, quote, bt = [], 0, len(line), "", False
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            out.append(ch); i += 1; quote = "" if ch == "'" else quote
+        elif ch == "\\" and i + 1 < n:
+            out.append(line[i:i + 2]); i += 2
+        elif quote == '"':
+            if ch == '"': quote = ""; out.append(ch); i += 1
+            elif ch == "`": out.append('" ; '); quote = ""; bt = True; i += 1
+            else: out.append(ch); i += 1
+        elif ch in "'\"": quote = ch; out.append(ch); i += 1
+        elif ch == "$" and i + 1 < n and line[i + 1] == "'":
+            j = i + 2
+            while j < n and line[j] != "'": j += 2 if line[j] == "\\" else 1
+            if j >= n: out.append(line[i:]); break
+            d = _ansi_c_decode(line[i + 2:j])
+            out.append(shlex.quote(d) if d is not None else line[i:j + 1]); i = j + 1
+        elif ch == "$" and i + 1 < n and line[i + 1] == '"':
+            out.append('"'); quote = '"'; i += 2
+        elif ch == "`":
+            if bt: out.append(' ; "'); quote = '"'; bt = False
+            else: out.append(" ; ")
+            i += 1
+        else: out.append(ch); i += 1
+    return "".join(out)
 def _shlex_tokens(line: str) -> list[str]:
     """Tokenize a shell command line (quotes/escapes resolved, ``<<`` in quotes kept literal)."""
+    line = _normalize_shell_quotes(line)
     lex = shlex.shlex(line, posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     lex.commenters = ""
@@ -124,7 +157,8 @@ def _redir_free_words(tokens: list[str]) -> list[str]:
     return words
 
 
-_SUDO_ARG_OPTS = frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-t", "-U", "-r", "-a"})
+_SHELL_RESERVED = frozenset({"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}"})
+_SUDO_ARG_OPTS = frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-t", "-U", "-r", "-a", "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--chroot", "--command-timeout", "--other-user", "--role", "--type"})
 
 
 def _words_are_shell(words: list[str]) -> bool:
@@ -132,7 +166,7 @@ def _words_are_shell(words: list[str]) -> bool:
     idx, n = 0, len(words)
     while idx < n:
         word = words[idx]
-        if _ENV_ASSIGN_RE.match(word):
+        if _ENV_ASSIGN_RE.match(word) or word in _SHELL_RESERVED:
             idx += 1
             continue
         base = word.rsplit("/", 1)[-1]
@@ -172,6 +206,15 @@ def _words_are_shell(words: list[str]) -> bool:
                     continue
                 break
             continue
+        if base in ("timeout", "nice"):
+            idx += 1
+            opts = ("-s", "--signal", "-k", "--kill-after") if base == "timeout" else ("-n", "--adjustment")
+            while idx < n and words[idx].startswith("-"):
+                opt = words[idx]; idx += 1
+                if opt == "--": break
+                if opt in opts: idx += 1
+            if base == "timeout" and idx < n: idx += 1  # duration
+            continue
         if base in ("command", "builtin", "exec", "nohup", "time", "busybox"):
             idx += 1
             while idx < n and words[idx].startswith("-"):
@@ -185,7 +228,7 @@ def _words_are_shell(words: list[str]) -> bool:
         if base in SHELL_BASENAMES:
             return True
         if base in ("source", "."):
-            return "/dev/stdin" in words[idx + 1:]
+            return any(a == "/dev/stdin" or a.startswith("/dev/fd/") or a.startswith("<(") for a in words[idx + 1:])
         return False
     return False
 
@@ -204,17 +247,11 @@ def _heredoc_is_shell(tokens: list[str], op_idx: int) -> bool:
     cur: list[str] = []
     for tok in tokens[start:end]:
         if tok in _PIPE_OPS:
-            parts.append(cur)
-            cur = []
+            parts.append(cur); cur = []
         else:
             cur.append(tok)
     parts.append(cur)
-    target, offset, first = op_idx - start, 0, len(parts) - 1
-    for pi, part in enumerate(parts):
-        if offset <= target < offset + len(part):
-            first = pi
-            break
-        offset += len(part)
+    first = sum(1 for i in range(start, op_idx) if tokens[i] in _PIPE_OPS)
     return any(_words_are_shell(_redir_free_words(part)) for part in parts[first:])
 
 
@@ -231,6 +268,7 @@ def shell_lines(src: str) -> list[tuple[int, str, str, bool]]:
     out: list[tuple[int, str, str, bool]] = []
     pending: list[tuple[int, str, str]] = []
     heredocs: list[tuple[str, bool, bool]] = []
+    body_start: int | None = None
     idx, total = 0, len(raw_lines)
     while idx < total:
         ln, raw = idx + 1, raw_lines[idx]
@@ -239,15 +277,18 @@ def shell_lines(src: str) -> list[tuple[int, str, str, bool]]:
             delim, tabs, scan_body = heredocs[0]
             if (raw.lstrip("\t") if tabs else raw) == delim:
                 heredocs.pop(0)
+                body_start = None
                 continue
             if scan_body:
                 code = raw if "#" not in raw else SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
                 out.append((ln, raw, code, True))
+            elif body_start is None:
+                body_start = idx - 1
             continue
         code = raw if "#" not in raw else SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
-        if raw.endswith("\\") and (len(raw) - len(raw.rstrip("\\"))) % 2 == 1:
+        if code.endswith("\\") and (len(code) - len(code.rstrip("\\"))) % 2 == 1:
             # Shell continuation: drop the trailing backslash and join the next line.
-            pending.append((ln, raw, code[:-1]))
+            pending.append((ln, raw, code[:-1] if code.endswith("\\") else code))
             continue
         if pending:
             pending.append((ln, raw, code))
@@ -264,6 +305,10 @@ def shell_lines(src: str) -> list[tuple[int, str, str, bool]]:
             for op_idx, delim, strip_tabs in _heredoc_ops(tokens):
                 heredocs.append((delim, strip_tabs, _heredoc_is_shell(tokens, op_idx)))
         out.append((ln, raw, code, False))
+    if body_start is not None:  # unterminated heredoc: fail closed, scan as code
+        for ln, raw in enumerate(raw_lines[body_start:], start=body_start + 1):
+            code = raw if "#" not in raw else SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
+            out.append((ln, raw, code, True))
     for pln, praw, pcode in pending:
         out.append((pln, praw, pcode, False))
     return out
@@ -301,15 +346,11 @@ def _blank_token(text: str) -> str:
     return _blank_keep_newlines(text)
 
 
+_ASCII_WORD = bytes(int(chr(i).isalnum() or i == 95) for i in range(128))
 def _is_word_char(ch: str) -> bool:
-    # Fast ASCII path (the overwhelming majority of prefix lookbehinds); delegate the
-    # non-ASCII remainder to the Unicode-aware \w regex for exact semantics.
-    if not ch:
-        return False
+    if not ch: return False
     o = ord(ch)
-    if o < 128:
-        return (48 <= o <= 57) or (65 <= o <= 90) or (97 <= o <= 122) or o == 95
-    return RUST_WORD_RE.match(ch) is not None
+    return bool(_ASCII_WORD[o]) if o < 128 else RUST_WORD_RE.match(ch) is not None
 
 
 def scan_rust(src: str) -> RustScan:
@@ -489,6 +530,7 @@ def rust_prod_mask(masked: str) -> str:
 
 def rust_adt(masked: str) -> dict[str, int]:
     """Count bare unit variants in serde(tag=..) enums and structs with >=3 bool/Option<bool> fields."""
+    if "serde" not in masked and "bool" not in masked: return dict.fromkeys(ADT_SIGNALS, 0)
     s, out = rust_prod_mask(masked), dict.fromkeys(ADT_SIGNALS, 0)
 
     def bare(item: str) -> bool:
@@ -500,6 +542,7 @@ def rust_adt(masked: str) -> dict[str, int]:
         h, b = ITEM_HEAD.match(s, m.end()), -1
         if h and h.group(1) == "enum": b = s.find("{", h.end())
         if b >= 0: out["tagged_unit_variant"] += sum(map(bare, _split_top(s[b + 1:_brace_end(s, b)])))
+    if "bool" not in s: return out
     for m in STRUCT_HEAD.finditer(s):
         b = s.find("{", m.end())
         if b < 0 or 0 <= s.find(";", m.end()) < b: continue  # unit/tuple struct

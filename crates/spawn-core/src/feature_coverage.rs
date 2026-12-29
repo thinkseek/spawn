@@ -924,11 +924,14 @@ enum CompiledPattern<'a> {
 }
 
 impl<'a> CompiledPattern<'a> {
-    fn compile(pattern: &'a str) -> Self {
+    fn compile(pattern: &'a str) -> Option<Self> {
+        if !valid_boundary_pattern(pattern) {
+            return None;
+        }
         let is_dir_rule = pattern.ends_with("/**");
         let raw = pattern.trim_end_matches('/');
         if !raw.contains('*') && !raw.contains('?') {
-            return Self::Exact(raw);
+            return Some(Self::Exact(raw));
         }
         if let Some(segment) = raw.strip_prefix("**/").and_then(|s| s.strip_suffix("/**"))
             && !segment.is_empty()
@@ -937,7 +940,7 @@ impl<'a> CompiledPattern<'a> {
             && !segment.contains('?')
             && segment != "__probe__"
         {
-            return Self::AnySegmentDir(segment);
+            return Some(Self::AnySegmentDir(segment));
         }
         if is_dir_rule
             && let Some(prefix) = raw.strip_suffix("/**")
@@ -946,32 +949,32 @@ impl<'a> CompiledPattern<'a> {
             && !prefix.contains('?')
             && !prefix.contains("//")
         {
-            return Self::DirPrefix(prefix);
+            return Some(Self::DirPrefix(prefix));
         }
         if let Some(base) = raw.strip_prefix("**/")
             && !base.is_empty()
             && !base.contains('/')
         {
             if !base.contains('*') && !base.contains('?') {
-                return Self::BasenameExact(base);
+                return Some(Self::BasenameExact(base));
             }
             if let Some(prefix) = base.strip_suffix('*')
                 && !prefix.contains('*')
                 && !prefix.contains('?')
             {
-                return Self::BasenamePrefix(prefix);
+                return Some(Self::BasenamePrefix(prefix));
             }
             if let Some(suffix) = base.strip_prefix('*')
                 && !suffix.contains('*')
                 && !suffix.contains('?')
             {
-                return Self::BasenameSuffix(suffix);
+                return Some(Self::BasenameSuffix(suffix));
             }
         }
-        Self::Glob {
+        Some(Self::Glob {
             raw: pattern,
             is_dir_rule,
-        }
+        })
     }
 
     fn matches(&self, trimmed: &str, basename: &str) -> bool {
@@ -1020,8 +1023,9 @@ impl<'a> CompiledBoundary<'a> {
         let rules = policy
             .exclusions
             .iter()
-            .filter(|rule| valid_boundary_pattern(&rule.pattern))
-            .map(|rule| (rule, CompiledPattern::compile(&rule.pattern)))
+            .filter_map(|rule| {
+                CompiledPattern::compile(&rule.pattern).map(|pattern| (rule, pattern))
+            })
             .collect();
         Self { rules }
     }
@@ -1052,7 +1056,7 @@ pub fn match_exclusion<'a>(policy: &'a BoundaryPolicy, path: &str) -> Option<&'a
     policy
         .exclusions
         .iter()
-        .find(|rule| glob_matches(&rule.pattern, trimmed))
+        .find(|rule| valid_boundary_pattern(&rule.pattern) && glob_matches(&rule.pattern, trimmed))
 }
 
 struct Segments<'a> {
@@ -1189,6 +1193,7 @@ const MAX_EXCLUSION_PATTERN_SEGMENTS: usize = 64;
 fn valid_boundary_pattern(pattern: &str) -> bool {
     pattern.len() <= MAX_EXCLUSION_PATTERN_BYTES
         && pattern.split('/').count() <= MAX_EXCLUSION_PATTERN_SEGMENTS
+        && !pattern.split('/').any(str::is_empty)
 }
 
 fn validate_boundary_patterns(boundary: &BoundaryPolicy, report: &mut ConsistencyReport) {
@@ -1196,7 +1201,7 @@ fn validate_boundary_patterns(boundary: &BoundaryPolicy, report: &mut Consistenc
         let pattern = rule.pattern.as_str();
         if !valid_boundary_pattern(pattern) {
             report.invalid_paths.push(format!(
-                "boundary exclusion rule {:?} pattern exceeds {MAX_EXCLUSION_PATTERN_BYTES} bytes or {MAX_EXCLUSION_PATTERN_SEGMENTS} segments",
+                "boundary exclusion rule {:?} pattern contains an empty path segment or exceeds {MAX_EXCLUSION_PATTERN_BYTES} bytes / {MAX_EXCLUSION_PATTERN_SEGMENTS} segments",
                 rule.id
             ));
         }
@@ -2311,3 +2316,27 @@ impl<'a> RenameInvertedIndex<'a> {
 #[cfg(test)]
 #[path = "feature_coverage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod audit102_tests {
+    use super::*;
+
+    #[test]
+    fn boundary_patterns_reject_empty_segments() {
+        for bad in ["crates/**//**", "crates///**"] {
+            let mut p = BoundaryPolicy::default_generic_boundary("t");
+            p.exclusions = vec![ExclusionRule {
+                id: "x".into(),
+                pattern: bad.into(),
+                category: "t".into(),
+                reason: "t".into(),
+            }];
+            assert!(!valid_boundary_pattern(bad) && CompiledPattern::compile(bad).is_none());
+            let c = CompiledBoundary::new(&p);
+            assert!(
+                c.match_exclusion("crates/a").is_none()
+                    && match_exclusion(&p, "crates/a").is_none()
+            );
+        }
+    }
+}

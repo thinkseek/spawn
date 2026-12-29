@@ -182,8 +182,16 @@ FIX=$(new_fixture); printf '\n```markdown\n[fake](./unclosed-fake.md)\n' >>"$FIX
 check_case "T24 unclosed fence fails" 1 "unclosed code fence"
 FIX=$(new_fixture)
 # shellcheck disable=SC2016
-printf '\n- List item with indented fence:\n\n    ```text\n    [fake](./should-not-exist.md)\n    ```\n\n  Real link: [back](../README.md).\n' >>"$FIX/docs/guide.md"
-check_case "T25 indented list-item fence passes" 0
+printf '\n- List item with indented fence:\n\n  ```text\n  [fake](./should-not-exist.md)\n  ```\n\n  Real link: [back](../README.md).\n' >>"$FIX/docs/guide.md"
+check_case "T25 up-to-3-space indented fence passes" 0
+FIX=$(new_fixture)
+cat >>"$FIX/docs/guide.md" <<'EOF'
+
+    ```text
+    [fake](./should-not-exist.md)
+    ```
+EOF
+check_case "T25b 4-space-indented fence is not a fence" 1 "should-not-exist.md"
 FIX=$(new_fixture); printf '\n## Manifest Placeholder (%s)\n\n[ok](#manifest-placeholder-fmxjson)\n' "\`fm/<x>.json\`" >>"$FIX/docs/guide.md"
 check_case "T26 code-span <placeholder> keeps inner words" 0
 FIX=$(new_fixture); printf '\n## Manifest Placeholder (%s)\n\n[bad](#manifest-placeholder-fmjson)\n' "\`fm/<x>.json\`" >>"$FIX/docs/guide.md"
@@ -395,5 +403,12 @@ long_pat=$(python3 -I -c 'print("a" * 1100)')
 edit_reg "$FIX/docs/feature-map/registry.json" \
   "r['boundary']['exclusions']=[{'id':'long','pattern':'${long_pat}','category':'transient','reason':'test'}]"
 check_case "T65 over-1KiB exclusion pattern rejected" 1 "boundary.exclusions" "1024-byte limit"
+
+for bad_pat in 'crates/**//**' 'crates///**'; do
+  FIX=$(new_fixture)
+  edit_reg "$FIX/docs/feature-map/registry.json" \
+    "r['boundary']['exclusions']=[{'id':'bad','pattern':'${bad_pat}','category':'transient','reason':'test'}]"
+  check_case "T66 empty-segment exclusion ${bad_pat} rejected" 1 "boundary.exclusions" "empty path segment"
+done
 
 finish_suite "check-docs-test"
