@@ -804,7 +804,16 @@ pub fn decide_outbound_step(
             attempted_at_ms,
             verify_attempts,
         } => {
-            if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS {
+            if let Some(OutboundVerifyOutcome::ConfirmedDelivered { receipt_id }) = verify_outcome {
+                return OutboundDecision::AlreadyDelivered {
+                    receipt_id: receipt_id.clone(),
+                };
+            }
+            let lease_active = now_ms >= *attempted_at_ms
+                && now_ms
+                    .checked_sub(*attempted_at_ms)
+                    .is_some_and(|age| age < OUTBOUND_SEND_LEASE_MS);
+            if lease_active {
                 OutboundDecision::SendInFlight {
                     idempotency_key: idempotency_key.clone(),
                     channel: channel.clone(),

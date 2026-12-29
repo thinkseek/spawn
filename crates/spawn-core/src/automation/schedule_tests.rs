@@ -230,3 +230,48 @@ fn outbound_retry_limit_requires_decision_after_preserved_attempts() {
         OutboundDecision::NeedsDecision { .. }
     ));
 }
+
+#[test]
+fn sending_lease_treats_negative_clock_skew_as_expired_and_checks_confirmed_delivery_first() {
+    let auth = OutboundAuth::PublishAuthorized {
+        channel: "sandbox_sink".into(),
+        allowed_recipients: vec!["a@example.invalid".into()],
+        grant_id: "g".into(),
+        expires_at_ms: None,
+    };
+    let target = DeliveryTarget::OutboundChannel {
+        channel: "sandbox_sink".into(),
+        recipient: "a@example.invalid".into(),
+    };
+    let sending = OutboundState::Sending {
+        idempotency_key: "k".into(),
+        channel: "sandbox_sink".into(),
+        recipient: "a@example.invalid".into(),
+        draft_ref: "d".into(),
+        attempted_at_ms: 1_000,
+        verify_attempts: 0,
+    };
+    assert!(matches!(
+        decide_outbound_step(&auth, &target, &sending, None, 999),
+        OutboundDecision::VerifyBeforeRetry { .. }
+    ));
+    assert!(matches!(
+        decide_outbound_step(
+            &auth,
+            &target,
+            &sending,
+            Some(&OutboundVerifyOutcome::ConfirmedNotDelivered {}),
+            999,
+        ),
+        OutboundDecision::SendAuthorized { .. }
+    ));
+    let confirmed = OutboundVerifyOutcome::ConfirmedDelivered {
+        receipt_id: "rcpt-1".into(),
+    };
+    assert_eq!(
+        decide_outbound_step(&auth, &target, &sending, Some(&confirmed), 1_000),
+        OutboundDecision::AlreadyDelivered {
+            receipt_id: "rcpt-1".into()
+        }
+    );
+}

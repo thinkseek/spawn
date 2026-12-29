@@ -786,7 +786,7 @@ fn assert_cancelled_run_spend_reset(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn automation_cancelled_run_does_not_subtract_uncounted_estimate_from_spent() {\u{1f}assert_eq!(spent_usd(&store, mission_id), 50_001);\u{1f}(settled.status, settled.cost_usd_micros), (RunStatus::Cancelled, 1)\u{1f}fn automation_guardrail_cancel_resets_uncounted_estimate() {\u{1f}assert_eq!((run.status, run.cost_usd_micros), (RunStatus::Cancelled, 0));",
+        "fn automation_cancelled_run_does_not_subtract_uncounted_estimate_from_spent() {\u{1f}assert_eq!(spent_usd(&store, mission_id), 50_001);\u{1f}(settled.status, settled.cost_usd_micros), (RunStatus::Cancelled, 1)\u{1f}fn automation_guardrail_cancel_resets_uncounted_estimate() {\u{1f}assert_eq!((run.status, run.cost_usd_micros), (RunStatus::Cancelled, 1)); assert_eq!(spent_usd(&store, mission_id), 1);",
     );
 }
 fn assert_outbound_sending_lease(root: &Path) {
@@ -795,25 +795,26 @@ fn assert_outbound_sending_lease(root: &Path) {
     assert_contains_packed(
         &core,
         rel,
-        "pub const OUTBOUND_SEND_LEASE_MS: i64 = 120_000;\u{1f}SendInFlight {\u{1f}OutboundState::Sending { idempotency_key, channel, recipient, draft_ref, attempted_at_ms, verify_attempts, } => { if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS { OutboundDecision::SendInFlight { idempotency_key: idempotency_key.clone(), channel: channel.clone(), recipient: recipient.clone(), attempted_at_ms: *attempted_at_ms, } } else { decide_unknown( outbound_auth, (channel, recipient, idempotency_key, draft_ref), verify_attempts.saturating_add(1), verify_outcome, now_ms, ) }\u{1f}Some(OutboundVerifyOutcome::ConfirmedNotDelivered {}) if verify_attempts >= MAX_OUTBOUND_ATTEMPTS => {",
+        "pub const OUTBOUND_SEND_LEASE_MS: i64 = 120_000;\u{1f}SendInFlight {\u{1f}OutboundState::Sending { idempotency_key, channel, recipient, draft_ref, attempted_at_ms, verify_attempts, } => { if let Some(OutboundVerifyOutcome::ConfirmedDelivered { receipt_id }) = verify_outcome { return OutboundDecision::AlreadyDelivered { receipt_id: receipt_id.clone(), }; } let lease_active = now_ms >= *attempted_at_ms && now_ms .checked_sub(*attempted_at_ms) .is_some_and(|age| age < OUTBOUND_SEND_LEASE_MS); if lease_active { OutboundDecision::SendInFlight { idempotency_key: idempotency_key.clone(), channel: channel.clone(), recipient: recipient.clone(), attempted_at_ms: *attempted_at_ms, } } else { decide_unknown( outbound_auth, (channel, recipient, idempotency_key, draft_ref), verify_attempts.saturating_add(1), verify_outcome, now_ms, ) }\u{1f}Some(OutboundVerifyOutcome::ConfirmedNotDelivered {}) if verify_attempts >= MAX_OUTBOUND_ATTEMPTS => {",
     );
     let rel = "crates/spawn-cli/src/automations.rs";
     let auto = read_normalized(root, rel);
     assert_contains_packed(
         &auto,
         rel,
-        "if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS { return Ok(run.outbound_state.clone()); }\u{1f}verify_attempts: verify_attempts.saturating_add(1),\u{1f}let note = \"outbound send claim lease expired; verifying outcome before retry\";\u{1f}if !transition(&run.outbound_state, &stale, Some(note))? { return Err(\"automation outbound send lease recovery refused\".to_string()); }\u{1f}OutboundDecision::SendInFlight { idempotency_key, channel, recipient, attempted_at_ms, } => ( current.clone(), Some(format!( \"outbound send for {channel}:{recipient} ({idempotency_key}) is in flight since \\ {attempted_at_ms}; waiting for the claim lease\" )),\u{1f}OutboundDecision::SendAuthorized { .. } => { unreachable!(\"SendAuthorized is claimed in step_outbound_delivery\") }",
+        "let verify_probe = match &run.outbound_state { OutboundState::OutcomeUnknown { idempotency_key, channel, recipient, .. } => Some(adapter.verify(channel, recipient, idempotency_key)), _ => None, };\u{1f}let mut decision = decide_outbound_step( &auto.outbound_auth, &auto.delivery_target, &run.outbound_state, verify_probe.as_ref(), now_ms, );\u{1f}if let OutboundDecision::SendInFlight { idempotency_key, channel, recipient, .. } = &decision { let probe = adapter.verify(channel, recipient, idempotency_key); if matches!(probe, OutboundVerifyOutcome::ConfirmedDelivered { .. }) { decision = decide_outbound_step( &auto.outbound_auth, &auto.delivery_target, &run.outbound_state, Some(&probe), now_ms, ); } }\u{1f}OutboundDecision::VerifyBeforeRetry { .. } => match current { OutboundState::Sending { .. } => ( bump_verify_attempts(current), Some( \"outbound send claim lease expired; verifying outcome before retry\".to_string(), ), ),\u{1f}OutboundDecision::SendInFlight { idempotency_key, channel, recipient, attempted_at_ms, } => ( current.clone(), Some(format!( \"outbound send for {channel}:{recipient} ({idempotency_key}) is in flight since \\ {attempted_at_ms}; waiting for the claim lease\" )),\u{1f}OutboundDecision::SendAuthorized { .. } => { unreachable!(\"SendAuthorized is claimed in step_outbound_delivery\") }",
     );
     assert_in_order(
         &auto,
         &[
-            "if now_ms.saturating_sub(*attempted_at_ms) < OUTBOUND_SEND_LEASE_MS {",
-            "let stale = OutboundState::OutcomeUnknown {",
-            "if !transition(&run.outbound_state, &stale, Some(note))?",
-            "return Ok(stale);",
-            "let decision = decide_outbound_step(",
+            "let verify_probe = match &run.outbound_state {",
+            "let mut decision = decide_outbound_step(",
+            "if let OutboundDecision::SendInFlight {",
+            "let probe = adapter.verify(channel, recipient, idempotency_key);",
+            "let (next_state, decision_note) = match decision {",
             "if !transition(&run.outbound_state, &claim, None)?",
             "let (state, note) = send_outcome( adapter.send(",
+            "if !transition(&run.outbound_state, &next_state, decision_note.as_deref())?",
         ],
     );
     let rel = "crates/spawn-cli/src/automations/tests.rs";
@@ -835,7 +836,7 @@ fn assert_owner_local_move_rollback_guard(root: &Path) {
     assert_contains_packed(
         &owner,
         rel,
-        "if now != ctx.candidate { return land_abort( store, ctx, graft_pushed, false, format!( \"main of {source} moved to {now} under the owner's landing: {}\", lease.err().unwrap_or_default() ), true, ); }\u{1f}if let Err(error) = git_in( &mirror_path, &[\"update-ref\", \"refs/heads/main\", ctx.candidate], ) { return land_abort( store, ctx, graft_pushed, true, format!(\"update the mirror's main to {}: {error}\", ctx.candidate), false, ); }\u{1f}if let Err(error) = moved_with(store, ctx.request, ctx.main, ctx.candidate, extra) { return land_abort( store, ctx, graft_pushed, true, format!(\"record the move: {error}\"), true, ); }",
+        "if now != ctx.candidate { return land_abort( store, ctx, graft_pushed, moved, moved_under_landing(source, &now, lease.err()), true, ); }\u{1f}fn moved_under_landing(source: &str, now: &str, lease_err: Option<String>) -> String { let lease = lease_err.map_or_else(String::new, |err| format!(\": {err}\")); format!(\"main of {source} moved to {now} under the owner's landing{lease}\") }\u{1f}if let Err(error) = git_in( &mirror_path, &[\"update-ref\", \"refs/heads/main\", ctx.candidate], ) { return land_abort( store, ctx, graft_pushed, true, format!(\"update the mirror's main to {}: {error}\", ctx.candidate), false, ); }\u{1f}if let Err(error) = moved_with(store, ctx.request, ctx.main, ctx.candidate, extra) { return land_abort( store, ctx, graft_pushed, true, format!(\"record the move: {error}\"), true, ); }",
     );
     let rel = "crates/spawn-cli/src/integrate/owner_tests.rs";
     let tests = read_normalized(root, rel);

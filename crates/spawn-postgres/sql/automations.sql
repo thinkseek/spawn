@@ -317,6 +317,29 @@ begin
             end if;
         end loop;
 
+        -- Fold partial ledger debits from cancelled runs into run cost and shown spend.
+        with ledger as (
+            select r.id, r.cost_usd_micros as old_cost,
+                   coalesce(round(sum(c.usd) * 1000000), 0)::bigint as ledger_cost
+              from spawn_automation_runs r
+              left join spawn_cost_messages c on c.task_id = r.task_id
+             where r.automation_id = v_id and r.task_id is not null
+               and r.status in ('completed', 'failed', 'cancelled')
+             group by r.id
+        ), upd as (
+            update spawn_automation_runs r
+               set cost_usd_micros = l.ledger_cost
+              from ledger l
+             where r.id = l.id and l.ledger_cost > 0 and l.ledger_cost <> l.old_cost
+            returning l.old_cost, l.ledger_cost as new_cost
+        ), delta as (
+            select coalesce(sum(new_cost - old_cost), 0)::bigint as d from upd
+        )
+        update spawn_automations a
+           set spent_usd_micros = greatest(a.spent_usd_micros + delta.d, 0)
+          from delta
+         where a.id = v_id;
+
         return jsonb_build_object(
             'id', v_auto.id,
             'state', v_auto.state,

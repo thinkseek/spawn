@@ -44,6 +44,22 @@ test("ResourceStore keeps listener-backed missing snapshots stable and notifies 
   unsubDispose();
 });
 
+test("ResourceStore evicts the oldest missing snapshot even when every key has a listener", () => {
+  const store = new ResourceStore();
+  const unsubs: Array<() => void> = [];
+  const snaps: unknown[] = [];
+  for (let i = 0; i < MAX_MISSING_SNAPSHOTS; i += 1) {
+    const url = `/api/listened-${i}`;
+    unsubs.push(store.subscribe(() => {}, url));
+    snaps.push(store.getSnapshot(url));
+  }
+  store.getSnapshot("/api/listened-overflow");
+  assert.equal(store.getSnapshot("/api/listened-1"), snaps[1], "only the oldest listener-backed key is evicted");
+  assert.notEqual(store.getSnapshot("/api/listened-0"), snaps[0], "hard cap evicts the oldest key despite its listener");
+  for (const unsub of unsubs) unsub();
+  store.dispose();
+});
+
 test("ResourceStore refreshes missing snapshot LRU recency on read", () => {
   const store = new ResourceStore();
   const hot = store.getSnapshot("/api/hot");

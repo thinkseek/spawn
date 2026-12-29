@@ -48,6 +48,15 @@ export type OutboundState =
   | { kind: "draft_ready"; draft_ref: string; created_at_ms: number }
   | { kind: "pending_publish"; idempotency_key: string; channel: string; recipient: string; draft_ref: string }
   | {
+      kind: "sending";
+      idempotency_key: string;
+      channel: string;
+      recipient: string;
+      draft_ref: string;
+      attempted_at_ms: number;
+      verify_attempts: number;
+    }
+  | {
       kind: "outcome_unknown";
       idempotency_key: string;
       channel: string;
@@ -160,9 +169,10 @@ const readPaid = (raw: unknown): PaidUsageAuth => { const o = readObject(raw); r
 const readOutbound = (raw: unknown): OutboundAuth => { const o = readObject(raw); return readEnumOrNull(o.kind, ["draft_only", "publish_authorized"] as const) === "publish_authorized" ? { kind: "publish_authorized", channel: readText(o.channel), allowed_recipients: readStrings(o.allowed_recipients), grant_id: readText(o.grant_id), expires_at_ms: readOptionalNumber(o.expires_at_ms) } : { kind: "draft_only" }; };
 const readTarget = (raw: unknown): DeliveryTarget => { const o = readObject(raw); return readEnumOrNull(o.kind, ["mission_report", "outbound_channel"] as const) === "outbound_channel" ? { kind: "outbound_channel", channel: readText(o.channel), recipient: readText(o.recipient) } : { kind: "mission_report", location: readText(o.location) }; };
 function readOutboundState(raw: unknown): OutboundState {
-  const o = readObject(raw), k = readEnumOrNull(o.kind, ["not_required", "draft_ready", "pending_publish", "outcome_unknown", "verified_published", "publish_blocked"] as const);
+  const o = readObject(raw), k = readEnumOrNull(o.kind, ["not_required", "draft_ready", "pending_publish", "sending", "outcome_unknown", "verified_published", "publish_blocked"] as const);
   if (k === "draft_ready") return { kind: k, draft_ref: readText(o.draft_ref), created_at_ms: readNumber(o.created_at_ms) };
   if (k === "pending_publish") return { kind: k, idempotency_key: readText(o.idempotency_key), channel: readText(o.channel), recipient: readText(o.recipient), draft_ref: readText(o.draft_ref) };
+  if (k === "sending") return { kind: k, idempotency_key: readText(o.idempotency_key), channel: readText(o.channel), recipient: readText(o.recipient), draft_ref: readText(o.draft_ref), attempted_at_ms: readNumber(o.attempted_at_ms), verify_attempts: readNumber(o.verify_attempts) };
   if (k === "outcome_unknown") return { kind: k, idempotency_key: readText(o.idempotency_key), channel: readText(o.channel), recipient: readText(o.recipient), draft_ref: readText(o.draft_ref), attempted_at_ms: readNumber(o.attempted_at_ms), verify_attempts: readNumber(o.verify_attempts) };
   if (k === "verified_published") return { kind: k, idempotency_key: readText(o.idempotency_key), channel: readText(o.channel), recipient: readText(o.recipient), receipt_id: readText(o.receipt_id), verified_at_ms: readNumber(o.verified_at_ms) };
   if (k === "publish_blocked") return { kind: k, reason: readText(o.reason), draft_ref: readText(o.draft_ref) };

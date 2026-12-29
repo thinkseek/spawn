@@ -585,8 +585,9 @@ fn automation_cancelled_run_does_not_subtract_uncounted_estimate_from_spent() {
         .unwrap();
     assert_eq!(
         (cancelled.status, cancelled.cost_usd_micros),
-        (RunStatus::Cancelled, 0)
+        (RunStatus::Cancelled, 1)
     );
+    assert_eq!(spent_usd(&store, mission_id), 50_001);
 
     let resumed = store
         .human_automation("resume", &json!({ "id": auto_id }))
@@ -652,7 +653,51 @@ fn automation_guardrail_cancel_resets_uncounted_estimate() {
         .into_iter()
         .find(|run| run.id == run_id)
         .unwrap();
-    assert_eq!((run.status, run.cost_usd_micros), (RunStatus::Cancelled, 0));
+    assert_eq!((run.status, run.cost_usd_micros), (RunStatus::Cancelled, 1));
+    assert_eq!(spent_usd(&store, mission_id), 1);
+}
+
+#[test]
+fn automation_guardrail_stop_folds_partial_ledger_cost_into_spent() {
+    let (store, schema) = store("auto_guardrail_partial_ledger");
+    let mut db = admin(&schema);
+    let mission_id = store
+        .mission_add(
+            "Guardrail partial ledger",
+            &json!(["/repo/guardrail-partial"]),
+            "owner",
+        )
+        .unwrap();
+    let auto_id = make_event_auto(&store, mission_id, "guardrail-partial", 500_000);
+    let req = admit_event(
+        auto_id,
+        event_dedup_key("github", "gcp-1"),
+        ("github", "gcp-1"),
+        1_000,
+        30_000,
+    );
+    let AdmitRunOutcome::Admitted {
+        run_id,
+        task_id: Some(task),
+    } = store.admit_automation_run(&req).unwrap()
+    else {
+        panic!("run admitted");
+    };
+    insert_cost(&mut db, "gcp-cost", task, mission_id, "0.000256");
+    assert!(
+        store
+            .stop_automation_guardrail(auto_id, 1, "spend_cap_reached", 2_000)
+            .unwrap()
+    );
+    let run = runs(&store, auto_id)
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .unwrap();
+    assert_eq!(
+        (run.status, run.cost_usd_micros),
+        (RunStatus::Cancelled, 256)
+    );
+    assert_eq!(spent_usd(&store, mission_id), 256);
 }
 
 #[test]

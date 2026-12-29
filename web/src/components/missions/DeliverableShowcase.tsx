@@ -94,6 +94,7 @@ export function useDeliverableMedia(missionId?: number | null, taskId?: number |
   const [authEpoch, setAuthEpoch] = useState(getAuthEpoch);
   useEffect(() => subscribeAuthEpoch(() => setAuthEpoch(getAuthEpoch())), []);
   useEffect(() => {
+    setItems([]);
     const params = new URLSearchParams({ limit: taskId ? "16" : "24" });
     if (typeof missionId === "number") params.set("mission", String(missionId));
     if (typeof taskId === "number") params.set("task", String(taskId));
@@ -173,6 +174,9 @@ export function DeliverableShowcase({
       prev?.focus?.({ preventScroll: true });
     };
   }, [active]);
+  useEffect(() => {
+    if (active && !media.some((item) => item.sha256 === active.sha256)) setActive(null);
+  }, [active, media]);
   const safeMedia = media.flatMap((m) => {
     const url = safeDeliverableMediaUrl(m.url);
     return url === null ? [] : [{ ...m, url }];

@@ -1375,6 +1375,9 @@ fn model_family_blocks_delimited_and_nested_self_review_bypasses() {
         ("gemini-4-neon", "claude/gemini-3-pro"),
         ("kimi-k2", "ark/kimi-k3.1-pro"),
         ("glm-5", "passthrough/glm-5.4"),
+        ("claude-opus-4", "claude@opus-4"),
+        ("claude-opus-4", "claude+sonnet-4"),
+        ("gpt-5", "gpt=5"),
     ] {
         assert!(
             crate::coord::same_model_family(a, b),
