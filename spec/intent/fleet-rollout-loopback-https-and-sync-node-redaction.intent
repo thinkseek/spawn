@@ -1,0 +1,22 @@
+# Spec 49: Fleet rollout strict loopback/HTTPS guards and sync-node URL redaction
+# Anchors PR #1229 and PR #1244 (Audit 131/156): fleet-rollout.sh strict
+# loopback URL matching, HTTPS enforcement for truth/home/agents/release URLs,
+# safe serve-token handling and noproxy loopback alignment curl; fleet-sync-node.sh
+# https-only fetch, plaintext refusal, multi-scheme userinfo redaction, safe tar
+# extraction, and the hermetic fleet contract test suite.
+
+node fleet-rollout-loopback-https-and-sync-node-redaction
+  must_hold: fleet-rollout.sh is_loopback_http and proto_for accept only full loopback URLs without userinfo or host suffix, require_https_url rejects non-loopback plaintext and plaintext release-base-url, curls pass -q --proto --proto-redir =https --max-redirs 3 plus loopback noproxy star, and tar extracts with --no-same-owner --no-same-permissions
+  must_hold: fleet-rollout.sh alignment remote script rejects serve tokens containing double quote, backslash, CR or LF before writing curl header config, and fleet-sync-node.sh reject_plaintext_url refuses http URLs while shown redacts userinfo for any URL scheme
+  must_hold: fleet-sync-node.sh is_url accepts only https fetch sources, fetch passes -q --proto =https --proto-redir =https --max-redirs 3, full-mode web tar extracts with --no-same-owner --no-same-permissions, and scripts/test-fleet-rollout.sh pins spoofed loopback rejection noproxy alignment unsafe token and non-https redaction
+  must_not: Treat userinfo or suffix-spoofed http URLs as loopback, allow plaintext http fetch or release URLs, follow curl redirects or allow file protocols, or extract tar with owner or permission preservation
+  must_not: Emit serve tokens with quote, backslash, CR or LF into curl config, leak raw credentials in fleet-sync-node URL diagnostics, or stop redacting non-https URL schemes
+  must_not: Omit loopback proxy exclusion, drop proto, redir or max-redirs curl flags, or remove the fleet regression checks for those invariants
+  positive p_rollout_source oracle=test:fleet_rollout_and_sync_node_source_contract: Source contract pins strict loopback HTTPS guards token hygiene and safe curl tar flags
+  positive p_sync_node_source oracle=test:fleet_rollout_and_sync_node_source_contract: Source contract pins https-only fetch plaintext refusal and multi-scheme userinfo redaction
+  positive p_script_test_source oracle=test:fleet_rollout_and_sync_node_source_contract: Source contract pins the hermetic fleet rollout regression cases
+  positive p_rollout_behavior oracle=test:fleet_rollout_loopback_https_and_sync_node_behavior_oracle: Behavior oracle executes dry-run spoof refusals and sync-node redaction against the scripts
+  positive p_behavioral_oracle oracle=test:phase16_intent_spec_net_contract_oracle: Behavior contract keeps strict loopback HTTPS guards and sync-node redaction
+  counterexample c_loopback_spoof_bypass oracle=test:fleet_rollout_and_sync_node_refusal_contract: Userinfo or suffix-spoofed loopback plaintext URLs or unsafe curl args must never pass
+  counterexample c_token_leak_bypass oracle=test:fleet_rollout_and_sync_node_refusal_contract: Unsafe serve token emission or raw URL credential leaks must never pass
+  counterexample c_curl_flag_bypass oracle=test:fleet_rollout_and_sync_node_refusal_contract: Missing noproxy proto redir or max-redirs flags or missing fleet regression checks must never pass

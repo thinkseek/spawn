@@ -1,0 +1,24 @@
+# Spec 47: Controller git askpass neutralization, upstream local-config redirect refusal, and receive-pack hook rejection
+# Anchors PR #1229 and PR #1244 (Audit 131/156): controller_git clears
+# fsmonitor, hooksPath, askPass, credential helpers and inherited git config
+# env; reject_local_push_hooks refuses local push targets with core.hooksPath
+# or executable receive-pack hooks; upstream network git refuses local
+# url/http/include config redirection and proxies; pushes pass --no-verify.
+
+node controller-git-askpass-upstream-config-and-receive-pack-hooks
+  must_hold: controller_git sets -c core.fsmonitor=false core.hooksPath=/dev/null core.askPass= core.sshCommand=ssh credential.helper= and clears git config env with GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1, GIT_TERMINAL_PROMPT=0 while removing GIT_ASKPASS, SSH_ASKPASS, GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS, GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE with null stdin
+  must_hold: reject_local_push_hooks refuses absolute non-URL local push targets with local core.hooksPath set or executable non-.sample hooks in git common hooks while tolerating .sample and non-executable hooks, and push_refspec_held and missions materialize_in_source call it before push with --no-verify or core.hooksPath=/dev/null
+  must_hold: upstream git_in_with_bearer invokes reject_local_network_config which refuses local config keys matching url., http. or include. before network git, clears proxies with -c http.proxy= and GIT_ALLOW_PROTOCOL file:https:ssh:http for loopback http, and network push paths pass --no-verify
+  must_not: Allow repo askPass, credential helpers, fsmonitor or hooks or inherited GIT_ASKPASS, SSH_ASKPASS or GIT_CONFIG_* environment to execute during controller git operations
+  must_not: Push into a local target with core.hooksPath or an executable receive-pack hook, or bypass the hook check in push or mission materialization
+  must_not: Run network git fetch or push when local config has url, http or include redirects or proxies, leak bearer tokens in error text, or omit --no-verify on network pushes
+  positive p_controller_git_unit oracle=test:controller_git_neutralizes_repo_askpass: Unit test pins controller_git neutralizing a repo core.askPass helper
+  positive p_controller_git_source oracle=test:controller_git_and_upstream_source_contract: Source contract pins controller_git flags and env hygiene
+  positive p_push_hooks_unit oracle=test:local_push_refuses_target_hooks_and_hooks_path: Unit test pins local push refusing executable receive hooks and core.hooksPath
+  positive p_push_hooks_source oracle=test:controller_git_and_upstream_source_contract: Source contract pins reject_local_push_hooks call sites and push --no-verify
+  positive p_upstream_config_unit oracle=test:git_in_with_bearer_refuses_local_url_http_include_config: Unit test pins upstream network git refusing local url http include config
+  positive p_upstream_config_source oracle=test:controller_git_and_upstream_source_contract: Source contract pins upstream local config rejection loopback proxy clearing and no-verify pushes
+  positive p_behavioral_oracle oracle=test:phase16_intent_spec_net_contract_oracle: Behavior contract keeps controller git askpass upstream config and receive hook refusals
+  counterexample c_askpass_env_bypass oracle=test:controller_git_and_upstream_refusal_contract: Repo askpass credential helper fsmonitor hooks or inherited askpass env execution must never pass
+  counterexample c_receive_pack_hook_bypass oracle=test:controller_git_and_upstream_refusal_contract: Local push into executable hook or core.hooksPath targets without refusal must never pass
+  counterexample c_upstream_local_config_bypass oracle=test:controller_git_and_upstream_refusal_contract: Network git with local url http include config or bearer token leaks must never pass

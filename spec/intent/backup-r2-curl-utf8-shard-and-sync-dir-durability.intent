@@ -1,0 +1,24 @@
+# Spec 48: Backup R2/S3 curl injection guards, UTF-8 segment shards, and sync-dir durability
+# Anchors PR #1229 and PR #1244 (Audit 131/156): shared curl config quoting
+# and protocol guards, R2 and S3 loopback noproxy and no-redirect curl args,
+# UTF-8 boundary-safe transcript segment shards, and O_NOFOLLOW durable
+# local sync-dir manifest writes with non-UTF-8 entry skipping.
+
+node backup-r2-curl-utf8-shard-and-sync-dir-durability
+  must_hold: config curl_config_quoted rejects CR, LF and NUL and escapes backslash and quote, curl_proto_for allows https or loopback http only, is_loopback_http strips userinfo and parses IPv6, and s3_get_object plus raw_archive S3Reader emit loopback noproxy star and curl -q --proto --proto-redir =https --max-redirs 0
+  must_hold: backup curl_config validates the r2 endpoint through curl_proto_for, quotes url, output, dump-header and every signed or extra header value through curl_config_quoted, upload_option rejects CR, LF and NUL in upload-file, and run_curl invokes curl with -q --proto --proto-redir =https --max-redirs 0
+  must_hold: backup store Keys::segment builds the shard with chars().take(2) so multibyte UTF-8 names stay on character boundaries, backup sync_dir write_local refuses non-file or symlinked .part files and writes through O_NOFOLLOW and O_CLOEXEC create_new 0600 with file sync, rename and parent directory sync, and walk skips non-UTF-8 names recording not UTF-8 in skipped
+  must_not: Emit curl config lines with unescaped CR, LF or NUL, allow plaintext or file endpoints, or permit https downgrade redirects in R2 or S3 curl invocations
+  must_not: Slice the segment shard by raw byte index across a UTF-8 boundary or accept unsafe upload-file config paths
+  must_not: Follow symlinked or non-regular .part targets when writing the local sync manifest, skip parent directory fsync, or lossily transform or silently drop non-UTF-8 directory entry names
+  positive p_curl_config_unit oracle=test:curl_config_escaping_and_protocol_guards: Unit test pins curl config quoting loopback protocol guards and S3 endpoint refusal
+  positive p_r2_curl_unit oracle=test:r2_curl_config_rejects_injection_and_unsafe_endpoints: Unit test pins R2 curl config rejecting endpoint injection and unsafe paths
+  positive p_r2_signed_unit oracle=test:r2_requests_are_signed_in_rust_with_plain_curl_options: Unit test pins R2 signed config quoting and curl options
+  positive p_store_shard_unit oracle=test:segment_shard_is_utf8_boundary_safe: Unit test pins UTF-8 character boundary segment shards
+  positive p_sync_dir_symlink_unit oracle=test:sync_dir_write_local_refuses_symlink_part: Unit test pins sync_dir write_local refusing a symlinked part
+  positive p_sync_dir_utf8_unit oracle=test:sync_dir_write_local_replaces_stale_part_and_skips_non_utf8_names: Unit test pins stale part replacement and non-UTF-8 skipped reporting
+  positive p_source_contract oracle=test:backup_r2_curl_and_sync_dir_source_contract: Source contract pins curl guards R2 config shard boundary and sync_dir durability
+  positive p_behavioral_oracle oracle=test:phase16_intent_spec_net_contract_oracle: Behavior contract keeps R2 curl injection guards UTF-8 shards and sync-dir durability
+  counterexample c_curl_injection_bypass oracle=test:backup_r2_curl_and_sync_dir_refusal_contract: Unescaped curl config lines plaintext or file endpoints or redirects must never pass
+  counterexample c_utf8_shard_bypass oracle=test:backup_r2_curl_and_sync_dir_refusal_contract: Byte-index shard slicing or unsafe upload-file config paths must never pass
+  counterexample c_sync_dir_part_bypass oracle=test:backup_r2_curl_and_sync_dir_refusal_contract: Symlinked or non-file part writes skipped parent fsync or lossy non-UTF-8 names must never pass

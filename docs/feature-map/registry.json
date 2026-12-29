@@ -5729,7 +5729,11 @@
         "spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent",
         "spec/intent/checkpoint-handoff-work-evidence-preservation.intent",
         "spec/intent/ui-eval-origin-isolated-auth-and-commit-pinned-l15-ratchet.intent",
-        "spec/intent/web-agents-two-screen-and-readonly-settings-contract.intent"
+        "spec/intent/web-agents-two-screen-and-readonly-settings-contract.intent",
+        "crates/spawn-cli/tests/intent_spec_net_phase16.rs",
+        "spec/intent/controller-git-askpass-upstream-config-and-receive-pack-hooks.intent",
+        "spec/intent/backup-r2-curl-utf8-shard-and-sync-dir-durability.intent",
+        "spec/intent/fleet-rollout-loopback-https-and-sync-node-redaction.intent"
       ],
       "relations": [
         {
