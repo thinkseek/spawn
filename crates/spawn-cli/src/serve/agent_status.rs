@@ -398,11 +398,7 @@ pub(super) fn apply_status(row: &mut Value) {
 const MAX_ACTIVITY_CHARS: usize = 120;
 
 pub(crate) fn sanitize_activity_line(raw: &str) -> Option<String> {
-    let redacted = spawn_core::redact::redact(raw);
-    let cleaned: String = redacted
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
+    let cleaned = spawn_core::tui::sanitize_title(raw);
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
@@ -1163,5 +1159,30 @@ mod tests {
         // Structured `needs_owner` always overrides stale `working` status & activity.
         assert_eq!(terminals[4]["agent_status"], "blocked");
         assert_eq!(terminals[4]["current_activity"], "Waiting for permission");
+    }
+
+    #[test]
+    fn audit95_sanitize_activity_line_strips_ansi_before_redact() {
+        assert_eq!(
+            sanitize_activity_line("run sk-ant-\u{1b}[31m0123456789abcdef"),
+            Some("run [redacted]".to_string())
+        );
+    }
+
+    #[test]
+    fn audit95_guardian_last_error_redacts_remote_secrets() {
+        let mut nodes = json!([{
+            "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
+            "guardian": {
+                "enabled": true, "state": "degraded",
+                "last_error": "boom sk-ant-0123456789abcdef\u{1b}[31m"
+            }
+        }]);
+        let mut agents = json!([]);
+        super::super::home::project_node_guardians(&mut nodes, &mut agents, &[]);
+        let err = nodes[0]["guardian"]["last_error"]
+            .as_str()
+            .expect("last_error");
+        assert!(!err.contains("sk-ant-") && !err.contains('\u{1b}'), "{err}");
     }
 }

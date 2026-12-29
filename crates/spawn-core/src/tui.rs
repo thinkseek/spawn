@@ -1084,9 +1084,15 @@ impl TuiSnapshot {
             title: title.map(sanitize_title).filter(|s| !s.trim().is_empty()),
             fidelity,
             plain_lines,
-            agent: obs.agent,
+            agent: obs
+                .agent
+                .map(|s| sanitize_title(&s))
+                .filter(|s| !s.is_empty()),
             agent_status: obs.agent_status,
-            rule: obs.rule,
+            rule: obs
+                .rule
+                .map(|s| sanitize_title(&s))
+                .filter(|s| !s.is_empty()),
             blocker_visible: obs.blocker_visible,
             choices,
             t3_json: None,
@@ -1834,9 +1840,14 @@ fn canonicalize_styled_line(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     scan_ansi(raw, |ev| match ev {
         AnsiEvent::Sgr(params) => {
-            out.push_str("\x1b[");
-            out.push_str(params);
-            out.push('m');
+            if params
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+            {
+                out.push_str("\x1b[");
+                out.push_str(params);
+                out.push('m');
+            }
         }
         AnsiEvent::Char(ch) if ch != '\r' && !ch.is_control() => out.push(ch),
         AnsiEvent::Char(_) => {}

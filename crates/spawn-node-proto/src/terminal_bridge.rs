@@ -186,13 +186,11 @@ impl BridgeOscStatus {
     /// Reject embedded NUL bytes and out-of-range progress percentages.
     pub fn validate(&self) -> Result<(), Error> {
         crate::ensure_body(
-            !any_opt_nul(&[
-                Some(&self.state),
-                self.kind.as_deref(),
-                Some(&self.app),
-                Some(&self.title),
-                Some(&self.msg),
-            ]) && !has_control(&self.title)
+            !has_control(&self.state)
+                && self.kind.as_deref().is_none_or(|k| !has_control(k))
+                && !has_control(&self.app)
+                && !has_control(&self.title)
+                && !has_control(&self.msg)
                 && self.progress.is_none_or(|pct| pct <= 100),
             "invalid osc_status field",
         )
@@ -274,14 +272,10 @@ impl NodeTerminalSummary {
     pub fn validate(&self) -> Result<(), Error> {
         crate::ensure_body(
             is_safe_local_terminal(&self.local)
-                && !any_opt_nul(&[
-                    self.name.as_deref(),
-                    self.driver_kind.as_deref(),
-                    Some(&self.cwd),
-                    Some(&self.title),
-                    self.agent.as_deref(),
-                    self.current_activity.as_deref(),
-                ])
+                && !has_control(&self.cwd)
+                && self.name.as_deref().is_none_or(|s| !has_control(s))
+                && self.driver_kind.as_deref().is_none_or(|s| !has_control(s))
+                && self.agent.as_deref().is_none_or(|s| !has_control(s))
                 && !has_control(&self.title)
                 && self
                     .current_activity
@@ -294,14 +288,23 @@ impl NodeTerminalSummary {
                                 && line.chars().count() <= MAX_SCREEN_PREVIEW_LINE_CHARS
                         })
                 })
-                && !self.argv.iter().any(|a| has_nul(a))
-                && !self.labels.iter().any(|(k, v)| has_nul(k) || has_nul(v)),
+                && !self.argv.iter().any(|a| has_control(a))
+                && !self
+                    .labels
+                    .iter()
+                    .any(|(k, v)| has_control(k) || has_control(v)),
             "invalid terminal summary field",
         )
     }
 
     /// Stamp gateway-verified `node_name` to produce a [`DiscoveredTerminal`].
     pub fn to_discovered(&self, node_name: &str) -> DiscoveredTerminal {
+        let clean = |raw: &str, max: usize| -> String {
+            spawn_core::tui::sanitize_title(raw)
+                .chars()
+                .take(max)
+                .collect()
+        };
         DiscoveredTerminal {
             structured_driver: self.structured_driver,
             driver_kind: self.driver_kind.clone(),
@@ -311,15 +314,26 @@ impl NodeTerminalSummary {
             origin: self.origin.clone(),
             state: self.state.clone(),
             cwd: self.cwd.clone(),
-            title: self.title.clone(),
+            title: spawn_core::tui::sanitize_title(&self.title),
             argv: self.argv.clone(),
             labels: self.labels.clone(),
             cols: self.cols,
             rows: self.rows,
-            agent: self.agent.clone(),
+            agent: self
+                .agent
+                .as_deref()
+                .map(|s| clean(s, 128))
+                .filter(|s| !s.is_empty()),
             agent_status: self.agent_status,
-            current_activity: self.current_activity.clone(),
-            screen_preview: self.screen_preview.clone(),
+            current_activity: self
+                .current_activity
+                .as_deref()
+                .map(|s| clean(s, MAX_ACTIVITY_CHARS))
+                .filter(|s| !s.is_empty()),
+            screen_preview: self
+                .screen_preview
+                .as_deref()
+                .and_then(spawn_core::tui::sanitize_screen_preview),
             session: self.session.clone(),
             telemetry: self.telemetry.clone(),
             turn: self.turn,
@@ -431,14 +445,11 @@ impl RemoteRawSnapshot {
     pub fn validate(&self) -> Result<(), Error> {
         crate::ensure_body(
             is_safe_local_terminal(&self.local)
-                && !any_opt_nul(&[
-                    self.title.as_deref(),
-                    self.how.as_deref(),
-                    self.why.as_deref(),
-                    self.agent.as_deref(),
-                    self.t3_json.as_deref(),
-                ])
                 && !self.title.as_deref().is_some_and(has_control)
+                && !self.how.as_deref().is_some_and(has_control)
+                && !self.why.as_deref().is_some_and(has_control)
+                && !self.agent.as_deref().is_some_and(has_control)
+                && !self.t3_json.as_deref().is_some_and(has_nul)
                 && self
                     .raw_vt
                     .as_ref()

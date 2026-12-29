@@ -449,7 +449,7 @@ impl GuardianBeat {
         let bounded = |field: &Option<String>, max_len: usize| {
             field
                 .as_deref()
-                .is_none_or(|s| s.len() <= max_len && !crate::terminal_bridge::has_nul(s))
+                .is_none_or(|s| s.len() <= max_len && !crate::terminal_bridge::has_control(s))
         };
         crate::ensure_body(
             bounded(&self.agent_id, 128)

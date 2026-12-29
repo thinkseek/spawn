@@ -291,9 +291,6 @@ pub const TASK_HEAD_REF_PREFIX: &str = "refs/spawn/tasks/";
 /// Ref prefix for worker-scoped branch refs under `refs/heads/`.
 pub const SPAWN_BRANCH_REF_PREFIX: &str = "refs/heads/spawn/";
 
-/// Ref prefix where stale workspace checkpoints are preserved.
-pub const STALE_REF_PREFIX: &str = "refs/spawn-stale/";
-
 /// Reference pinning the latest worker-authored `HEAD` for `branch`.
 #[must_use]
 pub fn worker_head_ref(branch: &str) -> String {

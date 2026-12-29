@@ -441,6 +441,25 @@ fn run_ls_command(socket: &SocketArg, all: bool, fmt: OutputFormat) -> Result<i3
     };
     for terminal in &mut terminals {
         terminal.title = spawn_core::tui::sanitize_title(&terminal.title);
+        terminal.agent = terminal
+            .agent
+            .as_deref()
+            .map(spawn_core::tui::sanitize_title)
+            .filter(|s| !s.is_empty());
+        terminal.current_activity = terminal
+            .current_activity
+            .as_deref()
+            .map(|s| {
+                spawn_core::tui::sanitize_title(s)
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        terminal.screen_preview = terminal
+            .screen_preview
+            .as_deref()
+            .and_then(spawn_core::tui::sanitize_screen_preview);
     }
     emit_out(
         fmt,

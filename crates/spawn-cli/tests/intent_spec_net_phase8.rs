@@ -172,7 +172,8 @@ fn strip_block_comments(src: &str) -> String {
             }
             continue;
         }
-        let raw_prefix = if b[i] == b'r' { Some(i + 1) } else if b[i] == b'b' && i + 1 < b.len() && b[i + 1] == b'r' { Some(i + 2) } else { None };
+        let boundary = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        let raw_prefix = if !boundary { None } else if b[i] == b'r' { Some(i + 1) } else if matches!(b[i], b'b' | b'c') && i + 1 < b.len() && b[i + 1] == b'r' { Some(i + 2) } else { None };
         if let Some(mut j) = raw_prefix {
             let mut hashes = 0usize;
             while j < b.len() && b[j] == b'#' { hashes += 1; j += 1; }
@@ -200,6 +201,58 @@ fn strip_block_comments(src: &str) -> String {
     }
     String::from_utf8(out).unwrap_or_default()
 }
+fn is_attribute_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    if b.first() != Some(&b'#') {
+        return false;
+    }
+    let mut j = 1;
+    if b.get(j) == Some(&b'!') {
+        j += 1;
+    }
+    while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+        j += 1;
+    }
+    b.get(j) == Some(&b'[')
+}
+fn attr_open_brackets(attr: &str) -> i32 {
+    attr.bytes().fold(0, |d, b| {
+        d + if b == b'[' {
+            1
+        } else if b == b']' {
+            -1
+        } else {
+            0
+        }
+    })
+}
+#[rustfmt::skip]
+fn scan_rust_test_fns(src: &str, fns: &mut BTreeSet<String>) {
+    let lines: Vec<&str> = src.lines().collect();
+    let (mut i, mut pending_test, mut disabled) = (0usize, false, false);
+    while i < lines.len() {
+        let line = lines[i].trim();
+        i += 1;
+        if line.is_empty() || line.starts_with("//") { continue; }
+        if is_attribute_line(line) {
+            let mut attr = line.to_string();
+            while attr_open_brackets(&attr) > 0 && i < lines.len() {
+                attr.push(' ');
+                attr.push_str(lines[i].trim());
+                i += 1;
+            }
+            let normalized: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+            if normalized.contains("ignore") || normalized.contains("cfg(any())") || normalized.contains("cfg(not(") { disabled = true; }
+            if !normalized.contains("cfg(") && (normalized.starts_with("#[test]") || normalized.contains("::test]")) { pending_test = true; }
+            continue;
+        }
+        if pending_test && !disabled && let Some(after) = line.split("fn ").nth(1) {
+            let name: String = after.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
+            if !name.is_empty() { fns.insert(name); }
+        }
+        pending_test = false; disabled = false;
+    }
+}
 #[rustfmt::skip]
 fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut sources, mut fns, mut targets) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
@@ -209,22 +262,7 @@ fn real_rust_test_names(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
         let parts: Vec<&str> = rel_s.split('/').collect();
         if parts.len() == 4 && parts[0] == "crates" && parts[2] == "tests" && let Some(stem) = path.file_stem().and_then(|s| s.to_str()) { targets.insert(stem.to_string()); }
         let Ok(source) = fs::read_to_string(&path) else { continue; };
-        let stripped = strip_block_comments(&source);
-        let (mut pending_test, mut disabled) = (false, false);
-        for raw in stripped.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with("//") { continue; }
-            if line.starts_with("#[") {
-                if line.contains("ignore") || line.contains("cfg(any())") || line.contains("cfg(not(") { disabled = true; }
-                if !line.contains("cfg(") && (line.starts_with("#[test]") || line.contains("::test]")) { pending_test = true; }
-                continue;
-            }
-            if pending_test && !disabled && let Some(after) = line.split("fn ").nth(1) {
-                let name: String = after.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
-                if !name.is_empty() { fns.insert(name); }
-            }
-            pending_test = false; disabled = false;
-        }
+        scan_rust_test_fns(&strip_block_comments(&source), &mut fns);
     }
     (fns, targets)
 }
@@ -1930,4 +1968,18 @@ fn phase8_intent_spec_net_contract_oracle() {
     assert_docker_hygiene(&root);
     assert_checker_fail_closed(&root);
     assert_code_health_backup_upgrade(&root);
+}
+
+#[test]
+fn audit95_witness_scanner_raw_boundary_attributes_and_ignore_whitespace() {
+    for prefix in ["foo_r", "foo_br", "foo_cr"] {
+        let src = format!("let s = {prefix}#\"x\"; /* #[test] fn hidden() {{}} */\n");
+        assert!(!strip_block_comments(&src).contains("hidden"), "{prefix}");
+    }
+    let mut fns = BTreeSet::new();
+    scan_rust_test_fns(
+        "#[cfg( any() )]\n#[test]\nfn spaced_cfg() {}\n#[cfg(\n any()\n)]\n#[test]\nfn multiline_cfg() {}\n#[cfg_attr(feature = \"x\", cfg(any()))]\n#[test]\nfn cfg_attr_any() {}\n# [ignore]\n#[test]\nfn spaced_ignore() {}\n#[test]\nfn visible_test() {}\n",
+        &mut fns,
+    );
+    assert_eq!(fns, BTreeSet::from(["visible_test".to_string()]));
 }
