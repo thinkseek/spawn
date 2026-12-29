@@ -483,13 +483,6 @@ pub struct RoutingDecision {
     pub reprobe: bool,
 }
 
-impl RoutingDecision {
-    /// Whether quality rejections stepped the task up to a harder
-    pub fn stepped_up(&self) -> bool {
-        self.routed_difficulty != self.difficulty
-    }
-}
-
 /// Why no preset was chosen. A named preset that cannot take the task is
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RoutingError {
@@ -820,15 +813,6 @@ impl AttemptFailureKind {
     }
 
     /// What a `task.reviewed` send-back attributes. `quality: false` says
-    pub fn of_review(
-        accepted: bool,
-        quality: Option<bool>,
-        refusal_kind: Option<&str>,
-    ) -> Option<Self> {
-        Self::of_review_by(accepted, quality, refusal_kind, None)
-    }
-
-    /// [`Self::of_review`] also honoring `by = "remote-report-refused"` when `quality` is omitted.
     pub fn of_review_by(
         accepted: bool,
         quality: Option<bool>,
@@ -1773,25 +1757,7 @@ pub fn reprobe_plan(
         .collect()
 }
 
-/// [`route_preset`] for an unflagged assignment (never a named preset,
-pub fn route_with_reprobe(
-    difficulty: TaskDifficulty,
-    catalog: &[GradedPreset],
-    activity: &[PresetActivity],
-    now_ms: i64,
-    interval_ms: i64,
-) -> Result<RoutingDecision, RoutingError> {
-    route_with_reprobe_balanced(
-        difficulty,
-        catalog,
-        activity,
-        (&BTreeMap::new(), 0),
-        now_ms,
-        interval_ms,
-    )
-}
-
-/// [`route_with_reprobe`] with in-flight preset load spreading.
+/// [`route_preset`] with in-flight preset load spreading and reprobe.
 pub fn route_with_reprobe_balanced(
     difficulty: TaskDifficulty,
     catalog: &[GradedPreset],

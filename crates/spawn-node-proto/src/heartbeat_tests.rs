@@ -167,3 +167,25 @@ fn to_bytes_completes_full_trimming_ladder_for_valid_oversized_beat() {
     assert!(parsed_guardian.activity.is_none());
     assert!(parsed_guardian.last_error.is_none());
 }
+
+#[test]
+fn guardian_activity_and_preview_reject_controls() {
+    let mut g = guardian();
+    g.activity = Some("a\u{009b}b".to_string());
+    let mut beat = base_beat();
+    beat.guardian = Some(g);
+    assert_eq!(
+        beat.validate().unwrap_err(),
+        Error::Body("guardian.activity")
+    );
+    for line in ["ok\u{1b}[31m", "ok\tbad"] {
+        let mut g = guardian();
+        g.screen_preview = Some(vec![line.to_string()]);
+        let mut beat = base_beat();
+        beat.guardian = Some(g);
+        assert_eq!(
+            beat.validate().unwrap_err(),
+            Error::Body("guardian.screen_preview")
+        );
+    }
+}

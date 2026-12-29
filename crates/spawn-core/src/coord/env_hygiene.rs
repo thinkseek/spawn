@@ -21,9 +21,11 @@ pub fn find_test_env_in_production(path: &RepoPath, content: &str) -> Option<Str
         return None;
     }
     let stripped = match ext.as_deref() {
-        Some("sh" | "bash" | "ts" | "tsx" | "js" | "mjs" | "go" | "py" | "sql") => {
+        Some("sh" | "bash" | "go" | "py" | "sql") => {
             strip_comments(content, ext.as_deref().unwrap_or_default())
         }
+        // JS/TS regex literals can contain `/*` or `//` inside `[...]`; fail
+        // closed by scanning the raw source (and likewise for unknown types).
         _ => return first_test_env_token(content),
     };
     first_test_env_token(&stripped)

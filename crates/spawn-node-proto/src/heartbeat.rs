@@ -483,7 +483,7 @@ impl GuardianBeat {
         )?;
         crate::ensure_body(
             self.activity.as_deref().is_none_or(|a| {
-                !crate::terminal_bridge::has_nul(a)
+                !crate::terminal_bridge::has_control(a)
                     && a.chars().count() <= MAX_GUARDIAN_ACTIVITY_CHARS
             }),
             "guardian.activity",
@@ -492,7 +492,7 @@ impl GuardianBeat {
             self.screen_preview.as_ref().is_none_or(|lines| {
                 lines.len() <= crate::terminal_bridge::MAX_SCREEN_PREVIEW_LINES
                     && lines.iter().all(|line| {
-                        !crate::terminal_bridge::has_nul(line)
+                        !crate::terminal_bridge::has_control(line)
                             && line.chars().count() <= MAX_GUARDIAN_SCREEN_PREVIEW_LINE_CHARS
                     })
             }),

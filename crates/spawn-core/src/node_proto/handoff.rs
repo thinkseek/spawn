@@ -309,6 +309,12 @@ pub enum HandoffRefusal {
         /// Offending field name.
         field: String,
     },
+    /// Handoff envelope version is not supported (`1` is the only version).
+    #[error("unsupported handoff version: {version}")]
+    UnsupportedVersion {
+        /// Rejected version number.
+        version: u32,
+    },
     /// Task or job lineage attribution was missing or mismatched.
     #[error("attribution invariant violated: {field}")]
     AttributionLost {
@@ -350,6 +356,11 @@ pub fn validate_cross_model_handoff(
     handoff: &CrossModelHandoff,
     target: &TargetExecutionAuth,
 ) -> Result<(), HandoffRefusal> {
+    if handoff.version != 1 {
+        return Err(HandoffRefusal::UnsupportedVersion {
+            version: handoff.version,
+        });
+    }
     validate_target_auth_and_boundary(handoff, target)?;
     validate_handoff_text_and_digests(handoff)?;
     validate_handoff_attribution(handoff, target)

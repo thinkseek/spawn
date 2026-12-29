@@ -763,19 +763,32 @@ impl DiscoveredTerminal {
 pub const SCREEN_PREVIEW_MAX_LINES: usize = 8;
 /// Maximum character count per line in [`DiscoveredTerminal::screen_preview`].
 pub const SCREEN_PREVIEW_MAX_LINE_CHARS: usize = 120;
+/// Maximum character count of a sanitized terminal title.
+pub const MAX_TUI_TITLE_CHARS: usize = 256;
 
-/// Extracts up to 8 bounded plain-text tail lines (`<= 120` chars, NUL-free) for Mini-Monitor display.
+fn clean_preview_line(stripped: &str) -> String {
+    let clean: String = stripped.chars().filter(|ch| !ch.is_control()).collect();
+    crate::redact::redact(&clean)
+        .trim_end()
+        .chars()
+        .take(SCREEN_PREVIEW_MAX_LINE_CHARS)
+        .collect()
+}
+
+/// Strips ANSI escapes and control characters, redacts credentials, and bounds a title.
+pub fn sanitize_title(raw: &str) -> String {
+    crate::redact::redact(&clean_plain_line(raw))
+        .chars()
+        .take(MAX_TUI_TITLE_CHARS)
+        .collect()
+}
+
+/// Extracts up to 8 bounded plain-text tail lines (`<= 120` chars, control-free) for Mini-Monitor display.
 pub fn extract_screen_preview(raw_text: &str) -> Option<Vec<String>> {
     let clean = strip_ansi(raw_text);
     let mut non_empty: Vec<String> = clean
         .lines()
-        .map(|line| {
-            line.replace('\0', "")
-                .trim_end()
-                .chars()
-                .take(SCREEN_PREVIEW_MAX_LINE_CHARS)
-                .collect::<String>()
-        })
+        .map(clean_preview_line)
         .filter(|line| !line.trim().is_empty())
         .collect();
     if non_empty.is_empty() {
@@ -788,18 +801,11 @@ pub fn extract_screen_preview(raw_text: &str) -> Option<Vec<String>> {
     Some(non_empty)
 }
 
-/// Bounds and sanitizes an existing preview slice (`<= 8` lines, `<= 120` chars, NUL-free).
+/// Bounds and sanitizes an existing preview slice (`<= 8` lines, `<= 120` chars, control-free).
 pub fn sanitize_screen_preview(lines: &[String]) -> Option<Vec<String>> {
     let mut cleaned: Vec<String> = lines
         .iter()
-        .map(|line| {
-            strip_ansi(line)
-                .replace('\0', "")
-                .trim_end()
-                .chars()
-                .take(SCREEN_PREVIEW_MAX_LINE_CHARS)
-                .collect::<String>()
-        })
+        .map(|line| clean_preview_line(&strip_ansi(line)))
         .filter(|line| !line.trim().is_empty())
         .collect();
     if cleaned.is_empty() {
@@ -1070,21 +1076,12 @@ impl TuiSnapshot {
         obs: SnapshotObservation,
     ) -> Self {
         let (address, cols, rows, live_state, title) = meta;
-        let snapshot_hash = hash_snapshot_parts(
-            address,
-            cols,
-            rows,
-            &live_state,
-            &fidelity,
-            &plain_lines,
-            &choices,
-        );
-        Self {
+        let mut snap = Self {
             address: address.to_string(),
             cols,
             rows,
             live_state,
-            title: title.filter(|s| !s.trim().is_empty()).map(str::to_string),
+            title: title.map(sanitize_title).filter(|s| !s.trim().is_empty()),
             fidelity,
             plain_lines,
             agent: obs.agent,
@@ -1093,14 +1090,17 @@ impl TuiSnapshot {
             blocker_visible: obs.blocker_visible,
             choices,
             t3_json: None,
-            snapshot_hash,
-        }
+            snapshot_hash: 0,
+        };
+        snap.snapshot_hash = hash_snapshot_parts(&snap);
+        snap
     }
 
     /// Attaches optional structured T3 Code projection JSON to this snapshot.
     #[must_use]
     pub fn with_t3_json(mut self, t3_json: Option<String>) -> Self {
         self.t3_json = t3_json.filter(|s| !s.is_empty());
+        self.snapshot_hash = hash_snapshot_parts(&self);
         self
     }
 
@@ -1453,22 +1453,7 @@ impl Serialize for TuiSnapshot {
 impl<'de> Deserialize<'de> for TuiSnapshot {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = TuiSnapshotWire::deserialize(deserializer)?;
-        let recomputed = hash_snapshot_parts(
-            &wire.address,
-            wire.cols,
-            wire.rows,
-            &wire.live_state,
-            &wire.fidelity,
-            &wire.plain_lines,
-            &wire.choices,
-        );
-        if wire.snapshot_hash != recomputed || wire.guard.as_u64() != recomputed {
-            return Err(DeError::custom(format!(
-                "invalid TuiSnapshot: guard/snapshot_hash ({} / {:#018x}) does not match computed {recomputed:#018x}",
-                wire.guard, wire.snapshot_hash
-            )));
-        }
-        Ok(Self {
+        let snap = Self {
             address: wire.address.into_owned(),
             cols: wire.cols,
             rows: wire.rows,
@@ -1483,7 +1468,15 @@ impl<'de> Deserialize<'de> for TuiSnapshot {
             choices: wire.choices.into_owned(),
             t3_json: wire.t3_json.map(Cow::into_owned),
             snapshot_hash: wire.snapshot_hash,
-        })
+        };
+        let recomputed = hash_snapshot_parts(&snap);
+        if wire.snapshot_hash != recomputed || wire.guard.as_u64() != recomputed {
+            return Err(DeError::custom(format!(
+                "invalid TuiSnapshot: guard/snapshot_hash ({} / {:#018x}) does not match computed {recomputed:#018x}",
+                wire.guard, wire.snapshot_hash
+            )));
+        }
+        Ok(snap)
     }
 }
 
@@ -2041,20 +2034,52 @@ impl Fnv {
     }
 }
 
-fn hash_snapshot_parts(
-    address: &str,
-    cols: u16,
-    rows: u16,
-    live_state: &TerminalLiveState,
-    fidelity: &SnapshotFidelity,
-    plain_lines: &[String],
-    choices: &[TuiChoice],
-) -> u64 {
+fn hash_snapshot_parts(snap: &TuiSnapshot) -> u64 {
     let mut h = Fnv::new();
-    h.str(address);
-    h.u64(u64::from(cols));
-    h.u64(u64::from(rows));
-    match live_state {
+    h.str("spawn_tui_snapshot_v2");
+    h.str("address");
+    h.str(&snap.address);
+    h.u64(u64::from(snap.cols));
+    h.u64(u64::from(snap.rows));
+    h.str("live_state");
+    hash_live_state(&mut h, &snap.live_state);
+    h.str("title");
+    h.opt_str(snap.title.as_deref());
+    h.str("fidelity");
+    hash_fidelity(&mut h, &snap.fidelity);
+    h.str("plain_lines");
+    h.str_slice(&snap.plain_lines);
+    h.str("agent");
+    h.opt_str(snap.agent.as_deref());
+    h.str("agent_status");
+    h.bytes(&[match snap.agent_status {
+        AgentStatus::Idle => 1,
+        AgentStatus::Working => 2,
+        AgentStatus::Blocked => 3,
+        AgentStatus::Unknown => 4,
+    }]);
+    h.str("rule");
+    h.opt_str(snap.rule.as_deref());
+    h.str("blocker_visible");
+    h.bytes(&[u8::from(snap.blocker_visible)]);
+    h.str("choices");
+    h.usize(snap.choices.len());
+    for choice in &snap.choices {
+        match choice.index {
+            Some(idx) => h.bytes(&[1, idx]),
+            None => h.bytes(&[0]),
+        }
+        h.str(&choice.label);
+        h.bytes(&[u8::from(choice.selected)]);
+        h.usize(choice.line_index);
+    }
+    h.str("t3_json");
+    h.opt_str(snap.t3_json.as_deref());
+    h.0
+}
+
+fn hash_live_state(h: &mut Fnv, state: &TerminalLiveState) {
+    match state {
         TerminalLiveState::Live { pid } => {
             h.bytes(&[1]);
             match pid {
@@ -2083,6 +2108,9 @@ fn hash_snapshot_parts(
             }
         }
     }
+}
+
+fn hash_fidelity(h: &mut Fnv, fidelity: &SnapshotFidelity) {
     match fidelity {
         SnapshotFidelity::StyledVt {
             cursor,
@@ -2118,18 +2146,6 @@ fn hash_snapshot_parts(
             h.opt_str(why.as_deref());
         }
     }
-    h.str_slice(plain_lines);
-    h.usize(choices.len());
-    for choice in choices {
-        match choice.index {
-            Some(idx) => h.bytes(&[1, idx]),
-            None => h.bytes(&[0]),
-        }
-        h.str(&choice.label);
-        h.bytes(&[u8::from(choice.selected)]);
-        h.usize(choice.line_index);
-    }
-    h.0
 }
 
 /// Optional status precondition paired with [`SendPolicy::OnlyIf`].

@@ -220,3 +220,33 @@ fn primitives_wire_caps_and_drift_classification_contracts() {
         Some(DriftAction::Rebase { .. })
     ));
 }
+
+#[test]
+fn contract_split_ref_validates_budget_invariants() {
+    use spawn_core::coord::ContractSplitRef;
+    let parent = Sha256::of(b"parent");
+    let ok: ContractSplitRef = serde_json::from_value(serde_json::json!({
+        "parent_contract": parent.to_string(),
+        "parent_depth": 0,
+        "parent_budget": 2,
+        "allocated_budget": 1
+    }))
+    .expect("valid split ref");
+    assert!(ok.validate().is_ok());
+    assert_eq!(
+        serde_json::from_value::<ContractSplitRef>(serde_json::to_value(&ok).unwrap()).unwrap(),
+        ok
+    );
+    for (parent_budget, allocated_budget) in [(0, 1), (2, 0), (2, 3)] {
+        let bad = serde_json::json!({
+            "parent_contract": parent.to_string(),
+            "parent_depth": 0,
+            "parent_budget": parent_budget,
+            "allocated_budget": allocated_budget
+        });
+        assert!(
+            serde_json::from_value::<ContractSplitRef>(bad).is_err(),
+            "parent_budget={parent_budget} allocated_budget={allocated_budget}"
+        );
+    }
+}

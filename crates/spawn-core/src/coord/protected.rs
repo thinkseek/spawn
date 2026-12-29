@@ -15,7 +15,7 @@ impl ProtectedList {
             prefixes: Vec::new(),
             excepted: Vec::new(),
         };
-        for line in text.split('\n') {
+        for line in text.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }

@@ -162,12 +162,25 @@ pub(crate) fn safe_key(text: &str) -> String {
     }
 }
 
-/// Apply credential redaction to every string value in a JSON payload.
+/// Apply credential redaction to every string key and value in a JSON payload.
 pub fn redact_strings(value: &mut Value) {
     match value {
         Value::String(text) => *text = redact(text),
         Value::Array(items) => items.iter_mut().for_each(redact_strings),
-        Value::Object(fields) => fields.values_mut().for_each(redact_strings),
+        Value::Object(fields) => {
+            let original = std::mem::take(fields);
+            for (key, mut child) in original {
+                redact_strings(&mut child);
+                let base = redact(&key);
+                let mut unique = base.clone();
+                let mut suffix = 1usize;
+                while fields.contains_key(&unique) {
+                    unique = format!("{base}#{suffix}");
+                    suffix += 1;
+                }
+                fields.insert(unique, child);
+            }
+        }
         _ => {}
     }
 }

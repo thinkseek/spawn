@@ -623,3 +623,29 @@ fn orb_resident_ops_fallback_ignores_foreign_panes_and_raw_terms() {
         }
     }
 }
+
+#[test]
+fn activity_and_guardian_beat_preview_redact_credentials_and_controls() {
+    let activity =
+        crate::serve::agent_status::sanitize_activity_line("run sk-ant-0123456789abcdef\u{009b}");
+    assert_eq!(activity.as_deref(), Some("run [redacted]"));
+    let mut nodes = json!([{
+        "name": "n252", "state": "active", "lost": false, "last_beat_ms": 1000,
+        "guardian": {
+            "enabled": true, "state": "idle",
+            "screen_preview": ["\u{1b}]52;c;YWJj\u{7} sk-ant-0123456789abcdef", "bad\u{9b}ctl"]
+        }
+    }]);
+    let mut agents = json!([]);
+    project_node_guardians(&mut nodes, &mut agents, &[]);
+    let preview = nodes[0]["guardian"]["screen_preview"]
+        .as_array()
+        .expect("preview");
+    assert_eq!(preview.len(), 2);
+    for line in preview {
+        let line = line.as_str().unwrap();
+        assert!(!line.contains("sk-ant-") && !line.contains('\u{9b}') && !line.contains('\u{1b}'));
+    }
+    assert!(preview[0].as_str().unwrap().contains("[redacted]"));
+    assert_eq!(preview[1], "badctl");
+}

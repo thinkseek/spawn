@@ -1587,7 +1587,7 @@ fn merged_guardian_json(
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
-            (!lines.is_empty()).then_some(lines)
+            spawn_core::tui::sanitize_screen_preview(&lines)
         }),
         "updated_at_ms": beat_g.and_then(|g| int(g, "updated_at_ms")).or_else(|| int(node, "last_beat_ms")),
     })

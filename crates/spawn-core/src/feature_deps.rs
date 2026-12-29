@@ -1230,39 +1230,23 @@ fn tarjan(links: &BTreeMap<String, BTreeMap<String, FileEdge>>) -> Vec<Vec<Strin
         on_stack: BTreeSet<&'a str>,
         found: Vec<Vec<String>>,
     }
-    fn visit<'a>(state: &mut State<'a>, node: &'a str) {
+    struct Frame<'a> {
+        node: &'a str,
+        children: std::vec::IntoIter<&'a str>,
+    }
+    fn enter<'a>(state: &mut State<'a>, work: &mut Vec<Frame<'a>>, node: &'a str) {
         state.number.insert(node, state.next);
         state.low.insert(node, state.next);
         state.next += 1;
         state.stack.push(node);
         state.on_stack.insert(node);
-        if let Some(targets) = state.links.get(node) {
-            for target in targets.keys() {
-                let target = target.as_str();
-                if !state.number.contains_key(target) {
-                    visit(state, target);
-                    let low = state.low[node].min(state.low[target]);
-                    state.low.insert(node, low);
-                } else if state.on_stack.contains(target) {
-                    let low = state.low[node].min(state.number[target]);
-                    state.low.insert(node, low);
-                }
-            }
-        }
-        if state.low[node] == state.number[node] {
-            let mut members = Vec::new();
-            while let Some(member) = state.stack.pop() {
-                state.on_stack.remove(member);
-                members.push(member.to_string());
-                if member == node {
-                    break;
-                }
-            }
-            if members.len() > 1 {
-                members.sort();
-                state.found.push(members);
-            }
-        }
+        let children: Vec<&'a str> = state.links.get(node).map_or_else(Vec::new, |targets| {
+            targets.keys().map(String::as_str).collect()
+        });
+        work.push(Frame {
+            node,
+            children: children.into_iter(),
+        });
     }
     let mut state = State {
         links,
@@ -1273,9 +1257,44 @@ fn tarjan(links: &BTreeMap<String, BTreeMap<String, FileEdge>>) -> Vec<Vec<Strin
         on_stack: BTreeSet::new(),
         found: Vec::new(),
     };
+    let mut work: Vec<Frame<'_>> = Vec::new();
     for node in links.keys() {
-        if !state.number.contains_key(node.as_str()) {
-            visit(&mut state, node);
+        let node = node.as_str();
+        if state.number.contains_key(node) {
+            continue;
+        }
+        enter(&mut state, &mut work, node);
+        while !work.is_empty() {
+            let top = work.len() - 1;
+            let current = work[top].node;
+            if let Some(target) = work[top].children.next() {
+                if !state.number.contains_key(target) {
+                    enter(&mut state, &mut work, target);
+                } else if state.on_stack.contains(target) {
+                    let low = state.low[current].min(state.number[target]);
+                    state.low.insert(current, low);
+                }
+                continue;
+            }
+            if state.low[current] == state.number[current] {
+                let mut members = Vec::new();
+                while let Some(member) = state.stack.pop() {
+                    state.on_stack.remove(member);
+                    members.push(member.to_string());
+                    if member == current {
+                        break;
+                    }
+                }
+                if members.len() > 1 {
+                    members.sort();
+                    state.found.push(members);
+                }
+            }
+            work.pop();
+            if let Some(parent) = work.last().map(|frame| frame.node) {
+                let low = state.low[parent].min(state.low[current]);
+                state.low.insert(parent, low);
+            }
         }
     }
     let mut found = state.found;

@@ -260,15 +260,6 @@ impl CasBatchGetRecord {
         }
     }
 
-    /// A `truncated_retry` record: the response cap was reached here; the
-    pub fn truncated_retry(digest: [u8; 32]) -> Self {
-        Self {
-            digest,
-            status: CAS_BATCH_STATUS_TRUNCATED_RETRY,
-            payload: Vec::new(),
-        }
-    }
-
     /// The exact encoded size of this record (`32 + 1 + 4 + payload`).
     pub fn encoded_len(&self) -> usize {
         32 + 1 + 4 + self.payload.len()

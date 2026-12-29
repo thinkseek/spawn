@@ -13,7 +13,7 @@ use crate::id::CommitId;
 
 /// Signed parent-split provenance binding a child contract to its parent contract
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ContractSplitRefWire")]
 pub struct ContractSplitRef {
     /// Canonical digest of the parent [`TaskContract`] that spawned this task.
     pub parent_contract: Sha256,
@@ -23,6 +23,46 @@ pub struct ContractSplitRef {
     pub parent_budget: u64,
     /// Positive integer budget allocated to this child (`1..=parent_budget`).
     pub allocated_budget: u64,
+}
+
+impl ContractSplitRef {
+    /// Validate budget invariants: `parent_budget > 0` and `1 <= allocated_budget <= parent_budget`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.parent_budget == 0 {
+            return Err("parent_budget must be positive".to_string());
+        }
+        if self.allocated_budget == 0 || self.allocated_budget > self.parent_budget {
+            return Err(format!(
+                "allocated_budget {} must be in 1..={}",
+                self.allocated_budget, self.parent_budget
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContractSplitRefWire {
+    parent_contract: Sha256,
+    parent_depth: u8,
+    parent_budget: u64,
+    allocated_budget: u64,
+}
+
+impl TryFrom<ContractSplitRefWire> for ContractSplitRef {
+    type Error = String;
+
+    fn try_from(wire: ContractSplitRefWire) -> Result<Self, Self::Error> {
+        let split = Self {
+            parent_contract: wire.parent_contract,
+            parent_depth: wire.parent_depth,
+            parent_budget: wire.parent_budget,
+            allocated_budget: wire.allocated_budget,
+        };
+        split.validate()?;
+        Ok(split)
+    }
 }
 
 /// A task's contract. Written by the owner or the supervisor when the task

@@ -189,26 +189,6 @@ impl<'a> WrapperErrorKind<'a> {
     }
 }
 
-/// Where a drained agent session can resume (Go `result.AgentHandoff` at
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentHandoff {
-    /// Why the node handed the session off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_reason: Option<String>,
-    /// Node-local terminal the session ran in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal: Option<String>,
-    /// Engine the session ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine: Option<String>,
-    /// The engine's native session, to resume.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_session_id: Option<String>,
-    /// The last `agent-events` cursor the node pushed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_key: Option<String>,
-}
-
 /// The largest report an agent returns: 64 KiB.
 pub const MAX_AGENT_REPORT_BYTES: usize = 64 * 1024;
 

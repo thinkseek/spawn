@@ -4424,17 +4424,24 @@ declare
     v_fields text[] := array['task', 'revision', 'mission', 'source', 'base', 'goal', 'non_goals', 'leases', 'invariants', 'acceptance', 'context'];
     v_split_from text := '';
     v_intent text := '';
+    v_parent_budget text;
+    v_allocated_budget text;
 begin
     if p ? 'split_from' then
         v_fields := array_append(v_fields, 'split_from');
         perform spawn_coord_fields(p -> 'split_from', 'a contract''s split_from',
             array['parent_contract', 'parent_depth', 'parent_budget', 'allocated_budget']);
+        v_parent_budget := spawn_coord_int(p -> 'split_from' -> 'parent_budget', 'a contract''s split_from parent_budget', 1, 18446744073709551615);
+        v_allocated_budget := spawn_coord_int(p -> 'split_from' -> 'allocated_budget', 'a contract''s split_from allocated_budget', 1, 18446744073709551615);
+        if v_allocated_budget::numeric > v_parent_budget::numeric then
+            perform spawn_coord_refuse('a contract''s split_from', 'allocated_budget over parent_budget');
+        end if;
         v_split_from := format(
             ',"split_from":{"parent_contract":%s,"parent_depth":%s,"parent_budget":%s,"allocated_budget":%s}',
             spawn_coord_sha(p -> 'split_from' -> 'parent_contract', 'a contract''s split_from parent_contract'),
             spawn_coord_int(p -> 'split_from' -> 'parent_depth', 'a contract''s split_from parent_depth', 0, 255),
-            spawn_coord_int(p -> 'split_from' -> 'parent_budget', 'a contract''s split_from parent_budget', 0, 18446744073709551615),
-            spawn_coord_int(p -> 'split_from' -> 'allocated_budget', 'a contract''s split_from allocated_budget', 0, 18446744073709551615));
+            v_parent_budget,
+            v_allocated_budget);
     end if;
     if p ? 'intent' then
         v_fields := array_append(v_fields, 'intent');
