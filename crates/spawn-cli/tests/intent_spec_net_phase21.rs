@@ -608,7 +608,7 @@ fn assert_serve_lease_core_source(root: &Path) {
 fn assert_serve_lease_web_source(root: &Path) {
     assert_anchors(root, &[
         ("web/src/components/agents/StandaloneTerminalView.tsx", &[
-            r#"useVisiblePoll(activeAddress !== null, 20_000, async (signal) => { if (!activeAddress) return; const res = await postAgentLease(activeAddress, "heartbeat", undefined, signal).catch(() => null); if (!signal.aborted && res?.ok) setLiveLease(res.data); }, [activeAddress, role, refreshSeq]);"#,
+            r#"useVisiblePoll(activeAddress !== null && !isReadOnly, 20_000, async (signal) => { if (!activeAddress || isReadOnly) return; const res = await postAgentLease(activeAddress, "heartbeat", undefined, signal).catch(() => null); if (!signal.aborted && res?.ok) setLiveLease(res.data); }, [activeAddress, isReadOnly, role, refreshSeq]);"#,
             r"const lease = liveLease ?? selectedSummary?.control_lease ?? null; const canControl = !isReadOnly && (lease?.you.can_control ?? true);",
             r#"const syncLease = useCallback((target: string, epoch: number) => { void postAgentLease(target, "heartbeat").then((r) => { if (r.ok && mountedRef.current && selectionEpochRef.current === epoch) setLiveLease(r.data); }).catch(() => undefined); }, []);"#,
             r#"const handleLease = useCallback(async (action: "takeover" | "release") => { if (!activeAddress || leaseBusy) return; const epoch = selectionEpochRef.current; setLeaseBusy(true); const res = await postAgentLease(activeAddress, action).catch(() => null); if (!mountedRef.current || selectionEpochRef.current !== epoch) return; setLeaseBusy(false); if (res?.ok) { setLiveLease(res.data); if (action === "takeover") { setComposerError(null); setRefreshSeq((s) => s + 1); } } }, [activeAddress, leaseBusy]);"#,
@@ -692,7 +692,7 @@ fn assert_serve_lease_behavior(root: &Path) {
     let p_scope = serve.find("let scope = SocketScope::resolve(agent_socket, discovery_env)").expect("action scope");
     assert!(p_action_guard < p_scope, "lease guard must run before action side effects");
     let web = read_normalized(root, "web/src/components/agents/StandaloneTerminalView.tsx");
-    let p_poll = web.find("useVisiblePoll(activeAddress !== null, 20_000,").expect("lease poll");
+    let p_poll = web.find("useVisiblePoll(activeAddress !== null && !isReadOnly, 20_000,").expect("lease poll");
     let p_hb = web.find("postAgentLease(activeAddress, \"heartbeat\", undefined, signal)").expect("heartbeat call");
     let p_sync = web.find("const syncLease = useCallback((target: string, epoch: number) =>").expect("syncLease");
     let p_conflict = web.find("if (res.error.kind === \"state_conflict\") syncLease(targetAddress, epoch);").expect("state conflict sync");

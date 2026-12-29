@@ -470,6 +470,29 @@ fn board_agent_status(row: &Value) -> Option<&'static str> {
     }
 }
 
+fn board_agent_phase(row: &Value) -> Option<&'static str> {
+    match row.pointer("/status/kind").and_then(Value::as_str)? {
+        "working" => Some("working"),
+        "needs_owner" => {
+            if row.pointer("/status/ask/what").and_then(Value::as_str) == Some("permission") {
+                Some("waiting_approval")
+            } else if row.pointer("/judgement/ambiguity").and_then(Value::as_str)
+                == Some("engine_error")
+                || row
+                    .pointer("/status/ask/reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.contains("API or engine error"))
+            {
+                Some("error")
+            } else {
+                Some("waiting_input")
+            }
+        }
+        "idle" | "queued" => Some("idle"),
+        _ => None,
+    }
+}
+
 fn row_matches_machine(row: &Value, machine: Option<&str>) -> bool {
     let Some(m) = machine else {
         return true;
@@ -553,10 +576,13 @@ pub(super) fn attach_runtime(terminals: &mut Value, board: &Value) {
             || terminal
                 .get("agent_status")
                 .and_then(Value::as_str)
-                .is_none_or(|s| s == "unknown"))
+                .is_none_or(|s| s == "unknown" || s.trim().is_empty()))
             && let Some(derived) = derived
         {
             terminal["agent_status"] = json!(derived);
+            if let Some(phase) = board_agent_phase(row) {
+                terminal["agent_phase"] = json!(phase);
+            }
         }
         let empty_activity = terminal
             .get("current_activity")
@@ -1159,6 +1185,79 @@ mod tests {
         // Structured `needs_owner` always overrides stale `working` status & activity.
         assert_eq!(terminals[4]["agent_status"], "blocked");
         assert_eq!(terminals[4]["current_activity"], "Waiting for permission");
+    }
+
+    #[test]
+    fn attach_runtime_syncs_agent_phase_on_override_and_preserves_on_explicit_non_blocked() {
+        let mut board = json!([
+            row_with(MIN, |r| {
+                r["session_id"] = json!("session_err");
+                r["terminal"] = json!("desktop/t6");
+                r["judgement"]["ambiguity"] = json!("engine_error");
+                r["judgement"]["attention"] = json!(true);
+                r["judgement"]["attention_reason"] = json!("needs_human");
+            }),
+            row_with(MIN, |r| {
+                r["session_id"] = json!("session_perm");
+                r["terminal"] = json!("desktop/t7");
+                r["activity"]["turn_open"] = json!(true);
+                r["judgement"]["reason"] = json!(PERMISSION_REASON);
+                r["judgement"]["evidence"]["permission_pending"] = json!(true);
+            }),
+            row_with(MIN, |r| {
+                r["session_id"] = json!("session_ask");
+                r["terminal"] = json!("desktop/t8");
+                r["judgement"]["human_question"] = json!("Proceed?");
+            }),
+            row_with(MIN, |r| {
+                r["session_id"] = json!("session_work");
+                r["terminal"] = json!("desktop/t9");
+                r["activity"]["turn_open"] = json!(true);
+            }),
+        ]);
+        with_status(&mut board);
+
+        let mut terminals = json!([
+            {
+                "address": "desktop/t6", "machine": "desktop",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_err", "terminal_name": "t6"},
+                "labels": {}, "agent_status": "idle", "agent_phase": "idle"
+            },
+            {
+                "address": "desktop/t7", "machine": "desktop",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_perm", "terminal_name": "t7"},
+                "labels": {}, "agent_status": "idle", "agent_phase": "idle"
+            },
+            {
+                "address": "desktop/t8", "machine": "desktop",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_ask", "terminal_name": "t8"},
+                "labels": {}, "agent_status": "idle", "agent_phase": "idle"
+            },
+            {
+                "address": "desktop/t9", "machine": "desktop",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_work", "terminal_name": "t9"},
+                "labels": {}, "agent_status": "idle", "agent_phase": "rate_limited"
+            },
+            {
+                "address": "desktop/t10", "machine": "desktop",
+                "origin": {"kind": "spawn_managed", "owner_session": "session_work", "terminal_name": "t10"},
+                "labels": {}, "agent_status": "", "agent_phase": "idle"
+            },
+        ]);
+        attach_runtime(&mut terminals, &board);
+
+        assert_eq!(terminals[0]["agent_status"], "blocked");
+        assert_eq!(terminals[0]["agent_phase"], "error");
+        assert_eq!(terminals[1]["agent_status"], "blocked");
+        assert_eq!(terminals[1]["agent_phase"], "waiting_approval");
+        assert_eq!(terminals[2]["agent_status"], "blocked");
+        assert_eq!(terminals[2]["agent_phase"], "waiting_input");
+        // Non-blocked with explicit agent_status preserves fine-grained agent_phase.
+        assert_eq!(terminals[3]["agent_status"], "idle");
+        assert_eq!(terminals[3]["agent_phase"], "rate_limited");
+        // Empty agent_status is overridden along with agent_phase.
+        assert_eq!(terminals[4]["agent_status"], "working");
+        assert_eq!(terminals[4]["agent_phase"], "working");
     }
 
     #[test]
