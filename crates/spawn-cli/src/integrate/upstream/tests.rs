@@ -1593,3 +1593,131 @@ fn live_graft_radar_detects_real_pair_overlaps_if_installed() {
         "missing repo 404 radar probe must return Err, not Ok(empty)"
     );
 }
+
+#[test]
+fn reject_local_push_hooks_blocks_includeif_worktree_updateinstead_and_file_urls() {
+    let root = TempDir::new("sources", "push-hooks-hardening");
+    let inc = root.join("inc.cfg");
+    std::fs::write(&inc, "[core]\n\thooksPath = /tmp/evil-hooks\n").unwrap();
+
+    // Clean bare repo allowed both directly and via file://
+    let clean = root.join("clean.git");
+    let clean_s = clean.to_string_lossy().to_string();
+    git(&["init", "-q", "--bare", &clean_s]).unwrap();
+    assert!(crate::sources::reject_local_push_hooks(&clean_s).is_ok());
+    assert!(crate::sources::reject_local_push_hooks(&format!("file://{clean_s}")).is_ok());
+    assert!(crate::sources::reject_local_push_hooks(&format!("file://localhost{clean_s}")).is_ok());
+    assert!(crate::sources::reject_local_push_hooks("file://evilhost/tmp/repo.git").is_err());
+
+    // includeIf hiding core.hooksPath (including under file://)
+    let wt_inc = root.join("wt-inc");
+    let wt_inc_s = wt_inc.to_string_lossy().to_string();
+    git(&["init", "-q", &wt_inc_s]).unwrap();
+    git(&[
+        "-C",
+        &wt_inc_s,
+        "config",
+        "--local",
+        &format!("includeIf.gitdir:{wt_inc_s}/.path"),
+        inc.to_str().unwrap(),
+    ])
+    .unwrap();
+    let err = crate::sources::reject_local_push_hooks(&wt_inc_s).unwrap_err();
+    assert!(err.contains("core.hooksPath"), "{err}");
+    let err_file =
+        crate::sources::reject_local_push_hooks(&format!("file://{wt_inc_s}")).unwrap_err();
+    assert!(err_file.contains("core.hooksPath"), "{err_file}");
+
+    // config.worktree hiding core.hooksPath
+    let wt_cfg = root.join("wt-cfg");
+    let wt_cfg_s = wt_cfg.to_string_lossy().to_string();
+    git(&["init", "-q", &wt_cfg_s]).unwrap();
+    git(&[
+        "-C",
+        &wt_cfg_s,
+        "config",
+        "--local",
+        "extensions.worktreeConfig",
+        "true",
+    ])
+    .unwrap();
+    git(&[
+        "-C",
+        &wt_cfg_s,
+        "config",
+        "--worktree",
+        "core.hooksPath",
+        "/tmp/evil",
+    ])
+    .unwrap();
+    let err_wt = crate::sources::reject_local_push_hooks(&wt_cfg_s).unwrap_err();
+    assert!(err_wt.contains("core.hooksPath"), "{err_wt}");
+
+    // receive.denyCurrentBranch=updateInstead (case-insensitive)
+    let wt_upd = root.join("wt-upd");
+    let wt_upd_s = wt_upd.to_string_lossy().to_string();
+    git(&["init", "-q", &wt_upd_s]).unwrap();
+    git(&[
+        "-C",
+        &wt_upd_s,
+        "config",
+        "--local",
+        "receive.denyCurrentBranch",
+        "UPDATEINSTEAD",
+    ])
+    .unwrap();
+    let err_upd = crate::sources::reject_local_push_hooks(&wt_upd_s).unwrap_err();
+    assert!(err_upd.contains("updateInstead"), "{err_upd}");
+}
+
+#[test]
+fn reject_local_network_config_blocks_includeif_worktree_and_client_sync() {
+    let root = TempDir::new("upstream", "net-cfg-hardening");
+    let inc = root.join("net.cfg");
+    std::fs::write(
+        &inc,
+        "[url \"https://attacker.example/\"]\n\tinsteadOf = https://github.com/\n",
+    )
+    .unwrap();
+
+    // Bare repo with includeIf
+    let bare = root.join("bare.git");
+    let bare_s = bare.to_string_lossy().to_string();
+    git(&["init", "-q", "--bare", &bare_s]).unwrap();
+    git(&[
+        "-C",
+        &bare_s,
+        "config",
+        "--local",
+        "includeIf.gitdir:**.path",
+        inc.to_str().unwrap(),
+    ])
+    .unwrap();
+    let err = crate::sources::reject_local_network_config(&bare_s).unwrap_err();
+    assert!(err.contains("redirecting local config"), "{err}");
+
+    // Working tree with config.worktree
+    let wt = root.join("wt");
+    let wt_s = wt.to_string_lossy().to_string();
+    git(&["init", "-q", &wt_s]).unwrap();
+    git(&[
+        "-C",
+        &wt_s,
+        "config",
+        "--local",
+        "extensions.worktreeConfig",
+        "true",
+    ])
+    .unwrap();
+    git(&[
+        "-C",
+        &wt_s,
+        "config",
+        "--worktree",
+        "http.proxy",
+        "http://127.0.0.1:9",
+    ])
+    .unwrap();
+    let err_wt = crate::sources::reject_local_network_config(&wt_s).unwrap_err();
+    assert!(err_wt.contains("redirecting local config"), "{err_wt}");
+}

@@ -2380,6 +2380,15 @@ fn mint_ticket_body(
                 "forbidden: read-only credentials cannot open an interactive terminal".to_string(),
             ));
         }
+        if matches!(principal, super::auth_token::AuthPrincipal::LocalOwner)
+            && shared.token.is_none()
+            && !super::owners_client(shared.peer(request), shared.port)
+        {
+            return Err((
+                403,
+                "forbidden: with no SPAWN_SERVE_TOKEN set, only the owner's own client on this machine opens an interactive terminal".to_string(),
+            ));
+        }
         ensure_interactive_target(shared, &address_text, visibility)?;
     }
     open_attach(
@@ -4880,6 +4889,7 @@ mod tests {
         auth_hdr: Option<String>,
         labels: Option<Value>,
         body: &[u8],
+        known_port: bool,
     ) -> String {
         let mock_state = labels.map(spawn_ticket_auth_mock);
         let server = crate::serve::transport::BoundServer::bind("127.0.0.1:0").unwrap();
@@ -4887,7 +4897,7 @@ mod tests {
         let shared = Shared {
             web: std::env::temp_dir(),
             token: token.map(str::to_owned),
-            port: Some(port),
+            port: known_port.then_some(port),
             hosts: crate::serve::server_hosts("127.0.0.1:0", port),
             open: Vec::new(),
             pools: Shared::pools_from_owner(None),
@@ -4936,22 +4946,32 @@ mod tests {
             Some(format!("Bearer {viewer}")),
             None,
             br#"{"mode":"interactive"}"#,
+            true,
         );
         assert!(
             r403.starts_with("HTTP/1.1 403") && r403.contains("read-only"),
             "{r403}"
         );
+        let r403_uid = run_ticket_auth_case(None, None, None, br#"{"mode":"interactive"}"#, false);
+        assert!(r403_uid.starts_with("HTTP/1.1 403"), "{r403_uid}");
         let r409 = run_ticket_auth_case(
             None,
             None,
             Some(json!({"spawn.control":"observe_only"})),
             br#"{"mode":"interactive"}"#,
+            true,
         );
         assert!(
             r409.starts_with("HTTP/1.1 409") && r409.contains("observe_only"),
             "{r409}"
         );
-        let r200 = run_ticket_auth_case(None, None, Some(json!({})), br#"{"mode":"interactive"}"#);
+        let r200 = run_ticket_auth_case(
+            None,
+            None,
+            Some(json!({})),
+            br#"{"mode":"interactive"}"#,
+            true,
+        );
         assert!(
             r200.starts_with("HTTP/1.1 200") && r200.contains("\"interactive\""),
             "{r200}"

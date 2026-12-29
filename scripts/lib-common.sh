@@ -19,7 +19,7 @@ rm_tree() {
 }
 redact_url() {
   printf '%s' "$1" | sed -E \
-    -e 's#(://)[^/@[:space:]]+@#\1<redacted>@#g' \
+    -e 's#(://)[^/?#[:space:]]*@#\1<redacted>@#g' \
     -e 's#([A-Za-z][A-Za-z0-9+.-]*://[^[:space:]?#]+)[?#][^[:space:]]*#\1#g'
 }
 # shellcheck disable=SC2329

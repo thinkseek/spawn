@@ -11,6 +11,10 @@ timing_seed() {
     fi
 }
 
+timing_check_val() {
+    case "$2" in *"'"* | *[[:cntrl:]]*) echo "timing: invalid $1" >&2; return 1 ;; esac
+}
+
 timing_enable() {
     timing_dir=$1 timing_real_spawn=${2:-${SPAWN_BIN:-}}
     if [ -f "$timing_real_spawn" ] && grep -q 'timing-shim' "$timing_real_spawn" 2>/dev/null; then
@@ -21,11 +25,17 @@ timing_enable() {
     timing_dir=$(cd "$timing_dir" && pwd)
     timing_real_git=$(timing_which git) || return 1
     TIMING_SEED=$(timing_seed)
+    timing_kinds=${SPAWN_TIMING_KINDS:-all} timing_scale=${SPAWN_TIMING_SCALE:-100}
+    timing_check_val timing_dir "$timing_dir" && timing_check_val TIMING_SEED "$TIMING_SEED" \
+        && timing_check_val SPAWN_TIMING_KINDS "$timing_kinds" \
+        && timing_check_val REAL_GIT "$timing_real_git" \
+        && timing_check_val REAL_SPAWN "$timing_real_spawn" || return 1
+    case "$timing_scale" in '' | *[!0-9]*) echo "timing: invalid SPAWN_TIMING_SCALE" >&2; return 1 ;; esac
     cat >"$timing_dir/config" <<EOF
 # Adversarial timing profile (scripts/timing/timing.sh). Per mille, ms.
 TIMING_SEED='$TIMING_SEED'
-TIMING_KINDS='${SPAWN_TIMING_KINDS:-all}'
-TIMING_SCALE='${SPAWN_TIMING_SCALE:-100}'
+TIMING_KINDS='$timing_kinds'
+TIMING_SCALE='$timing_scale'
 REAL_GIT='$timing_real_git'
 REAL_SPAWN='$timing_real_spawn'
 P_COMMIT_TREE=500

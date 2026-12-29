@@ -106,3 +106,56 @@ fn handoff_goal_preserves_initial_prompt_with_legacy_prompt_fallback() {
         "Continue verified task from confirmed workspace checkpoint"
     );
 }
+
+#[test]
+fn select_checkpoint_from_cas_picks_exact_verified_row_among_duplicate_turn_and_snapshot() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-handoff-dup-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cas = spawn_cas::Store::open(dir.join("cas")).unwrap();
+    let tree = cas.put_tree(&spawn_cas::Tree::default()).unwrap();
+    let snap_bytes = spawn_cas::Snapshot {
+        tree: tree.clone(),
+        parents: Vec::new(),
+        commit_body: b"checkpoint\n".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    let snap = cas.put_bytes(spawn_cas::NS_DATA, &snap_bytes).unwrap();
+    let bad_ctx = cas
+        .put_bytes(spawn_cas::NS_DATA, br#"{"not":"a manifest"}"#)
+        .unwrap();
+
+    let damaged: RemoteCheckpointRow = serde_json::from_value(json!({
+        "job_id": "job-dup", "lease_epoch": 2, "turn_seq": 4, "node_id": "n2",
+        "snapshot_digest": snap.to_string(),
+        "tree_digest": tree.to_string(),
+        "context_bundle_digest": bad_ctx.to_string(),
+        "summary": "damaged duplicate", "source_event_id": "e2",
+        "idempotency_key": "k2", "reason": "manual", "recorded_at_ms": 200,
+    }))
+    .unwrap();
+    let valid: RemoteCheckpointRow = serde_json::from_value(json!({
+        "job_id": "job-dup", "lease_epoch": 1, "turn_seq": 4, "node_id": "n1",
+        "snapshot_digest": snap.to_string(),
+        "tree_digest": tree.to_string(),
+        "summary": "verified original", "source_event_id": "e1",
+        "idempotency_key": "k1", "reason": "manual", "recorded_at_ms": 100,
+    }))
+    .unwrap();
+
+    let selected = super::select_checkpoint_from_cas(vec![damaged, valid], &cas, "job-dup")
+        .expect("fallback to verified row");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(selected.fallback_used);
+    assert_eq!(selected.skipped_damaged.len(), 1);
+    assert_eq!(selected.row.lease_epoch, 1);
+    assert_eq!(selected.row.recorded_at_ms, 100);
+    assert_eq!(selected.row.tree_digest, tree.to_string());
+    assert_eq!(selected.row.summary.as_deref(), Some("verified original"));
+}

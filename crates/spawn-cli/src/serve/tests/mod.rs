@@ -556,3 +556,79 @@ fn live_managed_terminals_propagates_bridge_errors_without_caching() {
     );
     server.join().expect("mock bridge");
 }
+
+#[test]
+fn answers_cache_canonicalizes_keys_and_enforces_hard_slot_cap() {
+    use super::answers::{Answer, Answers, SHARE_FOR, key};
+
+    assert_eq!(key("/api/home", "noise=1&a=2"), "/api/home");
+    assert_eq!(
+        key("/api/cost", "window=7d&bogus=9&mission=3&token=secret"),
+        "/api/cost?mission=3&window=7d"
+    );
+    assert_eq!(
+        key("/api/cost", "mission=3&window=7d"),
+        key("/api/cost", "window=7d&mission=3&ignored=yes")
+    );
+    assert_eq!(
+        key("/api/graft/monitor/dir", "x=1&window=1h"),
+        "/api/graft/monitor/dir?window=1h"
+    );
+
+    let cache = Answers::default();
+    for i in 0..400usize {
+        let k = format!("/api/cost?mission={i}");
+        let ans = cache.get(&k, SHARE_FOR, || {
+            Answer::new(200, format!("{{\"i\":{i}}}"), None)
+        });
+        assert_eq!(ans.status, 200);
+    }
+    assert!(
+        cache.len() <= 256,
+        "answers cache slots must stay bounded by hard cap independent of SHARE_FOR, got {}",
+        cache.len()
+    );
+}
+
+#[test]
+fn discovered_terminals_bytes_bounds_entries_and_byte_budget() {
+    use spawn_core::port::AgentStatus;
+    use spawn_core::tui::{DiscoveredTerminal, TerminalLiveState, TerminalOrigin};
+
+    let make = |preview_len: usize| DiscoveredTerminal {
+        structured_driver: false,
+        driver_kind: None,
+        address: "n1/t1".into(),
+        machine: Some("n1".into()),
+        name: None,
+        origin: TerminalOrigin::External {},
+        state: TerminalLiveState::Live { pid: Some(1) },
+        cwd: "/tmp".into(),
+        title: "t".into(),
+        argv: vec!["bash".into()],
+        labels: std::collections::BTreeMap::new(),
+        cols: 80,
+        rows: 24,
+        agent: None,
+        agent_status: AgentStatus::Idle,
+        agent_phase: None,
+        current_activity: None,
+        screen_preview: (preview_len > 0).then(|| vec!["x".repeat(preview_len)]),
+        session: None,
+        telemetry: None,
+        turn: 0,
+        keep: false,
+    };
+
+    let cap = super::input_cache::KEPT_BYTES_MAX;
+    assert!(super::discovered_terminals_bytes(&[make(10)], cap) <= cap);
+    assert!(
+        super::discovered_terminals_bytes(&[make(cap)], cap) > cap,
+        "oversized screen_preview must exceed byte cap instead of counting as 1"
+    );
+    let many: Vec<_> = (0..4097).map(|_| make(0)).collect();
+    assert!(
+        super::discovered_terminals_bytes(&many, usize::MAX / 2) > usize::MAX / 2,
+        "entry count above 4096 must be rejected"
+    );
+}

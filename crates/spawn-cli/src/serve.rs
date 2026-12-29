@@ -551,7 +551,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn peer(&self, request: &Request) -> Option<SocketAddr> {
+    pub(super) fn peer(&self, request: &Request) -> Option<SocketAddr> {
         self.peers.client(request).map(|client| client.peer)
     }
 
@@ -1637,7 +1637,7 @@ fn owners_own_request(peer: Option<SocketAddr>, shared: &Shared) -> bool {
     shared.local_open && owners_client(peer, shared.port)
 }
 
-fn owners_client(peer: Option<SocketAddr>, port: Option<u16>) -> bool {
+pub(super) fn owners_client(peer: Option<SocketAddr>, port: Option<u16>) -> bool {
     let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
         .iter()
         .filter_map(|path| std::fs::read_to_string(path).ok())
@@ -6105,8 +6105,46 @@ const fn ttl_json(ttl: Duration) -> TtlCache<Value> {
 static BACKUPS: TtlCache<Value> = ttl_json(BACKUPS_TTL);
 static HOST_DISK: TtlCache<Value> = ttl_json(HOST_DISK_TTL);
 static LABEL_FACTS: TtlCache<Value> = ttl_json(LABEL_FACTS_TTL);
-static LIVE_MANAGED_TERMINALS: TtlCache<Vec<spawn_core::tui::DiscoveredTerminal>> =
-    TtlCache::new(LIVE_MANAGED_TERMINALS_TTL, 4096, |v, _| v.len());
+fn discovered_terminals_bytes(items: &[spawn_core::tui::DiscoveredTerminal], cap: usize) -> usize {
+    use spawn_core::tui::{DiscoveredTerminal, TerminalOrigin};
+    if items.len() > 4096 {
+        return cap.saturating_add(1);
+    }
+    let opt = |s: &Option<String>| s.as_deref().map_or(0, str::len);
+    let vec_b = |xs: &[String]| xs.iter().map(|s| s.len() + 24).sum::<usize>();
+    items
+        .iter()
+        .try_fold(0usize, |total, term| {
+            let origin = match &term.origin {
+                TerminalOrigin::SpawnManaged {
+                    owner_session,
+                    terminal_name,
+                    workspace,
+                } => owner_session.len() + terminal_name.len() + opt(workspace),
+                TerminalOrigin::External {} => 0,
+            };
+            let labels: usize = term
+                .labels
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 48)
+                .sum();
+            let strs = term.address.len() + term.cwd.len() + term.title.len() + origin + labels;
+            let opts = opt(&term.driver_kind) + opt(&term.machine) + opt(&term.name);
+            let meta = opt(&term.agent) + opt(&term.current_activity);
+            let dyn_b = vec_b(&term.argv) + term.screen_preview.as_deref().map_or(0, vec_b);
+            let next = total
+                .saturating_add(std::mem::size_of::<DiscoveredTerminal>() + strs + opts + meta)
+                .saturating_add(dyn_b);
+            (next <= cap).then_some(next)
+        })
+        .unwrap_or_else(|| cap.saturating_add(1))
+}
+
+static LIVE_MANAGED_TERMINALS: TtlCache<Vec<spawn_core::tui::DiscoveredTerminal>> = TtlCache::new(
+    LIVE_MANAGED_TERMINALS_TTL,
+    input_cache::KEPT_BYTES_MAX,
+    |v, cap| discovered_terminals_bytes(v, cap),
+);
 
 fn host_disk(freshness: Freshness) -> Result<Arc<Value>, String> {
     HOST_DISK.get(freshness, || open_store()?.host_disk().map_err(err))

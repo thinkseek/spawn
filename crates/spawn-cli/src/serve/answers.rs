@@ -16,6 +16,7 @@ use super::lock::lock;
 
 pub(super) const SHARE_FOR: Duration = Duration::from_secs(1);
 const SWEEP_PAST: usize = 64;
+const MAX_SLOTS: usize = 256;
 const API_CACHE_CONTROL: &str = "no-cache";
 pub(super) const EXCERPT_LINES: usize = 6;
 pub(super) const EXCERPT_BYTES: usize = 480;
@@ -470,24 +471,52 @@ pub(super) fn stamp(
     })
 }
 
-pub(super) fn key(path: &str, query: &str) -> String {
-    let mut out: Option<String> = None;
-    for pair in query.split('&') {
-        if pair.is_empty() || pair.starts_with("token=") || pair == "token" {
-            continue;
-        }
-        if let Some(buf) = &mut out {
-            buf.push('&');
-            buf.push_str(pair);
-        } else {
-            let mut buf = String::with_capacity(path.len() + query.len() + 1);
-            buf.push_str(path);
-            buf.push('?');
-            buf.push_str(pair);
-            out = Some(buf);
-        }
+fn allowed_query_params(path: &str) -> &'static [&'static str] {
+    match path {
+        "/api/missions" => &["summary"],
+        "/api/objectives/pane" => &["mission"],
+        "/api/features" => &["limit", "mission"],
+        "/api/scorecard" => &["mission", "since", "until"],
+        "/api/scorecard/fleet" | "/api/interventions" => &["until", "window"],
+        "/api/alerts" => &["active", "since", "window"],
+        "/api/cost" => &[
+            "allocation",
+            "mission",
+            "task",
+            "watermark_event_id",
+            "watermark_ms",
+            "window",
+        ],
+        p if p == "/api/graft/monitor" || p.starts_with("/api/graft/monitor/") => &["window"],
+        _ => &[],
     }
-    out.unwrap_or_else(|| path.to_string())
+}
+
+pub(super) fn key(path: &str, query: &str) -> String {
+    let allowed = allowed_query_params(path);
+    if allowed.is_empty() || query.is_empty() {
+        return path.to_string();
+    }
+    let mut pairs: Vec<_> = query
+        .split('&')
+        .filter_map(|p| {
+            p.split_once('=')
+                .filter(|(k, _)| allowed.contains(k))
+                .map(|(k, _)| (k, p))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return path.to_string();
+    }
+    pairs.sort_by_key(|(k, _)| *k);
+    format!(
+        "{path}?{}",
+        pairs
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>()
+            .join("&")
+    )
 }
 
 struct Kept {
@@ -726,7 +755,7 @@ impl Answers {
         let slot = if let Some(slot) = slots.get(key) {
             Arc::clone(slot)
         } else {
-            if slots.len() > SWEEP_PAST {
+            if slots.len() >= SWEEP_PAST {
                 slots.retain(|_, slot| {
                     slot.pins.load(Ordering::Acquire) > 0
                         || match slot.state.try_lock() {
@@ -741,7 +770,26 @@ impl Answers {
                         }
                 });
             }
-            Arc::clone(slots.entry(key.to_string()).or_default())
+            if slots.len() >= MAX_SLOTS {
+                let mut idle: Vec<_> = slots
+                    .iter()
+                    .filter_map(|(k, s)| {
+                        let st = (s.pins.load(Ordering::Acquire) == 0)
+                            .then(|| s.state.try_lock().ok())??;
+                        (st.flight.is_none() && st.active_loads == 0)
+                            .then(|| (st.kept.as_ref().map(|c| c.validated_at), k.clone()))
+                    })
+                    .collect();
+                idle.sort_by_key(|(at, _)| *at);
+                for (_, k) in idle.into_iter().take(slots.len() - MAX_SLOTS + 1) {
+                    slots.remove(&k);
+                }
+            }
+            if slots.len() >= MAX_SLOTS {
+                Arc::new(SlotEntry::default())
+            } else {
+                Arc::clone(slots.entry(key.to_string()).or_default())
+            }
         };
         slot.pins.fetch_add(1, Ordering::Relaxed);
         drop(slots);
@@ -749,7 +797,7 @@ impl Answers {
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         lock(&self.slots).len()
     }
 
@@ -1075,10 +1123,10 @@ mod tests {
         assert_eq!(accepted_age(Some("max-age=abc")), Duration::ZERO);
         assert_eq!(accepted_age(None), Duration::ZERO);
         assert_eq!(key("/api/fleet", ""), "/api/fleet");
-        assert_eq!(key("/api/fleet", "token=x"), "/api/fleet");
+        assert_eq!(key("/api/fleet", "token=x&a=1&b=2"), "/api/fleet");
         assert_eq!(
-            key("/api/fleet", "&&a=1&token=x&b=2&"),
-            "/api/fleet?a=1&b=2"
+            key("/api/features", "&&mission=2&token=x&noise=9&limit=5&"),
+            "/api/features?limit=5&mission=2"
         );
         assert!(shared("/api/fleet"));
         assert!(shared("/api/home"));
@@ -1088,7 +1136,10 @@ mod tests {
         assert!(valid_for("/api/home") > Duration::ZERO);
         assert!(file_cache_control("assets/app-12345678.js").contains("immutable"));
         assert!(file_cache_control("index.html").contains("no-cache"));
-        assert_eq!(key("/api/fleet", "token=x&a=1"), "/api/fleet?a=1");
+        assert_eq!(
+            key("/api/missions", "token=x&summary=1"),
+            "/api/missions?summary=1"
+        );
 
         let cache = Answers::default();
         let hits = AtomicUsize::new(0);
