@@ -361,7 +361,11 @@ export function SystemStatusHero(p: {
   const safeReadError = sanitizeLinkError(error) ?? (error ? t("同步失败", "sync error") : null);
   const safeSseError = sanitizeLinkError(linkHealth.sseError);
   const safeLastError = sanitizeLinkError(linkHealth.lastError);
-  const hasTransportIssue = linkTone !== "live";
+  const isInitialConnecting =
+    linkHealth.sseState === "connecting" &&
+    linkHealth.lastFailureAt === null &&
+    linkHealth.consecutiveFailures === 0;
+  const hasTransportIssue = linkTone !== "live" && !isInitialConnecting;
   const hasDiagIssue = Boolean(safeReadError) || incomplete.length > 0 || hasTransportIssue;
   const hostSummary = [
     memory && t(`内存 ${gib(memory.available_bytes)}`, `Mem ${gib(memory.available_bytes)}`),
