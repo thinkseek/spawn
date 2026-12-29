@@ -157,6 +157,81 @@ impl Kept {
 
 static KEPT: Mutex<BTreeMap<(u64, String), Kept>> = Mutex::new(BTreeMap::new());
 
+enum FactsPlan {
+    Historical,
+    Whole,
+    Since {
+        kept_until: i64,
+        since_seq: i64,
+        since_id: i64,
+        mark: Mark,
+    },
+}
+
+fn lock_kept() -> std::sync::MutexGuard<'static, BTreeMap<(u64, String), Kept>> {
+    KEPT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn plan_facts(key: &(u64, String), until_ms: i64, overlap: i64) -> FactsPlan {
+    let all = lock_kept();
+    let Some(kept) = all.get(key) else {
+        return FactsPlan::Whole;
+    };
+    if until_ms < kept.until {
+        return FactsPlan::Historical;
+    }
+    if until_ms.saturating_sub(kept.full_until) >= FULL_EVERY_MS {
+        return FactsPlan::Whole;
+    }
+    let Some(mark) = kept.mark.clone() else {
+        return FactsPlan::Whole;
+    };
+    FactsPlan::Since {
+        kept_until: kept.until,
+        since_seq: kept
+            .control
+            .keys()
+            .next_back()
+            .map_or(i64::MIN, |s| s - overlap),
+        since_id: kept
+            .commands
+            .keys()
+            .next_back()
+            .map_or(i64::MIN, |id| id - overlap),
+        mark,
+    }
+}
+
+fn store_whole(key: (u64, String), whole: Kept, force_replace: bool) {
+    let mut all = lock_kept();
+    let keep_existing = !force_replace
+        && all.get(&key).is_some_and(|cur| {
+            cur.until > whole.until && whole.until.saturating_sub(cur.full_until) < FULL_EVERY_MS
+        });
+    if !keep_existing {
+        all.insert(key, whole);
+    }
+}
+
+fn merge_since(
+    key: &(u64, String),
+    kept_until: i64,
+    mark: &Mark,
+    until_ms: i64,
+    read: &Value,
+) -> Option<Value> {
+    let mut all = lock_kept();
+    let kept = all.get_mut(key)?;
+    if kept.until != kept_until || kept.mark.as_ref() != Some(mark) {
+        return None;
+    }
+    kept.merge(read);
+    kept.mark = Mark::of(read);
+    kept.until = until_ms;
+    Some(kept.answer())
+}
+
 impl PostgresStore {
     pg_methods! {
         /// Database clock (`spawn_now_ms()`) in epoch milliseconds.
@@ -186,42 +261,24 @@ impl PostgresStore {
         overlap: i64,
     ) -> Result<Value, StoreError> {
         let key = self.facts_key()?;
-        let mut all = KEPT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut kept = all.remove(&key);
-        if kept.as_ref().is_some_and(|s| {
-            until_ms >= s.until && until_ms.saturating_sub(s.full_until) >= FULL_EVERY_MS
-        }) {
-            kept = None;
-        }
-        let mut facts = match kept {
-            Some(kept) if until_ms < kept.until => {
-                let facts = self.query_json(FACTS, &[&until_ms]);
-                all.insert(key, kept);
-                facts?
+        let mut facts = match plan_facts(&key, until_ms, overlap) {
+            FactsPlan::Historical => self.query_json(FACTS, &[&until_ms])?,
+            FactsPlan::Whole => {
+                let (read, whole) = self.facts_whole(until_ms)?;
+                store_whole(key, whole, false);
+                read
             }
-            Some(mut kept) => 'since: {
-                let Some(mark) = kept.mark.clone() else {
-                    let (read, whole) = self.facts_whole(until_ms)?;
-                    all.insert(key, whole);
-                    break 'since read;
-                };
-                let since_seq = kept
-                    .control
-                    .keys()
-                    .next_back()
-                    .map_or(i64::MIN, |s| s - overlap);
-                let since_id = kept
-                    .commands
-                    .keys()
-                    .next_back()
-                    .map_or(i64::MIN, |id| id - overlap);
+            FactsPlan::Since {
+                kept_until,
+                since_seq,
+                since_id,
+                mark,
+            } => {
                 let read = self.query_json(
                     FACTS_SINCE,
                     &[
                         &until_ms,
-                        &kept.until,
+                        &kept_until,
                         &since_seq,
                         &since_id,
                         &mark.id,
@@ -232,23 +289,15 @@ impl PostgresStore {
                 )?;
                 if read["still"] != true {
                     let (read, whole) = self.facts_whole(until_ms)?;
-                    all.insert(key, whole);
-                    break 'since read;
+                    store_whole(key, whole, true);
+                    read
+                } else if let Some(merged) = merge_since(&key, kept_until, &mark, until_ms, &read) {
+                    merged
+                } else {
+                    self.query_json(FACTS, &[&until_ms])?
                 }
-                kept.merge(&read);
-                kept.mark = Mark::of(&read);
-                kept.until = until_ms;
-                let facts = kept.answer();
-                all.insert(key, kept);
-                facts
-            }
-            None => {
-                let (read, whole) = self.facts_whole(until_ms)?;
-                all.insert(key, whole);
-                read
             }
         };
-        drop(all);
         if let Some(object) = facts.as_object_mut() {
             object.remove("mark");
             object.remove("still");

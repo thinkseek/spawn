@@ -96,6 +96,92 @@ fn experience_views_window_interventions_and_reader_rbac() {
 }
 
 #[test]
+fn spawn_interventions_excludes_auto_recovery_resumes_and_indexes_human_intents() {
+    let (store, schema) = store("interventions_resumed_by");
+    let mut db = admin(&schema);
+
+    let m = store
+        .mission_add("AutoResume", &json!(["/tmp/ar.git"]), "human")
+        .unwrap();
+    ctrl(
+        &mut db,
+        &json!({"type": "mission.resumed", "id": m, "by": "auto-recovery"}),
+    );
+    ctrl(&mut db, &json!({"type": "mission.resumed", "id": m}));
+    ctrl(
+        &mut db,
+        &json!({"type": "mission.resumed", "id": m, "by": "human"}),
+    );
+    ctrl(
+        &mut db,
+        &json!({"type": "mission.resumed", "id": m, "by": "owner"}),
+    );
+    ctrl(
+        &mut db,
+        &json!({"type": "mission.paused", "id": m, "reason": "hold"}),
+    );
+    ctrl(&mut db, &json!({"type": "mission.unpaused", "id": m}));
+
+    let resumes: i64 = db
+        .query_one(
+            "select count(*) from spawn_interventions where mission_id = $1 and kind = 'resume'",
+            &[&m],
+        )
+        .unwrap()
+        .get(0);
+    let pauses: i64 = db
+        .query_one(
+            "select count(*) from spawn_interventions where mission_id = $1 and kind = 'pause'",
+            &[&m],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        resumes, 3,
+        "only human/owner mission.resumed and mission.unpaused count as resumes (auto-recovery and null by excluded)"
+    );
+    assert_eq!(pauses, 1);
+
+    let idx_def: String = db
+        .query_one(
+            "select indexdef from pg_indexes where schemaname = current_schema() and indexname = 'spawn_commands_human_intent'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        idx_def.contains("human") && idx_def.contains("spawn"),
+        "expected partial predicate on spawn_commands_human_intent: {idx_def}"
+    );
+    db.execute(
+        "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms, finished_at_ms) \
+         select 'spawn-dispatch', 'bulk-' || n, 'agent_w', 'session_w', '{\"type\":\"input\",\"text\":\"x\"}'::jsonb, 'finished', true, n, n + 1 \
+           from generate_series(1, 2000) n",
+        &[],
+    )
+    .unwrap();
+    db.execute(
+        "insert into spawn_commands (principal, idempotency_key, agent_id, session_id, action, state, succeeded, created_at_ms, finished_at_ms) \
+         values ('human', 'h-1', 'agent_w', 'session_w', '{\"type\":\"input\",\"text\":\"hi\"}'::jsonb, 'finished', true, 2001, 2002)",
+        &[],
+    )
+    .unwrap();
+    db.batch_execute("analyze spawn_commands").unwrap();
+    let plan: Value = db
+        .query_one(
+            "explain (format json) select * from spawn_human_intents",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let plan_text = plan.to_string();
+    assert!(
+        plan_text.contains("spawn_commands_human_intent"),
+        "expected spawn_human_intents to use spawn_commands_human_intent index, got: {plan_text}"
+    );
+}
+
+#[test]
 fn control_record_stream_and_episode_parity_report_cover_full_lifecycle() {
     let (store, _schema) = store("control_records_parity");
     store

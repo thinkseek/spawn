@@ -52,6 +52,7 @@ pub(crate) const DEFAULT_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_POOL_WAIT_MS: u64 = 600_000;
 
 const IDLE_TIMEOUT: Duration = Duration::from_mins(1);
+const IDLE_VERIFY_AFTER: Duration = Duration::from_secs(30);
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_LOOK: Duration = Duration::from_millis(250);
 
@@ -182,8 +183,13 @@ impl std::fmt::Display for PoolError {
     }
 }
 
+struct IdleConn {
+    store: PostgresStore,
+    returned_at: Instant,
+}
+
 struct PoolState {
-    idle: Vec<PostgresStore>,
+    idle: Vec<IdleConn>,
     in_use: usize,
 }
 
@@ -204,6 +210,7 @@ pub(crate) struct PoolSlot {
     pool: Arc<RoleConnPool>,
     conn: Option<PostgresStore>,
     reused: bool,
+    idle_for: Option<Duration>,
     broken: AtomicBool,
 }
 
@@ -211,9 +218,10 @@ impl PoolSlot {
     pub(crate) fn ensure_connected(&mut self) -> Result<&PostgresStore, PoolError> {
         if self.conn.is_none() {
             let popped = self.pool.lock_state().idle.pop();
-            if let Some(store) = popped {
+            if let Some(idle) = popped {
                 self.reused = true;
-                self.conn = Some(store);
+                self.idle_for = Some(idle.returned_at.elapsed());
+                self.conn = Some(idle.store);
             } else {
                 let store = PostgresStore::connect_with_options(
                     &self.pool.url,
@@ -223,6 +231,7 @@ impl PoolSlot {
                 #[cfg(test)]
                 self.pool.record_open_conn();
                 self.reused = false;
+                self.idle_for = None;
                 self.conn = Some(store);
             }
         }
@@ -262,7 +271,7 @@ impl Drop for PoolSlot {
         let conn = self.conn.take();
         let evict = self.broken.load(Ordering::Acquire)
             || std::thread::panicking()
-            || conn.as_ref().is_some_and(|s| s.backend_pid().is_err());
+            || conn.as_ref().is_some_and(PostgresStore::is_closed);
         let reusable = if evict {
             if let Some(store) = conn {
                 drop(store);
@@ -277,7 +286,10 @@ impl Drop for PoolSlot {
             let mut guard = self.pool.lock_state();
             if let Some(store) = reusable {
                 if guard.idle.len() + guard.in_use <= self.pool.max {
-                    guard.idle.push(store);
+                    guard.idle.push(IdleConn {
+                        store,
+                        returned_at: Instant::now(),
+                    });
                     self.pool.release_slot(&mut guard);
                     None
                 } else {
@@ -309,6 +321,10 @@ impl CheckedOutConn {
 
     pub(crate) fn was_reused(&self) -> bool {
         self.slot.reused
+    }
+
+    fn idle_for(&self) -> Option<Duration> {
+        self.slot.idle_for
     }
 
     #[cfg(test)]
@@ -424,6 +440,7 @@ impl RoleConnPool {
             pool: Arc::clone(self),
             conn: None,
             reused: false,
+            idle_for: None,
             broken: AtomicBool::new(false),
         })
     }
@@ -437,15 +454,43 @@ impl RoleConnPool {
     }
 
     pub(crate) fn checkout_verified(self: &Arc<Self>) -> Result<CheckedOutConn, PoolError> {
+        self.checkout_verified_inner(false)
+    }
+
+    fn checkout_probed(self: &Arc<Self>) -> Result<CheckedOutConn, PoolError> {
+        self.checkout_verified_inner(true)
+    }
+
+    fn checkout_verified_inner(
+        self: &Arc<Self>,
+        force_probe: bool,
+    ) -> Result<CheckedOutConn, PoolError> {
         for _ in 0..=self.max {
             let conn = self.checkout()?;
-            if !conn.was_reused() || conn.backend_pid().is_ok() {
+            if !conn.was_reused() {
+                return Ok(conn);
+            }
+            let needs_probe = force_probe
+                || conn
+                    .idle_for()
+                    .is_some_and(|idle| idle >= IDLE_VERIFY_AFTER);
+            if !conn.is_closed() && (!needs_probe || conn.backend_pid().is_ok()) {
                 return Ok(conn);
             }
             conn.mark_broken();
             drop(conn);
         }
         self.checkout()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_idle_for_test(&self, age: Duration) {
+        let mut guard = self.lock_state();
+        for idle in &mut guard.idle {
+            if let Some(earlier) = idle.returned_at.checked_sub(age) {
+                idle.returned_at = earlier;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -474,7 +519,9 @@ pub(crate) fn with_read<T>(
     pool: &Arc<RoleConnPool>,
     mut op: impl FnMut(&PostgresStore) -> Result<T, StoreError>,
 ) -> Result<T, (u16, String)> {
-    let conn = pool.checkout().map_err(PoolError::status_and_message)?;
+    let conn = pool
+        .checkout_verified()
+        .map_err(PoolError::status_and_message)?;
     match op(&conn) {
         Ok(value) => Ok(value),
         Err(first_err) => {
@@ -485,7 +532,7 @@ pub(crate) fn with_read<T>(
                 return Err((500, first_err.to_string()));
             }
             let fresh = pool
-                .checkout_verified()
+                .checkout_probed()
                 .map_err(PoolError::status_and_message)?;
             op(&fresh).map_err(|err| {
                 fresh.mark_broken();

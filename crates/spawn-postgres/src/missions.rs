@@ -2356,6 +2356,12 @@ pub struct ResidentToKeep {
 }
 
 impl PostgresStore {
+    /// Whether the underlying PostgreSQL connection has already closed (zero I/O).
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.lock().is_closed()
+    }
+
     /// Read the typed `session_control` stream (`control.recorded` rows
     pub fn control_record_stream(&self, strict: bool) -> Result<ControlRecordStream, StoreError> {
         self.control_record_stream_after(strict, None)

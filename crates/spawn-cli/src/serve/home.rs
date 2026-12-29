@@ -255,7 +255,11 @@ fn read_core(label_ctx: &super::labels::Context) -> Result<CoreReads, String> {
     let (now_ms, restarts_24h) = store.home_liveness_24h().map_err(super::err)?;
     let home_facts = store.home_mission_facts().map_err(super::err);
     let triage = store.attention_triage().map_err(super::err);
-    drop(store);
+    let nodes = super::merged_nodes(&store);
+    let alerts = crate::alerts::active_window(&store, None).map(|mut rows| {
+        super::retain_active_alerts(&mut rows);
+        rows
+    });
     Ok(CoreReads {
         agents,
         remote_agents,
@@ -264,8 +268,8 @@ fn read_core(label_ctx: &super::labels::Context) -> Result<CoreReads, String> {
         now_ms,
         home_facts,
         triage,
-        nodes: super::nodes().map(|mut answer| answer["nodes"].take()),
-        alerts: super::alerts("active=1"),
+        nodes,
+        alerts,
     })
 }
 

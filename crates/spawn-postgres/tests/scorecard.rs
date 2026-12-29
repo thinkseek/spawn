@@ -324,3 +324,81 @@ fn scorecard_incremental_query_scales_with_new_rows_not_log_size() {
         buffers[0]
     );
 }
+
+#[test]
+fn scorecard_kept_mutex_not_held_across_sql_and_survives_transient_error() {
+    let (store_a, schema_a) = store("scorecard_kept_lock_a");
+    let (store_b, schema_b) = store("scorecard_kept_lock_b");
+    let pid_a = store_a.backend_pid().unwrap();
+
+    // Hold ACCESS EXCLUSIVE on schema_a.spawn_events so store_a.scorecard_facts() blocks inside PG SQL.
+    let mut blocker = admin(&schema_a);
+    let mut tx = blocker.transaction().unwrap();
+    tx.batch_execute("lock table spawn_events in access exclusive mode")
+        .unwrap();
+
+    let handle = std::thread::spawn(move || store_a.scorecard_facts(10_000));
+
+    let mut observer = admin(&schema_a);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut is_waiting = false;
+    while std::time::Instant::now() < deadline {
+        let waiting: bool = observer
+            .query_one(
+                "select exists (select 1 from pg_stat_activity where pid = $1 and wait_event_type = 'Lock')",
+                &[&pid_a],
+            )
+            .unwrap()
+            .get(0);
+        if waiting {
+            is_waiting = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(
+        is_waiting,
+        "store_a.scorecard_facts never blocked on PG lock"
+    );
+
+    // While store_a is blocked inside PG SQL, store_b must NOT stall on the global KEPT mutex.
+    let mut client_b = admin(&schema_b);
+    record(&mut client_b, 100, &json!({"type": "task.landed", "id": 1}));
+    record(&mut client_b, 200, &json!({"type": "task.landed", "id": 2}));
+    let init = store_b.scorecard_facts_with_overlap(1_000, 0).unwrap();
+    assert_eq!(by_type(&init, "task.landed").len(), 2);
+
+    tx.rollback().unwrap();
+    handle.join().unwrap().unwrap();
+
+    // Transient SQL error inside FACTS_SINCE on a second store sharing the same cache key must NOT wipe KEPT.
+    client_b
+        .execute(
+            "delete from spawn_events where session_id = 'session_control' and session_seq = 1",
+            &[],
+        )
+        .unwrap();
+    let store_b2 = PostgresStore::connect_with_options(
+        &schema_url(&schema_b),
+        &ConnectOptions {
+            passfile: None,
+            statement_timeout: Some(std::time::Duration::from_millis(50)),
+        },
+    )
+    .unwrap();
+    {
+        let mut tx_b = client_b.transaction().unwrap();
+        tx_b.batch_execute("lock table spawn_events in access exclusive mode")
+            .unwrap();
+        assert!(store_b2.scorecard_facts_with_overlap(2_000, 0).is_err());
+        tx_b.rollback().unwrap();
+    }
+
+    // Because KEPT was preserved across the transient FACTS_SINCE error, incremental read retains id=1 alongside id=2.
+    let after = store_b.scorecard_facts_with_overlap(2_000, 0).unwrap();
+    let landed = by_type(&after, "task.landed");
+    assert!(
+        landed.iter().any(|r| r["id"] == 1) && landed.iter().any(|r| r["id"] == 2),
+        "KEPT was wiped on transient SQL error: {landed:?}"
+    );
+}
