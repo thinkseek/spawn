@@ -377,14 +377,14 @@ export function SystemStatusHero(p: {
       data-testid="ops-handling-toggle"
       aria-expanded={opsOpen}
       onClick={() => setOpsOpen((v) => !v)}
-      className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline", FOCUS_RING)}
+      className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2.5", FOCUS_RING)}
     >
       {label}
     </button>
   );
 
   if (compact && !hasDiagIssue && status.reasons.length === 0) {
-    const statBtn = cx("tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
+    const statBtn = cx("tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2", FOCUS_RING);
     return (
       <section
         aria-label={t("系统状态总览", "System status overview")}
@@ -1372,17 +1372,17 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
   const foldedLine = (agents: typeof idle, label: string, tone: string, title?: string) =>
     agents.length > 0 && (
       <p
-        className={cx("text-caption", tone, (rows.length > 0 || tone === "text-warning") && "border-t border-surface-border pt-2")}
+        className={cx("flex flex-wrap items-center gap-x-1 text-caption", tone, (rows.length > 0 || tone === "text-warning") && "border-t border-surface-border pt-2")}
         title={title}
       >
         {label}
         {agents.map((a, i) => (
-          <span key={a.session_id}>
+          <span key={a.session_id} className="inline-flex items-center">
             {i > 0 && t("、", ", ")}
             <button
               type="button"
               onClick={() => onOpenAgent(a.session_id)}
-              className={cx("rounded-chip hover:text-foreground hover:underline", FOCUS_RING)}
+              className={cx("inline-flex items-center rounded-chip hover:text-foreground hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}
             >
               {homeAgentName(a, locale)}
             </button>

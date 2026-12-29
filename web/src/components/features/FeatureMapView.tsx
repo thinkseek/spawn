@@ -570,39 +570,42 @@ export function FeatureMapView({
           </h1>
         }
         leading={
-          <div
-            data-allow-x-scroll="true"
-            className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none]"
-            role="group"
-            aria-label={t("能力地图视图模式", "Feature map view mode")}
-          >
-            {(
-              [
-                ["mindmap", Network, t("导图", "Mind map")],
-                ["spine", GitBranch, t("依赖", "Dependencies")],
-                ["columns", LayoutGrid, t("状态", "States")],
-              ] as const
-            ).map(([mode, Icon, label]) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => showMap(mode)}
-                aria-pressed={!coverage && viewMode === mode}
-                className={cx(chip(!coverage && viewMode === mode), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
-              >
-                <Icon size={12} className="shrink-0" />
-                {label}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={onOpenCoverage}
-              aria-pressed={coverage}
-              className={cx(chip(coverage), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
+          <div className="relative flex min-w-0 items-center">
+            <div
+              data-allow-x-scroll="true"
+              className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto pr-4 [scrollbar-width:none] sm:pr-0"
+              role="group"
+              aria-label={t("能力地图视图模式", "Feature map view mode")}
             >
-              <FileSearch size={12} className="shrink-0" />
-              {t("覆盖", "Coverage")}
-            </button>
+              {(
+                [
+                  ["mindmap", Network, t("导图", "Mind map")],
+                  ["spine", GitBranch, t("依赖", "Dependencies")],
+                  ["columns", LayoutGrid, t("状态", "States")],
+                ] as const
+              ).map(([mode, Icon, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => showMap(mode)}
+                  aria-pressed={!coverage && viewMode === mode}
+                  className={cx(chip(!coverage && viewMode === mode), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
+                >
+                  <Icon size={12} className="shrink-0" />
+                  {label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={onOpenCoverage}
+                aria-pressed={coverage}
+                className={cx(chip(coverage), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
+              >
+                <FileSearch size={12} className="shrink-0" />
+                {t("覆盖", "Coverage")}
+              </button>
+            </div>
+            <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-page-canvas to-transparent sm:hidden" />
           </div>
         }
       >

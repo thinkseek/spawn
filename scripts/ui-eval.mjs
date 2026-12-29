@@ -355,9 +355,11 @@ function domProbeFn(isMobile) {
     const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent.trim()).join(" ").trim(), r = el.getBoundingClientRect();
     if (own.length >= 16 && el.clientWidth > 0 && el.clientWidth < 48 && r.height > el.clientWidth * 2.5) narrowFlex.push(`${own.slice(0, 18)}(${el.clientWidth}x${Math.round(r.height)})`);
   }
-  const interEls = [...document.querySelectorAll("a, button, input, select, [role=button]")].filter((el) => vis(el) && !el.closest(".sr-only, [aria-hidden='true']")).map((el) => ({ el, r: clippedRect(el) })).filter((x) => x.r && x.r.right - x.r.left > 4 && x.r.bottom - x.r.top > 4).slice(0, 180);
+  const interEls = [...document.querySelectorAll("a, button, input, select, [role=button]")].filter((el) => vis(el) && !el.closest(".sr-only, [aria-hidden='true']")).map((el) => ({ el, r: clippedRect(el) })).filter((x) => x.r && x.r.right - x.r.left > 4 && x.r.bottom - x.r.top > 4).sort((a, b) => a.r.top - b.r.top);
   for (let i = 0; i < interEls.length && interOverlap.length < 5; i += 1) for (let j = i + 1; j < interEls.length && interOverlap.length < 5; j += 1) {
-    const a = interEls[i], b = interEls[j], ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left), iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+    const a = interEls[i], b = interEls[j];
+    if (b.r.top >= a.r.bottom - 6) break;
+    const ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left), iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
     if (!a.el.contains(b.el) && !b.el.contains(a.el) && ix > 6 && iy > 6) interOverlap.push(`${(a.el.innerText || a.el.getAttribute("aria-label") || a.el.tagName).trim().slice(0, 12)}<>${(b.el.innerText || b.el.getAttribute("aria-label") || b.el.tagName).trim().slice(0, 12)}(${Math.round(ix)}x${Math.round(iy)})`);
   }
   for (const el of document.querySelectorAll("code, pre, .mono")) {

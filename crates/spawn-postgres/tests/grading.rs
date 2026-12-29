@@ -542,6 +542,18 @@ fn grading_frictions_remote_agent_job_seconds_for_refused_review() {
         hit.incident.wasted_secs, 1765,
         "wasted seconds must come from finished_at_ms - leased_at_ms"
     );
+    let sf = store.scorecard_facts(i64::MAX).unwrap();
+    let rev_fact = sf["control"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "task.reviewed" && r["id"] == task)
+        .expect("scorecard_facts projects task.reviewed");
+    assert_eq!(
+        rev_fact["review_job_ms"].as_i64(),
+        Some(1_765_000),
+        "scorecard_facts review_job_ms must match grading_frictions remote agent duration"
+    );
     assert_no_agent_waste_amplification(&store, &mut client, task);
 }
 

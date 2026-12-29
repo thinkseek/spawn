@@ -48,6 +48,25 @@ macro_rules! facts_sql {
                          'stage_ms', (select to_jsonb((s.m[1])::bigint) from regexp_matches(x.r ->> 'log', \
                                         '^[ \\t]*\\| stage gate [^ \\t\\n]+ ([0-9]{1,15})ms total[ \\t\\r]*$', 'gn') \
                                         with ordinality as s(m, i) order by s.i desc limit 1), \
+                         'review_job_ms', case when x.r ->> 'type' = 'task.reviewed' and coalesce(x.r ->> 'accepted', '') <> 'true' \
+                                        and (x.r -> 'quality' = 'false'::jsonb or ((x.r ->> 'quality') is null and x.r ->> 'by' = 'remote-report-refused')) \
+                                        and (x.r ->> 'id') ~ '^[0-9]{1,19}$' and (x.r ->> 'id')::numeric <= 922372036854775807 \
+                                        then (with p as ( \
+                                          select max(pe.recorded_at_ms) filter (where f.event_type = 'task.reviewed') as prev_review_ms, \
+                                                 max(pe.recorded_at_ms) filter (where f.event_type = 'task.delivered') as prev_deliver_ms, \
+                                                 (array_agg(case when f.event_type = 'task.delivered' then pe.kind -> 'detail' -> 'record' ->> 'remote_job' end \
+                                                            order by f.session_seq desc) filter (where f.event_type = 'task.delivered'))[1] as prev_deliver_job \
+                                            from mission_task_stage_facts f \
+                                            join spawn_events pe on pe.session_id = 'session_control' and pe.session_seq = f.session_seq and pe.recorded_at_ms <= e.recorded_at_ms \
+                                           where f.task_id = (x.r ->> 'id')::bigint and f.session_seq < e.session_seq and f.event_type in ('task.reviewed', 'task.delivered')) \
+                                          select greatest(0, j.finished_at_ms - coalesce(j.leased_at_ms, j.enqueued_at_ms)) \
+                                            from spawn_remote_jobs j left join p on true \
+                                           where j.task_id = (x.r ->> 'id')::bigint and j.kind = 'agent' and j.finished_at_ms is not null \
+                                             and j.finished_at_ms <= e.recorded_at_ms \
+                                             and (p.prev_review_ms is null or j.finished_at_ms > p.prev_review_ms) \
+                                             and (p.prev_deliver_ms is null or j.finished_at_ms > p.prev_deliver_ms \
+                                                  or (j.job_id = p.prev_deliver_job and (p.prev_review_ms is null or p.prev_deliver_ms > p.prev_review_ms))) \
+                                           order by j.finished_at_ms desc, j.job_id desc limit 1) end, \
                          'table', x.r -> 'table', 'state', x.r -> 'row' -> 'state', \
                          'created_at_ms', x.r -> 'row' -> 'created_at_ms', \
                          'updated_at_ms', x.r -> 'row' -> 'updated_at_ms', \

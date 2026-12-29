@@ -50,7 +50,7 @@ export function SystemFrictionPanel({ friction }: { friction: SystemFriction }) 
                       onClick={() => openMasterWithContext({ kind: "friction", bucket: total.bucket, remediation: text })}
                       title={t(`带着这个摩擦桶的上下文问主控：${label}`, `Ask Master about this friction bucket: ${label}`)}
                       aria-label={t("问主控", "Ask Master")}
-                      className={cx("grid size-6 pointer-coarse:size-9 shrink-0 place-items-center rounded-chip text-faint-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING)}
+                      className={cx("grid size-6 pointer-coarse:size-11 shrink-0 place-items-center rounded-chip text-faint-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING)}
                     ><MessageSquareText size={11} aria-hidden="true" /></button>
                     <ProgressBar pct={Math.max(Math.round((total.incidents / busiest) * 100), 6)} trackClass="h-1.5 w-12 shrink-0 bg-muted sm:w-20" fillClass="bg-warning" />
                   </div>
