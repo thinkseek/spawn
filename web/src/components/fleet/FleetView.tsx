@@ -237,9 +237,12 @@ export function FleetView(p: FleetViewProps) {
                 onShowAgents={onShowAgents}
               />
             );
+            const supSessionId =
+              data.supervisor.state.kind !== "not_started" ? data.supervisor.state.session_id : null;
+            const hasActiveAgentsCard = data.agents.items.some((a) => a.session_id !== supSessionId);
             const workGrid = (
-              <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
-                <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
+              <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
+                <div className={`flex min-w-0 flex-col [&>*]:flex-1 ${hasActiveAgentsCard ? "lg:col-span-5" : "lg:col-span-8"}`}>
                   <MissionCompletionCard
                     model={data.missions}
                     onShowMissions={onShowMissions}
@@ -248,14 +251,16 @@ export function FleetView(p: FleetViewProps) {
                     onOpenNewTask={readOnly ? undefined : onOpenNewTask}
                   />
                 </div>
-                <div className="flex min-w-0 flex-col gap-4 lg:col-span-5">
-                  <AgentsNowCard
-                    model={data.agents}
-                    excludeSessionId={
-                      data.supervisor.state.kind !== "not_started" ? data.supervisor.state.session_id : null
-                    }
-                    onOpenAgent={openAgent}
-                  />
+                {hasActiveAgentsCard && (
+                  <div className="flex min-w-0 flex-col [&>*]:flex-1 lg:col-span-4">
+                    <AgentsNowCard
+                      model={data.agents}
+                      excludeSessionId={supSessionId}
+                      onOpenAgent={openAgent}
+                    />
+                  </div>
+                )}
+                <div className={`flex min-w-0 flex-col [&>*]:flex-1 ${hasActiveAgentsCard ? "lg:col-span-3" : "lg:col-span-4"}`}>
                   <SupervisorCard
                     supervisor={data.supervisor}
                     onOpenAgent={openAgent}

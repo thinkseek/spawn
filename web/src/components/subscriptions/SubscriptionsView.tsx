@@ -275,7 +275,7 @@ function ChannelGrid(p: {
                     {channelStateLabel(ch.state, locale)}
                   </span>
                   {ch.counted_once && ch.shared_nodes.length > 1 && (
-                    <span className="rounded bg-info-tint px-1.5 py-0.5 text-micro text-info">
+                    <span className="rounded bg-ok-tint px-1.5 py-0.5 text-micro text-accent-ink">
                       {t("跨机去重", "counted once")}
                     </span>
                   )}
@@ -418,8 +418,8 @@ export function SubscriptionsView() {
                           t("其他 / 按量与备用", "Other / standby & PAYG"),
                           `${other.length}`,
                           t(
-                            `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 活跃非百分比 ${qs.other_active_non_pct_count}`,
-                            `Standby wk ${formatQuotaPct(qs.other_standby_weekly_pct)} · active non-pct ${qs.other_active_non_pct_count}`,
+                            `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 非按量活跃 ${qs.other_active_non_pct_count}`,
+                            `Standby wk ${formatQuotaPct(qs.other_standby_weekly_pct)} · non-pct active ${qs.other_active_non_pct_count}`,
                           ),
                         ],
                       ] as const)

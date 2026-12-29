@@ -625,7 +625,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           </span>
           <a
             href="#/grading"
-            className={cx("inline-flex items-center gap-0.5 text-micro text-info hover:underline pointer-coarse:min-h-11", FOCUS_RING)}
+            className={cx("inline-flex items-center gap-0.5 text-micro text-accent-ink hover:underline pointer-coarse:min-h-11", FOCUS_RING)}
           >
             <span>{t("查看模型评估与路由", "Model evaluation & routing")}</span>
             <ArrowUpRight size={11} />
@@ -636,7 +636,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
             <span className={cx("tnum font-mono text-title-lg font-bold", tone.text)}>{pct(trustValue)}</span>
           ) : (
             <span className="tnum rounded-chip bg-surface px-2 py-0.5 text-caption text-muted-foreground shadow-hairline">
-              {t(`样本积累中 · ${trust.n}/${minN}`, `Sampling · ${trust.n}/${minN}`)}
+              {t(`长窗验收样本 ${trust.n}/${minN}`, `Settled samples ${trust.n}/${minN}`)}
             </span>
           )}
           {mark && (
@@ -681,8 +681,8 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
       ) : trust.n === 0 ? (
         <p className="mt-2 text-micro text-muted-foreground">
           {t(
-            `暂无已结算交付样本（需至少 ${minN} 笔后展开交付成活、首通率与自治率分项）。`,
-            `No settled delivery samples yet (pillar breakdown expands once at least ${minN} settle).`,
+            `全舰队落地记录已统计于下方指标；需满 ${minN} 笔长窗验收集齐后展开综合分项。`,
+            `Fleet landings are tracked below; pillar breakdown expands once ${minN} settled samples accrue.`,
           )}
         </p>
       ) : (
