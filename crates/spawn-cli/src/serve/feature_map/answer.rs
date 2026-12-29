@@ -20,9 +20,9 @@ use crate::serve::{
 
 use super::ControlPlaneFallback;
 use super::chain_proof::{
-    LivePromotionPolicy, SingleTruthContext, VerifyClock, VerifyEnv, attach_single_truth,
-    merge_single_truth_into_graph, mission_release_evidence, short_commit, trust_policy_digest,
-    verify_mission_tasks_crypto,
+    AttestationCache, LivePromotionPolicy, SingleTruthContext, VerifyClock, VerifyEnv,
+    attach_single_truth, merge_single_truth_into_graph, mission_release_evidence, short_commit,
+    trust_policy_digest, verify_mission_tasks_crypto,
 };
 use super::graph::graph_summary;
 use super::model::{Native, Spec};
@@ -154,6 +154,7 @@ pub(crate) fn read_map(
         .feature_runtime_probes_get(&all_mission_ids)
         .map_err(err)?;
     let prefetched_source_reds = store.feature_source_reds(&sources).map_err(err)?;
+    let attestation_cache = AttestationCache::default();
     let verify_env = VerifyEnv {
         cas_dir: cas_dir.as_deref(),
         trust: trust.as_ref(),
@@ -163,6 +164,7 @@ pub(crate) fn read_map(
         prefetched_probes: prefetched_probes.as_array().map(Vec::as_slice),
         prefetched_source_reds: Some(&prefetched_source_reds),
         current_input_digests: None,
+        attestation_cache: Some(&attestation_cache),
     };
     let mut digest_cache: BTreeMap<String, Option<BTreeMap<String, Sha256>>> = BTreeMap::new();
     let single_truth: BTreeMap<i64, SingleTruthContext> = missions

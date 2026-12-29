@@ -17,7 +17,8 @@ use spawn_postgres::PostgresStore;
 
 use crate::Flags;
 use crate::config::{
-    CREDENTIAL_EXIT_CODE, database_url_secret, env_or, env_value, open_store, workspace_root,
+    CREDENTIAL_EXIT_CODE, curl_config_quoted, curl_proto_for, database_url_secret, env_or,
+    env_value, open_store, workspace_root,
 };
 
 mod recoverable;
@@ -1544,8 +1545,9 @@ fn curl_config(
     body_file: &Path,
     headers_file: &Path,
     now: u64,
-) -> String {
+) -> Result<String, String> {
     let r2 = &settings.r2;
+    curl_proto_for(&r2.endpoint)?;
     let endpoint = r2.endpoint.trim_end_matches('/');
     let (scheme, rest) = endpoint.split_once("://").unwrap_or(("https", endpoint));
     let (host, base) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
@@ -1573,11 +1575,11 @@ fn curl_config(
     );
     let mut cfg = format!(
         "silent\nshow-error\nnoproxy = \"127.0.0.1,localhost,::1\"\nmax-time = \"600\"\n\
-connect-timeout = \"20\"\nurl = \"{}\"\noutput = \"{}\"\ndump-header = \"{}\"\n\
+connect-timeout = \"20\"\nurl = {}\noutput = {}\ndump-header = {}\n\
 write-out = \"%{{http_code}}\"\n{}",
-        escape_config(&url),
-        body_file.display(),
-        headers_file.display(),
+        curl_config_quoted("R2 url", &url)?,
+        curl_config_quoted("R2 output", &body_file.display().to_string())?,
+        curl_config_quoted("R2 dump-header", &headers_file.display().to_string())?,
         if req.method == "HEAD" { "head\n" } else { "" },
     );
     let signed = signed.iter().map(|(k, v)| (k.as_str(), v.as_str()));
@@ -1586,10 +1588,14 @@ write-out = \"%{{http_code}}\"\n{}",
         .chain(req.headers.iter().copied())
         .chain(signed)
     {
-        let _ = writeln!(cfg, "header = \"{name}: {}\"", escape_config(value));
+        let _ = writeln!(
+            cfg,
+            "header = {}",
+            curl_config_quoted("R2 header", &format!("{name}: {value}"))?
+        );
     }
     cfg.push_str(req.options);
-    cfg
+    Ok(cfg)
 }
 
 fn bucket_request(settings: &Settings, req: &Req<'_>) -> Result<Response, String> {
@@ -1610,9 +1616,20 @@ fn run_curl(
     headers_file: &Path,
 ) -> Result<u16, String> {
     let now = u64::try_from(spawn_unix_seconds()).unwrap_or(0);
-    let config = curl_config(settings, req, body_file, headers_file, now);
+    let proto = curl_proto_for(&settings.r2.endpoint)?;
+    let config = curl_config(settings, req, body_file, headers_file, now)?;
     let mut child = Command::new("curl")
-        .args(["--config", "-"])
+        .args([
+            "-q",
+            "--proto",
+            proto,
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--config",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1638,10 +1655,6 @@ fn run_curl(
         .last()
         .and_then(|l| l.trim().parse::<u16>().ok())
         .ok_or_else(|| format!("curl: no status in its output ({})", stdout.trim()))
-}
-
-fn escape_config(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn header_value(headers: &str, name: &str) -> Option<String> {
@@ -1834,7 +1847,7 @@ fn put_object_with(
         settings,
         &Req {
             headers: &headers,
-            options: &format!("{}{extra}", upload_option(file)),
+            options: &format!("{}{extra}", upload_option(file)?),
             ..Req::new("PUT", key)
         },
     )?;
@@ -1867,7 +1880,7 @@ fn put_new_object(
         settings,
         &Req {
             headers: &put_new_headers(settings, sha256),
-            options: &upload_option(file),
+            options: &upload_option(file)?,
             ..Req::new("PUT", key)
         },
     )?;
@@ -1893,11 +1906,11 @@ fn put_new_headers<'a>(settings: &'a Settings, sha256: &'a str) -> Vec<(&'a str,
     headers
 }
 
-fn upload_option(file: &Path) -> String {
-    format!(
-        "upload-file = \"{}\"\n",
-        escape_config(&file.display().to_string())
-    )
+fn upload_option(file: &Path) -> Result<String, String> {
+    Ok(format!(
+        "upload-file = {}\n",
+        curl_config_quoted("R2 upload-file", &file.display().to_string())?
+    ))
 }
 
 fn head_object(settings: &Settings, key: &str) -> Result<Option<store::Head>, String> {
@@ -4461,6 +4474,7 @@ mod tests {
                 Path::new("/h"),
                 1_369_353_600,
             )
+            .unwrap()
         };
         let query = listing_query(Some("store/m/"), Some("1/x y+t="));
         let list = cfg(&Req {
@@ -4468,7 +4482,7 @@ mod tests {
             ..Req::new("GET", "")
         });
         let put_headers = put_new_headers(&settings, "ab12");
-        let opts = upload_option(Path::new("/m/s.gpg"));
+        let opts = upload_option(Path::new("/m/s.gpg")).unwrap();
         let put = cfg(&Req {
             headers: &put_headers,
             options: &opts,
@@ -4506,6 +4520,34 @@ mod tests {
             put.contains("header = \"If-None-Match: *\"\n")
                 && put.contains("x-amz-meta-spawn-seal: k2")
         );
+    }
+
+    #[test]
+    fn r2_curl_config_rejects_injection_and_unsafe_endpoints() {
+        use super::{Req, curl_config, upload_option};
+        let mut settings = made_up_r2_settings(None);
+        let config = |s: &Settings, body: &Path, headers: &Path| {
+            curl_config(s, &Req::new("GET", "k"), body, headers, 1)
+        };
+        for endpoint in [
+            "https://r2.example\nurl = \"http://evil\"",
+            "http://169.254.169.254",
+            "file:///etc/passwd",
+        ] {
+            settings.r2.endpoint = endpoint.into();
+            assert!(
+                config(&settings, Path::new("/b"), Path::new("/h")).is_err(),
+                "{endpoint:?}"
+            );
+        }
+        settings.r2.endpoint = "http://127.0.0.1:9000".into();
+        assert!(config(&settings, Path::new("/b"), Path::new("/h")).is_ok());
+        settings.r2.endpoint = "https://r2.example".into();
+        for bad in ["/tmp/a\nb", "/tmp/a\rb", "/tmp/a\0b"] {
+            assert!(config(&settings, Path::new(bad), Path::new("/h")).is_err());
+            assert!(config(&settings, Path::new("/b"), Path::new(bad)).is_err());
+            assert!(upload_option(Path::new(bad)).is_err());
+        }
     }
 }
 

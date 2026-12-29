@@ -320,3 +320,111 @@ fn upgrade_framed_logout_with_declared_body_length_is_refused_without_reading_it
     drop(client);
     worker.join().expect("handler");
 }
+
+#[test]
+fn live_managed_terminals_for_fleet_caches_hits_invalidates_and_expires() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock bridge");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let server = std::thread::spawn(move || {
+        let term = spawn_core::tui::DiscoveredTerminal {
+            structured_driver: false,
+            driver_kind: None,
+            address: "n1/t1".into(),
+            machine: Some("n1".into()),
+            name: None,
+            origin: spawn_core::tui::TerminalOrigin::SpawnManaged {
+                owner_session: "session_guardian_n1".into(),
+                terminal_name: "spawn-guardian".into(),
+                workspace: None,
+            },
+            state: spawn_core::tui::TerminalLiveState::Live { pid: Some(42) },
+            cwd: "/tmp".into(),
+            title: "guardian".into(),
+            argv: vec!["claude".into()],
+            labels: std::collections::BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+            agent: Some("claude".into()),
+            agent_status: spawn_core::port::AgentStatus::from_herdr("idle"),
+            current_activity: None,
+            screen_preview: None,
+            session: None,
+            telemetry: None,
+            turn: 0,
+            keep: false,
+        };
+        let body = json!({"terminals": [term]}).to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+
+    let bridge =
+        super::attach::GatewayBridgeClient::from_config(crate::config::GatewayAdminBridgeConfig {
+            url: format!("http://{addr}"),
+            token: crate::config_file::SecretString::new("test-bridge-token-123456"),
+        })
+        .expect("bridge client");
+
+    let first = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge));
+    let second = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "second call must hit TTL cache"
+    );
+    assert!(first.iter().any(|t| t.address == "n1/t1"));
+    assert_eq!(first.len(), second.len());
+
+    super::LIVE_MANAGED_TERMINALS.invalidate_all();
+    let third = super::live_managed_terminals_for_fleet(super::Freshness::Shared, Some(&bridge));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "invalidate_all must force reload"
+    );
+    assert!(third.iter().any(|t| t.address == "n1/t1"));
+
+    let _fourth = super::live_managed_terminals_for_fleet(super::Freshness::Now, Some(&bridge));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "Freshness::Now must bypass cache"
+    );
+    server.join().expect("mock bridge");
+
+    let short = super::TtlCache::new(Duration::from_millis(15), 16, |v: &usize, _| *v);
+    let loads = AtomicUsize::new(0);
+    let a = short
+        .get_for_target(7, super::Freshness::Shared, || {
+            Ok(loads.fetch_add(1, Ordering::SeqCst) + 1)
+        })
+        .unwrap();
+    let b = short
+        .get_for_target(7, super::Freshness::Shared, || {
+            Ok(loads.fetch_add(1, Ordering::SeqCst) + 1)
+        })
+        .unwrap();
+    assert_eq!((*a, *b), (1, 1));
+    std::thread::sleep(Duration::from_millis(25));
+    let c = short
+        .get_for_target(7, super::Freshness::Shared, || {
+            Ok(loads.fetch_add(1, Ordering::SeqCst) + 1)
+        })
+        .unwrap();
+    assert_eq!(*c, 2, "entry must expire after TTL");
+}

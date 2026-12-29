@@ -3,9 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use spawn_core::time::now_ms;
 
 const TICK: Duration = Duration::from_millis(500);
 const STALL: Duration = Duration::from_millis(3_500);
@@ -58,14 +59,6 @@ static TRACKER: StallTracker = StallTracker(Mutex::new(None));
 
 pub(super) fn recent() -> Option<RecentStall> {
     TRACKER.recent(now_ms(), RECENT_MS)
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|since| i64::try_from(since.as_millis()).ok())
-        .unwrap_or(0)
 }
 
 pub(super) struct StallWatchdog {

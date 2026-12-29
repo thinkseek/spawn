@@ -72,6 +72,7 @@ fn signed_baseline_attestation_lifts_trusted_and_rejects_tampered() {
         prefetched_probes: None,
         prefetched_source_reds: None,
         current_input_digests: None,
+        attestation_cache: None,
     };
     let ctx = verify_mission_tasks_crypto(&store, &mission_v, None, Some(&anchor), &env);
     let specs = vec![
@@ -175,6 +176,7 @@ fn eval_two_leaves(
         prefetched_probes: None,
         prefetched_source_reds: None,
         current_input_digests: None,
+        attestation_cache: None,
     };
     let specs = vec![
         test_spec("leaf-a", "capability", None, None, &[], true),
@@ -677,4 +679,87 @@ fn content_addressed_mixed_stale_evidence() {
         mixed_out[1]["release_evidence"]["baseline"]["stale_reason"],
         "legacy baseline expired"
     );
+}
+
+#[test]
+fn attestation_cache_deduplicates_mission_lookups() {
+    use super::super::chain_proof::AttestationCache;
+
+    let schema = TestSchema::new("fm_attest_cache");
+    let store = schema.store();
+    let m1 = store
+        .mission_add("Cache M1", &json!(["/tmp/spawn-cache-repo"]), "human")
+        .unwrap();
+    let m2 = store
+        .mission_add("Cache M2", &json!(["/tmp/spawn-cache-repo"]), "human")
+        .unwrap();
+    let key = SigningKey::from_seed(&[77; 32]).unwrap();
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key(SIGNER, key.public_key().0);
+    trust.insert_gate_verifier_digest(SIGNER, Sha256::of(b"gate-verifier"));
+
+    let now = crate::serve::now_ms();
+    let head = "2222222222222222222222222222222222222222";
+    let stmt = BaselineAttestationStatement {
+        commit: CommitId::new(head).unwrap(),
+        registry_digest: Sha256::of(b"registry"),
+        verifier_digest: Sha256::of(b"gate-verifier"),
+        signer: Text::new(SIGNER).unwrap(),
+        issued_at_ms: Some(now),
+        results: vec![check_result("leaf-a", true)],
+    };
+    store_signed(&store, m1, &key, &stmt);
+
+    let cache = AttestationCache::default();
+    let env = VerifyEnv {
+        cas_dir: None,
+        trust: Some(&trust),
+        trust_digest: None,
+        config_error: None,
+        clock: VerifyClock::from_env(now),
+        prefetched_probes: None,
+        prefetched_source_reds: None,
+        current_input_digests: None,
+        attestation_cache: Some(&cache),
+    };
+    let anchor = json!({"event": 1, "ok": true, "head": head, "at_ms": now});
+    let mv1 = json!({"id": m1, "baseline": null, "tasks": []});
+    let mv2 = json!({"id": m2, "baseline": null, "tasks": []});
+
+    let ctx1 = verify_mission_tasks_crypto(
+        &store,
+        &mv1,
+        Some((vec![], &[], vec![m1, m2])),
+        Some(&anchor),
+        &env,
+    );
+    assert!(ctx1.baseline.is_some());
+
+    // Tamper with DB row after warming the per-request cache: sibling mission reuses cached rows
+    // instead of re-querying `feature_attestations_list(m1, head)`.
+    store
+        .feature_attestation_upsert_for_signer(m1, head, SIGNER, "{}", "bad-sig")
+        .unwrap();
+    let ctx2 = verify_mission_tasks_crypto(
+        &store,
+        &mv2,
+        Some((vec![], &[], vec![m1, m2])),
+        Some(&anchor),
+        &env,
+    );
+    assert!(
+        ctx2.baseline.is_some(),
+        "sibling mission must reuse cached attestation rows without N+1 re-query"
+    );
+
+    // Unattested commit short-circuits cleanly via cached attested commit set.
+    let unattested_anchor = json!({"event": 2, "ok": true, "head": "3".repeat(40), "at_ms": now});
+    let ctx3 = verify_mission_tasks_crypto(
+        &store,
+        &mv1,
+        Some((vec![], &[], vec![m1, m2])),
+        Some(&unattested_anchor),
+        &env,
+    );
+    assert!(ctx3.baseline.is_none() && ctx3.baseline_rejected.is_none());
 }

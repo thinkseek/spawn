@@ -360,6 +360,32 @@ fn ipc_principal_rejects_expired_viewer_tokens_and_unknown_roles() {
             expires_at_ms: i64::MAX
         })
     );
+    assert_eq!(
+        ipc_agent_principal(&req(vec![("x-spawn-role", "OWNER")])),
+        Ok(AuthPrincipal::LocalOwner)
+    );
+    assert_eq!(
+        ipc_agent_principal(&req(vec![("x-spawn-role", "Viewer")])),
+        Ok(AuthPrincipal::ReadOnlyViewer {
+            expires_at_ms: i64::MAX
+        })
+    );
+    assert_eq!(
+        ipc_agent_principal(&req(vec![
+            ("x-spawn-role", "owner"),
+            ("x-spawn-viewer", " FALSE ")
+        ])),
+        Ok(AuthPrincipal::LocalOwner)
+    );
+    assert_eq!(
+        ipc_agent_principal(&req(vec![
+            ("x-spawn-role", "owner"),
+            ("x-spawn-viewer", "True")
+        ])),
+        Ok(AuthPrincipal::ReadOnlyViewer {
+            expires_at_ms: i64::MAX
+        })
+    );
     let now = crate::serve::auth_token::current_epoch_secs().unwrap();
     let future = now + 3_600;
     let token = format!("Bearer sv1.{future}.sig");

@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -775,6 +775,10 @@ impl GatewayBridgeClient {
         })))
     }
 
+    pub(crate) fn addr(&self) -> std::net::SocketAddr {
+        self.0.addr
+    }
+
     pub(crate) fn split_remote_address(address: &str) -> Option<(&str, &str)> {
         let (node, local) = address.split_once('/')?;
         (is_safe_node_name(node) && is_safe_local_terminal(local)).then_some((node, local))
@@ -1099,10 +1103,7 @@ impl GatewayBridgeClient {
         } else {
             SessionDiscoveryStatus::RemoteTerminalUnscanned {}
         };
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_millis()).ok());
+        let now_ms = Some(super::now_ms());
         let summary = summarize_agent_observability(&SummaryInput {
             events: &full_events,
             is_live,
@@ -4925,7 +4926,7 @@ mod tests {
     fn ticket_authorization_matrix_viewer_403_observe_only_409_operator_200() {
         let master = "ticket-interactive-master-secret-0123456789";
         let now_s = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let (viewer, _) = crate::serve::auth_token::mint_viewer_token(master, now_s, 3600).unwrap();
 

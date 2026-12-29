@@ -48,6 +48,12 @@ impl Clock for SystemClock {
     }
 }
 
+/// Current wall clock as Unix milliseconds, saturating at `i64::MAX`.
+#[must_use]
+pub fn now_ms() -> i64 {
+    SystemClock.now().0
+}
+
 /// Clock that moves only when the caller advances it.
 #[derive(Debug, Default)]
 pub struct ManualClock(AtomicI64);

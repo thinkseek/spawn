@@ -1346,8 +1346,13 @@ pub(crate) fn s3_get_object(
         secret_access_key: target.secret_key,
     }
     .sign_headers("GET", &raw_path, &[], &[], EMPTY_SHA256, now);
+    let noproxy = if is_loopback_http(target.endpoint) {
+        "noproxy = \"*\"\n"
+    } else {
+        ""
+    };
     let mut cfg = Zeroizing::new(format!(
-        "silent\nshow-error\nfail\nconnect-timeout = {connect_timeout_s}\nmax-time = {max_time_s}\nurl = {}\nheader = {}\n",
+        "silent\nshow-error\nfail\nconnect-timeout = {connect_timeout_s}\nmax-time = {max_time_s}\n{noproxy}url = {}\nheader = {}\n",
         curl_config_quoted("S3 url", &url)?,
         curl_config_quoted("S3 Host header", &format!("Host: {}", target.host))?,
     ));

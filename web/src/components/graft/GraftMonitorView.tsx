@@ -13,11 +13,54 @@ import {
 const COLORS = ["#0ea5e9", "#10b981", "#f59e0b", "#8b5cf6"];
 const BADGE_CLS = {
   ok: "bg-ok-tint text-success ring-1 ring-success/25",
-  warn: "bg-wait-tint text-wait ring-1 ring-wait/25",
+  info: "bg-info-tint text-info ring-1 ring-info/25",
+  warn: "bg-wait-tint text-warning ring-1 ring-warning/25",
   bad: "bg-fail-tint text-destructive ring-1 ring-destructive/25",
 } as const;
 type BadgeTone = keyof typeof BADGE_CLS;
 const statusTone = (s: string): BadgeTone => (s === "degraded" || s === "open" ? "bad" : s === "attention" ? "warn" : "ok");
+const ENUM_ZH: Record<string, string> = {
+  ready: "已就绪",
+  active: "活跃",
+  running: "运行中",
+  live: "在线",
+  standby: "待命",
+  synced: "已同步",
+  syncing: "同步中",
+  pending_push: "待推送",
+  stale: "滞后",
+  degraded: "降级",
+  errored: "异常",
+  offline: "离线",
+  unreachable: "不可达",
+  unknown: "未知",
+  idle: "空闲",
+  stopped: "已停止",
+  open: "告警中",
+  cleared: "已恢复",
+  resolved: "已恢复",
+  equal: "一致",
+  primary: "主节点",
+  mirror: "镜像",
+  ahead: "领先",
+  local_ahead: "本地领先",
+  behind: "落后",
+  remote_ahead: "远端领先",
+  diverged: "分叉",
+};
+const enumText = (raw: string, zh: boolean): string => (zh ? (ENUM_ZH[raw] ?? raw) : raw);
+const peerBadgeTone = (state: string, failures: number): BadgeTone => {
+  if (state === "synced" || state === "ready" || state === "active") return failures > 0 ? "warn" : "ok";
+  if (state === "running" || state === "syncing") return "info";
+  if (state === "pending_push" && failures === 0) return "warn";
+  return "bad";
+};
+const guardianBadgeTone = (state: string): BadgeTone => {
+  if (state === "live" || state === "active" || state === "ready" || state === "standby") return "ok";
+  if (state === "running") return "info";
+  if (state === "degraded" || state === "failed" || state === "error") return "bad";
+  return "warn";
+};
 const Badge = ({ tone, children }: { tone: BadgeTone; children: string }) => (
   <span className={cx("inline-flex items-center rounded-chip px-1.5 py-px font-mono text-micro font-medium", BADGE_CLS[tone])}>
     {children}
@@ -98,7 +141,7 @@ function TrendChart({
           {warn !== undefined && warn < maxY && (
             <g>
               <line x1={P.l} y1={yOf(warn)} x2={W - P.r} y2={yOf(warn)} stroke="#f59e0b" strokeDasharray="4 3" strokeOpacity={0.85} />
-              <text x={W - P.r - 2} y={yOf(warn) - 3} textAnchor="end" className="fill-wait text-[9px] font-mono">
+              <text x={W - P.r - 2} y={yOf(warn) - 3} textAnchor="end" className="fill-warning text-[9px] font-mono">
                 warn {warn}{unit}
               </text>
             </g>
@@ -152,6 +195,9 @@ export function GraftMonitorView() {
     [hosts],
   );
   const syncedRepos = lp?.repos.filter((r) => r.peer_state === "synced" && r.relation === "equal").length ?? 0;
+  const readyRepos =
+    lp?.repos.filter((r) => (r.peer_state === "ready" || r.peer_state === "synced") && r.failures === 0).length ?? 0;
+  const primaryReconciling = Boolean(lp?.configured && lp.repos.length > 0 && syncedRepos < lp.repos.length);
 
   return (
     <PageShell
@@ -160,17 +206,32 @@ export function GraftMonitorView() {
       actions={
         <>
           {sum && (
-            <Badge tone={statusTone(sum.status)}>
-              {sum.status === "healthy" ? t("全链健康", "Healthy") : sum.status === "attention" ? t("需关注", "Attention") : t("告警降级", "Degraded")}
-            </Badge>
+            <>
+              <Badge tone={statusTone(sum.status)}>
+                {sum.status === "healthy"
+                  ? primaryReconciling
+                    ? t("采集正常", "Collector healthy")
+                    : t("全链健康", "Healthy")
+                  : sum.status === "attention"
+                    ? t("需关注", "Attention")
+                    : t("告警降级", "Degraded")}
+              </Badge>
+              {sum.status === "healthy" && primaryReconciling && (
+                <Badge tone="info">
+                  {t(`对账 ${syncedRepos}/${lp!.repos.length}`, `Reconcile ${syncedRepos}/${lp!.repos.length}`)}
+                </Badge>
+              )}
+            </>
           )}
-          <SegmentedControl
-            size="sm"
-            aria-label={t("时间窗口", "Window")}
-            value={win}
-            onChange={setWin}
-            options={GRAFT_MONITOR_WINDOWS.map((w) => ({ value: w, label: w }))}
-          />
+          <div className="inline-flex shrink-0 pointer-coarse:[&_[role=radio]]:min-w-11! pointer-coarse:[&_[role=radio]]:min-h-11! [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
+            <SegmentedControl
+              size="sm"
+              aria-label={t("时间窗口", "Window")}
+              value={win}
+              onChange={setWin}
+              options={GRAFT_MONITOR_WINDOWS.map((w) => ({ value: w, label: w, ariaLabel: w }))}
+            />
+          </div>
           <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-11", FOCUS_RING)}>
             <RefreshCw size={13} aria-hidden="true" />
             {t("刷新", "Refresh")}
@@ -189,9 +250,23 @@ export function GraftMonitorView() {
       {data && sum && (
         <>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 [&>*]:min-w-0">
-            <StatTile label={t("在线节点", "Nodes")} value={`${sum.hosts_healthy}/${sum.hosts_total}`} sub={sum.hosts_stale ? t(`${sum.hosts_stale} 滞后`, `${sum.hosts_stale} stale`) : t("5m Watchdog 正常", "5m watchdog live")} />
+            <StatTile label={t("采集节点", "Collector Nodes")} value={`${sum.hosts_healthy}/${sum.hosts_total}`} sub={sum.hosts_stale ? t(`${sum.hosts_stale} 滞后`, `${sum.hosts_stale} stale`) : t("5m 采集正常", "5m watchdog live")} />
             <StatTile label={t("总 VmRSS", "Total VmRSS")} value={sum.total_rss_mib.toFixed(1)} unit="MiB" sub={`warn ${data.thresholds.rss_warn_mib} / heal ${data.thresholds.rss_heal_mib}`} />
-            <StatTile label={t("Primary 同步", "Primary Sync")} value={lp?.configured ? `${syncedRepos}/${lp.repos.length}` : "—"} sub={sum.unhealthy_peers ? t(`${sum.unhealthy_peers} 异常`, `${sum.unhealthy_peers} unhealthy`) : lp?.commit ? lp.commit.slice(0, 12) : "—"} />
+            <StatTile
+              label={t("Primary 同步", "Primary Sync")}
+              value={lp?.configured ? `${syncedRepos}/${lp.repos.length}` : "—"}
+              sub={
+                sum.unhealthy_peers
+                  ? t(`${sum.unhealthy_peers} 异常`, `${sum.unhealthy_peers} unhealthy`)
+                  : primaryReconciling
+                    ? readyRepos > syncedRepos
+                      ? t(`已就绪 ${readyRepos}/${lp!.repos.length} · 待对账一致`, `${readyRepos}/${lp!.repos.length} ready · reconciling`)
+                      : t("对账进行中", "reconciling")
+                    : lp?.commit
+                      ? lp.commit.slice(0, 12)
+                      : "—"
+              }
+            />
             <StatTile label={t("节点守护", "Node Guardians")} value={`${sum.guardians_live}/${sum.guardians_total}`} sub={t("本地守护就绪", "Guardians ready")} />
             <StatTile label={t("自愈 / 告警", "Heals / Alerts")} value={`${sum.l1_heals_window} / ${sum.open_alerts}`} sub={`${t("窗口", "Window")} ${win} · ${fmtClock(data.generated_at_ms)}`} />
           </div>
@@ -210,7 +285,7 @@ export function GraftMonitorView() {
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span className="font-mono text-body font-semibold text-foreground">{h.host}</span>
-                          <Badge tone={tone}>{tone === "ok" ? "active" : h.stale ? "stale" : "degraded"}</Badge>
+                          <Badge tone={tone}>{enumText(tone === "ok" ? "active" : h.stale ? "stale" : "degraded", zh)}</Badge>
                           {l.obs_checked !== null && l.obs_checked > 0 && (
                             <Badge tone={(l.obs_drift_count ?? 0) > 0 ? "bad" : "ok"}>
                               {(l.obs_drift_count ?? 0) > 0 ? `obs drift ${l.obs_drift_count}` : `obs ${l.obs_checked}/${l.obs_checked}`}
@@ -255,7 +330,7 @@ export function GraftMonitorView() {
             <Card className="min-w-0">
               <CardHeader
                 title={t("Live Primary 仓库对账", "Live Primary Peer Sync")}
-                meta={`${syncedRepos}/${lp.repos.length} ${t("已对齐", "synced/equal")} · lands ${lp.totals.lands_ok} · train ${lp.totals.train_executes} · queued ${lp.totals.changes_queued}`}
+                meta={`${syncedRepos}/${lp.repos.length} ${t("已对账一致", "reconciled")}${readyRepos > syncedRepos ? ` · ${readyRepos}/${lp.repos.length} ${t("已就绪", "ready")}` : ""} · lands ${lp.totals.lands_ok} · train ${lp.totals.train_executes} · queued ${lp.totals.changes_queued}`}
               />
               {lp.error && <div className="p-3"><NoticeBanner tone="fail">{lp.error}</NoticeBanner></div>}
               <div data-allow-x-scroll="true" className="overflow-x-auto">
@@ -273,17 +348,13 @@ export function GraftMonitorView() {
                   </thead>
                   <tbody className="divide-y divide-border/40 font-mono">
                     {lp.repos.map((r) => {
-                      const peerTone: BadgeTone = r.peer_state === "synced"
-                        ? "ok"
-                        : r.peer_state === "pending_push" && r.failures === 0
-                          ? "warn"
-                          : "bad";
+                      const peerTone = peerBadgeTone(r.peer_state, r.failures);
                       return (
                       <tr key={r.repo}>
                         <td className="px-3 py-1.5 text-foreground">{r.repo}</td>
-                        <td className="px-3 py-1.5 text-muted-foreground">{r.mode}</td>
-                        <td className="px-3 py-1.5"><Badge tone={peerTone}>{r.peer_state || "—"}</Badge></td>
-                        <td className="px-3 py-1.5 text-muted-foreground">{r.relation || "—"}</td>
+                        <td className="px-3 py-1.5 text-muted-foreground">{r.mode ? enumText(r.mode, zh) : "—"}</td>
+                        <td className="px-3 py-1.5"><Badge tone={peerTone}>{r.peer_state ? enumText(r.peer_state, zh) : "—"}</Badge></td>
+                        <td className="px-3 py-1.5 text-muted-foreground">{r.relation ? enumText(r.relation, zh) : "—"}</td>
                         <td className="px-3 py-1.5">{r.open_changes}</td>
                         <td className={cx("px-3 py-1.5", r.failures > 0 && "text-destructive")}>{r.failures}</td>
                         <td className="px-3 py-1.5 text-muted-foreground" title={r.last_error || undefined}>
@@ -310,7 +381,7 @@ export function GraftMonitorView() {
                   <div key={g.node} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-micro">
                     <div className="flex items-center gap-2">
                       <span className="font-mono font-medium text-foreground">{g.node}</span>
-                      <Badge tone={g.state === "live" ? "ok" : "warn"}>{g.state}</Badge>
+                      <Badge tone={guardianBadgeTone(g.state)}>{enumText(g.state, zh)}</Badge>
                       {g.terminal && <span className="font-mono text-muted-foreground">{g.terminal}</span>}
                     </div>
                     <div className="font-mono text-muted-foreground">{g.engine}{g.model ? `/${g.model.slice(0, 26)}` : ""} · restarts {g.restarts}{g.error ? ` · ${g.error.slice(0, 40)}` : ""}</div>
@@ -328,7 +399,7 @@ export function GraftMonitorView() {
                   <>
                     {data.alerts.map((a) => (
                       <div key={a.key} className="flex items-start justify-between gap-2 px-3 py-2 text-micro">
-                        <div className="space-y-0.5"><div className="flex items-center gap-1.5"><Badge tone={statusTone(a.state)}>{a.state}</Badge><span className="font-mono font-medium">{a.kind}</span></div><div className="text-muted-foreground">{a.text || a.subject}</div></div>
+                        <div className="space-y-0.5"><div className="flex items-center gap-1.5"><Badge tone={statusTone(a.state)}>{enumText(a.state, zh)}</Badge><span className="font-mono font-medium">{a.kind}</span></div><div className="text-muted-foreground">{a.text || a.subject}</div></div>
                         <span className="shrink-0 font-mono text-muted-foreground">{fmtClock(a.fired_at_ms)}</span>
                       </div>
                     ))}

@@ -383,7 +383,10 @@ function LinkedTaskContext(p: {
           {t("关联项目与任务", "Linked project & task")}
         </h3>
         {mission && (
-          <span className="truncate text-caption text-muted-foreground">
+          <span
+            className="truncate text-caption text-muted-foreground"
+            title={`#${mission.id} ${mission.mission_name ?? t("未命名项目", "Untitled")}`}
+          >
             #{mission.id} {mission.mission_name ?? t("未命名项目", "Untitled")}
           </span>
         )}
@@ -533,7 +536,7 @@ function SessionLiveContext(p: {
                   type="button"
                   onClick={() => setScreenMode("live")}
                   className={cx(
-                    "rounded-chip px-2 py-0.5 font-medium transition-colors",
+                    "rounded-chip px-2 py-0.5 font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:px-2.5",
                     effectiveMode === "live" ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
                     FOCUS_RING,
                   )}
@@ -544,7 +547,7 @@ function SessionLiveContext(p: {
                   type="button"
                   onClick={() => setScreenMode("judged")}
                   className={cx(
-                    "rounded-chip px-2 py-0.5 font-medium transition-colors",
+                    "rounded-chip px-2 py-0.5 font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:px-2.5",
                     effectiveMode === "judged" ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
                     FOCUS_RING,
                   )}
@@ -561,7 +564,7 @@ function SessionLiveContext(p: {
           </div>
           <pre
             data-theme="dark"
-            className="max-h-80 overflow-auto whitespace-pre-wrap break-words bg-terminal px-4 py-3 font-mono text-caption leading-relaxed text-terminal-foreground"
+            className="max-h-64 overflow-auto whitespace-pre-wrap break-words bg-terminal px-4 py-3 font-mono text-caption leading-relaxed text-terminal-foreground"
           >
             {promptExcerpt ?? shownScreen}
           </pre>
@@ -940,7 +943,9 @@ export function InboxView(p: InboxViewProps) {
                   >
                     <div className="flex items-center gap-2 text-caption font-medium text-foreground">
                       <CircleCheck size={13} className="shrink-0 text-success" aria-hidden="true" />
-                      <span className="min-w-0 truncate">{subjectWords(item, locale, now).title}</span>
+                      <span className="min-w-0 truncate" title={subjectWords(item, locale, now).title}>
+                        {subjectWords(item, locale, now).title}
+                      </span>
                     </div>
                     <OutcomeLine outcome={outcomes.get(item.key)} />
                   </li>
@@ -963,7 +968,7 @@ export function InboxView(p: InboxViewProps) {
                           <Category item={item} />
                           {item.since_ms !== null && <span className="tnum text-micro text-faint-foreground">{sinceText(item.since_ms, locale)}</span>}
                         </span>
-                        <span className="mt-2 block truncate text-label font-semibold">{preview.title}</span>
+                        <span className="mt-2 block truncate text-label font-semibold" title={preview.title}>{preview.title}</span>
                         <span className="mt-1 line-clamp-2 break-words text-caption text-muted-foreground">{preview.subtitle}</span>
                         <span className="mt-2 inline-flex rounded-chip bg-inset px-2 py-0.5 text-micro font-medium text-muted-foreground">
                           {capabilityBadge(item, locale)}
@@ -987,7 +992,7 @@ export function InboxView(p: InboxViewProps) {
               </div>
             )}
 
-            <div className="mt-3">
+            <div className="mt-3 pointer-coarse:[&_[data-triage-fold]>button]:min-h-11">
               <TriageFolds readOnly={readOnly} triage={attention} title={(item) => subjectWords(item, locale, now).title} />
             </div>
           </div>
@@ -1014,7 +1019,7 @@ export function InboxView(p: InboxViewProps) {
                 <button
                   type="button"
                   onClick={() => { setLocalSelectedKey(null); onSelectKey?.(null); }}
-                  className={cx(BTN_SUBTLE, "h-8 bg-inset text-foreground", FOCUS_RING)}
+                  className={cx(BTN_SUBTLE, "h-8 bg-inset text-foreground pointer-coarse:h-11", FOCUS_RING)}
                 >
                   <ArrowLeft size={12} aria-hidden="true" />
                   {t(`返回队列 (${visibleList.length})`, `Back to queue (${visibleList.length})`)}
@@ -1022,7 +1027,7 @@ export function InboxView(p: InboxViewProps) {
               </div>
 
               {/* Scrollable Rich Context */}
-              <div key={selectedItem.key} className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
+              <div key={selectedItem.key} className="isolate min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-6 sm:p-5 sm:pb-8">
                 <div className="mx-auto flex max-w-4xl flex-col gap-4">
                   {sent.length > 0 && (
                     <div
@@ -1132,7 +1137,7 @@ export function InboxView(p: InboxViewProps) {
 
               {/* Sticky Bottom Decision Dock */}
               <div ref={dockRef} data-testid="inbox-action-dock"
-                className="max-h-[50%] shrink-0 overflow-auto border-t border-surface-border bg-surface px-4 py-3 sm:px-6">
+                className="relative z-10 max-h-[45%] shrink-0 overflow-auto border-t border-surface-border bg-surface px-4 py-3 shadow-[0_-4px_12px_-4px_rgba(0,0,0,0.12)] sm:px-6">
                 <div className="mx-auto max-w-4xl">
                   <div className="flex flex-wrap items-center gap-2">
                     {selectedItem.tone === "know" ? (
@@ -1150,7 +1155,7 @@ export function InboxView(p: InboxViewProps) {
                             aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
                             disabled={selectedProbe.state !== "yes" || selectedBusy}
                             onClick={() => void answer(selectedItem, cap.session_id, cap.approval_id, choice)}
-                            className={cx("inline-flex min-h-9 items-center gap-2 rounded-control px-3 text-label font-medium disabled:opacity-50", FOCUS_RING,
+                            className={cx("inline-flex min-h-9 items-center gap-2 rounded-control px-3 text-label font-medium pointer-coarse:min-h-11 disabled:opacity-50", FOCUS_RING,
                               choice.danger || choice.action === "deny" ? "bg-fail-tint text-destructive" : "bg-primary text-primary-foreground hover:opacity-90")}>
                             <kbd className="rounded border border-current/30 px-1.5 text-micro">{index + 1}</kbd>
                             {choice.label}
@@ -1204,7 +1209,7 @@ export function InboxView(p: InboxViewProps) {
                 <button
                   type="button"
                   onClick={onBackToHome}
-                  className={cx(BTN_SUBTLE, "mt-4 h-8 bg-surface text-foreground shadow-card", FOCUS_RING)}
+                  className={cx(BTN_SUBTLE, "mt-4 h-8 bg-surface text-foreground shadow-card pointer-coarse:h-11", FOCUS_RING)}
                 >
                   <ArrowLeft size={12} aria-hidden="true" />
                   {t("回到首页总览", "Back to Overview")}

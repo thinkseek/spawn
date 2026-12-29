@@ -30,6 +30,19 @@ use trends::trends;
 const RANGES_FILE: &str = "core-lines.json";
 const DAY_MS: i64 = 86_400_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FreshnessState {
+    Fresh {},
+    Stale {},
+    NotMeasuredYet {},
+}
+
+impl Default for FreshnessState {
+    fn default() -> Self {
+        Self::Fresh {}
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub(super) struct Figure {
     pub(super) key: &'static str,
@@ -42,16 +55,14 @@ pub(super) struct Figure {
     pub(super) window: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) as_of_ms: Option<i64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) stale: bool,
+    #[serde(skip)]
+    pub(super) freshness: FreshnessState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) store: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) judged: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) by_mission: Option<Value>,
-    #[serde(skip)]
-    pub(super) not_measured_yet: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,7 +90,7 @@ impl Figure {
 
     fn not_measured_yet(key: &'static str, name: &'static str, unit: &'static str) -> Self {
         Self {
-            not_measured_yet: true,
+            freshness: FreshnessState::NotMeasuredYet {},
             ..Self::new(key, name, unit, Value::Null)
         }
     }
@@ -190,13 +201,16 @@ pub(super) fn parse_ranges(text: Option<&str>, known: &[&str]) -> Ranges {
 pub(super) fn figure_json(figure: &Figure, range: Option<Range>) -> Value {
     let range = range.filter(|_| figure.range_note.is_none());
     let state = match (figure.value.as_f64(), range) {
-        (None, _) if figure.not_measured_yet => "not_measured_yet",
+        (None, _) if figure.freshness == FreshnessState::NotMeasuredYet {} => "not_measured_yet",
         (None, _) => "not_collected",
         (Some(_), None) => "no_range",
         (Some(value), Some(range)) if range.holds(value) => "in",
         (Some(_), Some(_)) => "out",
     };
     let mut answer = serde_json::to_value(figure).expect("serialize figure");
+    if matches!(figure.freshness, FreshnessState::Stale {}) {
+        answer["stale"] = json!(true);
+    }
     answer["range"] = range.map_or(Value::Null, Range::json);
     answer["state"] = json!(state);
     answer
@@ -222,7 +236,13 @@ pub(super) fn aged(lines: &mut [Line], statuses: &[kept::Status], now_ms: i64) {
             group_of(figure.key).and_then(|group| statuses.iter().find(|s| s.group == group))
         {
             figure.as_of_ms = status.as_of_ms;
-            figure.stale = status.stale(now_ms);
+            if !matches!(figure.freshness, FreshnessState::NotMeasuredYet {}) {
+                figure.freshness = if status.stale(now_ms) {
+                    FreshnessState::Stale {}
+                } else {
+                    FreshnessState::Fresh {}
+                };
+            }
         }
     }
 }
@@ -313,7 +333,10 @@ const NO_RANGE: [(&str, &str); 3] = [
 const ALERTING_DIAGNOSTICS: [(&str, &str); 1] = [("storage.leaked_test_schemas", "storage")];
 
 fn priced(share: Option<&Figure>) -> bool {
-    share.is_some_and(|s| !s.stale && s.value.as_f64().is_some_and(|v| v < PRICED_UNDER))
+    share.is_some_and(|s| {
+        !matches!(s.freshness, FreshnessState::Stale {})
+            && s.value.as_f64().is_some_and(|v| v < PRICED_UNDER)
+    })
 }
 
 pub(super) fn alerting_line(key: &str) -> Option<&'static str> {
@@ -966,7 +989,7 @@ pub(crate) fn claimed_scratch(now_ms: i64) -> Result<ClaimedScratch, String> {
 
 pub(super) fn values_of(set: &Set) -> Map<String, Value> {
     set.figures()
-        .filter(|f| !f.value.is_null() && !f.stale)
+        .filter(|f| !f.value.is_null() && !matches!(f.freshness, FreshnessState::Stale {}))
         .map(|f| (f.key.to_string(), f.value.clone()))
         .collect()
 }
@@ -992,7 +1015,7 @@ pub(crate) fn sample_values() -> Result<Map<String, Value>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figure, Observed, Parts, figure_json, lines, parse_ranges};
+    use super::{Figure, FreshnessState, Observed, Parts, figure_json, lines, parse_ranges};
     use serde_json::{Value, json};
 
     const KNOWN: [&str; 3] = ["a.one", "a.two", "a.three"];
@@ -1016,6 +1039,19 @@ mod tests {
             state(Value::Null, r#"{"min": 0, "max": 10}"#),
             "not_collected"
         );
+        let stale_fig = figure_json(
+            &Figure {
+                freshness: FreshnessState::Stale {},
+                ..Figure::new("a.one", "One", "count", json!(5))
+            },
+            None,
+        );
+        assert_eq!(stale_fig["stale"], json!(true));
+        let fresh = figure_json(&Figure::new("a.one", "One", "count", json!(5)), None);
+        assert!(fresh.get("stale").is_none() && fresh.get("freshness").is_none());
+        let unmeasured = figure_json(&Figure::not_measured_yet("a.one", "One", "count"), None);
+        assert_eq!(unmeasured["state"], json!("not_measured_yet"));
+        assert!(unmeasured.get("stale").is_none());
 
         let all = lines(
             &json!({}),

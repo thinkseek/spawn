@@ -792,6 +792,7 @@ fn terminal_bridge_and_e2e_v2_pkcs8_contracts() {
             rows: 40,
             agent: Some("claude".into()),
             agent_status: AgentStatus::Idle,
+            agent_phase: None,
             current_activity: Some("Running cargo check".into()),
             screen_preview: Some(vec![
                 "❯ cargo check --workspace".into(),
@@ -1369,6 +1370,7 @@ fn discovered_terminal_metadata_redacts_embedded_secrets() {
         rows: 24,
         agent: Some(format!("claude {secret}")),
         agent_status: AgentStatus::Idle,
+        agent_phase: None,
         current_activity: Some(format!("act {secret}")),
         screen_preview: Some(vec![format!("screen {secret}")]),
         session: Some(SessionAttachment {
@@ -1399,5 +1401,186 @@ fn discovered_terminal_metadata_redacts_embedded_secrets() {
     assert!(encoded.contains("[redacted]"), "{encoded}");
     for leaked in [secret, "pw-secret"] {
         assert!(!encoded.contains(leaked), "leaked {leaked:?}: {encoded}");
+    }
+}
+
+#[test]
+fn agent_phase_seven_states_and_summary_backwards_compat() {
+    use spawn_node_proto::terminal_bridge::AgentPhase;
+
+    let cases = [
+        (AgentPhase::Working, "working", "working"),
+        (AgentPhase::WaitingInput, "waiting_input", "blocked"),
+        (AgentPhase::WaitingApproval, "waiting_approval", "blocked"),
+        (AgentPhase::RateLimited, "rate_limited", "blocked"),
+        (AgentPhase::Idle, "idle", "idle"),
+        (AgentPhase::Error, "error", "unknown"),
+        (AgentPhase::Unknown, "unknown", "unknown"),
+    ];
+    for (phase, wire, legacy) in cases {
+        let encoded = serde_json::to_string(&phase).unwrap();
+        assert_eq!(encoded, format!(r#""{wire}""#));
+        let decoded: AgentPhase = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, phase);
+        assert_eq!(phase.compat_legacy_status(), legacy);
+    }
+
+    // Closed enum rejects unknown phase names.
+    for bad in [r#""blocked""#, r#""paused""#, r#""running""#, r#""""#] {
+        assert!(
+            serde_json::from_str::<AgentPhase>(bad).is_err(),
+            "accepted {bad}"
+        );
+    }
+
+    // Legacy NodeTerminalSummary without agent_phase deserializes to None and omits field on re-encode.
+    let legacy_json = br#"{"kind":"inventory","seq":7,"terminals":[{"local":"t1","origin":{"kind":"external"},"state":{"state":"live","pid":1},"cols":80,"rows":24,"agent_status":"blocked"}]}"#;
+    let parsed = parse_bridge_frame(legacy_json).unwrap();
+    let BridgeFrame::Inventory(inv) = parsed else {
+        panic!("expected inventory frame");
+    };
+    assert_eq!(inv.terminals.len(), 1);
+    assert_eq!(inv.terminals[0].agent_phase, None);
+    let reencoded =
+        String::from_utf8(encode_bridge_frame(&BridgeFrame::Inventory(inv.clone())).unwrap())
+            .unwrap();
+    assert!(
+        !reencoded.contains("agent_phase"),
+        "legacy summary must omit agent_phase: {reencoded}"
+    );
+    assert_eq!(inv.terminals[0].to_discovered("n1").agent_phase, None);
+
+    // Upgraded NodeTerminalSummary with agent_phase round-trips and propagates into DiscoveredTerminal.
+    let mut upgraded = inv.terminals[0].clone();
+    upgraded.agent_phase = Some(AgentPhase::WaitingApproval);
+    let upgraded_frame = BridgeFrame::Inventory(TerminalInventoryPush {
+        seq: 8,
+        terminals: vec![upgraded.clone()],
+    });
+    let enc = encode_bridge_frame(&upgraded_frame).unwrap();
+    assert!(String::from_utf8_lossy(&enc).contains(r#""agent_phase":"waiting_approval""#));
+    assert_eq!(parse_bridge_frame(&enc).unwrap(), upgraded_frame);
+    assert_eq!(
+        upgraded.to_discovered("n1").agent_phase,
+        Some(AgentPhase::WaitingApproval)
+    );
+}
+
+#[test]
+fn respond_answer_value_single_multi_and_validation_bounds() {
+    use spawn_core::tui::TuiAction;
+    use spawn_node_proto::terminal_bridge::RespondAnswerValue;
+
+    // Single serializes as plain JSON string (100% legacy compatible); Multi serializes as JSON array.
+    let mut answers = BTreeMap::new();
+    answers.insert("q_single".into(), RespondAnswerValue::Single("yes".into()));
+    answers.insert(
+        "q_multi".into(),
+        RespondAnswerValue::Multi(vec!["alpha\nline2".into(), "beta".into()]),
+    );
+    let frame = BridgeFrame::RpcReq(BridgeRpcRequest {
+        id: "r10".into(),
+        local: "proc-abc".into(),
+        scope: BridgeScope::All,
+        command: BridgeRpcCommand::RespondRequest {
+            request_id: "req-multi".into(),
+            decision: None,
+            feedback: None,
+            answers: answers.clone(),
+        },
+    });
+    let enc = encode_bridge_frame(&frame).unwrap();
+    let enc_str = String::from_utf8_lossy(&enc);
+    assert!(enc_str.contains(r#""q_single":"yes""#), "{enc_str}");
+    assert!(
+        enc_str.contains(r#""q_multi":["alpha\nline2","beta"]"#),
+        "{enc_str}"
+    );
+    assert_eq!(parse_bridge_frame(&enc).unwrap(), frame);
+
+    // TuiAction::RespondRequest accepts both legacy string and typed array answers.
+    let action_json = r#"{"action":"respond_request","request_id":"req-multi","answers":{"q1":"one","q2":["a","b"]}}"#;
+    let action: TuiAction = serde_json::from_str(action_json).unwrap();
+    assert_eq!(
+        action,
+        TuiAction::RespondRequest {
+            request_id: "req-multi".into(),
+            decision: None,
+            feedback: None,
+            answers: BTreeMap::from([
+                ("q1".into(), RespondAnswerValue::Single("one".into())),
+                (
+                    "q2".into(),
+                    RespondAnswerValue::Multi(vec!["a".into(), "b".into()]),
+                ),
+            ]),
+        }
+    );
+}
+
+#[test]
+fn respond_answer_value_validation_bounds() {
+    use spawn_node_proto::terminal_bridge::{
+        MAX_RESPOND_ANSWER_CHARS, MAX_RESPOND_ANSWER_ITEMS, RespondAnswerValue,
+    };
+
+    // Boundary checks: exact max items (32) and exact max chars (4096) succeed.
+    let max_items_cmd = BridgeRpcCommand::RespondRequest {
+        request_id: "req-ok-items".into(),
+        decision: None,
+        feedback: None,
+        answers: BTreeMap::from([(
+            "q".into(),
+            RespondAnswerValue::Multi(vec!["x".into(); MAX_RESPOND_ANSWER_ITEMS]),
+        )]),
+    };
+    assert!(max_items_cmd.validate().is_ok());
+
+    let max_chars_cmd = BridgeRpcCommand::RespondRequest {
+        request_id: "req-ok-chars".into(),
+        decision: None,
+        feedback: None,
+        answers: BTreeMap::from([(
+            "q".into(),
+            RespondAnswerValue::Single("a".repeat(MAX_RESPOND_ANSWER_CHARS)),
+        )]),
+    };
+    assert!(max_chars_cmd.validate().is_ok());
+
+    // Reject >32 multi items, >4096 total chars (single or combined multi), and NUL in key/single/multi.
+    let invalid_answers: Vec<BTreeMap<String, RespondAnswerValue>> = vec![
+        BTreeMap::from([(
+            "q".into(),
+            RespondAnswerValue::Multi(vec!["x".into(); MAX_RESPOND_ANSWER_ITEMS + 1]),
+        )]),
+        BTreeMap::from([(
+            "q".into(),
+            RespondAnswerValue::Single("a".repeat(MAX_RESPOND_ANSWER_CHARS + 1)),
+        )]),
+        BTreeMap::from([(
+            "q".into(),
+            RespondAnswerValue::Multi(vec![
+                "a".repeat(MAX_RESPOND_ANSWER_CHARS / 2 + 1),
+                "b".repeat(MAX_RESPOND_ANSWER_CHARS / 2),
+            ]),
+        )]),
+        BTreeMap::from([("bad\0key".into(), RespondAnswerValue::Single("ok".into()))]),
+        BTreeMap::from([("q".into(), RespondAnswerValue::Single("bad\0val".into()))]),
+        BTreeMap::from([(
+            "q".into(),
+            RespondAnswerValue::Multi(vec!["ok".into(), "bad\0item".into()]),
+        )]),
+    ];
+    for bad in invalid_answers {
+        let cmd = BridgeRpcCommand::RespondRequest {
+            request_id: "req-bad".into(),
+            decision: None,
+            feedback: None,
+            answers: bad,
+        };
+        assert!(
+            cmd.validate().is_err(),
+            "expected validation failure for {cmd:?}"
+        );
     }
 }

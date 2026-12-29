@@ -847,6 +847,7 @@ impl WarmPairFixture {
             prefetched_probes: None,
             prefetched_source_reds: None,
             current_input_digests: None,
+            attestation_cache: None,
         }
     }
 }
@@ -1531,6 +1532,7 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
         prefetched_probes: None,
         prefetched_source_reds: None,
         current_input_digests: None,
+        attestation_cache: None,
     };
     let empty_m = json!({"id": fix.mission_id, "baseline": null, "tasks": []});
     let ctx_nt = verify_mission_tasks_crypto(&fix.store, &empty_m, None, None, &no_trust);

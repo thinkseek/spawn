@@ -106,6 +106,7 @@ const LIVENESS_TASK_QUIET_MS: i64 = 10 * 60_000;
 const BACKUPS_TTL: Duration = Duration::from_secs(30);
 const HOST_DISK_TTL: Duration = Duration::from_secs(5);
 const LABEL_FACTS_TTL: Duration = Duration::from_secs(3);
+const LIVE_MANAGED_TERMINALS_TTL: Duration = Duration::from_secs(3);
 const STATIC_CACHE_MAX_ENTRIES: usize = 32;
 const STATIC_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 const STATIC_CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
@@ -3028,7 +3029,10 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
             feedback,
             answers,
         } => {
-            if request_id.trim().is_empty() || request_id.len() > 256 {
+            if request_id.trim().is_empty()
+                || request_id.len() > 256
+                || request_id.as_bytes().contains(&0)
+            {
                 return Err((400, format!("{BAD_REQUEST}invalid request_id")));
             }
             if decision.is_none() && answers.is_empty() {
@@ -3037,10 +3041,17 @@ fn validate_agent_action(action: &TuiAction) -> Result<(), (u16, String)> {
                     format!("{BAD_REQUEST}respond_request requires decision or answers"),
                 ));
             }
-            if feedback.as_deref().is_some_and(|f| f.len() > 8192) || answers.len() > 32 {
+            if feedback
+                .as_deref()
+                .is_some_and(|f| f.len() > 8192 || f.as_bytes().contains(&0))
+                || answers.len() > 32
+                || answers.iter().any(|(k, v)| {
+                    k.is_empty() || k.len() > 128 || k.as_bytes().contains(&0) || !v.is_valid()
+                })
+            {
                 return Err((
                     400,
-                    format!("{BAD_REQUEST}respond_request payload too large"),
+                    format!("{BAD_REQUEST}respond_request payload too large or invalid"),
                 ));
             }
             Ok(())
@@ -3082,6 +3093,7 @@ pub(super) fn node_guardian_ensure(
         ));
     };
     let out = bridge.ensure_guardian(&name)?;
+    LIVE_MANAGED_TERMINALS.invalidate_all();
     Ok((
         200,
         json!({
@@ -4836,11 +4848,7 @@ fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |t| i64::try_from(t.as_millis()).unwrap_or(i64::MAX))
-}
+pub(crate) use spawn_core::time::now_ms;
 
 fn for_each_board_task(board: &mut Value, mut f: impl FnMut(&mut Value)) {
     for task in board
@@ -5940,31 +5948,44 @@ fn rsi_pane_with_bridge(
 }
 
 fn live_managed_terminals_for_fleet(
+    freshness: Freshness,
     gateway_bridge: Option<&attach::GatewayBridgeClient>,
-) -> Vec<spawn_core::tui::DiscoveredTerminal> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    if let Some(bridge) = gateway_bridge
-        && let Ok(remote) = bridge.list_terminals(false, DiscoveryScope::SpawnManagedOnly)
-    {
-        for t in remote {
-            if seen.insert(t.address.clone()) {
-                out.push(t);
+) -> Arc<Vec<spawn_core::tui::DiscoveredTerminal>> {
+    use std::hash::{Hash as _, Hasher as _};
+    let env = crate::config::herdr_discovery_env();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (
+        reader_target(),
+        gateway_bridge.map(attach::GatewayBridgeClient::addr),
+        &env.hc_socket,
+        &env.xdg_runtime_dir,
+    )
+        .hash(&mut h);
+    LIVE_MANAGED_TERMINALS
+        .get_for_target(h.finish(), freshness, || {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if let Some(bridge) = gateway_bridge
+                && let Ok(remote) = bridge.list_terminals(false, DiscoveryScope::SpawnManagedOnly)
+            {
+                out.extend(
+                    remote
+                        .into_iter()
+                        .filter(|t| seen.insert(t.address.clone())),
+                );
             }
-        }
-    }
-    let discovery_env = crate::config::herdr_discovery_env();
-    if let Ok(scope) = SocketScope::resolve(None, &discovery_env)
-        && let Ok(local) =
-            HerdrGlobalClient::discover_in_scope(&scope, false, DiscoveryScope::SpawnManagedOnly)
-    {
-        for t in local {
-            if seen.insert(t.address.clone()) {
-                out.push(t);
+            if let Ok(scope) = SocketScope::resolve(None, &env)
+                && let Ok(local) = HerdrGlobalClient::discover_in_scope(
+                    &scope,
+                    false,
+                    DiscoveryScope::SpawnManagedOnly,
+                )
+            {
+                out.extend(local.into_iter().filter(|t| seen.insert(t.address.clone())));
             }
-        }
-    }
-    out
+            Ok(out)
+        })
+        .unwrap_or_else(|_| Arc::new(Vec::new()))
 }
 
 fn fleet_with_bridge(
@@ -6004,7 +6025,7 @@ fn fleet_with_bridge(
         home::merge_remote_agents(rows, &remote_agents);
     }
     let mut nodes = merged_nodes(&store)?;
-    let live_terminals = live_managed_terminals_for_fleet(gateway_bridge);
+    let live_terminals = live_managed_terminals_for_fleet(freshness, gateway_bridge);
     home::project_node_guardians(&mut nodes, &mut agents, &live_terminals);
     Ok(json!({ "generated_at_ms": until, "agents": agents, "health": health, "nodes": nodes }))
 }
@@ -6020,6 +6041,8 @@ const fn ttl_json(ttl: Duration) -> TtlCache<Value> {
 static BACKUPS: TtlCache<Value> = ttl_json(BACKUPS_TTL);
 static HOST_DISK: TtlCache<Value> = ttl_json(HOST_DISK_TTL);
 static LABEL_FACTS: TtlCache<Value> = ttl_json(LABEL_FACTS_TTL);
+static LIVE_MANAGED_TERMINALS: TtlCache<Vec<spawn_core::tui::DiscoveredTerminal>> =
+    TtlCache::new(LIVE_MANAGED_TERMINALS_TTL, 4096, |v, _| v.len());
 
 fn host_disk(freshness: Freshness) -> Result<Arc<Value>, String> {
     HOST_DISK.get(freshness, || open_store()?.host_disk().map_err(err))

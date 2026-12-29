@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use spawn_core::agent_events::{SessionAttachment, TerminalTelemetrySummary};
 use spawn_core::port::AgentStatus;
+pub use spawn_core::tui::{
+    AgentPhase, MAX_RESPOND_ANSWER_BYTES, MAX_RESPOND_ANSWER_CHARS, MAX_RESPOND_ANSWER_ITEMS,
+    RespondAnswerValue,
+};
 use spawn_core::tui::{DiscoveredTerminal, TerminalLiveState, TerminalOrigin};
 
 use crate::keys::decode_signature;
@@ -247,6 +251,9 @@ pub struct NodeTerminalSummary {
     pub agent: Option<String>,
     /// Observed coarse agent activity status.
     pub agent_status: AgentStatus,
+    /// Optional fine-grained 7-state agent execution phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_phase: Option<AgentPhase>,
     /// Concise human-readable current activity line (<= 120 chars, no NUL).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_activity: Option<String>,
@@ -325,6 +332,7 @@ impl NodeTerminalSummary {
                 .map(|s| clean(s, 128))
                 .filter(|s| !s.is_empty()),
             agent_status: self.agent_status,
+            agent_phase: self.agent_phase,
             current_activity: self
                 .current_activity
                 .as_deref()
@@ -529,7 +537,7 @@ pub enum BridgeRpcCommand {
         feedback: Option<String>,
         /// Answers keyed by question identifier for `user_input` requests.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        answers: BTreeMap<String, String>,
+        answers: BTreeMap<String, RespondAnswerValue>,
     },
 }
 
@@ -571,9 +579,9 @@ impl BridgeRpcCommand {
                     .as_deref()
                     .is_some_and(|f| f.len() > 8192 || has_nul(f))
                 || answers.len() > 32
-                || answers.iter().any(|(k, v)| {
-                    k.is_empty() || k.len() > 128 || has_nul(k) || v.len() > 4096 || has_nul(v)
-                }) =>
+                || answers
+                    .iter()
+                    .any(|(k, v)| k.is_empty() || k.len() > 128 || has_nul(k) || !v.is_valid()) =>
             {
                 Err(Error::Body("invalid terminal.respond command"))
             }
@@ -1403,6 +1411,7 @@ mod audit115_tests {
             rows: 24,
             agent: Some("claude".to_string()),
             agent_status: AgentStatus::Idle,
+            agent_phase: None,
             current_activity: Some("idle".to_string()),
             screen_preview: Some(vec!["ok".to_string()]),
             session: None,

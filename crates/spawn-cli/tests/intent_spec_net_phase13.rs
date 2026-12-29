@@ -3,7 +3,7 @@
 //! discovered-terminal-metadata-redaction, and
 //! pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.
 //!
-//! Verifies all 40 workspace `.intent` specifications through the real
+//! Verifies all 46 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test oracle, enforces real `#[test]` oracles for the three new specs,
 //! rejects adversarial mutations of them, and exercises their invariants against
@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALL_SPECS: [&str; 40] = [
+const ALL_SPECS: [&str; 46] = [
     "spec/intent/delivery-conservation.intent",
     "spec/intent/task-lifecycle.intent",
     "spec/intent/quota-routing.intent",
@@ -67,6 +67,12 @@ const ALL_SPECS: [&str; 40] = [
     "spec/intent/boundary-matcher-slash-normalization-and-wildcard-precedence.intent",
     "spec/intent/discovered-terminal-metadata-redaction.intent",
     "spec/intent/pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.intent",
+    "spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent",
+    "spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent",
+    "spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent",
+    "spec/intent/checkpoint-handoff-work-evidence-preservation.intent",
+    "spec/intent/ui-eval-origin-isolated-auth-and-commit-pinned-l15-ratchet.intent",
+    "spec/intent/web-agents-two-screen-and-readonly-settings-contract.intent",
 ];
 const NEW_SPECS: [(&str, &str); 3] = [
     (
@@ -371,7 +377,7 @@ fn phase13_all_40_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 40);
+    assert_eq!(ALL_SPECS.len(), 46);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
@@ -636,6 +642,7 @@ fn assert_redacted_terminal_behavior() {
         rows: 24,
         agent: Some(format!("claude {secret}")),
         agent_status: AgentStatus::Idle,
+        agent_phase: None,
         current_activity: Some(format!("act {secret}")),
         screen_preview: Some(vec![format!("screen {secret}")]),
         session: Some(SessionAttachment {

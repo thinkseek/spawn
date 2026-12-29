@@ -2,7 +2,7 @@
 //! web-security-and-pty-bounds, cli-credential-and-verify-isolation, and
 //! core-toml-producer-model-glob-and-lock-order.
 //!
-//! Verifies all 40 workspace `.intent` specifications through the real
+//! Verifies all 46 workspace `.intent` specifications through the real
 //! `spawn-core` DSL compiler/verifier, asserts every witness anchors a real
 //! test or gate check, enforces real `fn` test oracles for the new specs,
 //! rejects adversarial mutations of the three new specs, and exercises their
@@ -25,7 +25,7 @@ struct SpecSource {
 }
 
 #[rustfmt::skip]
-const ALL_SPECS: [(&str, &str); 40] = [
+const ALL_SPECS: [(&str, &str); 46] = [
     ("spec/intent/delivery-conservation.intent", include_str!("../../../spec/intent/delivery-conservation.intent")),
     ("spec/intent/task-lifecycle.intent", include_str!("../../../spec/intent/task-lifecycle.intent")),
     ("spec/intent/quota-routing.intent", include_str!("../../../spec/intent/quota-routing.intent")),
@@ -66,6 +66,12 @@ const ALL_SPECS: [(&str, &str); 40] = [
     ("spec/intent/boundary-matcher-slash-normalization-and-wildcard-precedence.intent", include_str!("../../../spec/intent/boundary-matcher-slash-normalization-and-wildcard-precedence.intent")),
     ("spec/intent/discovered-terminal-metadata-redaction.intent", include_str!("../../../spec/intent/discovered-terminal-metadata-redaction.intent")),
     ("spec/intent/pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.intent", include_str!("../../../spec/intent/pool-idle-probe-home-store-reuse-and-preflight-fsmonitor.intent")),
+    ("spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent", include_str!("../../../spec/intent/postgres-topo-lock-guard-migrated-dml-and-session-counters.intent")),
+    ("spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent", include_str!("../../../spec/intent/interventions-auto-recovery-exclusion-and-human-intent-index.intent")),
+    ("spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent", include_str!("../../../spec/intent/quota-pool-aimd-recovery-and-failover-selection.intent")),
+    ("spec/intent/checkpoint-handoff-work-evidence-preservation.intent", include_str!("../../../spec/intent/checkpoint-handoff-work-evidence-preservation.intent")),
+    ("spec/intent/ui-eval-origin-isolated-auth-and-commit-pinned-l15-ratchet.intent", include_str!("../../../spec/intent/ui-eval-origin-isolated-auth-and-commit-pinned-l15-ratchet.intent")),
+    ("spec/intent/web-agents-two-screen-and-readonly-settings-contract.intent", include_str!("../../../spec/intent/web-agents-two-screen-and-readonly-settings-contract.intent")),
 ];
 
 const NEW_SPECS: [SpecSource; 3] = [
@@ -666,7 +672,7 @@ fn phase7_all_22_specs_verify_strictly_and_anchor_real_oracles() {
         real_tests.contains("deep2_hardening"),
         "integration test targets must be discoverable"
     );
-    assert_eq!(ALL_SPECS.len(), 40);
+    assert_eq!(ALL_SPECS.len(), 46);
     let mut on_disk = BTreeSet::new();
     for entry in fs::read_dir(root.join("spec/intent")).expect("spec/intent") {
         let path = entry.expect("entry").path();
@@ -1919,7 +1925,7 @@ fn audit95_bridge_control_sgr_and_remote_inventory_redaction() {
     use spawn_node_proto::terminal_bridge::{BridgeOscStatus, NodeTerminalSummary, RemoteRawSnapshot};
     let osc = BridgeOscStatus { state: "working".into(), kind: None, progress: None, app: "x\u{1b}]52;c;ZGF0YQ==\u{7}".into(), title: String::new(), msg: String::new() };
     assert!(osc.validate().is_err(), "OSC 52 control in app must fail");
-    let summary = NodeTerminalSummary { structured_driver: false, driver_kind: None, local: "t1".into(), name: None, origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cwd: "/tmp".into(), title: "title".into(), argv: vec![], labels: BTreeMap::new(), cols: 80, rows: 24, agent: Some("claude\u{1b}x".into()), agent_status: AgentStatus::Unknown, current_activity: None, screen_preview: None, session: None, telemetry: None, turn: 0, keep: false };
+    let summary = NodeTerminalSummary { structured_driver: false, driver_kind: None, local: "t1".into(), name: None, origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cwd: "/tmp".into(), title: "title".into(), argv: vec![], labels: BTreeMap::new(), cols: 80, rows: 24, agent: Some("claude\u{1b}x".into()), agent_status: AgentStatus::Unknown, agent_phase: None, current_activity: None, screen_preview: None, session: None, telemetry: None, turn: 0, keep: false };
     assert!(summary.validate().is_err(), "ESC in agent must fail");
     let raw = RemoteRawSnapshot { local: "t1".into(), origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cols: 80, rows: 24, title: None, raw_vt: None, raw_text: None, how: Some("screen\u{7}".into()), complete: true, why: None, osc_status: None, agent: None, agent_status: AgentStatus::Unknown, turn: 0, t3_json: None };
     assert!(raw.validate().is_err(), "BEL in how must fail");
@@ -1929,7 +1935,7 @@ fn audit95_bridge_control_sgr_and_remote_inventory_redaction() {
     assert!(styled.iter().any(|l| l.contains("\u{1b}[1;32m")), "{styled:?}");
     assert_eq!(snap.agent(), Some("claude"));
     assert!(snap.rule().is_some_and(|r| r.contains("[redacted]") && !r.contains("sk-ant-")));
-    let secret = NodeTerminalSummary { structured_driver: false, driver_kind: None, local: "t2".into(), name: None, origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cwd: "/tmp".into(), title: "title sk-ant-0123456789abcdef".into(), argv: vec![], labels: BTreeMap::new(), cols: 80, rows: 24, agent: Some("claude sk-ant-0123456789abcdef".into()), agent_status: AgentStatus::Working, current_activity: Some("act sk-ant-0123456789abcdef".into()), screen_preview: Some(vec!["screen sk-ant-0123456789abcdef".into()]), session: None, telemetry: None, turn: 0, keep: false };
+    let secret = NodeTerminalSummary { structured_driver: false, driver_kind: None, local: "t2".into(), name: None, origin: TerminalOrigin::External {}, state: TerminalLiveState::Live { pid: None }, cwd: "/tmp".into(), title: "title sk-ant-0123456789abcdef".into(), argv: vec![], labels: BTreeMap::new(), cols: 80, rows: 24, agent: Some("claude sk-ant-0123456789abcdef".into()), agent_status: AgentStatus::Working, agent_phase: None, current_activity: Some("act sk-ant-0123456789abcdef".into()), screen_preview: Some(vec!["screen sk-ant-0123456789abcdef".into()]), session: None, telemetry: None, turn: 0, keep: false };
     assert!(secret.validate().is_ok());
     let encoded = serde_json::to_string(&secret.to_discovered("n1")).expect("json");
     assert!(!encoded.contains("sk-ant-") && encoded.contains("[redacted]"), "{encoded}");

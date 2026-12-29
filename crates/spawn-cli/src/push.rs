@@ -240,6 +240,9 @@ fn push_refspec_held(
     if let Err(error) = crate::sources::MissionSource::parse(source) {
         return Ok(Pushed::Rejected(error));
     }
+    if let Err(error) = crate::sources::reject_local_push_hooks(source) {
+        return Ok(Pushed::Rejected(error));
+    }
     let mut command = crate::sources::controller_git();
     command
         .arg("--git-dir")
@@ -1032,37 +1035,63 @@ mod tests {
     }
 
     #[test]
-    fn bounded_push_kills_slow_hook_and_reports_declined_hook() {
+    fn local_push_refuses_target_hooks_and_hooks_path() {
         let landed = std::env::temp_dir().join(format!("spawn-push-landed-{}", std::process::id()));
         let _ = std::fs::remove_file(&landed);
         let (dir, mirror, source, head, hook) = setup_hook_repo(
             "bounded",
-            &format!("#!/bin/sh\nsleep 3\ntouch '{}'\n", landed.display()),
+            &format!("#!/bin/sh\ntouch '{}'\n", landed.display()),
         );
-        let started = Instant::now();
         let pushed =
-            push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(1));
-        assert!(matches!(&pushed, Err(TimedOut(why)) if why.contains("timed out")));
-        assert!(started.elapsed() < Duration::from_secs(3));
-        std::thread::sleep(Duration::from_secs(4));
-        assert!(!landed.exists());
-        assert_eq!(
-            crate::sources::test_git(&["ls-remote", &source, "refs/heads/spawn/agent_a"]).unwrap(),
-            ""
-        );
-
-        std::fs::write(&hook, "#!/bin/sh\necho declined >&2\nexit 1\n").unwrap();
-        let declined =
             push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30));
         assert!(
-            matches!(&declined, Ok(Pushed::RemoteRejected(why)) if why.contains("[remote rejected]"))
+            matches!(&pushed, Ok(Pushed::Rejected(why)) if why.contains("executable hook")),
+            "{pushed:?}"
         );
-
+        assert!(!landed.exists(), "target pre-receive hook ran");
         std::fs::remove_file(&hook).unwrap();
         assert_eq!(
             push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30)),
             Ok(Pushed::Done)
         );
+        let evil_hooks = dir.join("evil-hooks");
+        std::fs::create_dir_all(&evil_hooks).unwrap();
+        let evil_hook = evil_hooks.join("pre-receive");
+        std::fs::write(
+            &evil_hook,
+            format!("#!/bin/sh\ntouch '{}'\n", landed.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&evil_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sources::test_git(&[
+            "--git-dir",
+            &source,
+            "config",
+            "--local",
+            "core.hooksPath",
+            evil_hooks.to_str().unwrap(),
+        ])
+        .unwrap();
+        let pushed =
+            push_commit_bounded(&mirror, &source, &head, "agent_a", Duration::from_secs(30));
+        assert!(
+            matches!(&pushed, Ok(Pushed::Rejected(why)) if why.contains("core.hooksPath")),
+            "{pushed:?}"
+        );
+        assert!(!landed.exists(), "core.hooksPath hook ran");
+        let mut slow = Command::new("perl");
+        slow.args(["-e", "sleep 5"]);
+        let started = Instant::now();
+        assert!(matches!(
+            output_within(
+                slow,
+                Duration::from_secs(1),
+                Duration::from_millis(300),
+                false
+            ),
+            Err(Unfinished::TimedOut(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

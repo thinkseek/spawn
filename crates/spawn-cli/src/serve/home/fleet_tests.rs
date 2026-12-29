@@ -26,6 +26,7 @@ fn live_guardian_pane(node: &str, local: &str, status: WireAgentStatus) -> Disco
         rows: 36,
         agent: Some("claude".into()),
         agent_status: status,
+        agent_phase: None,
         current_activity: Some("Watching node health".into()),
         screen_preview: Some(vec![
             "❯ watching node health".into(),

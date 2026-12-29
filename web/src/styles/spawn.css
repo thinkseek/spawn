@@ -45,17 +45,17 @@
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --page: oklch(0.205 0.006 250);
-  --canvas: oklch(0.225 0.006 250);
-  --surface: oklch(0.245 0.007 250);
-  --inset: oklch(0.225 0.006 250);
-  --hover: oklch(0.275 0.007 250);
-  --selected: oklch(0.305 0.008 250);
-  --line: oklch(0.30 0.007 250);
-  --line-strong: oklch(0.36 0.008 250);
+  --page: oklch(0.160 0.006 250);
+  --canvas: oklch(0.192 0.006 250);
+  --surface: oklch(0.242 0.007 250);
+  --inset: oklch(0.280 0.008 250);
+  --hover: oklch(0.300 0.008 250);
+  --selected: oklch(0.330 0.009 250);
+  --line: oklch(0.335 0.008 250);
+  --line-strong: oklch(0.405 0.009 250);
   --ink: oklch(0.93 0.004 250);
   --ink-2: oklch(0.80 0.008 250);
-  --ink-3: oklch(0.72 0.01 250);
+  --ink-3: oklch(0.74 0.01 250);
   --accent: oklch(0.72 0.055 245);
   --accent-fg: oklch(0.20 0.01 250);
   --accent-ink: oklch(0.78 0.05 245);
@@ -616,6 +616,26 @@ kbd {
   body .ui-buttonc[data-size="md"] { --h: 44px; }
   body .ui-buttonc[data-size="lg"] { --h: 44px; }
   body .ui-seg[data-size] { --ui-seg-h: 44px; }
+}
+
+/* Keep disabled primary buttons crisp and readable (>= 5:1) instead of low-opacity wash. */
+button.bg-primary.text-primary-foreground:disabled,
+body .ui-buttonc[data-variant="primary"]:disabled {
+  opacity: 1;
+  background: color-mix(in oklch, var(--accent) 16%, var(--surface));
+  color: var(--ink-2);
+  box-shadow: var(--shadow-hairline);
+}
+
+/* ShowView topology guide edges: >= 3:1 contrast against --page in both themes. */
+.show-topology-stage svg g[fill="none"][stroke],
+.show-topology-stage svg g[fill="none"] > path {
+  stroke: color-mix(in oklch, var(--ink-2) 68%, var(--page));
+  stroke-width: 1.5;
+}
+.show-topology-stage svg circle[stroke-dasharray] {
+  stroke: color-mix(in oklch, var(--ink-3) 75%, var(--page));
+  stroke-width: 1.25;
 }
 
 @media (prefers-reduced-motion: reduce) {

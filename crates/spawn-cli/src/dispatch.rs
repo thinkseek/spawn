@@ -693,9 +693,7 @@ fn record_list<'a>(bundle: &'a Value, key: &str) -> Result<&'a [Value], String> 
         .ok_or_else(|| format!("dispatch records: missing array `{key}`"))
 }
 
-fn now_ms() -> i64 {
-    spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
-}
+use spawn_core::time::now_ms;
 
 fn submit(
     store: &PostgresStore,

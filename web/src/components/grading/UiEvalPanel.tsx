@@ -51,19 +51,34 @@ export function UiEvalPanel({ snapshot }: { snapshot: UiEvalSnapshot | null }) {
   const { locale, t } = useLocale();
   const empty = !snapshot || snapshot.projects.length === 0;
   const when = (ms: number) => ms ? new Date(ms).toLocaleString(locale === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—";
+  if (empty) {
+    const emptyNote = t(
+      "尚无评估快照 · 完成首次 5 站巡检后自动呈现（零基反通胀，不补造分数）",
+      "No evaluation snapshot yet · populates automatically after the first 5-site audit (zero-based, never padded)",
+    );
+    return (
+      <section
+        data-testid="ui-eval-panel"
+        aria-label={t("跨项目 Web & UI 评估", "Cross-project Web & UI evaluation")}
+        className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-card border border-surface-border bg-surface px-3.5 py-2 shadow-hairline"
+      >
+        <Gauge size={14} className="shrink-0 text-faint-foreground" aria-hidden="true" />
+        <span className="text-caption font-semibold text-foreground">
+          {t("跨项目 Web & UI 评估", "Cross-project Web & UI evaluation")}
+        </span>
+        <span className="order-last w-full text-caption text-muted-foreground sm:order-none sm:w-auto sm:min-w-0 sm:flex-1 sm:truncate" title={emptyNote}>
+          {emptyNote}
+        </span>
+        <Badge tone="neutral" className="ml-auto sm:ml-0">{t("暂无报告", "No report")}</Badge>
+      </section>
+    );
+  }
+  const metaText = `${snapshot.evaluator_version} · ${when(snapshot.generated_at_ms)}`;
   return (
     <Card data-testid="ui-eval-panel">
-      <CardHeader icon={<Gauge size={14} />} title={t("跨项目 Web & UI 评估（5 站 · 零基反通胀）", "Cross-project Web & UI evaluation (5 sites · zero-based anti-inflation)")} meta={snapshot ? <span className="tnum min-w-0 truncate text-caption text-muted-foreground">{snapshot.evaluator_version} · {when(snapshot.generated_at_ms)}</span> : <span className="text-caption text-faint-foreground">{t("暂无报告", "No report")}</span>} />
+      <CardHeader icon={<Gauge size={14} />} title={t("跨项目 Web & UI 评估（5 站 · 零基反通胀）", "Cross-project Web & UI evaluation (5 sites · zero-based anti-inflation)")} meta={<span className="tnum min-w-0 truncate text-caption text-muted-foreground" title={metaText}>{metaText}</span>} />
       <div className="p-3">
-        {empty ? (
-          <div className="flex flex-col items-center gap-1.5 rounded-card border border-dashed border-surface-border px-4 py-6 text-center">
-            <Gauge size={20} className="text-faint-foreground" aria-hidden="true" />
-            <p className="text-label font-medium text-foreground">{t("尚无跨项目 UI 评估快照", "No cross-project UI evaluation snapshot yet")}</p>
-            <p className="max-w-[56ch] text-caption text-muted-foreground">{t("按 5 站六轴零基标尺与纯 L1 门禁计数展示；完成首次跨站巡检评估并写入快照后自动呈现，未评估站点不补造分数。", "Zero-based six-axis scores with pure L1 counts; populated automatically after the cross-site evaluation snapshot is published. Unassessed sites are never padded.")}</p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">{snapshot.projects.map((p) => <SiteCard key={p.project} p={p} />)}</div>
-        )}
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-3">{snapshot.projects.map((p) => <SiteCard key={p.project} p={p} />)}</div>
       </div>
     </Card>
   );

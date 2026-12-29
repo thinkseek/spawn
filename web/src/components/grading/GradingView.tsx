@@ -237,7 +237,7 @@ export function GradingView({
                   return (
                     <section key={g.id} className="min-w-0">
                       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 bg-inset/40 px-4 py-2.5">
-                        {g.grade && <Badge tone={gradeTone(g.grade)}>{g.grade}</Badge>}
+                        {g.grade && <Badge tone={gradeTone(g.grade)}>{g.grade.toUpperCase()}</Badge>}
                         <h3 className="text-label font-semibold text-foreground">{t(zhName, enName)}</h3>
                         <span className="min-w-0 flex-1 basis-48 text-caption text-muted-foreground">
                           {t(zhRole, enRole)}
@@ -266,8 +266,8 @@ export function GradingView({
                             const ps = stats?.get(p.preset_id) ?? null;
                             const lb = boardByPreset.get(p.preset_id) ?? null;
                             const grades = [
-                              p.calibrated_grade && t(`校准 ${p.calibrated_grade}`, `calibrated ${p.calibrated_grade}`),
-                              p.onboarded_grade && t(`入职 ${p.onboarded_grade}`, `onboarded ${p.onboarded_grade}`),
+                              p.calibrated_grade && t(`校准 ${p.calibrated_grade.toUpperCase()}`, `calibrated ${p.calibrated_grade.toUpperCase()}`),
+                              p.onboarded_grade && t(`入职 ${p.onboarded_grade.toUpperCase()}`, `onboarded ${p.onboarded_grade.toUpperCase()}`),
                             ].filter(Boolean);
                             const statItems = lb
                               ? [
@@ -305,11 +305,11 @@ export function GradingView({
                                         tone="info"
                                         icon={<Lock size={11} />}
                                         title={t(
-                                          `评级锁定在 ${p.locked_grade}，校准不会改动`,
-                                          `Grade locked at ${p.locked_grade}; calibration leaves it alone`,
+                                          `评级锁定在 ${p.locked_grade.toUpperCase()}，校准不会改动`,
+                                          `Grade locked at ${p.locked_grade.toUpperCase()}; calibration leaves it alone`,
                                         )}
                                       >
-                                        {t(`锁定 ${p.locked_grade}`, `locked ${p.locked_grade}`)}
+                                        {t(`锁定 ${p.locked_grade.toUpperCase()}`, `locked ${p.locked_grade.toUpperCase()}`)}
                                       </Badge>
                                     )}
                                     {lb?.canary_due && (
@@ -647,7 +647,7 @@ function EpisodeRow({
         </a>
         <Badge tone={outcomeTone(episode.outcome)}>{trKey(locale, OUTCOME_LABELS, episode.outcome)}</Badge>
         {episode.state !== episode.outcome && <Badge tone="neutral">{episode.state}</Badge>}
-        <Badge tone={gradeTone(episode.difficulty)}>{episode.difficulty}</Badge>
+        <Badge tone={gradeTone(episode.difficulty)}>{episode.difficulty.toUpperCase()}</Badge>
         {episode.preset_id && (
           <span className="min-w-0 max-w-full truncate font-mono text-micro text-muted-foreground">
             {rerouted ? `${episode.first_preset_id} → ${episode.preset_id}` : episode.preset_id}
@@ -840,7 +840,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
             value={difficulty}
             onChange={setDifficulty}
             itemClassName="font-mono uppercase"
-            options={(["l1", "l2", "l3"] as const).map((g) => ({ id: g, label: g }))}
+            options={(["l1", "l2", "l3"] as const).map((g) => ({ id: g, label: g.toUpperCase() }))}
           />
         </div>
 
@@ -855,7 +855,7 @@ function ResourceRoutingSection({ routing }: { routing: ResourceRoutingCatalog }
                     {selected.engine}/{selected.model_label}
                   </span>
                   <Badge tone="neutral">{selected.node_name}</Badge>
-                  <Badge tone={gradeTone(selected.routing_grade)}>{selected.routing_grade}</Badge>
+                  <Badge tone={gradeTone(selected.routing_grade)}>{selected.routing_grade.toUpperCase()}</Badge>
                   <Badge tone={selected.billing_mode === "subscription" ? "info" : "neutral"}>
                     {trKey(locale, BILLING_LABELS, selected.billing_mode)}
                   </Badge>
