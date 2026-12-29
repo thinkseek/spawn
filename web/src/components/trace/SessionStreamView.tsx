@@ -135,7 +135,7 @@ function StepRow(p: { step: StreamStep; expanded: boolean; onToggle: () => void 
         onClick={onToggle}
         aria-expanded={expanded}
         className={cx(
-          "flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-hover sm:px-4",
+          "flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-hover pointer-coarse:min-h-11 sm:px-4",
           FOCUS_RING_INSET,
         )}
       >
@@ -198,7 +198,7 @@ function StepRow(p: { step: StreamStep; expanded: boolean; onToggle: () => void 
             </ToneChip>
           )}
           {step.status === "failed" && step.outcome && (
-            <ToneChip tone="fail" className="max-w-28 truncate font-mono">
+            <ToneChip tone="fail" className="max-w-28 truncate font-mono" title={step.outcome}>
               {step.outcome}
             </ToneChip>
           )}
@@ -401,7 +401,7 @@ function TurnCardSlot(p: {
                       data-testid="noise-fold"
                       onClick={() => p.onReveal(row.ids)}
                       className={cx(
-                        "w-full px-3 py-1 text-left text-micro text-faint-foreground hover:bg-surface-hover sm:px-4",
+                        "w-full px-3 py-1 text-left text-micro text-faint-foreground hover:bg-surface-hover pointer-coarse:min-h-11 sm:px-4",
                         FOCUS_RING_INSET,
                       )}
                     >
@@ -421,7 +421,7 @@ function TurnCardSlot(p: {
                   onClick={() => p.onToggleShowAll(turn.id)}
                   aria-expanded={showAllSteps}
                   className={cx(
-                    "inline-flex items-center gap-1 rounded-chip px-2 py-1 text-micro font-medium text-info transition-colors hover:bg-surface-hover",
+                    "inline-flex items-center gap-1 rounded-chip px-2 py-1 text-micro font-medium text-info transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
                     FOCUS_RING_INSET,
                   )}
                 >
@@ -610,7 +610,7 @@ export function SessionStreamView(p: {
 
   const chipBtn = (active: boolean) =>
     cx(
-      "inline-flex items-center rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-10 pointer-coarse:px-2.5",
+      "inline-flex items-center justify-center rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5",
       FOCUS_RING_INSET,
       active
         ? "bg-surface-selected text-foreground shadow-hairline"
@@ -627,7 +627,7 @@ export function SessionStreamView(p: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-surface-border px-4 py-1.5 sm:px-5">
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1.5 border-b border-surface-border px-3 py-1 sm:min-h-11 sm:gap-2 sm:px-5 sm:py-1.5">
         {header}
         <div role="group" aria-label={t("步骤筛选", "Step filter")} className="ml-auto flex items-center gap-1">
           {(
@@ -677,7 +677,7 @@ export function SessionStreamView(p: {
             </button>
           ))}
         </div>
-        <label className="flex h-6 items-center gap-1 rounded border border-surface-border px-1.5 text-muted-foreground pointer-coarse:h-10 pointer-coarse:px-2.5">
+        <label className="flex h-6 items-center gap-1 rounded border border-surface-border px-1.5 text-muted-foreground pointer-coarse:h-11 pointer-coarse:px-2.5">
           <Search size={12} aria-hidden="true" />
           <input
             type="search"
@@ -685,7 +685,7 @@ export function SessionStreamView(p: {
             onChange={(e) => setQuery(e.target.value)}
             aria-label={t("查找步骤（展开被隐藏的匹配项）", "Find steps (shows hidden matches)")}
             placeholder={t("查找", "Find")}
-            className="w-24 bg-transparent text-micro text-foreground outline-none placeholder:text-faint-foreground sm:w-28"
+            className="h-full w-24 bg-transparent text-micro text-foreground outline-none placeholder:text-faint-foreground sm:w-28"
           />
         </label>
         {!readOnly && (
@@ -699,7 +699,7 @@ export function SessionStreamView(p: {
             aria-pressed={sideChat.kind !== "discarded"}
             title={t("选中文字后点击即可就选中内容提问", "Select text first to ask about it")}
             className={cx(
-              "inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:min-h-10 pointer-coarse:px-2.5",
+              "inline-flex items-center justify-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5",
               FOCUS_RING_INSET,
             )}
           >
@@ -709,7 +709,7 @@ export function SessionStreamView(p: {
         )}
       </div>
 
-      <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-surface-border bg-inset/40 px-4 py-2 text-micro sm:px-5">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-surface-border bg-inset/40 px-3 py-1.5 text-micro sm:gap-x-4 sm:gap-y-1.5 sm:px-5 sm:py-2">
         {counters.map(([n, label, cls]) => (
           <span key={label} className="tnum text-muted-foreground">
             <strong className={cx("font-semibold", cls ?? "text-foreground")}>{n}</strong> {label}
@@ -797,7 +797,10 @@ export function SessionStreamView(p: {
           }}
         />
         {minimap.length > 1 && (
-          <nav aria-label={t("轮次缩略图", "Turn minimap")} className="relative w-1.5 shrink-0 bg-inset">
+          <nav
+            aria-label={t("轮次缩略图", "Turn minimap")}
+            className="relative hidden w-1.5 shrink-0 bg-inset sm:block pointer-coarse:hidden"
+          >
             {minimap.map((mark, index) => {
               const turn = model.turns[index];
               const title = [

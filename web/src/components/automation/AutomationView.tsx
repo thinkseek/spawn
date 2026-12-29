@@ -113,7 +113,7 @@ export function AutomationView(p: {
             href="#/scorecard"
             onClick={(e) => handleHashLinkClick(e, "#/scorecard", onNavigateHash)}
             className={cx(
-              "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption font-medium pointer-coarse:min-h-10",
+              "inline-flex h-7 items-center justify-center gap-1 rounded-control px-2 text-caption font-medium pointer-coarse:min-h-11 pointer-coarse:min-w-11",
               "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
             )}
@@ -136,7 +136,9 @@ export function AutomationView(p: {
       }
     >
       <div className="mx-auto flex max-w-[1440px] flex-col gap-5">
-        <AutomationsView canMutate={!readOnly} />
+        <div className="pointer-coarse:[&_button]:min-h-11! pointer-coarse:[&_button]:min-w-11!">
+          <AutomationsView canMutate={!readOnly} />
+        </div>
 
         {!data && missions.error ? (
           <Card className="p-5">
@@ -225,6 +227,7 @@ export function AutomationView(p: {
                           <a
                             href={projectHash}
                             onClick={(e) => handleHashLinkClick(e, projectHash, onNavigateHash)}
+                            title={label}
                             className={cx(
                               "min-w-0 truncate rounded-chip text-label font-semibold text-foreground hover:underline",
                               FOCUS_RING,
@@ -240,7 +243,10 @@ export function AutomationView(p: {
                           </span>
                         </div>
                         {m.halted && (
-                          <p className="mt-1 truncate text-caption text-destructive">
+                          <p
+                            className="mt-1 truncate text-caption text-destructive"
+                            title={localizeHaltReason(m.halted, locale)}
+                          >
                             {localizeHaltReason(m.halted, locale)}
                           </p>
                         )}
@@ -250,7 +256,7 @@ export function AutomationView(p: {
                           </p>
                         )}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 pointer-coarse:[&_button]:min-h-11! pointer-coarse:[&_button]:min-w-11!">
                         <MissionQuickActions mission={m} readOnly={readOnly} />
                         <a
                           href={projectHash}
@@ -390,6 +396,15 @@ export function AutomationView(p: {
                           )
                         : null;
                       const gradingHash = withRouteContext("#/grading", ctx);
+                      const runMeta = [
+                        row.missionLabel,
+                        row.updatedAt > 0 ? relativeTime(row.updatedAt, locale) : null,
+                        row.task.last_gate?.verdict
+                          ? `${t("门禁", "Gate")}: ${verdictLabel(row.task.last_gate.verdict, locale)}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ");
                       return (
                         <li
                           key={`${row.missionId ?? "m"}:${row.task.id ?? row.title}:${row.updatedAt}`}
@@ -403,6 +418,7 @@ export function AutomationView(p: {
                               <a
                                 href={taskHash}
                                 onClick={(e) => handleHashLinkClick(e, taskHash, onNavigateHash)}
+                                title={row.title}
                                 className={cx(
                                   "min-w-0 truncate rounded-chip text-label font-medium text-foreground hover:underline",
                                   FOCUS_RING,
@@ -411,11 +427,8 @@ export function AutomationView(p: {
                                 {row.title}
                               </a>
                             </div>
-                            <p className="mt-0.5 truncate text-micro text-faint-foreground">
-                              {row.missionLabel}
-                              {row.updatedAt > 0 && ` · ${relativeTime(row.updatedAt, locale)}`}
-                              {row.task.last_gate?.verdict &&
-                                ` · ${t("门禁", "Gate")}: ${verdictLabel(row.task.last_gate.verdict, locale)}`}
+                            <p className="mt-0.5 truncate text-micro text-faint-foreground" title={runMeta}>
+                              {runMeta}
                             </p>
                           </div>
                           <div className="flex flex-wrap items-center gap-2 text-micro">

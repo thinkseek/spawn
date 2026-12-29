@@ -165,7 +165,7 @@ const Meter = (p: { pct: number | null; tone: keyof typeof METER_FILL; peak?: nu
 const Pair = ({ label, value }: { label: string; value: string }) => (
   <span className="inline-flex min-w-0 items-baseline gap-1">
     <span className="shrink-0 text-faint-foreground">{label}</span>
-    <span className="tnum truncate text-foreground">{value}</span>
+    <span className="tnum truncate text-foreground" title={value}>{value}</span>
   </span>
 );
 
@@ -365,7 +365,9 @@ function NodeCard(p: { node: HardwareNode; selected: boolean; onPick: () => void
         <div className="mt-1 flex min-w-0 items-baseline justify-between gap-2">
           <span className="text-faint-foreground">{t("内存", "Memory")}</span>
           <span className="tnum truncate text-muted-foreground">
-            {usedOfTotalText(node.mem_used_bytes, node.mem_total_bytes)}
+            {node.mem_used_bytes === null && node.mem_total_bytes === null
+              ? t("未上报", "unreported")
+              : usedOfTotalText(node.mem_used_bytes, node.mem_total_bytes)}
             {node.mem_available_bytes !== null &&
               t(` · 可用 ${formatMemBytes(node.mem_available_bytes)}`, ` · ${formatMemBytes(node.mem_available_bytes)} avail`)}
             {node.mem_used_pct !== null && ` · ${formatPct(node.mem_used_pct)}`}
@@ -552,7 +554,7 @@ function HardwareBootstrap(p: {
                   )}
                 >
                   <div className="flex min-w-0 items-center justify-between gap-2">
-                    <span className="truncate text-label font-semibold text-foreground">{node.name}</span>
+                    <span className="truncate text-label font-semibold text-foreground" title={node.name}>{node.name}</span>
                     <span className={cx("inline-flex items-center gap-1 font-medium", toneText)}>
                       <span aria-hidden="true" className={cx("size-1.5 rounded-full", toneDot)} />
                       {nodeStateLabel(node.state, locale)}
@@ -677,6 +679,49 @@ export function HardwareView({
     scopeNodes.length > 0
       ? [{ name: null, label: t("全部节点", "All nodes") }, ...scopeNodes.map((n) => ({ name: n.name, label: n.name }))]
       : [];
+  const scopedNodes = data
+    ? data.selected_node !== null
+      ? data.nodes.filter((n) => n.name === data.selected_node)
+      : data.nodes.filter((n) => n.state !== "standby")
+    : [];
+  const onlineNodes = scopedNodes.filter((n) => n.state === "live" || n.state === "active");
+  const memReportedOnline = onlineNodes.filter((n) => n.mem_total_bytes !== null && n.mem_total_bytes > 0).length;
+  const partialMem = Boolean(
+    data && data.selected_node === null && onlineNodes.length > 0 && memReportedOnline < onlineNodes.length,
+  );
+  const selectedMemMissing = Boolean(
+    data &&
+      data.selected_node !== null &&
+      scopedNodes.length > 0 &&
+      scopedNodes.every((n) => n.mem_total_bytes === null),
+  );
+  const coverageNote = data
+    ? data.selected_node !== null
+      ? selectedMemMissing
+        ? t(`${data.selected_node} · 内存未上报`, `${data.selected_node} · memory unreported`)
+        : t(`核与内存：仅 ${data.selected_node}`, `Cores & memory: ${data.selected_node} only`)
+      : partialMem
+        ? memReportedOnline === 0
+          ? t("内存：未上报", "Memory: unreported")
+          : data.summary.standby_nodes > 0
+            ? t(
+                `内存已上报 ${memReportedOnline}/${onlineNodes.length}（含 ${data.summary.standby_nodes} 台冷备）`,
+                `Memory reported ${memReportedOnline}/${onlineNodes.length} (${data.summary.standby_nodes} standby)`,
+              )
+            : t(
+                `内存已上报 ${memReportedOnline}/${onlineNodes.length}（部分节点未上报）`,
+                `Memory reported ${memReportedOnline}/${onlineNodes.length} (partial)`,
+              )
+        : data.summary.standby_nodes > 0
+          ? t(
+              `核与内存：活跃节点合计（含 ${data.summary.standby_nodes} 台冷备）`,
+              `Active nodes total (${data.summary.standby_nodes} cold standby)`,
+            )
+          : t("核与内存：全部节点合计", "Cores & memory: all nodes")
+    : "";
+  const trendMeta = data
+    ? `${data.selected_node ?? t("全部节点", "All nodes")} · ${t(`近 ${data.window}`, `last ${data.window}`)} · ${stepWords(data.step_ms, locale)}`
+    : "";
 
   return (
     <PageShell
@@ -708,19 +753,21 @@ export function HardwareView({
                         : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
                     )}
                   >
-                    <span className="truncate">{opt.label}</span>
+                    <span className="truncate" title={opt.label}>{opt.label}</span>
                   </button>
                 );
               })}
             </div>
           )}
-          <SegmentedControl
-            size="sm"
-            aria-label={t("时间窗", "Time window")}
-            value={windowSpan}
-            onChange={setWindowSpan}
-            options={HARDWARE_WINDOWS.map((w) => ({ value: w, label: w }))}
-          />
+          <div className="inline-flex shrink-0 pointer-coarse:[&_[role=radio]]:min-w-11! pointer-coarse:[&_[role=radio]]:min-h-11! [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
+            <SegmentedControl
+              size="sm"
+              aria-label={t("时间窗", "Time window")}
+              value={windowSpan}
+              onChange={setWindowSpan}
+              options={HARDWARE_WINDOWS.map((w) => ({ value: w, label: w, ariaLabel: w }))}
+            />
+          </div>
           <LinkHealthBadge compact />
           <LiveStatus
             error={sanitizeLinkError(poll.error)}
@@ -767,12 +814,19 @@ export function HardwareView({
                   <Meter pct={data.summary.current_mem_used_pct} peak={data.summary.peak_mem_used_pct} tone="mem" />
                   <div className="flex min-w-0 flex-wrap gap-x-3 gap-y-0.5">
                     <span className="tnum text-foreground">
-                      {usedOfTotalText(
-                        data.summary.total_mem_bytes > 0 ? data.summary.used_mem_bytes : null,
-                        data.summary.total_mem_bytes > 0 ? data.summary.total_mem_bytes : null,
-                      )}
+                      {selectedMemMissing || (partialMem && memReportedOnline === 0)
+                        ? t("未上报", "unreported")
+                        : usedOfTotalText(
+                            data.summary.total_mem_bytes > 0 ? data.summary.used_mem_bytes : null,
+                            data.summary.total_mem_bytes > 0 ? data.summary.total_mem_bytes : null,
+                          )}
                     </span>
                     <Pair label={t("峰值", "peak")} value={formatPct(data.summary.peak_mem_used_pct)} />
+                    {partialMem && memReportedOnline > 0 && (
+                      <span className="tnum text-micro text-warning">
+                        {t(`已上报 ${memReportedOnline}/${onlineNodes.length}`, `${memReportedOnline}/${onlineNodes.length} reported`)}
+                      </span>
+                    )}
                   </div>
                 </>
               }
@@ -805,7 +859,13 @@ export function HardwareView({
                     <Pair label={t("核", "cores")} value={data.summary.total_cores > 0 ? String(data.summary.total_cores) : "—"} />
                     <Pair
                       label={t("内存", "mem")}
-                      value={data.summary.total_mem_bytes > 0 ? formatMemBytes(data.summary.total_mem_bytes) : "—"}
+                      value={
+                        selectedMemMissing
+                          ? t("未上报", "unreported")
+                          : data.summary.total_mem_bytes > 0
+                            ? formatMemBytes(data.summary.total_mem_bytes)
+                            : "—"
+                      }
                     />
                     {data.summary.total_disk_bytes > 0 && (
                       <Pair
@@ -818,12 +878,8 @@ export function HardwareView({
                       />
                     )}
                   </div>
-                  <span className="truncate text-micro text-faint-foreground">
-                    {data.selected_node !== null
-                      ? t(`核与内存：仅 ${data.selected_node}`, `Cores & memory: ${data.selected_node} only`)
-                      : data.summary.standby_nodes > 0
-                        ? t(`核与内存：活跃节点合计（含 ${data.summary.standby_nodes} 台冷备）`, `Active nodes total (${data.summary.standby_nodes} cold standby)`)
-                        : t("核与内存：全部节点合计", "Cores & memory: all nodes")}
+                  <span className="truncate text-micro text-faint-foreground" title={coverageNote}>
+                    {coverageNote}
                   </span>
                 </>
               }
@@ -839,9 +895,8 @@ export function HardwareView({
                   {switching && (
                     <span aria-hidden="true" className="inline-block size-1.5 shrink-0 animate-spawn-pulse rounded-full bg-info" />
                   )}
-                  <span className="min-w-0 truncate">
-                    {data.selected_node ?? t("全部节点", "All nodes")} · {t(`近 ${data.window}`, `last ${data.window}`)} ·{" "}
-                    {stepWords(data.step_ms, locale)}
+                  <span className="min-w-0 truncate" title={trendMeta}>
+                    {trendMeta}
                   </span>
                 </span>
               }

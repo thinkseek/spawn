@@ -215,7 +215,9 @@ export function ScorecardView({
       }
       actions={
         <>
-          <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
+          <div className="inline-flex shrink-0 pointer-coarse:[&_button]:min-h-11 pointer-coarse:[&_button]:min-w-11 pointer-coarse:[&_button]:justify-center">
+            <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
+          </div>
           <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 max-w-44 sm:max-w-56 pointer-coarse:h-11" />
           <LiveStatus
             error={scorecard.error}
@@ -309,9 +311,12 @@ function ScopeSelect(p: {
   className?: string;
 }) {
   const { locale, t } = useLocale();
+  const currentLabel =
+    p.value === null ? t("全部作用域", "All scopes") : missionOption(p.value, p.titles.get(p.value), locale);
   return (
     <select
       aria-label={t("作用域", "Scope")}
+      title={currentLabel}
       value={p.value === null ? "" : String(p.value)}
       onChange={(e) => p.onChange(e.target.value === "" ? null : Number(e.target.value))}
       className={cx(
@@ -450,15 +455,17 @@ function trustTone(v: number | null): { text: string; bar: string } {
 function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
   const { locale, t } = useLocale();
   const mark = trendMark(trust.trend, "higher", locale);
-  const tone = trustTone(trust.value);
+  const trustValue = trust.n > 0 ? trust.value : null;
+  const tone = trustTone(trustValue);
   const pct = (v: number | null) => (v === null ? "—" : `${(v * 100).toFixed(1)}%`);
+  const pillarVal = (v: number | null, denom: number) => (trust.n <= 0 || denom <= 0 ? null : v);
   const { completion, clean_first_pass, hands_off, verification } = trust.pillars;
   const pillars = [
-    { key: "completion", label: t("交付成活率", "Completion"), w: completion.weight, v: completion.value, sub: `${completion.passed}/${completion.total}` },
-    { key: "clean_first_pass", label: t("无摩擦首通率", "Clean 1st-pass"), w: clean_first_pass.weight, v: clean_first_pass.value, sub: `${clean_first_pass.passed}/${clean_first_pass.total}` },
-    { key: "hands_off", label: t("零打扰自治率", "Hands-off"), w: hands_off.weight, v: hands_off.value, sub: t(`${hands_off.interventions} 次介入`, `${hands_off.interventions} intv`) },
+    { key: "completion", label: t("交付成活率", "Completion"), w: completion.weight, v: pillarVal(completion.value, completion.total), sub: `${completion.passed}/${completion.total}` },
+    { key: "clean_first_pass", label: t("无摩擦首通率", "Clean 1st-pass"), w: clean_first_pass.weight, v: pillarVal(clean_first_pass.value, clean_first_pass.total), sub: `${clean_first_pass.passed}/${clean_first_pass.total}` },
+    { key: "hands_off", label: t("零打扰自治率", "Hands-off"), w: hands_off.weight, v: pillarVal(hands_off.value, hands_off.landed), sub: t(`${hands_off.interventions} 次介入`, `${hands_off.interventions} intv`) },
     ...(verification.total > 0
-      ? [{ key: "verification", label: t("验真恢复真实率", "Verify truth"), w: verification.weight, v: verification.value, sub: `${verification.passed}/${verification.total}${verification.rolling_7d ? " (7d)" : ""}` }]
+      ? [{ key: "verification", label: t("验真恢复真实率", "Verify truth"), w: verification.weight, v: pillarVal(verification.value, verification.total), sub: `${verification.passed}/${verification.total}${verification.rolling_7d ? " (7d)" : ""}` }]
       : []),
   ];
   return (
@@ -474,15 +481,15 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           </span>
           <a
             href="#/grading"
-            className={cx("inline-flex items-center gap-0.5 text-micro text-info hover:underline", FOCUS_RING)}
+            className={cx("inline-flex items-center gap-0.5 text-micro text-info hover:underline pointer-coarse:min-h-11", FOCUS_RING)}
           >
             <span>{t("看 Model × Harness 评估与 RSI 诊断", "Model × Harness Evaluator & RSI")}</span>
             <ArrowUpRight size={11} />
           </a>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {trust.enough && trust.value !== null ? (
-            <span className={cx("tnum font-mono text-title-lg font-bold", tone.text)}>{pct(trust.value)}</span>
+          {trust.enough && trustValue !== null ? (
+            <span className={cx("tnum font-mono text-title-lg font-bold", tone.text)}>{pct(trustValue)}</span>
           ) : (
             <span className="text-caption text-muted-foreground">{t(`数据不足（n ${trust.n}，至少 ${minN}）`, `n ${trust.n}, min ${minN}`)}</span>
           )}
@@ -497,9 +504,9 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           </span>
         </div>
       </div>
-      {trust.value !== null && (
+      {trustValue !== null && (
         <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-border">
-          <div className={cx("h-full transition-all", tone.bar)} style={{ width: `${Math.min(100, Math.max(0, trust.value * 100))}%` }} />
+          <div className={cx("h-full transition-all", tone.bar)} style={{ width: `${Math.min(100, Math.max(0, trustValue * 100))}%` }} />
         </div>
       )}
       <div
@@ -511,12 +518,12 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
         {pillars.map((p) => (
           <div key={p.key} className="rounded-md border border-surface-border bg-surface px-2.5 py-2">
             <div className="flex items-center justify-between gap-1 text-micro text-muted-foreground">
-              <span className="truncate">{p.label}</span>
-              <span className="tnum shrink-0 text-faint-foreground">{p.w}%</span>
+              <span className="truncate" title={p.label}>{p.label}</span>
+              <span className="tnum shrink-0 text-faint-foreground">{p.w > 0 ? `${p.w}%` : "—"}</span>
             </div>
             <div className="mt-0.5 flex items-baseline justify-between gap-2">
               <span className={cx("tnum font-mono text-body font-semibold", trustTone(p.v).text)}>{pct(p.v)}</span>
-              <span className="tnum truncate text-micro text-faint-foreground">{p.sub}</span>
+              <span className="tnum truncate text-micro text-faint-foreground" title={p.sub}>{p.sub}</span>
             </div>
           </div>
         ))}
@@ -578,7 +585,7 @@ function DimensionTile(p: {
       {shown.enough ? (
         <div
           className="tnum truncate text-title-lg font-semibold text-foreground"
-          title={shown.title || undefined}
+          title={shown.title || shown.text}
         >
           {shown.text}
         </div>
@@ -598,11 +605,14 @@ function DimensionTile(p: {
           n {dimension.n}
         </span>
         {hasPrev && (
-          <span className="tnum min-w-0 truncate">
+          <span
+            className="tnum min-w-0 truncate"
+            title={`${t("上一窗口", "prev")} ${rawTitle(dimKey, dimension.previous) || previous}`}
+          >
             {t("上一窗口", "prev")}{" "}
             <span
               className="text-muted-foreground"
-              title={rawTitle(dimKey, dimension.previous) || undefined}
+              title={rawTitle(dimKey, dimension.previous) || previous}
             >
               {previous}
             </span>
@@ -631,7 +641,7 @@ function DimensionTile(p: {
                       <dt className="max-w-full shrink-0 truncate text-muted-foreground" title={p.title ?? p.label}>
                         {p.label}
                       </dt>
-                      <dd className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground" title={p.title}>
+                      <dd className="tnum ml-auto min-w-0 max-w-full truncate text-right text-foreground" title={p.title ?? p.value}>
                         {p.value}
                       </dd>
                     </div>
@@ -689,7 +699,7 @@ function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
                     day.trust.enough ? trustTone(day.trust.value).text : "text-faint-foreground",
                   )}
                 >
-                  {day.trust.enough && day.trust.value !== null
+                  {day.trust.n > 0 && day.trust.enough && day.trust.value !== null
                     ? `${(day.trust.value * 100).toFixed(1)}%`
                     : "—"}
                 </td>

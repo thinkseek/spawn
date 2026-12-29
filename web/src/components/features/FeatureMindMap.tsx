@@ -808,7 +808,7 @@ export function FeatureMindMap({
 
   const matchCount = layout.matchedIds.size;
   const hudButton =
-    "inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11";
+    "inline-flex h-7 items-center justify-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:min-w-11";
   const glassPill =
     "border border-surface-border bg-surface/92 shadow-card backdrop-blur-sm";
 
@@ -885,7 +885,7 @@ export function FeatureMindMap({
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             <div
               data-mindmap-hud="true"
-              className={cx("pointer-events-auto relative flex h-8 min-w-0 flex-1 basis-36 max-w-[15rem] items-center rounded-card sm:max-w-xs", glassPill)}
+              className={cx("pointer-events-auto relative flex h-8 min-w-0 flex-1 basis-36 max-w-[15rem] items-center rounded-card pointer-coarse:h-11 sm:max-w-xs", glassPill)}
             >
               <Search size={13} className="pointer-events-none absolute left-2.5 text-faint-foreground" />
               <input
@@ -936,7 +936,11 @@ export function FeatureMindMap({
             )}
 
             {focusSummary && (
-              <div data-mindmap-focus-summary="true" className={cx("tnum max-w-full truncate rounded-chip px-2.5 py-1 text-micro text-foreground", glassPill)}>
+              <div
+                data-mindmap-focus-summary="true"
+                title={`${focusSummary.title}${t(` · 依赖 ${focusSummary.outgoing} · 被依赖 ${focusSummary.incoming}`, ` · ${focusSummary.outgoing} out · ${focusSummary.incoming} in`)}`}
+                className={cx("tnum max-w-full truncate rounded-chip px-2.5 py-1 text-micro text-foreground", glassPill)}
+              >
                 <span className="font-medium">{focusSummary.title}</span>
                 <span className="text-muted-foreground">
                   {t(` · 依赖 ${focusSummary.outgoing} · 被依赖 ${focusSummary.incoming}`, ` · ${focusSummary.outgoing} out · ${focusSummary.incoming} in`)}
@@ -970,7 +974,7 @@ export function FeatureMindMap({
                     type="button"
                     onClick={() => onGroupingModeChange(mode)}
                     aria-pressed={groupingMode === mode}
-                    className={cx(chip(groupingMode === mode), "h-7 px-2", FOCUS_RING)}
+                    className={cx(chip(groupingMode === mode), "h-7 px-2 pointer-coarse:min-w-11", FOCUS_RING)}
                   >
                     {label}
                   </button>
@@ -1046,7 +1050,7 @@ export function FeatureMindMap({
                 onClick={() => toggleRelationKind(kind)}
                 aria-pressed={on}
                 className={cx(
-                  "flex h-7 items-center gap-2 rounded-control px-2 text-left text-caption transition-colors hover:bg-surface-hover",
+                  "flex h-7 items-center gap-2 rounded-control px-2 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
                   on ? "text-foreground" : "text-faint-foreground",
                   FOCUS_RING,
                 )}
@@ -1054,7 +1058,7 @@ export function FeatureMindMap({
                 <svg width="16" height="8" aria-hidden="true" className="shrink-0">
                   <line x1="1" y1="4" x2="15" y2="4" stroke={meta.strokeVar} strokeWidth="2" strokeDasharray={meta.dashArray} opacity={on ? 1 : 0.35} />
                 </svg>
-                <span className="min-w-0 flex-1 truncate">{relationLabel(kind, locale)}</span>
+                <span className="min-w-0 flex-1 truncate" title={relationLabel(kind, locale)}>{relationLabel(kind, locale)}</span>
                 <span className="tnum text-micro text-faint-foreground">{relationIndex.countsByKind[kind]}</span>
               </button>
             );
