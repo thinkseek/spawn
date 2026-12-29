@@ -128,7 +128,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                 </span>
                 <Badge tone={badgeTone}>{t(zhGrade, enGrade)}</Badge>
               </div>
-              <p className="max-w-[58ch] text-caption text-muted-foreground">
+              <p className="max-w-[65ch] text-caption text-muted-foreground">
                 {t("三步决策：两轴分类 (SemanticAxisClassifier) → 净通过画像 (CleanPassEstimator) → 全局效果打分 (GlobalEffectScorer)。",
                    "3-stage pipeline: SemanticAxisClassifier → CleanPassEstimator → GlobalEffectScorer.")}
               </p>
@@ -292,7 +292,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                   <span className="min-w-0 truncate font-mono text-label font-semibold text-foreground" title={m.model}>{m.model}</span>
                   <Badge tone="success">{t(`最佳：${m.best_harness}`, `Best: ${m.best_harness}`)}</Badge>
                 </div>
-                {m.comparison_note && <p className="max-w-[58ch] text-micro text-muted-foreground">{m.comparison_note}</p>}
+                {m.comparison_note && <p className="max-w-[65ch] text-micro text-muted-foreground">{m.comparison_note}</p>}
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {m.harnesses.map((h) => (
                     <div
@@ -359,7 +359,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                   )}
                 </>
               ) : (
-                <p className="max-w-[58ch] text-caption text-destructive">{cell.why || t("无可用候选", "No eligible candidate")}</p>
+                <p className="max-w-[65ch] text-caption text-destructive">{cell.why || t("无可用候选", "No eligible candidate")}</p>
               )}
             </div>
           ))}
@@ -374,7 +374,7 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
         />
         <div className="p-4">
           {diagnostics.length === 0 ? (
-            <p className="max-w-[58ch] text-caption text-success">{t("当前模型池、交互 SLA 与系统摩擦均健康，暂无高优 RSI 修复项。", "Pool, interactive SLA, and friction are healthy.")}</p>
+            <p className="max-w-[65ch] text-caption text-success">{t("当前模型池、交互 SLA 与系统摩擦均健康，暂无高优 RSI 修复项。", "Pool, interactive SLA, and friction are healthy.")}</p>
           ) : (
             <ul className="divide-y divide-surface-border rounded-md border border-surface-border">
               {diagnostics.map((d) => (
@@ -393,9 +393,9 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
                       <span className="min-w-0 break-words font-mono text-label font-semibold text-foreground">{d.target}</span>
                       <span className="text-micro text-faint-foreground">{d.category}</span>
                     </div>
-                    <p className="max-w-[58ch] text-caption text-foreground/90">{d.finding}</p>
+                    <p className="max-w-[65ch] text-caption text-foreground/90">{d.finding}</p>
                     {d.recommended_action && (
-                      <p className="min-w-0 max-w-[58ch] break-words text-micro text-muted-foreground">
+                      <p className="min-w-0 max-w-[65ch] break-words text-micro text-muted-foreground">
                         {`${t("建议动作：", "Action: ")}${d.recommended_action}`}
                       </p>
                     )}

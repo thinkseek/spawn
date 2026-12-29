@@ -91,42 +91,44 @@ function MobileTopology({ stage }: { stage: Stage }) {
       aria-label={t("Spawn 实时拓扑", "Spawn live topology")}
       className="flex flex-col gap-2.5 px-4 sm:hidden"
     >
-      {groups.map((g) => (
+      {groups.map((g, idx) => (
         <div key={g.key} className="rounded-card border border-surface-border bg-surface p-3 shadow-hairline">
           <div className="mb-2 flex items-center justify-between gap-2">
             <h2 className="text-caption font-semibold text-foreground">{g.title}</h2>
             <span className="tnum text-micro text-faint-foreground">{g.items.length}</span>
           </div>
-          {g.items.length === 0 ? (
-            <p className="text-caption text-faint-foreground">{t("暂无活跃节点", "No active nodes")}</p>
-          ) : (
-            <ul className="flex flex-wrap gap-1.5">
-              {g.items.map((item) => (
-                <li
-                  key={item.id}
-                  className="inline-flex max-w-full items-center gap-1.5 rounded-chip border border-surface-border bg-inset px-2 py-1 text-caption text-foreground"
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cx(
-                      "size-2 shrink-0 rounded-full",
-                      item.running === true
-                        ? "bg-success"
-                        : item.running === false
-                          ? "bg-idle-mark"
-                          : "bg-info",
+          <div className={idx === 1 ? "h-44 overflow-y-auto" : undefined}>
+            {g.items.length === 0 ? (
+              <p className="text-caption text-faint-foreground">{t("暂无活跃节点", "No active nodes")}</p>
+            ) : (
+              <ul className="flex flex-wrap gap-1.5">
+                {g.items.map((item) => (
+                  <li
+                    key={item.id}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-chip border border-surface-border bg-inset px-2 py-1 text-caption text-foreground"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cx(
+                        "size-2 shrink-0 rounded-full",
+                        item.running === true
+                          ? "bg-success"
+                          : item.running === false
+                            ? "bg-idle-mark"
+                            : "bg-info",
+                      )}
+                    />
+                    <span className="truncate">{item.label}</span>
+                    {item.running !== null && (
+                      <span className="shrink-0 text-micro text-muted-foreground">
+                        {item.running ? t("运行中", "live") : t("待命", "idle")}
+                      </span>
                     )}
-                  />
-                  <span className="truncate">{item.label}</span>
-                  {item.running !== null && (
-                    <span className="shrink-0 text-micro text-muted-foreground">
-                      {item.running ? t("运行中", "live") : t("待命", "idle")}
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </div>
       ))}
     </section>
@@ -182,7 +184,7 @@ function landedText(at: number | null, now: number, locale: Locale): string {
 
 function Missions({ missions, numbers }: { missions: RsiMission[]; numbers: ShowNumbers }) {
   const { locale, t } = useLocale();
-  if (missions.length === 0) return null;
+  if (missions.length === 0) return <div aria-hidden="true" className="min-h-[64px] sm:hidden" />;
   return (
     <div className="pointer-events-none flex min-w-0 flex-wrap gap-x-8 gap-y-2 lg:max-w-[60%]">
       {missions.slice(0, 3).map((mission) => {

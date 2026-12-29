@@ -388,7 +388,8 @@ function domProbeFn(isMobile) {
   const h1Conflict = [...document.querySelectorAll("h1")].filter((h) => vis(h) && getComputedStyle(h).whiteSpace === "nowrap").map((h) => (h.textContent || "").trim().slice(0, 24));
   const wideProse = [...document.querySelectorAll("main p, article p, .md p")].filter((p) => {
     if (!vis(p) || (p.textContent || "").trim().length < 90) return false;
-    const cs = getComputedStyle(p); if (ctx) ctx.font = cs.font;
+    const cs = getComputedStyle(p);
+    if (ctx) ctx.font = cs.font || `${cs.fontStyle || "normal"} ${cs.fontWeight || "400"} ${cs.fontSize || "15px"} ${cs.fontFamily || "sans-serif"}`;
     return p.getBoundingClientRect().width / ((ctx && ctx.measureText("0").width) || (parseFloat(cs.fontSize) || 15) * 0.55) > 70;
   }).length;
   const brokenImages = [...document.querySelectorAll("img")].filter((i) => vis(i) && i.complete && i.naturalWidth === 0).length;
