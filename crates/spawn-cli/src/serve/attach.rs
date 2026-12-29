@@ -5039,6 +5039,7 @@ mod tests {
                         osc_status: None,
                         agent: None,
                         agent_status: spawn_core::port::AgentStatus::Unknown,
+                        agent_phase: None,
                         turn: 1,
                         t3_json: None,
                     };
@@ -5187,6 +5188,7 @@ mod tests {
             osc_status: None,
             agent: None,
             agent_status: spawn_core::port::AgentStatus::Unknown,
+            agent_phase: None,
             turn: 0,
             t3_json: None,
         };
@@ -5374,6 +5376,7 @@ mod tests {
             osc_status: None,
             agent: Some("agy".into()),
             agent_status: spawn_core::port::AgentStatus::Working,
+            agent_phase: None,
             turn: 0,
             t3_json: Some(r#"{"messages":[]}"#.into()),
         };

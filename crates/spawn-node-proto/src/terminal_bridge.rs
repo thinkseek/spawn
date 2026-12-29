@@ -442,6 +442,9 @@ pub struct RemoteRawSnapshot {
     /// Fallback observed coarse agent status.
     #[serde(default = "default_agent_status")]
     pub agent_status: AgentStatus,
+    /// Optional fine-grained 7-state agent execution phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_phase: Option<AgentPhase>,
     /// Monotonic turn counter.
     #[serde(default)]
     pub turn: u64,
@@ -1437,9 +1440,46 @@ mod audit115_tests {
             osc_status: None,
             agent: Some("claude".to_string()),
             agent_status: AgentStatus::Idle,
+            agent_phase: None,
             turn: 0,
             t3_json: None,
         }
+    }
+
+    #[test]
+    fn remote_raw_snapshot_accepts_optional_agent_phase() {
+        let with_phase = br#"{"kind":"snapshot_resp","id":"snap_1","snapshot":{"local":"t13","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"complete":true,"agent":"claude","agent_status":"idle","agent_phase":"idle","turn":2}}"#;
+        let frame = parse_bridge_frame(with_phase).expect("snapshot_resp with agent_phase");
+        match frame {
+            BridgeFrame::SnapshotResp(resp) => {
+                let snap = resp.snapshot.expect("snapshot");
+                assert_eq!(snap.agent_phase, Some(AgentPhase::Idle {}));
+                assert!(
+                    serde_json::to_string(&snap)
+                        .unwrap()
+                        .contains(r#""agent_phase":"idle""#)
+                );
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let without_phase = br#"{"kind":"snapshot_resp","id":"snap_2","snapshot":{"local":"t13","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"complete":true,"agent_status":"unknown","turn":0}}"#;
+        let legacy = parse_bridge_frame(without_phase).expect("legacy snapshot_resp");
+        match legacy {
+            BridgeFrame::SnapshotResp(resp) => {
+                let snap = resp.snapshot.expect("snapshot");
+                assert_eq!(snap.agent_phase, None);
+                assert!(
+                    !serde_json::to_string(&snap)
+                        .unwrap()
+                        .contains("agent_phase")
+                );
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let bogus_phase = br#"{"kind":"snapshot_resp","id":"snap_3","snapshot":{"local":"t13","origin":{"kind":"external"},"state":{"state":"live","pid":7},"cols":80,"rows":24,"complete":true,"agent_status":"idle","agent_phase":"bogus","turn":0}}"#;
+        assert!(parse_bridge_frame(bogus_phase).is_err());
     }
 
     #[test]
