@@ -351,7 +351,7 @@ fn count_files(dir: &std::path::Path) -> usize {
 }
 
 #[test]
-fn raw_session_refused_without_recipient_key_or_backend_and_cleans_blob_on_ledger_refusal() {
+fn raw_session_refused_without_recipient_key_or_backend_retains_blob_on_transient_ledger_error() {
     let plain = b"{\"role\":\"user\",\"content\":\"hello\"}\n";
     let secret_key = ArchiveSecretKey::generate().unwrap();
     let public_key = secret_key.public_key();
@@ -405,8 +405,8 @@ fn raw_session_refused_without_recipient_key_or_backend_and_cleans_blob_on_ledge
     assert_eq!(status, 503, "body: {}", String::from_utf8_lossy(&body));
     assert_eq!(
         count_files(&raw_dir),
-        0,
-        "refused ledger call must remove the newly written segment blob"
+        1,
+        "a transient ledger error must not orphan-out the immutable segment blob"
     );
     drop(server);
     let _ = std::fs::remove_dir_all(raw_dir);

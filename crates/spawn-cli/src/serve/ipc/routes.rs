@@ -12,6 +12,7 @@ use super::IpcState;
 use super::events::{latest_cursor, serve_api_sse, serve_ndjson_events};
 use super::http::{IpcRequest, IpcResponse, write_response};
 use super::node::handle_node_route;
+use crate::serve::auth_token::{AuthPrincipal, current_epoch_ms};
 use crate::serve::{self, BAD_REQUEST, answers, approvals, route};
 
 #[cfg(test)]
@@ -178,11 +179,16 @@ pub(super) fn handle_connection_request(
             write_response(stream, &ipc_405("GET").with_close(true))?;
             return Ok(false);
         }
+        let Ok(principal) = ipc_agent_principal(req) else {
+            write_response(stream, &ipc_unauthorized().with_close(true))?;
+            return Ok(false);
+        };
+        let deadline = principal.stream_deadline(std::time::Instant::now());
         let Ok(cloned) = stream.try_clone() else {
             return Ok(false);
         };
         if req.path == "/ipc/v1/events" {
-            serve_ndjson_events(cloned, &req.query, state, shutdown);
+            serve_ndjson_events(cloned, &req.query, state, shutdown, deadline);
         } else {
             serve_api_sse(
                 cloned,
@@ -190,6 +196,7 @@ pub(super) fn handle_connection_request(
                 req.header("last-event-id"),
                 state,
                 shutdown,
+                deadline,
             );
         }
         return Ok(false);
@@ -205,8 +212,15 @@ fn ipc_405(allow: &str) -> IpcResponse {
     IpcResponse::json(405, &json!({ "error": "method not allowed" })).with_header("Allow", allow)
 }
 
+fn ipc_unauthorized() -> IpcResponse {
+    IpcResponse::json(401, &json!({ "error": "unauthorized" }))
+        .with_header("WWW-Authenticate", "Bearer")
+}
+
 fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
-    let access = ipc_agent_principal(req);
+    let Ok(access) = ipc_agent_principal(req) else {
+        return ipc_unauthorized();
+    };
     if !access.can_mutate()
         && !matches!(req.method.as_str(), "GET" | "HEAD")
         && req.path.starts_with("/api/")
@@ -296,23 +310,51 @@ fn dispatch_buffered(req: &IpcRequest, state: &IpcState) -> IpcResponse {
     handle_api_get(pattern, req, state)
 }
 
-fn ipc_agent_principal(req: &IpcRequest) -> serve::auth_token::AuthPrincipal {
-    let viewer = req
-        .header("x-spawn-role")
-        .is_some_and(|r| !matches!(r.trim().to_ascii_lowercase().as_str(), "owner" | "admin"))
-        || req
-            .header("x-spawn-viewer")
-            .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "false" | "0"))
-        || req
-            .header("authorization")
-            .is_some_and(|v| v.contains("sv1."));
-    if viewer {
-        serve::auth_token::AuthPrincipal::ReadOnlyViewer {
-            expires_at_ms: i64::MAX,
-        }
-    } else {
-        serve::auth_token::AuthPrincipal::LocalOwner
+fn viewer_expiry_ms(header: &str) -> Result<i64, ()> {
+    let token = header.split_whitespace().last().ok_or(())?;
+    let mut parts = token.split('.');
+    let (Some("sv1"), Some(exp), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(());
+    };
+    if sig.is_empty() || exp.starts_with('0') {
+        return Err(());
     }
+    let secs = exp.parse::<u64>().map_err(|_| ())?;
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| s.checked_mul(1000))
+        .ok_or(())
+}
+
+pub(super) fn ipc_agent_principal(req: &IpcRequest) -> Result<AuthPrincipal, ()> {
+    let role = req
+        .header("x-spawn-role")
+        .map(|r| r.trim().to_ascii_lowercase());
+    if role
+        .as_deref()
+        .is_some_and(|r| !matches!(r, "owner" | "admin" | "viewer"))
+    {
+        return Err(());
+    }
+    let viewer_flag = req
+        .header("x-spawn-viewer")
+        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "false" | "0"));
+    let auth = req.header("authorization").map(str::trim);
+    let token = auth.filter(|v| v.contains("sv1."));
+    let owner = matches!(role.as_deref(), None | Some("owner" | "admin"));
+    if owner && !viewer_flag && token.is_none() {
+        return Ok(AuthPrincipal::LocalOwner);
+    }
+    let expires_at_ms = match token {
+        Some(header) => viewer_expiry_ms(header)?,
+        None => i64::MAX,
+    };
+    if expires_at_ms != i64::MAX && current_epoch_ms().is_none_or(|now| expires_at_ms <= now) {
+        return Err(());
+    }
+    Ok(AuthPrincipal::ReadOnlyViewer { expires_at_ms })
 }
 
 fn answer_to_ipc_response(req: &IpcRequest, answer: answers::Answer) -> IpcResponse {

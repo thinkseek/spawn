@@ -4707,10 +4707,10 @@ fn is_json(content_type: Option<&str>) -> bool {
 
 fn read_body(request: &mut Request) -> Result<Vec<u8>, (u16, String)> {
     use std::io::Read;
-    if request.body_length().is_none() && request_connection_upgrade(request) {
+    if request_connection_upgrade(request) {
         return Err((
             400,
-            format!("{BAD_REQUEST}an upgrade request with a body must declare a Content-Length"),
+            format!("{BAD_REQUEST}an upgrade request cannot carry an input body"),
         ));
     }
     let too_big = || {
@@ -4719,11 +4719,12 @@ fn read_body(request: &mut Request) -> Result<Vec<u8>, (u16, String)> {
             format!("the body is over {MAX_INPUT_BODY} bytes, the most an input takes"),
         )
     };
-    if request.body_length().is_some_and(|l| l > MAX_INPUT_BODY) {
-        return Err(too_big());
-    }
+    let limit = match request.body_length() {
+        Some(len) if len > MAX_INPUT_BODY => return Err(too_big()),
+        Some(len) => u64::try_from(len).unwrap_or(u64::MAX),
+        None => u64::try_from(MAX_INPUT_BODY).unwrap_or(u64::MAX) + 1,
+    };
     let mut body = Vec::new();
-    let limit = u64::try_from(MAX_INPUT_BODY).unwrap_or(u64::MAX) + 1;
     Read::take(request.as_reader(), limit)
         .read_to_end(&mut body)
         .map_err(|e| (400, format!("{BAD_REQUEST}the body could not be read: {e}")))?;

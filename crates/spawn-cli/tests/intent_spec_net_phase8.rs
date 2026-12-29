@@ -689,7 +689,7 @@ fn assert_serve_transport_passthrough(root: &Path) {
     assert_contains_packed(
         &transport,
         rel,
-        "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) | ClientFraming::Passthrough => true,\u{1f}fn update_request_read_deadline(&mut self, now: Instant) { if !self.awaiting_request_bytes() { self.request_read_deadline = None; } else if self.request_read_deadline.is_none() { self.request_read_deadline = Some(now.checked_add(self.request_read_timeout).unwrap_or(now)); } }\u{1f}fn request_read_expired(&self, now: Instant) -> bool { self.request_read_deadline.is_some_and(|at| now >= at) }\u{1f}fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> { let mut open = up.open; open.request_read_deadline = None;\u{1f}|| o.request_read_expired(now) || o.down_stall_deadline.is_some_and(|at| now >= at) || o.idle_deadline.is_some_and(|at| now >= at)",
+        "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true, ClientFraming::Passthrough => false,\u{1f}fn update_request_read_deadline(&mut self, now: Instant) { if !self.awaiting_request_bytes() { self.request_read_deadline = None; } else if self.request_read_deadline.is_none() { self.request_read_deadline = Some(now.checked_add(self.request_read_timeout).unwrap_or(now)); } }\u{1f}fn request_read_expired(&self, now: Instant) -> bool { self.request_read_deadline.is_some_and(|at| now >= at) }\u{1f}fn upgrade_grant(&mut self, up: Upgrading) -> Option<Connection> { let open = up.open; let Open {\u{1f}|| o.request_read_expired(now) || o.down_stall_deadline.is_some_and(|at| now >= at) || o.idle_deadline.is_some_and(|at| now >= at)",
     );
     assert_contains_packed(
         &transport,
@@ -704,19 +704,15 @@ fn assert_serve_transport_passthrough(root: &Path) {
     assert_contains_packed(
         &transport,
         rel,
-        "fn arm_idle_deadline(&mut self, clock: &mut dyn FnMut() -> Clocks) { if self.down.is_empty() && self.up.is_empty() && self.response_state == ResponseState::Received && matches!(&self.framing, ClientFraming::Headers { buf } if buf.is_empty()) {\u{1f}self.response_state = ResponseState::Received; self.idle_deadline = None;\u{1f}self.response_state = ResponseState::Pending; self.idle_deadline = None;",
+        "fn arm_idle_deadline(&mut self, clock: &mut dyn FnMut() -> Clocks) { if self.down.is_empty() && self.up.is_empty() && self.response_state == ResponseState::Received && matches!(&self.framing, ClientFraming::Headers { buf } if buf.is_empty()) {\u{1f}self.response_state = ResponseState::Received; self.idle_deadline = None;\u{1f}if head_done { self.response_state = ResponseState::Pending; self.idle_deadline = None; }",
     );
     assert_absent(
         &transport,
         rel,
-        &["ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) => true,"],
-    );
-    assert_eq!(
-        transport
-            .matches("open.request_read_deadline = None;")
-            .count(),
-        1,
-        "upgrade_grant must be the sole clearer of the Passthrough read deadline"
+        &[
+            "ClientFraming::FixedBody { .. } | ClientFraming::Chunked(_) | ClientFraming::Passthrough => true,",
+            "open.request_read_deadline = None;",
+        ],
     );
     let stall = parse_duration_secs_const(&transport, "DOWNSTREAM_STALL_TIMEOUT", rel);
     let idle = parse_duration_secs_const(&transport, "IDLE_KEEPALIVE_TIMEOUT", rel);
@@ -734,7 +730,7 @@ fn assert_serve_transport_passthrough(root: &Path) {
     assert_contains_packed(
         &tests,
         rel,
-        "fn upgrade_passthrough_keeps_request_read_deadline_until_grant() {\u{1f}assert!(matches!(open.framing, ClientFraming::Passthrough));\u{1f}assert_eq!( open.request_read_deadline, Some(base + Duration::from_millis(50)) );\u{1f}fn downstream_write_stall_and_idle_keepalive_deadlines_are_bounded() {\u{1f}assert_eq!(open.idle_deadline, Some(base + IDLE_KEEPALIVE_TIMEOUT));",
+        "fn upgrade_passthrough_clears_request_read_deadline_before_grant() {\u{1f}assert!(matches!(open.framing, ClientFraming::Passthrough));\u{1f}assert_eq!(open.request_read_deadline, None);\u{1f}assert!(relay.connections.contains_key(&0));\u{1f}fn pipelined_request_head_after_prior_body_resets_response_state() {\u{1f}assert_eq!(open.response_state, ResponseState::Pending);\u{1f}fn downstream_write_stall_and_idle_keepalive_deadlines_are_bounded() {\u{1f}assert_eq!(open.idle_deadline, Some(base + IDLE_KEEPALIVE_TIMEOUT));",
     );
     assert_contains_packed(
         &tests,
@@ -748,30 +744,39 @@ fn assert_serve_upgrade_body_length(root: &Path) {
     assert_contains_packed(
         &serve,
         rel,
-        "fn read_body(request: &mut Request) -> Result<Vec<u8>, (u16, String)> { use std::io::Read; if request.body_length().is_none() && request_connection_upgrade(request) { return Err(( 400, format!(\"{BAD_REQUEST}an upgrade request with a body must declare a Content-Length\"), )); }\u{1f}pub(super) fn request_connection_upgrade(request: &Request) -> bool {\u{1f}an upgrade request with a body must declare a Content-Length",
+        "fn read_body(request: &mut Request) -> Result<Vec<u8>, (u16, String)> { use std::io::Read; if request_connection_upgrade(request) { return Err(( 400, format!(\"{BAD_REQUEST}an upgrade request cannot carry an input body\"), )); }\u{1f}let limit = match request.body_length() { Some(len) if len > MAX_INPUT_BODY => return Err(too_big()), Some(len) => u64::try_from(len).unwrap_or(u64::MAX), None => u64::try_from(MAX_INPUT_BODY).unwrap_or(u64::MAX) + 1, };\u{1f}pub(super) fn request_connection_upgrade(request: &Request) -> bool {\u{1f}an upgrade request cannot carry an input body",
     );
+    let body_fn = offset_of(&serve, "fn read_body(request: &mut Request)", "read_body");
+    let tail = &serve[body_fn..];
     let guard = offset_of(
-        &serve,
-        "if request.body_length().is_none() && request_connection_upgrade(request) {",
+        tail,
+        "if request_connection_upgrade(request) {",
         "upgrade body guard",
     );
-    let too_big = offset_of(&serve, "let too_big = || {", "read_body too_big");
+    let too_big = offset_of(tail, "let too_big = || {", "read_body too_big");
     assert!(
         guard < too_big,
-        "upgrade Content-Length guard must run before body readers"
+        "upgrade body rejection must run before body readers"
     );
     let rel = "crates/spawn-cli/src/serve/tests/mod.rs";
     let tests = read_normalized(root, rel);
     assert_contains_packed(
         &tests,
         rel,
-        "fn upgrade_framed_logout_without_declared_body_length_is_refused_promptly() {\u{1f}Connection: Upgrade\\r\\n\\r\\n\u{1f}assert!(text.starts_with(\"HTTP/1.1 400\"), \"got: {text:?}\");",
+        "fn upgrade_framed_logout_without_declared_body_length_is_refused_promptly() {\u{1f}Connection: Upgrade\\r\\n\\r\\n\u{1f}assert!(text.starts_with(\"HTTP/1.1 400\"), \"got: {text:?}\");\u{1f}fn upgrade_framed_logout_with_declared_body_length_is_refused_without_reading_it() {\u{1f}Connection: Upgrade\\r\\nContent-Length: 2\\r\\n\\r\\n\u{1f}assert!(text.starts_with(\"HTTP/1.1 400\"), \"got: {text:?}\");",
     );
 }
 fn assert_serve_ipc_rbac(root: &Path) {
     let rel = "crates/spawn-cli/src/serve/ipc/routes.rs";
     let routes = read_normalized(root, rel);
-    assert_contains(&routes, rel, &["AuthPrincipal::LocalOwner"]);
+    assert_contains(
+        &routes,
+        rel,
+        &[
+            "AuthPrincipal::LocalOwner",
+            "let Ok(access) = ipc_agent_principal(req) else { return ipc_unauthorized(); };",
+        ],
+    );
     assert_absent_packed(
         &routes,
         rel,
@@ -932,7 +937,9 @@ fn assert_gateway_raw_session(root: &Path) {
     assert_contains(
         &raw,
         rel,
-        &["self.cleanup_refused_segment(storage_backend, &object_key, newly_written);"],
+        &[
+            "if refused_cleanup_allowed(verified, &err) { self.cleanup_refused_segment(storage_backend, &object_key, newly_written); }",
+        ],
     );
     let key_fn = offset_of(
         &raw,
@@ -956,7 +963,7 @@ fn assert_gateway_raw_session(root: &Path) {
     assert_contains_packed(
         &raw,
         rel,
-        "Err((_, err)) => { self.cleanup_refused_segment(storage_backend, &object_key, newly_written); return Err(err); }\u{1f}fn cleanup_refused_segment(&self, backend: &str, object_key: &str, newly_written: bool) { if !newly_written { return; }",
+        "Err((verified, err)) => { if refused_cleanup_allowed(verified, &err) { self.cleanup_refused_segment(storage_backend, &object_key, newly_written); } return Err(err); }\u{1f}fn cleanup_refused_segment(&self, backend: &str, object_key: &str, newly_written: bool) { if !newly_written { return; }",
     );
     let rel = "crates/spawn-node-gateway/src/s3_offload.rs";
     let s3 = read_normalized(root, rel);
@@ -978,7 +985,7 @@ fn assert_gateway_raw_session(root: &Path) {
         &tests,
         rel,
         &[
-            "assert_eq!( count_files(&raw_dir), 0, \"refused ledger call must remove the newly written segment blob\"",
+            "assert_eq!( count_files(&raw_dir), 1, \"a transient ledger error must not orphan-out the immutable segment blob\"",
         ],
     );
 }
@@ -1009,19 +1016,19 @@ fn assert_terminal_bridge(root: &Path) {
     assert_contains_packed(
         &runtime,
         rel,
-        "pub(super) fn listener_alive(&self) -> bool { let state = lock(&self.listener); matches!(&*state, ListenerState::Running(t) if !t.is_finished()) }\u{1f}ListenerState::Starting => return Some(false),\u{1f}*state = ListenerState::Starting;\u{1f}if matches!(&*state, ListenerState::Starting) { *state = ListenerState::None; } return None;\u{1f}*lock(&self.listener) = ListenerState::Running(handle);",
+        "pub(super) fn listener_alive(&self) -> bool { let state = lock(&self.listener); matches!(&*state, ListenerState::Running(t) if !t.is_finished()) }\u{1f}pub(super) fn listen(self: &Arc<Self>) -> Option<bool> {\u{1f}ListenerState::Starting => None,\u{1f}*state = ListenerState::Starting;\u{1f}wait = cv.wait(wait).unwrap_or_else(PoisonError::into_inner);\u{1f}if matches!(&*state, ListenerState::Starting) { *state = ListenerState::None; }\u{1f}*lock(&self.listener) = ListenerState::Running(handle);\u{1f}return ok.then_some(true);",
     );
     assert_absent_packed(
         &runtime,
         rel,
-        "lock(&self.listener) .as_ref() .is_some_and(|t| !t.is_finished())\u{1f}let mut thread = lock(&self.listener);",
+        "ListenerState::Starting => return Some(false),\u{1f}lock(&self.listener) .as_ref() .is_some_and(|t| !t.is_finished())\u{1f}let mut thread = lock(&self.listener);",
     );
     let rel = "crates/spawn-node-gateway/src/terminal_bridge/audit44_tests.rs";
     let tests = read_normalized(root, rel);
     assert_contains_packed(
         &tests,
         rel,
-        "fn pump_stream_processes_back_to_back_max_input_frames_without_cap_trip() {\u{1f}fn listener_alive_does_not_block_during_slow_listener_startup() {\u{1f}for _ in 0..5 { wire.extend_from_slice(&encode_herdr_wire(WIRE_DATA, &payload).unwrap()); }\u{1f}let alive = bridge.inner.listener_alive();\u{1f}assert!(!alive);",
+        "fn pump_stream_processes_back_to_back_max_input_frames_without_cap_trip() {\u{1f}fn listener_alive_does_not_block_during_slow_listener_startup() {\u{1f}fn concurrent_listen_waiters_observe_real_startup_failure() {\u{1f}for _ in 0..5 { wire.extend_from_slice(&encode_herdr_wire(WIRE_DATA, &payload).unwrap()); }\u{1f}let alive = bridge.inner.listener_alive();\u{1f}assert!(!alive);",
     );
 }
 // ---------------------------------------------------------------------------
@@ -1297,7 +1304,7 @@ fn assert_deploy_secret_scrub(root: &Path) {
     assert_contains_packed(
         &deploy,
         rel,
-        "clean_env() { # run an untrusted step with only a minimal non-secret allowlist (env -i)\u{1f}local -a env_args=(env -i \"PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}\")\u{1f}for name in HOME TMPDIR CARGO_HOME RUSTUP_HOME XDG_CACHE_HOME SPAWN_GATE_CACHE SPAWN_GATE_BIN SPAWN_CHECK_BIN LANG LC_ALL; do\u{1f}[ -z \"${!name+x}\" ] || env_args+=(\"$name=${!name}\")\u{1f}(cd \"$export_dir\" && clean_env cargo fetch --locked -q)",
+        "clean_env() { # run an untrusted step with only a minimal non-secret allowlist (env -i)\u{1f}local -a env_args=(env -i \"PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}\")\u{1f}local name\u{1f}for name in HOME TMPDIR CARGO_HOME RUSTUP_HOME XDG_CACHE_HOME SPAWN_GATE_CACHE SPAWN_GATE_BIN SPAWN_CHECK_BIN LANG LC_ALL; do\u{1f}[ -z \"${!name+x}\" ] || env_args+=(\"$name=${!name}\")\u{1f}done \"${env_args[@]}\" \"$@\"\u{1f}sandbox_fetch \"$export_dir\" cargo fetch --locked --manifest-path \"$export_dir/Cargo.toml\" -q",
     );
     assert_contains_packed(
         &deploy,
@@ -1497,7 +1504,7 @@ fn assert_checker_fail_closed(root: &Path) {
     assert_contains_packed(
         &docs,
         rel,
-        "def verify_sha_lines(manifest: Path, text: str, base_dir: Path, report: Report) -> int:\u{1f}markdown = manifest.suffix.lower() == \".md\"\u{1f}blocks = [lines]\u{1f}malformed checksum line (expected '<64-hex> <path>')\u{1f}elif raw_line.strip() and not raw_line.lstrip().startswith(\"#\"):",
+        "def verify_sha_lines( manifest: Path, text: str, base_dir: Path, report: Report, reject_unfenced: bool = False ) -> int:\u{1f}markdown = manifest.suffix.lower() == \".md\"\u{1f}blocks = [lines]\u{1f}malformed checksum line (expected '<64-hex> <path>')\u{1f}elif raw_line.strip() and not raw_line.lstrip().startswith(\"#\"):",
     );
     assert_absent(&docs, rel, &["if not match: continue"]);
     let rel = "scripts/check-cairn-wiring.py";
@@ -1583,7 +1590,7 @@ fn assert_code_health_backup_upgrade(root: &Path) {
     assert_contains_packed(
         &backup,
         rel,
-        "let mode = mode_of(&meta); ensure_ok(matches!(mode, 0o400 | 0o600), || {\u{1f}let mut opened = private_file(&f, \"the R2 environment\")?;\u{1f}opened .read_to_string(&mut txt) .map_err(|e| format!(\"the R2 environment {}: {e}\", f.display()))?;\u{1f}drop(private_file(&key.file, \"the backup key\")?);\u{1f}fn private_files_reject_symlinks_and_broad_modes() {",
+        "let mode = mode_of(&meta); ensure_ok(matches!(mode, 0o400 | 0o600), || {\u{1f}let what = format!(\"the R2 environment {}\", f.display());\u{1f}let bytes = crate::config::read_capped(private_file(&f, \"the R2 environment\")?, &what)?;\u{1f}drop(private_file(&key.file, \"the backup key\")?);\u{1f}fn private_files_reject_symlinks_and_broad_modes() {",
     );
     assert_contains_packed(
         &backup,
@@ -1600,7 +1607,9 @@ fn assert_code_health_backup_upgrade(root: &Path) {
     assert_contains(
         &store,
         rel,
-        &["let mut opened = super::private_file(file, \"the backup key\")?;"],
+        &[
+            "let secret = crate::config::read_capped( super::private_file(file, \"the backup key\")?, &format!(\"the backup key {}\", file.display()), )?;",
+        ],
     );
     let rel = "crates/spawn-cli/src/ops/upgrade.rs";
     let upgrade = read_normalized(root, rel);
@@ -1655,17 +1664,29 @@ fn serve_transport_passthrough_deadline_refusal_contract() {
     assert_serve_transport_passthrough(&root);
     let rel = "crates/spawn-cli/src/serve/transport.rs";
     let transport = read_normalized(&root, rel);
-    let grant = offset_of(&transport, "fn upgrade_grant(", "upgrade_grant");
+    let awaiting = offset_of(
+        &transport,
+        "fn awaiting_request_bytes(&self) -> bool {",
+        "awaiting_request_bytes",
+    );
     let clear = offset_of(
         &transport,
-        "open.request_read_deadline = None;",
-        "upgrade_grant clears deadline",
+        "self.request_read_deadline = None;",
+        "Passthrough clears deadline",
     );
+    let grant = offset_of(&transport, "fn upgrade_grant(", "upgrade_grant");
     assert!(
-        grant < clear,
-        "deadline must clear only inside upgrade_grant"
+        awaiting < clear && clear < grant,
+        "deadline must clear from awaiting_request_bytes before upgrade_grant"
     );
-    assert_absent(&transport, rel, &["ClientFraming::Passthrough => false"]);
+    assert_absent(
+        &transport,
+        rel,
+        &[
+            "open.request_read_deadline = None;",
+            "ClientFraming::Passthrough => true",
+        ],
+    );
 }
 #[test]
 fn serve_upgrade_framed_body_requires_content_length_contract() {
@@ -1688,7 +1709,7 @@ fn serve_ipc_viewer_mutation_refusal_contract() {
     );
     let access = offset_of(
         &routes,
-        "let access = ipc_agent_principal(req);",
+        "let Ok(access) = ipc_agent_principal(req)",
         "access principal",
     );
     let forbidden = offset_of(

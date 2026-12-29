@@ -31,6 +31,7 @@ cleanup() {
   fi
   chmod -R u+w "$scratch" 2>/dev/null || true
   rm_tree "$scratch"
+  [ -z "${p2_runtime-}" ] || rm_tree "$p2_runtime"
 }
 trap cleanup EXIT
 
@@ -50,7 +51,10 @@ assert_eq "home guard refuses real home (rc=2)" "$rc" "2"
 # Phase 2 offline sandbox: precheck, legacy, go-uds cutover, timeout, rollback
 # ---------------------------------------------------------------------------
 p2=$scratch/p2
-p2_home=$p2/home p2_live=$p2/live p2_units=$p2/home/.config/systemd/user p2_runtime=$p2/runtime p2_bin=$p2/bin p2_state=$p2/state
+# Keep AF_UNIX sun_path under the 108-byte limit even with a long TMPDIR; guard_scratch_home
+# only checks HOME/live/XDG_*, not this short socket runtime dir.
+p2_runtime=$(mktemp -d "/tmp/sp2.XXXXXX")
+p2_home=$p2/home p2_live=$p2/live p2_units=$p2/home/.config/systemd/user p2_bin=$p2/bin p2_state=$p2/state
 mkdir -p "$p2_home/.config" "$p2_home/.cache" "$p2_home/.local/share" "$p2_units" "$p2_runtime/spawn" "$p2_live/bin" "$p2_bin" "$p2_state"
 mk_exec "$p2_live/bin/spawn-node" '#!/bin/sh
 exit 0'
