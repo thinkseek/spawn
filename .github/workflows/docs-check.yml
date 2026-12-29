@@ -30,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # Python 3 standard library only; `python3 -I` runs in isolated mode
       # (no user site-packages, no PYTHON* env leakage).

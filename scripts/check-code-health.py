@@ -14,6 +14,11 @@ except ModuleNotFoundError:
 WATCH_PREFIX = ("crates/", "scripts/", "deploy/", "web/src/")
 WATCH_EXT = (".rs", ".sql", ".sh", ".bash", ".py", ".ts", ".tsx")
 HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*\\?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$|[;&|)])")
+# Heredoc bodies consumed by a shell interpreter are executable code, not data:
+# either the command on the heredoc line invokes sh/bash/dash/zsh (with an
+# optional path or env wrappers) or the heredoc is piped into one.
+SHELL_INTERPRETER_RE = re.compile(r"(?:^|[\s;&|(])(?:[^\s;&|()]*/)?(?:ba|da|z|k)?sh(?=$|[\s;&|)])")
+SHELL_INTERPRETER_PIPE_RE = re.compile(r"\|\s*(?:sudo\s+)?(?:[^\s;&|()]*/)?(?:ba|da|z|k)?sh(?=$|[\s;&|)])")
 STRICT_RE = re.compile(r"(?:^|[;&|(\s])set\s+(?:-[a-zA-Z]*[eu][a-zA-Z]*|-o\s+(?:errexit|nounset))\b")
 TRAP_RE = re.compile(r"(?:^|[;&|(\s])trap\s+")
 # Rust lexer trigger candidates: comment starts and quote/char opens. A lone '/'
@@ -62,15 +67,30 @@ SHELL_RULES = (
 
 
 def shell_lines(src: str) -> list[tuple[int, str, str]]:
-    """Return active (lineno, raw, code) tuples skipping comments and heredocs."""
-    out, delim, tabs = [], None, False
+    """Return active (lineno, raw, code) tuples skipping comments and data heredocs.
+
+    Heredoc bodies fed to a shell interpreter (sh/bash/dash/zsh directly or via
+    a pipe) are scanned as shell code; heredocs consumed as data by cat, python,
+    psql and friends are skipped.
+    """
+    out, delim, tabs, scan_body = [], None, False, False
     for ln, raw in enumerate(src.splitlines(), 1):
         if delim is not None:
-            if (raw.lstrip("\t") if tabs else raw) == delim: delim = None
+            if (raw.lstrip("\t") if tabs else raw) == delim:
+                delim, tabs, scan_body = None, False, False
+                continue
+            if scan_body:
+                code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
+                out.append((ln, raw, code))
             continue
         code = SHELL_COMMENT_RE.sub(lambda m: m.group(0) if m.group(0)[0] in "'\"" else "", raw)
         m = HEREDOC_RE.search(code)
-        if m and not re.search(r"\(\([^)]*<<", code): tabs, delim = (m.group(1) == "-"), m.group(3)
+        if m and not re.search(r"\(\([^)]*<<", code):
+            tabs, delim = (m.group(1) == "-"), m.group(3)
+            scan_body = bool(
+                SHELL_INTERPRETER_RE.search(code[:m.start()])
+                or SHELL_INTERPRETER_PIPE_RE.search(code[m.end():])
+            )
         out.append((ln, raw, code))
     return out
 
@@ -463,7 +483,16 @@ def analyze(root: Path) -> dict:
     if not isinstance(cfg, dict): raise ValueError("config must be a JSON object")
     headroom, watch, libs, allow = cfg.get("headroom_lines", 1000), cfg.get("large_files", {}), cfg.get("shell_libs", []), cfg.get("allowlist", {})
     caps = cfg.get("rust_ratchets", {})
-    if not isinstance(caps, dict) or any(k not in RUST_SIGNALS or type(v) is not int or v < 0 for k, v in caps.items()):
+    if not isinstance(caps, dict):
+        raise ValueError("invalid rust_ratchets in code-health-watch.json")
+    missing_caps = sorted(set(RUST_SIGNALS) - set(caps))
+    unknown_caps = sorted(set(caps) - set(RUST_SIGNALS))
+    if missing_caps or unknown_caps:
+        raise ValueError(
+            "invalid rust_ratchets in code-health-watch.json: "
+            f"missing={missing_caps} unknown={unknown_caps}"
+        )
+    if any(type(v) is not int or v < 0 for v in caps.values()):
         raise ValueError("invalid rust_ratchets in code-health-watch.json")
     if (type(headroom) is not int or headroom < 0 or not isinstance(watch, dict) or not isinstance(libs, list) or not isinstance(allow, dict)
             or any(not isinstance(k, str) or type(v) is not int or v < 0 for k, v in watch.items()) or any(not isinstance(x, str) for x in libs)

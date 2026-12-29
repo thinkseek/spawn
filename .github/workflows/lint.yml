@@ -28,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust 1.95.0 (rustfmt, clippy)
         uses: dtolnay/rust-toolchain@master
@@ -59,6 +61,7 @@ jobs:
         with:
           # Full history so the whitespace step can diff the introduced commits.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install ShellCheck
         run: |
@@ -174,6 +177,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v4
         with:

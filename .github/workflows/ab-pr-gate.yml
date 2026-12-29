@@ -3,8 +3,9 @@ name: A/B PR Gate
 # Native spawn-gate v0.3.0 A/B DSL cutover. The single `verify --profile ab-pr`
 # run executes the fast zero-compile L1 contract hygiene, L1.5 static audits and
 # the interleaved paired benchmark (no Rust compilation on the runner). The
-# scorecard is always written and posted as a sticky PR comment so a rejection
-# is visible even when the gate exits non-zero.
+# scorecard is always written and uploaded as an artifact so a rejection is
+# visible even when the gate exits non-zero. A separate least-privilege
+# `comment` job posts the sticky PR scorecard.
 on:
   pull_request:
     branches: [main]
@@ -12,20 +13,22 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  ab-pr-gate:
+  gate:
     name: Native spawn-gate A/B PR verification
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch base ref
         run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
@@ -35,14 +38,29 @@ jobs:
         run: |
           set -eu
           GATE_BIN=$(sh scripts/rsi/gate-fetch.sh spawn-gate)
+          case "$GATE_BIN" in
+            /*) ;;
+            *) echo "::error::gate-fetch returned a non-absolute gate path" >&2; exit 1 ;;
+          esac
+          if [ -L "$GATE_BIN" ] || [ ! -f "$GATE_BIN" ] || [ ! -x "$GATE_BIN" ]; then
+            echo "::error::gate-fetch did not return an executable regular file" >&2; exit 1
+          fi
           echo "gate_bin=${GATE_BIN}" >> "$GITHUB_OUTPUT"
           "${GATE_BIN}" --version
 
       - name: Run native A/B PR gate (L1 + L1.5 + paired benchmark)
         id: gate
+        env:
+          GATE_BIN: ${{ steps.gate-bin.outputs.gate_bin }}
         run: |
+          case "$GATE_BIN" in
+            /*) ;;
+            *) echo "::error::GATE_BIN must be an absolute path" >&2; exit 1 ;;
+          esac
+          if [ -L "$GATE_BIN" ] || [ ! -f "$GATE_BIN" ] || [ ! -x "$GATE_BIN" ]; then
+            echo "::error::GATE_BIN is not an existing executable regular file" >&2; exit 1
+          fi
           set +e
-          GATE_BIN="${{ steps.gate-bin.outputs.gate_bin }}"
           "$GATE_BIN" verify \
             --manifest gate.toml \
             --profile ab-pr \
@@ -52,11 +70,47 @@ jobs:
           rc=$?
           echo "gate_rc=${rc}" >> "$GITHUB_OUTPUT"
           echo "spawn-gate verify exit code: ${rc}"
-          # Always succeed this step so the sticky comment + upload run.
+          # Always succeed this step so the artifact upload + sticky comment run.
           exit 0
 
+      - name: Upload scorecard artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ab-pr-gate-report
+          path: |
+            ab-report.json
+            ab-report.md
+          if-no-files-found: warn
+
+      - name: Fail job when the gate rejected
+        if: always()
+        env:
+          GATE_RC: ${{ steps.gate.outputs.gate_rc }}
+        run: |
+          rc="${GATE_RC:-1}"
+          if [ "${rc:-1}" != "0" ]; then
+            echo "spawn-gate returned ${rc} (rejected)"
+            exit 1
+          fi
+
+  comment:
+    name: Upsert sticky PR scorecard
+    needs: gate
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download scorecard artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ab-pr-gate-report
+          path: .
+
       - name: Upsert sticky PR scorecard
-        if: github.event_name == 'pull_request' && always()
         uses: actions/github-script@v7
         with:
           script: |
@@ -76,7 +130,9 @@ jobs:
                 owner, repo, issue_number, per_page: 100,
               });
               const existing = comments.find(
-                (c) => c.body && c.body.includes(marker),
+                (c) => c.body && c.body.includes(marker) &&
+                  c.user && c.user.type === 'Bot' &&
+                  c.user.login === 'github-actions[bot]',
               );
               if (existing) {
                 await github.rest.issues.updateComment({
@@ -91,22 +147,3 @@ jobs:
               // Fork PRs run with a read-only token: commenting is denied.
               core.warning(`Could not upsert PR scorecard (fork/read-only token?): ${err.message}`);
             }
-
-      - name: Upload scorecard artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ab-pr-gate-report
-          path: |
-            ab-report.json
-            ab-report.md
-          if-no-files-found: warn
-
-      - name: Fail job when the gate rejected
-        if: always()
-        run: |
-          rc="${{ steps.gate.outputs.gate_rc }}"
-          if [ "${rc:-1}" != "0" ]; then
-            echo "spawn-gate returned ${rc} (rejected)"
-            exit 1
-          fi

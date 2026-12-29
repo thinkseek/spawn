@@ -58,6 +58,25 @@ for raw in text.splitlines():
 PY
 }
 
+cargoconfig_is_safe() {
+    python3 -I - "$1" <<'PY'
+import re, sys
+try:
+    text = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
+except OSError:
+    sys.exit(1)
+for raw in text.splitlines():
+    line = raw.strip()
+    if not line or line[0] in "#;":
+        continue
+    low = line.lower()
+    if "token" in low or "credential-provider" in low or "credential_provider" in low:
+        sys.exit(1)
+    if any("@" in m.group(1) for m in re.finditer(r"://([^/?#\"'\s\\]+)", low)):
+        sys.exit(1)
+PY
+}
+
 CMD=(
     docker run --rm -i
     -e SPAWN_ENGINE_VIEW=container
@@ -73,7 +92,13 @@ if [ -n "$HOST_HOME" ] && [ -d "$HOST_HOME" ]; then
         [ -d "${HOST_HOME}/${rel}" ] && CMD+=(-v "${HOST_HOME}/${rel}:${CONTAINER_HOME}/${rel}:ro")
     done
     for rel in .cargo/config.toml .cargo/config; do
-        [ -f "${HOST_HOME}/${rel}" ] && CMD+=(-v "${HOST_HOME}/${rel}:${CONTAINER_HOME}/${rel}:ro")
+        if [ -f "${HOST_HOME}/${rel}" ]; then
+            if cargoconfig_is_safe "${HOST_HOME}/${rel}"; then
+                CMD+=(-v "${HOST_HOME}/${rel}:${CONTAINER_HOME}/${rel}:ro")
+            else
+                echo "warning: skipping host ${rel} (contains token, credential-provider, or URL credentials)" >&2
+            fi
+        fi
     done
     if [ -f "${HOST_HOME}/.gitconfig" ]; then
         if gitconfig_is_safe "${HOST_HOME}/.gitconfig"; then

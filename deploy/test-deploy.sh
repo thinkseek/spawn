@@ -25,6 +25,7 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/spawn-deploy-test.XXXXXX")
 db=""
 cleanup() {
   pkill -f "$scratch/p2/" >/dev/null 2>&1 || true
+  [ -z "${sbx_sentinel-}" ] || rm -f -- "$sbx_sentinel" 2>/dev/null || true
   if [ -n "$db" ] && [ -n "${test_url-}" ]; then
     with_db "$test_url" psql -XAtq -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null 2>&1 || true
   fi
@@ -305,6 +306,89 @@ for row in \
   IFS='|' read -r lbl needle rel <<<"$row"
   assert_grep "offline wiring: $lbl" "$needle" "$repo/$rel"
 done
+
+# ---------------------------------------------------------------------------
+# Sandbox mask contract (scripts/sandbox.sh): /run, /var/run, /var/tmp and
+# /var/backups are masked; sandbox_fetch uses a disposable CARGO_HOME and
+# never exposes writable host directories.
+# ---------------------------------------------------------------------------
+sbx_bin=$scratch/sandbox-bin
+sbx_args=$scratch/sandbox-args
+mkdir -p "$sbx_bin" "$scratch/sandbox-work" "$scratch/tmp"
+cat >"$sbx_bin/bwrap" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" >"$SANDBOX_ARGS_OUT"
+exit 0
+EOF
+chmod 755 "$sbx_bin/bwrap"
+sbx_has_pair() {
+  awk -v a="$1" -v b="$2" 'prev == a && $0 == b { found = 1 } { prev = $0 } END { exit !found }' "$sbx_args"
+}
+sbx_has_triple() {
+  awk -v a="$1" -v b="$2" -v c="$3" \
+    'p2 == a && p1 == b && $0 == c { found = 1 } { p2 = p1; p1 = $0 } END { exit !found }' "$sbx_args"
+}
+sbx_env_value() {
+  python3 -I -c 'import sys
+a = sys.stdin.read().splitlines()
+for i in range(len(a) - 2):
+    if a[i] == "--setenv" and a[i + 1] == sys.argv[1]:
+        print(a[i + 2]); break' "$1" <"$sbx_args"
+}
+(
+  PATH="$sbx_bin:$PATH" SANDBOX_ARGS_OUT="$sbx_args" HOME="$fake_home" TMPDIR="$scratch/tmp" \
+    bash -c '. "$1/scripts/sandbox.sh"; sandbox_run "$2" sh -c true' _ "$repo" "$scratch/sandbox-work"
+) >/dev/null 2>&1
+check "sandbox_run masks /run with tmpfs" sbx_has_pair --tmpfs /run
+if [ -d /var/tmp ] && [ ! -L /var/tmp ]; then
+  check "sandbox_run masks /var/tmp with tmpfs" sbx_has_pair --tmpfs /var/tmp
+fi
+if [ -d /var/run ] && [ ! -L /var/run ]; then
+  check "sandbox_run masks /var/run with tmpfs" sbx_has_pair --tmpfs /var/run
+fi
+if [ -d /var/backups ] && [ ! -L /var/backups ]; then
+  check "sandbox_run masks /var/backups with tmpfs" sbx_has_pair --tmpfs /var/backups
+fi
+check "sandbox_run masks HOME with tmpfs" sbx_has_pair --tmpfs "$fake_home"
+check "deploy fetches crates through sandbox_fetch" \
+  grep -q 'sandbox_fetch "$export_dir" cargo fetch --locked' "$repo/deploy/deploy.sh"
+(
+  PATH="$sbx_bin:$PATH" SANDBOX_ARGS_OUT="$sbx_args" HOME="$fake_home" TMPDIR="$scratch/tmp" \
+    CARGO_HOME="$scratch/cargo-home" \
+    bash -c '. "$1/scripts/sandbox.sh"; sandbox_fetch "$2" cargo fetch --locked --manifest-path "$2/Cargo.toml" -q' \
+    _ "$repo" "$scratch/sandbox-work"
+) >/dev/null 2>&1
+check "sandbox_fetch masks /run with tmpfs" sbx_has_pair --tmpfs /run
+check "sandbox_fetch masks HOME with tmpfs" sbx_has_pair --tmpfs "$fake_home"
+check "sandbox_fetch keeps network (no --unshare-net)" \
+  bash -c '! grep -qx -- "--unshare-net" "$1"' _ "$sbx_args"
+fetch_cargo_home=$(sbx_env_value CARGO_HOME)
+case "$fetch_cargo_home" in
+  */spawn-fetch-home.*) pass "sandbox_fetch sets disposable CARGO_HOME" ;;
+  *) fail "sandbox_fetch disposable CARGO_HOME (got '$fetch_cargo_home')" ;;
+esac
+check "sandbox_fetch binds disposable CARGO_HOME rw" \
+  sbx_has_triple --bind "$fetch_cargo_home" "$fetch_cargo_home"
+check "sandbox_fetch binds export tree read-only" \
+  sbx_has_triple --ro-bind "$scratch/sandbox-work" "$scratch/sandbox-work"
+check "sandbox_fetch runs from scratch cwd" \
+  awk -v h="$fetch_cargo_home/work" 'prev == "--chdir" && $0 == h { found = 1 } { prev = $0 } END { exit !found }' "$sbx_args"
+
+if bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --new-session -- true >/dev/null 2>&1; then
+  sbx_sentinel=/var/tmp/spawn-sandbox-sentinel-$$
+  if printf 'sentinel\n' >"$sbx_sentinel" 2>/dev/null; then
+    sbx_rc=0
+    (
+      cd "$scratch" && HOME="$fake_home" TMPDIR="$scratch/tmp" \
+        bash -c '. "$1/scripts/sandbox.sh"; sandbox_run "$2" sh -c "if cat \"$3\" >/dev/null 2>&1; then exit 1; fi; if [ -e /run/keep ]; then exit 1; fi; if ls -A /run 2>/dev/null | grep -qv \"^user\$\"; then exit 1; fi"' \
+        _ "$repo" "$scratch/sandbox-work" "$sbx_sentinel"
+    ) >/dev/null 2>&1 || sbx_rc=$?
+    check "sandbox_run hides /var/tmp sentinel and /run entries" [ "$sbx_rc" -eq 0 ]
+    rm -f -- "$sbx_sentinel"
+    sbx_sentinel=""
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Optional live-PG E2E guard checks (when test-database.url & web/node_modules exist)

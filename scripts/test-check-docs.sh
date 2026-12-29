@@ -328,4 +328,42 @@ FIX=$(new_ssot_fixture); py_edit "$FIX/AGENTS.md" "s += 'é' * 2049"
 agents_bytes=$(wc -c <"$FIX/AGENTS.md")
 check_case "T47 AGENTS.md over 4096 bytes reports actual size" 1 "AGENTS.md is ${agents_bytes} bytes" "4096-byte hard limit"
 
+# T50-T59: symlink inventory & escapes, exclusion validation, checksum path/fence guards, single-quoted routes
+FIX=$(new_fixture); ln -s inline-lib.js "$FIX/web/src/alias-link.js"
+check_case "T50 in-repo file symlink is in-scope wild" 1 "wild file not registered to any feature" "web/src/alias-link.js"
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].append("web/src/alias-link.js")'
+check_case "T50 registered in-repo file symlink passes" 0 "check-docs: OK"
+FIX=$(new_fixture); ln -s components "$FIX/web/src/components-link"
+check_case "T51 in-repo directory symlink is in-scope wild" 1 "wild file not registered to any feature" "web/src/components-link"
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["features"][0]["files"].append("web/src/components-link")'
+check_case "T51 registered directory symlink passes" 0 "check-docs: OK"
+outside_target=$TMP_BASE/outside-escape.png
+printf 'x' >"$outside_target"
+FIX=$(new_fixture); ln -s "$outside_target" "$FIX/web/src/escape.js"
+check_case "T52 symlink escaping repo fails closed" 1 "symlink resolves outside repository root" "web/src/escape.js"
+FIX=$(new_fixture)
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["boundary"]["exclusions"]=[{"id":"all","pattern":"**","category":"transient","reason":"test"}]'
+check_case "T53 overly broad exclusion ** rejected" 1 "overly broad" "boundary.exclusions"
+FIX=$(new_fixture)
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["boundary"]["exclusions"]=[{"id":"all","pattern":"*","category":"transient","reason":"test"}]'
+check_case "T53b overly broad exclusion * rejected" 1 "overly broad" "boundary.exclusions"
+FIX=$(new_fixture)
+edit_reg "$FIX/docs/feature-map/registry.json" 'r["boundary"]["exclusions"]=[{"id":"crates","pattern":"crates/**","category":"transient","reason":"test"}]'
+check_case "T54 blanket source exclusion crates/** rejected" 1 "blanket-excludes source tree crates/**"
+FIX=$(new_fixture)
+printf '%s  deploy/session-backup.sh\n' "$(hash_of "$FIX/deploy/session-backup.sh")" >>"$FIX/deploy/systemd/README.md"
+check_case "T55 unfenced systemd checksum line rejected" 1 "unfenced sha256 checksum line" "deploy/systemd/README.md"
+FIX=$(new_fixture)
+printf '%s  ../outside.sh\n' "$ZERO64" >>"$FIX/crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256"
+check_case "T56 checksum path traversal rejected" 1 "unsafe checksum path" "../outside.sh"
+FIX=$(new_fixture)
+printf '%s  /etc/passwd\n' "$ZERO64" >>"$FIX/crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256"
+check_case "T57 absolute checksum path rejected" 1 "unsafe checksum path" "/etc/passwd"
+FIX=$(new_ssot_fixture)
+printf "export type NavView = 'fleet' | 'agents' | 'settings' | 'unlisted-sq';\n" >"$FIX/web/src/navigation.ts"
+check_case "T58 single-quoted nav route extracted" 1 "missing canonical web route" "#/unlisted-sq"
+FIX=$(new_ssot_fixture)
+printf "export default function App(view: string) { return view === 'fleet' || view === 'unlisted-app'; }\n" >"$FIX/web/src/App.tsx"
+check_case "T59 single-quoted App view route extracted" 1 "missing canonical web route" "#/unlisted-app"
+
 finish_suite "check-docs-test"
