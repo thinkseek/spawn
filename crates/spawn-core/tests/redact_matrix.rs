@@ -386,6 +386,7 @@ fn sample_dirty_terminal() -> spawn_core::tui::DiscoveredTerminal {
         rows: 24,
         agent: Some("claude".into()),
         agent_status: AgentStatus::Idle,
+        agent_phase: None,
         current_activity: None,
         screen_preview: None,
         session: Some(SessionAttachment {
