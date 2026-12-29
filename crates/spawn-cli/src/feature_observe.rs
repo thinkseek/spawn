@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -457,19 +458,71 @@ pub(crate) fn local_host_name() -> String {
     local_host_id()
 }
 
+const MAX_PARALLEL_PROBES: usize = 8;
+
+fn evaluate_probes_bounded<T, F>(items: &[T], max_workers: usize, eval: F) -> Result<Vec<ProbeOutcome>, String>
+where
+    T: Sync,
+    F: Fn(&T) -> ProbeOutcome + Sync,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = items.len().min(max_workers.max(1));
+    if worker_count == 1 {
+        return Ok(items.iter().map(eval).collect());
+    }
+    let next = AtomicUsize::new(0);
+    let mut slots: Vec<Option<ProbeOutcome>> = (0..items.len()).map(|_| None).collect();
+    let results: Result<Vec<Vec<(usize, ProbeOutcome)>>, String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..worker_count)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        done.push((idx, eval(&items[idx])));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().map_err(|_| "probe worker panicked".to_string()))
+            .collect()
+    });
+    for batch in results? {
+        for (idx, outcome) in batch {
+            slots[idx] = Some(outcome);
+        }
+    }
+    Ok(slots
+        .into_iter()
+        .map(|s| s.expect("every probe evaluated"))
+        .collect())
+}
+
 pub(crate) fn probe_registry(
     reg: &spawn_core::feature_coverage::FeatureRegistry,
     host: &str,
     record: Option<&ProbeRecordTarget<'_>>,
 ) -> Result<(ProbeCounts, Vec<serde_json::Value>), String> {
     let now_ms = crate::serve::now_ms();
+    let targets: Vec<_> = reg
+        .features
+        .iter()
+        .filter_map(|feat| feat.effect_probe().map(|probe| (feat, probe)))
+        .collect();
+    let outcomes = evaluate_probes_bounded(&targets, MAX_PARALLEL_PROBES, |(_, probe)| {
+        evaluate_effect_probe(probe, host, &run_http_probe, &run_service_probe)
+    })?;
     let mut counts = ProbeCounts::default();
-    let mut rows = Vec::new();
-    for feat in &reg.features {
-        let Some(probe) = feat.effect_probe() else {
-            continue;
-        };
-        let outcome = evaluate_effect_probe(probe, host, &run_http_probe, &run_service_probe);
+    let mut rows = Vec::with_capacity(targets.len());
+    for ((feat, _), outcome) in targets.into_iter().zip(outcomes) {
         match &outcome {
             ProbeOutcome::Healthy { .. } => counts.healthy += 1,
             ProbeOutcome::Red { .. } => counts.red += 1,
@@ -563,10 +616,13 @@ pub(crate) fn cmd_probe(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProbeOutcome, choose_service_probe_state, evaluate_effect_probe, parse_args,
-        parse_probe_args, validate_probe_url, validate_systemd_unit,
+        MAX_PARALLEL_PROBES, ProbeOutcome, choose_service_probe_state, evaluate_effect_probe,
+        evaluate_probes_bounded, parse_args, parse_probe_args, validate_probe_url,
+        validate_systemd_unit,
     };
     use spawn_core::feature_coverage::EffectProbe;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -789,5 +845,53 @@ mod tests {
             "failed"
         );
         assert_eq!(choose_service_probe_state(None, None), "inactive");
+    }
+
+    #[test]
+    fn bounded_parallel_probes_preserve_order_and_bound_concurrency() {
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..16).collect();
+        let outcomes = evaluate_probes_bounded(&items, MAX_PARALLEL_PROBES, |&idx| {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(if idx < 4 { 35 } else { 10 }));
+            active.fetch_sub(1, Ordering::SeqCst);
+            if idx % 4 == 0 {
+                ProbeOutcome::SkippedRemote {
+                    expected_host: format!("host-{idx}"),
+                }
+            } else {
+                ProbeOutcome::Healthy {
+                    detail: format!("probe-{idx}"),
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(outcomes.len(), 16);
+        let max_seen = peak.load(Ordering::SeqCst);
+        assert!(max_seen > 1 && max_seen <= MAX_PARALLEL_PROBES, "peak={max_seen}");
+        for (idx, outcome) in outcomes.into_iter().enumerate() {
+            if idx % 4 == 0 {
+                assert_eq!(
+                    outcome,
+                    ProbeOutcome::SkippedRemote {
+                        expected_host: format!("host-{idx}"),
+                    }
+                );
+            } else {
+                assert_eq!(
+                    outcome,
+                    ProbeOutcome::Healthy {
+                        detail: format!("probe-{idx}"),
+                    }
+                );
+            }
+        }
+        assert!(evaluate_probes_bounded::<usize, _>(&[], MAX_PARALLEL_PROBES, |_| {
+            unreachable!()
+        })
+        .unwrap()
+        .is_empty());
     }
 }
