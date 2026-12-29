@@ -152,3 +152,54 @@ fn registry_validation_rejects_oversized_exclusion_patterns() {
         report.invalid_paths
     );
 }
+
+#[test]
+fn invalid_boundary_rules_are_not_compiled_into_inventory_scans() {
+    let path = "deep/segment.txt";
+    let mut parts = vec!["seg"; 65];
+    parts.push("segment.txt");
+    let pattern = parts.join("/");
+    let mut registry = registry(vec![node(
+        "cap",
+        FeatureKind::Domain,
+        None,
+        &[path],
+        vec![],
+    )]);
+    registry.boundary.exclusions.push(ExclusionRule {
+        id: "invalid-deep".into(),
+        pattern,
+        category: "test".into(),
+        reason: "test".into(),
+    });
+    let compiled = CompiledBoundary::new(&registry.boundary);
+    assert!(compiled.match_exclusion(path).is_none());
+    let inventory = vec![InventoryEntry {
+        path: path.into(),
+        tracked: true,
+        size_bytes: 1,
+        sha256: None,
+    }];
+    let report = scan_coverage(&registry, &inventory, 0);
+    assert!(
+        report.excluded_files.is_empty(),
+        "{:?}",
+        report.excluded_files
+    );
+    assert_eq!(report.counts.in_scope, 1);
+    assert!(
+        report
+            .consistency
+            .invalid_paths
+            .iter()
+            .any(|entry| entry.contains("invalid-deep")),
+        "{:?}",
+        report.consistency.invalid_paths
+    );
+}
+
+#[test]
+fn glob_matches_handles_double_slash_before_trailing_double_star() {
+    assert!(glob_matches("a//**", "a"));
+    assert!(!glob_matches("a//**", "b"));
+}

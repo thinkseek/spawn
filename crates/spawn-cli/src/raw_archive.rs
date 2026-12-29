@@ -48,14 +48,60 @@ fn check_allowed(flags: &Flags, allowed: &str) -> Result<(), String> {
 const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 fn ensure_parent(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(|e| format!("{}: {e}", parent.display()))?;
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("{}: ancestor is a symlink", cur.display()));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(format!("{}: ancestor is not a directory", cur.display()));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&cur)
+                    .map_err(|e| format!("{}: {e}", cur.display()))?;
+            }
+            Err(e) => return Err(format!("{}: {e}", cur.display())),
+        }
     }
     Ok(())
+}
+
+const MAX_CIPHERTEXT_BYTES: usize = spawn_node_proto::raw_archive::MAX_RAW_SESSION_CIPHERTEXT_BYTES;
+
+fn read_local_segment(path: &Path) -> Result<Vec<u8>, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let too_big = || format!("{}: exceeds {MAX_CIPHERTEXT_BYTES} bytes", path.display());
+    let flags = (OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC)
+        .bits()
+        .cast_signed();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(&fail)?;
+    let meta = file.metadata().map_err(&fail)?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{}: must be a regular file", path.display()));
+    }
+    if meta.len() > MAX_CIPHERTEXT_BYTES as u64 {
+        return Err(too_big());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CIPHERTEXT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(&fail)?;
+    if bytes.len() > MAX_CIPHERTEXT_BYTES {
+        return Err(too_big());
+    }
+    Ok(bytes)
 }
 
 fn write_private_file(dest: &Path, data: &[u8]) -> Result<(), String> {
@@ -234,10 +280,7 @@ fn decrypt_file(args: &[String]) -> Result<(), String> {
         PathBuf::from(flags.required("in")?),
         PathBuf::from(flags.required("out")?),
     );
-    let plain = open(
-        &sk,
-        &fs::read(&in_p).map_err(|e| format!("{}: {e}", in_p.display()))?,
-    )?;
+    let plain = open(&sk, &read_local_segment(&in_p)?)?;
     write_private_file(&out_p, &plain)?;
     println!(
         "decrypted {} bytes -> {} (sha256:{})",
@@ -348,7 +391,7 @@ fn fetch_ciphertext(
         let root =
             local_dir.ok_or_else(|| format!("segment {} is local; pass --local-dir", row.id))?;
         let path = safe_local_storage_path(root, &row.storage_key)?;
-        return fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()));
+        return read_local_segment(&path);
     }
     s3_reader
         .ok_or_else(|| format!("segment {} is in S3/R2; pass --r2-env", row.id))?
@@ -407,8 +450,15 @@ fn env_pick<'a>(vars: &BTreeMap<&'a str, &'a str>, keys: &str) -> Option<&'a str
 
 impl S3Reader {
     fn load(env_file: &Path, bucket_override: Option<&str>) -> Result<Self, String> {
+        let name = env_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{}: invalid path", env_file.display()))?;
+        let (_, mut file) = crate::config::open_credential_file(env_file.parent(), name)?
+            .ok_or_else(|| format!("{}: not found", env_file.display()))?;
+        let bytes = crate::config::read_capped(&mut file, &format!("{}", env_file.display()))?;
         let text = Zeroizing::new(
-            fs::read_to_string(env_file).map_err(|e| format!("{}: {e}", env_file.display()))?,
+            String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8", env_file.display()))?,
         );
         let vars: BTreeMap<&str, &str> = text
             .lines()

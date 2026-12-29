@@ -606,3 +606,87 @@ fn herdr_discovery_sanitizes_osc_titles_and_credentials() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+fn deep_capture_request<'a>(
+    ws: &'a Path,
+    task_context: &'a CheckpointTaskContext,
+) -> CaptureCheckpointRequest<'a> {
+    CaptureCheckpointRequest {
+        project: "proj",
+        ref_name: "agent/t1",
+        ref_kind: spawn_host::D6RefKind::Branch,
+        workspace_dir: ws,
+        base_snapshot: None,
+        base_tree: None,
+        main_tree: None,
+        expected_ref: None,
+        actor: CommitActor::Human { id: "u".into() },
+        message: "cp".into(),
+        task_context: task_context.clone(),
+        verification_progress: vec![],
+        max_file_bytes: None,
+        now_ms: 1_700_000_000_000,
+    }
+}
+
+#[test]
+fn checkpoint_capture_accepts_leaf_at_exact_max_tree_depth() {
+    let scratch = Scratch::new("deep2-ckpt-max-depth");
+    let store = CasMerkleStore::open(scratch.path().join("cas")).unwrap();
+    let ledger = InMemoryRefLedger::new();
+    let ws = scratch.path().join("ws");
+    let mut dir = ws.clone();
+    for _ in 0..spawn_cas::MAX_TREE_DEPTH {
+        dir = dir.join("d");
+    }
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("leaf.txt"), "ok\n").unwrap();
+    let task_context = CheckpointTaskContext {
+        task_id: Some(1),
+        mission_id: None,
+        goal: "g".into(),
+        constraints: vec![],
+        data_boundary: None,
+        engine: None,
+        model: None,
+    };
+    let cp =
+        capture_verifiable_checkpoint(&store, &ledger, &deep_capture_request(&ws, &task_context))
+            .expect("leaf at MAX_TREE_DEPTH directories deep must be accepted");
+    assert!(
+        cp.manifest
+            .untracked_included
+            .iter()
+            .any(|f| f.path.ends_with("/leaf.txt")),
+        "{:?}",
+        cp.manifest.untracked_included
+    );
+}
+
+#[test]
+fn checkpoint_capture_fails_closed_on_deep_ignored_directory() {
+    let scratch = Scratch::new("deep2-ckpt-ignored-depth");
+    let store = CasMerkleStore::open(scratch.path().join("cas")).unwrap();
+    let ledger = InMemoryRefLedger::new();
+    let ws = scratch.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join(".gitignore"), "ignored/\n").unwrap();
+    let mut dir = ws.join("ignored");
+    for _ in 0..=(spawn_cas::MAX_TREE_DEPTH + 1) {
+        dir = dir.join("d");
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let task_context = CheckpointTaskContext {
+        task_id: Some(1),
+        mission_id: None,
+        goal: "g".into(),
+        constraints: vec![],
+        data_boundary: None,
+        engine: None,
+        model: None,
+    };
+    let err =
+        capture_verifiable_checkpoint(&store, &ledger, &deep_capture_request(&ws, &task_context))
+            .expect_err("deep ignored directories must fail closed");
+    assert!(err.to_string().contains("depth exceeds maximum"), "{err}");
+}

@@ -16,12 +16,40 @@ const MAX_P256DH_LEN: usize = 256;
 const MAX_AUTH_LEN: usize = 128;
 
 fn blocked_ipv4(ip: core::net::Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, d] = ip.octets();
     matches!(a, 0 | 10 | 127)
-        || ((a == 100 && (64..=127).contains(&b)) || (a == 169 && b == 254))
-        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
         || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 198 && matches!(b, 18 | 19))
+        || [168, 63, 129, 16] == [a, b, c, d]
         || a >= 224
+}
+
+fn blocked_ipv6(ip: core::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || ip.is_multicast())
+        || (s[0] & 0xffc0) == 0xfec0
+        || s[0] == 0x2002
+        || (s[0] == 0x2001 && s[1] == 0)
+        || (s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 1 || s[2..6].iter().all(|&x| x == 0)))
+        || s[..6].iter().all(|&x| x == 0)
+        || (s[..5].iter().all(|&x| x == 0) && s[5] == 0xffff)
+        || (s[..4].iter().all(|&x| x == 0) && s[4] == 0xffff && s[5] == 0)
+}
+
+pub(crate) fn blocked_ip(ip: core::net::IpAddr) -> bool {
+    match ip {
+        core::net::IpAddr::V4(v4) => blocked_ipv4(v4),
+        core::net::IpAddr::V6(v6) => blocked_ipv6(v6),
+    }
 }
 
 fn blocked_host(host: &str) -> bool {
@@ -31,12 +59,7 @@ fn blocked_host(host: &str) -> bool {
         return true;
     }
     if let Ok(v6) = h.parse::<core::net::Ipv6Addr>() {
-        return v6.is_loopback()
-            || v6.is_unspecified()
-            || v6.is_unique_local()
-            || v6.is_unicast_link_local()
-            || v6.is_multicast()
-            || v6.to_ipv4_mapped().is_some_and(blocked_ipv4);
+        return blocked_ipv6(v6);
     }
     if let Ok(v4) = h.parse::<core::net::Ipv4Addr>() {
         return blocked_ipv4(v4);
@@ -46,8 +69,7 @@ fn blocked_host(host: &str) -> bool {
     h.split('.').all(odd)
 }
 
-/// Validate a Web Push endpoint before storage or outbound curl use.
-pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+fn endpoint_authority(endpoint: &str) -> Result<(&str, u16), String> {
     let bad = || "invalid push endpoint".to_owned();
     if endpoint.is_empty()
         || endpoint.len() > MAX_ENDPOINT_LEN
@@ -63,20 +85,23 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     let auth = endpoint[8..].split(['/', '?']).next().unwrap_or("");
     let bracketed = auth.starts_with('[');
     let (host, port) = if let Some(rest) = auth.strip_prefix('[') {
-        let (h, tail) = rest.split_once(']').ok_or_else(bad)?;
-        let p = tail.strip_prefix(':');
-        if !tail.is_empty() && p.is_none() {
+        let (host, tail) = rest.split_once(']').ok_or_else(bad)?;
+        let port = tail.strip_prefix(':');
+        if !tail.is_empty() && port.is_none() {
             return Err(bad());
         }
-        (h, p)
-    } else if let Some((h, p)) = auth.rsplit_once(':') {
-        (h, Some(p))
+        (host, port)
+    } else if let Some((host, port)) = auth.rsplit_once(':') {
+        (host, Some(port))
     } else {
         (auth, None)
     };
-    if port.is_some_and(|p| {
-        p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()
-    }) || host.is_empty()
+    let port = match port {
+        Some(p) if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) => return Err(bad()),
+        Some(p) => p.parse::<u16>().map_err(|_| bad())?,
+        None => 443,
+    };
+    if host.is_empty()
         || (!bracketed && host.contains(':'))
         || !host
             .bytes()
@@ -85,7 +110,17 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     {
         return Err(bad());
     }
-    Ok(())
+    Ok((host, port))
+}
+
+/// Return the bare host (IPv6 without brackets) and port of a validated endpoint.
+pub(crate) fn endpoint_host_port(endpoint: &str) -> Result<(String, u16), String> {
+    endpoint_authority(endpoint).map(|(host, port)| (host.to_owned(), port))
+}
+
+/// Validate a Web Push endpoint before storage or outbound curl use.
+pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+    endpoint_authority(endpoint).map(|_| ())
 }
 
 pub(crate) fn validate_push_keys(p256dh: &str, auth: &str) -> Result<(), String> {

@@ -880,7 +880,9 @@ impl Stamp {
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
         for start in 0..text.len().saturating_sub(14) {
-            let cand = &text[start..start + 15];
+            let Some(cand) = text.get(start..start + 15) else {
+                continue;
+            };
             let b = cand.as_bytes();
             if b[8] != b'-' || !b[..8].iter().chain(&b[9..]).all(u8::is_ascii_digit) {
                 continue;

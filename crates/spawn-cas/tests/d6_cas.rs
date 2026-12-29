@@ -541,18 +541,18 @@ fn tree_mutation_paths_and_oid_projection_enforce_max_tree_depth() {
     let upsert = |depth: usize| TreeMutation::Upsert {
         path: vec![b"d".to_vec(); depth],
         kind: TreeEntryKind::File,
-        id: [7; 32],
-        size: 1,
+        id: blob.digest.as_bytes(),
+        size: blob.size,
     };
     let err = store
-        .apply_tree_mutations(&empty_tree_digest(), &[upsert(129)])
+        .apply_tree_mutations(&empty_tree_digest(), &[upsert(130)])
         .unwrap_err();
     assert!(matches!(err, CasError::BadFormat(_)), "{err:?}");
-    assert!(
-        store
-            .apply_tree_mutations(&empty_tree_digest(), &[upsert(128)])
-            .is_ok()
-    );
+    let deepest = store
+        .apply_tree_mutations(&empty_tree_digest(), &[upsert(129)])
+        .expect("MAX_TREE_DEPTH dirs plus a leaf is the accepted boundary");
+    project_tree_oid(&store, &deepest, &mut GitOidCache::new())
+        .expect("MAX_TREE_DEPTH dirs plus a leaf projects within the depth bound");
 }
 
 #[test]

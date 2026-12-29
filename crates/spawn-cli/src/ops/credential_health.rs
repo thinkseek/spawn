@@ -443,7 +443,7 @@ fn check_upstream_probes(
     );
 }
 
-fn check_upstream_probes_with<P, S>(
+pub(super) fn check_upstream_probes_with<P, S>(
     probes: &[(String, String, Option<String>)],
     keep_dir: &Path,
     faults: &mut BTreeMap<(String, String), String>,
@@ -456,8 +456,14 @@ fn check_upstream_probes_with<P, S>(
     for (name, url, cred_id) in probes {
         let token = match cred_id {
             Some(cid) => {
-                let p = keep_dir.join(cid);
-                let Ok(tok) = fs::read_to_string(&p) else {
+                let read =
+                    crate::config::open_credential_file(Some(keep_dir), cid).and_then(|opened| {
+                        let (_, mut file) =
+                            opened.ok_or_else(|| format!("cred {cid} unreadable"))?;
+                        let bytes = crate::config::read_capped(&mut file, cid)?;
+                        String::from_utf8(bytes).map_err(|_| format!("cred {cid} unreadable"))
+                    });
+                let Ok(tok) = read else {
                     faults.insert(
                         (name.clone(), UPSTREAM_CLS.into()),
                         format!("cred {cid} unreadable"),
@@ -746,6 +752,11 @@ mod tests {
     fn check_upstream_probes_retries_before_recording_fault() {
         let sc = TestScratch::new("ops", "upstream-retry");
         fs::write(sc.path().join("astergate.key"), "secret-token").unwrap();
+        fs::set_permissions(
+            sc.path().join("astergate.key"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
 
         let probes = vec![
             (

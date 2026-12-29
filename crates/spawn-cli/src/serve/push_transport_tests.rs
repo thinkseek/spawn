@@ -214,3 +214,88 @@ fn audit60_push_endpoint_validation_blocks_ssrf_and_option_injection() {
     };
     assert!(transport.send(&request).is_err());
 }
+
+#[test]
+fn audit87_push_blocks_extended_ipv6_ipv4_and_resolution() {
+    use super::{curl_args, resolve_arg, verify_resolved};
+    use crate::serve::push::{blocked_ip, validate_endpoint};
+
+    for bad in [
+        "https://[64:ff9b::7f00:1]/a",
+        "https://[64:ff9b:1::1]/a",
+        "https://[::ffff:8.8.8.8]/a",
+        "https://[::ffff:0:8.8.8.8]/a",
+        "https://[2002:7f00:1::]/a",
+        "https://[2001:0:1234::]/a",
+        "https://[::127.0.0.1]/a",
+        "https://[fec0::1]/a",
+        "https://192.0.0.1/a",
+        "https://198.18.0.1/a",
+        "https://198.19.255.254/a",
+        "https://192.88.99.1/a",
+        "https://168.63.129.16/a",
+    ] {
+        assert!(validate_endpoint(bad).is_err(), "expected blocked: {bad}");
+    }
+    for blocked in [
+        "64:ff9b::7f00:1",
+        "64:ff9b:1::1",
+        "::ffff:8.8.8.8",
+        "::ffff:0:8.8.8.8",
+        "2002:7f00:1::",
+        "2001:0:1234::",
+        "::127.0.0.1",
+        "fec0::1",
+    ] {
+        let ip: std::net::IpAddr = blocked.parse().unwrap();
+        assert!(blocked_ip(ip), "expected blocked ip: {blocked}");
+    }
+    for blocked in [
+        "192.0.0.1",
+        "198.18.0.1",
+        "198.19.255.254",
+        "192.88.99.1",
+        "168.63.129.16",
+    ] {
+        let ip: std::net::IpAddr = blocked.parse().unwrap();
+        assert!(blocked_ip(ip), "expected blocked ip: {blocked}");
+    }
+    let public: std::net::IpAddr = "203.0.113.10".parse().unwrap();
+    assert!(!blocked_ip(public));
+    assert_eq!(verify_resolved(&[public]).unwrap(), public);
+    let blocked: std::net::IpAddr = "168.63.129.16".parse().unwrap();
+    assert!(
+        verify_resolved(&[public, blocked]).is_err(),
+        "ANY blocked IP rejects"
+    );
+    assert!(verify_resolved(&[]).is_err());
+    assert_eq!(
+        resolve_arg("push.example", 443, public),
+        "push.example:443:203.0.113.10"
+    );
+    let v6: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+    assert_eq!(
+        resolve_arg("push.example", 8443, v6),
+        "push.example:8443:[2001:db8::1]"
+    );
+    assert_eq!(
+        resolve_arg("2001:db8::1", 443, v6),
+        "[2001:db8::1]:443:[2001:db8::1]"
+    );
+    let args = curl_args(
+        "https://push.example/a",
+        "push.example:443:203.0.113.10",
+        "vapid t=x",
+    );
+    let pair = |flag: &str| {
+        args.windows(2)
+            .find(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+    };
+    assert_eq!(pair("--resolve"), Some("push.example:443:203.0.113.10"));
+    assert_eq!(pair("--noproxy"), Some("*"));
+    assert_eq!(
+        args.last().map(String::as_str),
+        Some("https://push.example/a")
+    );
+}

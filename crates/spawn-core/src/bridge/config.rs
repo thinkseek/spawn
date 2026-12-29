@@ -38,6 +38,23 @@ pub struct ModelRelay {
     pub subagent_model: Option<String>,
 }
 
+/// Resolve `host` at `port` to every IP address it names, failing closed when empty.
+pub fn resolve_host_addresses(host: &str, port: u16) -> Result<Vec<std::net::IpAddr>, String> {
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let addrs: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(authority.as_str())
+        .map_err(|e| format!("resolve {host}: {e}"))?
+        .map(|addr| addr.ip())
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("resolve {host}: no address"));
+    }
+    Ok(addrs)
+}
+
 impl ModelRelay {
     /// The main model `profile` pins through this relay; `None` keeps
     pub fn main_model(&self, profile: ModelProfile) -> Option<&str> {

@@ -1020,6 +1020,7 @@ impl<'a> CompiledBoundary<'a> {
         let rules = policy
             .exclusions
             .iter()
+            .filter(|rule| valid_boundary_pattern(&rule.pattern))
             .map(|rule| (rule, CompiledPattern::compile(&rule.pattern)))
             .collect();
         Self { rules }
@@ -1113,7 +1114,7 @@ pub(crate) fn glob_matches(pattern: &str, path: &str) -> bool {
             return true;
         }
         match pattern.strip_suffix("/**") {
-            Some(prefix) => pattern = prefix,
+            Some(prefix) => pattern = prefix.trim_end_matches('/'),
             None => return false,
         }
     }
@@ -1185,12 +1186,15 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
 const MAX_EXCLUSION_PATTERN_BYTES: usize = 4096;
 const MAX_EXCLUSION_PATTERN_SEGMENTS: usize = 64;
 
+fn valid_boundary_pattern(pattern: &str) -> bool {
+    pattern.len() <= MAX_EXCLUSION_PATTERN_BYTES
+        && pattern.split('/').count() <= MAX_EXCLUSION_PATTERN_SEGMENTS
+}
+
 fn validate_boundary_patterns(boundary: &BoundaryPolicy, report: &mut ConsistencyReport) {
     for rule in &boundary.exclusions {
         let pattern = rule.pattern.as_str();
-        if pattern.len() > MAX_EXCLUSION_PATTERN_BYTES
-            || pattern.split('/').count() > MAX_EXCLUSION_PATTERN_SEGMENTS
-        {
+        if !valid_boundary_pattern(pattern) {
             report.invalid_paths.push(format!(
                 "boundary exclusion rule {:?} pattern exceeds {MAX_EXCLUSION_PATTERN_BYTES} bytes or {MAX_EXCLUSION_PATTERN_SEGMENTS} segments",
                 rule.id

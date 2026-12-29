@@ -11,9 +11,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use spawn_cas::{
-    CasError, CommitActor, CommitIntent, CommitObject, CommitOrigin, Digest, NS_BLOB, OnDamage,
-    Store, Tree, TreeEntry, TreeEntryKind, TreeMutation, WorkBoundary, WorkChange,
-    empty_tree_digest, sha256_of, sha256_reader,
+    CasError, CommitActor, CommitIntent, CommitObject, CommitOrigin, Digest, MAX_TREE_DEPTH,
+    NS_BLOB, OnDamage, Store, Tree, TreeEntry, TreeEntryKind, TreeMutation, WorkBoundary,
+    WorkChange, empty_tree_digest, sha256_of, sha256_reader,
 };
 use spawn_core::redact::redact;
 
@@ -747,6 +747,7 @@ pub fn capture_verifiable_checkpoint(
         &base_map,
         &scanned_paths,
         &mut acc.excluded_map,
+        0,
     )?;
     for entry in scanned {
         ingest_scanned_entry(
@@ -870,7 +871,13 @@ fn collect_excluded_entries(
     base_map: &BTreeMap<Vec<u8>, TreeEntry>,
     scanned_paths: &BTreeSet<String>,
     excluded: &mut BTreeMap<String, CheckpointExclusionReason>,
+    depth: usize,
 ) -> Result<(), D6StoreError> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(bad_input(format!(
+            "workspace directory depth exceeds maximum {MAX_TREE_DEPTH}"
+        )));
+    }
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
@@ -887,7 +894,14 @@ fn collect_excluded_entries(
                 excluded.insert(rel, reason);
                 continue;
             }
-            collect_excluded_entries(&entry.path(), &rel, base_map, scanned_paths, excluded)?;
+            collect_excluded_entries(
+                &entry.path(),
+                &rel,
+                base_map,
+                scanned_paths,
+                excluded,
+                depth + 1,
+            )?;
         } else if !scanned_paths.contains(&rel) && !base_map.contains_key(rel.as_bytes()) {
             let reason = classify_excluded_path(&rel, false, None)
                 .unwrap_or(CheckpointExclusionReason::GitIgnore {});

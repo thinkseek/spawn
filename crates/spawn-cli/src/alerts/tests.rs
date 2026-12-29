@@ -1433,3 +1433,25 @@ fn graft_monitor_peers_alert_fires_and_clears_without_patrol_alert() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn controller_behind_alert_handles_multibyte_utf8_prefixes() {
+    let mut m = monitor();
+    m.settings.controller_behind_ms = 1_000;
+    let mut behind = std::collections::BTreeMap::new();
+    behind.insert(7, ("fix/1.0é".to_string(), "land/1.0é".to_string()));
+    assert!(m.controller_events(&behind, 10_000).is_empty());
+    let events = m.controller_events(&behind, 11_000);
+    assert_eq!(fires(&events), ["controller_behind:7:10000"]);
+    let text = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Fire { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("fired text");
+    assert!(
+        text.contains("fix/1.0é") && text.contains("land/1.0 "),
+        "{text}"
+    );
+}

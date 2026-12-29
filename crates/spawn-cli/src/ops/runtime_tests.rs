@@ -1321,3 +1321,73 @@ fn systemd_token_file_and_private_tmp_policy() {
     assert!(create_private_file(&fresh).is_err());
     assert!(PrivateTmp::create("../bad").is_err());
 }
+
+#[test]
+fn credential_health_upstream_key_rejects_insecure_mode_and_symlink() {
+    use super::credential_health::check_upstream_probes_with;
+    let sc = TestScratch::new("ops", "upstream-cred-mode");
+    let good = sc.path().join("good.key");
+    fs::write(&good, "tok").unwrap();
+    fs::set_permissions(&good, fs::Permissions::from_mode(0o600)).unwrap();
+    let loose = sc.path().join("loose.key");
+    fs::write(&loose, "tok").unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+    let link = sc.path().join("link.key");
+    symlink(&good, &link).unwrap();
+    let oversized = sc.path().join("big.key");
+    fs::write(
+        &oversized,
+        "x".repeat(crate::config::MAX_CREDENTIAL_BYTES + 1),
+    )
+    .unwrap();
+    fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
+    let probes = vec![
+        (
+            "good".to_string(),
+            "http://up/good".to_string(),
+            Some("good.key".to_string()),
+        ),
+        (
+            "loose".to_string(),
+            "http://up/loose".to_string(),
+            Some("loose.key".to_string()),
+        ),
+        (
+            "link".to_string(),
+            "http://up/link".to_string(),
+            Some("link.key".to_string()),
+        ),
+        (
+            "big".to_string(),
+            "http://up/big".to_string(),
+            Some("big.key".to_string()),
+        ),
+    ];
+    let mut faults = BTreeMap::new();
+    let mut seen = Vec::new();
+    check_upstream_probes_with(
+        &probes,
+        sc.path(),
+        &mut faults,
+        |u, t| {
+            seen.push((u.to_string(), t.map(str::to_owned)));
+            "200".into()
+        },
+        |_| {},
+    );
+    assert_eq!(
+        seen,
+        vec![("http://up/good".to_string(), Some("tok".to_string()))],
+        "only the 0600 regular key is probed"
+    );
+    assert_eq!(faults.len(), 3, "{faults:?}");
+    for name in ["loose", "link", "big"] {
+        let expected = format!("cred {name}.key unreadable");
+        assert_eq!(
+            faults
+                .get(&(name.to_string(), "upstream_down".to_string()))
+                .map(String::as_str),
+            Some(expected.as_str()),
+        );
+    }
+}

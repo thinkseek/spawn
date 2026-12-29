@@ -10,6 +10,12 @@ use super::state::{Event, Monitor};
 
 const INTEGRATOR: &str = "spawn-integrate";
 
+fn short(text: &str, chars: usize) -> &str {
+    text.char_indices()
+        .nth(chars)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
 impl Monitor {
     fn has_waiting_reported(&self) -> bool {
         self.tasks.values().any(|t| {
@@ -210,8 +216,8 @@ impl Monitor {
                     "mission #{mission}'s controller {} has not had the owner's landing {} \
                      for {}s: its gates wait for the deploy that switches the controller (a \
                      landing not deployed?)",
-                    &controller[..controller.len().min(8)],
-                    &landed[..landed.len().min(8)],
+                    short(controller, 8),
+                    short(landed, 8),
                     behind_ms / 1000
                 ),
             ));
