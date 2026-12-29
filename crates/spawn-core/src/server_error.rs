@@ -16,7 +16,6 @@ use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
 use crate::redact::{REDACTED, redact};
-use crate::time::{Clock, SystemClock};
 
 /// Environment variable naming the JSONL server-error spool.
 pub const ENV_LOG_PATH: &str = "SPAWN_SERVER_ERRORS_LOG";
@@ -110,11 +109,7 @@ pub struct PanicNote {
     pub location: Option<String>,
 }
 
-/// Current wall clock as Unix milliseconds, saturating at `i64::MAX`.
-#[must_use]
-pub fn now_ms() -> i64 {
-    SystemClock.now().0
-}
+pub use crate::time::now_ms;
 
 static COMPILED_BUILD_SHA: OnceLock<&'static str> = OnceLock::new();
 static COMPILED_BUILD_VERSION: OnceLock<&'static str> = OnceLock::new();

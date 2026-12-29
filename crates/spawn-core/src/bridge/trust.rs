@@ -6,7 +6,8 @@ use super::active::Active;
 use super::input_rules::RESOLVE_PRINCIPAL;
 use super::pane::format_pane_tail_excerpt;
 use super::prompt_state::{
-    MAX_TRUST_GUARD_RETRIES, PromptProgress, TrustAnswer, TrustSlot, trust_answer_key_for,
+    MAX_TRUST_GUARD_RETRIES, PromptProgress, PromptStage, TrustAnswer, TrustSlot,
+    trust_answer_key_for,
 };
 use super::state::{Bridge, Handled};
 use super::steps_state::Press;
@@ -37,7 +38,7 @@ impl Bridge {
         }
         match self.answer_trust(claimed, active, keys, guard)? {
             TrustAnswer::Sent => {
-                progress.answered_trust = true;
+                progress.stage = PromptStage::TrustAnswered;
                 progress.attempts = 1;
                 Ok(self.prompt_retry(progress))
             }

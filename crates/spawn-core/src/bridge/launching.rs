@@ -4,6 +4,7 @@ use super::active::Active;
 use super::config::{ENGINE_UNAVAILABLE, EngineViewPolicy};
 use super::files::exit_file;
 use super::input_rules::{MAY_HAVE_TYPED, TRUST_OFF, Untyped};
+use super::prompt_state::PromptStage;
 use super::state::{Bridge, Handled};
 use crate::command::{Claimed, Outcome};
 use crate::driver::EngineLaunch;
@@ -195,16 +196,17 @@ impl Bridge {
                 return Ok(Handled::Finished(Outcome::Failed(why)));
             }
             let reading = active.driver.read_screen(&pane);
-            progress.prompt_seen |= reading.state != ScreenState::Unknown;
+            if reading.state != ScreenState::Unknown {
+                progress.stage = PromptStage::PromptSeen;
+            }
             if self.config.trust_dialog == super::config::TrustDialog::Owner
-                && !progress.prompt_seen
+                && progress.stage != PromptStage::PromptSeen
                 && active.driver.startup_answer(&pane).is_some()
             {
                 progress.transient = Some(TRUST_OFF.to_string());
                 return Ok(self.prompt_retry(&progress));
             }
-            if !progress.answered_trust
-                && !progress.prompt_seen
+            if progress.stage == PromptStage::AwaitingStartup
                 && let Some(keys) = active.driver.startup_answer(&pane)
             {
                 return self.try_trust_prompt(claimed, active, &pane, guard, keys, &mut progress);

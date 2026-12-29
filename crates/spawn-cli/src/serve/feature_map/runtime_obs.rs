@@ -1,6 +1,8 @@
 //! Signature TTL, rollback grace, runtime observations, and release-evidence assembly.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -169,6 +171,55 @@ pub(super) fn evaluate_baseline_ttl(
     })
 }
 
+type StoreRes<T> = Result<T, spawn_core::port::StoreError>;
+
+#[derive(Default)]
+pub(super) struct AttestationCache {
+    lists: RefCell<HashMap<(i64, String), Vec<Value>>>,
+    commits: RefCell<HashMap<Vec<i64>, BTreeSet<String>>>,
+    ca_rows: RefCell<HashMap<Vec<i64>, Vec<Value>>>,
+}
+
+fn group_key(missions: &[i64]) -> Vec<i64> {
+    let mut key = missions.to_vec();
+    key.sort_unstable();
+    key.dedup();
+    key
+}
+
+fn cached_opt<K: Eq + Hash, V: Clone>(
+    cell: Option<&RefCell<HashMap<K, V>>>,
+    key: K,
+    load: impl FnOnce(&K) -> StoreRes<V>,
+) -> StoreRes<V> {
+    if let Some(hit) = cell.and_then(|c| c.borrow().get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let value = load(&key)?;
+    if let Some(c) = cell {
+        c.borrow_mut().insert(key, value.clone());
+    }
+    Ok(value)
+}
+
+pub(super) fn cached_attested_commits(
+    cache: Option<&AttestationCache>,
+    store: &spawn_postgres::PostgresStore,
+    missions: &[i64],
+) -> StoreRes<BTreeSet<String>> {
+    cached_opt(cache.map(|c| &c.commits), group_key(missions), |k| {
+        store.feature_attestation_commits(k)
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BaselineLookup<'a> {
+    pub(super) trust: Option<&'a spawn_core::coord::TrustPolicy>,
+    pub(super) clock: VerifyClock,
+    pub(super) attested: Option<&'a BTreeSet<String>>,
+    pub(super) cache: Option<&'a AttestationCache>,
+}
+
 #[derive(Default)]
 pub(super) struct LoadedBaseline {
     pub(super) valid: Option<VerifiedBaseline>,
@@ -181,15 +232,14 @@ pub(super) fn load_mission_baseline(
     missions: &[i64],
     target: Option<&str>,
     fallback: Option<&str>,
-    trust: Option<&spawn_core::coord::TrustPolicy>,
     rollback_anchor: Option<&LiveAnchor>,
-    clock: VerifyClock,
+    lookup: BaselineLookup<'_>,
 ) -> LoadedBaseline {
-    let primary = load_verified_baseline(store, missions, target, trust, rollback_anchor, clock);
+    let primary = load_verified_baseline(store, missions, target, rollback_anchor, lookup);
     if primary.valid.is_some() || fallback == target {
         return primary;
     }
-    let secondary = load_verified_baseline(store, missions, fallback, trust, None, clock);
+    let secondary = load_verified_baseline(store, missions, fallback, None, lookup);
     if secondary.valid.is_some() {
         secondary
     } else {
@@ -340,22 +390,28 @@ pub(super) fn load_verified_baseline(
     store: &spawn_postgres::PostgresStore,
     missions: &[i64],
     target: Option<&str>,
-    trust: Option<&spawn_core::coord::TrustPolicy>,
     rollback_anchor: Option<&LiveAnchor>,
-    clock: VerifyClock,
+    lookup: BaselineLookup<'_>,
 ) -> LoadedBaseline {
-    let (Some(target), Some(trust)) = (target, trust) else {
+    let (Some(target), Some(trust)) = (target, lookup.trust) else {
         return LoadedBaseline::default();
     };
+    if lookup.attested.is_some_and(|set| !set.contains(target)) {
+        return LoadedBaseline::default();
+    }
     let at = short_commit(target);
     let (mut stale, mut rejected) = (None, None);
     for &mission in missions {
-        let Ok(rows) = store.feature_attestations_list(mission, target) else {
+        let Ok(rows) = cached_opt(
+            lookup.cache.map(|c| &c.lists),
+            (mission, target.to_string()),
+            |k| store.feature_attestations_list(k.0, &k.1),
+        ) else {
             continue;
         };
         let mut valid_rows = Vec::new();
         for row in &rows {
-            match verify_attestation_row(row, target, at, trust, rollback_anchor, clock) {
+            match verify_attestation_row(row, target, at, trust, rollback_anchor, lookup.clock) {
                 VerifiedRowOutcome::Valid(v) => valid_rows.push(v),
                 VerifiedRowOutcome::Stale(expired) => {
                     stale.get_or_insert(expired);
@@ -503,22 +559,26 @@ pub(super) fn load_content_addressed_proofs(
     missions: &[i64],
     target: Option<&str>,
     current_input_digests: Option<&BTreeMap<String, Sha256>>,
-    trust: Option<&spawn_core::coord::TrustPolicy>,
-    clock: VerifyClock,
+    lookup: BaselineLookup<'_>,
 ) -> Result<BTreeMap<(String, Sha256), ContentAddressedProof>, String> {
     let (Some(_), Some(digests), Some(trust)) = (
         target.filter(|_| !missions.is_empty()),
         current_input_digests,
-        trust,
+        lookup.trust,
     ) else {
         return Ok(BTreeMap::new());
     };
-    let rows = store
-        .feature_attestations_for_missions(missions)
-        .map_err(|e| format!("load content-addressed attestations: {e}"))?;
-    let max_issued = clock
+    if lookup.attested.is_some_and(BTreeSet::is_empty) {
+        return Ok(BTreeMap::new());
+    }
+    let rows = cached_opt(lookup.cache.map(|c| &c.ca_rows), group_key(missions), |k| {
+        store.feature_attestations_for_missions(k)
+    })
+    .map_err(|e| format!("load content-addressed attestations: {e}"))?;
+    let max_issued = lookup
+        .clock
         .now_ms
-        .saturating_add(clock.ttl_policy.max_future_skew);
+        .saturating_add(lookup.clock.ttl_policy.max_future_skew);
     Ok(resolve_ca_proofs(&rows, digests, trust, None, max_issued))
 }
 
@@ -1436,5 +1496,32 @@ mod tests {
             v_unobs.to_json(),
             json!({"state": "unknown", "source": "none"})
         );
+    }
+
+    #[test]
+    fn cached_opt_deduplicates_hits_and_normalizes_mission_group_key() {
+        assert_eq!(group_key(&[9, 2, 9, 4, 2]), vec![2, 4, 9]);
+        let cell = RefCell::new(HashMap::new());
+        let mut loads = 0usize;
+        let a = cached_opt(Some(&cell), (7i64, "abc".to_string()), |_| {
+            loads += 1;
+            Ok(vec![json!({"ok": true})])
+        })
+        .unwrap();
+        let b = cached_opt(Some(&cell), (7i64, "abc".to_string()), |_| {
+            loads += 1;
+            Ok(vec![json!({"ok": false})])
+        })
+        .unwrap();
+        assert_eq!(
+            (loads, a, b),
+            (1, vec![json!({"ok": true})], vec![json!({"ok": true})])
+        );
+        let c = cached_opt(None, (7i64, "abc".to_string()), |_| {
+            loads += 1;
+            Ok(vec![json!({"fresh": true})])
+        })
+        .unwrap();
+        assert_eq!((loads, c), (2, vec![json!({"fresh": true})]));
     }
 }

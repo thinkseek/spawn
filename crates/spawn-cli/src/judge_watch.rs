@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use spawn_core::observe::{JudgeError, JudgeInput, Judgement, RETRY_MAX, StateJudge};
+use spawn_core::time::now_ms;
 use spawn_postgres::PostgresStore;
 
 const ERROR_CHARS: usize = 300;
@@ -17,12 +18,6 @@ enum Standing {
     Up,
     Failing { at_ms: i64 },
     Down { failed: u64 },
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn brief(error: &str) -> String {

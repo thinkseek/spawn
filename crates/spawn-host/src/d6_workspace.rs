@@ -30,6 +30,7 @@ use spawn_core::port::{
     BaseMerge, Branch, Commit, ForkFrom, Hold, MERGE_WAITS, MOUNT_CANCELLED, SetAside,
     WORKSPACE_STALE, WorkspaceError, WorkspaceStore,
 };
+use spawn_core::time::now_ms;
 
 use crate::agent_files::{AgentFileError, read_regular, rename_within, replace_with};
 use crate::cas_merkle::{
@@ -4056,13 +4057,6 @@ fn sanitize_commit_v2_message(raw: &str, fallback: &str) -> String {
     } else {
         cleaned
     }
-}
-
-fn now_ms() -> i64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn commit_now_ms() -> i64 {

@@ -18,11 +18,11 @@ use crate::serve::trimmed;
 
 use super::model::Spec;
 pub(super) use super::runtime_obs::{
-    BaselineTtlPolicy, BaselineTtlState, ContentAddressedProof, RuntimeProbeObservation,
-    RuntimeSummary, SourceRedEpisode, StaleBaseline, compute_runtime_verdicts,
-    feature_release_evidence, load_content_addressed_proofs, load_mission_baseline,
-    load_verified_baseline, mission_release_evidence, parse_runtime_probes, parse_source_reds,
-    summarize_runtime,
+    AttestationCache, BaselineLookup, BaselineTtlPolicy, BaselineTtlState, ContentAddressedProof,
+    RuntimeProbeObservation, RuntimeSummary, SourceRedEpisode, StaleBaseline,
+    cached_attested_commits, compute_runtime_verdicts, feature_release_evidence,
+    load_content_addressed_proofs, load_mission_baseline, load_verified_baseline,
+    mission_release_evidence, parse_runtime_probes, parse_source_reds, summarize_runtime,
 };
 
 pub(super) const PROOF_CACHE_CAP: usize = 2048;
@@ -726,6 +726,7 @@ pub(super) struct VerifyEnv<'a> {
     pub(super) prefetched_probes: Option<&'a [Value]>,
     pub(super) prefetched_source_reds: Option<&'a Value>,
     pub(super) current_input_digests: Option<&'a BTreeMap<String, Sha256>>,
+    pub(super) attestation_cache: Option<&'a AttestationCache>,
 }
 
 fn load_runtime_observations(
@@ -847,15 +848,22 @@ pub(super) fn verify_mission_tasks_crypto(
         .chain(peers.into_iter().filter(|p| Some(*p) != own))
         .collect();
     load_runtime_observations(store, mission, &missions, env, &mut ctx);
+    let attested =
+        trust.and_then(|_| cached_attested_commits(env.attestation_cache, store, &missions).ok());
+    let lookup = BaselineLookup {
+        trust,
+        clock,
+        attested: attested.as_ref(),
+        cache: env.attestation_cache,
+    };
     let mission_baseline = anchor_head.and(ctx.mission_baseline.clone());
     let loaded = load_mission_baseline(
         store,
         &missions,
         target.as_deref(),
         mission_baseline.as_deref(),
-        trust,
         parsed_anchor.as_ref(),
-        clock,
+        lookup,
     );
     ctx.baseline = loaded.valid;
     ctx.baseline_stale = loaded.stale;
@@ -866,25 +874,18 @@ pub(super) fn verify_mission_tasks_crypto(
         &missions,
         target.as_deref(),
         env.current_input_digests,
-        trust,
-        clock,
+        lookup,
     ) {
         Ok(proofs) => ctx.content_addressed_proofs = proofs,
         Err(error) => ctx.content_addressed_error = Some(error),
     }
     let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
-    let attested = match trust {
-        Some(_) => store
-            .feature_attestation_commits(&missions)
-            .unwrap_or_default(),
-        None => BTreeSet::new(),
-    };
     let mut reanchor = None;
     let partition = partition_mission_tasks(tasks, stream, |task| {
         let base = trimmed(&task["base"]).or(task["chain"]["base_commit"].as_str());
-        reanchor = base.filter(|b| attested.contains(*b)).and_then(|b| {
-            load_verified_baseline(store, &missions, Some(b), trust, None, clock).valid
-        });
+        reanchor = base
+            .filter(|b| attested.as_ref().is_some_and(|set| set.contains(*b)))
+            .and_then(|b| load_verified_baseline(store, &missions, Some(b), None, lookup).valid);
         reanchor.is_some()
     });
     let Some(trust) = begin_verification(&mut ctx, tasks, &partition, config_error, trust) else {

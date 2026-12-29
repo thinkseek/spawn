@@ -773,9 +773,7 @@ fn calibration_line(line: &Value) -> String {
     format!("{}: {detail}", text("preset_id"))
 }
 
-pub(crate) fn now_ms() -> i64 {
-    spawn_core::time::Clock::now(&spawn_core::time::SystemClock).0
-}
+pub(crate) use spawn_core::time::now_ms;
 
 fn reprobe_interval_from(text: Option<&str>) -> (i64, Option<String>) {
     let Some(t) = text else {
