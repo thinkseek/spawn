@@ -20,9 +20,9 @@ const LADDER: ReadonlyArray<{
   },
   {
     step: "model",
-    label: ["Jev", "Jev"],
+    label: ["模型裁判", "Model judge"],
     bar: "bg-jev",
-    hint: ["模糊情形由模型裁判 Jev 裁定", "Ambiguous cases settled by the model judge"],
+    hint: ["模糊情形由模型裁判裁定", "Ambiguous cases settled by the model judge"],
   },
   {
     step: "dispatcher",
@@ -289,10 +289,10 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
         </span>
         <span className="tnum ml-auto flex min-w-0 flex-wrap justify-end gap-x-3">
           <Stat label={t("次", "total")} value={j.total} />
-          <Stat label={t("Jev 占比", "Jev share")} value={share} tone="text-jev" />
+          <Stat label={t("模型裁判占比", "Model judge share")} value={share} tone="text-jev" />
           {j.unavailable > 0 && (
             <Stat
-              label={t("Jev 不可达", "Jev unreachable")}
+              label={t("模型裁判不可达", "Model judge unreachable")}
               value={j.unavailable}
               tone="text-warning"
             />
@@ -303,8 +303,8 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
         <div
           className="flex h-1.5 overflow-hidden rounded-full bg-muted"
           title={t(
-            `规则 ${j.rules} · Jev ${j.jev}${j.other ? ` · 其他 ${j.other}` : ""}`,
-            `rules ${j.rules} · Jev ${j.jev}${j.other ? ` · other ${j.other}` : ""}`,
+            `规则 ${j.rules} · 模型裁判 ${j.jev}${j.other ? ` · 其他 ${j.other}` : ""}`,
+            `rules ${j.rules} · model judge ${j.jev}${j.other ? ` · other ${j.other}` : ""}`,
           )}
         >
           {j.total > 0 &&
@@ -314,23 +314,23 @@ function Judgements({ decisions }: { decisions: DecisionWindow }) {
         </div>
         <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-caption">
           <Stat label={t("规则", "rules")} value={j.rules} />
-          <Stat label="Jev" value={j.jev} tone="text-jev" />
-          <Stat label="Jev p50" value={j.jevP50Ms == null ? "—" : formatDuration(j.jevP50Ms)} />
+          <Stat label={t("模型裁判", "Model judge")} value={j.jev} tone="text-jev" />
+          <Stat label={t("模型裁判 p50", "Model judge p50")} value={j.jevP50Ms == null ? "—" : formatDuration(j.jevP50Ms)} />
           <Stat
-            label={t("Jev 不可达", "Jev unreachable")}
+            label={t("模型裁判不可达", "Model judge unreachable")}
             value={j.unavailable}
             tone={j.unavailable > 0 ? "text-warning" : undefined}
             title={t(
-              "Jev 不可达、沿用规则判断的次数",
-              "Judgements where Jev could not be reached and the rules' guess stood",
+              "模型裁判不可达、沿用规则判断的次数",
+              "Judgements where the model judge could not be reached and the rules' guess stood",
             )}
           />
           <Stat
             label={t("意见不一", "disagreed")}
             value={j.disagreed}
             title={t(
-              "Jev 最终判断与规则不同的次数",
-              "Jev's final state differed from the rules' guess",
+              "模型裁判最终判断与规则不同的次数",
+              "Model judge's final state differed from the rules' guess",
             )}
           />
         </div>

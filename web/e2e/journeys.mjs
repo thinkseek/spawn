@@ -129,9 +129,16 @@ async function assertBannerAlignment(page, where, selector = '[data-testid="upgr
       const box = el.getBoundingClientRect();
       if (box.width === 0 || box.height === 0) continue;
       const svg = el.querySelector("svg");
-      const textEl = el.querySelector("span.flex-1, span.min-w-0, p");
-      if (!svg || !textEl) continue;
+      if (!svg) continue;
       const sr = svg.getBoundingClientRect();
+      const textEl =
+        [...el.querySelectorAll("span.flex-1, span.min-w-0, p")].find((cand) => {
+          const cr = cand.getBoundingClientRect();
+          return cr.width > 0 && cr.top < sr.bottom && sr.top < cr.bottom;
+        }) ??
+        svg.nextElementSibling ??
+        el.querySelector("span.flex-1, span.min-w-0, p");
+      if (!textEl) continue;
       const tr = textEl.getBoundingClientRect();
       if (sr.width === 0 || tr.width === 0) continue;
       const classes = el.className.split(/\s+/);
@@ -533,7 +540,12 @@ async function assertHomeIsTheAnswer(page, where) {
     degraded: "系统降级",
   }[home.system_status.tone];
   assert.ok(seen.tone?.includes(tone), `${where}: tone ${seen.tone} != ${tone}`);
-  assert.deepEqual(seen.reasons, home.system_status.reasons.map((r) => reasonWords(r, "zh").text));
+  assert.deepEqual(
+    seen.reasons,
+    home.system_status.reasons
+      .filter((r) => !(seen.hasAttentionBanner && r.kind === "human_action_needed"))
+      .map((r) => reasonWords(r, "zh").text),
+  );
   const nodes = clusterWords(home.cluster.topology, "zh");
   assert.ok(seen.nodes?.includes(nodes.figure) && seen.nodes.includes(nodes.line));
   if (home.cluster.topology.kind === "cluster") assert.ok(!seen.body.includes("单机控制面"));

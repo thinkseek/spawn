@@ -96,7 +96,7 @@ export function AgentDetail(p: AgentDetailProps) {
 
   const { locale, t } = useLocale();
   const words = agentStatus.statusWords(agent.status, locale);
-  const statusTitle = `${t("Jev 判断", "Jev's judgement")}: ${fleet.stateLabelUpper(agent.state, locale)}`;
+  const statusTitle = `${t("模型判断", "Model judgement")}: ${fleet.stateLabelUpper(agent.state, locale)}`;
   const closed = agentStatus.closedReason(agent.watched, agent.status, locale);
   const waiting = agent.status?.kind === "needs_owner";
   const [inputMode, setInputMode] = useState<TerminalInputMode>({ kind: "fallback" });
@@ -693,7 +693,7 @@ function JevPanel(p: {
         )}
         {judgement.ambiguity && (
           <div>
-            <SectionLabel>{t("为何交给 Jev", "Why Jev was asked")}</SectionLabel>
+            <SectionLabel>{t("为何交由模型判断", "Why the model judge was asked")}</SectionLabel>
             <p className="mt-1.5 text-label text-foreground">
               {ambiguity}
               {question && <span className="text-muted-foreground"> — {question}</span>}
@@ -727,7 +727,7 @@ function JevPanel(p: {
                 )
               }
             >
-              {t("Jev 概率分布", "Jev's distribution")}
+              {t("判断置信度分布", "Confidence distribution")}
             </SectionLabel>
             <ul className="mt-2 space-y-1.5">
               {fleet.FLEET_STATES.map((st) => {
@@ -791,7 +791,7 @@ function JevPanel(p: {
                         ? t("一致", "agree")
                         : unavailable
                           ? t("沿用规则", "rules stood")
-                          : t("Jev 改判", "Jev overrode")}
+                          : t("模型改判", "Model overrode")}
                     </span>
                   </>
                 ) : (
@@ -811,7 +811,7 @@ function JevPanel(p: {
                 )
               }
             >
-              {t("判断依据", "What Jev saw")}
+              {t("判断依据", "Judge evidence")}
             </SectionLabel>
             {evidence.facts.length > 0 && (
               <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-md bg-surface-raised/60 px-3 py-2 sm:grid-cols-3">
