@@ -1,10 +1,15 @@
-import { Activity, ArrowUpRight, Compass, Gauge, GitCompare, Layers, MessageSquareText, Sparkles, Trophy } from "lucide-react";
+import { Activity, ArrowUpRight, Compass, Gauge, GitCompare, Layers, MessageSquareText, Scale, ShieldCheck, Sparkles, Trophy } from "lucide-react";
 
 import { formatPct } from "../../format.ts";
 import {
   formatBpsPercent,
+  formatMicroUsd,
   gradeTone,
+  type EvaluationAttribution,
+  type EvaluationCounterfactual,
+  type EvaluationFunnel,
   type EvaluationPillars,
+  type EvaluationProofChain,
   type GradingCatalog,
   type RecommendedFit,
   type RsiDiagnosticItem,
@@ -183,6 +188,14 @@ function ThreePillarCard({ pillars }: { pillars: EvaluationPillars }) {
           {perf.ceiling_target && (
             <p className="max-w-[65ch] truncate rounded border border-surface-border bg-surface/60 px-2 py-1 text-micro text-muted-foreground" title={`${perf.ceiling_target.label} (${fmtSecs(perf.ceiling_target.current_p90_secs)} → ${fmtSecs(perf.ceiling_target.target_p90_secs)})`}>{perf.ceiling_target.label}</p>
           )}
+          {perf.calibration && (
+            <p className="tnum truncate text-micro text-faint-foreground" title={`${perf.calibration.curve} · ${perf.calibration.difficulty.toUpperCase()}/${perf.calibration.urgency} · eff ${fmtSecs(perf.calibration.effective_p90_secs)} · T=${fmtSecs(perf.calibration.comfort_p90_secs)} · H=${fmtSecs(perf.calibration.half_scale_secs)}`}>
+              {t(
+                `校准 ${perf.calibration.difficulty.toUpperCase()}/${perf.calibration.urgency} · 有效 ${fmtSecs(perf.calibration.effective_p90_secs)}${perf.calibration.gate_wait_p90_secs !== null || perf.calibration.gate_exec_p90_secs !== null ? ` (门禁等 ${fmtOptSecs(perf.calibration.gate_wait_p90_secs)} / 执行 ${fmtOptSecs(perf.calibration.gate_exec_p90_secs)})` : ""}`,
+                `Cal ${perf.calibration.difficulty.toUpperCase()}/${perf.calibration.urgency} · eff ${fmtSecs(perf.calibration.effective_p90_secs)}${perf.calibration.gate_wait_p90_secs !== null || perf.calibration.gate_exec_p90_secs !== null ? ` (wait ${fmtOptSecs(perf.calibration.gate_wait_p90_secs)} / exec ${fmtOptSecs(perf.calibration.gate_exec_p90_secs)})` : ""}`,
+              )}
+            </p>
+          )}
         </div>
         <div className={boxCls("stability")}>{headRow("stability", stab.score)}{metricGrid(stabCells)}</div>
         <div className={boxCls("resource")}>
@@ -203,6 +216,290 @@ function ThreePillarCard({ pillars }: { pillars: EvaluationPillars }) {
             </ul>
           )}
         </div>
+      </div>
+    </Card>
+  );
+}
+
+const fmtOptSecs = (s: number | null) => (s === null ? "—" : fmtSecs(s));
+const fmtWasted = (s: number | null) => (s === null ? "" : ` · ${fmtSecs(s)}`);
+
+const FUNNEL_STAGE_ROWS: ReadonlyArray<[keyof Omit<EvaluationFunnel, "window_since_ms" | "sample_tasks">, string, string, boolean]> = [
+  ["queue_wait_s", "排队等待", "Queue wait", false],
+  ["agent_exec_s", "代理执行", "Agent exec", false],
+  ["gate_wait_s", "门禁等待", "Gate wait", true],
+  ["gate_exec_s", "门禁执行", "Gate exec", true],
+  ["land_lag_s", "落地延迟", "Land lag", false],
+  ["total_cycle_s", "端到端周期", "Total cycle", false],
+];
+
+const QUALITY_CAUSE_LABELS: ReadonlyArray<[keyof EvaluationAttribution["quality_rejections"]["by_cause"], string, string]> = [
+  ["fmt", "格式", "fmt"],
+  ["clippy", "Clippy", "clippy"],
+  ["tsc", "TSC", "tsc"],
+  ["test", "测试", "test"],
+  ["merge_conflict", "冲突", "conflict"],
+  ["other", "其他", "other"],
+];
+
+const TTL_BADGE: Record<string, [string, string, "success" | "warning" | "danger" | "neutral"]> = {
+  fresh: ["新鲜", "Fresh", "success"],
+  rollback_grace: ["回滚宽限", "Rollback grace", "warning"],
+  expired: ["已过期", "Expired", "danger"],
+  missing_timestamp: ["缺时间戳", "Missing ts", "danger"],
+};
+
+function ProofChainCard({ proofChain }: { proofChain: EvaluationProofChain }) {
+  const { t } = useLocale();
+  const okTone = proofChain.cairn_verified_ok === true ? "success" : proofChain.cairn_verified_ok === false ? "danger" : "neutral";
+  const okLabel = proofChain.cairn_verified_ok === true ? t("已验真", "Verified") : proofChain.cairn_verified_ok === false ? t("验真失败", "Failed") : t("未上报", "Unreported");
+  const ttlKey = proofChain.baseline_ttl_state ?? "";
+  const ttlMeta = Object.hasOwn(TTL_BADGE, ttlKey) ? TTL_BADGE[ttlKey] : null;
+  const truth = proofChain.feature_truth_counts;
+  const cairnVal =
+    proofChain.cairn_kernels_verified !== null && proofChain.cairn_kernels_total !== null
+      ? `${proofChain.cairn_kernels_verified}/${proofChain.cairn_kernels_total}`
+      : "—";
+  const mainSub =
+    proofChain.main_red_gate_events !== null && proofChain.gate_verdicts_total !== null
+      ? t(`${proofChain.main_red_gate_events}/${proofChain.gate_verdicts_total} 红灯`, `${proofChain.main_red_gate_events}/${proofChain.gate_verdicts_total} red`)
+      : t("暂无门禁样本", "No gate verdicts");
+  return (
+    <Card data-testid="evaluator-proof-chain">
+      <CardHeader
+        icon={<ShieldCheck size={14} />}
+        title={<span>{t("证明链健康 (v2.1)", "Proof Chain Health (v2.1)")}</span>}
+        meta={<Badge tone={okTone}>{okLabel}</Badge>}
+      />
+      <div className="grid grid-cols-2 gap-2.5 p-4 lg:grid-cols-4">
+        <div className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-3 py-2">
+          <div className="text-micro text-muted-foreground">{t("Cairn 内核", "Cairn kernels")}</div>
+          <div className="tnum font-mono text-title font-semibold text-foreground">{cairnVal}</div>
+          <div className="text-micro text-faint-foreground">{okLabel}</div>
+        </div>
+        <div className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-3 py-2">
+          <div className="text-micro text-muted-foreground">{t("特性单真值", "Feature truth")}</div>
+          <div className="tnum truncate font-mono text-caption font-semibold text-foreground">
+            {truth ? `live ${truth.live} · ver ${truth.verified}` : "—"}
+          </div>
+          <div className="tnum truncate text-micro text-faint-foreground">
+            {truth
+              ? t(
+                  `未证 ${truth.unproven} · 漂移 ${truth.unverified_live_drift} · 未定义 ${truth.undefined}${proofChain.feature_missions !== null ? ` (${proofChain.feature_missions} 项目)` : ""}`,
+                  `unp ${truth.unproven} · drift ${truth.unverified_live_drift} · undef ${truth.undefined}${proofChain.feature_missions !== null ? ` (${proofChain.feature_missions}m)` : ""}`,
+                )
+              : t("暂无快照", "No snapshot")}
+          </div>
+        </div>
+        <div className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-3 py-2">
+          <div className="text-micro text-muted-foreground">{t("主干绿灯率", "Main green ratio")}</div>
+          <div className="tnum font-mono text-title font-semibold text-foreground">{formatBpsPercent(proofChain.main_green_ratio_bps)}</div>
+          <div className="tnum text-micro text-faint-foreground">{mainSub}</div>
+        </div>
+        <div className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-3 py-2">
+          <div className="text-micro text-muted-foreground">{t("基线 TTL", "Baseline TTL")}</div>
+          <div className="pt-1">
+            {ttlMeta ? (
+              <Badge tone={ttlMeta[2]}>{t(ttlMeta[0], ttlMeta[1])}</Badge>
+            ) : (
+              <span className="font-mono text-caption text-faint-foreground">{proofChain.baseline_ttl_state ?? "—"}</span>
+            )}
+          </div>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function FunnelAndAttributionCard({
+  funnel,
+  attribution,
+}: {
+  funnel?: EvaluationFunnel;
+  attribution?: EvaluationAttribution;
+}) {
+  const { locale, t } = useLocale();
+  if (!funnel && !attribution) return null;
+  const winText = formatWindowSince(funnel?.window_since_ms ?? attribution?.window_since_ms ?? null, locale);
+  const gridCls = funnel && attribution ? "grid grid-cols-1 gap-4 p-4 lg:grid-cols-2" : "grid grid-cols-1 gap-4 p-4";
+  return (
+    <Card data-testid="evaluator-funnel-attribution">
+      <CardHeader
+        icon={<Activity size={14} />}
+        title={<span>{t("漏斗延迟与失败归因 (v2.1)", "Funnel Latency & Failure Attribution (v2.1)")}</span>}
+        meta={<span className="tnum text-caption text-muted-foreground">{winText ? t(`窗口 ${winText}`, `Window ${winText}`) : t("实时窗口", "Live window")}</span>}
+      />
+      <div className={gridCls}>
+        {funnel && (
+          <div className="min-w-0 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-label font-semibold text-foreground">{t("阶段延迟分位", "Stage latency percentiles")}</span>
+              <Badge tone="neutral">{t(`样本 n=${funnel.sample_tasks}`, `n=${funnel.sample_tasks}`)}</Badge>
+            </div>
+            <div className="overflow-x-auto rounded-md border border-surface-border">
+              <table className="tnum w-full min-w-[340px] border-collapse text-left text-caption">
+                <thead>
+                  <tr className="border-b border-surface-border bg-inset/30">
+                    <th className={TH_CLS}>{t("阶段", "Stage")}</th>
+                    <th className={cx(TH_CLS, "text-right")}>P50</th>
+                    <th className={cx(TH_CLS, "text-right")}>P95</th>
+                    <th className={cx(TH_CLS, "text-right")}>P99</th>
+                    <th className={cx(TH_CLS, "text-right")}>n</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-surface-border">
+                  {FUNNEL_STAGE_ROWS.map(([key, zh, en, highlight]) => {
+                    const st = funnel[key];
+                    return (
+                      <tr key={key} className={highlight ? "bg-info/5" : undefined}>
+                        <td className={cx(TD_CLS, "whitespace-nowrap")}>
+                          <span className={highlight ? "font-semibold text-foreground" : "text-muted-foreground"}>{t(zh, en)}</span>
+                        </td>
+                        <td className={cx(TD_CLS, "text-right font-mono")}>{fmtOptSecs(st.p50_secs)}</td>
+                        <td className={cx(TD_CLS, "text-right font-mono")}>{fmtOptSecs(st.p95_secs)}</td>
+                        <td className={cx(TD_CLS, "text-right font-mono")}>{fmtOptSecs(st.p99_secs)}</td>
+                        <td className={cx(TD_CLS, "text-right font-mono text-faint-foreground")}>{st.n}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+        {attribution && (
+          <div className="min-w-0 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-label font-semibold text-foreground">{t("门禁与质量归因", "Gate & quality attribution")}</span>
+              <span className="tnum font-mono text-micro text-muted-foreground">
+                {t(
+                  `首过 ${formatBpsPercent(attribution.first_pass_land_rate_bps)} (${attribution.first_pass_landed_tasks}/${attribution.landed_tasks}) · 返工比 ${attribution.rework_ratio === null ? "—" : attribution.rework_ratio.toFixed(2)}`,
+                  `1st-pass ${formatBpsPercent(attribution.first_pass_land_rate_bps)} (${attribution.first_pass_landed_tasks}/${attribution.landed_tasks}) · rework ${attribution.rework_ratio === null ? "—" : attribution.rework_ratio.toFixed(2)}`,
+                )}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-2.5 py-2">
+                <div className="text-micro text-muted-foreground">{t("门禁中止", "Gate aborts")}</div>
+                <div className="tnum font-mono text-caption font-semibold text-foreground">{`${attribution.gate_aborts.total}${fmtWasted(attribution.gate_aborts.wasted_secs)}`}</div>
+              </div>
+              <div className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-2.5 py-2">
+                <div className="text-micro text-muted-foreground">{t("宿主故障", "Host faults")}</div>
+                <div className="tnum font-mono text-caption font-semibold text-foreground">{`${attribution.gate_host_faults.total}${fmtWasted(attribution.gate_host_faults.wasted_secs)}`}</div>
+              </div>
+              <div className="min-w-0 rounded-md border border-surface-border bg-inset/40 px-2.5 py-2">
+                <div className="text-micro text-muted-foreground">{t("质量拒收", "Quality rejects")}</div>
+                <div className="tnum font-mono text-caption font-semibold text-foreground">{`${attribution.quality_rejections.total}${fmtWasted(attribution.quality_rejections.wasted_secs)}`}</div>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {QUALITY_CAUSE_LABELS.map(([key, zh, en]) => {
+                const c = attribution.quality_rejections.by_cause[key];
+                return (
+                  <Badge key={key} tone={c.count > 0 ? "warning" : "neutral"}>
+                    {`${t(zh, en)}:${c.count}`}
+                  </Badge>
+                );
+              })}
+            </div>
+            {(attribution.gate_aborts.by_scenario_exit_code.length > 0 || attribution.gate_host_faults.by_reason.length > 0) && (
+              <div className="flex flex-wrap gap-1.5 text-micro">
+                {attribution.gate_aborts.by_scenario_exit_code.slice(0, 4).map((r, idx) => (
+                  <Badge key={`ab-${idx}-${r.scenario ?? "none"}-${r.exit_code ?? "na"}`} tone="danger">
+                    {`${r.scenario ?? "unknown"} (${r.exit_code !== null ? `exit ${r.exit_code}` : "—"}) ×${r.count}`}
+                  </Badge>
+                ))}
+                {attribution.gate_host_faults.by_reason.slice(0, 4).map((r) => (
+                  <Badge key={`hf-${r.reason}`} tone="warning">{`${r.reason} ×${r.count}`}</Badge>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+function CounterfactualCard({ counterfactual }: { counterfactual: EvaluationCounterfactual }) {
+  const { t } = useLocale();
+  const bestEntries = (["l1", "l2", "l3"] as const)
+    .map((g) => (counterfactual.best_eligible[g] ? { grade: g, best: counterfactual.best_eligible[g]! } : null))
+    .filter((x): x is { grade: "l1" | "l2" | "l3"; best: NonNullable<EvaluationCounterfactual["best_eligible"]["l1"]> } => x !== null);
+  return (
+    <Card data-testid="evaluator-counterfactual">
+      <CardHeader
+        icon={<Scale size={14} />}
+        title={<span>{t("反事实与遗憾值 (v2.1)", "Counterfactual & Regret (v2.1)")}</span>}
+        meta={
+          <span className="tnum text-caption text-muted-foreground">
+            {t(
+              `${counterfactual.rows.length}/${counterfactual.rows_total} 切片 · 实证阈值 ≥${counterfactual.min_evidence_samples}${counterfactual.truncated ? " · 已截断" : ""}`,
+              `${counterfactual.rows.length}/${counterfactual.rows_total} slices · min n≥${counterfactual.min_evidence_samples}${counterfactual.truncated ? " · truncated" : ""}`,
+            )}
+          </span>
+        }
+      />
+      <div className="space-y-3 p-4">
+        {bestEntries.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {bestEntries.map(({ grade, best }) => (
+              <div key={grade} className="tnum flex min-w-0 flex-wrap items-center gap-1.5 rounded-md border border-surface-border bg-inset/40 px-2.5 py-1 text-micro">
+                <Badge tone={gradeTone(grade)}>{grade.toUpperCase()}</Badge>
+                {best.cost_preset_id && (
+                  <span className="font-mono text-foreground">{`${t("最低价", "Best $")} ${best.cost_preset_id}${best.cash_micro_usd_per_landed !== null ? ` (${formatMicroUsd(best.cash_micro_usd_per_landed)})` : ""}`}</span>
+                )}
+                {best.latency_preset_id && (
+                  <span className="font-mono text-muted-foreground">{`${t("最快", "Fastest")} ${best.latency_preset_id}${best.p80_duration_secs !== null ? ` (${fmtSecs(best.p80_duration_secs)})` : ""}`}</span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {counterfactual.rows.length === 0 ? (
+          <p className="text-caption text-muted-foreground">{t("暂无可评估的反事实切片。", "No counterfactual preset slices yet.")}</p>
+        ) : (
+          <div className="overflow-x-auto rounded-md border border-surface-border">
+            <table className="tnum w-full min-w-[740px] border-collapse text-left text-caption">
+              <thead>
+                <tr className="border-b border-surface-border bg-inset/30">
+                  <th className={TH_CLS}>{t("预设 / 难度", "Preset / Diff")}</th>
+                  <th className={cx(TH_CLS, "text-right")}>{t("首过净率", "1st-pass")}</th>
+                  <th className={cx(TH_CLS, "text-right")}>{t("返工后落地", "Post-revise")}</th>
+                  <th className={cx(TH_CLS, "text-right")}>{t("P80 时长", "P80 dur")}</th>
+                  <th className={cx(TH_CLS, "text-right")}>{t("单任务成本", "$ / landed")}</th>
+                  <th className={cx(TH_CLS, "text-right")}>{t("成本遗憾", "$ regret")}</th>
+                  <th className={cx(TH_CLS, "text-right")}>{t("延迟遗憾", "Latency regret")}</th>
+                  <th className={cx(TH_CLS, "text-right")}>{t("Canary", "Canary")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-surface-border">
+                {counterfactual.rows.map((row) => (
+                  <tr key={`${row.preset_id}-${row.difficulty}`} className="hover:bg-surface-hover/40">
+                    <td className={TD_CLS}>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-semibold text-foreground">{row.preset_id}</span>
+                        <Badge tone={gradeTone(row.difficulty)}>{row.difficulty.toUpperCase()}</Badge>
+                        {row.eligible_empirical && <Badge tone="success">{t("实证可选", "Empirical")}</Badge>}
+                      </div>
+                    </td>
+                    <td className={cx(TD_CLS, "text-right font-mono")}>{formatBpsPercent(row.clean_first_pass_bps)}</td>
+                    <td className={cx(TD_CLS, "text-right font-mono")}>{row.revised_samples > 0 ? `${formatBpsPercent(row.post_revise_land_bps)} (${row.post_revise_landed_samples}/${row.revised_samples})` : "—"}</td>
+                    <td className={cx(TD_CLS, "text-right font-mono")}>{fmtOptSecs(row.p80_duration_secs)}</td>
+                    <td className={cx(TD_CLS, "text-right font-mono")} title={row.tokens_per_landed !== null ? `${row.tokens_per_landed.toLocaleString()} tok/landed` : undefined}>{row.cash_micro_usd_per_landed !== null ? formatMicroUsd(row.cash_micro_usd_per_landed) : "—"}</td>
+                    <td className={cx(TD_CLS, "text-right font-mono", row.cost_regret_micro_usd !== null && row.cost_regret_micro_usd > 0 ? "text-warning" : "text-muted-foreground")}>
+                      {row.cost_regret_micro_usd !== null ? `+${formatMicroUsd(row.cost_regret_micro_usd)}` : "—"}
+                    </td>
+                    <td className={cx(TD_CLS, "text-right font-mono", row.latency_regret_secs !== null && row.latency_regret_secs > 0 ? "text-warning" : "text-muted-foreground")}>
+                      {row.latency_regret_secs !== null ? `+${fmtSecs(row.latency_regret_secs)}` : "—"}
+                    </td>
+                    <td className={cx(TD_CLS, "text-right font-mono text-faint-foreground")}>{row.canary_progress}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </Card>
   );
@@ -337,6 +634,12 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
       </Card>
 
       {ev.pillars && <ThreePillarCard pillars={ev.pillars} />}
+
+      {ev.proof_chain && <ProofChainCard proofChain={ev.proof_chain} />}
+
+      {(ev.funnel || ev.attribution) && <FunnelAndAttributionCard funnel={ev.funnel} attribution={ev.attribution} />}
+
+      {ev.counterfactual && <CounterfactualCard counterfactual={ev.counterfactual} />}
 
       <Card>
         <CardHeader

@@ -1,0 +1,360 @@
+// Formally verified Three-Pillar White-Box Evaluator scoring kernel for
+// `crates/spawn-cli/src/grading/pillars.rs`.
+//
+// Formalizes:
+//   1. Bounded `[0, 100]` hyperbolic performance calibration curve replacing
+//      the old `tp90 >= 600s -> 0` cliff, parameterized by `(Difficulty, Urgency)`
+//      and distinguishing `gate_wait_secs` (contention waste) from `gate_exec_secs`
+//      (productive verification compute):
+//        - `effective_latency_secs`:
+//            * Interactive: `(4 * non_gate + 5 * gate_wait + 3 * gate_exec) / 4`
+//            * Async:       `(4 * non_gate + 4 * gate_wait + 2 * gate_exec) / 4`
+//        - `(comfort_secs, half_scale_secs)` anchors (matching SLA targets):
+//            * L1 Interactive: `(120, 140)` (SLA 300s -> 43, 600s -> 22)
+//            * L2 Interactive: `(180, 200)` (405s -> 47, SLA 420s -> 45, 600s -> 32)
+//            * L3 Interactive: `(240, 300)` (SLA 600s -> 45, 900s -> 31, 1800s -> 16)
+//            * L1 Async:       `(240, 280)` (600s -> 43, 1200s -> 22)
+//            * L2 Async:       `(360, 400)` (600s -> 62, 840s -> 45, 1200s -> 32)
+//            * L3 Async:       `(480, 600)` (600s -> 83, 1200s -> 45, 1800s -> 31)
+//        - Since `half_scale_secs >= 140 > 100`, integer step change is at most
+//          1 point per second everywhere (`1-Lipschitz` discrete continuity),
+//          monotonically non-increasing in latency, non-decreasing in difficulty
+//          (`L1 <= L2 <= L3`), and non-decreasing in urgency slack
+//          (`Interactive <= Async`).
+//   2. Bounded `[0, 100]` stability score matching `build_stability`.
+//   3. Bounded `[0, 100]` resource score matching `build_resource`.
+//   4. Deterministic `weakest_pillar` tie-breaking (`Performance < Stability < Resource`).
+//   5. `floor_raising` vs `ceiling_raising` RSI steering mode selection:
+//      `FloorRaising` iff `min(perf, stab, res) < 80 || has_high_diag`.
+//
+// All arithmetic is pure (`budget mem <= 0B`, `trace forbid io`) and
+// overflow-safe across the full signed `i64` domain.
+
+unit spawn.three_pillar_score v1
+
+type Difficulty = DiffL1 | DiffL2 | DiffL3
+type Urgency = Interactive | Async
+type PillarId = Performance | Stability | Resource
+type RsiMode = FloorRaising | CeilingRaising
+
+// Clamp any score into `[0, 100]`.
+op clamp_score(raw: i64) -> i64
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when raw <= 0i64 => out == 0i64
+  rule   when raw >= 100i64 => out == 100i64
+  rule   when raw > 0i64 && raw < 100i64 => out == raw
+  rule   when true => out >= 0i64 && out <= 100i64
+{
+  if raw <= 0i64 {
+    return 0i64;
+  }
+  if raw >= 100i64 {
+    return 100i64;
+  }
+  return raw;
+}
+
+// Full-score comfort latency threshold (seconds) for `(diff, urgency)`.
+op comfort_secs(diff: Difficulty, urgency: Urgency) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when diff == Difficulty.DiffL1 && urgency == Urgency.Interactive => out == 120i64
+  rule   when diff == Difficulty.DiffL2 && urgency == Urgency.Interactive => out == 180i64
+  rule   when diff == Difficulty.DiffL3 && urgency == Urgency.Interactive => out == 240i64
+  rule   when diff == Difficulty.DiffL1 && urgency == Urgency.Async => out == 240i64
+  rule   when diff == Difficulty.DiffL2 && urgency == Urgency.Async => out == 360i64
+  rule   when diff == Difficulty.DiffL3 && urgency == Urgency.Async => out == 480i64
+  rule   when true => out >= 120i64 && out <= 480i64
+{
+  match urgency {
+    Urgency.Interactive => {
+      match diff {
+        Difficulty.DiffL1 => { return 120i64; }
+        Difficulty.DiffL2 => { return 180i64; }
+        Difficulty.DiffL3 => { return 240i64; }
+      }
+    }
+    Urgency.Async => {
+      match diff {
+        Difficulty.DiffL1 => { return 240i64; }
+        Difficulty.DiffL2 => { return 360i64; }
+        Difficulty.DiffL3 => { return 480i64; }
+      }
+    }
+  }
+}
+
+// Hyperbolic decay half-score scale (seconds) for `(diff, urgency)`.
+// Every value is >= 140 (> 100), guaranteeing |score(t) - score(t+1)| <= 1.
+op half_scale_secs(diff: Difficulty, urgency: Urgency) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when diff == Difficulty.DiffL1 && urgency == Urgency.Interactive => out == 140i64
+  rule   when diff == Difficulty.DiffL2 && urgency == Urgency.Interactive => out == 200i64
+  rule   when diff == Difficulty.DiffL3 && urgency == Urgency.Interactive => out == 300i64
+  rule   when diff == Difficulty.DiffL1 && urgency == Urgency.Async => out == 280i64
+  rule   when diff == Difficulty.DiffL2 && urgency == Urgency.Async => out == 400i64
+  rule   when diff == Difficulty.DiffL3 && urgency == Urgency.Async => out == 600i64
+  rule   when true => out >= 140i64 && out <= 600i64
+{
+  match urgency {
+    Urgency.Interactive => {
+      match diff {
+        Difficulty.DiffL1 => { return 140i64; }
+        Difficulty.DiffL2 => { return 200i64; }
+        Difficulty.DiffL3 => { return 300i64; }
+      }
+    }
+    Urgency.Async => {
+      match diff {
+        Difficulty.DiffL1 => { return 280i64; }
+        Difficulty.DiffL2 => { return 400i64; }
+        Difficulty.DiffL3 => { return 600i64; }
+      }
+    }
+  }
+}
+
+// Clamp a non-negative duration into `[0, 700_000_000_000_000_000]` so
+// `4 * ng + 5 * gw + 3 * ge <= 8.4e18 < i64::MAX`.
+op clamp_latency_secs(raw: i64) -> i64
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when raw <= 0i64 => out == 0i64
+  rule   when raw >= 700000000000000000i64 => out == 700000000000000000i64
+  rule   when raw > 0i64 && raw < 700000000000000000i64 => out == raw
+  rule   when true => out >= 0i64 && out <= 700000000000000000i64
+{
+  if raw <= 0i64 {
+    return 0i64;
+  }
+  if raw >= 700000000000000000i64 {
+    return 700000000000000000i64;
+  }
+  return raw;
+}
+
+// Effective latency (seconds) distinguishing gate wait contention from gate execution.
+// Interactive weights: non-gate 1.00x, gate_wait 1.25x, gate_exec 0.75x.
+// Async weights:       non-gate 1.00x, gate_wait 1.00x, gate_exec 0.50x.
+// Reduces identically to `non_gate_secs` when `gate_wait_secs == 0 && gate_exec_secs == 0`.
+op effective_latency_secs(
+  urgency: Urgency,
+  non_gate_secs: i64,
+  gate_wait_secs: i64,
+  gate_exec_secs: i64
+) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when true => out >= 0i64
+  rule   when gate_wait_secs <= 0i64 && gate_exec_secs <= 0i64 && non_gate_secs >= 0i64 && non_gate_secs <= 700000000000000000i64 => out == non_gate_secs
+{
+  let ng: i64 = clamp_latency_secs(non_gate_secs);
+  let gw: i64 = clamp_latency_secs(gate_wait_secs);
+  let ge: i64 = clamp_latency_secs(gate_exec_secs);
+  match urgency {
+    Urgency.Interactive => {
+      return (ng * 4i64 + gw * 5i64 + ge * 3i64) / 4i64;
+    }
+    Urgency.Async => {
+      return (ng * 4i64 + gw * 4i64 + ge * 2i64) / 4i64;
+    }
+  }
+}
+
+// Smooth, bounded `[0, 100]`, monotonic hyperbolic performance calibration score.
+// Returns `0` when `!has_samples`. Eliminates the hard cliff at 600s.
+op performance_score(
+  has_samples: bool,
+  diff: Difficulty,
+  urgency: Urgency,
+  non_gate_secs: i64,
+  gate_wait_secs: i64,
+  gate_exec_secs: i64
+) -> i64
+  budget mem <= 0B, steps <= 40
+  trace  forbid io
+  rule   when !has_samples => out == 0i64
+  rule   when true => out >= 0i64 && out <= 100i64
+{
+  if !has_samples {
+    return 0i64;
+  }
+  let eff: i64 = effective_latency_secs(urgency, non_gate_secs, gate_wait_secs, gate_exec_secs);
+  let t: i64 = comfort_secs(diff, urgency);
+  if eff <= t {
+    return 100i64;
+  }
+  let h: i64 = half_scale_secs(diff, urgency);
+  let excess: i64 = eff - t;
+  if excess > h * 100i64 {
+    return 0i64;
+  }
+  return (h * 100i64) / (h + excess);
+}
+
+// Bounded `[0, 100]` stability pillar score with saturated penalties.
+op stability_score(
+  infra_bps: i64,
+  unhealthy_nodes: i64,
+  strikes: i64,
+  drifted_presets: i64,
+  incidents_24h: i64
+) -> i64
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when infra_bps <= 0i64 && unhealthy_nodes <= 0i64 && strikes <= 0i64 && drifted_presets <= 0i64 && incidents_24h < 3i64 => out == 100i64
+  rule   when true => out >= 0i64 && out <= 100i64
+{
+  let infra_pen: i64 = 0i64;
+  if infra_bps > 0i64 {
+    let raw_infra: i64 = infra_bps / 50i64;
+    if raw_infra >= 100i64 {
+      infra_pen = 100i64;
+    } else {
+      infra_pen = raw_infra;
+    }
+  }
+  let node_pen: i64 = 0i64;
+  if unhealthy_nodes >= 10i64 {
+    node_pen = 100i64;
+  } else {
+    if unhealthy_nodes > 0i64 {
+      node_pen = unhealthy_nodes * 10i64;
+    }
+  }
+  let strike_pen: i64 = 0i64;
+  if strikes >= 20i64 {
+    strike_pen = 100i64;
+  } else {
+    if strikes > 0i64 {
+      strike_pen = strikes * 5i64;
+    }
+  }
+  let drift_pen: i64 = 0i64;
+  if drifted_presets >= 20i64 {
+    drift_pen = 100i64;
+  } else {
+    if drifted_presets > 0i64 {
+      drift_pen = drifted_presets * 5i64;
+    }
+  }
+  let inc_pen: i64 = 0i64;
+  if incidents_24h >= 3i64 {
+    inc_pen = 10i64;
+  }
+  let pen: i64 = infra_pen + node_pen + strike_pen + drift_pen + inc_pen;
+  if pen >= 100i64 {
+    return 0i64;
+  }
+  return 100i64 - pen;
+}
+
+// Clamp tenths-of-percent utilization into `[0, 1000]`.
+op clamp_tenths(raw: i64) -> i64
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when raw <= 0i64 => out == 0i64
+  rule   when raw >= 1000i64 => out == 1000i64
+  rule   when raw > 0i64 && raw < 1000i64 => out == raw
+  rule   when true => out >= 0i64 && out <= 1000i64
+{
+  if raw <= 0i64 {
+    return 0i64;
+  }
+  if raw >= 1000i64 {
+    return 1000i64;
+  }
+  return raw;
+}
+
+// Bounded `[0, 100]` resource utilization pillar score matching `build_resource`.
+op resource_score(
+  goodput_pct: i64,
+  l3_overspend_pct: i64,
+  has_cpu: bool,
+  cpu_tenths: i64,
+  has_mem: bool,
+  mem_tenths: i64,
+  expiring_buckets: i64
+) -> i64
+  budget mem <= 0B, steps <= 40
+  trace  forbid io
+  rule   when expiring_buckets >= 20i64 => out == 0i64
+  rule   when true => out >= 0i64 && out <= 100i64
+{
+  let gp: i64 = clamp_score(goodput_pct);
+  let l3: i64 = clamp_score(l3_overspend_pct);
+  let ws: i64 = gp * 40i64 + (100i64 - l3) * 20i64;
+  let wd: i64 = 60i64;
+  if has_cpu {
+    let ct: i64 = clamp_tenths(cpu_tenths);
+    ws = ws + (1000i64 - ct) * 2i64;
+    wd = wd + 20i64;
+  }
+  if has_mem {
+    let mt: i64 = clamp_tenths(mem_tenths);
+    ws = ws + (1000i64 - mt) * 2i64;
+    wd = wd + 20i64;
+  }
+  let base: i64 = (ws + wd / 2i64) / wd;
+  let exp_pen: i64 = 0i64;
+  if expiring_buckets >= 20i64 {
+    exp_pen = 100i64;
+  } else {
+    if expiring_buckets > 0i64 {
+      exp_pen = expiring_buckets * 5i64;
+    }
+  }
+  if exp_pen >= base {
+    return 0i64;
+  }
+  return base - exp_pen;
+}
+
+// Deterministic weakest-pillar selection with tie-break `Performance < Stability < Resource`.
+op weakest_pillar(perf_score: i64, stab_score: i64, res_score: i64) -> PillarId
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when clamp_score(stab_score) < clamp_score(perf_score) && clamp_score(stab_score) <= clamp_score(res_score) => out == PillarId.Stability
+  rule   when clamp_score(res_score) < clamp_score(perf_score) && clamp_score(res_score) < clamp_score(stab_score) => out == PillarId.Resource
+  rule   when clamp_score(perf_score) <= clamp_score(stab_score) && clamp_score(perf_score) <= clamp_score(res_score) => out == PillarId.Performance
+{
+  let p: i64 = clamp_score(perf_score);
+  let s: i64 = clamp_score(stab_score);
+  let r: i64 = clamp_score(res_score);
+  let best: i64 = p;
+  let out_id: PillarId = PillarId.Performance;
+  if s < best {
+    best = s;
+    out_id = PillarId.Stability;
+  }
+  if r < best {
+    out_id = PillarId.Resource;
+  }
+  return out_id;
+}
+
+// RSI steering mode: `FloorRaising` when any pillar is below 80 or a high-severity
+// pillar diagnostic is active; otherwise `CeilingRaising`.
+op select_rsi_mode(
+  perf_score: i64,
+  stab_score: i64,
+  res_score: i64,
+  has_high_diag: bool
+) -> RsiMode
+  budget mem <= 0B, steps <= 20
+  trace  forbid io
+  rule   when has_high_diag => out == RsiMode.FloorRaising
+  rule   when perf_score < 80i64 || stab_score < 80i64 || res_score < 80i64 => out == RsiMode.FloorRaising
+  rule   when !has_high_diag && perf_score >= 80i64 && stab_score >= 80i64 && res_score >= 80i64 => out == RsiMode.CeilingRaising
+{
+  let p: i64 = clamp_score(perf_score);
+  let s: i64 = clamp_score(stab_score);
+  let r: i64 = clamp_score(res_score);
+  if has_high_diag || p < 80i64 || s < 80i64 || r < 80i64 {
+    return RsiMode.FloorRaising;
+  }
+  return RsiMode.CeilingRaising;
+}

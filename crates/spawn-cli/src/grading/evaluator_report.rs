@@ -159,8 +159,14 @@ pub(crate) fn api_evaluation_live_with_telemetry(
     let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
     let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, ctx, &drift);
     super::drift_matrix::append_drift_and_harness_diagnostics(&mut diags, &drift, &mh_matrix);
-    let (pillars, p_diags) =
-        super::pillars::build_pillars(catalog, nodes, episodes, friction, &board, &drift, now_ms);
+    let pillar_ctx = super::pillars::PillarContext {
+        friction,
+        board: &board,
+        drift: &drift,
+        telemetry,
+        now_ms,
+    };
+    let (pillars, p_diags) = super::pillars::build_pillars(catalog, nodes, episodes, &pillar_ctx);
     diags.extend(p_diags);
     let funnel = super::telemetry::build_funnel(catalog, episodes, now_ms, telemetry);
     let telem_attribution =

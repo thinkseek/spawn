@@ -1,0 +1,23 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": null,
+  "compiler": null,
+  "sources": [
+    {
+      "path": "three_pillar_score.ca",
+      "sha256": "8627e225b46f8b0295bbaebb797872580493762b255141f40500d94e8c504bdb"
+    }
+  ],
+  "canonical_ir_sha256": null,
+  "verify_llvm_ir_sha256": null,
+  "release_llvm_ir_sha256": null,
+  "header_sha256": null,
+  "emitted_targets": ["rust"],
+  "rust_sha256": "ec0c1d77560e1bef3d5842bd09db35cbf62914ec24b122abb8513f527940b62d",
+  "native_archive_sha256": null,
+  "verified_cases": null,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

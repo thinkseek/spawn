@@ -1472,3 +1472,249 @@ fn pg_interactive_sla_canary_routes_assignment_paths_once_per_interval() {
     assert_eq!(off_dec.preset_id, "agy-helium-xhigh");
     assert!(!off_dec.reprobe);
 }
+
+#[test]
+fn performance_calibration_curve_is_smooth_bounded_and_no_600s_cliff() {
+    use spawn_core::grading::{TaskDifficulty, TaskUrgency};
+    let diffs = [TaskDifficulty::L1, TaskDifficulty::L2, TaskDifficulty::L3];
+    let urgencies = [TaskUrgency::Interactive, TaskUrgency::Async];
+    for diff in diffs {
+        for urgency in urgencies {
+            let mut prev = 100u64;
+            for t in 0..=2_000u64 {
+                let cal = super::pillars::calibrate_performance(true, diff, urgency, t, None, None);
+                assert!(cal.score <= 100 && cal.score <= prev && prev - cal.score <= 1);
+                prev = cal.score;
+            }
+            let at_599 =
+                super::pillars::calibrate_performance(true, diff, urgency, 599, None, None).score;
+            let at_600 =
+                super::pillars::calibrate_performance(true, diff, urgency, 600, None, None).score;
+            let at_1200 =
+                super::pillars::calibrate_performance(true, diff, urgency, 1_200, None, None).score;
+            assert!(at_600 > 0 && at_1200 > 0 && at_599.saturating_sub(at_600) <= 1);
+            assert_eq!(
+                super::pillars::calibrate_performance(false, diff, urgency, 50, None, None).score,
+                0
+            );
+            assert_eq!(
+                super::pillars::calibrate_performance(true, diff, urgency, u64::MAX, None, None)
+                    .score,
+                0
+            );
+        }
+    }
+    let l2_at = |t| {
+        super::pillars::calibrate_performance(
+            true,
+            TaskDifficulty::L2,
+            TaskUrgency::Interactive,
+            t,
+            None,
+            None,
+        )
+        .score
+    };
+    assert_eq!((l2_at(405), l2_at(600)), (47, 32));
+}
+
+#[test]
+fn performance_calibration_curve_monotonic_across_difficulty_and_urgency() {
+    use spawn_core::grading::{TaskDifficulty, TaskUrgency};
+    let diffs = [TaskDifficulty::L1, TaskDifficulty::L2, TaskDifficulty::L3];
+    let urgencies = [TaskUrgency::Interactive, TaskUrgency::Async];
+    let score_of = |d, u, t| super::pillars::calibrate_performance(true, d, u, t, None, None).score;
+    for t in [0, 180, 300, 420, 600, 900, 1_200, 1_800] {
+        for urgency in urgencies {
+            let (s1, s2, s3) = (
+                score_of(TaskDifficulty::L1, urgency, t),
+                score_of(TaskDifficulty::L2, urgency, t),
+                score_of(TaskDifficulty::L3, urgency, t),
+            );
+            assert!(s1 <= s2 && s2 <= s3, "{urgency:?} t={t}: {s1},{s2},{s3}");
+        }
+        for diff in diffs {
+            let si = score_of(diff, TaskUrgency::Interactive, t);
+            let sa = score_of(diff, TaskUrgency::Async, t);
+            assert!(si <= sa, "{diff:?} t={t}: {si} > {sa}");
+        }
+    }
+}
+
+#[test]
+fn performance_calibration_distinguishes_gate_wait_from_gate_exec() {
+    use spawn_core::grading::{TaskDifficulty, TaskUrgency};
+    let total = 600u64;
+    let gate_total = 240u64;
+    for urgency in [TaskUrgency::Interactive, TaskUrgency::Async] {
+        let exec_heavy = super::pillars::calibrate_performance(
+            true,
+            TaskDifficulty::L2,
+            urgency,
+            total,
+            Some(0),
+            Some(gate_total),
+        );
+        let balanced = super::pillars::calibrate_performance(
+            true,
+            TaskDifficulty::L2,
+            urgency,
+            total,
+            Some(gate_total / 2),
+            Some(gate_total / 2),
+        );
+        let wait_heavy = super::pillars::calibrate_performance(
+            true,
+            TaskDifficulty::L2,
+            urgency,
+            total,
+            Some(gate_total),
+            Some(0),
+        );
+        assert!(
+            exec_heavy.effective_p90_secs < balanced.effective_p90_secs
+                && balanced.effective_p90_secs < wait_heavy.effective_p90_secs,
+            "gate wait must carry heavier effective latency than gate exec for {urgency:?}: {exec_heavy:?} {balanced:?} {wait_heavy:?}"
+        );
+        assert!(
+            exec_heavy.score >= balanced.score && balanced.score >= wait_heavy.score,
+            "gate wait must never score above gate exec for {urgency:?}"
+        );
+    }
+
+    // Proportional scaling conserves total_p90_secs when split exceeds total.
+    let (ng, gw, ge) = super::pillars::split_gate_latency(300, Some(200), Some(400));
+    assert_eq!((ng, gw, ge), (0, 100, 200));
+    assert_eq!(
+        super::pillars::split_gate_latency(300, None, None),
+        (300, 0, 0)
+    );
+
+    // Integration via EvaluationTelemetry funnel split.
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let catalog = vec![preset("p-l2", "claude", "model-l2", SkillGrade::L2, since)];
+    let eps = vec![staged_ep(1, "p-l2", "l2", now - DAY_MS, 20, 325, 240)];
+    let mk_telem = |wait_s: i64, exec_s: i64| super::telemetry::EvaluationTelemetry {
+        funnel: vec![spawn_postgres::EvalFunnelSample {
+            task_id: 1,
+            created_at_ms: now - DAY_MS,
+            leased_at_ms: Some(now - DAY_MS + 20_000),
+            reported_at_ms: Some(now - DAY_MS + 345_000),
+            gate_start_at_ms: Some(now - DAY_MS + 345_000 + wait_s * 1_000),
+            gate_verdict_at_ms: Some(now - DAY_MS + 345_000 + (wait_s + exec_s) * 1_000),
+            landed_at_ms: Some(now - DAY_MS + 586_000),
+        }],
+        ..Default::default()
+    };
+    let friction = SystemFrictionView::default();
+    let exec_ctx = super::pillars::PillarContext {
+        friction: &friction,
+        board: &[],
+        drift: &[],
+        telemetry: &mk_telem(0, 240),
+        now_ms: now,
+    };
+    let wait_ctx = super::pillars::PillarContext {
+        friction: &friction,
+        board: &[],
+        drift: &[],
+        telemetry: &mk_telem(240, 0),
+        now_ms: now,
+    };
+    let (exec_val, _) = super::pillars::build_pillars(&catalog, &[], &eps, &exec_ctx);
+    let (wait_val, _) = super::pillars::build_pillars(&catalog, &[], &eps, &wait_ctx);
+    assert_eq!(
+        exec_val["performance"]["calibration"]["curve"],
+        json!("hyperbolic_v2")
+    );
+    assert_eq!(
+        exec_val["performance"]["calibration"]["gate_exec_p90_secs"],
+        json!(240)
+    );
+    assert_eq!(
+        wait_val["performance"]["calibration"]["gate_wait_p90_secs"],
+        json!(240)
+    );
+    assert!(
+        exec_val["performance"]["score"].as_u64().unwrap()
+            > wait_val["performance"]["score"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn three_pillar_cairn_kernel_bounds_tie_breaks_and_enum_roundtrips() {
+    use super::three_pillar_score_verified as tps;
+
+    for v in 0..=2 {
+        let d = tps::SpawnThreePillarScoreDifficulty::from_i32(v).unwrap();
+        assert_eq!(d.as_i32(), v);
+        let p = tps::SpawnThreePillarScorePillarId::from_i32(v).unwrap();
+        assert_eq!(p.as_i32(), v);
+    }
+    for v in 0..=1 {
+        let u = tps::SpawnThreePillarScoreUrgency::from_i32(v).unwrap();
+        assert_eq!(u.as_i32(), v);
+        let m = tps::SpawnThreePillarScoreRsiMode::from_i32(v).unwrap();
+        assert_eq!(m.as_i32(), v);
+    }
+    assert!(tps::SpawnThreePillarScoreDifficulty::from_i32(9).is_none());
+    assert!(tps::SpawnThreePillarScoreUrgency::from_i32(-1).is_none());
+    assert!(tps::SpawnThreePillarScorePillarId::from_i32(3).is_none());
+    assert!(tps::SpawnThreePillarScoreRsiMode::from_i32(2).is_none());
+
+    // Extreme i64 values never overflow or escape [0, 100].
+    for extreme in [i64::MIN, -1, 0, 1, 100, 10_000, i64::MAX] {
+        let eff = tps::spawn_three_pillar_score_effective_latency_secs(
+            tps::SpawnThreePillarScoreUrgency::Interactive,
+            extreme,
+            extreme,
+            extreme,
+        );
+        assert!(eff >= 0);
+        let ps = tps::spawn_three_pillar_score_performance_score(
+            true,
+            tps::SpawnThreePillarScoreDifficulty::DiffL2,
+            tps::SpawnThreePillarScoreUrgency::Interactive,
+            extreme,
+            extreme,
+            extreme,
+        );
+        assert!((0..=100).contains(&ps));
+        let ss = tps::spawn_three_pillar_score_stability_score(
+            extreme, extreme, extreme, extreme, extreme,
+        );
+        assert!((0..=100).contains(&ss));
+        let rs = tps::spawn_three_pillar_score_resource_score(
+            extreme, extreme, true, extreme, true, extreme, extreme,
+        );
+        assert!((0..=100).contains(&rs));
+    }
+
+    // Weakest-pillar tie-break: Performance < Stability < Resource.
+    assert_eq!(
+        tps::spawn_three_pillar_score_weakest_pillar(80, 80, 80),
+        tps::SpawnThreePillarScorePillarId::Performance
+    );
+    assert_eq!(
+        tps::spawn_three_pillar_score_weakest_pillar(90, 70, 70),
+        tps::SpawnThreePillarScorePillarId::Stability
+    );
+    assert_eq!(
+        tps::spawn_three_pillar_score_weakest_pillar(90, 80, 70),
+        tps::SpawnThreePillarScorePillarId::Resource
+    );
+
+    // Steering mode boundary at 80 and high-severity override.
+    assert_eq!(
+        tps::spawn_three_pillar_score_select_rsi_mode(80, 80, 80, false),
+        tps::SpawnThreePillarScoreRsiMode::CeilingRaising
+    );
+    assert_eq!(
+        tps::spawn_three_pillar_score_select_rsi_mode(80, 80, 80, true),
+        tps::SpawnThreePillarScoreRsiMode::FloorRaising
+    );
+    assert_eq!(
+        tps::spawn_three_pillar_score_select_rsi_mode(100, 79, 100, false),
+        tps::SpawnThreePillarScoreRsiMode::FloorRaising
+    );
+}

@@ -31,6 +31,7 @@ pub(crate) mod pillars;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
 pub(crate) mod telemetry;
+pub(crate) mod three_pillar_score_verified;
 
 pub(crate) const USAGE: &str = "usage:
   spawn grade register <preset_id> --engine-label <label> --model-label <label> --cost-rank <n>

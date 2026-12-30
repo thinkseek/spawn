@@ -443,3 +443,176 @@ test("cost ROI tab hash parser and window selector", () => {
   assert.equal(C.costRoiWindow(snap, "7d")?.matched_tokens, 100);
   assert.equal(C.costRoiWindow(null, "7d"), null);
 });
+
+test("evaluator v2.1 funnel, attribution, counterfactual, proof_chain and calibration normalize cleanly", () => {
+  const cat = G.normalizeGrading({
+    presets: [],
+    evaluation: {
+      system_score: {
+        overall_score: 82,
+        grade: "healthy",
+        clean_pass_score: 88,
+        interactive_sla_score: 67,
+        evidence_coverage_score: 80,
+        pool_readiness_score: 100,
+      },
+      pillars: {
+        performance: {
+          samples: 10,
+          waterfall: {
+            queue: { p50_secs: 10, p90_secs: 20 },
+            prep: { p50_secs: 15, p90_secs: 15 },
+            exec: { p50_secs: 200, p90_secs: 300 },
+            verify: { p50_secs: 120, p90_secs: 265 },
+          },
+          total_p50_secs: 345,
+          total_p90_secs: 600,
+          dominant_stage: "exec",
+          dominant_share_pct: 58,
+          score: 36,
+          ceiling_target: null,
+          calibration: {
+            curve: "hyperbolic_v2",
+            difficulty: "l2",
+            urgency: "interactive",
+            non_gate_secs: 335,
+            gate_wait_p90_secs: 20,
+            gate_exec_p90_secs: 245,
+            effective_p90_secs: 543,
+            comfort_p90_secs: 180,
+            half_scale_secs: 200,
+          },
+        },
+        stability: { clean_first_pass_pct: 90, infra_friction_tax_bps: 0, friction_incidents_24h: 0, healthy_nodes: 2, total_nodes: 2, active_host_fault_strikes: 0, drifted_presets: 0, score: 100 },
+        resource: { goodput_pct: 90, l3_overspend_pct: 0, fleet_cpu_pct: 20, fleet_mem_used_pct: 40, local_quotas: [], quota_headroom_pct: 80, near_expiry_unused_buckets: 0, score: 88 },
+        rsi_mode: "floor_raising",
+        weakest_pillar: "performance",
+      },
+      funnel: {
+        window_since_ms: 1797000000000,
+        sample_tasks: 10,
+        queue_wait_s: { p50_secs: 10, p95_secs: 25, p99_secs: 30, n: 10 },
+        agent_exec_s: { p50_secs: 180, p95_secs: 320, p99_secs: 350, n: 10 },
+        gate_wait_s: { p50_secs: 12, p95_secs: 20, p99_secs: 22, n: 10 },
+        gate_exec_s: { p50_secs: 110, p95_secs: 245, p99_secs: 260, n: 10 },
+        land_lag_s: { p50_secs: 5, p95_secs: 8, p99_secs: 9, n: 10 },
+        total_cycle_s: { p50_secs: 317, p95_secs: 618, p99_secs: 671, n: 10 },
+      },
+      attribution: {
+        window_since_ms: 1797000000000,
+        gate_aborts: { total: 2, wasted_secs: 90, by_scenario_exit_code: [{ scenario: "pg-it", exit_code: 1, count: 2, wasted_secs: 90 }] },
+        gate_host_faults: { total: 1, wasted_secs: 60, by_reason: [{ reason: "main_red", count: 1, wasted_secs: 60 }] },
+        quality_rejections: {
+          total: 3,
+          wasted_secs: 120,
+          by_cause: {
+            fmt: { count: 1, wasted_secs: 30 },
+            clippy: { count: 0, wasted_secs: null },
+            tsc: { count: 0, wasted_secs: null },
+            test: { count: 2, wasted_secs: 90 },
+            merge_conflict: { count: 0, wasted_secs: null },
+            other: { count: 0, wasted_secs: null },
+          },
+        },
+        rework_ratio: 0.375,
+        rework_revisions: 3,
+        landed_tasks: 8,
+        first_pass_landed_tasks: 5,
+        first_pass_land_rate_bps: 6250,
+      },
+      counterfactual: {
+        min_evidence_samples: 5,
+        rows_total: 2,
+        truncated: false,
+        rows: [
+          {
+            preset_id: "fast-l2",
+            difficulty: "l2",
+            judged_samples: 8,
+            clean_first_pass_bps: 8750,
+            post_revise_land_bps: 10000,
+            revised_samples: 1,
+            post_revise_landed_samples: 1,
+            p80_duration_secs: 240,
+            cash_micro_usd_per_landed: 12500,
+            tokens_per_landed: 188000,
+            landed_tasks: 8,
+            canary_samples: 8,
+            canary_min_samples: 5,
+            canary_progress: "8/5",
+            evidence_sufficient: true,
+            eligible: true,
+            eligible_empirical: true,
+            cost_regret_micro_usd: 0,
+            latency_regret_secs: 0,
+          },
+          { bad: true },
+        ],
+        best_eligible: {
+          l2: {
+            cost_preset_id: "fast-l2",
+            cash_micro_usd_per_landed: 12500,
+            latency_preset_id: "fast-l2",
+            p80_duration_secs: 240,
+          },
+          __proto__: { cost_preset_id: "evil" },
+        },
+      },
+      proof_chain: {
+        cairn_kernels_verified: 14,
+        cairn_kernels_total: 14,
+        cairn_verified_ok: true,
+        feature_truth_counts: { undefined: 0, unproven: 1, verified: 12, live: 40, unverified_live_drift: 0 },
+        feature_missions: 3,
+        main_green_ratio_bps: 9500,
+        gate_verdicts_total: 20,
+        main_red_gate_events: 1,
+        baseline_ttl_state: "fresh",
+      },
+    },
+  });
+  const ev = cat.evaluation;
+  assert.ok(ev);
+  assert.deepEqual(ev.pillars?.performance.calibration, {
+    curve: "hyperbolic_v2",
+    difficulty: "l2",
+    urgency: "interactive",
+    non_gate_secs: 335,
+    gate_wait_p90_secs: 20,
+    gate_exec_p90_secs: 245,
+    effective_p90_secs: 543,
+    comfort_p90_secs: 180,
+    half_scale_secs: 200,
+  });
+  assert.equal(ev.funnel?.sample_tasks, 10);
+  assert.equal(ev.funnel?.gate_wait_s.p50_secs, 12);
+  assert.equal(ev.funnel?.gate_exec_s.p95_secs, 245);
+  assert.equal(ev.attribution?.first_pass_land_rate_bps, 6250);
+  assert.equal(ev.attribution?.rework_ratio, 0.375);
+  assert.equal(ev.attribution?.quality_rejections.by_cause.test.count, 2);
+  assert.equal(ev.attribution?.gate_aborts.by_scenario_exit_code[0]?.scenario, "pg-it");
+  assert.equal(ev.attribution?.gate_host_faults.by_reason[0]?.reason, "main_red");
+  assert.equal(ev.counterfactual?.rows.length, 1);
+  assert.equal(ev.counterfactual?.rows[0]?.preset_id, "fast-l2");
+  assert.equal(ev.counterfactual?.best_eligible.l2?.cost_preset_id, "fast-l2");
+  assert.equal(ev.counterfactual?.best_eligible.l1, undefined);
+  assert.equal(ev.proof_chain?.cairn_verified_ok, true);
+  assert.equal(ev.proof_chain?.cairn_kernels_verified, 14);
+  assert.equal(ev.proof_chain?.feature_truth_counts?.live, 40);
+  assert.equal(ev.proof_chain?.baseline_ttl_state, "fresh");
+
+  const bare = G.normalizeGrading({
+    presets: [],
+    evaluation: {
+      system_score: { overall_score: 50, grade: "cold_start", clean_pass_score: null, interactive_sla_score: 0, evidence_coverage_score: 0, pool_readiness_score: 0 },
+      funnel: null,
+      attribution: "bad",
+      counterfactual: 42,
+      proof_chain: [],
+    },
+  });
+  assert.equal(bare.evaluation?.funnel, undefined);
+  assert.equal(bare.evaluation?.attribution, undefined);
+  assert.equal(bare.evaluation?.counterfactual, undefined);
+  assert.equal(bare.evaluation?.proof_chain, undefined);
+});

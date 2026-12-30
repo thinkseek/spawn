@@ -82,7 +82,7 @@ macro_rules! spec_kernel {
     };
 }
 
-const SPEC_KERNELS: [SpecKernel; 13] = [
+const SPEC_KERNELS: [SpecKernel; 14] = [
     spec_kernel!(
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs"
@@ -130,6 +130,10 @@ const SPEC_KERNELS: [SpecKernel; 13] = [
     spec_kernel!(
         "task_recovery_aimd",
         "crates/spawn-core/src/task_recovery_verified.rs"
+    ),
+    spec_kernel!(
+        "three_pillar_score",
+        "crates/spawn-cli/src/grading/three_pillar_score_verified.rs"
     ),
     spec_kernel!(
         "tier_watermarks",

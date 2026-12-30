@@ -1,15 +1,23 @@
 //! White-box Three-Pillar System Evaluator (Performance × Stability × Resource).
-//! Computes floor-/ceiling-raising metrics from already-loaded inputs (zero extra SQL).
+//! Computes floor-/ceiling-raising metrics from already-loaded inputs (zero extra SQL),
+//! backed by the `spawn.three_pillar_score` Cairn kernel.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use spawn_core::control::{EpisodeOutcome, TaskEpisode};
 use spawn_core::grading::resource_replay::ReplayVerdict;
 use spawn_core::grading::resource_router::{PeerTaskObservation, aggregate_peer_evidence};
-use spawn_core::grading::{GradedPreset, SkillGrade};
+use spawn_core::grading::{GradedPreset, SkillGrade, TaskDifficulty, TaskUrgency};
 use spawn_postgres::{NodeStatus, NodeV1};
 
-use super::{SystemFrictionView, evaluator_report::push_diag_with_action, resource_routing as rr};
+use super::three_pillar_score_verified::{
+    self, SpawnThreePillarScoreDifficulty, SpawnThreePillarScorePillarId,
+    SpawnThreePillarScoreRsiMode, SpawnThreePillarScoreUrgency,
+};
+use super::{
+    SystemFrictionView, evaluator_report::push_diag_with_action, resource_routing as rr,
+    telemetry::EvaluationTelemetry,
+};
 
 /// Nearest-rank percentile (`0..=100`) over an ascending slice (`0` when empty).
 fn pct(s: &[u64], p: usize) -> u64 {
@@ -19,6 +27,150 @@ fn pct(s: &[u64], p: usize) -> u64 {
 fn rdiv(n: u64, d: u64) -> u64 {
     n.saturating_add(d / 2).checked_div(d).unwrap_or(0)
 }
+fn sat_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+fn to_u64(v: i64) -> u64 {
+    u64::try_from(v.max(0)).unwrap_or(0)
+}
+fn cairn_diff(diff: TaskDifficulty) -> SpawnThreePillarScoreDifficulty {
+    match diff {
+        TaskDifficulty::L1 => SpawnThreePillarScoreDifficulty::DiffL1,
+        TaskDifficulty::L2 => SpawnThreePillarScoreDifficulty::DiffL2,
+        TaskDifficulty::L3 => SpawnThreePillarScoreDifficulty::DiffL3,
+    }
+}
+fn cairn_urgency(urgency: TaskUrgency) -> SpawnThreePillarScoreUrgency {
+    match urgency {
+        TaskUrgency::Interactive => SpawnThreePillarScoreUrgency::Interactive,
+        TaskUrgency::Async => SpawnThreePillarScoreUrgency::Async,
+    }
+}
+
+/// Inputs for [`build_pillars`] beyond catalog/nodes/episodes.
+pub(crate) struct PillarContext<'a> {
+    pub(crate) friction: &'a SystemFrictionView,
+    pub(crate) board: &'a [Value],
+    pub(crate) drift: &'a [Value],
+    pub(crate) telemetry: &'a EvaluationTelemetry,
+    pub(crate) now_ms: i64,
+}
+
+/// Split `total_p90_secs` into `(non_gate_secs, gate_wait_secs, gate_exec_secs)`.
+/// Conserves `total_p90_secs` when split telemetry is present, scaling proportionally
+/// if independent p90 quantiles exceed the total.
+pub(crate) fn split_gate_latency(
+    total_p90_secs: u64,
+    gate_wait_p90_secs: Option<u64>,
+    gate_exec_p90_secs: Option<u64>,
+) -> (u64, u64, u64) {
+    if gate_wait_p90_secs.is_none() && gate_exec_p90_secs.is_none() {
+        return (total_p90_secs, 0, 0);
+    }
+    let w = gate_wait_p90_secs.unwrap_or(0);
+    let e = gate_exec_p90_secs.unwrap_or(0);
+    let sum = w.saturating_add(e);
+    if sum == 0 {
+        return (total_p90_secs, 0, 0);
+    }
+    if sum <= total_p90_secs {
+        (total_p90_secs - sum, w, e)
+    } else {
+        let scaled_w = u64::try_from(
+            u128::from(w).saturating_mul(u128::from(total_p90_secs)) / u128::from(sum),
+        )
+        .unwrap_or(total_p90_secs);
+        (0, scaled_w, total_p90_secs.saturating_sub(scaled_w))
+    }
+}
+
+/// Calibrated performance score details returned by the Cairn `three_pillar_score` kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PerfCalibration {
+    pub(crate) difficulty: TaskDifficulty,
+    pub(crate) urgency: TaskUrgency,
+    pub(crate) non_gate_secs: u64,
+    pub(crate) effective_p90_secs: u64,
+    pub(crate) comfort_p90_secs: u64,
+    pub(crate) half_scale_secs: u64,
+    pub(crate) score: u64,
+}
+
+/// Compute the smooth, bounded, monotonic performance score for `(diff, urgency)`
+/// distinguishing `gate_wait_p90_secs` from `gate_exec_p90_secs`.
+pub(crate) fn calibrate_performance(
+    has_samples: bool,
+    diff: TaskDifficulty,
+    urgency: TaskUrgency,
+    total_p90_secs: u64,
+    gate_wait_p90_secs: Option<u64>,
+    gate_exec_p90_secs: Option<u64>,
+) -> PerfCalibration {
+    let cd = cairn_diff(diff);
+    let cu = cairn_urgency(urgency);
+    let (non_gate_secs, gate_wait_secs, gate_exec_secs) =
+        split_gate_latency(total_p90_secs, gate_wait_p90_secs, gate_exec_p90_secs);
+    let eff = to_u64(
+        three_pillar_score_verified::spawn_three_pillar_score_effective_latency_secs(
+            cu,
+            sat_i64(non_gate_secs),
+            sat_i64(gate_wait_secs),
+            sat_i64(gate_exec_secs),
+        ),
+    );
+    let comfort =
+        to_u64(three_pillar_score_verified::spawn_three_pillar_score_comfort_secs(cd, cu));
+    let half =
+        to_u64(three_pillar_score_verified::spawn_three_pillar_score_half_scale_secs(cd, cu));
+    let score = to_u64(
+        three_pillar_score_verified::spawn_three_pillar_score_performance_score(
+            has_samples,
+            cd,
+            cu,
+            sat_i64(non_gate_secs),
+            sat_i64(gate_wait_secs),
+            sat_i64(gate_exec_secs),
+        ),
+    );
+    PerfCalibration {
+        difficulty: diff,
+        urgency,
+        non_gate_secs,
+        effective_p90_secs: eff,
+        comfort_p90_secs: comfort,
+        half_scale_secs: half,
+        score,
+    }
+}
+
+fn gate_phase_p90_secs(telemetry: &EvaluationTelemetry) -> (Option<u64>, Option<u64>) {
+    let mut wait_ms = Vec::new();
+    let mut exec_ms = Vec::new();
+    for s in &telemetry.funnel {
+        if let (Some(gs), Some(rep)) = (s.gate_start_at_ms, s.reported_at_ms) {
+            wait_ms.push(u64::try_from(gs.saturating_sub(rep).max(0)).unwrap_or(0));
+        }
+        if let (Some(gv), Some(gs)) = (s.gate_verdict_at_ms, s.gate_start_at_ms) {
+            exec_ms.push(u64::try_from(gv.saturating_sub(gs).max(0)).unwrap_or(0));
+        }
+    }
+    wait_ms.sort_unstable();
+    exec_ms.sort_unstable();
+    let wait_p90 = (!wait_ms.is_empty()).then(|| rdiv(pct(&wait_ms, 90), 1_000));
+    let exec_p90 = (!exec_ms.is_empty()).then(|| rdiv(pct(&exec_ms, 90), 1_000));
+    (wait_p90, exec_p90)
+}
+
+fn median_difficulty(obs: &[PeerTaskObservation]) -> TaskDifficulty {
+    if obs.is_empty() {
+        return TaskDifficulty::L2;
+    }
+    let mut diffs: Vec<TaskDifficulty> = obs.iter().map(|o| o.difficulty).collect();
+    diffs.sort_unstable_by_key(|d| d.rank());
+    let i = (50 * diffs.len()).div_ceil(100).saturating_sub(1);
+    diffs.get(i).copied().unwrap_or(TaskDifficulty::L2)
+}
+
 pub(crate) fn summary_line(p: &Value) -> String {
     let (m, w) = (p["rsi_mode"].as_str(), p["weakest_pillar"].as_str());
     let sc = |k: &str| p[k]["score"].as_u64().unwrap_or(0);
@@ -37,10 +189,7 @@ pub(crate) fn build_pillars(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
     episodes: &[TaskEpisode],
-    friction: &SystemFrictionView,
-    board: &[Value],
-    drift: &[Value],
-    now_ms: i64,
+    ctx: &PillarContext<'_>,
 ) -> (Value, Vec<Value>) {
     let win = rr::preset_window_starts(catalog);
     let (mut closed, mut obs) = (Vec::new(), Vec::new());
@@ -54,19 +203,30 @@ pub(crate) fn build_pillars(
         .iter()
         .filter(|n| n.status == NodeStatus::Active)
         .collect();
-    let (perf, dom, ps) = build_performance(&obs);
-    let (stab, st_m, ss) = build_stability(&obs, &act, friction, board, drift, now_ms);
-    let (res, res_m, rs) = build_resource(catalog, &act, &closed, now_ms);
+    let (gate_wait_p90, gate_exec_p90) = gate_phase_p90_secs(ctx.telemetry);
+    let (perf, dom, ps) = build_performance(&obs, gate_wait_p90, gate_exec_p90);
+    let (stab, st_m, ss) =
+        build_stability(&obs, &act, ctx.friction, ctx.board, ctx.drift, ctx.now_ms);
+    let (res, res_m, rs) = build_resource(catalog, &act, &closed, ctx.now_ms);
     let diags = pillar_diags(dom, st_m, res_m);
-    let weak = [("performance", ps), ("stability", ss), ("resource", rs)]
-        .into_iter()
-        .fold(("performance", ps), |b, c| if c.1 < b.1 { c } else { b })
-        .0;
-    let floor = ps.min(ss).min(rs) < 80 || diags.iter().any(|d| d["severity"] == "high");
-    let mode = if floor {
-        "floor_raising"
-    } else {
-        "ceiling_raising"
+    let weak = match three_pillar_score_verified::spawn_three_pillar_score_weakest_pillar(
+        sat_i64(ps),
+        sat_i64(ss),
+        sat_i64(rs),
+    ) {
+        SpawnThreePillarScorePillarId::Performance => "performance",
+        SpawnThreePillarScorePillarId::Stability => "stability",
+        SpawnThreePillarScorePillarId::Resource => "resource",
+    };
+    let has_high_diag = diags.iter().any(|d| d["severity"] == "high");
+    let mode = match three_pillar_score_verified::spawn_three_pillar_score_select_rsi_mode(
+        sat_i64(ps),
+        sat_i64(ss),
+        sat_i64(rs),
+        has_high_diag,
+    ) {
+        SpawnThreePillarScoreRsiMode::FloorRaising => "floor_raising",
+        SpawnThreePillarScoreRsiMode::CeilingRaising => "ceiling_raising",
     };
     let val = json!({"performance":perf,"stability":stab,"resource":res,"rsi_mode":mode,"weakest_pillar":weak});
     (val, diags)
@@ -164,8 +324,12 @@ fn pillar_diags(
     out
 }
 
-/// Stage waterfall p50/p90 (`queue`, `prep`, `exec`, `verify`) and ceiling target.
-fn build_performance(obs: &[PeerTaskObservation]) -> (Value, (&'static str, u64, u64, u64), u64) {
+/// Stage waterfall p50/p90 (`queue`, `prep`, `exec`, `verify`), calibration, and ceiling target.
+fn build_performance(
+    obs: &[PeerTaskObservation],
+    gate_wait_p90: Option<u64>,
+    gate_exec_p90: Option<u64>,
+) -> (Value, (&'static str, u64, u64, u64), u64) {
     let mut b: [Vec<u64>; 5] = Default::default();
     for o in obs {
         let s = [o.queue_secs, o.prep_secs, o.exec_secs, o.verify_secs];
@@ -187,18 +351,36 @@ fn build_performance(obs: &[PeerTaskObservation]) -> (Value, (&'static str, u64,
         .copied()
         .fold(st[0], |a, c| if c.1 > a.1 { c } else { a });
     let ds = rdiv(dp.saturating_mul(100), tp50);
-    let score = if obs.is_empty() || tp90 >= 600 {
-        0
-    } else if tp90 <= 180 {
-        100
-    } else {
-        100 - (tp90 - 180) * 100 / 420
-    };
+    let diff = median_difficulty(obs);
+    let cal = calibrate_performance(
+        !obs.is_empty(),
+        diff,
+        TaskUrgency::Interactive,
+        tp90,
+        gate_wait_p90,
+        gate_exec_p90,
+    );
+    let score = cal.score;
     let ceil = (!obs.is_empty()).then(|| {
         let t = dp90.saturating_mul(75).div_ceil(100).max(10);
         json!({"stage":dn,"current_p90_secs":dp90,"target_p90_secs":t,"label":format!("{dn} p90 {dp90}s -> {t}s")})
     });
-    let val = json!({"samples":obs.len(),"waterfall":{"queue":{"p50_secs":st[0].1,"p90_secs":st[0].2},"prep":{"p50_secs":st[1].1,"p90_secs":st[1].2},"exec":{"p50_secs":st[2].1,"p90_secs":st[2].2},"verify":{"p50_secs":st[3].1,"p90_secs":st[3].2}},"total_p50_secs":tp50,"total_p90_secs":tp90,"dominant_stage":dn,"dominant_share_pct":ds,"score":score,"ceiling_target":ceil});
+    let urgency_label = match cal.urgency {
+        TaskUrgency::Interactive => "interactive",
+        TaskUrgency::Async => "async",
+    };
+    let calibration = json!({
+        "curve": "hyperbolic_v2",
+        "difficulty": cal.difficulty.as_str(),
+        "urgency": urgency_label,
+        "non_gate_secs": cal.non_gate_secs,
+        "gate_wait_p90_secs": gate_wait_p90,
+        "gate_exec_p90_secs": gate_exec_p90,
+        "effective_p90_secs": cal.effective_p90_secs,
+        "comfort_p90_secs": cal.comfort_p90_secs,
+        "half_scale_secs": cal.half_scale_secs,
+    });
+    let val = json!({"samples":obs.len(),"waterfall":{"queue":{"p50_secs":st[0].1,"p90_secs":st[0].2},"prep":{"p50_secs":st[1].1,"p90_secs":st[1].2},"exec":{"p50_secs":st[2].1,"p90_secs":st[2].2},"verify":{"p50_secs":st[3].1,"p90_secs":st[3].2}},"total_p50_secs":tp50,"total_p90_secs":tp90,"dominant_stage":dn,"dominant_share_pct":ds,"score":score,"ceiling_target":ceil,"calibration":calibration});
     (val, (dn, dp, tp50, ds), score)
 }
 
@@ -237,8 +419,15 @@ fn build_stability(
         deg += u64::from(d.degraded);
         stk += u64::try_from(d.host_fault_strikes.max(0)).unwrap_or(0);
     }
-    let pen = ibps / 50 + (tot - hlth) * 10 + stk * 5 + drf * 5 + if i24 >= 3 { 10 } else { 0 };
-    let score = 100u64.saturating_sub(pen);
+    let score = to_u64(
+        three_pillar_score_verified::spawn_three_pillar_score_stability_score(
+            sat_i64(ibps),
+            sat_i64(tot.saturating_sub(hlth)),
+            sat_i64(stk),
+            sat_i64(drf),
+            sat_i64(i24),
+        ),
+    );
     let val = json!({"clean_first_pass_pct":rdiv(w,n*100),"infra_friction_tax_bps":ibps,"friction_incidents_24h":i24,"healthy_nodes":hlth,"total_nodes":tot,"active_host_fault_strikes":stk,"drifted_presets":drf,"score":score});
     (val, (deg, stk), score)
 }
@@ -327,11 +516,17 @@ fn build_resource(
             }
         }
     }
-    let (mut ws, mut wd) = (4 * gp * 10 + 2 * 100u64.saturating_sub(l3p) * 10, 60u64);
-    for t in [cpu_t, mem_t].into_iter().flatten() {
-        (ws, wd) = (ws + 2 * 1000u64.saturating_sub(t), wd + 20);
-    }
-    let score = rdiv(ws, wd).saturating_sub(exp * 5).min(100);
+    let score = to_u64(
+        three_pillar_score_verified::spawn_three_pillar_score_resource_score(
+            sat_i64(gp),
+            sat_i64(l3p),
+            cpu_t.is_some(),
+            sat_i64(cpu_t.unwrap_or(0)),
+            mem_t.is_some(),
+            sat_i64(mem_t.unwrap_or(0)),
+            sat_i64(exp),
+        ),
+    );
     let val = json!({"goodput_pct":gp,"l3_overspend_pct":l3p,"fleet_cpu_pct":cpu_t.map(|t|t as f64/10.0),"fleet_mem_used_pct":mem_t.map(|t|t as f64/10.0),"local_quotas":qs,"quota_headroom_pct":rdiv(qsum,qcnt),"near_expiry_unused_buckets":exp,"score":score});
     (val, (gp, l3p, l3o, l12, exp, mexp), score)
 }

@@ -294,6 +294,23 @@ const readStage = (v: unknown) => {
   const o = isObject(v) ? v : {};
   return { p50_secs: readNonNeg(o.p50_secs), p90_secs: readNonNeg(o.p90_secs) };
 };
+const readPerfCalibration = (v: unknown) => {
+  if (!isObject(v)) return null;
+  const curve = optionalText(v.curve);
+  const difficulty = normalizeSkillGrade(v.difficulty);
+  if (!curve || !difficulty) return null;
+  return {
+    curve,
+    difficulty,
+    urgency: (optionalText(v.urgency) === "async" ? "async" : "interactive") as "interactive" | "async",
+    non_gate_secs: readNonNeg(v.non_gate_secs),
+    gate_wait_p90_secs: readOptNonNeg(v.gate_wait_p90_secs),
+    gate_exec_p90_secs: readOptNonNeg(v.gate_exec_p90_secs),
+    effective_p90_secs: readNonNeg(v.effective_p90_secs),
+    comfort_p90_secs: readNonNeg(v.comfort_p90_secs),
+    half_scale_secs: readNonNeg(v.half_scale_secs),
+  };
+};
 const readCeilingTarget = (v: unknown) => {
   if (!isObject(v)) return null;
   const stage = optionalText(v.stage), label = optionalText(v.label);
@@ -313,8 +330,9 @@ function normalizePillars(value: unknown) {
   const perf = value.performance, stab = value.stability, res = value.resource;
   if (!rsi_mode || !weakest_pillar || !isObject(perf.waterfall)) return undefined;
   const wf = perf.waterfall;
+  const rawCal = "calibration" in perf ? readPerfCalibration(perf.calibration) : null;
   return {
-    performance: { samples: readNum(perf.samples), waterfall: { queue: readStage(wf.queue), prep: readStage(wf.prep), exec: readStage(wf.exec), verify: readStage(wf.verify) }, total_p50_secs: readNonNeg(perf.total_p50_secs), total_p90_secs: readNonNeg(perf.total_p90_secs), dominant_stage: optionalText(perf.dominant_stage) ?? "none", dominant_share_pct: readNonNeg(perf.dominant_share_pct), score: readNum(perf.score), ceiling_target: readCeilingTarget(perf.ceiling_target) },
+    performance: { samples: readNum(perf.samples), waterfall: { queue: readStage(wf.queue), prep: readStage(wf.prep), exec: readStage(wf.exec), verify: readStage(wf.verify) }, total_p50_secs: readNonNeg(perf.total_p50_secs), total_p90_secs: readNonNeg(perf.total_p90_secs), dominant_stage: optionalText(perf.dominant_stage) ?? "none", dominant_share_pct: readNonNeg(perf.dominant_share_pct), score: readNum(perf.score), ceiling_target: readCeilingTarget(perf.ceiling_target), ...(rawCal ? { calibration: rawCal } : {}) },
     stability: { clean_first_pass_pct: readNonNeg(stab.clean_first_pass_pct), infra_friction_tax_bps: readNum(stab.infra_friction_tax_bps), friction_incidents_24h: readNum(stab.friction_incidents_24h), healthy_nodes: readNum(stab.healthy_nodes), total_nodes: readNum(stab.total_nodes), active_host_fault_strikes: readNum(stab.active_host_fault_strikes), drifted_presets: readNum(stab.drifted_presets), score: readNum(stab.score) },
     resource: { goodput_pct: readNonNeg(res.goodput_pct), l3_overspend_pct: readNonNeg(res.l3_overspend_pct), fleet_cpu_pct: optNum(res.fleet_cpu_pct), fleet_mem_used_pct: optNum(res.fleet_mem_used_pct), local_quotas: readMapped(res.local_quotas, readLocalQuota), quota_headroom_pct: readNonNeg(res.quota_headroom_pct), near_expiry_unused_buckets: readNum(res.near_expiry_unused_buckets), score: readNum(res.score) },
     rsi_mode,
@@ -322,6 +340,170 @@ function normalizePillars(value: unknown) {
   };
 }
 export type EvaluationPillars = NonNullable<ReturnType<typeof normalizePillars>>;
+
+const readFunnelStage = (v: unknown) => {
+  const o = isObject(v) ? v : {};
+  return {
+    p50_secs: readOptNonNeg(o.p50_secs),
+    p95_secs: readOptNonNeg(o.p95_secs),
+    p99_secs: readOptNonNeg(o.p99_secs),
+    n: readNum(o.n),
+  };
+};
+function normalizeFunnel(value: unknown) {
+  if (!isObject(value)) return undefined;
+  return {
+    window_since_ms: optNum(value.window_since_ms),
+    sample_tasks: readNum(value.sample_tasks),
+    queue_wait_s: readFunnelStage(value.queue_wait_s),
+    agent_exec_s: readFunnelStage(value.agent_exec_s),
+    gate_wait_s: readFunnelStage(value.gate_wait_s),
+    gate_exec_s: readFunnelStage(value.gate_exec_s),
+    land_lag_s: readFunnelStage(value.land_lag_s),
+    total_cycle_s: readFunnelStage(value.total_cycle_s),
+  };
+}
+export type EvaluationFunnel = NonNullable<ReturnType<typeof normalizeFunnel>>;
+
+const readTally = (v: unknown) => {
+  const o = isObject(v) ? v : {};
+  return { count: readNum(o.count), wasted_secs: readOptNonNeg(o.wasted_secs) };
+};
+function normalizeAttribution(value: unknown) {
+  if (!isObject(value)) return undefined;
+  const ga = isObject(value.gate_aborts) ? value.gate_aborts : {};
+  const hf = isObject(value.gate_host_faults) ? value.gate_host_faults : {};
+  const qr = isObject(value.quality_rejections) ? value.quality_rejections : {};
+  const rawCauses = isObject(qr.by_cause) ? qr.by_cause : {};
+  const by_cause = {
+    fmt: readTally(Object.hasOwn(rawCauses, "fmt") ? rawCauses.fmt : undefined),
+    clippy: readTally(Object.hasOwn(rawCauses, "clippy") ? rawCauses.clippy : undefined),
+    tsc: readTally(Object.hasOwn(rawCauses, "tsc") ? rawCauses.tsc : undefined),
+    test: readTally(Object.hasOwn(rawCauses, "test") ? rawCauses.test : undefined),
+    merge_conflict: readTally(Object.hasOwn(rawCauses, "merge_conflict") ? rawCauses.merge_conflict : undefined),
+    other: readTally(Object.hasOwn(rawCauses, "other") ? rawCauses.other : undefined),
+  };
+  return {
+    window_since_ms: optNum(value.window_since_ms),
+    gate_aborts: {
+      total: readNum(ga.total),
+      wasted_secs: readOptNonNeg(ga.wasted_secs),
+      by_scenario_exit_code: readMapped(ga.by_scenario_exit_code, (item) =>
+        isObject(item)
+          ? {
+              scenario: optionalText(item.scenario),
+              exit_code: typeof item.exit_code === "number" && Number.isFinite(item.exit_code) ? Math.trunc(item.exit_code) : null,
+              count: readNum(item.count),
+              wasted_secs: readOptNonNeg(item.wasted_secs),
+            }
+          : null,
+      ),
+    },
+    gate_host_faults: {
+      total: readNum(hf.total),
+      wasted_secs: readOptNonNeg(hf.wasted_secs),
+      by_reason: readMapped(hf.by_reason, (item) =>
+        isObject(item) && optionalText(item.reason)
+          ? { reason: optionalText(item.reason)!, count: readNum(item.count), wasted_secs: readOptNonNeg(item.wasted_secs) }
+          : null,
+      ),
+    },
+    quality_rejections: {
+      total: readNum(qr.total),
+      wasted_secs: readOptNonNeg(qr.wasted_secs),
+      by_cause,
+    },
+    rework_ratio: readOptNonNeg(value.rework_ratio),
+    rework_revisions: readNum(value.rework_revisions),
+    landed_tasks: readNum(value.landed_tasks),
+    first_pass_landed_tasks: readNum(value.first_pass_landed_tasks),
+    first_pass_land_rate_bps: readOptNonNeg(value.first_pass_land_rate_bps),
+  };
+}
+export type EvaluationAttribution = NonNullable<ReturnType<typeof normalizeAttribution>>;
+
+function normalizeCounterfactual(value: unknown) {
+  if (!isObject(value)) return undefined;
+  const rows = readMapped(value.rows, (r) => {
+    if (!isObject(r)) return null;
+    const preset_id = optionalText(r.preset_id);
+    const difficulty = normalizeSkillGrade(r.difficulty);
+    if (!preset_id || !difficulty) return null;
+    return {
+      preset_id,
+      difficulty,
+      judged_samples: readNum(r.judged_samples),
+      clean_first_pass_bps: readOptNonNeg(r.clean_first_pass_bps),
+      post_revise_land_bps: readOptNonNeg(r.post_revise_land_bps),
+      revised_samples: readNum(r.revised_samples),
+      post_revise_landed_samples: readNum(r.post_revise_landed_samples),
+      p80_duration_secs: readOptNonNeg(r.p80_duration_secs),
+      cash_micro_usd_per_landed: readOptNonNeg(r.cash_micro_usd_per_landed),
+      tokens_per_landed: readOptNonNeg(r.tokens_per_landed),
+      landed_tasks: readNum(r.landed_tasks),
+      canary_samples: readNum(r.canary_samples),
+      canary_min_samples: readNum(r.canary_min_samples, 5),
+      canary_progress: optionalText(r.canary_progress) ?? "0/5",
+      evidence_sufficient: r.evidence_sufficient === true,
+      eligible: r.eligible === true,
+      eligible_empirical: r.eligible_empirical === true,
+      cost_regret_micro_usd: readOptNonNeg(r.cost_regret_micro_usd),
+      latency_regret_secs: readOptNonNeg(r.latency_regret_secs),
+    };
+  });
+  const rawBest = isObject(value.best_eligible) ? value.best_eligible : {};
+  const best_eligible: Partial<Record<SkillGrade, {
+    cost_preset_id: string | null;
+    cash_micro_usd_per_landed: number | null;
+    latency_preset_id: string | null;
+    p80_duration_secs: number | null;
+  }>> = {};
+  for (const grade of ["l1", "l2", "l3"] as const) {
+    if (!Object.hasOwn(rawBest, grade)) continue;
+    const item = rawBest[grade];
+    if (!isObject(item)) continue;
+    best_eligible[grade] = {
+      cost_preset_id: optionalText(item.cost_preset_id),
+      cash_micro_usd_per_landed: readOptNonNeg(item.cash_micro_usd_per_landed),
+      latency_preset_id: optionalText(item.latency_preset_id),
+      p80_duration_secs: readOptNonNeg(item.p80_duration_secs),
+    };
+  }
+  return {
+    min_evidence_samples: readNum(value.min_evidence_samples, 5),
+    rows_total: readNum(value.rows_total, rows.length),
+    truncated: value.truncated === true,
+    rows,
+    best_eligible,
+  };
+}
+export type EvaluationCounterfactual = NonNullable<ReturnType<typeof normalizeCounterfactual>>;
+
+function normalizeProofChain(value: unknown) {
+  if (!isObject(value)) return undefined;
+  const rawTruth = isObject(value.feature_truth_counts) ? value.feature_truth_counts : null;
+  const feature_truth_counts = rawTruth
+    ? {
+        undefined: readNum(rawTruth.undefined),
+        unproven: readNum(rawTruth.unproven),
+        verified: readNum(rawTruth.verified),
+        live: readNum(rawTruth.live),
+        unverified_live_drift: readNum(rawTruth.unverified_live_drift),
+      }
+    : null;
+  return {
+    cairn_kernels_verified: readOptNonNeg(value.cairn_kernels_verified),
+    cairn_kernels_total: readOptNonNeg(value.cairn_kernels_total),
+    cairn_verified_ok: typeof value.cairn_verified_ok === "boolean" ? value.cairn_verified_ok : null,
+    feature_truth_counts,
+    feature_missions: readOptNonNeg(value.feature_missions),
+    main_green_ratio_bps: readOptNonNeg(value.main_green_ratio_bps),
+    gate_verdicts_total: readOptNonNeg(value.gate_verdicts_total),
+    main_red_gate_events: readOptNonNeg(value.main_red_gate_events),
+    baseline_ttl_state: optionalText(value.baseline_ttl_state),
+  };
+}
+export type EvaluationProofChain = NonNullable<ReturnType<typeof normalizeProofChain>>;
 
 function normalizeEvaluation(value: unknown) {
   if (!isObject(value) || !isObject(value.system_score)) return undefined;
@@ -466,6 +648,10 @@ function normalizeEvaluation(value: unknown) {
   const rawCls = isObject(value.classifier_status) ? value.classifier_status : null;
   const classifier_status = rawCls ? { mode: optionalText(rawCls.mode) ?? "auto", effective_method: optionalText(rawCls.effective_method) ?? "rule-two-axis", configured_endpoints: readNum(rawCls.configured_endpoints), cooling_endpoints: readNum(rawCls.cooling_endpoints), primary_model: optionalText(rawCls.primary_model) } : null;
   const pillars = "pillars" in value ? normalizePillars(value.pillars) : undefined;
+  const funnel = "funnel" in value ? normalizeFunnel(value.funnel) : undefined;
+  const attribution = "attribution" in value ? normalizeAttribution(value.attribution) : undefined;
+  const counterfactual = "counterfactual" in value ? normalizeCounterfactual(value.counterfactual) : undefined;
+  const proof_chain = "proof_chain" in value ? normalizeProofChain(value.proof_chain) : undefined;
   return {
     router_name: optionalText(value.router_name) ?? "EffectFirstRouter",
     system_score,
@@ -478,6 +664,10 @@ function normalizeEvaluation(value: unknown) {
     classifier_status,
     reprobe_interval_secs: optNum(value.reprobe_interval_secs),
     ...(pillars ? { pillars } : {}),
+    ...(funnel ? { funnel } : {}),
+    ...(attribution ? { attribution } : {}),
+    ...(counterfactual ? { counterfactual } : {}),
+    ...(proof_chain ? { proof_chain } : {}),
   };
 }
 export type EvaluationReport = NonNullable<ReturnType<typeof normalizeEvaluation>>;

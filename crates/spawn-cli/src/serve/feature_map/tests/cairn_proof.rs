@@ -19,7 +19,7 @@ const INTENT_KERNELS: [&str; 4] = [
     "task_lifecycle",
 ];
 
-const SPEC_KERNELS: [(&str, &str); 13] = [
+const SPEC_KERNELS: [(&str, &str); 14] = [
     (
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs",
@@ -67,6 +67,10 @@ const SPEC_KERNELS: [(&str, &str); 13] = [
     (
         "task_recovery_aimd",
         "crates/spawn-core/src/task_recovery_verified.rs",
+    ),
+    (
+        "three_pillar_score",
+        "crates/spawn-cli/src/grading/three_pillar_score_verified.rs",
     ),
     (
         "tier_watermarks",
