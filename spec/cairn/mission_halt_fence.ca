@@ -1,0 +1,123 @@
+// Formally verified Mission #1 halt-strike fence and auto-resume bounds kernel
+// for `crates/spawn-cli/src/integrate.rs` (`VerdictSink::record_gate_failure`,
+// `VerdictSink::gated`, `record_unverdict_outcome`, `auto_resume_halt_time`,
+// `auto_resume_reason`).
+//
+// Invariants enforced:
+//   - Only `CandidateAborted` may increment `gate_aborts` halt strikes (up to
+//     `HALT_AFTER = 3`); `HostFault`, `MainRed`, `OfflineRegistryGap`, `NoRoom`,
+//     `Stale`, and `Unknown` fail closed with zero strike increment.
+//   - Auto-resume requires an abort-streak halt, an unpaused mission, remaining
+//     episode budget (`0 <= auto_resume_count < max`, `max > 0`, default 3), and
+//     non-negative saturating elapsed time `>= cooldown_ms` (default 600_000 ms).
+//   - All arithmetic is pure (`mem <= 0B`, `trace forbid io`) and overflow-free
+//     across extreme `i32`/`i64` inputs.
+
+unit spawn.mission_halt_fence v1
+
+// Closed gate-settlement kind for Mission #1 halt-strike fencing.
+type SettlementKind = CandidateAborted
+  | HostFault
+  | MainRed
+  | OfflineRegistryGap
+  | NoRoom
+  | Stale
+  | Unknown
+
+// Closed auto-resume admissibility verdict for abort-streak halted missions.
+type AutoResumeVerdict = Resume
+  | StayHaltedPaused
+  | StayHaltedBudgetExhausted
+  | StayHaltedCooldown
+  | StayHaltedNotAbortStreak
+
+// Return true iff a settlement kind is allowed to add a candidate halt strike.
+// HostFault, MainRed, OfflineRegistryGap, NoRoom, Stale, and Unknown never strike.
+op settlement_strikes(kind: SettlementKind) -> bool
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when kind == SettlementKind.CandidateAborted => out == true
+  rule   when kind != SettlementKind.CandidateAborted => out == false
+  rule   when out == true => kind == SettlementKind.CandidateAborted
+{
+  return kind == SettlementKind.CandidateAborted;
+}
+
+// Advance candidate `gate_aborts` halt strikes (`HALT_AFTER = 3`).
+// Non-candidate settlements leave `current_strikes` unchanged (clamped >= 0);
+// only `CandidateAborted` increments by 1 up to `HALT_AFTER` (3).
+op halt_strike_increments(current_strikes: i32, kind: SettlementKind) -> i32
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when kind != SettlementKind.CandidateAborted && current_strikes < 0 => out == 0
+  rule   when kind != SettlementKind.CandidateAborted && current_strikes >= 0 => out == current_strikes
+  rule   when kind == SettlementKind.HostFault || kind == SettlementKind.MainRed || kind == SettlementKind.OfflineRegistryGap || kind == SettlementKind.NoRoom || kind == SettlementKind.Stale || kind == SettlementKind.Unknown => (current_strikes < 0 && out == 0) || (current_strikes >= 0 && out == current_strikes)
+  rule   when kind == SettlementKind.CandidateAborted && current_strikes < 0 => out == 1
+  rule   when kind == SettlementKind.CandidateAborted && current_strikes >= 0 && current_strikes < 3 => out == current_strikes + 1
+  rule   when kind == SettlementKind.CandidateAborted && current_strikes >= 3 => out == 3
+  rule   when current_strikes >= 0 && out > current_strikes => kind == SettlementKind.CandidateAborted && out <= 3
+  rule   when current_strikes <= 3 => out >= 0 && out <= 3
+{
+  let base: i32 = current_strikes;
+  if base < 0 {
+    base = 0;
+  }
+  if kind != SettlementKind.CandidateAborted {
+    return base;
+  }
+  if base >= 3 {
+    return 3;
+  }
+  return base + 1;
+}
+
+// Saturating elapsed milliseconds (`now_ms - since_ms`) clamped to `[i64::MIN, i64::MAX]`.
+op saturating_elapsed_ms(now_ms: i64, since_ms: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when since_ms > 0i64 && now_ms < (-9223372036854775807i64 - 1i64) + since_ms => out == -9223372036854775807i64 - 1i64
+  rule   when since_ms < 0i64 && now_ms > 9223372036854775807i64 + since_ms => out == 9223372036854775807i64
+  rule   when since_ms > 0i64 && now_ms >= (-9223372036854775807i64 - 1i64) + since_ms => out == now_ms - since_ms
+  rule   when since_ms <= 0i64 && now_ms <= 9223372036854775807i64 + since_ms => out == now_ms - since_ms
+{
+  if since_ms > 0i64 && now_ms < (-9223372036854775807i64 - 1i64) + since_ms {
+    return -9223372036854775807i64 - 1i64;
+  }
+  if since_ms < 0i64 && now_ms > 9223372036854775807i64 + since_ms {
+    return 9223372036854775807i64;
+  }
+  return now_ms - since_ms;
+}
+
+// Bounded auto-resume admissibility fence for abort-streak halted missions.
+op auto_resume_allowed(
+  halted_streak: bool,
+  paused: bool,
+  auto_resume_count: i32,
+  max: i32,
+  elapsed_since_last_ms: i64,
+  cooldown_ms: i64
+) -> AutoResumeVerdict
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when !halted_streak => out == AutoResumeVerdict.StayHaltedNotAbortStreak
+  rule   when halted_streak && paused => out == AutoResumeVerdict.StayHaltedPaused
+  rule   when halted_streak && !paused && (max <= 0 || auto_resume_count < 0 || auto_resume_count >= max) => out == AutoResumeVerdict.StayHaltedBudgetExhausted
+  rule   when halted_streak && !paused && max > 0 && auto_resume_count >= 0 && auto_resume_count < max && (elapsed_since_last_ms < 0i64 || elapsed_since_last_ms < cooldown_ms) => out == AutoResumeVerdict.StayHaltedCooldown
+  rule   when halted_streak && !paused && max > 0 && auto_resume_count >= 0 && auto_resume_count < max && elapsed_since_last_ms >= 0i64 && elapsed_since_last_ms >= cooldown_ms => out == AutoResumeVerdict.Resume
+  rule   when out == AutoResumeVerdict.Resume => halted_streak && !paused && max > 0 && auto_resume_count >= 0 && auto_resume_count < max && elapsed_since_last_ms >= 0i64 && elapsed_since_last_ms >= cooldown_ms
+{
+  if !halted_streak {
+    return AutoResumeVerdict.StayHaltedNotAbortStreak;
+  }
+  if paused {
+    return AutoResumeVerdict.StayHaltedPaused;
+  }
+  if max <= 0 || auto_resume_count < 0 || auto_resume_count >= max {
+    return AutoResumeVerdict.StayHaltedBudgetExhausted;
+  }
+  if elapsed_since_last_ms < 0i64 || elapsed_since_last_ms < cooldown_ms {
+    return AutoResumeVerdict.StayHaltedCooldown;
+  }
+  return AutoResumeVerdict.Resume;
+}

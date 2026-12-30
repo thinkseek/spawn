@@ -635,7 +635,7 @@ fn valid_crate_and_version(name: &str, version: &str) -> Option<CargoRegistryGap
     })
 }
 
-fn parse_offline_registry_gap_line(line: &str) -> Option<CargoRegistryGap> {
+fn parse_offline_registry_gap_line(line: &str, candidate_mismatch: bool) -> Option<CargoRegistryGap> {
     if let Some(rest) = line.split("failed to download `").nth(1)
         && let Some(spec) = rest.split('`').next()
     {
@@ -648,11 +648,23 @@ fn parse_offline_registry_gap_line(line: &str) -> Option<CargoRegistryGap> {
         .split("failed to select a version for the requirement `")
         .nth(1)
         && let Some((req_spec, after_tick)) = rest.split_once('`')
-        && let Some(locked_rest) = after_tick.split("(locked to ").nth(1)
-        && let Some(version) = locked_rest.split(')').next()
     {
-        let name = req_spec.split([' ', '=']).next().unwrap_or_default().trim();
-        return valid_crate_and_version(name, version.trim());
+        let name = req_spec
+            .split([' ', '=', '<', '>', '^', '~', ','])
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if let Some(locked_rest) = after_tick.split("(locked to ").nth(1)
+            && let Some(version) = locked_rest.split(')').next()
+        {
+            return valid_crate_and_version(name, version.trim());
+        }
+        if candidate_mismatch
+            && let Some((_, req_ver)) = req_spec.split_once('=')
+        {
+            let version = req_ver.trim().trim_matches(['"', '\'', '^', '~', ' ']);
+            return valid_crate_and_version(name, version);
+        }
     }
     None
 }
@@ -668,7 +680,25 @@ fn cargo_offline_registry_gap(log: &str) -> Option<CargoRegistryGap> {
     if !offline {
         return None;
     }
-    log.lines().find_map(parse_offline_registry_gap_line)
+    let candidate_mismatch = log
+        .lines()
+        .any(|line| line.contains("candidate versions found which didn't match"));
+    log.lines()
+        .find_map(|line| parse_offline_registry_gap_line(line, candidate_mismatch))
+}
+
+const REGISTRY_GAP_REASON_PREFIX: &str = "the gate cargo registry is missing ";
+
+pub(crate) fn is_offline_registry_gap_reason(reason: &str) -> bool {
+    reason.starts_with(REGISTRY_GAP_REASON_PREFIX)
+}
+
+pub(crate) fn is_offline_registry_gap_failure(failure: &GateFailure) -> bool {
+    matches!(
+        failure,
+        GateFailure::HostFault { scenario, reason, .. }
+            if scenario == "dependencies" && is_offline_registry_gap_reason(reason)
+    )
 }
 
 /// Human-facing host-fault reason naming the missing crate and the refresh
@@ -676,7 +706,7 @@ fn cargo_offline_registry_gap(log: &str) -> Option<CargoRegistryGap> {
 /// and ops runbook.
 fn cargo_registry_gap_reason(gap: &CargoRegistryGap) -> String {
     format!(
-        "the gate cargo registry is missing {} v{} required by the locked dependency graph \
+        "{REGISTRY_GAP_REASON_PREFIX}{} v{} required by the locked dependency graph \
          (cargo metadata --offline failed to download it); this is host toolchain registry \
          drift, not a verdict on the candidate - refresh the gate CARGO_HOME with \
          cargo fetch --locked for this source repo",

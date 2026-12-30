@@ -1045,6 +1045,29 @@ exit 6
     assert!(reason.contains("flate2 v1.2.0"), "reason: {reason}");
     assert!(reason.contains("cargo fetch --locked"), "reason: {reason}");
     assert!(log.contains("locked to 1.2.0"));
+
+    // Also classify when cargo omits `(locked to ...)` but reports candidate version
+    // mismatch while running in `--offline` mode.
+    let unlocked_body = r#"cat <<'GATELOG'
+| metadata: error: failed to select a version for the requirement `flate2 = "^1.2.0"`
+| metadata: candidate versions found which didn't match: 1.1.11
+| metadata: location searched: crates.io index
+| metadata: As a reminder, you're using offline mode (--offline) which can sometimes cause surprising resolution failures, if this error is too confusing you may wish to retry without `--offline`.
+GATELOG
+echo '{"v":1,"cannot_judge":true,"scenario":"dependencies","runs":"1"}' >"$SPAWN_GATE_VERDICT"
+exit 6
+"#;
+    let Err(GateFailure::HostFault {
+        scenario: s2,
+        on: o2,
+        reason: r2,
+        ..
+    }) = FakeGate::new(unlocked_body).judge(&path_only())
+    else {
+        panic!("offline version selection mismatch must reclassify as HostFault")
+    };
+    assert_eq!((s2.as_str(), o2.as_str()), ("dependencies", "base"));
+    assert!(r2.contains("flate2 v1.2.0"), "reason: {r2}");
 }
 
 #[test]

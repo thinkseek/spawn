@@ -16,6 +16,14 @@ use spawn_core::command::{CommandAction, Submission};
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
 use spawn_core::mission::TaskState;
 use spawn_core::port::CommandQueue;
+use spawn_core::verified::mission_halt_fence::{
+    SpawnMissionHaltFenceAutoResumeVerdict as AutoResumeVerdict,
+    SpawnMissionHaltFenceSettlementKind as SettlementKind,
+    spawn_mission_halt_fence_auto_resume_allowed,
+    spawn_mission_halt_fence_halt_strike_increments,
+    spawn_mission_halt_fence_saturating_elapsed_ms,
+    spawn_mission_halt_fence_settlement_strikes,
+};
 use spawn_host::d6_workspace::D6Workspace;
 use spawn_host::{LocalWorkspaceStore, RefLedger};
 use spawn_postgres::{ActivityEvent, PostgresStore};
@@ -4332,6 +4340,16 @@ impl<'a> VerdictSink<'a> {
         Ok(())
     }
 
+    fn fenced_verdict<'v>(
+        &self,
+        verdict: &'v str,
+        extra: Value,
+    ) -> Result<(&'v str, Value, i32), String> {
+        let (verdict, extra) = self.check_host_fault_cap(verdict, extra)?;
+        let (verdict, next_strikes) = fence_settlement_verdict(self.req.mission, verdict, &extra);
+        Ok((verdict, extra, next_strikes))
+    }
+
     fn check_host_fault_cap<'v>(
         &self,
         verdict: &'v str,
@@ -4429,7 +4447,7 @@ impl<'a> VerdictSink<'a> {
                 ),
             );
         }
-        let (verdict, extra) = self.check_host_fault_cap(verdict, extra)?;
+        let (verdict, extra, next_strikes) = self.fenced_verdict(verdict, extra)?;
         let mut rec = json!({
             "type": "task.gated", "id": task.id, "verdict": verdict,
             "revision": task.revisions, "base": main, "scenarios": count,
@@ -4437,7 +4455,7 @@ impl<'a> VerdictSink<'a> {
             "project": self.repo.d6_workspace().project_name(),
         });
         if verdict == "aborted" {
-            rec["backoff_ms"] = json!(abort_backoff_for(mission.gate_aborts));
+            rec["backoff_ms"] = json!(abort_backoff_for_fenced(mission.gate_aborts, next_strikes));
         }
         extend_json(&mut rec, &extra);
         self.record_verdict_fields(verdict, &mut rec);
@@ -4550,7 +4568,8 @@ impl<'a> VerdictSink<'a> {
                 extra
             }
         };
-        let (verdict, extra) = match failure {
+        let kind = settlement_kind_for_failure(&failure);
+        let extra = match failure {
             GateFailure::NoRoom { short, log } => {
                 let extra = short_of_room(
                     mission,
@@ -4559,7 +4578,7 @@ impl<'a> VerdictSink<'a> {
                     &log,
                     self.req.store.database_now_ms().se()?,
                 );
-                ("no_room", attach(extra, false))
+                attach(extra, false)
             }
             GateFailure::BaseDisagrees {
                 scenario,
@@ -4582,7 +4601,7 @@ impl<'a> VerdictSink<'a> {
                 } else {
                     extra
                 };
-                ("host_fault", attach(extra, true))
+                attach(extra, true)
             }
             GateFailure::MainRed {
                 scenario,
@@ -4595,14 +4614,13 @@ impl<'a> VerdictSink<'a> {
                     .map(|f| (f.test.as_str(), f.message.as_str()))
                     .collect();
                 let extra = self.main_red_extra(scenario, runs, &pairs, log, window)?;
-                ("host_fault", attach(extra, true))
+                attach(extra, true)
             }
             failure @ (GateFailure::HostFault { .. }
             | GateFailure::MemoryLimit { .. }
-            | GateFailure::ValidatorDefect { .. }) => (
-                "host_fault",
-                attach(self.judge.gate_host_fault(mission, task.id, &failure), true),
-            ),
+            | GateFailure::ValidatorDefect { .. }) => {
+                attach(self.judge.gate_host_fault(mission, task.id, &failure), true)
+            }
             GateFailure::CannotJudge {
                 scenario,
                 log,
@@ -4620,12 +4638,76 @@ impl<'a> VerdictSink<'a> {
                         &load_sensitive,
                     )
                 };
-                ("host_fault", attach(extra, true))
+                attach(extra, true)
             }
-            failure => ("aborted", aborted(&failure)),
+            failure => aborted(&failure),
+        };
+        let verdict = if spawn_mission_halt_fence_settlement_strikes(kind) {
+            "aborted"
+        } else if matches!(kind, SettlementKind::NoRoom) {
+            "no_room"
+        } else {
+            "host_fault"
         };
         self.gated(verdict, extra)
     }
+}
+
+pub(crate) fn settlement_kind_for_failure(failure: &GateFailure) -> SettlementKind {
+    match failure {
+        GateFailure::NoRoom { .. } => SettlementKind::NoRoom,
+        GateFailure::MainRed { .. } => SettlementKind::MainRed,
+        failure if gate::is_offline_registry_gap_failure(failure) => {
+            SettlementKind::OfflineRegistryGap
+        }
+        GateFailure::BaseDisagrees { .. }
+        | GateFailure::HostFault { .. }
+        | GateFailure::MemoryLimit { .. }
+        | GateFailure::ValidatorDefect { .. }
+        | GateFailure::CannotJudge { .. } => SettlementKind::HostFault,
+        GateFailure::Timeout
+        | GateFailure::Reaped
+        | GateFailure::Failed(_)
+        | GateFailure::Parameter(_)
+        | GateFailure::Aborted { .. } => SettlementKind::CandidateAborted,
+    }
+}
+
+pub(crate) fn settlement_kind_for_record(verdict: &str, fields: &Value) -> SettlementKind {
+    match verdict {
+        "aborted" => SettlementKind::CandidateAborted,
+        "no_room" => SettlementKind::NoRoom,
+        "stale" => SettlementKind::Stale,
+        "host_fault" => match fields.get("evidence").and_then(Value::as_str) {
+            Some(verdicts::MAIN_RED) => SettlementKind::MainRed,
+            _ if fields
+                .get("reason")
+                .and_then(Value::as_str)
+                .is_some_and(gate::is_offline_registry_gap_reason) =>
+            {
+                SettlementKind::OfflineRegistryGap
+            }
+            _ => SettlementKind::HostFault,
+        },
+        _ => SettlementKind::Unknown,
+    }
+}
+
+pub(crate) fn fence_settlement_verdict<'v>(
+    mission: &Mission,
+    verdict: &'v str,
+    fields: &Value,
+) -> (&'v str, i32) {
+    let kind = settlement_kind_for_record(verdict, fields);
+    let current_strikes = i32::try_from(mission.gate_aborts).unwrap_or(i32::MAX);
+    let next_strikes = spawn_mission_halt_fence_halt_strike_increments(current_strikes, kind);
+    let fenced_verdict =
+        if verdict == "aborted" && !spawn_mission_halt_fence_settlement_strikes(kind) {
+            "host_fault"
+        } else {
+            verdict
+        };
+    (fenced_verdict, next_strikes)
 }
 
 fn is_missing_cas_error(error: &spawn_cas::CasError) -> bool {
@@ -6454,6 +6536,11 @@ fn abort_backoff_for(prior_aborts: u32) -> i64 {
     abort_backoff_ms(prior_aborts.saturating_add(1), text.as_deref())
 }
 
+fn abort_backoff_for_fenced(prior_aborts: u32, next_strikes: i32) -> i64 {
+    let strike_streak = u32::try_from(next_strikes.max(1)).unwrap_or(HALT_AFTER);
+    abort_backoff_for(strike_streak.saturating_sub(1).max(prior_aborts))
+}
+
 fn judged_or_aborted(env: &OutcomeEnv<'_>, judging: impl FnOnce() -> Result<bool, String>) {
     let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(judging)) {
         Ok(Ok(_)) => return env.silent.reset(env.task.id),
@@ -6523,8 +6610,13 @@ fn record_unverdict_outcome(
     let Some(mission) = live_task_mission(&missions, env.task) else {
         return Ok(None);
     };
-    if rec["verdict"] == "aborted" && rec.get("backoff_ms").is_none() {
-        rec["backoff_ms"] = json!(abort_backoff_for(mission.gate_aborts));
+    let verdict_raw = rec["verdict"].as_str().unwrap_or_default().to_owned();
+    let (fenced_verdict, next_strikes) = fence_settlement_verdict(mission, &verdict_raw, &rec);
+    if fenced_verdict != verdict_raw {
+        rec["verdict"] = json!(fenced_verdict);
+    }
+    if fenced_verdict == "aborted" && rec.get("backoff_ms").is_none() {
+        rec["backoff_ms"] = json!(abort_backoff_for_fenced(mission.gate_aborts, next_strikes));
     }
     if matches!(rec["verdict"].as_str(), Some("host_fault" | "aborted"))
         && rec.get("gate_ms").is_none()
@@ -8122,7 +8214,11 @@ pub(crate) fn auto_resume_reason(
         .and_then(Value::as_i64)
         .unwrap_or(0)
         > 0;
-    (runnable && now.saturating_sub(halt_at) >= cooldown_ms).then_some(AutoResume::CooldownElapsed)
+    let elapsed = spawn_mission_halt_fence_saturating_elapsed_ms(now, halt_at);
+    let cooldown_ok =
+        spawn_mission_halt_fence_auto_resume_allowed(true, false, 0, 1, elapsed, cooldown_ms)
+            == AutoResumeVerdict::Resume;
+    (runnable && cooldown_ok).then_some(AutoResume::CooldownElapsed)
 }
 
 pub(crate) fn auto_resume_halt_time(
@@ -8131,13 +8227,25 @@ pub(crate) fn auto_resume_halt_time(
     max: u32,
     cooldown_ms: i64,
 ) -> Option<i64> {
-    mission.halted.as_deref().and_then(abort_halt_streak)?;
-    if mission.paused || mission.auto_resume_count >= max {
-        return None;
-    }
-    if mission
-        .last_auto_resume_ms
-        .is_some_and(|last| now.saturating_sub(last) < cooldown_ms)
+    let halted_streak = mission
+        .halted
+        .as_deref()
+        .and_then(abort_halt_streak)
+        .is_some();
+    let count = i32::try_from(mission.auto_resume_count).unwrap_or(i32::MAX);
+    let max_i32 = i32::try_from(max).unwrap_or(i32::MAX);
+    let elapsed_since_last_ms = match mission.last_auto_resume_ms {
+        Some(last) => spawn_mission_halt_fence_saturating_elapsed_ms(now, last),
+        None => cooldown_ms.max(0),
+    };
+    if spawn_mission_halt_fence_auto_resume_allowed(
+        halted_streak,
+        mission.paused,
+        count,
+        max_i32,
+        elapsed_since_last_ms,
+        cooldown_ms,
+    ) != AutoResumeVerdict::Resume
     {
         return None;
     }

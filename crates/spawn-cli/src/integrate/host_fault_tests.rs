@@ -456,7 +456,7 @@ fn check_tests_rejection_summary_truncation_and_redaction_contracts() {
         )
     };
     let (token, password) = (
-        "ghp_169madeup0123456789abcdefghijklmnopqrs",
+        concat!("ghp_", "169madeup0123456789abcdef"),
         "hunter169hunter169",
     );
     let line = format!(
@@ -521,5 +521,190 @@ fn multi_task_mission_host_and_room_wait_prevent_ping_pong() {
     assert!(
         matches!(room_held, Some((super::Wait::Room, _))),
         "task 1886 must be held by task 1885's mission room backoff, got {room_held:?}"
+    );
+}
+
+#[test]
+fn mission_halt_fence_settlement_never_strikes_on_host_or_main_red() {
+    use spawn_core::verified::mission_halt_fence::{
+        SpawnMissionHaltFenceSettlementKind as SettlementKind,
+        spawn_mission_halt_fence_halt_strike_increments as halt_strike_increments,
+    };
+
+    let base_mission: Mission = serde_json::from_value(json!({
+        "id": 1, "gate": "/g", "accept": "gate", "gate_aborts": 2,
+    }))
+    .unwrap();
+
+    // HostFault, MainRed, CannotJudge, MemoryLimit, ValidatorDefect, BaseDisagrees,
+    // NoRoom, and offline registry gap NEVER increment gate_aborts strikes.
+    let non_striking_failures = [
+        crate::gate::GateFailure::HostFault {
+            scenario: "dependencies".into(),
+            on: "base".into(),
+            runs: "1".into(),
+            reason: "the gate cargo registry is missing flate2 v1.2.0 required by the locked dependency graph".into(),
+            tree: None,
+            log: String::new(),
+        },
+        crate::gate::GateFailure::MainRed {
+            scenario: "check-tests.sh".into(),
+            runs: "1, then 1 on the base".into(),
+            failures: vec![],
+            log: String::new(),
+        },
+        crate::gate::GateFailure::CannotJudge {
+            scenario: "dependencies".into(),
+            log: String::new(),
+            load_sensitive: vec![],
+        },
+        crate::gate::GateFailure::MemoryLimit {
+            scope: "gate".into(),
+            memory_high: 1,
+            memory_max: 2,
+            oom_kills: 1,
+            memory_peak: None,
+            log: String::new(),
+        },
+        crate::gate::GateFailure::ValidatorDefect {
+            scenario: "001.sh".into(),
+            runs: "1".into(),
+            reason: "defect".into(),
+            defects: vec!["001.sh".into()],
+            log: String::new(),
+        },
+        crate::gate::GateFailure::BaseDisagrees {
+            scenario: "001.sh".into(),
+            setup_s: None,
+            log: String::new(),
+        },
+        crate::gate::GateFailure::NoRoom {
+            short: crate::gate::Shortfall::Memory { available_mb: 100, min_mb: 512 },
+            log: String::new(),
+        },
+    ];
+    for failure in &non_striking_failures {
+        let kind = super::settlement_kind_for_failure(failure);
+        assert_ne!(kind, SettlementKind::CandidateAborted, "{failure:?}");
+        assert_eq!(halt_strike_increments(2, kind), 2, "{failure:?}");
+    }
+    assert_eq!(
+        super::settlement_kind_for_failure(&non_striking_failures[0]),
+        SettlementKind::OfflineRegistryGap
+    );
+    assert_eq!(
+        super::settlement_kind_for_failure(&non_striking_failures[1]),
+        SettlementKind::MainRed
+    );
+
+    for (verdict, fields) in [
+        ("host_fault", json!({"evidence": super::verdicts::MAIN_RED})),
+        ("host_fault", json!({"reason": "the gate cargo registry is missing flate2 v1.2.0"})),
+        ("no_room", json!({})),
+        ("stale", json!({})),
+        ("unknown_verdict", json!({})),
+    ] {
+        assert_eq!(super::fence_settlement_verdict(&base_mission, verdict, &fields), (verdict, 2));
+    }
+
+    let abort_failure = crate::gate::GateFailure::Aborted {
+        reason: "gate exited 2".into(),
+        log: String::new(),
+    };
+    assert_eq!(super::settlement_kind_for_failure(&abort_failure), SettlementKind::CandidateAborted);
+    assert_eq!(super::fence_settlement_verdict(&base_mission, "aborted", &json!({})), ("aborted", 3));
+}
+
+#[test]
+fn mission_halt_fence_auto_resume_cooldown_and_budget_bounds() {
+    // abort_halt_streak parsing remains exact.
+    assert_eq!(super::abort_halt_streak("3 gate aborts in a row"), Some(3));
+    assert_eq!(super::abort_halt_streak("4 gate aborts in a row"), Some(4));
+    assert_eq!(super::abort_halt_streak("2 gate aborts in a row"), None);
+    assert_eq!(
+        super::abort_halt_streak("the scenarios fell from 7 to 6"),
+        None
+    );
+
+    let halted_mission = |paused: bool, count: u32, last_ms: Option<i64>| -> Mission {
+        serde_json::from_value(json!({
+            "id": 1,
+            "gate": "/g",
+            "accept": "gate",
+            "halted": "3 gate aborts in a row",
+            "halt_at_ms": 1_000_000_i64,
+            "paused": paused,
+            "auto_resume_count": count,
+            "last_auto_resume_ms": last_ms,
+        }))
+        .unwrap()
+    };
+    let cooldown = 600_000_i64;
+    assert_eq!(
+        super::auto_resume_halt_time(&halted_mission(false, 0, None), 1_600_000, 3, cooldown),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        super::auto_resume_halt_time(
+            &halted_mission(false, 2, Some(1_000_000)),
+            1_600_000,
+            3,
+            cooldown
+        ),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        super::auto_resume_halt_time(
+            &halted_mission(false, 1, Some(1_000_000)),
+            1_599_999,
+            3,
+            cooldown
+        ),
+        None
+    );
+    assert_eq!(
+        super::auto_resume_halt_time(
+            &halted_mission(true, 0, Some(1_000_000)),
+            2_000_000,
+            3,
+            cooldown
+        ),
+        None
+    );
+    assert_eq!(
+        super::auto_resume_halt_time(
+            &halted_mission(false, 3, Some(1_000_000)),
+            2_000_000,
+            3,
+            cooldown
+        ),
+        None
+    );
+    // Saturating i64 extremes never overflow.
+    assert_eq!(
+        super::auto_resume_halt_time(
+            &halted_mission(false, 0, Some(i64::MIN)),
+            i64::MAX,
+            3,
+            cooldown
+        ),
+        Some(1_000_000)
+    );
+    assert_eq!(
+        super::auto_resume_halt_time(
+            &halted_mission(false, 0, Some(i64::MAX)),
+            i64::MIN,
+            3,
+            cooldown
+        ),
+        None
+    );
+    assert_eq!(
+        super::auto_resume_reason(&json!({"runnable_nodes": 1}), i64::MIN, i64::MAX, cooldown),
+        Some(super::AutoResume::CooldownElapsed)
+    );
+    assert_eq!(
+        super::auto_resume_reason(&json!({"runnable_nodes": 1}), i64::MAX, i64::MIN, cooldown),
+        None
     );
 }

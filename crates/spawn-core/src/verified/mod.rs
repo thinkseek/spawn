@@ -8,6 +8,11 @@ use crate::mission::TaskState;
 pub mod cairn_verified;
 /// Re-exports for the verified A/B PR gate policy kernel (`unit spawn.gate_policy`).
 pub mod gate_policy;
+/// Cairn-generated zero-unsafe Mission #1 halt-strike fence and auto-resume bounds kernel
+/// (`spec/cairn/mission_halt_fence.ca`, `spec/cairn/mission_halt_fence.proof.json`).
+#[allow(missing_docs, clippy::manual_range_contains)]
+#[rustfmt::skip]
+pub mod mission_halt_fence;
 /// Cairn-generated zero-unsafe node upgrade monotonicity kernel re-exports (`unit spawn.node_upgrade`).
 pub mod node_upgrade;
 /// Re-exports for the verified per-node local-quota routing kernel (`unit spawn.quota_routing`).

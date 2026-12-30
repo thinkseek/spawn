@@ -734,3 +734,152 @@ fn gate_suite_for_exhaustive_64_inputs_and_invariants() {
     }
     assert_eq!(cases, 64);
 }
+
+#[test]
+fn mission_halt_fence_proof_matches_source_and_rust_artifact() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let ca_bytes = fs::read(repo_root.join("spec/cairn/mission_halt_fence.ca")).expect("read .ca");
+    let proof_raw = fs::read_to_string(repo_root.join("spec/cairn/mission_halt_fence.proof.json"))
+        .expect("read .proof.json");
+    let proof: serde_json::Value = serde_json::from_str(&proof_raw).expect("parse proof json");
+    assert_eq!(proof["schema"], "cairn.proof.v1");
+    assert_eq!(proof["extern_policy"], "require_real");
+    assert_eq!(proof["sources"][0]["path"], "mission_halt_fence.ca");
+    assert!(proof["verified_cases"].as_u64().unwrap_or(0) >= 100);
+    assert_eq!(
+        sha256_hex(&ca_bytes),
+        proof["sources"][0]["sha256"].as_str().unwrap()
+    );
+    let rs_bytes = include_bytes!("mission_halt_fence.rs");
+    assert_eq!(sha256_hex(rs_bytes), proof["rust_sha256"].as_str().unwrap());
+}
+
+#[test]
+fn mission_halt_fence_strike_increments_and_enum_roundtrip() {
+    use super::mission_halt_fence::{
+        SpawnMissionHaltFenceAutoResumeVerdict as AutoResumeVerdict,
+        SpawnMissionHaltFenceSettlementKind as SettlementKind,
+        spawn_mission_halt_fence_halt_strike_increments as halt_strike_increments,
+        spawn_mission_halt_fence_settlement_strikes as settlement_strikes,
+    };
+
+    let all_kinds = [
+        SettlementKind::CandidateAborted,
+        SettlementKind::HostFault,
+        SettlementKind::MainRed,
+        SettlementKind::OfflineRegistryGap,
+        SettlementKind::NoRoom,
+        SettlementKind::Stale,
+        SettlementKind::Unknown,
+    ];
+    for (idx, kind) in all_kinds.into_iter().enumerate() {
+        let disc = i32::try_from(idx).unwrap();
+        assert_eq!(SettlementKind::from_i32(disc), Some(kind));
+        assert_eq!(kind.as_i32(), disc);
+        assert_eq!(
+            settlement_strikes(kind),
+            kind == SettlementKind::CandidateAborted
+        );
+    }
+    assert_eq!(SettlementKind::from_i32(-1), None);
+    assert_eq!(SettlementKind::from_i32(7), None);
+
+    let all_verdicts = [
+        AutoResumeVerdict::Resume,
+        AutoResumeVerdict::StayHaltedPaused,
+        AutoResumeVerdict::StayHaltedBudgetExhausted,
+        AutoResumeVerdict::StayHaltedCooldown,
+        AutoResumeVerdict::StayHaltedNotAbortStreak,
+    ];
+    for (idx, v) in all_verdicts.into_iter().enumerate() {
+        let disc = i32::try_from(idx).unwrap();
+        assert_eq!(AutoResumeVerdict::from_i32(disc), Some(v));
+        assert_eq!(v.as_i32(), disc);
+    }
+    assert_eq!(AutoResumeVerdict::from_i32(-1), None);
+    assert_eq!(AutoResumeVerdict::from_i32(5), None);
+
+    // Non-candidate settlements NEVER increment gate_aborts across all strikes.
+    for strikes in [i32::MIN, -1, 0, 1, 2, 3, 4, i32::MAX] {
+        for kind in all_kinds {
+            let next = halt_strike_increments(strikes, kind);
+            let expected = if kind == SettlementKind::CandidateAborted {
+                if strikes < 0 { 1 } else { strikes.saturating_add(1).min(3) }
+            } else {
+                strikes.max(0)
+            };
+            assert_eq!(next, expected, "kind={kind:?} strikes={strikes}");
+        }
+    }
+}
+
+#[test]
+fn mission_halt_fence_auto_resume_and_saturating_elapsed_exhaustive() {
+    use super::mission_halt_fence::{
+        SpawnMissionHaltFenceAutoResumeVerdict as AutoResumeVerdict,
+        spawn_mission_halt_fence_auto_resume_allowed as auto_resume_allowed,
+        spawn_mission_halt_fence_saturating_elapsed_ms as saturating_elapsed_ms,
+    };
+
+    // Saturating elapsed ms matches i64::saturating_sub across extremes.
+    let i64_bounds = [
+        i64::MIN,
+        i64::MIN + 1,
+        -1,
+        0,
+        1,
+        600_000,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    for now in i64_bounds {
+        for since in i64_bounds {
+            assert_eq!(
+                saturating_elapsed_ms(now, since),
+                now.saturating_sub(since),
+                "now={now} since={since}"
+            );
+        }
+    }
+
+    // Exhaustive auto-resume admissibility fence parity.
+    for halted_streak in [false, true] {
+        for paused in [false, true] {
+            for count in [-1, 0, 1, 2, 3, 4, i32::MAX] {
+                for max in [-1, 0, 1, 3, i32::MAX] {
+                    for elapsed in [i64::MIN, -1, 0, 599_999, 600_000, i64::MAX] {
+                        for cooldown in [-1, 0, 600_000, i64::MAX] {
+                            let got = auto_resume_allowed(
+                                halted_streak,
+                                paused,
+                                count,
+                                max,
+                                elapsed,
+                                cooldown,
+                            );
+                            let want = if !halted_streak {
+                                AutoResumeVerdict::StayHaltedNotAbortStreak
+                            } else if paused {
+                                AutoResumeVerdict::StayHaltedPaused
+                            } else if max <= 0 || count < 0 || count >= max {
+                                AutoResumeVerdict::StayHaltedBudgetExhausted
+                            } else if elapsed < 0 || elapsed < cooldown {
+                                AutoResumeVerdict::StayHaltedCooldown
+                            } else {
+                                AutoResumeVerdict::Resume
+                            };
+                            assert_eq!(
+                                got, want,
+                                "({halted_streak},{paused},{count},{max},{elapsed},{cooldown})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

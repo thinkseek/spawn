@@ -2506,7 +2506,9 @@
         "scripts/timing/timing.sh",
         "scripts/timing/with.sh",
         "spec/cairn/l0_budget.ca",
-        "spec/cairn/l0_budget.proof.json"
+        "spec/cairn/l0_budget.proof.json",
+        "spec/cairn/mission_halt_fence.ca",
+        "spec/cairn/mission_halt_fence.proof.json"
       ],
       "relations": [
         {
@@ -5700,6 +5702,7 @@
         "crates/spawn-cli/tests/single_truth_chain_e2e.rs",
         "crates/spawn-core/src/verified/cairn_verified.rs",
         "crates/spawn-core/src/verified/gate_policy.rs",
+        "crates/spawn-core/src/verified/mission_halt_fence.rs",
         "crates/spawn-core/src/verified/mod.rs",
         "crates/spawn-core/src/verified/node_upgrade.rs",
         "crates/spawn-core/src/verified/quota_routing.rs",

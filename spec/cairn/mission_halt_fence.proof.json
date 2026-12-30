@@ -1,0 +1,20 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "mission_halt_fence.ca", "sha256": "38cd3742d38c5d06c0c38e9b3f5b34486ca5ecb0902069e60fc6f10c4aafbe49"}
+  ],
+  "canonical_ir_sha256": "4e67f310f5e808af3489b3cad9b11d9c07dade323c64680f5f7299883f1840a8",
+  "verify_llvm_ir_sha256": "8e3a3fc68a44d79bbf5560b4cc75e6c796f6691b82f57084b50a0a0403041f1c",
+  "release_llvm_ir_sha256": "68f71ab815a32bdb130fd3e5f9294f898a836306047510cb5de0a5cac33f105e",
+  "header_sha256": "e3b37ed8674319510806c3ce9705d48e7b0930cfe122fff61d64577b61946817",
+  "emitted_targets": ["rust"],
+  "rust_sha256": "13d07bb53f40ffa55acf8b53c3daf32e071ad9781c415469b10746f9d1f8c121",
+  "native_archive_sha256": "01e59c363ce07c5afcff90f82eb09e1f8d9ea14d2c61f2dd4b7f238707e8a8ad",
+  "verified_cases": 2644,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

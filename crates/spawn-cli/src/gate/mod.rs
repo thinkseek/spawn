@@ -37,8 +37,8 @@ use self::runner as unit;
 pub(crate) use decision::SandboxTree;
 pub(crate) use decision::{
     FACT_VERSION, GateFailure, SANDBOX_NEVER_STARTED, Shortfall, TEST_SERVER_NEVER_STARTED,
-    VALIDATOR_DEFECT, Verdict, decide, is_check_name, missing_script, scenario_names,
-    seen_base_check, spoken_ms,
+    VALIDATOR_DEFECT, Verdict, decide, is_check_name, is_offline_registry_gap_failure,
+    is_offline_registry_gap_reason, missing_script, scenario_names, seen_base_check, spoken_ms,
 };
 pub(crate) use room::{
     Cpu, GATE_ENV, GATE_ENV_FILE, GateRequest, Room, RoomFailure, gate_env, on_shared_server,
