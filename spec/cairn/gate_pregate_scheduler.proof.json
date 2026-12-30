@@ -1,0 +1,18 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "gate_pregate_scheduler.ca", "sha256": "8e1988a04549587acd7070175bcf4fc2d976433138192262acd47b919dee3e09"}
+  ],
+  "canonical_ir_sha256": "bfcb8570fd68d3d5204e4edecf7af165df0e63e6eb9e446d9120e54c05834e07",
+  "verify_llvm_ir_sha256": "444ec0430b4fcb833417d515659aff5d2690b28161f0fb4607d56884bc84d7ab",
+  "release_llvm_ir_sha256": "bb2773cb2f62b5a761124f5d37c89b0886918b4a71834c6c1c0a9f8adfc1c48d",
+  "header_sha256": "8bc7d288a82d908f4a71d57f813d6bfa00661b4ff0bc1bef74875bb4e43dbf3e",
+  "rust_sha256": "aeaac3013554c0ea668a15b9da798e26dddc1ac403e80916b3f30ed6f48e036d",
+  "native_archive_sha256": "d419c4584d0cd0d4e3e4c0c91146ce034117501fa98887c882b2c145e136c9db",
+  "verified_cases": 4129,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_bindings": []
+}

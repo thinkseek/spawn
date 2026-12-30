@@ -1,0 +1,103 @@
+// Formally verified speculative pre-gate concurrency bounds and admission kernel
+// for `crates/spawn-cli/src/integrate.rs` (`Integrator::start_ready`,
+// `evaluate_pregate_admission`).
+//
+// Formalizes three safety invariants with zero heap allocation and no IO:
+//   1. `max_inflight_gates` clamp: configured concurrency bounds are clamped
+//      into `[1, 64]` (matching `integrate::DEFAULT_GATES..=MAX_GATES`); invalid
+//      negative/zero runtime bounds fail closed with `RejectInvalidBounds`.
+//   2. Idle-node eligibility: a node is eligible for speculative concurrent
+//      admission iff `gate_capable && ready && active_grants == 0`.
+//   3. Base-commit freshness fence: admission requires both
+//      `base_matches_main == true` and `head_fresh == true`; stale bases or
+//      stale heads fail closed with `RejectBaseStale`.
+//
+// Precedence (total order, fail closed):
+//   1. inflight_gates < 0 || max_inflight_gates <= 0 || eligible_idle_nodes < 0
+//                                                -> RejectInvalidBounds
+//   2. !base_matches_main || !head_fresh         -> RejectBaseStale
+//   3. inflight_gates >= clamp(max_inflight_gates, 1, 64)
+//                                                -> RejectMaxInflight
+//   4. require_idle_node && eligible_idle_nodes == 0
+//                                                -> RejectNoIdleNode
+//   5. otherwise                                 -> Admit
+
+unit spawn.gate_pregate_scheduler v1
+
+type PregateVerdict = Admit | RejectInvalidBounds | RejectBaseStale | RejectMaxInflight | RejectNoIdleNode
+
+op clamp_max_inflight_gates(configured: i32) -> i32
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when configured <= 0 => out == 1
+  rule   when configured >= 64 => out == 64
+  rule   when configured > 0 && configured < 64 => out == configured
+  rule   when true => out >= 1 && out <= 64
+{
+  if configured <= 0 {
+    return 1;
+  }
+  if configured >= 64 {
+    return 64;
+  }
+  return configured;
+}
+
+op node_is_idle_eligible(gate_capable: bool, ready: bool, active_grants: i32) -> bool
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when gate_capable == false => out == false
+  rule   when ready == false => out == false
+  rule   when active_grants != 0 => out == false
+  rule   when gate_capable == true && ready == true && active_grants == 0 => out == true
+  rule   when out == true => gate_capable == true && ready == true && active_grants == 0
+{
+  return gate_capable && ready && active_grants == 0;
+}
+
+op base_freshness_ok(base_matches_main: bool, head_fresh: bool) -> bool
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when base_matches_main == false => out == false
+  rule   when head_fresh == false => out == false
+  rule   when base_matches_main == true && head_fresh == true => out == true
+  rule   when out == true => base_matches_main == true && head_fresh == true
+{
+  return base_matches_main && head_fresh;
+}
+
+op decide_pregate_admission(
+  inflight_gates: i32,
+  max_inflight_gates: i32,
+  require_idle_node: bool,
+  eligible_idle_nodes: i32,
+  base_matches_main: bool,
+  head_fresh: bool
+) -> PregateVerdict
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when inflight_gates < 0 || max_inflight_gates <= 0 || eligible_idle_nodes < 0 => out == RejectInvalidBounds
+  rule   when inflight_gates >= 0 && max_inflight_gates > 0 && eligible_idle_nodes >= 0 && (base_matches_main == false || head_fresh == false) => out == RejectBaseStale
+  rule   when inflight_gates >= 0 && max_inflight_gates > 0 && max_inflight_gates < 64 && eligible_idle_nodes >= 0 && base_matches_main == true && head_fresh == true && inflight_gates >= max_inflight_gates => out == RejectMaxInflight
+  rule   when inflight_gates >= 64 && max_inflight_gates >= 64 && eligible_idle_nodes >= 0 && base_matches_main == true && head_fresh == true => out == RejectMaxInflight
+  rule   when inflight_gates >= 0 && max_inflight_gates > 0 && eligible_idle_nodes == 0 && require_idle_node == true && base_matches_main == true && head_fresh == true && ((max_inflight_gates < 64 && inflight_gates < max_inflight_gates) || (max_inflight_gates >= 64 && inflight_gates < 64)) => out == RejectNoIdleNode
+  rule   when out == Admit => inflight_gates >= 0 && inflight_gates < 64 && max_inflight_gates > 0 && inflight_gates < max_inflight_gates && eligible_idle_nodes >= 0 && (require_idle_node == false || eligible_idle_nodes > 0) && base_matches_main == true && head_fresh == true
+{
+  if inflight_gates < 0 || max_inflight_gates <= 0 || eligible_idle_nodes < 0 {
+    return RejectInvalidBounds;
+  }
+  if !base_matches_main || !head_fresh {
+    return RejectBaseStale;
+  }
+  let cap: i32 = max_inflight_gates;
+  if cap > 64 {
+    cap = 64;
+  }
+  if inflight_gates >= cap {
+    return RejectMaxInflight;
+  }
+  if require_idle_node && eligible_idle_nodes == 0 {
+    return RejectNoIdleNode;
+  }
+  return Admit;
+}

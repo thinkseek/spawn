@@ -34,11 +34,14 @@ use crate::{main_merge, objectives, objectives::frontier::MapReader, sources};
 use sources::{StrErr as _, lock_unpoison};
 
 mod failure_digest;
+#[rustfmt::skip]
+mod gate_pregate_scheduler_verified;
 mod host;
 mod inputs;
 pub(crate) mod judging;
 mod landing;
 pub(crate) mod owner;
+mod pregate;
 mod reads;
 pub(crate) mod remote;
 mod retained;
@@ -50,6 +53,7 @@ pub(crate) use remote::{is_result_name, publish_context_pack};
 #[cfg(test)]
 pub(crate) const REMOTE_SPOOL_LOCK: &str = remote::SPOOL_LOCK;
 
+use gate_pregate_scheduler_verified::SpawnGatePregateSchedulerPregateVerdict as PregateVerdict;
 use landing::{
     LANDING_IDENTITY, LandError, Landing, Reading, TITLE_CHARS, cut, land, landing_candidate,
     landing_elsewhere, main_moved, materialize_candidate, merged_tree, read_main, short_commit,
@@ -917,25 +921,16 @@ pub(crate) fn halt_reason(mission: &Mission, scenarios: u32) -> Option<String> {
     floor_reason(mission, scenarios)
 }
 
+#[cfg(test)]
+use pregate::parse_gate_suite_env;
+use pregate::{active_gate_suite_from_env, floor_gone_for_suite, floor_reason_for_suite};
+
 fn floor_reason(mission: &Mission, scenarios: u32) -> Option<String> {
-    let Ok(ScenarioFloor::Set { count, .. }) = mission.scenario_floor_state() else {
-        return None;
-    };
-    (scenarios < count.get())
-        .then(|| format!("the scenarios fell from {} to {scenarios}", count.get()))
+    floor_reason_for_suite(mission, scenarios, active_gate_suite_from_env())
 }
 
 pub(crate) fn floor_gone(mission: &Mission, now: &[String]) -> Option<Vec<String>> {
-    let Ok(ScenarioFloor::Set {
-        names: Some(then), ..
-    }) = mission.scenario_floor_state()
-    else {
-        return None;
-    };
-    let mut gone: Vec<String> = then.iter().filter(|n| !now.contains(n)).cloned().collect();
-    gone.sort();
-    gone.dedup();
-    Some(gone)
+    floor_gone_for_suite(mission, now, active_gate_suite_from_env())
 }
 
 fn exp_backoff(base: Duration, max: Duration, count: u32) -> Duration {
@@ -3956,6 +3951,58 @@ impl Integrator {
         Ok(false)
     }
 
+    fn admit_pregate(
+        &self,
+        candidate: &Ready,
+        shares_server: bool,
+        running: usize,
+        remote_nodes: Option<&[pregate::PreGateNode]>,
+    ) -> bool {
+        let remote_required = remote_nodes.is_some();
+        let inflight = if remote_required {
+            self.running.borrow().len()
+        } else if shares_server {
+            running
+        } else {
+            0
+        };
+        let base_matches_main = match main_moved(&candidate.source, &candidate.main) {
+            Ok(Some(moved_to)) => {
+                println!(
+                    "integrate: mission {}: task {} waits: base {} is stale (main moved to {})",
+                    candidate.mission,
+                    candidate.task.id,
+                    short_commit(&candidate.main),
+                    short_commit(&moved_to)
+                );
+                false
+            }
+            Ok(None) | Err(_) => true,
+        };
+        let require_idle_node =
+            remote_required && inflight > 0 && remote_nodes.is_some_and(|n| !n.is_empty());
+        let admission = pregate::evaluate_admission(
+            inflight,
+            self.gates,
+            require_idle_node,
+            remote_nodes.unwrap_or(&[]),
+            base_matches_main,
+            true,
+        );
+        if admission == PregateVerdict::Admit {
+            return true;
+        }
+        if let Some(reason) = pregate::admission_wait_reason(admission, inflight, self.gates) {
+            self.wait_once(candidate.task.id, Wait::Gate, || {
+                format!(
+                    "integrate: mission {}: task {} waits for {reason}",
+                    candidate.mission, candidate.task.id
+                )
+            });
+        }
+        false
+    }
+
     fn start_ready(&self, store: &Arc<PostgresStore>, mut ready: Vec<Ready>, at_once: usize) {
         let since = |c: &Ready| {
             let ended = self
@@ -3979,6 +4026,20 @@ impl Integrator {
                 c.task.id,
             )
         });
+        let pregate_nodes: Option<Vec<pregate::PreGateNode>> = if matches!(
+            &self.judge.remote,
+            remote::Route::Nodes(p) if p.settings.fallback == remote::Fallback::RemoteRequired
+        ) {
+            Some(
+                store
+                    .nodes_v1()
+                    .ok()
+                    .map(|rows| rows.iter().map(pregate::node_from_v1).collect())
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
         for candidate in ready {
             if self
                 .running
@@ -3990,6 +4051,9 @@ impl Integrator {
             }
             let shares_server = self.shares_server_here(Path::new(&candidate.gated.gate));
             let running = self.shared_running();
+            if !self.admit_pregate(&candidate, shares_server, running, pregate_nodes.as_deref()) {
+                continue;
+            }
             let jobs = match self.check_gate_room(shares_server, running, at_once) {
                 Ok(jobs) => jobs,
                 Err((wait_kind, reason)) => {

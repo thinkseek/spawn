@@ -142,6 +142,27 @@ pub(crate) fn build(
     verdict_kind: &str,
     explicit_exit: Option<i32>,
 ) -> FailureDigest {
+    collect_digest(reason, log, verdict_kind, explicit_exit, Some(MAX_ITEMS))
+}
+
+/// Extract all structured failure items without `MAX_ITEMS` truncation, alongside
+/// any fallback tail lines when no structured items matched.
+pub(super) fn all_items(
+    reason: &str,
+    log: &str,
+    verdict_kind: &str,
+) -> (Vec<DigestItem>, Vec<String>) {
+    let digest = collect_digest(reason, log, verdict_kind, None, None);
+    (digest.items, digest.fallback_tail)
+}
+
+fn collect_digest(
+    reason: &str,
+    log: &str,
+    verdict_kind: &str,
+    explicit_exit: Option<i32>,
+    max_items: Option<usize>,
+) -> FailureDigest {
     let lines: Vec<String> = log.lines().map(strip_gate_prefix).collect();
     let scenario = detect_scenario(reason, &lines);
     let raw_exit = explicit_exit.or_else(|| detect_exit_code(reason, &lines));
@@ -150,14 +171,16 @@ pub(crate) fn build(
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    collect_merge_conflicts(&lines, &mut items, &mut seen);
-    collect_fmt_drift(&lines, &mut items, &mut seen);
-    collect_tsc_errors(&lines, &mut items, &mut seen);
-    collect_rust_and_clippy(&lines, &mut items, &mut seen);
-    collect_test_failures(log, &lines, &mut items, &mut seen);
-    collect_blackbox_failures(&lines, &mut items, &mut seen);
+    collect_merge_conflicts(&lines, &mut items, &mut seen, max_items);
+    collect_fmt_drift(&lines, &mut items, &mut seen, max_items);
+    collect_tsc_errors(&lines, &mut items, &mut seen, max_items);
+    collect_rust_and_clippy(&lines, &mut items, &mut seen, max_items);
+    collect_test_failures(log, &lines, &mut items, &mut seen, max_items);
+    collect_blackbox_failures(&lines, &mut items, &mut seen, max_items);
 
-    items.truncate(MAX_ITEMS);
+    if let Some(limit) = max_items {
+        items.truncate(limit);
+    }
 
     let fallback_tail = if items.is_empty() {
         raw_tail_lines(&lines)
@@ -182,8 +205,13 @@ fn strip_gate_prefix(line: &str) -> String {
     }
 }
 
-fn push_item(items: &mut Vec<DigestItem>, seen: &mut HashSet<String>, item: DigestItem) {
-    if items.len() >= MAX_ITEMS {
+fn push_item(
+    items: &mut Vec<DigestItem>,
+    seen: &mut HashSet<String>,
+    item: DigestItem,
+    max_items: Option<usize>,
+) {
+    if max_items.is_some_and(|limit| items.len() >= limit) {
         return;
     }
     let key = format!(
@@ -266,6 +294,7 @@ fn collect_merge_conflicts(
     lines: &[String],
     items: &mut Vec<DigestItem>,
     seen: &mut HashSet<String>,
+    max_items: Option<usize>,
 ) {
     for line in lines {
         if let Some(rest) = line.strip_prefix("CONFLICT (")
@@ -291,12 +320,18 @@ fn collect_merge_conflicts(
                     message: clean_text(line, 120),
                     hint,
                 },
+                max_items,
             );
         }
     }
 }
 
-fn collect_fmt_drift(lines: &[String], items: &mut Vec<DigestItem>, seen: &mut HashSet<String>) {
+fn collect_fmt_drift(
+    lines: &[String],
+    items: &mut Vec<DigestItem>,
+    seen: &mut HashSet<String>,
+    max_items: Option<usize>,
+) {
     let mut found_diff = false;
     for line in lines {
         if let Some(rest) = line.strip_prefix("Diff in ")
@@ -316,6 +351,7 @@ fn collect_fmt_drift(lines: &[String], items: &mut Vec<DigestItem>, seen: &mut H
                     message: "formatting drift".to_string(),
                     hint: format!("run `cargo fmt --all` (drift at {loc})"),
                 },
+                max_items,
             );
         }
     }
@@ -335,11 +371,17 @@ fn collect_fmt_drift(lines: &[String], items: &mut Vec<DigestItem>, seen: &mut H
                 message: "rustfmt check failed".to_string(),
                 hint: "run `cargo fmt --all` and commit formatting".to_string(),
             },
+            max_items,
         );
     }
 }
 
-fn collect_tsc_errors(lines: &[String], items: &mut Vec<DigestItem>, seen: &mut HashSet<String>) {
+fn collect_tsc_errors(
+    lines: &[String],
+    items: &mut Vec<DigestItem>,
+    seen: &mut HashSet<String>,
+    max_items: Option<usize>,
+) {
     for line in lines {
         if let Some((loc, code, msg)) = parse_tsc_line(line) {
             let hint = tsc_hint(&code, &loc, &msg);
@@ -354,6 +396,7 @@ fn collect_tsc_errors(lines: &[String], items: &mut Vec<DigestItem>, seen: &mut 
                     message: clean_text(&msg, 120),
                     hint,
                 },
+                max_items,
             );
         }
     }
@@ -418,6 +461,7 @@ fn collect_rust_and_clippy(
     lines: &[String],
     items: &mut Vec<DigestItem>,
     seen: &mut HashSet<String>,
+    max_items: Option<usize>,
 ) {
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -440,6 +484,7 @@ fn collect_rust_and_clippy(
                     message: clean_text(msg, 120),
                     hint,
                 },
+                max_items,
             );
             continue;
         }
@@ -469,6 +514,7 @@ fn collect_rust_and_clippy(
                         message: clean_text(msg, 120),
                         hint,
                     },
+                    max_items,
                 );
             }
         }
@@ -524,6 +570,7 @@ fn collect_test_failures(
     lines: &[String],
     items: &mut Vec<DigestItem>,
     seen: &mut HashSet<String>,
+    max_items: Option<usize>,
 ) {
     for failure in host::check_tests_failures(raw_log) {
         let loc = extract_panic_location(&failure.message);
@@ -542,6 +589,7 @@ fn collect_test_failures(
                 message: clean_text(&host::first_line(&failure.message), 120),
                 hint,
             },
+            max_items,
         );
     }
 
@@ -570,6 +618,7 @@ fn collect_test_failures(
                     message: clean_text(&host::first_line(msg), 120),
                     hint,
                 },
+                max_items,
             );
         } else if let Some(rest) = line.strip_prefix("test ")
             && let Some(test_name) = rest.strip_suffix(" ... FAILED")
@@ -587,6 +636,7 @@ fn collect_test_failures(
                         message: "test failed".to_string(),
                         hint: format!("fix failing test `{name}`"),
                     },
+                    max_items,
                 );
             }
         } else if let Some(rest) = line.strip_prefix("thread '")
@@ -609,6 +659,7 @@ fn collect_test_failures(
                     message: clean_text(after.trim(), 120),
                     hint,
                 },
+                max_items,
             );
         }
     }
@@ -638,6 +689,7 @@ fn collect_blackbox_failures(
     lines: &[String],
     items: &mut Vec<DigestItem>,
     seen: &mut HashSet<String>,
+    max_items: Option<usize>,
 ) {
     for line in lines {
         if let Some(msg) = line.strip_prefix("blackbox: ") {
@@ -654,6 +706,7 @@ fn collect_blackbox_failures(
                         message: clean.clone(),
                         hint: format!("fix failing blackbox check: {clean}"),
                     },
+                    max_items,
                 );
             }
         }

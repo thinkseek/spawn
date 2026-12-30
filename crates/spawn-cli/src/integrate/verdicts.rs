@@ -693,6 +693,214 @@ pub(super) fn incompatible_note(
     note
 }
 
+fn diff_paths(mirror_path: &str, from: &str, to: &str) -> Option<Vec<String>> {
+    let out = git_in(
+        mirror_path,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            &format!("{from}..{to}"),
+        ],
+    )
+    .ok()?;
+    Some(
+        out.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn normalize_failure_path(raw: &str) -> Option<String> {
+    let mut path = raw.trim();
+    if let Some((head, tail)) = path.rsplit_once(':')
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        path = head;
+    }
+    if let Some((head, tail)) = path.rsplit_once(':')
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        path = head;
+    }
+    let path = path.strip_prefix("./").unwrap_or(path);
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+fn path_in_set(file_loc: &str, set: &std::collections::HashSet<&str>) -> bool {
+    if set.contains(file_loc) {
+        return true;
+    }
+    if file_loc.starts_with("src/") || file_loc.starts_with("test/") {
+        let web_rel = format!("web/{file_loc}");
+        return set.contains(web_rel.as_str());
+    }
+    false
+}
+
+fn test_symbol_matches_path(symbol: &str, path: &str) -> bool {
+    if !std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    {
+        return false;
+    }
+    let segs: Vec<&str> = symbol.split("::").filter(|s| !s.is_empty()).collect();
+    if segs.len() < 2 {
+        return false;
+    }
+    let mod_segs = &segs[..segs.len() - 1];
+    let joined = mod_segs.join("/");
+    let candidates = [
+        format!("/{joined}.rs"),
+        format!("/{joined}/mod.rs"),
+        format!("/{joined}/tests.rs"),
+    ];
+    if candidates.iter().any(|suffix| path.ends_with(suffix)) {
+        return true;
+    }
+    if mod_segs.last() == Some(&"tests") && mod_segs.len() >= 2 {
+        let parent = mod_segs[..mod_segs.len() - 1].join("/");
+        return [
+            format!("/{parent}.rs"),
+            format!("/{parent}/mod.rs"),
+            format!("/{parent}/tests.rs"),
+        ]
+        .iter()
+        .any(|suffix| path.ends_with(suffix));
+    }
+    false
+}
+
+/// Returns a concise skip reason when every parsed failure in the merged-tree
+/// gate output is strictly localized to files/tests modified by the candidate
+/// diff (`head_base..head`) and untouched by `main` (`head_base..main`).
+/// Fails closed (`None`) on any ambiguity, unparsed tail, blackbox failure,
+/// merge conflict, empty candidate diff, or overlap with `main`'s touched files.
+pub(super) fn is_candidate_local_failure(
+    candidate_paths: &[String],
+    main_paths: &[String],
+    reason: &str,
+    log: &str,
+) -> Option<String> {
+    if candidate_paths.is_empty() {
+        return None;
+    }
+    let (items, fallback_tail) = failure_digest::all_items(reason, log, "rejected");
+    if items.is_empty() || !fallback_tail.is_empty() {
+        return None;
+    }
+    let cand_set: std::collections::HashSet<&str> =
+        candidate_paths.iter().map(String::as_str).collect();
+    let main_set: std::collections::HashSet<&str> = main_paths.iter().map(String::as_str).collect();
+
+    let mut located_tests: std::collections::HashMap<&str, Vec<String>> =
+        std::collections::HashMap::new();
+    for item in &items {
+        if item.kind == failure_digest::ItemKind::TestFailure
+            && let (Some(sym), Some(loc)) = (item.symbol.as_deref(), item.location.as_deref())
+        {
+            let norm = normalize_failure_path(loc)?;
+            located_tests.entry(sym).or_default().push(norm);
+        }
+    }
+
+    let mut matched_files: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for item in &items {
+        match item.kind {
+            failure_digest::ItemKind::MergeConflict | failure_digest::ItemKind::CheckFailure => {
+                return None;
+            }
+            failure_digest::ItemKind::FmtDrift
+            | failure_digest::ItemKind::ClippyLint
+            | failure_digest::ItemKind::RustError
+            | failure_digest::ItemKind::TypeScriptError => {
+                let norm = normalize_failure_path(item.location.as_deref()?)?;
+                if !path_in_set(&norm, &cand_set) || path_in_set(&norm, &main_set) {
+                    return None;
+                }
+                matched_files.insert(norm);
+            }
+            failure_digest::ItemKind::TestFailure => {
+                if let Some(loc) = item.location.as_deref() {
+                    let norm = normalize_failure_path(loc)?;
+                    if !path_in_set(&norm, &cand_set) || path_in_set(&norm, &main_set) {
+                        return None;
+                    }
+                    matched_files.insert(norm);
+                } else {
+                    let sym = item.symbol.as_deref()?;
+                    if let Some(locs) = located_tests.get(sym) {
+                        for norm in locs {
+                            if !path_in_set(norm, &cand_set) || path_in_set(norm, &main_set) {
+                                return None;
+                            }
+                            matched_files.insert(norm.clone());
+                        }
+                    } else {
+                        if main_paths.iter().any(|p| test_symbol_matches_path(sym, p)) {
+                            return None;
+                        }
+                        let mut matches = candidate_paths
+                            .iter()
+                            .filter(|p| test_symbol_matches_path(sym, p));
+                        let first = matches.next()?;
+                        if matches.next().is_some() {
+                            return None;
+                        }
+                        matched_files.insert(first.clone());
+                    }
+                }
+            }
+        }
+    }
+    if matched_files.is_empty() {
+        return None;
+    }
+    let files: Vec<&str> = matched_files.iter().map(String::as_str).take(4).collect();
+    let more = matched_files.len().saturating_sub(files.len());
+    let suffix = if more > 0 {
+        format!(" (+{more} more)")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "all {} failure(s) localized to candidate-only diff: {}{suffix}",
+        items.len(),
+        files.join(", ")
+    ))
+}
+
+fn candidate_local_skip_reason(
+    mirror_path: &str,
+    head_base: &str,
+    main: &str,
+    head: &str,
+    merged: &gate::Verdict,
+) -> Option<String> {
+    let candidate_paths = diff_paths(mirror_path, head_base, head)?;
+    let main_paths = diff_paths(mirror_path, head_base, main)?;
+    is_candidate_local_failure(
+        &candidate_paths,
+        &main_paths,
+        &merged.reason,
+        &merged.output,
+    )
+}
+
 pub(super) fn rejection(
     mirror_path: &str,
     main: &str,
@@ -707,6 +915,19 @@ pub(super) fn rejection(
         return Ok(Rejection::Record("rejected", fields));
     };
     let named = json!({"candidate": candidate, "head": head, "head_base": head_base});
+    if let Some(skip_reason) =
+        candidate_local_skip_reason(mirror_path, &head_base, main, head, merged)
+    {
+        extend_json(&mut fields, &named);
+        extend_json(
+            &mut fields,
+            &json!({
+                "head_verdict": "skipped_candidate_local",
+                "head_skip_reason": skip_reason,
+            }),
+        );
+        return Ok(Rejection::Record("rejected", fields));
+    }
     Ok(match run_gate(&head_base, head) {
         Ok(alone) if alone.accepted => {
             let commits = main_commits(mirror_path, &head_base, main)?;
@@ -950,6 +1171,282 @@ mod rejection_progress_tests {
         assert_eq!(
             p(GateStage::ContractHygiene {}, 3).compare(p(GateStage::Build {}, 2)),
             ProgressDelta::Regressed {}
+        );
+    }
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn candidate_local_failure_skip_paths() {
+        let local_test_log = "| test alpha::tests::adds_up ... FAILED\n\
+                              | thread 'alpha::tests::adds_up' panicked at crates/spawn-cli/src/alpha.rs:42:9:\n\
+                              | assertion failed\n";
+        let skip = is_candidate_local_failure(
+            &strs(&["crates/spawn-cli/src/alpha.rs"]),
+            &strs(&["docs/notes.md"]),
+            "regression: check-tests.sh fails on the candidate",
+            local_test_log,
+        );
+        assert!(
+            skip.as_deref()
+                .is_some_and(|s| s.contains("crates/spawn-cli/src/alpha.rs")),
+            "expected skip for candidate-local test failure, got {skip:?}"
+        );
+        assert!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &strs(&["crates/spawn-cli/src/beta.rs"]),
+                "regression: check-tests.sh fails on the candidate",
+                "| test alpha::tests::adds_up ... FAILED\n",
+            )
+            .is_some()
+        );
+        assert!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &strs(&["crates/spawn-cli/src/beta.rs"]),
+                "fmt failed",
+                "Diff in crates/spawn-cli/src/alpha.rs at line 10:\n",
+            )
+            .is_some()
+        );
+        assert!(
+            is_candidate_local_failure(
+                &strs(&["web/src/view.tsx"]),
+                &strs(&["docs/notes.md"]),
+                "check-web.sh failed",
+                "src/view.tsx(12,4): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn candidate_local_failure_non_skip_paths() {
+        let local_test_log = "| test alpha::tests::adds_up ... FAILED\n\
+                              | thread 'alpha::tests::adds_up' panicked at crates/spawn-cli/src/alpha.rs:42:9:\n\
+                              | assertion failed\n";
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &strs(&["docs/notes.md"]),
+                "regression: check-tests.sh fails on the candidate",
+                "| thread 'beta::tests::keeps_order' panicked at crates/spawn-cli/src/beta.rs:9:1:\n",
+            ),
+            None
+        );
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                "regression: check-tests.sh fails on the candidate",
+                local_test_log,
+            ),
+            None
+        );
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &[],
+                "blackbox failed",
+                "| blackbox: expected 200 got 500\n",
+            ),
+            None
+        );
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &[],
+                "conflict",
+                "CONFLICT (content): Merge conflict in crates/spawn-cli/src/alpha.rs\n",
+            ),
+            None
+        );
+        assert_eq!(
+            is_candidate_local_failure(&[], &[], "fmt failed", local_test_log),
+            None
+        );
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &[],
+                "unknown failure",
+                "something unexpected happened\n",
+            ),
+            None
+        );
+        let mut many_log = String::new();
+        for i in 0..8 {
+            let _ = writeln!(
+                many_log,
+                "| thread 'alpha::tests::t{i}' panicked at crates/spawn-cli/src/alpha.rs:{}:1:",
+                i + 1
+            );
+        }
+        many_log.push_str(
+            "| thread 'other::tests::boom' panicked at crates/spawn-cli/src/other.rs:5:1:\n",
+        );
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/spawn-cli/src/alpha.rs"]),
+                &[],
+                "regression: check-tests.sh fails on the candidate",
+                &many_log,
+            ),
+            None
+        );
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/a/src/shared.rs", "crates/b/src/shared.rs"]),
+                &[],
+                "regression: check-tests.sh fails on the candidate",
+                "| test shared::tests::case_1 ... FAILED\n",
+            ),
+            None
+        );
+        assert_eq!(
+            is_candidate_local_failure(
+                &strs(&["crates/a/src/shared.rs"]),
+                &strs(&["crates/b/src/shared.rs"]),
+                "regression: check-tests.sh fails on the candidate",
+                "| test shared::tests::case_1 ... FAILED\n",
+            ),
+            None
+        );
+    }
+
+    fn run_test_git(repo: &str, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-C", repo])
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_skip_test_repo(root: &std::path::Path) -> (String, String, String, String) {
+        let repo = root.to_str().unwrap();
+        run_test_git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(root.join("crates/x/src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("crates/x/src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(root.join("crates/x/src/b.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(root.join("docs/notes.md"), "base\n").unwrap();
+        run_test_git(repo, &["add", "-A"]);
+        run_test_git(repo, &["commit", "--no-gpg-sign", "-qm", "base"]);
+        let base_sha = run_test_git(repo, &["rev-parse", "HEAD"]);
+
+        run_test_git(repo, &["checkout", "-q", "-b", "cand"]);
+        std::fs::write(root.join("crates/x/src/a.rs"), "pub fn a() { panic!(); }\n").unwrap();
+        run_test_git(repo, &["add", "-A"]);
+        run_test_git(repo, &["commit", "--no-gpg-sign", "-qm", "cand"]);
+        let head_sha = run_test_git(repo, &["rev-parse", "HEAD"]);
+
+        run_test_git(repo, &["checkout", "-q", "main"]);
+        std::fs::write(root.join("docs/notes.md"), "moved\n").unwrap();
+        run_test_git(repo, &["add", "-A"]);
+        run_test_git(repo, &["commit", "--no-gpg-sign", "-qm", "main moved"]);
+        let main_sha = run_test_git(repo, &["rev-parse", "HEAD"]);
+
+        run_test_git(repo, &["checkout", "-q", "main"]);
+        std::fs::write(
+            root.join("crates/x/src/a.rs"),
+            "pub fn a() { /* main */ }\n",
+        )
+        .unwrap();
+        run_test_git(repo, &["add", "-A"]);
+        run_test_git(
+            repo,
+            &["commit", "--no-gpg-sign", "-qm", "main touches a.rs"],
+        );
+        let main_overlap_sha = run_test_git(repo, &["rev-parse", "HEAD"]);
+        (base_sha, head_sha, main_sha, main_overlap_sha)
+    }
+
+    #[test]
+    fn rejection_skips_second_gate_only_for_candidate_local_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let scratch = crate::test_scratch::TestScratch::new("verdicts-skip", "git");
+        let (base_sha, head_sha, main_sha, main_overlap_sha) = init_skip_test_repo(&scratch.0);
+        let git_dir_owned = scratch.0.join(".git");
+        let git_dir = git_dir_owned.to_str().unwrap();
+
+        let calls = AtomicUsize::new(0);
+        let run_gate = |_: &str, _: &str| -> Result<gate::Verdict, GateFailure> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(gate::Verdict {
+                accepted: true,
+                ..gate::Verdict::default()
+            })
+        };
+
+        let local_verdict = gate::Verdict {
+            reason: "regression: check-tests.sh fails on the candidate".to_string(),
+            output: "| thread 'a::tests::fails' panicked at crates/x/src/a.rs:1:14:\n".to_string(),
+            ..gate::Verdict::default()
+        };
+        let out = rejection(
+            git_dir,
+            &main_sha,
+            "c",
+            &head_sha,
+            &local_verdict,
+            &run_gate,
+        )
+        .expect("rejection local");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let Rejection::Record(said, rec) = out else {
+            panic!("Record expected");
+        };
+        assert_eq!(said, "rejected");
+        assert_eq!(rec["head_verdict"], json!("skipped_candidate_local"));
+        assert_eq!(rec["head_base"], json!(base_sha));
+        assert!(
+            rec["head_skip_reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("crates/x/src/a.rs"))
+        );
+
+        let outside_verdict = gate::Verdict {
+            reason: "regression: check-tests.sh fails on the candidate".to_string(),
+            output: "| thread 'b::tests::fails' panicked at crates/x/src/b.rs:1:1:\n".to_string(),
+            ..gate::Verdict::default()
+        };
+        let out = rejection(
+            git_dir,
+            &main_sha,
+            "c",
+            &head_sha,
+            &outside_verdict,
+            &run_gate,
+        )
+        .expect("rejection outside");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(out, Rejection::Record("incompatible", ref r) if r["head_verdict"] == "accepted")
+        );
+
+        let out = rejection(
+            git_dir,
+            &main_overlap_sha,
+            "c",
+            &head_sha,
+            &local_verdict,
+            &run_gate,
+        )
+        .expect("rejection overlap");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            matches!(out, Rejection::Record("incompatible", ref r) if r["head_verdict"] == "accepted")
         );
     }
 }

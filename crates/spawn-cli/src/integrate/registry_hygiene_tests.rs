@@ -210,6 +210,228 @@ fn gate_suite_env_selection_and_overrides_fail_closed() {
     }
 }
 
+#[test]
+fn suite_aware_floor_reason_and_floor_gone() {
+    use spawn_core::verified::GateSuite;
+
+    assert_eq!(parse_gate_suite_env(None), GateSuite::Full);
+    assert_eq!(parse_gate_suite_env(Some("")), GateSuite::Full);
+    assert_eq!(parse_gate_suite_env(Some("full")), GateSuite::Full);
+    assert_eq!(parse_gate_suite_env(Some("unknown")), GateSuite::Full);
+    assert_eq!(
+        parse_gate_suite_env(Some(" web_docs_fast ")),
+        GateSuite::WebDocsFastPath
+    );
+
+    let named: Mission = serde_json::from_value(serde_json::json!({
+        "id": 1,
+        "gate": "/g",
+        "accept": "gate",
+        "scenario_floor": 5,
+        "scenario_names": [
+            "check-web.sh",
+            "check-features.sh",
+            "check-code-health.sh",
+            "check-tests.sh",
+            "040.sh"
+        ]
+    }))
+    .unwrap();
+
+    let fast_now = strs(&["check-web.sh", "check-features.sh", "check-code-health.sh"]);
+    // GateSuite::Full keeps full scenario_floor and scenario_names enforced.
+    assert!(
+        floor_reason_for_suite(&named, 3, GateSuite::Full)
+            .is_some_and(|r| r.contains("from 5 to 3"))
+    );
+    assert_eq!(
+        floor_gone_for_suite(&named, &fast_now, GateSuite::Full),
+        Some(strs(&["040.sh", "check-tests.sh"]))
+    );
+
+    // GateSuite::WebDocsFastPath enforces the reduced web/docs scenario set.
+    assert_eq!(
+        floor_reason_for_suite(&named, 3, GateSuite::WebDocsFastPath),
+        None
+    );
+    assert_eq!(
+        floor_gone_for_suite(&named, &fast_now, GateSuite::WebDocsFastPath),
+        Some(Vec::new())
+    );
+    assert!(
+        floor_reason_for_suite(&named, 2, GateSuite::WebDocsFastPath)
+            .is_some_and(|r| r.contains("from 3 to 2") && r.contains("web_docs_fast"))
+    );
+    let missing_web = strs(&["check-features.sh", "check-code-health.sh"]);
+    assert_eq!(
+        floor_gone_for_suite(&named, &missing_web, GateSuite::WebDocsFastPath),
+        Some(strs(&["check-web.sh"]))
+    );
+
+    // When recorded names contain zero web/docs scenarios, fail closed to the full floor.
+    let non_web: Mission = serde_json::from_value(serde_json::json!({
+        "id": 2,
+        "gate": "/g",
+        "accept": "gate",
+        "scenario_floor": 2,
+        "scenario_names": ["040.sh", "check-tests.sh"]
+    }))
+    .unwrap();
+    assert!(floor_reason_for_suite(&non_web, 1, GateSuite::WebDocsFastPath).is_some());
+    assert_eq!(
+        floor_gone_for_suite(&non_web, &strs(&["040.sh"]), GateSuite::WebDocsFastPath),
+        Some(strs(&["check-tests.sh"]))
+    );
+
+    // Legacy count-only floors clamp to WEB_DOCS_FAST_SCENARIOS.len() on fast-path.
+    let legacy: Mission = serde_json::from_value(serde_json::json!({
+        "id": 3,
+        "gate": "/g",
+        "accept": "gate",
+        "scenario_floor": 7
+    }))
+    .unwrap();
+    assert_eq!(
+        floor_reason_for_suite(&legacy, 3, GateSuite::WebDocsFastPath),
+        None
+    );
+    assert!(floor_reason_for_suite(&legacy, 2, GateSuite::WebDocsFastPath).is_some());
+    assert!(floor_reason_for_suite(&legacy, 6, GateSuite::Full).is_some());
+}
+
+#[test]
+fn pregate_scheduler_kernel_bounds_and_node_mapping() {
+    use super::gate_pregate_scheduler_verified::{
+        spawn_gate_pregate_scheduler_base_freshness_ok,
+        spawn_gate_pregate_scheduler_clamp_max_inflight_gates,
+    };
+
+    assert_eq!(spawn_gate_pregate_scheduler_clamp_max_inflight_gates(-5), 1);
+    assert_eq!(spawn_gate_pregate_scheduler_clamp_max_inflight_gates(0), 1);
+    assert_eq!(spawn_gate_pregate_scheduler_clamp_max_inflight_gates(1), 1);
+    assert_eq!(spawn_gate_pregate_scheduler_clamp_max_inflight_gates(8), 8);
+    assert_eq!(
+        spawn_gate_pregate_scheduler_clamp_max_inflight_gates(64),
+        64
+    );
+    assert_eq!(
+        spawn_gate_pregate_scheduler_clamp_max_inflight_gates(999),
+        64
+    );
+
+    assert!(spawn_gate_pregate_scheduler_base_freshness_ok(true, true));
+    assert!(!spawn_gate_pregate_scheduler_base_freshness_ok(false, true));
+    assert!(!spawn_gate_pregate_scheduler_base_freshness_ok(true, false));
+    assert!(!spawn_gate_pregate_scheduler_base_freshness_ok(
+        false, false
+    ));
+
+    for code in 0..=4 {
+        let v = PregateVerdict::from_i32(code).expect("valid verdict code");
+        assert_eq!(v.as_i32(), code);
+    }
+    assert_eq!(PregateVerdict::from_i32(-1), None);
+    assert_eq!(PregateVerdict::from_i32(5), None);
+
+    let mut v1 = spawn_postgres::NodeV1 {
+        status: spawn_postgres::NodeStatus::Active,
+        spec: Some(serde_json::json!({"capacities_total": {"gate_sandbox": 4}})),
+        capacities: Some(serde_json::json!({"gate_sandbox": {"free": 4, "total": 4}})),
+        beat_state: Some("idle".to_string()),
+        ..Default::default()
+    };
+    let mapped = pregate::node_from_v1(&v1);
+    assert!(mapped.gate_capable && mapped.ready && mapped.active_grants == 0);
+    v1.capacities = Some(serde_json::json!({"gate_sandbox": {"free": 3, "total": 4}}));
+    assert_eq!(pregate::node_from_v1(&v1).active_grants, 1);
+    v1.drained = true;
+    assert!(!pregate::node_from_v1(&v1).ready);
+    v1.drained = false;
+    v1.capacities = None;
+    v1.beat_state = Some("active".to_string());
+    assert_eq!(pregate::node_from_v1(&v1).active_grants, 1);
+}
+
+#[test]
+fn pregate_scheduler_admission_decisions() {
+    use super::gate_pregate_scheduler_verified::spawn_gate_pregate_scheduler_decide_pregate_admission;
+
+    let nodes = [
+        pregate::PreGateNode {
+            gate_capable: true,
+            ready: true,
+            active_grants: 0,
+        },
+        pregate::PreGateNode {
+            gate_capable: true,
+            ready: true,
+            active_grants: 1,
+        },
+        pregate::PreGateNode {
+            gate_capable: false,
+            ready: true,
+            active_grants: 0,
+        },
+        pregate::PreGateNode {
+            gate_capable: true,
+            ready: false,
+            active_grants: 0,
+        },
+        pregate::PreGateNode {
+            gate_capable: true,
+            ready: true,
+            active_grants: -1,
+        },
+    ];
+    assert_eq!(pregate::count_eligible_idle_nodes(&nodes), 1);
+
+    assert_eq!(
+        pregate::evaluate_admission(0, 4, true, &nodes, true, true),
+        PregateVerdict::Admit
+    );
+    assert_eq!(
+        pregate::evaluate_admission(0, 4, true, &nodes, false, true),
+        PregateVerdict::RejectBaseStale
+    );
+    assert_eq!(
+        pregate::evaluate_admission(0, 4, true, &nodes, true, false),
+        PregateVerdict::RejectBaseStale
+    );
+    assert_eq!(
+        pregate::evaluate_admission(4, 4, true, &nodes, true, true),
+        PregateVerdict::RejectMaxInflight
+    );
+    // Clamping >64 enforces MAX_GATES ceiling.
+    assert_eq!(
+        pregate::evaluate_admission(64, 128, false, &[], true, true),
+        PregateVerdict::RejectMaxInflight
+    );
+    assert_eq!(
+        pregate::evaluate_admission(63, 128, false, &[], true, true),
+        PregateVerdict::Admit
+    );
+    assert_eq!(
+        pregate::evaluate_admission(1, 4, true, &nodes[1..], true, true),
+        PregateVerdict::RejectNoIdleNode
+    );
+    assert_eq!(
+        pregate::evaluate_admission(1, 4, false, &nodes[1..], true, true),
+        PregateVerdict::Admit
+    );
+    assert_eq!(
+        spawn_gate_pregate_scheduler_decide_pregate_admission(-1, 4, false, 0, true, true),
+        PregateVerdict::RejectInvalidBounds
+    );
+    assert_eq!(
+        spawn_gate_pregate_scheduler_decide_pregate_admission(0, 0, false, 0, true, true),
+        PregateVerdict::RejectInvalidBounds
+    );
+    assert_eq!(
+        spawn_gate_pregate_scheduler_decide_pregate_admission(0, 4, false, -1, true, true),
+        PregateVerdict::RejectInvalidBounds
+    );
+}
+
 fn prod_src(path: &str, content: &str) -> spawn_core::coord::ProductionSource {
     spawn_core::coord::ProductionSource {
         path: RepoPath::new(path).unwrap(),
