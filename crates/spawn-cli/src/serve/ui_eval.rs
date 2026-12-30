@@ -263,13 +263,15 @@ pub(super) fn token_ingest(path: &str, request: &Request) -> bool {
         && has_valid_ingest_token(request)
 }
 
-pub(super) fn has_token_or_graft(request: &Request, token_file_env: &str) -> bool {
+/// Write-only ingest token: the shared Graft monitor token (`..._TOKEN_FILE` /
+/// inline) or the UI-eval-specific file/inline token; same shape as monitor.
+pub(super) fn has_valid_ingest_token(request: &Request) -> bool {
     if super::graft_monitor::has_valid_ingest_token(request) {
         return true;
     }
-    let expected = env_nonempty(token_file_env)
+    let expected = env_nonempty(TOKEN_FILE_ENV)
         .filter(|raw| Path::new(raw.trim()).is_absolute())
-        .and_then(|raw| read_token_file(token_file_env, Path::new(raw.trim())).ok());
+        .and_then(|raw| read_token_file(TOKEN_FILE_ENV, Path::new(raw.trim())).ok());
     let given = header(request, "Authorization")
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
@@ -277,24 +279,23 @@ pub(super) fn has_token_or_graft(request: &Request, token_file_env: &str) -> boo
     matches!((expected, given), (Some(e), Some(g)) if constant_time_eq(g.as_bytes(), e.as_bytes()))
 }
 
-pub(super) fn read_bounded_body(
-    request: &mut Request,
-    max_bytes: usize,
-    label: &str,
-) -> Result<Vec<u8>, (u16, String)> {
+pub(super) fn ingest_request(request: &mut Request) -> Result<(u16, Value), (u16, String)> {
     if super::request_connection_upgrade(request) {
-        return Err((400, format!("{BAD_REQUEST}upgrade cannot carry body")));
+        return Err((
+            400,
+            format!("{BAD_REQUEST}an upgrade request cannot carry an input body"),
+        ));
     }
     let too_big = || {
         (
             413,
-            format!("{BAD_REQUEST}{label} exceeds {max_bytes} bytes"),
+            format!("{BAD_REQUEST}ui-eval report exceeds {MAX_FILE_BYTES} bytes"),
         )
     };
     let limit = match request.body_length() {
-        Some(len) if len > max_bytes => return Err(too_big()),
+        Some(len) if len > MAX_FILE_BYTES => return Err(too_big()),
         Some(len) => u64::try_from(len).unwrap_or(u64::MAX),
-        None => u64::try_from(max_bytes).unwrap_or(u64::MAX) + 1,
+        None => u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX) + 1,
     };
     let mut body = Vec::new();
     request
@@ -302,20 +303,9 @@ pub(super) fn read_bounded_body(
         .take(limit)
         .read_to_end(&mut body)
         .map_err(|e| (400, format!("{BAD_REQUEST}read body: {e}")))?;
-    if body.len() > max_bytes {
+    if body.len() > MAX_FILE_BYTES {
         return Err(too_big());
     }
-    Ok(body)
-}
-
-/// Write-only ingest token: the shared Graft monitor token (`..._TOKEN_FILE` /
-/// inline) or the UI-eval-specific file/inline token; same shape as monitor.
-pub(super) fn has_valid_ingest_token(request: &Request) -> bool {
-    has_token_or_graft(request, TOKEN_FILE_ENV)
-}
-
-pub(super) fn ingest_request(request: &mut Request) -> Result<(u16, Value), (u16, String)> {
-    let body = read_bounded_body(request, MAX_FILE_BYTES, "ui-eval report")?;
     let snap = ingest_bytes(&body, &report_path())
         .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;
     Ok((

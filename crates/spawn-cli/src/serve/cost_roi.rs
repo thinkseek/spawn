@@ -2,6 +2,7 @@
 //! Closed ADT validated on ingest/read; atomic `0600` persistence (<= 256 KiB), redacted.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
@@ -10,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tiny_http::{Method, Request};
 
-use super::ui_eval::{has_token_or_graft, read_bounded_body, read_bounded_file, redact_value};
-use super::{BAD_REQUEST, json_response};
-use crate::config::env_value;
+use super::auth_token::constant_time_eq;
+use super::ui_eval::{read_bounded_file, redact_value};
+use super::{BAD_REQUEST, header, json_response};
+use crate::config::{env_value, read_token_file};
 
 const REPORT_PATH_ENV: &str = "SPAWN_COST_ROI_REPORT_PATH";
 const TOKEN_FILE_ENV: &str = "SPAWN_COST_ROI_TOKEN_FILE";
@@ -253,18 +255,54 @@ pub(super) fn snapshot_json() -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn has_valid_ingest_token(request: &Request) -> bool {
+    if super::graft_monitor::has_valid_ingest_token(request) {
+        return true;
+    }
+    let expected = env_nonempty(TOKEN_FILE_ENV)
+        .filter(|raw| Path::new(raw.trim()).is_absolute())
+        .and_then(|raw| read_token_file(TOKEN_FILE_ENV, Path::new(raw.trim())).ok());
+    let given = header(request, "Authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    matches!((expected, given), (Some(e), Some(g)) if constant_time_eq(g.as_bytes(), e.as_bytes()))
+}
+
 pub(super) fn pre_session_handler(
     path: &str,
     request: &Request,
 ) -> Option<fn(Request) -> Result<(), String>> {
     (path == "/api/cost/roi"
         && request.method() == &Method::Post
-        && has_token_or_graft(request, TOKEN_FILE_ENV))
+        && has_valid_ingest_token(request))
     .then_some(respond_ingest)
 }
 
 pub(super) fn ingest_request(request: &mut Request) -> Result<(u16, Value), (u16, String)> {
-    let body = read_bounded_body(request, MAX_FILE_BYTES, "cost-roi report")?;
+    if super::request_connection_upgrade(request) {
+        return Err((400, format!("{BAD_REQUEST}upgrade cannot carry body")));
+    }
+    let too_big = || {
+        (
+            413,
+            format!("{BAD_REQUEST}cost-roi report exceeds {MAX_FILE_BYTES} bytes"),
+        )
+    };
+    let limit = match request.body_length() {
+        Some(len) if len > MAX_FILE_BYTES => return Err(too_big()),
+        Some(len) => u64::try_from(len).unwrap_or(u64::MAX),
+        None => u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX) + 1,
+    };
+    let mut body = Vec::new();
+    request
+        .as_reader()
+        .take(limit)
+        .read_to_end(&mut body)
+        .map_err(|e| (400, format!("{BAD_REQUEST}read body: {e}")))?;
+    if body.len() > MAX_FILE_BYTES {
+        return Err(too_big());
+    }
     let snap = ingest_bytes(&body, &report_path())
         .map_err(|e| (if e.starts_with(BAD_REQUEST) { 400 } else { 500 }, e))?;
     Ok((
