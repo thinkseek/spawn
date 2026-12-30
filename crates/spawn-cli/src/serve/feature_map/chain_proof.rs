@@ -146,6 +146,7 @@ pub(super) struct SingleTruthContext {
     pub(super) verified_tasks: Vec<VerifiedTaskProof>,
     pub(super) rejected_tasks: Vec<RejectedTaskProof>,
     pub(super) unverified_landed_tasks: Vec<UnverifiedLandedTask>,
+    pub(super) blocking_task_id: Option<i64>,
     pub(super) verified_chain_head: Option<String>,
     pub(super) verified_chain_anchor: Option<String>,
     pub(super) verified_chain_commits: BTreeSet<String>,
@@ -169,6 +170,7 @@ impl Default for SingleTruthContext {
             verified_tasks: Vec::new(),
             rejected_tasks: Vec::new(),
             unverified_landed_tasks: Vec::new(),
+            blocking_task_id: None,
             verified_chain_head: None,
             verified_chain_anchor: None,
             verified_chain_commits: BTreeSet::new(),
@@ -795,6 +797,11 @@ fn run_contracted_verification(
             break;
         }
     }
+    ctx.blocking_task_id = partition
+        .post_gap_contracted
+        .first()
+        .map(|&(_, gap_id)| gap_id)
+        .filter(|&id| id > 0);
     for &(task, gap_id) in &partition.post_gap_contracted {
         if let Some(task_id) = task.get("id").and_then(Value::as_i64) {
             push_rejected_task(
@@ -959,6 +966,53 @@ fn carries_forward(ctx: &SingleTruthContext, b: &VerifiedBaseline, target: Optio
         && ctx.verified_chain_anchor.as_deref() == Some(b.statement.commit.as_str())
         && target.is_some()
         && ctx.verified_chain_head.as_deref() == target
+}
+
+/// Structured signed-baseline re-anchor diagnostics surfaced in
+/// `release_evidence.reanchor` and `evaluation.proof_chain`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct ReanchorDiagnostics {
+    pub(super) blocking_task_id: Option<i64>,
+    pub(super) baseline_signed: bool,
+    pub(super) remediation_hint: Option<String>,
+}
+
+pub(super) fn reanchor_diagnostics(
+    ctx: &SingleTruthContext,
+    target_commit: Option<&str>,
+) -> ReanchorDiagnostics {
+    fn non_empty(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let target = non_empty(target_commit)
+        .or_else(|| non_empty(ctx.content_addressed_target.as_deref()))
+        .or_else(|| non_empty(ctx.mission_baseline.as_deref()));
+    let signed_baseline_covers = ctx.baseline.as_ref().is_some_and(|b| {
+        target.is_none_or(|t| b.statement.commit.as_str() == t) || carries_forward(ctx, b, target)
+    });
+    let ca_covers = target.is_some()
+        && ctx.content_addressed_target.as_deref() == target
+        && ctx.blocking_task_id.is_none()
+        && ctx.rejected_tasks.is_empty()
+        && ctx
+            .content_addressed_proofs
+            .values()
+            .any(|p| p.result.passed);
+    let baseline_signed = signed_baseline_covers || ca_covers;
+    let blocking_task_id = (!baseline_signed)
+        .then(|| {
+            ctx.blocking_task_id
+                .or_else(|| ctx.unverified_landed_tasks.iter().map(|t| t.task_id).min())
+        })
+        .flatten();
+    let remediation_hint = (!baseline_signed)
+        .then(|| target.map(|sha| format!("spawn features verify --commit {sha}")))
+        .flatten();
+    ReanchorDiagnostics {
+        blocking_task_id,
+        baseline_signed,
+        remediation_hint,
+    }
 }
 
 fn baseline_result(spec: &Spec, ctx: &SingleTruthContext) -> Option<Result<OwnProof, String>> {

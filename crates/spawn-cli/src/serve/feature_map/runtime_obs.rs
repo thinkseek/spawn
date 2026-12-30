@@ -13,6 +13,7 @@ use crate::serve::trimmed;
 
 use super::answer::main_red_failures;
 use super::baseline_ttl_fence_verified::{
+    SpawnBaselineTtlFenceBaselineTtlState as KernelTtlState,
     SpawnBaselineTtlFenceBaselineTtlVerdict as KernelTtlVerdict,
     spawn_baseline_ttl_fence_apply_rollback_grace as kernel_apply_rollback_grace,
     spawn_baseline_ttl_fence_check_rollback_grace as kernel_check_rollback_grace,
@@ -22,6 +23,7 @@ use super::baseline_ttl_fence_verified::{
     spawn_baseline_ttl_fence_decide_baseline_ttl as kernel_decide_baseline_ttl,
     spawn_baseline_ttl_fence_max_future_clock_skew_ms,
     spawn_baseline_ttl_fence_saturating_add_ms as kernel_saturating_add_ms,
+    spawn_baseline_ttl_fence_verdict_is_live_eligible as kernel_verdict_is_live_eligible,
 };
 use super::chain_proof::{
     EvidenceGap, FeatureTruth, LiveAnchor, OwnProof, SingleTruthContext, SingleTruthSummary,
@@ -29,8 +31,7 @@ use super::chain_proof::{
 };
 use super::model::Spec;
 
-pub(crate) const MAX_FUTURE_CLOCK_SKEW_MS: i64 =
-    spawn_baseline_ttl_fence_max_future_clock_skew_ms();
+pub(crate) const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 300_000;
 
 fn opt_trimmed<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
     item.get(key).and_then(trimmed)
@@ -52,7 +53,7 @@ impl Default for BaselineTtlPolicy {
             rollback_grace: crate::config::DEFAULT_FEATURE_ROLLBACK_GRACE_SECS
                 .saturating_mul(1_000)
                 .cast_signed(),
-            max_future_skew: MAX_FUTURE_CLOCK_SKEW_MS,
+            max_future_skew: spawn_baseline_ttl_fence_max_future_clock_skew_ms(),
         }
     }
 }
@@ -62,7 +63,7 @@ impl BaselineTtlPolicy {
         Self {
             ttl: crate::config::feature_baseline_ttl_ms(),
             rollback_grace: crate::config::feature_rollback_grace_ms(),
-            max_future_skew: MAX_FUTURE_CLOCK_SKEW_MS,
+            max_future_skew: spawn_baseline_ttl_fence_max_future_clock_skew_ms(),
         }
     }
 }
@@ -77,11 +78,17 @@ pub(super) enum BaselineTtlState {
 
 impl BaselineTtlState {
     pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Fresh => "fresh",
-            Self::RollbackGrace { .. } => "rollback_grace",
-            Self::Expired => "expired",
-            Self::MissingTimestamp => "missing_timestamp",
+        let raw = match self {
+            Self::Fresh => KernelTtlState::Fresh,
+            Self::RollbackGrace { .. } => KernelTtlState::RollbackGrace,
+            Self::Expired => KernelTtlState::Expired,
+            Self::MissingTimestamp => KernelTtlState::MissingTimestamp,
+        };
+        match KernelTtlState::from_i32(raw.as_i32()).unwrap_or(KernelTtlState::MissingTimestamp) {
+            KernelTtlState::Fresh => "fresh",
+            KernelTtlState::RollbackGrace => "rollback_grace",
+            KernelTtlState::Expired => "expired",
+            KernelTtlState::MissingTimestamp => "missing_timestamp",
         }
     }
 
@@ -160,9 +167,25 @@ pub(super) fn evaluate_baseline_ttl(
             rollback_anchor_eligible,
         );
     let verdict = kernel_apply_rollback_grace(base_verdict, grace_active);
+    let verdict =
+        KernelTtlVerdict::from_i32(verdict.as_i32()).unwrap_or(KernelTtlVerdict::MissingTimestamp);
     let expires_at_ms = kernel_compute_expires_at_ms(issued_at_ms, policy.ttl);
-    match verdict {
-        KernelTtlVerdict::MissingTimestamp => BaselineTtlOutcome::Stale(StaleBaseline {
+    let live_eligible = kernel_verdict_is_live_eligible(verdict);
+    match (live_eligible, verdict) {
+        (true, KernelTtlVerdict::Fresh) => BaselineTtlOutcome::Valid {
+            ttl_state: BaselineTtlState::Fresh,
+            expires_at_ms,
+        },
+        (true, KernelTtlVerdict::RollbackGrace) => BaselineTtlOutcome::Valid {
+            ttl_state: BaselineTtlState::RollbackGrace {
+                grace_until_ms: kernel_compute_rollback_grace_until_ms(
+                    deploy_at_ms,
+                    policy.rollback_grace,
+                ),
+            },
+            expires_at_ms,
+        },
+        (_, KernelTtlVerdict::MissingTimestamp) => BaselineTtlOutcome::Stale(StaleBaseline {
             commit: commit.to_string(),
             issued_at_ms: None,
             expires_at_ms: None,
@@ -172,26 +195,13 @@ pub(super) fn evaluate_baseline_ttl(
                 "signed baseline at {short} has no verifier-authored issued_at_ms timestamp"
             ),
         }),
-        KernelTtlVerdict::RejectFutureSkew => BaselineTtlOutcome::Rejected(format!(
+        (_, KernelTtlVerdict::RejectFutureSkew) => BaselineTtlOutcome::Rejected(format!(
             "signed baseline at {short} has a future-dated issued_at_ms timestamp"
         )),
-        KernelTtlVerdict::RejectNonPositiveTimestamp => BaselineTtlOutcome::Rejected(format!(
+        (_, KernelTtlVerdict::RejectNonPositiveTimestamp) => BaselineTtlOutcome::Rejected(format!(
             "signed baseline at {short} has a non-positive timestamp"
         )),
-        KernelTtlVerdict::Fresh => BaselineTtlOutcome::Valid {
-            ttl_state: BaselineTtlState::Fresh,
-            expires_at_ms,
-        },
-        KernelTtlVerdict::RollbackGrace => BaselineTtlOutcome::Valid {
-            ttl_state: BaselineTtlState::RollbackGrace {
-                grace_until_ms: kernel_compute_rollback_grace_until_ms(
-                    deploy_at_ms,
-                    policy.rollback_grace,
-                ),
-            },
-            expires_at_ms,
-        },
-        KernelTtlVerdict::Expired => BaselineTtlOutcome::Stale(StaleBaseline {
+        (_, KernelTtlVerdict::Expired) | (false, _) => BaselineTtlOutcome::Stale(StaleBaseline {
             commit: commit.to_string(),
             issued_at_ms: Some(issued_at_ms),
             expires_at_ms: Some(expires_at_ms),
@@ -1247,6 +1257,12 @@ pub(super) fn mission_release_evidence(
         .mission_baseline
         .as_deref()
         .or_else(|| opt_trimmed(mission, "baseline"));
+    let target_commit = anchor
+        .as_ref()
+        .map(|a| a.head.as_str())
+        .or(ctx.content_addressed_target.as_deref())
+        .or(mission_baseline);
+    let reanchor = super::chain_proof::reanchor_diagnostics(ctx, target_commit);
     let rt = &summary.runtime;
     let observed = rt.healthy + rt.red;
     let runtime = match blocker {
@@ -1288,6 +1304,7 @@ pub(super) fn mission_release_evidence(
     json!({
         "deploy": deploy_json(anchor.as_ref()),
         "baseline": baseline_evidence_json(ctx, mission_baseline, true),
+        "reanchor": reanchor,
         "verification": {
             "state": if summary.unproven > 0 || summary.unverified_live_drift > 0 {
                 "unproven"
@@ -1435,6 +1452,10 @@ mod tests {
         };
 
         assert_eq!(MAX_FUTURE_CLOCK_SKEW_MS, 300_000);
+        assert_eq!(
+            MAX_FUTURE_CLOCK_SKEW_MS,
+            spawn_baseline_ttl_fence_max_future_clock_skew_ms()
+        );
         for (input, want) in [
             (-10, 0),
             (0, 0),

@@ -36,6 +36,9 @@ pub(crate) struct ProofChainInputs {
     pub(crate) feature_truth_counts: Option<FeatureTruthCounts>,
     pub(crate) feature_missions: Option<u64>,
     pub(crate) baseline_ttl_state: Option<String>,
+    pub(crate) blocking_task_id: Option<i64>,
+    pub(crate) baseline_signed: Option<bool>,
+    pub(crate) remediation_hint: Option<String>,
 }
 
 /// Counts of the five `chain_proof` single-truth verdict kinds.
@@ -109,6 +112,9 @@ fn proof_chain_from_snapshot(snapshot: &Value) -> ProofChainInputs {
         feature_truth_counts: truth,
         feature_missions: count("feature_missions"),
         baseline_ttl_state: snapshot["baseline_ttl_state"].as_str().map(str::to_string),
+        blocking_task_id: snapshot["blocking_task_id"].as_i64(),
+        baseline_signed: snapshot["baseline_signed"].as_bool(),
+        remediation_hint: snapshot["remediation_hint"].as_str().map(str::to_string),
     }
 }
 
@@ -920,6 +926,9 @@ pub(crate) fn build_proof_chain(
         "gate_verdicts_total": gate_total,
         "main_red_gate_events": main_red,
         "baseline_ttl_state": telemetry.proof_chain.baseline_ttl_state,
+        "blocking_task_id": telemetry.proof_chain.blocking_task_id,
+        "baseline_signed": telemetry.proof_chain.baseline_signed,
+        "remediation_hint": telemetry.proof_chain.remediation_hint,
     })
 }
 

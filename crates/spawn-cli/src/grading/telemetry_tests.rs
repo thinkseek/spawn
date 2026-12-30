@@ -403,6 +403,9 @@ fn proof_chain_snapshot_uses_counts_and_episode_fallback() {
         }),
         feature_missions: Some(1),
         baseline_ttl_state: Some("fresh".into()),
+        blocking_task_id: None,
+        baseline_signed: Some(true),
+        remediation_hint: None,
     };
     let pc = build_proof_chain(&catalog, &[], now, &t);
     assert_eq!(pc["cairn_kernels_verified"], json!(11));
@@ -414,6 +417,9 @@ fn proof_chain_snapshot_uses_counts_and_episode_fallback() {
     );
     assert_eq!(pc["main_green_ratio_bps"], json!(8000));
     assert_eq!(pc["baseline_ttl_state"], json!("fresh"));
+    assert_eq!(pc["blocking_task_id"], json!(null));
+    assert_eq!(pc["baseline_signed"], json!(true));
+    assert_eq!(pc["remediation_hint"], json!(null));
 
     let base = 39 * DAY_MS;
     let mut e = ep(1, "p-l2", "l2", base, base + 60_000, 0, "landed");
@@ -428,6 +434,65 @@ fn proof_chain_snapshot_uses_counts_and_episode_fallback() {
     assert_eq!(fallback["main_green_ratio_bps"], json!(5000));
     assert_eq!(fallback["baseline_ttl_state"], json!(null));
     assert_eq!(fallback["cairn_kernels_total"], json!(null));
+    assert_eq!(fallback["blocking_task_id"], json!(null));
+    assert_eq!(fallback["baseline_signed"], json!(null));
+    assert_eq!(fallback["remediation_hint"], json!(null));
+}
+
+#[test]
+fn proof_chain_exposes_reanchor_diagnostics_for_legacy_gap_and_healthy() {
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let sha = "ed93f743e5630000000000000000000000000000";
+    let expected_cmd = format!("spawn features verify --commit {sha}");
+
+    let gap_snapshot = json!({
+        "cairn_kernels_verified": 17,
+        "cairn_kernels_total": 17,
+        "cairn_verified_ok": true,
+        "feature_truth_counts": {
+            "undefined": 0, "unproven": 53, "verified": 0, "live": 0, "unverified_live_drift": 0
+        },
+        "feature_missions": 1,
+        "baseline_ttl_state": "missing_timestamp",
+        "blocking_task_id": 29,
+        "baseline_signed": false,
+        "remediation_hint": expected_cmd,
+    });
+    let mut gap_tel = telemetry(since);
+    gap_tel.proof_chain = proof_chain_from_snapshot(&gap_snapshot);
+    let gap_pc = build_proof_chain(&catalog, &[], now, &gap_tel);
+    assert_eq!(gap_pc["blocking_task_id"], json!(29));
+    assert_eq!(gap_pc["baseline_signed"], json!(false));
+    assert_eq!(
+        gap_pc["remediation_hint"],
+        json!(format!("spawn features verify --commit {sha}"))
+    );
+    assert_eq!(gap_pc["cairn_verified_ok"], json!(true));
+    assert_eq!(gap_pc["feature_truth_counts"]["unproven"], json!(53));
+
+    let healthy_snapshot = json!({
+        "cairn_kernels_verified": 17,
+        "cairn_kernels_total": 17,
+        "cairn_verified_ok": true,
+        "feature_truth_counts": {
+            "undefined": 0, "unproven": 0, "verified": 0, "live": 53, "unverified_live_drift": 0
+        },
+        "feature_missions": 1,
+        "baseline_ttl_state": "fresh",
+        "blocking_task_id": null,
+        "baseline_signed": true,
+        "remediation_hint": null,
+    });
+    let mut healthy_tel = telemetry(since);
+    healthy_tel.proof_chain = proof_chain_from_snapshot(&healthy_snapshot);
+    let healthy_pc = build_proof_chain(&catalog, &[], now, &healthy_tel);
+    assert_eq!(healthy_pc["blocking_task_id"], json!(null));
+    assert_eq!(healthy_pc["baseline_signed"], json!(true));
+    assert_eq!(healthy_pc["remediation_hint"], json!(null));
+    assert_eq!(healthy_pc["baseline_ttl_state"], json!("fresh"));
+    assert_eq!(healthy_pc["feature_truth_counts"]["live"], json!(53));
 }
 
 #[test]

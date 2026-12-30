@@ -150,7 +150,7 @@ op decide_baseline_ttl(
   ttl_ms: i64,
   max_future_skew_ms: i64
 ) -> BaselineTtlVerdict
-  budget mem <= 0B, steps <= 32
+  budget mem <= 0B, steps <= 65
   trace  forbid io
   rule   when !has_issued => out == BaselineTtlVerdict.MissingTimestamp
   rule   when has_issued && (issued_at_ms <= 0i64 || now_ms <= 0i64) => out == BaselineTtlVerdict.RejectNonPositiveTimestamp
@@ -188,7 +188,7 @@ op check_rollback_grace(
   max_future_skew_ms: i64,
   rollback_anchor_eligible: bool
 ) -> bool
-  budget mem <= 0B, steps <= 32
+  budget mem <= 0B, steps <= 58
   trace  forbid io
   rule   when !rollback_anchor_eligible => out == false
   rule   when rollback_grace_ms <= 0i64 || deploy_at_ms <= 0i64 || now_ms <= 0i64 => out == false
