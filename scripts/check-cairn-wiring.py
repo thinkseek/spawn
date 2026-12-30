@@ -341,21 +341,68 @@ def run_optional_cairnc_lint(ca_files: list[Path], errors: list[str]) -> str:
     return f"{checked}/{len(ca_files)}"
 
 
+PUB_SPAWN_FN_RE = re.compile(r"\bpub\s+(?:const\s+)?fn\s+(spawn_[A-Za-z0-9_]+)\s*\(")
+
+
+def discover_kernel(
+    stem: str,
+    cairn_dir: Path,
+    prod_rs_files: list[Path],
+    rs_hashes: dict[Path, str],
+    errors: list[str],
+) -> KernelSpec | None:
+    proof_path = cairn_dir / f"{stem}.proof.json"
+    if not proof_path.is_file():
+        errors.append(f"missing required Cairn artifact: {proof_path.relative_to(ROOT)}")
+        return None
+    try:
+        proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        errors.append(f"{stem}: invalid JSON in {proof_path.name}: {exc}")
+        return None
+    want_rust = proof.get("rust_sha256")
+    if not isinstance(want_rust, str) or re.fullmatch(r"[0-9a-f]{64}", want_rust) is None:
+        errors.append(f"{stem}: {proof_path.name} missing 64-hex rust_sha256 for auto-discovery")
+        return None
+    matches = [rel for rel in prod_rs_files if rs_hashes.get(rel) == want_rust]
+    if not matches:
+        errors.append(
+            f"{stem}: no crates/**/*.rs file matches {proof_path.name} rust_sha256 {want_rust[:12]}"
+        )
+        return None
+    rust_rel = sorted(matches)[0]
+    raw = (ROOT / rust_rel).read_text(encoding="utf-8", errors="ignore")
+    fns = tuple(dict.fromkeys(PUB_SPAWN_FN_RE.findall(strip_rust_comments_and_strings(raw))))
+    if not fns:
+        errors.append(f"{stem}: discovered {rust_rel} exports no `pub fn spawn_*` functions")
+        return None
+    return {
+        "rust": str(rust_rel),
+        "module": rust_rel.stem,
+        "required_fns": fns,
+    }
+
+
 def main() -> int:
     errors: list[str] = []
     cairn_dir = ROOT / "spec" / "cairn"
     on_disk = sorted(p.stem for p in cairn_dir.glob("*.ca"))
-    for stem in on_disk:
-        if stem not in KERNELS:
-            errors.append(f"unregistered spec/cairn/{stem}.ca: add wiring entry to scripts/check-cairn-wiring.py")
-
-    all_required_fns = tuple(
-        fn_name for meta in KERNELS.values() for fn_name in meta["required_fns"]
-    )
     prod_rs_files = [
         p.relative_to(ROOT)
         for p in (ROOT / "crates").rglob("*.rs")
     ]
+    active_kernels: dict[str, KernelSpec] = dict(KERNELS)
+    unregistered = [stem for stem in on_disk if stem not in active_kernels]
+    if unregistered:
+        rs_hashes = {rel: sha256_file(ROOT / rel) for rel in prod_rs_files}
+        for stem in unregistered:
+            spec = discover_kernel(stem, cairn_dir, prod_rs_files, rs_hashes, errors)
+            if spec is not None:
+                active_kernels[stem] = spec
+
+    all_required_fns = tuple(
+        fn_name for meta in active_kernels.values() for fn_name in meta["required_fns"]
+    )
     prod_bodies: dict[Path, str] = {}
     for rel in prod_rs_files:
         if not is_prod_rs(rel, Path("__none__")):
@@ -370,7 +417,7 @@ def main() -> int:
         print(f"check-cairn-wiring: SKIP: sibling repo ../spawn-node not found at {sibling_node}; skipping Go parity check")
     go_checked = 0
 
-    for stem, meta in sorted(KERNELS.items()):
+    for stem, meta in sorted(active_kernels.items()):
         ca_path = cairn_dir / f"{stem}.ca"
         proof_path = cairn_dir / f"{stem}.proof.json"
         rust_rel = Path(meta["rust"])
@@ -451,7 +498,7 @@ def main() -> int:
             print(f"check-cairn-wiring: FAIL: {e}", file=sys.stderr)
         return 1
     print(
-        f"check-cairn-wiring: OK (wired_kernels={len(KERNELS)}/{len(on_disk)}, "
+        f"check-cairn-wiring: OK (wired_kernels={len(active_kernels)}/{len(on_disk)}, "
         f"sibling_go_checked={go_checked}, sql_anchors=2, spec_intent_audit_only={intent_count}, "
         f"cairnc_lint={lint_status})"
     )
