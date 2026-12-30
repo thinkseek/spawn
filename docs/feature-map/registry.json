@@ -3008,6 +3008,8 @@
         "crates/spawn-postgres/tests/delivery_outcome.rs",
         "crates/spawn-postgres/tests/scorecard.rs",
         "rsi/backlog/017.json",
+        "scripts/cost-roi-analyze-test.py",
+        "scripts/cost-roi-analyze.py",
         "rsi/backlog/041.json",
         "rsi/backlog/043.json",
         "rsi/backlog/047.json",
