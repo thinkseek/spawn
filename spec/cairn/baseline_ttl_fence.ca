@@ -1,0 +1,222 @@
+// Formally verified baseline TTL & rollback-grace fence kernel for
+// `crates/spawn-cli/src/serve/feature_map/runtime_obs.rs`
+// (`BaselineTtlPolicy`, `BaselineTtlState`, `evaluate_baseline_ttl`).
+//
+// Invariants enforced:
+//   - `MAX_FUTURE_CLOCK_SKEW_MS = 300_000` (5 minutes): configured skew
+//     tolerances are clamped to `[0, 300_000]`.
+//   - Missing timestamps fail closed to `MissingTimestamp` (never Fresh/Live).
+//   - Non-positive timestamps (`issued_at_ms <= 0` or `now_ms <= 0`) fail
+//     closed to `RejectNonPositiveTimestamp` (never Fresh/Live).
+//   - Future-dated timestamps beyond `now_ms + clamped_skew` fail closed to
+//     `RejectFutureSkew` (never Fresh/Live).
+//   - Rollback grace is bounded to `[deploy_at_ms - clamped_skew,
+//     deploy_at_ms + rollback_grace_ms]` with `rollback_grace_ms > 0`,
+//     `deploy_at_ms > 0`, `now_ms > 0`, and an eligible rollback anchor;
+//     `apply_rollback_grace` may ONLY promote `Expired` -> `RollbackGrace`.
+//   - All arithmetic is pure (`mem <= 0B`, `trace forbid io`) and overflow-safe
+//     saturating `i64` arithmetic across `[i64::MIN, i64::MAX]`.
+
+unit spawn.baseline_ttl_fence v1
+
+// Canonical baseline TTL state mirroring `runtime_obs.rs::BaselineTtlState`.
+type BaselineTtlState = Fresh
+  | RollbackGrace
+  | Expired
+  | MissingTimestamp
+
+// Closed TTL evaluation verdict including fail-closed timestamp rejections.
+type BaselineTtlVerdict = Fresh
+  | RollbackGrace
+  | Expired
+  | MissingTimestamp
+  | RejectFutureSkew
+  | RejectNonPositiveTimestamp
+
+// Canonical maximum allowed future clock skew in milliseconds (5 minutes).
+op max_future_clock_skew_ms() -> i64
+  budget mem <= 0B, steps <= 4
+  trace  forbid io
+  rule   when true => out == 300000i64
+{
+  return 300000i64;
+}
+
+// Overflow-safe saturating `i64` addition clamped to `[i64::MIN, i64::MAX]`.
+op saturating_add_ms(a: i64, b: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when b > 0i64 && a > 9223372036854775807i64 - b => out == 9223372036854775807i64
+  rule   when b < 0i64 && a < (-9223372036854775807i64 - 1i64) - b => out == -9223372036854775807i64 - 1i64
+  rule   when b > 0i64 && a <= 9223372036854775807i64 - b => out == a + b
+  rule   when b < 0i64 && a >= (-9223372036854775807i64 - 1i64) - b => out == a + b
+  rule   when b == 0i64 => out == a
+{
+  if b > 0i64 && a > 9223372036854775807i64 - b {
+    return 9223372036854775807i64;
+  }
+  if b < 0i64 && a < (-9223372036854775807i64 - 1i64) - b {
+    return -9223372036854775807i64 - 1i64;
+  }
+  return a + b;
+}
+
+// Overflow-safe saturating `i64` subtraction clamped to `[i64::MIN, i64::MAX]`.
+op saturating_sub_ms(a: i64, b: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when b > 0i64 && a < (-9223372036854775807i64 - 1i64) + b => out == -9223372036854775807i64 - 1i64
+  rule   when b < 0i64 && a > 9223372036854775807i64 + b => out == 9223372036854775807i64
+  rule   when b > 0i64 && a >= (-9223372036854775807i64 - 1i64) + b => out == a - b
+  rule   when b < 0i64 && a <= 9223372036854775807i64 + b => out == a - b
+  rule   when b == 0i64 => out == a
+{
+  if b > 0i64 && a < (-9223372036854775807i64 - 1i64) + b {
+    return -9223372036854775807i64 - 1i64;
+  }
+  if b < 0i64 && a > 9223372036854775807i64 + b {
+    return 9223372036854775807i64;
+  }
+  return a - b;
+}
+
+// Clamp configured future clock skew tolerance into `[0, MAX_FUTURE_CLOCK_SKEW_MS]`.
+op clamp_future_skew_ms(configured_ms: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when configured_ms <= 0i64 => out == 0i64
+  rule   when configured_ms >= 300000i64 => out == 300000i64
+  rule   when configured_ms > 0i64 && configured_ms < 300000i64 => out == configured_ms
+  rule   when true => out >= 0i64 && out <= 300000i64
+{
+  if configured_ms <= 0i64 {
+    return 0i64;
+  }
+  if configured_ms >= 300000i64 {
+    return 300000i64;
+  }
+  return configured_ms;
+}
+
+// Compute baseline expiration timestamp with overflow-safe addition.
+// Non-positive `ttl_ms` does not extend expiry past `issued_at_ms`.
+op compute_expires_at_ms(issued_at_ms: i64, ttl_ms: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when ttl_ms <= 0i64 => out == issued_at_ms
+  rule   when ttl_ms > 0i64 => out >= issued_at_ms
+{
+  if ttl_ms <= 0i64 {
+    return issued_at_ms;
+  }
+  return saturating_add_ms(issued_at_ms, ttl_ms);
+}
+
+// Compute rollback grace deadline with overflow-safe addition.
+// Non-positive `rollback_grace_ms` does not extend grace past `deploy_at_ms`.
+op compute_rollback_grace_until_ms(deploy_at_ms: i64, rollback_grace_ms: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when rollback_grace_ms <= 0i64 => out == deploy_at_ms
+  rule   when rollback_grace_ms > 0i64 => out >= deploy_at_ms
+{
+  if rollback_grace_ms <= 0i64 {
+    return deploy_at_ms;
+  }
+  return saturating_add_ms(deploy_at_ms, rollback_grace_ms);
+}
+
+// Return true iff a verdict permits a baseline to be treated as valid (Fresh or RollbackGrace).
+op verdict_is_live_eligible(verdict: BaselineTtlVerdict) -> bool
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when verdict == BaselineTtlVerdict.Fresh || verdict == BaselineTtlVerdict.RollbackGrace => out == true
+  rule   when verdict == BaselineTtlVerdict.Expired || verdict == BaselineTtlVerdict.MissingTimestamp || verdict == BaselineTtlVerdict.RejectFutureSkew || verdict == BaselineTtlVerdict.RejectNonPositiveTimestamp => out == false
+  rule   when out == true => verdict == BaselineTtlVerdict.Fresh || verdict == BaselineTtlVerdict.RollbackGrace
+{
+  match verdict {
+    BaselineTtlVerdict.Fresh | BaselineTtlVerdict.RollbackGrace => { return true; }
+    BaselineTtlVerdict.Expired | BaselineTtlVerdict.MissingTimestamp | BaselineTtlVerdict.RejectFutureSkew | BaselineTtlVerdict.RejectNonPositiveTimestamp => { return false; }
+  }
+}
+
+// Evaluate baseline TTL validity before considering rollback grace.
+// Missing timestamps, non-positive timestamps, future skew beyond clamped
+// `max_future_skew_ms` (capped at `300_000`), and non-positive `ttl_ms` fail closed.
+op decide_baseline_ttl(
+  has_issued: bool,
+  issued_at_ms: i64,
+  now_ms: i64,
+  ttl_ms: i64,
+  max_future_skew_ms: i64
+) -> BaselineTtlVerdict
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when !has_issued => out == BaselineTtlVerdict.MissingTimestamp
+  rule   when has_issued && (issued_at_ms <= 0i64 || now_ms <= 0i64) => out == BaselineTtlVerdict.RejectNonPositiveTimestamp
+  rule   when has_issued && issued_at_ms > 0i64 && now_ms > 0i64 && issued_at_ms > saturating_add_ms(now_ms, clamp_future_skew_ms(max_future_skew_ms)) => out == BaselineTtlVerdict.RejectFutureSkew
+  rule   when has_issued && issued_at_ms > 0i64 && now_ms > 0i64 && issued_at_ms <= saturating_add_ms(now_ms, clamp_future_skew_ms(max_future_skew_ms)) && ttl_ms <= 0i64 => out == BaselineTtlVerdict.Expired
+  rule   when has_issued && issued_at_ms > 0i64 && now_ms > 0i64 && issued_at_ms <= saturating_add_ms(now_ms, clamp_future_skew_ms(max_future_skew_ms)) && ttl_ms > 0i64 && now_ms <= compute_expires_at_ms(issued_at_ms, ttl_ms) => out == BaselineTtlVerdict.Fresh
+  rule   when has_issued && issued_at_ms > 0i64 && now_ms > 0i64 && issued_at_ms <= saturating_add_ms(now_ms, clamp_future_skew_ms(max_future_skew_ms)) && ttl_ms > 0i64 && now_ms > compute_expires_at_ms(issued_at_ms, ttl_ms) => out == BaselineTtlVerdict.Expired
+  rule   when out == BaselineTtlVerdict.Fresh => has_issued && issued_at_ms > 0i64 && now_ms > 0i64 && ttl_ms > 0i64 && issued_at_ms <= saturating_add_ms(now_ms, 300000i64)
+{
+  if !has_issued {
+    return BaselineTtlVerdict.MissingTimestamp;
+  }
+  if issued_at_ms <= 0i64 || now_ms <= 0i64 {
+    return BaselineTtlVerdict.RejectNonPositiveTimestamp;
+  }
+  let skew: i64 = clamp_future_skew_ms(max_future_skew_ms);
+  if issued_at_ms > saturating_add_ms(now_ms, skew) {
+    return BaselineTtlVerdict.RejectFutureSkew;
+  }
+  if ttl_ms <= 0i64 {
+    return BaselineTtlVerdict.Expired;
+  }
+  let expires_at_ms: i64 = compute_expires_at_ms(issued_at_ms, ttl_ms);
+  if now_ms <= expires_at_ms {
+    return BaselineTtlVerdict.Fresh;
+  }
+  return BaselineTtlVerdict.Expired;
+}
+
+// Check bounded rollback grace eligibility with overflow-safe bounds.
+op check_rollback_grace(
+  now_ms: i64,
+  deploy_at_ms: i64,
+  rollback_grace_ms: i64,
+  max_future_skew_ms: i64,
+  rollback_anchor_eligible: bool
+) -> bool
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when !rollback_anchor_eligible => out == false
+  rule   when rollback_grace_ms <= 0i64 || deploy_at_ms <= 0i64 || now_ms <= 0i64 => out == false
+  rule   when rollback_anchor_eligible && rollback_grace_ms > 0i64 && deploy_at_ms > 0i64 && now_ms > 0i64 && now_ms > compute_rollback_grace_until_ms(deploy_at_ms, rollback_grace_ms) => out == false
+  rule   when rollback_anchor_eligible && rollback_grace_ms > 0i64 && deploy_at_ms > 0i64 && now_ms > 0i64 && now_ms < saturating_sub_ms(deploy_at_ms, clamp_future_skew_ms(max_future_skew_ms)) => out == false
+  rule   when out == true => rollback_anchor_eligible && rollback_grace_ms > 0i64 && deploy_at_ms > 0i64 && now_ms > 0i64
+{
+  if !rollback_anchor_eligible || rollback_grace_ms <= 0i64 || deploy_at_ms <= 0i64 || now_ms <= 0i64 {
+    return false;
+  }
+  let skew: i64 = clamp_future_skew_ms(max_future_skew_ms);
+  let grace_start_ms: i64 = saturating_sub_ms(deploy_at_ms, skew);
+  let grace_until_ms: i64 = compute_rollback_grace_until_ms(deploy_at_ms, rollback_grace_ms);
+  return now_ms >= grace_start_ms && now_ms <= grace_until_ms;
+}
+
+// Promote only `Expired` verdicts into `RollbackGrace` when grace is active.
+// Missing, non-positive, and future-skew verdicts can never be promoted.
+op apply_rollback_grace(base: BaselineTtlVerdict, grace_active: bool) -> BaselineTtlVerdict
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when base == BaselineTtlVerdict.Expired && grace_active => out == BaselineTtlVerdict.RollbackGrace
+  rule   when base == BaselineTtlVerdict.Expired && !grace_active => out == BaselineTtlVerdict.Expired
+  rule   when base != BaselineTtlVerdict.Expired => out == base
+  rule   when base == BaselineTtlVerdict.MissingTimestamp || base == BaselineTtlVerdict.RejectFutureSkew || base == BaselineTtlVerdict.RejectNonPositiveTimestamp => out == base
+{
+  if base == BaselineTtlVerdict.Expired && grace_active {
+    return BaselineTtlVerdict.RollbackGrace;
+  }
+  return base;
+}

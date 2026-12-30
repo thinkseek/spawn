@@ -1,5 +1,5 @@
-//! Offline fail-closed SHA-256 summary of all 11 Cairn proof kernels:
-//! the 4 sealed `spec/intent/cairn.proof.json` kernels plus the 7 per-kernel
+//! Offline fail-closed SHA-256 summary of all 12 Cairn proof kernels:
+//! the 4 sealed `spec/intent/cairn.proof.json` kernels plus the 8 per-kernel
 //! `spec/cairn/*.proof.json` proofs. Always returns a value; never fails the endpoint.
 
 use std::path::{Path, PathBuf};
@@ -82,10 +82,14 @@ macro_rules! spec_kernel {
     };
 }
 
-const SPEC_KERNELS: [SpecKernel; 7] = [
+const SPEC_KERNELS: [SpecKernel; 8] = [
     spec_kernel!(
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs"
+    ),
+    spec_kernel!(
+        "baseline_ttl_fence",
+        "crates/spawn-cli/src/serve/feature_map/baseline_ttl_fence_verified.rs"
     ),
     spec_kernel!(
         "cas_gc_fence",

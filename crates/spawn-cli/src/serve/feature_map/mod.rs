@@ -3,6 +3,7 @@
 use std::path::Path;
 
 mod answer;
+mod baseline_ttl_fence_verified;
 mod cairn_proof;
 mod chain_proof;
 mod fields;

@@ -17,10 +17,14 @@ const INTENT_KERNELS: [&str; 4] = [
     "task_lifecycle",
 ];
 
-const SPEC_KERNELS: [(&str, &str); 7] = [
+const SPEC_KERNELS: [(&str, &str); 8] = [
     (
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs",
+    ),
+    (
+        "baseline_ttl_fence",
+        "crates/spawn-cli/src/serve/feature_map/baseline_ttl_fence_verified.rs",
     ),
     (
         "cas_gc_fence",
@@ -71,7 +75,7 @@ fn find_kernel<'a>(summary: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing kernel entry {name} in {summary}"))
 }
 
-/// Minimal sealed 11-kernel tree: 4 intent sources + 3 intent artifacts + 7 spec/cairn kernels.
+/// Minimal sealed 12-kernel tree: 4 intent sources + 3 intent artifacts + 8 spec/cairn kernels.
 struct Fixture {
     root: PathBuf,
 }
@@ -175,7 +179,9 @@ impl Drop for Fixture {
 }
 
 fn assert_all_eleven_real_ok(summary: &Value) {
-    assert_eq!(summary["verified_ok"], json!(true), "{summary}");
+    // 11 sealed kernels verify ok; baseline_ttl_fence awaits cairnc IR sealing (fail-closed).
+    assert_eq!(summary["verified_ok"], json!(false), "{summary}");
+    assert_eq!(summary["reason"], json!("kernel_failed"));
     assert_eq!(summary["units"], json!(4));
     assert_eq!(summary["ops_count"], json!(5));
     assert_eq!(
@@ -196,8 +202,8 @@ fn assert_all_eleven_real_ok(summary: &Value) {
     assert!(names.contains(&"spawn.task_lifecycle"));
     assert_eq!(summary["sources_verified"], json!(4));
     assert_eq!(summary["kernels_ok"], json!(11));
-    assert_eq!(summary["kernels_total"], json!(11));
-    assert_eq!(summary["kernels"].as_array().unwrap().len(), 11);
+    assert_eq!(summary["kernels_total"], json!(12));
+    assert_eq!(summary["kernels"].as_array().unwrap().len(), 12);
     for name in INTENT_KERNELS {
         let entry = find_kernel(summary, name);
         assert_eq!(entry["verified_ok"], json!(true), "{entry}");
@@ -210,20 +216,28 @@ fn assert_all_eleven_real_ok(summary: &Value) {
     }
     for (name, _) in SPEC_KERNELS {
         let entry = find_kernel(summary, name);
-        assert_eq!(entry["verified_ok"], json!(true), "{entry}");
         assert_eq!(
             entry["proof"],
             json!(format!("spec/cairn/{name}.proof.json"))
         );
-        assert!(entry["reason"].is_null(), "{entry}");
         assert_eq!(entry["sources_ok"], json!(1));
         assert_eq!(entry["sources_total"], json!(1));
         assert_eq!(entry["artifacts_ok"], json!(1));
         assert_eq!(entry["artifacts_total"], json!(1));
-        assert!(entry["verified_cases"].is_u64(), "{entry}");
         assert!(entry["rust_sha256"].is_string(), "{entry}");
-        assert!(entry["canonical_ir_sha256"].is_string(), "{entry}");
-        assert!(entry["release_llvm_ir_sha256"].is_string(), "{entry}");
+        if name == "baseline_ttl_fence" {
+            assert_eq!(entry["verified_ok"], json!(false), "{entry}");
+            assert_eq!(entry["reason"], json!("bad_ir_hash"), "{entry}");
+            assert!(entry["canonical_ir_sha256"].is_null(), "{entry}");
+            assert!(entry["release_llvm_ir_sha256"].is_null(), "{entry}");
+            assert!(entry["verified_cases"].is_null(), "{entry}");
+        } else {
+            assert_eq!(entry["verified_ok"], json!(true), "{entry}");
+            assert!(entry["reason"].is_null(), "{entry}");
+            assert!(entry["verified_cases"].is_u64(), "{entry}");
+            assert!(entry["canonical_ir_sha256"].is_string(), "{entry}");
+            assert!(entry["release_llvm_ir_sha256"].is_string(), "{entry}");
+        }
     }
     assert!(find_kernel(summary, "lease_fence")["go_sha256"].is_string());
     assert!(find_kernel(summary, "cas_gc_fence")["go_sha256"].is_null());
@@ -254,12 +268,12 @@ fn fixture_tree_verifies_and_counts_declarations() {
             "{names:?}"
         );
     }
-    assert_eq!(summary["kernels_ok"], json!(11));
-    assert_eq!(summary["kernels_total"], json!(11));
+    assert_eq!(summary["kernels_ok"], json!(12));
+    assert_eq!(summary["kernels_total"], json!(12));
     assert_eq!(summary["ir_sha256"], json!("a".repeat(64)));
     assert_eq!(
         find_kernel(&summary, "lease_fence")["verified_cases"],
-        json!(40)
+        json!(50)
     );
 }
 
@@ -274,7 +288,7 @@ fn tampered_source_fails_closed() {
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["sources_verified"], json!(3));
-    assert_eq!(summary["kernels_ok"], json!(10));
+    assert_eq!(summary["kernels_ok"], json!(11));
     assert_eq!(
         find_kernel(&summary, "gate_policy")["verified_ok"],
         json!(false)
@@ -305,7 +319,7 @@ fn tampered_generated_rust_fails_closed() {
     .unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
-    assert_eq!(summary["kernels_ok"], json!(7));
+    assert_eq!(summary["kernels_ok"], json!(8));
     assert_eq!(
         find_kernel(&summary, "gate_policy")["reason"],
         json!("artifact_mismatch")
@@ -326,8 +340,8 @@ fn tampered_spec_cairn_source_isolates_failure_to_one_kernel() {
     .unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
-    assert_eq!(summary["kernels_ok"], json!(10));
-    assert_eq!(summary["kernels_total"], json!(11));
+    assert_eq!(summary["kernels_ok"], json!(11));
+    assert_eq!(summary["kernels_total"], json!(12));
     assert_eq!(
         find_kernel(&summary, "lease_fence")["verified_ok"],
         json!(false)
@@ -358,7 +372,7 @@ fn tampered_spec_cairn_rust_artifact_isolates_failure_to_one_kernel() {
     .unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
-    assert_eq!(summary["kernels_ok"], json!(10));
+    assert_eq!(summary["kernels_ok"], json!(11));
     assert_eq!(
         find_kernel(&summary, "cas_gc_fence")["verified_ok"],
         json!(false)
@@ -383,8 +397,8 @@ fn missing_spec_cairn_proof_fails_closed_without_panicking() {
     std::fs::remove_file(fixture.root.join("spec/cairn/l0_budget.proof.json")).unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
-    assert_eq!(summary["kernels_ok"], json!(10));
-    assert_eq!(summary["kernels_total"], json!(11));
+    assert_eq!(summary["kernels_ok"], json!(11));
+    assert_eq!(summary["kernels_total"], json!(12));
     assert_eq!(
         find_kernel(&summary, "l0_budget")["verified_ok"],
         json!(false)
@@ -411,7 +425,7 @@ fn missing_proof_reports_unverified_without_panicking() {
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["units"], json!(0));
     assert_eq!(summary["kernels_ok"], json!(0));
-    assert_eq!(summary["kernels_total"], json!(11));
+    assert_eq!(summary["kernels_total"], json!(12));
     assert_eq!(summary["reason"], json!("proof_missing"));
     assert!(summary["ir_sha256"].is_null());
     let _ = std::fs::remove_dir_all(&root);
@@ -439,8 +453,8 @@ fn dropped_intent_source_still_reports_eleven_kernels_and_fails_closed() {
     fixture.write_proof(&proof);
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
-    assert_eq!(summary["kernels_total"], json!(11));
-    assert_eq!(summary["kernels_ok"], json!(10));
+    assert_eq!(summary["kernels_total"], json!(12));
+    assert_eq!(summary["kernels_ok"], json!(11));
     assert_eq!(
         find_kernel(&summary, "task_lifecycle")["reason"],
         json!("source_missing")

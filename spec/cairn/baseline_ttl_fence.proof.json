@@ -1,0 +1,23 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": null,
+  "compiler": null,
+  "sources": [
+    {
+      "path": "baseline_ttl_fence.ca",
+      "sha256": "4735d52cc72935cc647a0ecbb9ab0dc0a3d8341b7ef1b180c8b6b73135df49d0"
+    }
+  ],
+  "canonical_ir_sha256": null,
+  "verify_llvm_ir_sha256": null,
+  "release_llvm_ir_sha256": null,
+  "header_sha256": null,
+  "emitted_targets": ["rust"],
+  "rust_sha256": "9f80cb80437797a0e359011760876139e5f04ada4398bfba89123cd5ee682a8b",
+  "native_archive_sha256": null,
+  "verified_cases": null,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

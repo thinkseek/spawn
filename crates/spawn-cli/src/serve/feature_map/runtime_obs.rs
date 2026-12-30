@@ -12,13 +12,25 @@ use spawn_core::feature_coverage::FeatureCheck;
 use crate::serve::trimmed;
 
 use super::answer::main_red_failures;
+use super::baseline_ttl_fence_verified::{
+    SpawnBaselineTtlFenceBaselineTtlVerdict as KernelTtlVerdict,
+    spawn_baseline_ttl_fence_apply_rollback_grace as kernel_apply_rollback_grace,
+    spawn_baseline_ttl_fence_check_rollback_grace as kernel_check_rollback_grace,
+    spawn_baseline_ttl_fence_clamp_future_skew_ms as kernel_clamp_future_skew_ms,
+    spawn_baseline_ttl_fence_compute_expires_at_ms as kernel_compute_expires_at_ms,
+    spawn_baseline_ttl_fence_compute_rollback_grace_until_ms as kernel_compute_rollback_grace_until_ms,
+    spawn_baseline_ttl_fence_decide_baseline_ttl as kernel_decide_baseline_ttl,
+    spawn_baseline_ttl_fence_max_future_clock_skew_ms,
+    spawn_baseline_ttl_fence_saturating_add_ms as kernel_saturating_add_ms,
+};
 use super::chain_proof::{
     EvidenceGap, FeatureTruth, LiveAnchor, OwnProof, SingleTruthContext, SingleTruthSummary,
     VerifiedBaseline, VerifyClock, short_commit,
 };
 use super::model::Spec;
 
-pub(crate) const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 5 * 60 * 1_000;
+pub(crate) const MAX_FUTURE_CLOCK_SKEW_MS: i64 =
+    spawn_baseline_ttl_fence_max_future_clock_skew_ms();
 
 fn opt_trimmed<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
     item.get(key).and_then(trimmed)
@@ -122,8 +134,35 @@ pub(super) fn evaluate_baseline_ttl(
 ) -> BaselineTtlOutcome {
     let commit = statement.commit.as_str();
     let short = short_commit(commit);
-    let Some(issued_at_ms) = statement.issued_at_ms else {
-        return BaselineTtlOutcome::Stale(StaleBaseline {
+    let (has_issued, issued_at_ms) = match statement.issued_at_ms {
+        Some(ts) => (true, ts),
+        None => (false, 0),
+    };
+    let base_verdict = kernel_decide_baseline_ttl(
+        has_issued,
+        issued_at_ms,
+        now_ms,
+        policy.ttl,
+        policy.max_future_skew,
+    );
+    let (rollback_anchor_eligible, deploy_at_ms) = match rollback_anchor {
+        Some(anchor) if is_rollback_deploy(rollback_anchor) && anchor.head == commit => {
+            (true, anchor.at_ms.unwrap_or(0))
+        }
+        _ => (false, 0),
+    };
+    let grace_active = base_verdict == KernelTtlVerdict::Expired
+        && kernel_check_rollback_grace(
+            now_ms,
+            deploy_at_ms,
+            policy.rollback_grace,
+            policy.max_future_skew,
+            rollback_anchor_eligible,
+        );
+    let verdict = kernel_apply_rollback_grace(base_verdict, grace_active);
+    let expires_at_ms = kernel_compute_expires_at_ms(issued_at_ms, policy.ttl);
+    match verdict {
+        KernelTtlVerdict::MissingTimestamp => BaselineTtlOutcome::Stale(StaleBaseline {
             commit: commit.to_string(),
             issued_at_ms: None,
             expires_at_ms: None,
@@ -132,43 +171,35 @@ pub(super) fn evaluate_baseline_ttl(
             reason: format!(
                 "signed baseline at {short} has no verifier-authored issued_at_ms timestamp"
             ),
-        });
-    };
-    if issued_at_ms > now_ms.saturating_add(policy.max_future_skew) {
-        return BaselineTtlOutcome::Rejected(format!(
+        }),
+        KernelTtlVerdict::RejectFutureSkew => BaselineTtlOutcome::Rejected(format!(
             "signed baseline at {short} has a future-dated issued_at_ms timestamp"
-        ));
-    }
-    let expires_at_ms = issued_at_ms.saturating_add(policy.ttl);
-    if now_ms <= expires_at_ms {
-        return BaselineTtlOutcome::Valid {
+        )),
+        KernelTtlVerdict::RejectNonPositiveTimestamp => BaselineTtlOutcome::Rejected(format!(
+            "signed baseline at {short} has a non-positive timestamp"
+        )),
+        KernelTtlVerdict::Fresh => BaselineTtlOutcome::Valid {
             ttl_state: BaselineTtlState::Fresh,
             expires_at_ms,
-        };
+        },
+        KernelTtlVerdict::RollbackGrace => BaselineTtlOutcome::Valid {
+            ttl_state: BaselineTtlState::RollbackGrace {
+                grace_until_ms: kernel_compute_rollback_grace_until_ms(
+                    deploy_at_ms,
+                    policy.rollback_grace,
+                ),
+            },
+            expires_at_ms,
+        },
+        KernelTtlVerdict::Expired => BaselineTtlOutcome::Stale(StaleBaseline {
+            commit: commit.to_string(),
+            issued_at_ms: Some(issued_at_ms),
+            expires_at_ms: Some(expires_at_ms),
+            at_ms,
+            ttl_state: BaselineTtlState::Expired,
+            reason: format!("signed baseline at {short} expired past its verification TTL"),
+        }),
     }
-    if policy.rollback_grace > 0
-        && is_rollback_deploy(rollback_anchor)
-        && let Some(anchor) = rollback_anchor
-        && anchor.head == commit
-        && let Some(deploy_at_ms) = anchor.at_ms
-    {
-        let grace_until_ms = deploy_at_ms.saturating_add(policy.rollback_grace);
-        if now_ms >= deploy_at_ms.saturating_sub(policy.max_future_skew) && now_ms <= grace_until_ms
-        {
-            return BaselineTtlOutcome::Valid {
-                ttl_state: BaselineTtlState::RollbackGrace { grace_until_ms },
-                expires_at_ms,
-            };
-        }
-    }
-    BaselineTtlOutcome::Stale(StaleBaseline {
-        commit: commit.to_string(),
-        issued_at_ms: Some(issued_at_ms),
-        expires_at_ms: Some(expires_at_ms),
-        at_ms,
-        ttl_state: BaselineTtlState::Expired,
-        reason: format!("signed baseline at {short} expired past its verification TTL"),
-    })
 }
 
 type StoreRes<T> = Result<T, spawn_core::port::StoreError>;
@@ -575,10 +606,10 @@ pub(super) fn load_content_addressed_proofs(
         store.feature_attestations_for_missions(k)
     })
     .map_err(|e| format!("load content-addressed attestations: {e}"))?;
-    let max_issued = lookup
-        .clock
-        .now_ms
-        .saturating_add(lookup.clock.ttl_policy.max_future_skew);
+    let max_issued = kernel_saturating_add_ms(
+        lookup.clock.now_ms,
+        kernel_clamp_future_skew_ms(lookup.clock.ttl_policy.max_future_skew),
+    );
     Ok(resolve_ca_proofs(&rows, digests, trust, None, max_issued))
 }
 
@@ -1394,6 +1425,184 @@ mod tests {
             eval(Some(20_501), &forward, 20_000),
             BaselineTtlOutcome::Rejected(_)
         ));
+    }
+
+    #[test]
+    fn cairn_baseline_ttl_fence_verdicts_skew_and_non_positive_rejection() {
+        use super::super::baseline_ttl_fence_verified::{
+            SpawnBaselineTtlFenceBaselineTtlState as KernelState,
+            spawn_baseline_ttl_fence_verdict_is_live_eligible as kernel_is_live_eligible,
+        };
+
+        assert_eq!(MAX_FUTURE_CLOCK_SKEW_MS, 300_000);
+        for (input, want) in [
+            (-10, 0),
+            (0, 0),
+            (500, 500),
+            (300_000, 300_000),
+            (300_001, 300_000),
+            (i64::MAX, 300_000),
+        ] {
+            assert_eq!(kernel_clamp_future_skew_ms(input), want);
+        }
+
+        for i in 0..4 {
+            assert_eq!(KernelState::from_i32(i).unwrap().as_i32(), i);
+        }
+        assert!(KernelState::from_i32(4).is_none());
+        for i in 0..6 {
+            let v = KernelTtlVerdict::from_i32(i).unwrap();
+            assert_eq!(v.as_i32(), i);
+            assert_eq!(
+                kernel_is_live_eligible(v),
+                matches!(v, KernelTtlVerdict::Fresh | KernelTtlVerdict::RollbackGrace)
+            );
+        }
+        assert!(KernelTtlVerdict::from_i32(6).is_none());
+
+        for bad in [
+            KernelTtlVerdict::MissingTimestamp,
+            KernelTtlVerdict::RejectFutureSkew,
+            KernelTtlVerdict::RejectNonPositiveTimestamp,
+        ] {
+            assert_eq!(kernel_apply_rollback_grace(bad, true), bad);
+            assert!(!kernel_is_live_eligible(bad));
+        }
+        assert_eq!(
+            kernel_apply_rollback_grace(KernelTtlVerdict::Fresh, true),
+            KernelTtlVerdict::Fresh
+        );
+        assert_eq!(
+            kernel_apply_rollback_grace(KernelTtlVerdict::Expired, true),
+            KernelTtlVerdict::RollbackGrace
+        );
+        assert_eq!(
+            kernel_apply_rollback_grace(KernelTtlVerdict::Expired, false),
+            KernelTtlVerdict::Expired
+        );
+
+        let head = "d4".repeat(20);
+        let rollback = anchor(1, &head, "rollback v2 -> v1");
+        let policy = BaselineTtlPolicy {
+            ttl: 600_000,
+            rollback_grace: 100_000,
+            max_future_skew: i64::MAX,
+        };
+        let eval = |issued, now, pol, anc| {
+            evaluate_baseline_ttl(&stmt(&head, issued), None, anc, now, pol)
+        };
+        let now = 1_000_000;
+        assert_eq!(
+            eval(Some(now + 300_000), now, policy, Some(&rollback)),
+            BaselineTtlOutcome::Valid {
+                ttl_state: BaselineTtlState::Fresh,
+                expires_at_ms: now + 900_000,
+            }
+        );
+        assert!(matches!(
+            eval(Some(now + 300_001), now, policy, Some(&rollback)),
+            BaselineTtlOutcome::Rejected(msg) if msg.contains("future-dated")
+        ));
+        for bad_issued in [0, -1, i64::MIN] {
+            assert!(matches!(
+                eval(Some(bad_issued), now, policy, Some(&rollback)),
+                BaselineTtlOutcome::Rejected(msg) if msg.contains("non-positive")
+            ));
+        }
+        for bad_now in [0, -1, i64::MIN] {
+            assert!(matches!(
+                eval(Some(now), bad_now, policy, Some(&rollback)),
+                BaselineTtlOutcome::Rejected(msg) if msg.contains("non-positive")
+            ));
+        }
+        let zero_ttl = BaselineTtlPolicy {
+            ttl: 0,
+            rollback_grace: 0,
+            max_future_skew: MAX_FUTURE_CLOCK_SKEW_MS,
+        };
+        assert!(matches!(
+            eval(Some(now), now, zero_ttl, None),
+            BaselineTtlOutcome::Stale(StaleBaseline {
+                ttl_state: BaselineTtlState::Expired,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cairn_baseline_ttl_fence_rollback_grace_and_overflow_safety() {
+        use super::super::baseline_ttl_fence_verified::spawn_baseline_ttl_fence_saturating_sub_ms as kernel_saturating_sub_ms;
+
+        let head = "d4".repeat(20);
+        let rollback = anchor(1, &head, "rollback v2 -> v1");
+        let mut wrong_head = rollback.clone();
+        wrong_head.head = "e5".repeat(20);
+        let mut zero_deploy = rollback.clone();
+        zero_deploy.at_ms = Some(0);
+        let mut none_deploy = rollback.clone();
+        none_deploy.at_ms = None;
+        let grace_pol = BaselineTtlPolicy {
+            ttl: 1_000,
+            rollback_grace: 5_000,
+            max_future_skew: 500,
+        };
+        let eval = |issued, now, pol, anc| {
+            evaluate_baseline_ttl(&stmt(&head, issued), None, anc, now, pol)
+        };
+        for boundary in [14_500, 20_000] {
+            assert_eq!(
+                eval(Some(1_000), boundary, grace_pol, Some(&rollback)),
+                BaselineTtlOutcome::Valid {
+                    ttl_state: BaselineTtlState::RollbackGrace {
+                        grace_until_ms: 20_000,
+                    },
+                    expires_at_ms: 2_000,
+                }
+            );
+        }
+        for (t, anc) in [
+            (14_499, Some(&rollback)),
+            (20_001, Some(&rollback)),
+            (15_000, Some(&wrong_head)),
+            (15_000, Some(&zero_deploy)),
+            (15_000, Some(&none_deploy)),
+            (15_000, None),
+        ] {
+            assert!(matches!(
+                eval(Some(1_000), t, grace_pol, anc),
+                BaselineTtlOutcome::Stale(StaleBaseline {
+                    ttl_state: BaselineTtlState::Expired,
+                    ..
+                })
+            ));
+        }
+
+        assert_eq!(kernel_saturating_add_ms(i64::MAX, 1), i64::MAX);
+        assert_eq!(kernel_saturating_add_ms(i64::MAX - 10, 100), i64::MAX);
+        assert_eq!(kernel_saturating_add_ms(i64::MIN, -1), i64::MIN);
+        assert_eq!(kernel_saturating_add_ms(-5, i64::MIN), i64::MIN);
+        assert_eq!(kernel_saturating_add_ms(0, i64::MIN), i64::MIN);
+        assert_eq!(kernel_saturating_add_ms(1, i64::MIN), i64::MIN + 1);
+        assert_eq!(kernel_saturating_sub_ms(i64::MIN, 1), i64::MIN);
+        assert_eq!(kernel_saturating_sub_ms(i64::MAX, -1), i64::MAX);
+        assert_eq!(kernel_saturating_sub_ms(0, i64::MIN), i64::MAX);
+        assert_eq!(kernel_compute_expires_at_ms(i64::MAX - 5, 1_000), i64::MAX);
+        assert_eq!(
+            kernel_compute_rollback_grace_until_ms(i64::MAX - 5, 1_000),
+            i64::MAX
+        );
+        let max_pol = BaselineTtlPolicy {
+            ttl: 600_000,
+            rollback_grace: 100_000,
+            max_future_skew: i64::MAX,
+        };
+        assert_eq!(
+            eval(Some(i64::MAX - 5), i64::MAX, max_pol, None),
+            BaselineTtlOutcome::Valid {
+                ttl_state: BaselineTtlState::Fresh,
+                expires_at_ms: i64::MAX,
+            }
+        );
     }
 
     #[test]
