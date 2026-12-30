@@ -18,10 +18,10 @@ use spawn_postgres::{ModelPrice, PostgresStore};
 use crate::model_prices::{Prices, declaration};
 use crate::{Flags, open_store};
 
-pub(crate) mod canary_routing_verified;
 #[cfg(test)]
 #[path = "grading/canary_routing_tests.rs"]
 mod canary_routing_tests;
+pub(crate) mod canary_routing_verified;
 pub(crate) mod drift_matrix;
 pub(crate) mod eval_router;
 pub(crate) mod evaluator_report;

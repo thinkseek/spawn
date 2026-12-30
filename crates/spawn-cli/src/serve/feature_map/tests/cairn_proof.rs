@@ -18,13 +18,34 @@ const INTENT_KERNELS: [&str; 4] = [
 ];
 
 const SPEC_KERNELS: [(&str, &str); 7] = [
-    ("agent_control_lease", "crates/spawn-cli/src/serve/agent_lease_verified.rs"),
-    ("cas_gc_fence", "crates/spawn-cas/src/cas_gc_fence_verified.rs"),
-    ("l0_budget", "crates/spawn-core/src/l0_budget/cairn_verified.rs"),
-    ("lease_fence", "crates/spawn-core/src/node_proto/lease_fence_verified.rs"),
-    ("result_outcome", "crates/spawn-core/src/node_proto/result_outcome_verified.rs"),
-    ("task_recovery_aimd", "crates/spawn-core/src/task_recovery_verified.rs"),
-    ("tier_watermarks", "crates/spawn-core/src/node_proto/tier_watermarks_verified.rs"),
+    (
+        "agent_control_lease",
+        "crates/spawn-cli/src/serve/agent_lease_verified.rs",
+    ),
+    (
+        "cas_gc_fence",
+        "crates/spawn-cas/src/cas_gc_fence_verified.rs",
+    ),
+    (
+        "l0_budget",
+        "crates/spawn-core/src/l0_budget/cairn_verified.rs",
+    ),
+    (
+        "lease_fence",
+        "crates/spawn-core/src/node_proto/lease_fence_verified.rs",
+    ),
+    (
+        "result_outcome",
+        "crates/spawn-core/src/node_proto/result_outcome_verified.rs",
+    ),
+    (
+        "task_recovery_aimd",
+        "crates/spawn-core/src/task_recovery_verified.rs",
+    ),
+    (
+        "tier_watermarks",
+        "crates/spawn-core/src/node_proto/tier_watermarks_verified.rs",
+    ),
 ];
 
 fn workspace_root() -> PathBuf {
@@ -78,14 +99,19 @@ impl Fixture {
                 "unit spawn.{name} v1\n\nop run_{name}(x: i32) -> i32\n  budget mem <= 0B, steps <= 4\n{{\n  return x;\n}}\n"
             );
             std::fs::write(intent.join(format!("{name}.ca")), src.as_bytes()).unwrap();
-            sources.push(json!({"path": format!("{name}.ca"), "sha256": sha256_hex(src.as_bytes())}));
+            sources
+                .push(json!({"path": format!("{name}.ca"), "sha256": sha256_hex(src.as_bytes())}));
         }
         let header = b"// cairn header\n";
         let release = b"; release ir\n";
         let rust = b"// generated rust\n";
         std::fs::write(intent.join("cairn.h"), header).unwrap();
         std::fs::write(intent.join("cairn.release.ll"), release).unwrap();
-        std::fs::write(root.join("crates/spawn-core/src/verified/cairn_verified.rs"), rust).unwrap();
+        std::fs::write(
+            root.join("crates/spawn-core/src/verified/cairn_verified.rs"),
+            rust,
+        )
+        .unwrap();
 
         let proof = json!({
             "schema": "cairn.proof.v1",
@@ -96,7 +122,11 @@ impl Fixture {
             "rust_sha256": sha256_hex(rust),
             "verified_cases": 7,
         });
-        std::fs::write(intent.join("cairn.proof.json"), serde_json::to_vec(&proof).unwrap()).unwrap();
+        std::fs::write(
+            intent.join("cairn.proof.json"),
+            serde_json::to_vec(&proof).unwrap(),
+        )
+        .unwrap();
 
         for (i, (name, rust_rel)) in SPEC_KERNELS.iter().enumerate() {
             let ca = format!("unit spawn.{name} v1\n");
@@ -123,11 +153,18 @@ impl Fixture {
     }
 
     fn proof_mut(&self) -> Value {
-        serde_json::from_slice(&std::fs::read(self.root.join("spec/intent/cairn.proof.json")).unwrap()).unwrap()
+        serde_json::from_slice(
+            &std::fs::read(self.root.join("spec/intent/cairn.proof.json")).unwrap(),
+        )
+        .unwrap()
     }
 
     fn write_proof(&self, proof: &Value) {
-        std::fs::write(self.root.join("spec/intent/cairn.proof.json"), serde_json::to_vec(proof).unwrap()).unwrap();
+        std::fs::write(
+            self.root.join("spec/intent/cairn.proof.json"),
+            serde_json::to_vec(proof).unwrap(),
+        )
+        .unwrap();
     }
 }
 
@@ -174,7 +211,10 @@ fn assert_all_eleven_real_ok(summary: &Value) {
     for (name, _) in SPEC_KERNELS {
         let entry = find_kernel(summary, name);
         assert_eq!(entry["verified_ok"], json!(true), "{entry}");
-        assert_eq!(entry["proof"], json!(format!("spec/cairn/{name}.proof.json")));
+        assert_eq!(
+            entry["proof"],
+            json!(format!("spec/cairn/{name}.proof.json"))
+        );
         assert!(entry["reason"].is_null(), "{entry}");
         assert_eq!(entry["sources_ok"], json!(1));
         assert_eq!(entry["sources_total"], json!(1));
@@ -209,72 +249,132 @@ fn fixture_tree_verifies_and_counts_declarations() {
         .map(Option::unwrap)
         .collect();
     for unit in INTENT_KERNELS {
-        assert!(names.contains(&format!("spawn.{unit}").as_str()), "{names:?}");
+        assert!(
+            names.contains(&format!("spawn.{unit}").as_str()),
+            "{names:?}"
+        );
     }
     assert_eq!(summary["kernels_ok"], json!(11));
     assert_eq!(summary["kernels_total"], json!(11));
     assert_eq!(summary["ir_sha256"], json!("a".repeat(64)));
-    assert_eq!(find_kernel(&summary, "lease_fence")["verified_cases"], json!(40));
+    assert_eq!(
+        find_kernel(&summary, "lease_fence")["verified_cases"],
+        json!(40)
+    );
 }
 
 #[test]
 fn tampered_source_fails_closed() {
     let fixture = Fixture::new();
-    std::fs::write(fixture.root.join("spec/intent/gate_policy.ca"), b"unit spawn.gate_policy v1\n").unwrap();
+    std::fs::write(
+        fixture.root.join("spec/intent/gate_policy.ca"),
+        b"unit spawn.gate_policy v1\n",
+    )
+    .unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["sources_verified"], json!(3));
     assert_eq!(summary["kernels_ok"], json!(10));
-    assert_eq!(find_kernel(&summary, "gate_policy")["verified_ok"], json!(false));
-    assert_eq!(find_kernel(&summary, "gate_policy")["reason"], json!("source_mismatch"));
-    assert_eq!(find_kernel(&summary, "node_upgrade")["verified_ok"], json!(true));
-    assert_eq!(find_kernel(&summary, "lease_fence")["verified_ok"], json!(true));
+    assert_eq!(
+        find_kernel(&summary, "gate_policy")["verified_ok"],
+        json!(false)
+    );
+    assert_eq!(
+        find_kernel(&summary, "gate_policy")["reason"],
+        json!("source_mismatch")
+    );
+    assert_eq!(
+        find_kernel(&summary, "node_upgrade")["verified_ok"],
+        json!(true)
+    );
+    assert_eq!(
+        find_kernel(&summary, "lease_fence")["verified_ok"],
+        json!(true)
+    );
 }
 
 #[test]
 fn tampered_generated_rust_fails_closed() {
     let fixture = Fixture::new();
     std::fs::write(
-        fixture.root.join("crates/spawn-core/src/verified/cairn_verified.rs"),
+        fixture
+            .root
+            .join("crates/spawn-core/src/verified/cairn_verified.rs"),
         b"// drifted\n",
     )
     .unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["kernels_ok"], json!(7));
-    assert_eq!(find_kernel(&summary, "gate_policy")["reason"], json!("artifact_mismatch"));
-    assert_eq!(find_kernel(&summary, "lease_fence")["verified_ok"], json!(true));
+    assert_eq!(
+        find_kernel(&summary, "gate_policy")["reason"],
+        json!("artifact_mismatch")
+    );
+    assert_eq!(
+        find_kernel(&summary, "lease_fence")["verified_ok"],
+        json!(true)
+    );
 }
 
 #[test]
 fn tampered_spec_cairn_source_isolates_failure_to_one_kernel() {
     let fixture = Fixture::new();
-    std::fs::write(fixture.root.join("spec/cairn/lease_fence.ca"), b"unit spawn.lease_fence v9\n").unwrap();
+    std::fs::write(
+        fixture.root.join("spec/cairn/lease_fence.ca"),
+        b"unit spawn.lease_fence v9\n",
+    )
+    .unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["kernels_ok"], json!(10));
     assert_eq!(summary["kernels_total"], json!(11));
-    assert_eq!(find_kernel(&summary, "lease_fence")["verified_ok"], json!(false));
-    assert_eq!(find_kernel(&summary, "lease_fence")["reason"], json!("source_mismatch"));
-    assert_eq!(find_kernel(&summary, "l0_budget")["verified_ok"], json!(true));
-    assert_eq!(find_kernel(&summary, "gate_policy")["verified_ok"], json!(true));
+    assert_eq!(
+        find_kernel(&summary, "lease_fence")["verified_ok"],
+        json!(false)
+    );
+    assert_eq!(
+        find_kernel(&summary, "lease_fence")["reason"],
+        json!("source_mismatch")
+    );
+    assert_eq!(
+        find_kernel(&summary, "l0_budget")["verified_ok"],
+        json!(true)
+    );
+    assert_eq!(
+        find_kernel(&summary, "gate_policy")["verified_ok"],
+        json!(true)
+    );
 }
 
 #[test]
 fn tampered_spec_cairn_rust_artifact_isolates_failure_to_one_kernel() {
     let fixture = Fixture::new();
     std::fs::write(
-        fixture.root.join("crates/spawn-cas/src/cas_gc_fence_verified.rs"),
+        fixture
+            .root
+            .join("crates/spawn-cas/src/cas_gc_fence_verified.rs"),
         b"// drifted\n",
     )
     .unwrap();
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["kernels_ok"], json!(10));
-    assert_eq!(find_kernel(&summary, "cas_gc_fence")["verified_ok"], json!(false));
-    assert_eq!(find_kernel(&summary, "cas_gc_fence")["reason"], json!("artifact_mismatch"));
-    assert_eq!(find_kernel(&summary, "cas_gc_fence")["artifacts_ok"], json!(0));
-    assert_eq!(find_kernel(&summary, "result_outcome")["verified_ok"], json!(true));
+    assert_eq!(
+        find_kernel(&summary, "cas_gc_fence")["verified_ok"],
+        json!(false)
+    );
+    assert_eq!(
+        find_kernel(&summary, "cas_gc_fence")["reason"],
+        json!("artifact_mismatch")
+    );
+    assert_eq!(
+        find_kernel(&summary, "cas_gc_fence")["artifacts_ok"],
+        json!(0)
+    );
+    assert_eq!(
+        find_kernel(&summary, "result_outcome")["verified_ok"],
+        json!(true)
+    );
 }
 
 #[test]
@@ -285,9 +385,18 @@ fn missing_spec_cairn_proof_fails_closed_without_panicking() {
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["kernels_ok"], json!(10));
     assert_eq!(summary["kernels_total"], json!(11));
-    assert_eq!(find_kernel(&summary, "l0_budget")["verified_ok"], json!(false));
-    assert_eq!(find_kernel(&summary, "l0_budget")["reason"], json!("proof_missing"));
-    assert_eq!(find_kernel(&summary, "tier_watermarks")["verified_ok"], json!(true));
+    assert_eq!(
+        find_kernel(&summary, "l0_budget")["verified_ok"],
+        json!(false)
+    );
+    assert_eq!(
+        find_kernel(&summary, "l0_budget")["reason"],
+        json!("proof_missing")
+    );
+    assert_eq!(
+        find_kernel(&summary, "tier_watermarks")["verified_ok"],
+        json!(true)
+    );
 }
 
 #[test]
@@ -316,7 +425,10 @@ fn path_traversal_source_entry_is_rejected() {
     fixture.write_proof(&proof);
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
-    assert_eq!(find_kernel(&summary, "gate_policy")["reason"], json!("source_missing"));
+    assert_eq!(
+        find_kernel(&summary, "gate_policy")["reason"],
+        json!("source_missing")
+    );
 }
 
 #[test]
@@ -329,7 +441,10 @@ fn dropped_intent_source_still_reports_eleven_kernels_and_fails_closed() {
     assert_eq!(summary["verified_ok"], json!(false));
     assert_eq!(summary["kernels_total"], json!(11));
     assert_eq!(summary["kernels_ok"], json!(10));
-    assert_eq!(find_kernel(&summary, "task_lifecycle")["reason"], json!("source_missing"));
+    assert_eq!(
+        find_kernel(&summary, "task_lifecycle")["reason"],
+        json!("source_missing")
+    );
 }
 
 #[test]
@@ -340,7 +455,10 @@ fn bad_schema_still_fails() {
     fixture.write_proof(&proof);
     let summary = summarize_root(&fixture.root);
     assert_eq!(summary["verified_ok"], json!(false));
-    assert_eq!(find_kernel(&summary, "gate_policy")["reason"], json!("bad_schema"));
+    assert_eq!(
+        find_kernel(&summary, "gate_policy")["reason"],
+        json!("bad_schema")
+    );
 }
 
 #[test]

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 use spawn_core::control::TaskEpisode;
-use spawn_core::grading::{GradedPreset, PresetActivity, PresetState, SkillGrade, TaskDifficulty, TaskUrgency};
+use spawn_core::grading::{
+    GradedPreset, PresetActivity, PresetState, SkillGrade, TaskDifficulty, TaskUrgency,
+};
 
 use super::canary_routing_verified::{
     CanaryAdmissibilityInput, CanaryPresetReadiness, SpawnCanaryRoutingCanaryVerdict as Verdict,
@@ -103,36 +105,41 @@ fn canary_routing_verified_kernel_enforces_all_invariants() {
     }
 }
 
-#[test]
-fn async_canary_selection_enforces_l1_l2_interval_in_flight_and_evidence() {
-    let day = 86_400_000i64;
-    let now = 30 * day;
-    let iv = 6 * 3_600_000i64;
-    let canary_ep = |id: i64, preset: &str, diff: TaskDifficulty, ts: i64| -> TaskEpisode {
-        serde_json::from_value(json!({
-            "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
-            "session_id": format!("s{id}"), "brief": "canary", "model": "default",
-            "difficulty": diff.as_str(), "preset_id": preset, "first_preset_id": preset,
-            "pinned": false, "state": "landed", "outcome": "landed",
-            "rework": 0, "quality_rejections": 0, "reroutes": 0,
-            "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
-            "review_sync_points": [], "gate_verdicts": [],
-            "assigned_seq": id, "assigned_at_ms": ts, "delivered_at_ms": ts,
-            "closed_at_ms": ts + 120_000, "updated_at_ms": ts + 120_000,
-            "stages": []
-        }))
-        .expect("valid canary test episode")
-    };
-    let catalog = vec![
+fn canary_episode(id: i64, preset: &str, diff: TaskDifficulty, ts: i64) -> TaskEpisode {
+    serde_json::from_value(json!({
+        "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": format!("s{id}"), "brief": "canary", "model": "default",
+        "difficulty": diff.as_str(), "preset_id": preset, "first_preset_id": preset,
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": 0, "quality_rejections": 0, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": id, "assigned_at_ms": ts, "delivered_at_ms": ts,
+        "closed_at_ms": ts + 120_000, "updated_at_ms": ts + 120_000,
+        "stages": []
+    }))
+    .expect("valid canary test episode")
+}
+
+fn canary_catalog() -> Vec<GradedPreset> {
+    vec![
         test_preset("l1-due", "claude", "m-l1", SkillGrade::L1),
         test_preset("l1-busy", "claude", "m-l1b", SkillGrade::L1),
         test_preset("l2-recent", "claude", "m-l2r", SkillGrade::L2),
         test_preset("l2-suff", "claude", "m-l2s", SkillGrade::L2),
         test_preset("l2-due", "claude", "m-l2d", SkillGrade::L2),
         test_preset("l3-never", "agy", "m-l3", SkillGrade::L3),
-    ];
+    ]
+}
+
+#[test]
+fn async_canary_selection_enforces_l1_l2_interval_in_flight_and_evidence() {
+    let day = 86_400_000i64;
+    let now = 30 * day;
+    let iv = 6 * 3_600_000i64;
+    let catalog = canary_catalog();
     let episodes: Vec<_> = (1..=5)
-        .map(|id| canary_ep(id, "l2-suff", TaskDifficulty::L2, now - 2 * day))
+        .map(|id| canary_episode(id, "l2-suff", TaskDifficulty::L2, now - 2 * day))
         .collect();
     let activity = vec![
         PresetActivity {
@@ -155,16 +162,26 @@ fn async_canary_selection_enforces_l1_l2_interval_in_flight_and_evidence() {
     };
 
     // L1 async picks l1-due (skips l1-busy with in_flight=1).
-    let l1_pick =
-        select_async_canary_preset(TaskDifficulty::L1, TaskUrgency::Async, &inputs, (now, iv), |_| true)
-            .expect("L1 async canary should pick l1-due");
+    let l1_pick = select_async_canary_preset(
+        TaskDifficulty::L1,
+        TaskUrgency::Async,
+        &inputs,
+        (now, iv),
+        |_| true,
+    )
+    .expect("L1 async canary should pick l1-due");
     assert_eq!(l1_pick.preset_id, "l1-due");
     assert!(l1_pick.reprobe);
 
     // L2 async picks l2-due (skips l2-recent and l2-suff).
-    let l2_pick =
-        select_async_canary_preset(TaskDifficulty::L2, TaskUrgency::Async, &inputs, (now, iv), |_| true)
-            .expect("L2 async canary should pick l2-due");
+    let l2_pick = select_async_canary_preset(
+        TaskDifficulty::L2,
+        TaskUrgency::Async,
+        &inputs,
+        (now, iv),
+        |_| true,
+    )
+    .expect("L2 async canary should pick l2-due");
     assert_eq!(l2_pick.preset_id, "l2-due");
     assert!(l2_pick.reprobe);
 
@@ -180,12 +197,24 @@ fn async_canary_selection_enforces_l1_l2_interval_in_flight_and_evidence() {
         .is_none()
     );
     assert!(
-        select_async_canary_preset(TaskDifficulty::L3, TaskUrgency::Async, &inputs, (now, iv), |_| true)
-            .is_none()
+        select_async_canary_preset(
+            TaskDifficulty::L3,
+            TaskUrgency::Async,
+            &inputs,
+            (now, iv),
+            |_| true
+        )
+        .is_none()
     );
     assert!(
-        select_async_canary_preset(TaskDifficulty::L2, TaskUrgency::Async, &inputs, (now, 0), |_| true)
-            .is_none()
+        select_async_canary_preset(
+            TaskDifficulty::L2,
+            TaskUrgency::Async,
+            &inputs,
+            (now, 0),
+            |_| true
+        )
+        .is_none()
     );
     assert!(
         select_async_canary_preset(
