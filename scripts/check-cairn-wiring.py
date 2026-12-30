@@ -40,6 +40,14 @@ KERNELS: dict[str, KernelSpec] = {
             "spawn_agent_control_lease_compute_expiry_ms",
         ),
     },
+    "canary_routing": {
+        "rust": "crates/spawn-cli/src/grading/canary_routing_verified.rs",
+        "module": "canary_routing_verified",
+        "required_fns": (
+            "spawn_canary_routing_canary_context_allowed",
+            "spawn_canary_routing_decide_canary_admissibility",
+        ),
+    },
     "cas_gc_fence": {
         "rust": "crates/spawn-cas/src/cas_gc_fence_verified.rs",
         "module": "cas_gc_fence_verified",
@@ -69,6 +77,16 @@ KERNELS: dict[str, KernelSpec] = {
             "spawn_lease_fence_validate_failover_policy",
         ),
         "go_sibling": "leases/lease_fence_verified.go",
+    },
+    "mission_halt_fence": {
+        "rust": "crates/spawn-core/src/verified/mission_halt_fence.rs",
+        "module": "mission_halt_fence",
+        "required_fns": (
+            "spawn_mission_halt_fence_settlement_strikes",
+            "spawn_mission_halt_fence_halt_strike_increments",
+            "spawn_mission_halt_fence_saturating_elapsed_ms",
+            "spawn_mission_halt_fence_auto_resume_allowed",
+        ),
     },
     "result_outcome": {
         "rust": "crates/spawn-core/src/node_proto/result_outcome_verified.rs",
@@ -205,8 +223,55 @@ def strip_rust_comments_and_strings(src: str) -> str:
 
 
 def strip_cfg_test(src: str) -> str:
-    idx = src.find("#[cfg(test)]")
-    return src if idx < 0 else src[:idx]
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        idx = src.find("#[cfg(test)]", i)
+        if idx < 0:
+            out.append(src[i:])
+            break
+        out.append(src[i:idx])
+        j = idx + len("#[cfg(test)]")
+        while j < n:
+            while j < n and src[j].isspace():
+                j += 1
+            if src.startswith("#[", j):
+                depth = 0
+                while j < n:
+                    if src[j] == "[":
+                        depth += 1
+                    elif src[j] == "]":
+                        depth -= 1
+                        if depth == 0:
+                            j += 1
+                            break
+                    j += 1
+                continue
+            break
+        if src.startswith("use ", j) or src.startswith("pub use ", j) or src.startswith("pub(", j) and " use " in src[j : j + 24]:
+            semi = src.find(";", j)
+            i = n if semi < 0 else semi + 1
+            continue
+        while j < n and src[j] not in "{;":
+            j += 1
+        if j >= n:
+            break
+        if src[j] == ";":
+            i = j + 1
+            continue
+        depth = 0
+        while j < n:
+            if src[j] == "{":
+                depth += 1
+            elif src[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        i = j
+    return "".join(out)
 
 
 def strip_decls(src: str) -> str:

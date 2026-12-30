@@ -42,6 +42,6 @@ elif [ -d web/node_modules ]; then python3 -I -c 'import shutil; shutil.rmtree("
 fi
 ln -s "$controller/web/node_modules" web/node_modules
 cd web
-node --test
-node scripts/checkDeadExports.mjs --enforce
-npm run build -- --configLoader runner
+node --test || exit 1
+node scripts/checkDeadExports.mjs --enforce || exit 1
+npm run build -- --configLoader runner || exit 1
