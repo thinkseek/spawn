@@ -247,19 +247,18 @@ export function GradingView({
                         </span>
                       </div>
                       {g.presets.length === 0 ? (
-                        <p className="max-w-[65ch] break-words px-4 py-2.5 text-caption text-faint-foreground">
+                        <div className="flex flex-col items-start gap-1.5 px-4 py-2.5 text-caption text-faint-foreground">
                           {g.id === "t1" ? (
                             <>
-                              {t("未启用。选择已定价的模型，运行 ", "Off. Choose a priced model and run ")}
-                              <code className="mt-1 inline-block max-w-full overflow-x-auto whitespace-nowrap rounded-control border border-surface-border bg-inset px-2 py-0.5 font-mono text-micro text-foreground select-all align-middle">
+                              <span>{t("未启用（L1 任务当前由 T2 承接）。选择已定价模型后运行：", "Off (L1 tasks run on T2). Choose a priced model and run:")}</span>
+                              <code data-allow-x-scroll="true" className="block max-w-full overflow-x-auto whitespace-nowrap rounded-control border border-surface-border bg-inset px-2 py-0.5 font-mono text-micro text-foreground select-all">
                                 spawn grade init-topdown --with-l1 --l1-model &lt;model&gt;
                               </code>
-                              {t("。启用前 L1 任务由 T2 承接。", ". Until then L1 tasks run on T2.")}
                             </>
                           ) : (
-                            t("此层级暂无预设。", "No presets in this tier.")
+                            <span>{t("此层级暂无预设。", "No presets in this tier.")}</span>
                           )}
-                        </p>
+                        </div>
                       ) : (
                         <ul className="divide-y divide-surface-border">
                           {g.presets.map((p) => {
