@@ -389,7 +389,7 @@ def push_snapshot(base_url: str, payload: bytes) -> dict:
         raise RuntimeError("missing ingest token (set SPAWN_COST_ROI_TOKEN_FILE or SPAWN_GRAFT_MONITOR_TOKEN_FILE)")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/api/cost/roi", data=payload, method="POST",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}", "User-Agent": "spawn-cost-roi/1.0"},
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
