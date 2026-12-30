@@ -225,5 +225,24 @@ cw "(48) reviewed set passes" "$t" "$rev" "web dependencies: the owner reviewed 
 printf 'registry=http://127.0.0.1:9/\n' >"$t/web/.npmrc"
 cw "(49) reviewed + .npmrc refused" "$t" "$rev" "web dependencies changed (web/"
 
+# 4. check-web.sh candidate failure exit-code normalization (50)-(51)
+mkdir -p "$WORK/cw-ctl/web/node_modules" "$WORK/cw-bin"
+cat >"$WORK/cw-bin/node" <<'EOF'
+#!/bin/sh
+exit "${CW_NODE_RC:-0}"
+EOF
+cat >"$WORK/cw-bin/npm" <<'EOF'
+#!/bin/sh
+exit "${CW_NPM_RC:-0}"
+EOF
+chmod +x "$WORK/cw-bin/node" "$WORK/cw-bin/npm"
+t=$(cw_t cw5)
+rc=0
+(cd "$t" && PATH="$WORK/cw-bin:$PATH" CW_NODE_RC=0 CW_NPM_RC=2 SPAWN_BASELINE_TREE=$WORK/cw-base sh "$WORK/cw-ctl/rsi/scenarios/check-web.sh") >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] && ok "(50) tsc/npm exit 2 normalized to candidate failure exit 1" || fail "(50) expected exit 1 on npm exit 2, got $rc"
+rc=0
+(cd "$t" && PATH="$WORK/cw-bin:$PATH" CW_NODE_RC=2 CW_NPM_RC=0 SPAWN_BASELINE_TREE=$WORK/cw-base sh "$WORK/cw-ctl/rsi/scenarios/check-web.sh") >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] && ok "(51) node --test exit 2 normalized to candidate failure exit 1" || fail "(51) expected exit 1 on node exit 2, got $rc"
+
 [ "$failed" -eq 0 ] && echo "test-web-install: all passed" || echo "test-web-install: $failed FAIL"
 [ "$failed" -eq 0 ]
