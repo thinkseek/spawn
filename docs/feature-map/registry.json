@@ -4909,6 +4909,7 @@
         "web/src/components/cost/CostCoverage.tsx",
         "web/src/components/cost/CostDashboard.tsx",
         "web/src/components/cost/CostReconciliation.tsx",
+        "web/src/components/cost/CostRoiPanel.tsx",
         "web/src/components/cost/CostView.tsx",
         "web/src/components/grading/EvaluatorOverview.tsx",
         "web/src/components/grading/GradingView.tsx",

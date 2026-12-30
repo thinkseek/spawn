@@ -140,6 +140,7 @@ export interface CostAnswer extends CostLandings {
   billing_tiers?: CostBillingTiers;
   coverage?: CostCoverage;
   reconciliation?: CostReconciliation;
+  roi_analysis?: CostRoiSnapshot | null;
 }
 export interface CostPrevious extends CostLandings {
   total: CostEntry;
@@ -1062,4 +1063,69 @@ export function billingTiersSummary(tiers: CostBillingTiers, locale: Locale) {
       tone: "text-muted-foreground",
     },
   ] as const;
+}
+
+export type CostTab = "overview" | "roi";
+export type RoiHealth =
+  | { kind: "Healthy" }
+  | { kind: "Watch"; alerts: number }
+  | { kind: "Alert"; alerts: number };
+
+export interface RoiWindowReport {
+  matched_tokens: number;
+  threads_analyzed: number;
+  match_rate_pct: number;
+  free_cheap_tokens: number;
+  scarce_tokens: number;
+  ark_weighted_tokens: number;
+  directions: Array<{
+    id: string; label: string; threads: number; total_tokens: number;
+    free_cheap_tokens: number; scarce_tokens: number; ark_weighted_tokens: number;
+    top_case: string; note: string;
+  }>;
+  archetypes: Array<{
+    code: string; label: string; threads: number;
+    free_cheap_tokens: number; scarce_tokens: number; ark_weighted_tokens: number;
+  }>;
+  marathons: Array<{
+    title: string; total_tokens: number; calls: number; avg_ctx_k: number;
+    pct_over_200k: number; human_msgs: number; wake_msgs: number; node: string;
+  }>;
+  gpt62: {
+    total_threads: number; total_raw_tokens: number; total_ark_weighted: number;
+    micro_review_pct: number; hard_p0_pct: number; routine_misuse_pct: number;
+  };
+  model_bench: Array<{
+    repo: string; task_kind: string; model: string; samples: number;
+    median_tokens: number; median_calls: number; median_ark_weighted: number; pass_pct: number;
+  }>;
+  tool_bloat: Array<{
+    title: string; total_tokens: number; calls: number;
+    read_cmds: number; dup_cmds: number; stdout_kb: number; pattern: string;
+  }>;
+  actions: string[];
+}
+
+export interface CostRoiSnapshot {
+  generated_at_ms: number;
+  analyzer_version: string;
+  sources: string[];
+  health: RoiHealth;
+  summary: string;
+  window_7d: RoiWindowReport;
+  window_24h: RoiWindowReport;
+}
+
+export function costTabFromHash(hash: string): CostTab {
+  const q = hash.indexOf("?");
+  if (q < 0) return "overview";
+  return new URLSearchParams(hash.slice(q + 1)).get("tab") === "roi" ? "roi" : "overview";
+}
+
+export function costRoiWindow(
+  snap: CostRoiSnapshot | null | undefined,
+  windowId: string,
+): RoiWindowReport | null {
+  if (!snap) return null;
+  return windowId === "24h" ? snap.window_24h : snap.window_7d;
 }

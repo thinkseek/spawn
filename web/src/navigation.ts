@@ -301,10 +301,15 @@ export function hashFor(route: Route, current = ""): string {
           ? "#/scorecard"
           : `#/scorecard?feature=${encodeURIComponent(route.detail)}`;
       break;
+    case "cost":
+      base =
+        routeFromHash(current).view === "cost" && queryParam(current, "tab") === "roi"
+          ? "#/cost?tab=roi"
+          : "#/cost";
+      break;
     case "graft":
     case "missions":
     case "automation":
-    case "cost":
     case "grading":
       base = `#/${route.view}`;
       break;
