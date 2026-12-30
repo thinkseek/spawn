@@ -1,6 +1,8 @@
 //! Standing automated Token ROI & micro-bloat analysis snapshot (`#/cost?tab=roi`).
-//! Closed ADT validated on ingest/read; atomic `0600` persistence (<= 256 KiB), redacted.
+//! Closed ADT validated on ingest/read; atomic `0600` persistence (<= 256 KiB), redacted,
+//! with a 30-day rolling daily history merge persisted beside `latest.json`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,10 @@ use crate::config::{env_value, read_token_file};
 const REPORT_PATH_ENV: &str = "SPAWN_COST_ROI_REPORT_PATH";
 const TOKEN_FILE_ENV: &str = "SPAWN_COST_ROI_TOKEN_FILE";
 const MAX_FILE_BYTES: usize = 256 * 1024;
+const MAX_HISTORY_BYTES: usize = 32 * 1024;
 const MAX_LIST_ITEMS: usize = 24;
+const MAX_CASE_ITEMS: usize = 8;
+const MAX_HISTORY_DAYS: usize = 30;
 static WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +33,36 @@ pub(super) enum RoiHealth {
     Healthy {},
     Watch { alerts: u16 },
     Alert { alerts: u16 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub(super) enum RoiTier {
+    High {},
+    Medium {},
+    Low {},
+    Overhead {},
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub(super) enum ModelCostTier {
+    Free {},
+    CheapPlan {},
+    ScarceQuota {},
+    HighMult {},
+    Retired {},
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoiCaseRef {
+    pub title: String,
+    pub model: String,
+    pub tokens: u64,
+    pub calls: u32,
+    pub role_tag: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,8 +75,28 @@ pub(super) struct RoiDirectionRow {
     pub free_cheap_tokens: u64,
     pub scarce_tokens: u64,
     pub ark_weighted_tokens: u64,
-    pub top_case: String,
-    pub note: String,
+    pub merged_prs: u32,
+    pub tokens_per_pr: u64,
+    pub roi_tier: RoiTier,
+    pub model_mix: String,
+    pub top_cases: Vec<RoiCaseRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RoiModelRow {
+    pub model: String,
+    pub channel: String,
+    pub tier: ModelCostTier,
+    pub multiplier_x10: u16,
+    pub threads: u32,
+    pub calls: u32,
+    pub total_tokens: u64,
+    pub ark_weighted_tokens: u64,
+    pub share_pct: u8,
+    pub ark_share_pct: u8,
+    pub top_directions: String,
+    pub top_cases: Vec<RoiCaseRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,12 +108,15 @@ pub(super) struct RoiArchetypeRow {
     pub free_cheap_tokens: u64,
     pub scarce_tokens: u64,
     pub ark_weighted_tokens: u64,
+    pub top_case: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RoiMarathonAlert {
     pub title: String,
+    pub direction: String,
+    pub model: String,
     pub total_tokens: u64,
     pub calls: u32,
     pub avg_ctx_k: u32,
@@ -77,6 +135,7 @@ pub(super) struct RoiGpt62Split {
     pub micro_review_pct: u8,
     pub hard_p0_pct: u8,
     pub routine_misuse_pct: u8,
+    pub cases: Vec<RoiCaseRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +155,8 @@ pub(super) struct RoiModelBench {
 #[serde(deny_unknown_fields)]
 pub(super) struct RoiToolBloatCase {
     pub title: String,
+    pub direction: String,
+    pub model: String,
     pub total_tokens: u64,
     pub calls: u32,
     pub read_cmds: u32,
@@ -106,13 +167,30 @@ pub(super) struct RoiToolBloatCase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct RoiHistoryPoint {
+    pub day: String,
+    pub matched_tokens: u64,
+    pub free_pct: u8,
+    pub gpt62_raw_tokens: u64,
+    pub gpt62_misuse_pct: u8,
+    pub marathons: u16,
+    pub tool_bloat: u16,
+    pub merged_prs: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RoiWindowReport {
+    pub health: RoiHealth,
+    pub summary: String,
     pub matched_tokens: u64,
     pub threads_analyzed: u32,
     pub match_rate_pct: u8,
+    pub total_merged_prs: u32,
     pub free_cheap_tokens: u64,
     pub scarce_tokens: u64,
     pub ark_weighted_tokens: u64,
+    pub models: Vec<RoiModelRow>,
     pub directions: Vec<RoiDirectionRow>,
     pub archetypes: Vec<RoiArchetypeRow>,
     pub marathons: Vec<RoiMarathonAlert>,
@@ -130,6 +208,7 @@ pub(super) struct CostRoiSnapshot {
     pub sources: Vec<String>,
     pub health: RoiHealth,
     pub summary: String,
+    pub daily_trend: Vec<RoiHistoryPoint>,
     pub window_7d: RoiWindowReport,
     pub window_24h: RoiWindowReport,
 }
@@ -138,8 +217,34 @@ fn env_nonempty(k: &str) -> Option<String> {
     env_value(k).filter(|v| !v.trim().is_empty())
 }
 
+fn valid_day(day: &str) -> bool {
+    let b = day.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .into_iter()
+            .all(|i| b[i].is_ascii_digit())
+}
+
+fn validate_health(label: &str, h: &RoiHealth) -> Result<(), String> {
+    if matches!(
+        h,
+        RoiHealth::Watch { alerts: 0 } | RoiHealth::Alert { alerts: 0 }
+    ) {
+        return Err(format!(
+            "{BAD_REQUEST}cost-roi {label}: non-healthy status requires alerts > 0"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_window(label: &str, w: &RoiWindowReport) -> Result<(), String> {
     let bad = |msg: &str| Err(format!("{BAD_REQUEST}cost-roi {label}: {msg}"));
+    validate_health(label, &w.health)?;
+    if w.summary.trim().is_empty() {
+        return bad("summary required");
+    }
     if w.match_rate_pct > 100 {
         return bad("match_rate_pct > 100");
     }
@@ -153,6 +258,7 @@ fn validate_window(label: &str, w: &RoiWindowReport) -> Result<(), String> {
         return bad("gpt62 split percentages exceed 100");
     }
     let lens = [
+        w.models.len(),
         w.directions.len(),
         w.archetypes.len(),
         w.marathons.len(),
@@ -160,11 +266,20 @@ fn validate_window(label: &str, w: &RoiWindowReport) -> Result<(), String> {
         w.tool_bloat.len(),
         w.actions.len(),
     ];
-    if lens.into_iter().any(|n| n > MAX_LIST_ITEMS) {
+    if lens.into_iter().any(|n| n > MAX_LIST_ITEMS)
+        || g.cases.len() > MAX_CASE_ITEMS
+        || w.directions
+            .iter()
+            .any(|d| d.top_cases.len() > MAX_CASE_ITEMS)
+        || w.models.iter().any(|m| m.top_cases.len() > MAX_CASE_ITEMS)
+    {
         return bad("list exceeds item bound");
     }
     if w.marathons.iter().any(|m| m.pct_over_200k > 100)
         || w.model_bench.iter().any(|b| b.pass_pct > 100)
+        || w.models
+            .iter()
+            .any(|m| m.share_pct > 100 || m.ark_share_pct > 100)
     {
         return bad("percentage field > 100");
     }
@@ -177,19 +292,53 @@ pub(super) fn validate(snap: &CostRoiSnapshot) -> Result<(), String> {
             "{BAD_REQUEST}cost-roi: analyzer_version and summary required"
         ));
     }
-    if snap.sources.len() > MAX_LIST_ITEMS {
-        return Err(format!("{BAD_REQUEST}cost-roi: too many sources"));
+    if snap.sources.len() > MAX_LIST_ITEMS || snap.daily_trend.len() > MAX_HISTORY_DAYS {
+        return Err(format!("{BAD_REQUEST}cost-roi: list exceeds bound"));
     }
-    if matches!(
-        snap.health,
-        RoiHealth::Watch { alerts: 0 } | RoiHealth::Alert { alerts: 0 }
-    ) {
-        return Err(format!(
-            "{BAD_REQUEST}cost-roi: non-healthy status requires alerts > 0"
-        ));
+    validate_health("top", &snap.health)?;
+    for pt in &snap.daily_trend {
+        if !valid_day(&pt.day) || pt.free_pct > 100 || pt.gpt62_misuse_pct > 100 {
+            return Err(format!("{BAD_REQUEST}cost-roi: invalid daily_trend point"));
+        }
     }
     validate_window("7d", &snap.window_7d)?;
     validate_window("24h", &snap.window_24h)
+}
+
+fn merge_history(
+    path: &Path,
+    incoming: &[RoiHistoryPoint],
+) -> Result<Vec<RoiHistoryPoint>, String> {
+    let hist_path = path.with_file_name("history.json");
+    let mut by_day: BTreeMap<String, RoiHistoryPoint> = BTreeMap::new();
+    if let Some(bytes) = read_bounded_file(&hist_path, MAX_HISTORY_BYTES)
+        && let Ok(existing) = serde_json::from_slice::<Vec<RoiHistoryPoint>>(&bytes)
+    {
+        for pt in existing {
+            if valid_day(&pt.day) && pt.free_pct <= 100 && pt.gpt62_misuse_pct <= 100 {
+                by_day.insert(pt.day.clone(), pt);
+            }
+        }
+    }
+    for pt in incoming {
+        by_day.insert(pt.day.clone(), pt.clone());
+    }
+    while by_day.len() > MAX_HISTORY_DAYS {
+        let Some(oldest) = by_day.keys().next().cloned() else {
+            break;
+        };
+        by_day.remove(&oldest);
+    }
+    let merged: Vec<RoiHistoryPoint> = by_day.into_values().collect();
+    if !merged.is_empty() {
+        let raw =
+            serde_json::to_vec(&merged).map_err(|e| format!("encode cost-roi history: {e}"))?;
+        if raw.len() <= MAX_HISTORY_BYTES {
+            super::hardware::write_atomic_0600(&hist_path, &raw)
+                .map_err(|e| format!("write cost-roi history: {e}"))?;
+        }
+    }
+    Ok(merged)
 }
 
 pub(super) fn report_path() -> PathBuf {
@@ -220,21 +369,22 @@ pub(super) fn ingest_bytes(bytes: &[u8], path: &Path) -> Result<CostRoiSnapshot,
     let mut value: Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("{BAD_REQUEST}invalid cost-roi snapshot: {e}"))?;
     redact_value(&mut value);
-    let snap: CostRoiSnapshot = serde_json::from_value(value)
+    let mut snap: CostRoiSnapshot = serde_json::from_value(value)
         .map_err(|e| format!("{BAD_REQUEST}invalid cost-roi snapshot: {e}"))?;
     validate(&snap)?;
-    let encoded = serde_json::to_vec(&snap).map_err(|e| format!("encode cost-roi report: {e}"))?;
-    if encoded.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "{BAD_REQUEST}cost-roi report exceeds {MAX_FILE_BYTES} bytes"
-        ));
-    }
     let _guard = WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         super::hardware::ensure_owned_private_dir(parent)
             .map_err(|e| format!("prepare cost-roi dir: {e}"))?;
+    }
+    snap.daily_trend = merge_history(path, &snap.daily_trend)?;
+    let encoded = serde_json::to_vec(&snap).map_err(|e| format!("encode cost-roi report: {e}"))?;
+    if encoded.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "{BAD_REQUEST}cost-roi report exceeds {MAX_FILE_BYTES} bytes"
+        ));
     }
     super::hardware::write_atomic_0600(path, &encoded)
         .map_err(|e| format!("write cost-roi report: {e}"))?;
@@ -312,6 +462,7 @@ pub(super) fn ingest_request(request: &mut Request) -> Result<(u16, Value), (u16
             "generated_at_ms": snap.generated_at_ms,
             "threads_7d": snap.window_7d.threads_analyzed,
             "threads_24h": snap.window_24h.threads_analyzed,
+            "history_days": snap.daily_trend.len(),
         }),
     ))
 }
