@@ -91,6 +91,7 @@ import {
   validateFeatureGraph,
 } from "../../featuresGraph";
 import { Card, Drawer, FOCUS_RING, LiveStatus, PageHeader, TONE_CHIP, chip, cx, tr, useLocale } from "../ui";
+import { CairnProofCard, cairnProofSummary } from "./CairnProofCard";
 import { FeatureInspector } from "./FeatureInspector";
 import { FeatureMindMap } from "./FeatureMindMap";
 import { RootIntentBar } from "./RootIntentBar";
@@ -631,14 +632,27 @@ export function FeatureMapView({
             ))}
           </select>
         )}
-        {!coverage && cairnProof?.verified_ok && (
-          <span data-testid="cairn-proof-badge"
-            title={tr(locale, `Cairn 证明离线校验通过：${cairnProof.units} 单元 / ${cairnProof.ops_count} 操作`, `Cairn proof verified offline: ${cairnProof.units} units / ${cairnProof.ops_count} ops`)}
-            className={cx("hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium sm:inline-flex", TONE_CHIP.ok, FOCUS_RING)}>
-            <ShieldCheck size={12} aria-hidden="true" />
-            {tr(locale, `Cairn 已验证 · ${cairnProof.units} 单元`, `Cairn verified · ${cairnProof.units} units`)}
-          </span>
-        )}
+        {!coverage && cairnProof && (() => {
+          const ps = cairnProofSummary(cairnProof);
+          const toneClass = ps.tone === "success" ? TONE_CHIP.ok : ps.tone === "warning" ? TONE_CHIP.warn : TONE_CHIP.fail;
+          const Icon = ps.tone === "success" ? ShieldCheck : ShieldAlert;
+          const counts = ps.total > 0 ? `${ps.ok}/${ps.total}` : `${cairnProof.units}`;
+          const tip = ps.failing.length > 0
+            ? tr(locale, `Cairn 证明异常 (${counts})：${ps.failing.join(", ")}`, `Cairn proof failing (${counts}): ${ps.failing.join(", ")}`)
+            : tr(locale, `Cairn 证明离线校验通过：${counts} 内核`, `Cairn proof verified offline: ${counts} kernels`);
+          return (
+            <button
+              type="button"
+              data-testid="cairn-proof-badge"
+              title={tip}
+              onClick={() => setMapInfoOpen(true)}
+              className={cx("hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium sm:inline-flex", toneClass, FOCUS_RING)}
+            >
+              <Icon size={12} aria-hidden="true" />
+              {tr(locale, `Cairn ${counts} 内核`, `Cairn ${counts}`)}
+            </button>
+          );
+        })()}
         {truthBadge}
         {!coverage && detailsButton}
         {!coverage &&
@@ -710,6 +724,7 @@ export function FeatureMapView({
                   onOpenCoverage();
                 }}
               />
+              {cairnProof && <CairnProofCard proof={cairnProof} />}
               <UnmappedNotice mission={mission} />
             </div>
           </Drawer>

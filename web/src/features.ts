@@ -748,14 +748,19 @@ function normalizeMission(v: unknown) {
 }
 export type FeatureMission = ReturnType<typeof normalizeMission>;
 
-export const normalizeCairnProof = wOptObj({
-  verified_ok: "b",
-  units: "i+",
-  ops_count: "i+",
-  ir_sha256: "s?",
-  unit_names: "s[]",
-  verified_cases: "i+?",
+const normalizeCairnKernel = wObj({
+  kernel: "s", proof: "s", verified_ok: "b", reason: "s?",
+  sources_ok: "i+", sources_total: "i+", artifacts_ok: "i+", artifacts_total: "i+",
+  verified_cases: "i+?", canonical_ir_sha256: "s?", release_llvm_ir_sha256: "s?",
+  rust_sha256: "s?", go_sha256: "s?",
 });
+
+export const normalizeCairnProof = wOptObj({
+  verified_ok: "b", units: "i+", ops_count: "i+", ir_sha256: "s?", unit_names: "s[]",
+  verified_cases: "i+?", sources_verified: "i+?", kernels_ok: "i+?", kernels_total: "i+?",
+  reason: "s?", kernels: wList(normalizeCairnKernel),
+});
+export type CairnProof = NonNullable<ReturnType<typeof normalizeCairnProof>>;
 
 export const normalizeFeatureMap = wObj({
   generated_at_ms: "n",
