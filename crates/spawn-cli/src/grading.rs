@@ -30,6 +30,7 @@ mod observability_tests;
 pub(crate) mod pillars;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
+pub(crate) mod telemetry;
 
 pub(crate) const USAGE: &str = "usage:
   spawn grade register <preset_id> --engine-label <label> --model-label <label> --cost-rank <n>
@@ -124,7 +125,10 @@ fn check_model_label(flag: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
+pub(crate) fn command_with_proof(
+    rest: &[String],
+    proof_chain_provider: Option<telemetry::ProofChainProvider>,
+) -> Result<i32, String> {
     let Some((verb, rest)) = rest.split_first() else {
         return Err(USAGE.to_string());
     };
@@ -194,7 +198,7 @@ pub(crate) fn command(rest: &[String]) -> Result<i32, String> {
         }
         "route" => resource_routing::route_command(rest)?,
         "replay" => resource_routing::replay_command(rest)?,
-        "diagnose" => evaluator_report::diagnose_command(rest)?,
+        "diagnose" => evaluator_report::diagnose_command(rest, proof_chain_provider)?,
         "eval-router" => eval_router::eval_router_command(rest)?,
         "exam" => {
             let flags = Flags::parse(rest)?;
@@ -385,6 +389,13 @@ pub(crate) fn friction_since_ms(catalog: &[GradedPreset]) -> Option<i64> {
         .filter(|p| p.is_routable())
         .map(|p| p.window_start_ms)
         .min()
+}
+
+/// Shared 30-day/preset-window floor for evaluator telemetry.
+pub(crate) fn telemetry_floor_ms(catalog: &[GradedPreset], now_ms: i64) -> i64 {
+    friction_since_ms(catalog)
+        .unwrap_or(0)
+        .max(now_ms.saturating_sub(30 * drift_matrix::DAY_MS))
 }
 
 pub(crate) fn system_friction_view_30d(

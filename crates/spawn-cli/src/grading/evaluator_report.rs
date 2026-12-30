@@ -17,6 +17,7 @@ use super::resource_routing::{
     build_live_candidates, episode_in_preset_window, load_live_routing_inputs,
     observation_from_episode, preset_window_starts,
 };
+use super::telemetry::EvaluationTelemetry;
 use crate::model_prices::Prices;
 use crate::{Flags, open_store};
 
@@ -26,7 +27,10 @@ const SLA_SECS: [(TaskDifficulty, u64); 3] = [
     (TaskDifficulty::L3, 600),
 ];
 
-pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
+pub(crate) fn diagnose_command(
+    rest: &[String],
+    proof_chain_provider: Option<super::telemetry::ProofChainProvider>,
+) -> Result<(), String> {
     let flags = Flags::parse_with_switches(rest, &["json"])?;
     super::only(&flags, &[])?;
     let store = open_store()?;
@@ -35,7 +39,17 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
     let fr = super::system_friction_view_30d(&store, &lv.catalog, now)?;
     let act = store.grading_activity().unwrap_or_default();
     let ctx = LiveEvalContext::live(&fr, &act, now, super::reprobe_interval_ms());
-    let r = api_evaluation_live(&lv.catalog, &lv.nodes, &lv.episodes, &lv.prices, &ctx);
+    let proof_chain = proof_chain_provider.map(|snapshot| snapshot(&store));
+    let telemetry =
+        super::telemetry::load_evaluation_telemetry(&store, &lv.catalog, now, proof_chain.as_ref());
+    let r = api_evaluation_live_with_telemetry(
+        &lv.catalog,
+        &lv.nodes,
+        &lv.episodes,
+        &lv.prices,
+        &ctx,
+        &telemetry,
+    );
     if flags.switch("json") {
         super::print(&r);
         return Ok(());
@@ -96,6 +110,24 @@ pub(crate) fn api_evaluation_live(
     prices: &Prices,
     ctx: &LiveEvalContext<'_>,
 ) -> Value {
+    api_evaluation_live_with_telemetry(
+        catalog,
+        nodes,
+        episodes,
+        prices,
+        ctx,
+        &EvaluationTelemetry::default(),
+    )
+}
+
+pub(crate) fn api_evaluation_live_with_telemetry(
+    catalog: &[GradedPreset],
+    nodes: &[NodeV1],
+    episodes: &[TaskEpisode],
+    prices: &Prices,
+    ctx: &LiveEvalContext<'_>,
+    telemetry: &EvaluationTelemetry,
+) -> Value {
     let (friction, now_ms, reprobe_secs) = (ctx.friction, ctx.now_ms, ctx.reprobe_interval_secs);
     let mut by_preset: BTreeMap<String, Vec<PeerTaskObservation>> = BTreeMap::new();
     let mut by_preset_diff: BTreeMap<String, BTreeMap<TaskDifficulty, Vec<PeerTaskObservation>>> =
@@ -130,11 +162,17 @@ pub(crate) fn api_evaluation_live(
     let (pillars, p_diags) =
         super::pillars::build_pillars(catalog, nodes, episodes, friction, &board, &drift, now_ms);
     diags.extend(p_diags);
+    let funnel = super::telemetry::build_funnel(catalog, episodes, now_ms, telemetry);
+    let telem_attribution =
+        super::telemetry::build_attribution(catalog, episodes, now_ms, telemetry);
+    let counterfactual = super::telemetry::build_counterfactual(catalog, episodes, prices);
+    let proof_chain = super::telemetry::build_proof_chain(catalog, episodes, now_ms, telemetry);
     let mut out = json!({
         "router_name": "EffectFirstRouter", "system_score": score, "loss_attribution": attribution,
         "model_harness_leaderboard": board, "model_harness_matrix": mh_matrix, "drift_alerts": drift,
         "scenario_matrix": matrix, "rsi_diagnostics": diags, "reprobe_interval_secs": reprobe_secs,
-        "pillars": pillars,
+        "pillars": pillars, "funnel": funnel, "attribution": telem_attribution,
+        "counterfactual": counterfactual, "proof_chain": proof_chain,
     });
     if let Some(cs) = &ctx.classifier_status {
         out["classifier_status"] = cs.clone();

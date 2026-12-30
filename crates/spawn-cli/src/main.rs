@@ -276,7 +276,9 @@ const COMMANDS: &[Command] = &[
     ),
     cmd("cost", &[cost::USAGE], cost::command),
     cmd("policy", &[admission::USAGE], admission::command),
-    cmd("grade", &[grading::USAGE], grading::command),
+    cmd("grade", &[grading::USAGE], |r| {
+        grading::command_with_proof(r, Some(serve::feature_map::proof_chain_snapshot))
+    }),
     cmd("prov", &[provenance::USAGE], provenance::command),
     cmd("scratch", &[scratch_owner::USAGE], scratch_owner::command),
     cmd("tail", &[inspect::TAIL_USAGE], |r| {

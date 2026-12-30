@@ -5101,9 +5101,17 @@ fn grading() -> Result<Value, String> {
         let ctx = crate::grading::evaluator_report::LiveEvalContext::live(
             &friction, &activity, now, reprobe_ms,
         );
-        payload["evaluation"] = crate::grading::evaluator_report::api_evaluation_live(
-            &catalog, &nodes, &episodes, &prices, &ctx,
+        let proof_chain = crate::serve::feature_map::proof_chain_snapshot(&store);
+        let telemetry = crate::grading::telemetry::load_evaluation_telemetry(
+            &store,
+            &catalog,
+            now,
+            Some(&proof_chain),
         );
+        payload["evaluation"] =
+            crate::grading::evaluator_report::api_evaluation_live_with_telemetry(
+                &catalog, &nodes, &episodes, &prices, &ctx, &telemetry,
+            );
     }
     payload["ui_eval"] = ui_eval::snapshot_json();
     payload["ui_telemetry"] = ui_eval::telemetry_summary_json();

@@ -31,7 +31,7 @@ use super::semantic_classifier::classify_task_axes;
 use crate::model_prices::Prices;
 use crate::{Flags, open_store};
 
-const STANDARD_PASS_TOKENS: [u64; 4] = [40_000, 8_000, 20_000, 120_000];
+pub(super) const STANDARD_PASS_TOKENS: [u64; 4] = [40_000, 8_000, 20_000, 120_000];
 const ROUTE_FLAGS: &[&str] = &[
     "input",
     "policy",
@@ -1236,7 +1236,7 @@ fn node_engine_slots(nodes: &[NodeV1], node_name: &str, engine: &str) -> (u64, u
     (cap, free)
 }
 
-fn per_pass_micro_usd(prices: &Prices, model_label: &str) -> Option<u64> {
+pub(super) fn per_pass_micro_usd(prices: &Prices, model_label: &str) -> Option<u64> {
     let usd = prices.usd(model_label, STANDARD_PASS_TOKENS)?;
     if !usd.is_finite() || usd < 0.0 {
         return None;

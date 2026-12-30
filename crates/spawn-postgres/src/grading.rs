@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spawn_core::event::ModelProfile;
 use spawn_core::grading::{
@@ -137,6 +137,245 @@ select (e.r ->> 'id')::bigint as task, k.mission_id as mission,
 
 const JUDGED_TASKS: &str = "select count(*)::bigint from mission_tasks where created_at_ms >= $1 \
     and (state in ('landed', 'accepted') or (state = 'cancelled' and quality_rejections > 0))";
+
+/// One task's loop-stage timestamps for `evaluation.funnel` (epoch milliseconds).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalFunnelSample {
+    /// Task identifier.
+    pub task_id: i64,
+    /// Task creation (`task.assigned`) timestamp.
+    pub created_at_ms: i64,
+    /// Worker lease: remote agent job `leased_at_ms`, else `task.delivered` timestamp.
+    pub leased_at_ms: Option<i64>,
+    /// First `task.reported` timestamp.
+    pub reported_at_ms: Option<i64>,
+    /// Gate start: remote gate job `leased_at_ms`, else `task.gated` time minus `gate_ms`.
+    pub gate_start_at_ms: Option<i64>,
+    /// Gate verdict timestamp (`task.gated` accepted for landed tasks, else latest `task.gated`).
+    pub gate_verdict_at_ms: Option<i64>,
+    /// `task.landed` timestamp.
+    pub landed_at_ms: Option<i64>,
+}
+
+/// One `task.gated` event used for attribution grouping.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalGateEvent {
+    /// Event timestamp (epoch ms).
+    pub at_ms: i64,
+    /// Gate verdict string (`accepted`, `rejected`, `aborted`, `host_fault`, ...).
+    pub verdict: String,
+    /// Scenario name, when the record names one.
+    pub scenario: Option<String>,
+    /// Verdict evidence code (wrapper reason, `main_red`, `cannot_judge`, ...).
+    pub evidence: Option<String>,
+    /// Human reason text.
+    pub reason: Option<String>,
+    /// Human note text.
+    pub note: Option<String>,
+    /// Landing-infra refusal kind, when present.
+    pub refusal_kind: Option<String>,
+    /// Remote gate job exit code, when a remote gate job ran.
+    pub exit_code: Option<i32>,
+    /// Derivable gate wall time in seconds (`gate_ms`, log total, or remote job duration).
+    pub wasted_secs: Option<u64>,
+}
+
+/// One quality-rejection review event (`task.reviewed` accepted=false, quality).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvalReviewRejection {
+    /// Event timestamp (epoch ms).
+    pub at_ms: i64,
+    /// Rejection text (reason/note).
+    pub text: Option<String>,
+    /// Derivable wall time in seconds, when known.
+    pub wasted_secs: Option<u64>,
+}
+
+/// Bounded raw telemetry backing the evaluator's funnel, attribution, and proof-chain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GradingEvalTelemetry {
+    /// Recent task funnel samples (oldest first, bounded).
+    pub funnel: Vec<EvalFunnelSample>,
+    /// Recent `task.gated` events, newest first and bounded.
+    pub gate_events: Vec<EvalGateEvent>,
+    /// Recent quality-rejection review events, newest first and bounded.
+    pub review_rejections: Vec<EvalReviewRejection>,
+    /// Total gate verdict events in the window, when queried.
+    pub gate_verdicts_total: Option<u64>,
+    /// Gate verdict events with `evidence = main_red`, when queried.
+    pub main_red_gate_events: Option<u64>,
+}
+
+const EVAL_FUNNEL: &str = r"
+with recent as (
+  select k.id,
+         k.created_at_ms,
+         k.state,
+         min(f.recorded_at_ms) filter (where f.event_type = 'task.delivered') as delivered_at_ms,
+         min(f.recorded_at_ms) filter (where f.event_type = 'task.reported') as reported_at_ms,
+         max(f.recorded_at_ms) filter (where f.event_type = 'task.landed') as landed_at_ms,
+         max(f.recorded_at_ms) filter (where f.event_type = 'task.gated') as gated_at_ms,
+         max(f.recorded_at_ms) filter (
+           where f.event_type = 'task.gated' and f.verdict = 'accepted' and k.state = 'landed'
+         ) as accepted_at_ms,
+         (array_agg(f.session_seq order by f.session_seq desc) filter (
+           where f.event_type = 'task.gated' and f.verdict = 'accepted' and k.state = 'landed'
+         ))[1] as accepted_seq,
+         (array_agg(f.session_seq order by f.session_seq desc) filter (
+           where f.event_type = 'task.gated'
+         ))[1] as gated_seq
+    from mission_tasks k
+    left join mission_task_stage_facts f on f.task_id = k.id
+   where k.created_at_ms >= $1
+   group by k.id, k.created_at_ms, k.state
+   order by k.created_at_ms desc, k.id desc
+   limit $2
+)
+select r.id as task_id,
+       r.created_at_ms,
+       coalesce(aj.leased_at_ms, r.delivered_at_ms) as leased_at_ms,
+       r.reported_at_ms,
+       coalesce(
+         gj.leased_at_ms,
+         case when r.accepted_seq is not null then r.accepted_at_ms - gm.ms
+              when r.gated_seq is not null then r.gated_at_ms - gm.ms end
+       ) as gate_start_at_ms,
+       case when r.accepted_seq is not null then r.accepted_at_ms else r.gated_at_ms end as gate_verdict_at_ms,
+       r.landed_at_ms
+  from recent r
+  left join lateral (
+      select j.leased_at_ms
+        from spawn_remote_jobs j
+       where j.task_id = r.id and j.kind = 'agent' and j.leased_at_ms is not null
+       order by j.enqueued_at_ms asc, j.job_id asc
+       limit 1
+  ) aj on true
+  left join lateral (
+      select j.leased_at_ms
+        from spawn_remote_jobs j
+       where j.task_id = r.id and j.kind in ('gate', 'gate_shadow') and j.finished_at_ms is not null
+       order by j.finished_at_ms desc, j.job_id desc
+       limit 1
+  ) gj on true
+  left join lateral (
+      select coalesce(
+          case when jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'gate_ms') = 'number'
+               then case when (e.kind -> 'detail' -> 'record' ->> 'gate_ms')::numeric >= 0
+                         then ((e.kind -> 'detail' -> 'record' ->> 'gate_ms')::numeric / 1000)::bigint
+                    end end,
+          (select ((s.m[1])::numeric / 1000)::bigint
+             from regexp_matches(e.kind -> 'detail' -> 'record' ->> 'log',
+                  '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn') with ordinality s(m, i)
+            order by s.i desc
+            limit 1)
+      ) as ms
+        from spawn_events e
+       where e.session_id = 'session_control'
+         and e.session_seq = coalesce(r.accepted_seq, r.gated_seq)
+  ) gm on true
+ order by r.created_at_ms asc, r.id asc
+";
+
+const EVAL_GATE_EVENTS: &str = r"
+with ev as (
+  select e.session_seq,
+         e.recorded_at_ms as at_ms,
+         e.kind -> 'detail' -> 'record' as r,
+         case when (e.kind -> 'detail' -> 'record' ->> 'id') ~ '^[0-9]{1,18}$'
+              then (e.kind -> 'detail' -> 'record' ->> 'id')::bigint end as task_id
+    from spawn_events e
+   where e.session_id = 'session_control'
+     and e.event_name = 'control.recorded'
+     and e.recorded_at_ms >= $1
+     and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
+   order by e.recorded_at_ms desc, e.session_seq desc
+   limit $2
+)
+select ev.session_seq,
+       ev.at_ms,
+       ev.r ->> 'verdict' as verdict,
+       coalesce(nullif(ev.r ->> 'scenario', ''),
+                nullif(ev.r -> 'fact' ->> 'scenario', ''),
+                nullif(k.scenario, '')) as scenario,
+       ev.r ->> 'evidence' as evidence,
+       ev.r ->> 'reason' as reason,
+       ev.r ->> 'note' as note,
+       ev.r ->> 'refusal_kind' as refusal_kind,
+       gj.exit_code as exit_code,
+       coalesce(
+         gm.field_secs,
+         gm.log_secs,
+         case when gj.finished_at_ms is not null
+              then greatest(0, gj.finished_at_ms - coalesce(gj.leased_at_ms, gj.enqueued_at_ms)) / 1000 end
+       ) as wasted_secs
+  from ev
+  left join mission_tasks k on k.id = ev.task_id
+  left join lateral (
+      select max(pe.recorded_at_ms) as prev_gate_ms
+        from spawn_events pe
+       where pe.session_id = 'session_control'
+         and pe.event_name = 'control.recorded'
+         and (pe.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
+         and (pe.kind -> 'detail' -> 'record' ->> 'id') = ev.r ->> 'id'
+         and pe.session_seq < ev.session_seq
+         and pe.recorded_at_ms <= ev.at_ms
+  ) prev on true
+  left join lateral (
+      select j.exit_code, j.enqueued_at_ms, j.leased_at_ms, j.finished_at_ms
+        from spawn_remote_jobs j
+       where j.task_id = ev.task_id
+         and j.kind in ('gate', 'gate_shadow')
+         and j.finished_at_ms is not null
+         and j.finished_at_ms <= ev.at_ms
+         and (prev.prev_gate_ms is null or j.finished_at_ms > prev.prev_gate_ms)
+       order by j.finished_at_ms desc, j.job_id desc
+       limit 1
+  ) gj on true
+  cross join lateral (
+      select
+        case when jsonb_typeof(ev.r -> 'gate_ms') = 'number'
+             then case when (ev.r ->> 'gate_ms')::numeric >= 0
+                       then ((ev.r ->> 'gate_ms')::numeric / 1000)::bigint
+                  end end as field_secs,
+        (select ((s.m[1])::numeric / 1000)::bigint
+           from regexp_matches(ev.r ->> 'log',
+                '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn') with ordinality s(m, i)
+          order by s.i desc
+          limit 1) as log_secs
+  ) gm
+ order by ev.at_ms desc, ev.session_seq desc
+";
+
+const EVAL_REVIEW_REJECTIONS: &str = r"
+select e.recorded_at_ms as at_ms,
+       coalesce(nullif(r.r ->> 'reason', ''), nullif(r.r ->> 'note', '')) as text
+  from spawn_events e
+  cross join lateral (select e.kind -> 'detail' -> 'record' as r) r
+ where e.session_id = 'session_control'
+   and e.event_name = 'control.recorded'
+   and e.recorded_at_ms >= $1
+   and (r.r ->> 'type') = 'task.reviewed'
+   and coalesce(r.r ->> 'accepted', '') <> 'true'
+   and lower(coalesce(r.r ->> 'quality', 'true')) <> 'false'
+   and coalesce(r.r ->> 'by', '') <> 'remote-report-refused'
+ order by e.recorded_at_ms desc, e.session_seq desc
+ limit $2
+";
+
+const EVAL_GATE_COUNTS: &str = r"
+select count(*)::bigint as total,
+       count(*) filter (
+         where (e.kind -> 'detail' -> 'record' ->> 'verdict') = 'host_fault'
+           and (e.kind -> 'detail' -> 'record' ->> 'evidence') = 'main_red'
+       )::bigint as main_red
+  from spawn_events e
+ where e.session_id = 'session_control'
+   and e.event_name = 'control.recorded'
+   and e.recorded_at_ms >= $1
+   and (e.kind -> 'detail' -> 'record' ->> 'type') = 'task.gated'
+   and (e.kind -> 'detail' -> 'record' ->> 'verdict') in
+       ('accepted', 'rejected', 'conflict', 'incompatible', 'aborted', 'stale', 'no_room', 'host_fault')
+";
 
 /// One task's system friction incident from [`PostgresStore::grading_frictions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,5 +673,57 @@ impl PostgresStore {
             (Some(event), Some(rerouted)) => Ok((event, rerouted)),
             _ => Err(StoreError::Rejected(format!("already recorded: {record}"))),
         }
+    }
+
+    /// Bounded evaluator telemetry at or after `since_ms`: funnel samples,
+    /// gate/review events, and gate verdict counts for main-green health.
+    pub fn grading_eval_telemetry(
+        &self,
+        since_ms: i64,
+        limit: i64,
+    ) -> Result<GradingEvalTelemetry, StoreError> {
+        let funnel = self.query_vec(EVAL_FUNNEL, &[&since_ms, &limit], |row| {
+            Ok(EvalFunnelSample {
+                task_id: row.get("task_id"),
+                created_at_ms: row.get("created_at_ms"),
+                leased_at_ms: row.get("leased_at_ms"),
+                reported_at_ms: row.get("reported_at_ms"),
+                gate_start_at_ms: row.get("gate_start_at_ms"),
+                gate_verdict_at_ms: row.get("gate_verdict_at_ms"),
+                landed_at_ms: row.get("landed_at_ms"),
+            })
+        })?;
+        let gate_events = self.query_vec(EVAL_GATE_EVENTS, &[&since_ms, &limit], |row| {
+            let secs: Option<i64> = row.get("wasted_secs");
+            Ok(EvalGateEvent {
+                at_ms: row.get("at_ms"),
+                verdict: row.get::<_, Option<String>>("verdict").unwrap_or_default(),
+                scenario: row.get("scenario"),
+                evidence: row.get("evidence"),
+                reason: row.get("reason"),
+                note: row.get("note"),
+                refusal_kind: row.get("refusal_kind"),
+                exit_code: row.get("exit_code"),
+                wasted_secs: secs.and_then(|s| u64::try_from(s.max(0)).ok()),
+            })
+        })?;
+        let review_rejections =
+            self.query_vec(EVAL_REVIEW_REJECTIONS, &[&since_ms, &limit], |row| {
+                Ok(EvalReviewRejection {
+                    at_ms: row.get("at_ms"),
+                    text: row.get("text"),
+                    wasted_secs: None,
+                })
+            })?;
+        let counts = self.query_one(EVAL_GATE_COUNTS, &[&since_ms])?;
+        let total: i64 = counts.get("total");
+        let main_red: i64 = counts.get("main_red");
+        Ok(GradingEvalTelemetry {
+            funnel,
+            gate_events,
+            review_rejections,
+            gate_verdicts_total: Some(u64::try_from(total.max(0)).unwrap_or(0)),
+            main_red_gate_events: Some(u64::try_from(main_red.max(0)).unwrap_or(0)),
+        })
     }
 }

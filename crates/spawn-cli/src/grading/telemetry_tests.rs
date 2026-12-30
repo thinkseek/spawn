@@ -1,0 +1,499 @@
+use std::collections::BTreeMap;
+
+use serde_json::json;
+use spawn_core::control::TaskEpisode;
+use spawn_core::event::ModelProfile;
+use spawn_core::grading::{GradedPreset, PresetState, SkillGrade};
+use spawn_postgres::{EvalFunnelSample, EvalGateEvent, EvalReviewRejection};
+
+use super::*;
+use crate::grading::SystemFrictionView;
+use crate::grading::drift_matrix::DAY_MS;
+use crate::grading::evaluator_report::{LiveEvalContext, api_evaluation_live_with_telemetry};
+use crate::model_prices::Prices;
+
+fn preset(id: &str, model: &str, grade: SkillGrade, since: i64) -> GradedPreset {
+    GradedPreset {
+        preset_id: id.into(),
+        engine_label: "claude".into(),
+        model_label: model.into(),
+        model_profile: ModelProfile::Default,
+        execution_profile: None,
+        cost_rank: 10,
+        state: PresetState::Active,
+        onboarded_grade: Some(grade),
+        calibrated_grade: Some(grade),
+        locked_grade: Some(grade),
+        window_start_ms: since,
+        cooling_until_ms: None,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        last_event: 1,
+    }
+}
+
+fn ep(
+    id: i64,
+    preset_id: &str,
+    difficulty: &str,
+    assigned: i64,
+    closed: i64,
+    rework: u32,
+    outcome: &str,
+) -> TaskEpisode {
+    serde_json::from_value(json!({
+        "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": format!("s{id}"), "brief": "task", "model": "default",
+        "difficulty": difficulty, "preset_id": preset_id, "first_preset_id": preset_id,
+        "pinned": false, "state": "landed", "outcome": outcome,
+        "rework": rework, "quality_rejections": rework, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": id, "assigned_at_ms": assigned,
+        "first_delivered_at_ms": assigned, "delivered_at_ms": assigned,
+        "closed_at_ms": closed, "updated_at_ms": closed, "stages": []
+    }))
+    .expect("valid test episode")
+}
+
+fn telemetry(floor_ms: i64) -> EvaluationTelemetry {
+    EvaluationTelemetry {
+        floor_ms: Some(floor_ms),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn funnel_percentiles_from_pg_samples_and_empty_graceful() {
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let mut t = telemetry(since);
+    for i in 0..5i64 {
+        let base = since + 1_000_000 + i * 10_000_000;
+        let sec = |s: i64| base + s * 1_000;
+        t.funnel.push(EvalFunnelSample {
+            task_id: i + 1,
+            created_at_ms: base,
+            leased_at_ms: Some(sec(1 + i)),
+            reported_at_ms: Some(sec(11 + i + 60)),
+            gate_start_at_ms: Some(sec(11 + i + 60 + 10 + i)),
+            gate_verdict_at_ms: Some(sec(11 + i + 60 + 10 + i + 30 + i)),
+            landed_at_ms: Some(sec(11 + i + 60 + 10 + i + 30 + i + 10 + i)),
+        });
+    }
+    let f = build_funnel(&catalog, &[], now, &t);
+    assert_eq!(f["sample_tasks"], json!(5));
+    assert_eq!(f["window_since_ms"], json!(since));
+    let queue = &f["queue_wait_s"];
+    assert_eq!(queue["n"], json!(5));
+    assert_eq!(queue["p50_secs"], json!(3.0));
+    assert_eq!(queue["p95_secs"], json!(5.0));
+    assert_eq!(queue["p99_secs"], json!(5.0));
+    assert_eq!(f["agent_exec_s"]["p50_secs"], json!(70.0));
+    assert_eq!(f["gate_wait_s"]["p50_secs"], json!(12.0));
+    assert_eq!(f["gate_exec_s"]["p50_secs"], json!(32.0));
+    assert_eq!(f["land_lag_s"]["p50_secs"], json!(12.0));
+    assert_eq!(f["total_cycle_s"]["p50_secs"], json!(129.0));
+
+    let empty = build_funnel(&catalog, &[], now, &telemetry(since));
+    assert_eq!(empty["sample_tasks"], json!(0));
+    for stage in [
+        "queue_wait_s",
+        "agent_exec_s",
+        "gate_wait_s",
+        "gate_exec_s",
+        "land_lag_s",
+        "total_cycle_s",
+    ] {
+        assert_eq!(empty[stage]["n"], json!(0), "{stage}");
+        assert_eq!(empty[stage]["p50_secs"], json!(null), "{stage}");
+        assert_eq!(empty[stage]["p95_secs"], json!(null), "{stage}");
+        assert_eq!(empty[stage]["p99_secs"], json!(null), "{stage}");
+    }
+}
+
+#[test]
+fn funnel_derives_loop_stages_from_replayed_episode_stages() {
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let base = 39 * DAY_MS;
+    let mut e = ep(1, "p-l2", "l2", base, base + 120_000, 0, "landed");
+    e.first_delivered_at_ms = Some(base + 10_000);
+    e.delivered_at_ms = Some(base + 10_000);
+    e.stages = serde_json::from_value(json!([
+        {"event_seq": 1, "at_ms": base + 10_000, "kind": "TaskDelivered"},
+        {"event_seq": 2, "at_ms": base + 70_000, "kind": "TaskReported"},
+        {"event_seq": 3, "at_ms": base + 100_000, "kind": "TaskGated"},
+        {"event_seq": 4, "at_ms": base + 120_000, "kind": "TaskLanded"}
+    ]))
+    .expect("stages");
+    e.gate_verdicts = serde_json::from_value(json!([{
+        "event_seq": 3, "at_ms": base + 100_000, "revision": 0,
+        "verdict": "accepted", "class": "code"
+    }]))
+    .expect("gate verdict");
+    let f = build_funnel(&catalog, &[e], now, &telemetry(since));
+    assert_eq!(f["sample_tasks"], json!(1));
+    assert_eq!(f["queue_wait_s"]["p50_secs"], json!(10.0));
+    assert_eq!(f["agent_exec_s"]["p50_secs"], json!(60.0));
+    assert_eq!(f["land_lag_s"]["p50_secs"], json!(20.0));
+    assert_eq!(f["total_cycle_s"]["p50_secs"], json!(120.0));
+    assert_eq!(f["gate_wait_s"]["n"], json!(0));
+    assert_eq!(f["gate_exec_s"]["n"], json!(0));
+}
+
+fn gate_event(verdict: &str, evidence: Option<&str>, reason: Option<&str>) -> EvalGateEvent {
+    EvalGateEvent {
+        at_ms: 1,
+        verdict: verdict.into(),
+        scenario: None,
+        evidence: evidence.map(Into::into),
+        reason: reason.map(Into::into),
+        note: None,
+        refusal_kind: None,
+        exit_code: None,
+        wasted_secs: None,
+    }
+}
+
+fn attribution_fixture(since: i64) -> (EvaluationTelemetry, Vec<TaskEpisode>) {
+    let mut t = telemetry(since);
+    let mut aborted = |scenario: &str, exit: Option<i32>, wasted: Option<u64>| {
+        let mut ev = gate_event("aborted", None, None);
+        ev.scenario = Some(scenario.into());
+        ev.exit_code = exit;
+        ev.wasted_secs = wasted;
+        t.gate_events.push(ev);
+    };
+    aborted("check-tests.sh", Some(3), Some(12));
+    aborted("check-tests.sh", Some(3), Some(8));
+    aborted("check-fmt.sh", None, None);
+    let mut hf = |evidence: &str, reason: Option<&str>, wasted: Option<u64>| {
+        let mut ev = gate_event("host_fault", Some(evidence), reason);
+        ev.wasted_secs = wasted;
+        t.gate_events.push(ev);
+    };
+    hf("tmpfs_budget_exceeded", None, Some(5));
+    hf("main_red", None, Some(2));
+    hf(
+        "gate",
+        Some("the gate cargo registry is missing anstream v1.0.0 required by the lock"),
+        None,
+    );
+    for (verdict, reason, wasted) in [
+        ("rejected", "cargo fmt --check failed", Some(3)),
+        ("rejected", "clippy denied warnings", Some(4)),
+        ("rejected", "tsc --noEmit failed", Some(5)),
+        ("rejected", "check-tests.sh failed: test x", Some(6)),
+        ("conflict", "merge conflict against main", Some(7)),
+        ("incompatible", "something else", Some(1)),
+    ] {
+        let mut ev = gate_event(verdict, None, Some(reason));
+        ev.wasted_secs = wasted;
+        t.gate_events.push(ev);
+    }
+    t.review_rejections.push(EvalReviewRejection {
+        at_ms: 2,
+        text: Some("rustfmt failed".into()),
+        wasted_secs: None,
+    });
+    let base = 39 * DAY_MS;
+    let eps = (0..4)
+        .map(|i| {
+            let rework = u32::from(i >= 2) + u32::from(i == 3);
+            ep(
+                i + 1,
+                "p-l2",
+                "l2",
+                base + i * 1_000,
+                base + 60_000 + i * 1_000,
+                rework,
+                "landed",
+            )
+        })
+        .collect();
+    (t, eps)
+}
+
+#[test]
+fn attribution_groups_aborts_host_faults_rejections_and_landing_rates() {
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let (t, eps) = attribution_fixture(since);
+    let a = build_attribution(&catalog, &eps, now, &t);
+    assert_eq!(a["gate_aborts"]["total"], json!(3));
+    assert_eq!(a["gate_aborts"]["wasted_secs"], json!(20));
+    let groups = a["gate_aborts"]["by_scenario_exit_code"]
+        .as_array()
+        .expect("groups");
+    assert_eq!(
+        groups[0],
+        json!({"scenario": "check-tests.sh", "exit_code": 3, "count": 2, "wasted_secs": 20})
+    );
+    assert_eq!(
+        groups[1],
+        json!({"scenario": "check-fmt.sh", "exit_code": null, "count": 1, "wasted_secs": null})
+    );
+    assert_eq!(a["gate_host_faults"]["total"], json!(3));
+    assert_eq!(a["gate_host_faults"]["wasted_secs"], json!(7));
+    let reasons = a["gate_host_faults"]["by_reason"]
+        .as_array()
+        .expect("reasons");
+    let reason_counts: BTreeMap<&str, u64> = reasons
+        .iter()
+        .map(|r| (r["reason"].as_str().unwrap(), r["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(reason_counts["tmpfs_budget_exceeded"], 1);
+    assert_eq!(reason_counts["main_red"], 1);
+    assert_eq!(reason_counts["registry_gap"], 1);
+    assert_eq!(a["quality_rejections"]["total"], json!(7));
+    assert_eq!(a["quality_rejections"]["wasted_secs"], json!(26));
+    let causes = &a["quality_rejections"]["by_cause"];
+    for (cause, count, wasted) in [
+        ("fmt", 2, 3),
+        ("clippy", 1, 4),
+        ("tsc", 1, 5),
+        ("test", 1, 6),
+        ("merge_conflict", 1, 7),
+        ("other", 1, 1),
+    ] {
+        assert_eq!(causes[cause]["count"], json!(count), "{cause}");
+        assert_eq!(causes[cause]["wasted_secs"], json!(wasted), "{cause}");
+    }
+    assert_eq!(a["landed_tasks"], json!(4));
+    assert_eq!(a["rework_revisions"], json!(3));
+    assert_eq!(a["rework_ratio"], json!(0.75));
+    assert_eq!(a["first_pass_landed_tasks"], json!(2));
+    assert_eq!(a["first_pass_land_rate_bps"], json!(5000));
+}
+
+#[test]
+fn attribution_guards_zero_landed_and_episode_fallback() {
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let empty = build_attribution(&catalog, &[], now, &telemetry(since));
+    assert_eq!(empty["rework_ratio"], json!(null));
+    assert_eq!(empty["first_pass_land_rate_bps"], json!(null));
+    assert_eq!(empty["gate_aborts"]["total"], json!(0));
+    assert_eq!(empty["gate_host_faults"]["total"], json!(0));
+    for cause in QUALITY_CAUSES {
+        assert_eq!(
+            empty["quality_rejections"]["by_cause"][cause]["count"],
+            json!(0)
+        );
+    }
+    let base = 39 * DAY_MS;
+    let mut e = ep(1, "p-l2", "l2", base, base + 60_000, 0, "landed");
+    e.scenario = Some("check-tests.sh".into());
+    e.gate_verdicts = serde_json::from_value(json!([
+        {"event_seq": 1, "at_ms": base + 10_000, "revision": 0, "verdict": "aborted", "class": "infrastructure"},
+        {"event_seq": 2, "at_ms": base + 20_000, "revision": 1, "verdict": "rejected", "class": "code", "note": "check-fmt.sh failed"},
+        {"event_seq": 3, "at_ms": base + 30_000, "revision": 1, "verdict": "host_fault", "class": "infrastructure", "note": "main of /repo is red on check-tests.sh"}
+    ]))
+    .expect("gates");
+    let a = build_attribution(&catalog, &[e], now, &telemetry(since));
+    assert_eq!(a["gate_aborts"]["total"], json!(1));
+    assert_eq!(
+        a["gate_host_faults"]["by_reason"][0]["reason"],
+        json!("main_red")
+    );
+    assert_eq!(
+        a["quality_rejections"]["by_cause"]["fmt"]["count"],
+        json!(1)
+    );
+}
+
+#[test]
+fn counterfactual_rows_regret_costs_canary_and_post_revise_rates() {
+    let since = 30 * DAY_MS;
+    let catalog = vec![
+        preset("cheap-l2", "gemini-helium", SkillGrade::L2, since),
+        preset("pricey-l2", "claude-opus-5-5", SkillGrade::L2, since),
+    ];
+    let base = 39 * DAY_MS;
+    let mut eps = Vec::new();
+    for i in 0..5 {
+        eps.push(ep(
+            i + 1,
+            "cheap-l2",
+            "l2",
+            base + i * 1_000,
+            base + 60_000 + i * 1_000,
+            0,
+            "landed",
+        ));
+        let rework = u32::from(i == 0);
+        let dur = if i == 4 { 200_000 } else { 120_000 };
+        eps.push(ep(
+            100 + i,
+            "pricey-l2",
+            "l2",
+            base + i * 1_000,
+            base + dur + i * 1_000,
+            rework,
+            "landed",
+        ));
+    }
+    let cf = build_counterfactual(&catalog, &eps, &Prices::built_in());
+    assert_eq!(cf["min_evidence_samples"], json!(MIN_EVIDENCE_SAMPLES));
+    assert_eq!(cf["rows_total"], json!(2));
+    assert_eq!(cf["truncated"], json!(false));
+    let rows = cf["rows"].as_array().expect("rows");
+    let cheap = rows.iter().find(|r| r["preset_id"] == "cheap-l2").unwrap();
+    let pricey = rows.iter().find(|r| r["preset_id"] == "pricey-l2").unwrap();
+    assert_eq!(cheap["difficulty"], json!("l2"));
+    assert_eq!(cheap["judged_samples"], json!(5));
+    assert_eq!(cheap["clean_first_pass_bps"], json!(10_000));
+    assert_eq!(cheap["post_revise_land_bps"], json!(null));
+    assert_eq!(cheap["p80_duration_secs"], json!(60));
+    assert_eq!(cheap["tokens_per_landed"], json!(188_000));
+    assert_eq!(cheap["canary_samples"], json!(5));
+    assert_eq!(cheap["canary_min_samples"], json!(5));
+    assert_eq!(cheap["canary_progress"], json!("5/5"));
+    assert_eq!(cheap["evidence_sufficient"], json!(true));
+    assert_eq!(pricey["clean_first_pass_bps"], json!(8000));
+    assert_eq!(pricey["post_revise_land_bps"], json!(10_000));
+    assert_eq!(pricey["revised_samples"], json!(1));
+    assert_eq!(pricey["p80_duration_secs"], json!(120));
+    assert_eq!(pricey["tokens_per_landed"], json!(225_600));
+    let (cheap_cash, pricey_cash) = (
+        cheap["cash_micro_usd_per_landed"].as_u64().unwrap(),
+        pricey["cash_micro_usd_per_landed"].as_u64().unwrap(),
+    );
+    assert!(pricey_cash > cheap_cash);
+    assert_eq!(cheap["cost_regret_micro_usd"], json!(0));
+    assert_eq!(cheap["latency_regret_secs"], json!(0));
+    assert_eq!(
+        pricey["cost_regret_micro_usd"],
+        json!(pricey_cash - cheap_cash)
+    );
+    assert_eq!(pricey["latency_regret_secs"], json!(60));
+    assert_eq!(
+        cf["best_eligible"]["l2"]["cost_preset_id"],
+        json!("cheap-l2")
+    );
+    assert_eq!(
+        cf["best_eligible"]["l2"]["latency_preset_id"],
+        json!("cheap-l2")
+    );
+}
+
+#[test]
+fn proof_chain_snapshot_uses_counts_and_episode_fallback() {
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let mut t = telemetry(since);
+    t.gate_verdicts_total = Some(10);
+    t.main_red_gate_events = Some(2);
+    t.proof_chain = ProofChainInputs {
+        cairn_kernels_verified: Some(11),
+        cairn_kernels_total: Some(11),
+        cairn_verified_ok: Some(true),
+        feature_truth_counts: Some(FeatureTruthCounts {
+            undefined: 1,
+            unproven: 2,
+            verified: 3,
+            live: 4,
+            unverified_live_drift: 5,
+        }),
+        feature_missions: Some(1),
+        baseline_ttl_state: Some("fresh".into()),
+    };
+    let pc = build_proof_chain(&catalog, &[], now, &t);
+    assert_eq!(pc["cairn_kernels_verified"], json!(11));
+    assert_eq!(pc["cairn_kernels_total"], json!(11));
+    assert_eq!(pc["cairn_verified_ok"], json!(true));
+    assert_eq!(
+        pc["feature_truth_counts"],
+        json!({"undefined": 1, "unproven": 2, "verified": 3, "live": 4, "unverified_live_drift": 5})
+    );
+    assert_eq!(pc["main_green_ratio_bps"], json!(8000));
+    assert_eq!(pc["baseline_ttl_state"], json!("fresh"));
+
+    let base = 39 * DAY_MS;
+    let mut e = ep(1, "p-l2", "l2", base, base + 60_000, 0, "landed");
+    e.gate_verdicts = serde_json::from_value(json!([
+        {"event_seq": 1, "at_ms": base + 10_000, "revision": 0, "verdict": "accepted", "class": "code"},
+        {"event_seq": 2, "at_ms": base + 20_000, "revision": 1, "verdict": "host_fault", "class": "infrastructure", "note": "main red on check-tests.sh"}
+    ]))
+    .expect("gates");
+    let fallback = build_proof_chain(&catalog, &[e], now, &telemetry(since));
+    assert_eq!(fallback["gate_verdicts_total"], json!(2));
+    assert_eq!(fallback["main_red_gate_events"], json!(1));
+    assert_eq!(fallback["main_green_ratio_bps"], json!(5000));
+    assert_eq!(fallback["baseline_ttl_state"], json!(null));
+    assert_eq!(fallback["cairn_kernels_total"], json!(null));
+}
+
+#[test]
+fn host_fault_and_rejection_classifiers_cover_real_reason_strings() {
+    assert_eq!(
+        host_fault_reason(Some("tmpfs_budget_exceeded"), None),
+        "tmpfs_budget_exceeded"
+    );
+    assert_eq!(
+        host_fault_reason(Some("agent_drained"), None),
+        "agent_drained"
+    );
+    assert_eq!(
+        host_fault_reason(
+            Some("gate"),
+            Some("the gate cargo registry is missing foo v1.2.3 required by the lock")
+        ),
+        "registry_gap"
+    );
+    assert_eq!(
+        host_fault_reason(
+            None,
+            Some("host fault: the base disagrees with itself: 001.sh")
+        ),
+        "base_disagrees"
+    );
+    assert_eq!(rejection_cause(Some("conflict"), ""), "merge_conflict");
+    assert_eq!(rejection_cause(None, "cargo fmt --check"), "fmt");
+    assert_eq!(rejection_cause(None, "clippy denied"), "clippy");
+    assert_eq!(rejection_cause(None, "tsc --noEmit"), "tsc");
+    assert_eq!(rejection_cause(None, "test foo FAILED"), "test");
+    assert_eq!(rejection_cause(None, "unknown failure"), "other");
+}
+
+#[test]
+fn evaluation_payload_includes_new_fields_alongside_pillars() {
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let friction = SystemFrictionView::default();
+    let ctx = LiveEvalContext {
+        friction: &friction,
+        activity: &[],
+        now_ms: now,
+        classifier_status: None,
+        reprobe_interval_secs: None,
+    };
+    let rep = api_evaluation_live_with_telemetry(
+        &catalog,
+        &[],
+        &[],
+        &Prices::built_in(),
+        &ctx,
+        &telemetry(since),
+    );
+    for key in [
+        "pillars",
+        "rsi_diagnostics",
+        "funnel",
+        "attribution",
+        "counterfactual",
+        "proof_chain",
+    ] {
+        assert!(rep.get(key).is_some(), "missing {key}");
+    }
+    assert_eq!(rep["funnel"]["sample_tasks"], json!(0));
+    assert_eq!(rep["attribution"]["landed_tasks"], json!(0));
+    assert_eq!(rep["counterfactual"]["rows"], json!([]));
+}

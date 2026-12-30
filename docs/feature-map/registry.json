@@ -2633,6 +2633,8 @@
         "crates/spawn-cli/src/grading/resource_routing.rs",
         "crates/spawn-cli/src/grading/resource_routing_tests.rs",
         "crates/spawn-cli/src/grading/semantic_classifier.rs",
+        "crates/spawn-cli/src/grading/telemetry.rs",
+        "crates/spawn-cli/src/grading/telemetry_tests.rs",
         "crates/spawn-cli/src/missions.rs",
         "crates/spawn-cli/src/missions/assignment.rs",
         "crates/spawn-cli/src/missions/configure.rs",
