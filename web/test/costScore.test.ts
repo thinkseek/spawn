@@ -245,6 +245,192 @@ test("cost, scorecard and fleet decisions ignore Object.prototype keys", () => {
   assert.equal(decisions.interventionsByKind?.__proto__, 1); assert.equal(decisions.interventionsByKind?.constructor, 2);
 });
 
+test("evaluation pillars parse full payload including nullable metrics and local quotas", () => {
+  const cat = G.normalizeGrading({
+    presets: [],
+    evaluation: {
+      system_score: {
+        overall_score: 76,
+        grade: "degraded",
+        clean_pass_score: 82,
+        interactive_sla_score: 67,
+        evidence_coverage_score: 80,
+        pool_readiness_score: 100,
+      },
+      pillars: {
+        performance: {
+          samples: 24,
+          waterfall: {
+            queue: { p50_secs: 4.5, p90_secs: 18 },
+            prep: { p50_secs: 8, p90_secs: 20 },
+            exec: { p50_secs: 60.5, p90_secs: 190 },
+            verify: { p50_secs: 27, p90_secs: 52 },
+          },
+          total_p50_secs: 100,
+          total_p90_secs: 280,
+          dominant_stage: "exec",
+          dominant_share_pct: 60.5,
+          score: 74,
+          ceiling_target: {
+            stage: "exec",
+            current_p90_secs: 190,
+            target_p90_secs: 120,
+            label: "Trim L2 exec p90 from 190s to 120s",
+          },
+        },
+        stability: {
+          clean_first_pass_pct: 83.3,
+          infra_friction_tax_bps: 425,
+          friction_incidents_24h: 2,
+          healthy_nodes: 3,
+          total_nodes: 4,
+          active_host_fault_strikes: 1,
+          drifted_presets: 1,
+          score: 70,
+        },
+        resource: {
+          goodput_pct: 79.2,
+          l3_overspend_pct: 12.5,
+          fleet_cpu_pct: null,
+          fleet_mem_used_pct: 61.8,
+          local_quotas: [
+            {
+              account_fp: "fp-a1",
+              account_label: "acct-main",
+              engine: "claude",
+              profile: "max",
+              family: "opus",
+              remaining_pct: 42.5,
+              reset_at_ms: 1798550000000,
+            },
+            {
+              account_fp: null,
+              account_label: null,
+              engine: "codex",
+              profile: "work",
+              family: null,
+              remaining_pct: null,
+              reset_at_ms: null,
+            },
+            { bad: true },
+          ],
+          quota_headroom_pct: 42.5,
+          near_expiry_unused_buckets: 3,
+          score: 84,
+        },
+        rsi_mode: "floor_raising",
+        weakest_pillar: "stability",
+      },
+    },
+  });
+  const p = cat.evaluation?.pillars;
+  assert.ok(p);
+  assert.equal(p.rsi_mode, "floor_raising");
+  assert.equal(p.weakest_pillar, "stability");
+  assert.equal(p.performance.samples, 24);
+  assert.deepEqual(p.performance.waterfall.queue, { p50_secs: 4.5, p90_secs: 18 });
+  assert.deepEqual(p.performance.waterfall.exec, { p50_secs: 60.5, p90_secs: 190 });
+  assert.equal(p.performance.total_p50_secs, 100);
+  assert.equal(p.performance.total_p90_secs, 280);
+  assert.equal(p.performance.dominant_stage, "exec");
+  assert.equal(p.performance.dominant_share_pct, 60.5);
+  assert.equal(p.performance.score, 74);
+  assert.deepEqual(p.performance.ceiling_target, {
+    stage: "exec",
+    current_p90_secs: 190,
+    target_p90_secs: 120,
+    label: "Trim L2 exec p90 from 190s to 120s",
+  });
+  assert.deepEqual(p.stability, {
+    clean_first_pass_pct: 83.3,
+    infra_friction_tax_bps: 425,
+    friction_incidents_24h: 2,
+    healthy_nodes: 3,
+    total_nodes: 4,
+    active_host_fault_strikes: 1,
+    drifted_presets: 1,
+    score: 70,
+  });
+  assert.equal(p.resource.goodput_pct, 79.2);
+  assert.equal(p.resource.l3_overspend_pct, 12.5);
+  assert.equal(p.resource.fleet_cpu_pct, null);
+  assert.equal(p.resource.fleet_mem_used_pct, 61.8);
+  assert.equal(p.resource.quota_headroom_pct, 42.5);
+  assert.equal(p.resource.near_expiry_unused_buckets, 3);
+  assert.equal(p.resource.score, 84);
+  assert.deepEqual(p.resource.local_quotas, [
+    {
+      account_fp: "fp-a1",
+      account_label: "acct-main",
+      engine: "claude",
+      profile: "max",
+      family: "opus",
+      remaining_pct: 42.5,
+      reset_at_ms: 1798550000000,
+    },
+    {
+      account_fp: "",
+      account_label: "",
+      engine: "codex",
+      profile: "work",
+      family: "",
+      remaining_pct: null,
+      reset_at_ms: null,
+    },
+  ]);
+
+  const ceilCat = G.normalizeGrading({
+    presets: [],
+    evaluation: {
+      system_score: { overall_score: 91, grade: "healthy", clean_pass_score: 93, interactive_sla_score: 100, evidence_coverage_score: 90, pool_readiness_score: 100 },
+      pillars: {
+        performance: { samples: 12, waterfall: { queue: { p50_secs: 1, p90_secs: 2 }, prep: { p50_secs: 2, p90_secs: 4 }, exec: { p50_secs: 30, p90_secs: 50 }, verify: { p50_secs: 10, p90_secs: 20 } }, total_p50_secs: 43, total_p90_secs: 76, dominant_stage: "exec", dominant_share_pct: 69.8, score: 90, ceiling_target: null },
+        stability: { clean_first_pass_pct: 95, infra_friction_tax_bps: 0, friction_incidents_24h: 0, healthy_nodes: 4, total_nodes: 4, active_host_fault_strikes: 0, drifted_presets: 0, score: 94 },
+        resource: { goodput_pct: 96, l3_overspend_pct: 0, fleet_cpu_pct: 35.2, fleet_mem_used_pct: null, local_quotas: [], quota_headroom_pct: 80, near_expiry_unused_buckets: 0, score: 92 },
+        rsi_mode: "ceiling_raising",
+        weakest_pillar: "performance",
+      },
+    },
+  });
+  assert.equal(ceilCat.evaluation?.pillars?.rsi_mode, "ceiling_raising");
+  assert.equal(ceilCat.evaluation?.pillars?.weakest_pillar, "performance");
+  assert.equal(ceilCat.evaluation?.pillars?.performance.ceiling_target, null);
+  assert.equal(ceilCat.evaluation?.pillars?.resource.fleet_cpu_pct, 35.2);
+  assert.equal(ceilCat.evaluation?.pillars?.resource.fleet_mem_used_pct, null);
+});
+
+test("missing, partial, or wrong-typed evaluation pillars yield undefined without throwing", () => {
+  const base = {
+    overall_score: 80,
+    grade: "healthy",
+    clean_pass_score: 85,
+    interactive_sla_score: 100,
+    evidence_coverage_score: 70,
+    pool_readiness_score: 100,
+  };
+  for (const badPillars of [
+    undefined,
+    null,
+    "oops",
+    42,
+    [],
+    {},
+    { rsi_mode: "floor_raising", weakest_pillar: "performance" },
+    { performance: {}, stability: {}, resource: {}, rsi_mode: "invalid", weakest_pillar: "performance" },
+    { performance: {}, stability: {}, resource: {}, rsi_mode: "floor_raising", weakest_pillar: "unknown" },
+    { performance: "bad", stability: {}, resource: {}, rsi_mode: "floor_raising", weakest_pillar: "stability" },
+    { performance: {}, stability: null, resource: {}, rsi_mode: "floor_raising", weakest_pillar: "resource" },
+    { performance: { samples: 1 }, stability: {}, resource: {}, rsi_mode: "floor_raising", weakest_pillar: "performance" },
+  ]) {
+    const cat = G.normalizeGrading({
+      presets: [],
+      evaluation: { system_score: base, ...(badPillars !== undefined ? { pillars: badPillars } : {}) },
+    });
+    assert.equal(cat.evaluation?.system_score.overall_score, 80);
+    assert.equal(cat.evaluation?.pillars, undefined);
+  }
+});
+
 test("cost ROI tab hash parser and window selector", () => {
   assert.equal(C.costTabFromHash("#/cost"), "overview");
   assert.equal(C.costTabFromHash("#/cost?tab=roi"), "roi");

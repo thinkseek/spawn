@@ -1,8 +1,10 @@
-import { Activity, ArrowUpRight, Compass, Gauge, GitCompare, MessageSquareText, Sparkles, Trophy } from "lucide-react";
+import { Activity, ArrowUpRight, Compass, Gauge, GitCompare, Layers, MessageSquareText, Sparkles, Trophy } from "lucide-react";
 
+import { formatPct } from "../../format.ts";
 import {
   formatBpsPercent,
   gradeTone,
+  type EvaluationPillars,
   type GradingCatalog,
   type RecommendedFit,
   type RsiDiagnosticItem,
@@ -10,7 +12,7 @@ import {
 import { openMasterWithContext } from "../../masterContext.ts";
 import { formatWindowSince } from "../../systemFriction.ts";
 import { Badge } from "../ui/badge";
-import { Card, CardHeader, FOCUS_RING, TD_CLS, TH_CLS, cx, trKey, useLocale } from "../ui";
+import { Ago, Card, CardHeader, FOCUS_RING, TD_CLS, TH_CLS, cx, trKey, useLocale } from "../ui";
 
 const FIT_LABELS: Record<RecommendedFit, [string, string, "success" | "info" | "warning" | "danger" | "purple" | "neutral"]> = {
   interactive_fast: ["交互极速主力", "Interactive fast", "success"],
@@ -84,6 +86,126 @@ function deriveDiagnostics(catalog: GradingCatalog): RsiDiagnosticItem[] {
     });
   }
   return out;
+}
+
+const PILLAR_LABELS: Record<EvaluationPillars["weakest_pillar"], [string, string]> = { performance: ["性能", "Performance"], stability: ["稳定性", "Stability"], resource: ["资源利用率", "Resource Utilization"] };
+const STAGE_LABELS: Record<string, [string, string]> = { queue: ["排队", "queue"], prep: ["准备", "prep"], exec: ["执行", "exec"], verify: ["验证", "verify"] };
+const WATERFALL_STAGES = ["queue", "prep", "exec", "verify"] as const;
+const fmtSecs = (s: number) => `${Number.isInteger(s) ? s : s.toFixed(1)}s`;
+const quotaKey = (q: EvaluationPillars["resource"]["local_quotas"][number]) =>
+  `${q.account_fp || q.account_label}|${q.engine}|${q.profile}|${q.family}`;
+const dedupeQuotas = (quotas: EvaluationPillars["resource"]["local_quotas"]) => {
+  const map = new Map<string, (typeof quotas)[number]>();
+  for (const q of quotas) {
+    const k = quotaKey(q), prev = map.get(k);
+    const qPct = q.remaining_pct ?? Infinity, pPct = prev?.remaining_pct ?? Infinity;
+    const qR = q.reset_at_ms && q.reset_at_ms > 0 ? q.reset_at_ms : Infinity;
+    const pR = prev?.reset_at_ms && prev.reset_at_ms > 0 ? prev.reset_at_ms : Infinity;
+    if (!prev || qPct < pPct || (qPct === pPct && qR < pR)) map.set(k, q);
+  }
+  return [...map.values()];
+};
+
+function ThreePillarCard({ pillars }: { pillars: EvaluationPillars }) {
+  const { t } = useLocale();
+  const { performance: perf, stability: stab, resource: res, rsi_mode, weakest_pillar } = pillars;
+  const isFloor = rsi_mode === "floor_raising";
+  const [weakZh, weakEn] = PILLAR_LABELS[weakest_pillar];
+  const weakNote = t(`最弱柱：${weakZh}`, `Weakest: ${weakEn}`);
+  const wfDenom = perf.total_p50_secs > 0 ? perf.total_p50_secs : WATERFALL_STAGES.reduce((acc, k) => acc + perf.waterfall[k].p50_secs, 0);
+  const domLabel = Object.hasOwn(STAGE_LABELS, perf.dominant_stage) ? t(...STAGE_LABELS[perf.dominant_stage]) : perf.dominant_stage;
+  const quotas = dedupeQuotas(res.local_quotas);
+  const boxCls = (id: EvaluationPillars["weakest_pillar"]) =>
+    cx("flex min-w-0 flex-col gap-2.5 rounded-md border p-3", weakest_pillar === id ? "border-warning/60 bg-warning/5" : "border-surface-border bg-inset/40");
+  const headRow = (id: EvaluationPillars["weakest_pillar"], score: number) => (
+    <div className="flex min-w-0 items-center justify-between gap-2">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <span className="truncate text-label font-semibold text-foreground" title={t(...PILLAR_LABELS[id])}>{t(...PILLAR_LABELS[id])}</span>
+        {weakest_pillar === id && <Badge tone="warning">{t("短板", "Weakest")}</Badge>}
+      </div>
+      <span className="tnum shrink-0 font-mono text-title font-semibold text-foreground">{score}<span className="text-micro font-normal text-faint-foreground">/100</span></span>
+    </div>
+  );
+  const metricGrid = (cells: ReadonlyArray<[string, string]>) => (
+    <div className="grid grid-cols-2 gap-1.5">
+      {cells.map(([label, value]) => (
+        <div key={label} className="min-w-0 rounded border border-surface-border bg-surface/60 px-2 py-1.5">
+          <div className="truncate text-micro text-muted-foreground" title={label}>{label}</div>
+          <div className="tnum truncate font-mono text-caption font-semibold text-foreground" title={value}>{value}</div>
+        </div>
+      ))}
+    </div>
+  );
+  const stabCells: Array<[string, string]> = [
+    [t("首轮净通过", "CleanPass"), formatPct(stab.clean_first_pass_pct)],
+    [t("摩擦税", "Friction tax"), formatBpsPercent(stab.infra_friction_tax_bps)],
+    [t("24h 摩擦事件", "Incidents 24h"), String(stab.friction_incidents_24h)],
+    [t("健康节点", "Healthy nodes"), `${stab.healthy_nodes}/${stab.total_nodes}`],
+    [t("宿主故障计数", "Host strikes"), String(stab.active_host_fault_strikes)],
+    [t("漂移预设", "Drifted presets"), String(stab.drifted_presets)],
+  ];
+  const resCells: Array<[string, string]> = [
+    [t("有效产出", "Goodput"), formatPct(res.goodput_pct)],
+    [t("L3 超配", "L3 overspend"), formatPct(res.l3_overspend_pct)],
+    [t("集群 CPU", "Fleet CPU"), formatPct(res.fleet_cpu_pct)],
+    [t("集群内存", "Fleet mem"), formatPct(res.fleet_mem_used_pct)],
+    [t("配额余量", "Quota headroom"), formatPct(res.quota_headroom_pct)],
+    [t("临期未用桶", "Near-expiry"), String(res.near_expiry_unused_buckets)],
+  ];
+  return (
+    <Card>
+      <CardHeader
+        icon={<Layers size={14} />}
+        title={<span>{t("三柱白盒系统评估", "Three-Pillar White-Box Evaluator")}</span>}
+        meta={<><Badge tone={isFloor ? "warning" : "success"}>{isFloor ? t("短板补强", "Floor-raising") : t("提上限", "Ceiling-raising")}</Badge><span className="min-w-0 truncate text-caption text-muted-foreground" title={weakNote}>{weakNote}</span></>}
+      />
+      <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-3">
+        <div className={boxCls("performance")}>
+          {headRow("performance", perf.score)}
+          <div className="space-y-1.5">
+            {WATERFALL_STAGES.map((k) => {
+              const st = perf.waterfall[k], share = wfDenom > 0 ? (st.p50_secs / wfDenom) * 100 : 0, isDom = perf.dominant_stage === k, lbl = t(...STAGE_LABELS[k]);
+              return (
+                <div key={k} className="min-w-0 space-y-0.5">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-micro">
+                    <span className={cx("truncate", isDom ? "font-semibold text-warning" : "text-muted-foreground")} title={lbl}>{lbl}</span>
+                    <span className="tnum shrink-0 font-mono text-foreground">{fmtSecs(st.p50_secs)}/{fmtSecs(st.p90_secs)} · {Math.round(share)}%</span>
+                  </div>
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-inset"><div className={cx("h-full rounded-full", isDom ? "bg-warning" : "bg-info")} style={{ width: `${Math.max(0, Math.min(100, share))}%` }} /></div>
+                </div>
+              );
+            })}
+          </div>
+          <div className="tnum flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-surface-border pt-2 text-micro text-muted-foreground">
+            <span>{t(`总计 ${fmtSecs(perf.total_p50_secs)}/${fmtSecs(perf.total_p90_secs)} · n=${perf.samples}`, `Total ${fmtSecs(perf.total_p50_secs)}/${fmtSecs(perf.total_p90_secs)} · n=${perf.samples}`)}</span>
+            <span>{t(`瓶颈 ${domLabel} ${formatPct(perf.dominant_share_pct)}`, `Dom ${domLabel} ${formatPct(perf.dominant_share_pct)}`)}</span>
+          </div>
+          {perf.ceiling_target && (
+            <p className="max-w-[65ch] truncate rounded border border-surface-border bg-surface/60 px-2 py-1 text-micro text-muted-foreground" title={`${perf.ceiling_target.label} (${fmtSecs(perf.ceiling_target.current_p90_secs)} → ${fmtSecs(perf.ceiling_target.target_p90_secs)})`}>{perf.ceiling_target.label}</p>
+          )}
+        </div>
+        <div className={boxCls("stability")}>{headRow("stability", stab.score)}{metricGrid(stabCells)}</div>
+        <div className={boxCls("resource")}>
+          {headRow("resource", res.score)}
+          {metricGrid(resCells)}
+          {quotas.length > 0 && (
+            <ul className="space-y-1 border-t border-surface-border pt-2">
+              {quotas.map((q) => {
+                const name = [q.engine, q.profile].filter(Boolean).join("/") || q.account_label || q.account_fp;
+                const full = [q.account_label || q.account_fp, name, q.family].filter(Boolean).join(" · ");
+                return (
+                  <li key={quotaKey(q)} className="flex min-w-0 items-center justify-between gap-2 text-micro">
+                    <span className="min-w-0 truncate font-mono text-muted-foreground" title={full}>{q.family ? `${name} · ${q.family}` : name}</span>
+                    <span className="tnum flex shrink-0 items-center gap-1.5 font-mono text-foreground">{formatPct(q.remaining_pct)}{q.reset_at_ms !== null && q.reset_at_ms > 0 && <Ago ms={q.reset_at_ms} className="text-faint-foreground" />}</span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </div>
+    </Card>
+  );
 }
 
 export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
@@ -213,6 +335,8 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
           })()}
         </div>
       </Card>
+
+      {ev.pillars && <ThreePillarCard pillars={ev.pillars} />}
 
       <Card>
         <CardHeader

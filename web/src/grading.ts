@@ -26,8 +26,11 @@ export type {
 
 import {
   isRecord as isObject,
+  readEnumOrNull,
   readMapped,
+  readNonNeg,
   readNonNegInt as readNum,
+  readOptNonNeg,
   readOptionalText as optionalText,
   wObj,
   wOptObj,
@@ -285,6 +288,41 @@ const VALID_FITS: readonly RecommendedFit[] = [
   "l3_frontier", "degraded_review", "needs_evidence", "inactive",
 ];
 
+const RSI_MODES = ["floor_raising", "ceiling_raising"] as const;
+const PILLAR_IDS = ["performance", "stability", "resource"] as const;
+const readStage = (v: unknown) => {
+  const o = isObject(v) ? v : {};
+  return { p50_secs: readNonNeg(o.p50_secs), p90_secs: readNonNeg(o.p90_secs) };
+};
+const readCeilingTarget = (v: unknown) => {
+  if (!isObject(v)) return null;
+  const stage = optionalText(v.stage), label = optionalText(v.label);
+  return stage && label ? { stage, current_p90_secs: readNonNeg(v.current_p90_secs), target_p90_secs: readNonNeg(v.target_p90_secs), label } : null;
+};
+const readLocalQuota = (v: unknown) => {
+  if (!isObject(v)) return null;
+  const account_fp = optionalText(v.account_fp) ?? "", account_label = optionalText(v.account_label) ?? "";
+  const engine = optionalText(v.engine) ?? "", profile = optionalText(v.profile) ?? "";
+  return !account_fp && !account_label && !engine && !profile
+    ? null
+    : { account_fp, account_label, engine, profile, family: optionalText(v.family) ?? "", remaining_pct: readOptNonNeg(v.remaining_pct), reset_at_ms: optNum(v.reset_at_ms) };
+};
+function normalizePillars(value: unknown) {
+  if (!isObject(value) || !isObject(value.performance) || !isObject(value.stability) || !isObject(value.resource)) return undefined;
+  const rsi_mode = readEnumOrNull(value.rsi_mode, RSI_MODES), weakest_pillar = readEnumOrNull(value.weakest_pillar, PILLAR_IDS);
+  const perf = value.performance, stab = value.stability, res = value.resource;
+  if (!rsi_mode || !weakest_pillar || !isObject(perf.waterfall)) return undefined;
+  const wf = perf.waterfall;
+  return {
+    performance: { samples: readNum(perf.samples), waterfall: { queue: readStage(wf.queue), prep: readStage(wf.prep), exec: readStage(wf.exec), verify: readStage(wf.verify) }, total_p50_secs: readNonNeg(perf.total_p50_secs), total_p90_secs: readNonNeg(perf.total_p90_secs), dominant_stage: optionalText(perf.dominant_stage) ?? "none", dominant_share_pct: readNonNeg(perf.dominant_share_pct), score: readNum(perf.score), ceiling_target: readCeilingTarget(perf.ceiling_target) },
+    stability: { clean_first_pass_pct: readNonNeg(stab.clean_first_pass_pct), infra_friction_tax_bps: readNum(stab.infra_friction_tax_bps), friction_incidents_24h: readNum(stab.friction_incidents_24h), healthy_nodes: readNum(stab.healthy_nodes), total_nodes: readNum(stab.total_nodes), active_host_fault_strikes: readNum(stab.active_host_fault_strikes), drifted_presets: readNum(stab.drifted_presets), score: readNum(stab.score) },
+    resource: { goodput_pct: readNonNeg(res.goodput_pct), l3_overspend_pct: readNonNeg(res.l3_overspend_pct), fleet_cpu_pct: optNum(res.fleet_cpu_pct), fleet_mem_used_pct: optNum(res.fleet_mem_used_pct), local_quotas: readMapped(res.local_quotas, readLocalQuota), quota_headroom_pct: readNonNeg(res.quota_headroom_pct), near_expiry_unused_buckets: readNum(res.near_expiry_unused_buckets), score: readNum(res.score) },
+    rsi_mode,
+    weakest_pillar,
+  };
+}
+export type EvaluationPillars = NonNullable<ReturnType<typeof normalizePillars>>;
+
 function normalizeEvaluation(value: unknown) {
   if (!isObject(value) || !isObject(value.system_score)) return undefined;
   const sc = value.system_score;
@@ -427,6 +465,7 @@ function normalizeEvaluation(value: unknown) {
   });
   const rawCls = isObject(value.classifier_status) ? value.classifier_status : null;
   const classifier_status = rawCls ? { mode: optionalText(rawCls.mode) ?? "auto", effective_method: optionalText(rawCls.effective_method) ?? "rule-two-axis", configured_endpoints: readNum(rawCls.configured_endpoints), cooling_endpoints: readNum(rawCls.cooling_endpoints), primary_model: optionalText(rawCls.primary_model) } : null;
+  const pillars = "pillars" in value ? normalizePillars(value.pillars) : undefined;
   return {
     router_name: optionalText(value.router_name) ?? "EffectFirstRouter",
     system_score,
@@ -438,6 +477,7 @@ function normalizeEvaluation(value: unknown) {
     rsi_diagnostics,
     classifier_status,
     reprobe_interval_secs: optNum(value.reprobe_interval_secs),
+    ...(pillars ? { pillars } : {}),
   };
 }
 export type EvaluationReport = NonNullable<ReturnType<typeof normalizeEvaluation>>;
