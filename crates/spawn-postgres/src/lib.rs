@@ -76,7 +76,7 @@ macro_rules! commit_watermark_cte {
          (select oid from pg_database where datname = current_database()) as db_oid,
          (select relnamespace from pg_class where oid = 'spawn_events'::regclass) as ns_oid
 ), locks as materialized (
-  select l.locktype, l.mode, l.granted, l.database, l.relation, l.classid, l.objid, l.objsubid, l.transactionid, l.virtualtransaction
+  select l.pid, l.locktype, l.mode, l.granted, l.database, l.relation, l.classid, l.objid, l.objsubid, l.transactionid, l.virtualtransaction
     from snap, pg_locks l
    where pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
      and ((l.locktype = 'transactionid' and l.mode = 'ExclusiveLock' and l.granted)
@@ -85,13 +85,21 @@ macro_rules! commit_watermark_cte {
 ), xip as materialized (
   select x, (select tl.virtualtransaction from locks tl
               where tl.locktype = 'transactionid'
-                and tl.transactionid = ((x::text::numeric % 4294967296)::bigint::text)::xid limit 1) as vtx
+                and tl.transactionid = ((x::text::numeric % 4294967296)::bigint::text)::xid limit 1) as vtx,
+         (select tl.pid from locks tl
+           where tl.locktype = 'transactionid'
+             and tl.transactionid = ((x::text::numeric % 4294967296)::bigint::text)::xid limit 1) as pid
     from snap, lateral pg_snapshot_xip(snap.s) as x
    where pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
+), elsewhere as materialized (
+  select a.pid from snap, pg_stat_activity a
+   where pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s)
+     and a.datname is not null and a.datname <> current_database()
 ), wm as materialized (
   select case when pg_snapshot_xmin(snap.s) = pg_snapshot_xmax(snap.s) then pg_snapshot_xmax(snap.s)
     else coalesce((select min(xip.x) from xip, snap
-      where xip.vtx is null
+      where not exists (select 1 from elsewhere e where e.pid = xip.pid)
+        and (xip.vtx is null
          or exists (select 1 from locks rl join pg_class c on c.oid = rl.relation
                      where rl.virtualtransaction = xip.vtx and rl.locktype = 'relation'
                        and rl.database = snap.db_oid and c.relnamespace = snap.ns_oid)
@@ -109,7 +117,7 @@ macro_rules! commit_watermark_cte {
                                    and c.relnamespace <> snap.ns_oid and n.nspname not in ('pg_catalog', 'information_schema')
                                    and left(n.nspname, 8) <> 'pg_temp_' and left(n.nspname, 14) <> 'pg_toast_temp_')
                                or (rl.locktype = 'advisory' and rl.database = snap.db_oid and rl.classid = 1399957400::oid
-                                   and rl.objsubid = 2 and rl.objid <> snap.ns_oid and rl.mode = 'ExclusiveLock')))),
+                                   and rl.objsubid = 2 and rl.objid <> snap.ns_oid and rl.mode = 'ExclusiveLock'))))),
       pg_snapshot_xmax(snap.s)) end as safe_xid,
     (pg_snapshot_xmin(snap.s) < pg_snapshot_xmax(snap.s) and exists (select 1 from xip where vtx is null)) as wm_raced
   from snap)"

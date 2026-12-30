@@ -11,6 +11,112 @@ export { localizeHaltReason };
 export const TODAY_MS = 24 * 3_600_000;
 export const GONE_SHOWN = 5;
 
+// ---------------------------------------------------------------------------
+// HomeView models (objective 120): what HomeView renders from, made pure.
+
+/** `act`: the owner has something to do; `know`: worth knowing, nothing to do yet. */
+export type NeedTone = "act" | "know";
+
+export interface NeedItem {
+  key: string;
+  tone: NeedTone;
+  title: string;
+  detail: string | null;
+  full?: string | null;
+  since_ms: number | null;
+  command: string | null;
+  resume?: { mission: number; halt: number } | null;
+  session: string | null;
+  judge?: string | null;
+}
+
+/** What "Needs you" holds, in words. */
+export function needsSummary(items: readonly NeedItem[]): string {
+  const act = items.filter((item) => item.tone === "act").length;
+  const know = items.length - act;
+  if (items.length === 0) return "Nothing needs you";
+  return [act > 0 ? `${act} to act on` : null, know > 0 ? `${know} to know` : null]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+export interface InFlight {
+  task_id: number | null;
+  title: string | null;
+  state: string;
+  since_ms: number | null;
+  conflicts: number;
+  earlierConflicts: number;
+  conflictText: string | null;
+}
+
+export interface MissionRow {
+  id: number | null;
+  name: string;
+  halted: string | null;
+  paused: boolean;
+  inFlight: InFlight[];
+  landedToday: number;
+  lastRejection: { task_id: number | null; verdict: string; reason: string | null; at_ms: number } | null;
+}
+
+export interface MissionsToday {
+  rows: MissionRow[];
+  quiet: Array<{ id: number | null; name: string; idle_ms: number | null; paused?: boolean }>;
+  closed: number;
+}
+
+export interface WorkingAgent {
+  session_id: string;
+  name: string;
+  task: string | null;
+  doing: string;
+  since_ms: number | null;
+}
+
+export interface AgentsNow {
+  working: WorkingAgent[];
+  idle: Array<{ session_id: string; name: string; since_ms: number | null }>;
+}
+
+export interface NotesShown {
+  shown: Array<{ text: string; at_ms: number; taskStates: string }>;
+  more: number;
+  earlier: number;
+  settled: number;
+}
+
+export interface NoteRow {
+  text: string;
+  at_ms: number;
+  settled: boolean;
+  tasks: string;
+  current: boolean;
+}
+
+export type DigestKind = "landed" | "sent back" | "stopped" | "moved" | "mission" | "alert";
+
+export interface DigestEntry {
+  at_ms: number;
+  kind: DigestKind | string;
+  text: string;
+}
+
+export interface DigestBand {
+  label: string;
+  entries: DigestEntry[];
+}
+
+export interface Digest {
+  since_ms: number;
+  away: boolean;
+  landed: number;
+  sentBack: number;
+  alerts: number;
+  entries: DigestEntry[];
+  bands: DigestBand[];
+}
+
 export function ageText(ms: number, locale: Locale = "en"): string {
   const zh = locale === "zh";
   const minutes = Math.max(0, Math.round(ms / 60_000));

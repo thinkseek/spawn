@@ -649,7 +649,9 @@
         "tasks": [],
         "agents": [],
         "commits": [],
-        "tests": [],
+        "tests": [
+          "web/test/docsContract.test.ts"
+        ],
         "deploys": [],
         "artifacts": [],
         "discussions": []
@@ -4633,7 +4635,10 @@
         "web/test/fixtures/home-recovery-blocked.json",
         "web/src/components/home/UpgradeNotices.tsx",
         "web/src/attentionTriage.ts",
-        "web/src/components/home/AttentionTriage.tsx"
+        "web/src/components/home/AttentionTriage.tsx",
+        "web/src/components/home/HomeView.tsx",
+        "web/src/interventions.ts",
+        "web/test/homeView.test.ts"
       ],
       "relations": [
         {
@@ -5311,7 +5316,8 @@
         "web/e2e/memory.mjs",
         "web/e2e/memorySoak.mjs",
         "web/test/e2eMemory.test.ts",
-        "web/test/uiEval.test.ts"
+        "web/test/uiEval.test.ts",
+        "web/test/docsContract.test.ts"
       ],
       "relations": [
         {
@@ -5388,6 +5394,11 @@
           "kind": "verifies",
           "target": "cap-web-alerts-view",
           "label": "J-UI-05: #/alerts redirect to #/inbox renders clean across viewports"
+        },
+        {
+          "kind": "verifies",
+          "target": "cap-project-documentation",
+          "label": "web/test/docsContract.test.ts: documented files, READMEs and architecture docs exist and stay non-empty"
         },
         {
           "kind": "depends_on",

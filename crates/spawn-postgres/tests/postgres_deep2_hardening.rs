@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use postgres::Client;
+use postgres::{Client, NoTls};
 use serde_json::{Value, json};
 use spawn_core::admission::{BillingPermission, DispatchEntry, GrantRelaxation, GrantScope};
 use spawn_core::id::{IdempotencyKey, SessionId};
@@ -20,7 +20,7 @@ use spawn_postgres::{
     PostgresStore,
 };
 
-use common::{admin, login_store, store};
+use common::{admin, login_store, store, url};
 
 const SPEC_SHA: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const BOOT_ID: &str = "00000000000000018796a5b4c3d2e1f2";
@@ -139,7 +139,7 @@ fn enroll_node(store: &PostgresStore, name: &str, seed: u8) -> String {
 fn p1_1_human_task_masks_restart_and_reassign_reasons_in_the_control_ledger() {
     let (store, schema) = store("deep2_human_task_mask");
     let mut client = admin(&schema);
-    let token = "ghp_27secret0123456789abcdefghijklmnop";
+    let token = format!("ghp_{}", "27secret0123456789abcdefghijklmnop");
     let reason = format!("curl -H 'Authorization: Bearer {token}'");
     let source = "/tmp/deep2-human-mask.git";
 
@@ -174,7 +174,7 @@ fn p1_1_human_task_masks_restart_and_reassign_reasons_in_the_control_ledger() {
         .unwrap()
         .get(0);
     assert!(
-        stored.contains("[redacted]") && !stored.contains(token),
+        stored.contains("[redacted]") && !stored.contains(&token),
         "{stored}"
     );
 
@@ -209,7 +209,7 @@ fn p1_1_human_task_masks_restart_and_reassign_reasons_in_the_control_ledger() {
         .unwrap()
         .get(0);
     assert!(
-        stored.contains("[redacted]") && !stored.contains(token),
+        stored.contains("[redacted]") && !stored.contains(&token),
         "{stored}"
     );
 }
@@ -596,6 +596,49 @@ fn p2_7_position_before_uses_log_order_for_nonmonotonic_timestamps() {
     assert_eq!(before.0, 0, "first logged event already meets the cutoff");
     let latest = store.position_before(Timestamp(i64::MAX)).unwrap();
     assert_eq!(latest.0, 3);
+}
+
+#[test]
+fn p2_13_position_before_ignores_transactions_in_other_databases() {
+    let (store, schema) = store("deep2_position_before_other_db");
+    // A transaction connected to another database can never write this
+    // schema's event log. One that only wrote a shared catalog (CREATE ROLE)
+    // holds an xid but no relation lock here; it must not hold this
+    // database's commit watermark back behind the events just committed.
+    let current_db: String = admin(&schema)
+        .query_one("select current_database()::text", &[])
+        .unwrap()
+        .get(0);
+    let other_db = if current_db == "postgres" {
+        "template1"
+    } else {
+        "postgres"
+    };
+    let mut config: postgres::Config = url().parse().expect("the test URL parses");
+    config.dbname(other_db);
+    let mut elsewhere = config.connect(NoTls).expect("maintenance connection");
+    let mut tx = elsewhere.transaction().expect("begin");
+    let role = common::schema_name("deep2_wm_role").replace("spawn_test_", "spawn_wm_");
+    tx.batch_execute(&format!("create role {role}"))
+        .expect("a role in another database's transaction");
+    let mut client = admin(&schema);
+    for (seq, at_ms) in [(1_i64, 300_i64), (2, 100), (3, 200)] {
+        client
+            .execute(
+                "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) \
+                 values ('agent_p', 'session_p', 'bridge', '{\"name\":\"session.noted\",\"detail\":{\"note\":\"x\"}}'::jsonb, $1, $2)",
+                &[&seq, &at_ms],
+            )
+            .unwrap();
+    }
+    let before = store.position_before(Timestamp(250)).unwrap();
+    assert_eq!(before.0, 0, "first logged event already meets the cutoff");
+    let latest = store.position_before(Timestamp(i64::MAX)).unwrap();
+    assert_eq!(
+        latest.0, 3,
+        "the other database's transaction holds no watermark"
+    );
+    tx.rollback().expect("the role rolls back");
 }
 
 #[test]

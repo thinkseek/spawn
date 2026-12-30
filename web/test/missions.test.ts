@@ -1,7 +1,7 @@
 // Missions, timeline, activity, checkpoints, recovery, episodes, policy, and shift-guard contracts.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import "./harness/tsxLoader.ts";
@@ -71,8 +71,21 @@ test("task activity liveness words", () => {
   assert.equal(ACT.livenessLabel(quietLong, "en"), "Quiet");
 });
 
+function repoRoot(): string {
+  const local = fileURLToPath(new URL("../..", import.meta.url));
+  if (existsSync(join(local, "docs"))) return local;
+  try {
+    const nm = realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)));
+    const controller = resolve(nm, "../..");
+    if (existsSync(join(controller, "docs"))) return controller;
+  } catch {
+    // Fall through to the local tree so the walk fails loudly.
+  }
+  return local;
+}
+
 test("zero suspected-stuck wording anywhere in web/src or docs", () => {
-  const root = fileURLToPath(new URL("../..", import.meta.url));
+  const root = repoRoot();
   const forbidden = [/疑似/, /An agent looks stuck/, /Possibly stalled/, /Stalled\?/];
   const walk = (dir: string, out: string[] = []): string[] => {
     for (const name of readdirSync(dir)) {

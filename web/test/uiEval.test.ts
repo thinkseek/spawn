@@ -3,8 +3,25 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-import {
+// Black-box web scenarios stage only web/ into a scratch tree and link
+// node_modules back to the controller checkout; load the controller's real
+// ui-eval module there when the staged copy has no scripts/.
+function controllerPath(rel: string): string {
+  const local = fileURLToPath(new URL(`../../${rel}`, import.meta.url));
+  if (fs.existsSync(local)) return local;
+  try {
+    const nm = fs.realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)));
+    const staged = path.resolve(nm, "../..", rel);
+    if (fs.existsSync(staged)) return staged;
+  } catch {
+    // Fall through to the local path so the import fails loudly.
+  }
+  return local;
+}
+
+const {
   aggregateProject,
   evaluateViewL1,
   loadEvalCookies,
@@ -13,7 +30,7 @@ import {
   resolveCommit,
   resolveL15,
   safeSlug,
-} from "../../scripts/ui-eval.mjs";
+} = await import(pathToFileURL(controllerPath("scripts/ui-eval.mjs")).href);
 
 const cleanMetrics = () => ({
   rootOverflow: false, clipped: [], escaped: [], occluded: [], codeOverflow: [], truncNoTitle: [],

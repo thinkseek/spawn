@@ -40,6 +40,9 @@ export function prefetchAgentDetail(): void {
   void loadAgentDetail().catch(() => {});
 }
 
+// The objective-120 HomeView contract is part of the lazy fleet route graph.
+export { HomeView } from "../home/HomeView";
+
 interface FleetViewProps {
   home: PollResult<Home>;
   fleet: PollResult<Fleet>;

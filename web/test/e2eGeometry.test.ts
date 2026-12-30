@@ -1,7 +1,9 @@
 // The browser journeys' geometric invariants (web/e2e/geometry.mjs,
 // docs/ui-blueprint.md Layer 4), checked without a browser.
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -22,6 +24,22 @@ import {
 import { ALL_NAV_VIEWS } from "../src/navigation.ts";
 
 const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+
+// Black-box web scenarios stage only web/ into a scratch tree and link
+// node_modules back to the controller checkout. Resolve repository-level
+// contracts from that checkout when the staged copy has no docs/ or scripts/.
+function repoUrl(rel: string): URL {
+  const direct = new URL(`../../${rel}`, import.meta.url);
+  if (existsSync(direct)) return direct;
+  try {
+    const nm = realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)));
+    const staged = pathToFileURL(resolve(nm, "../..", rel));
+    if (existsSync(staged)) return staged;
+  } catch {
+    // Fall through to the direct URL so the caller's read fails loudly.
+  }
+  return direct;
+}
 
 test("a header row: centres within the tolerance align, a control 4 px off does not", () => {
   // The agent drawer at 1440×900: timeline button, esc, Close.
@@ -98,7 +116,7 @@ test("requests in a window: by path and time", () => {
 });
 
 test("Feature Map UI contract: every web UI capability is contained and verified by cap-web-e2e-journeys", () => {
-  const reg = JSON.parse(readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"));
+  const reg = JSON.parse(readFileSync(repoUrl("docs/feature-map/registry.json"), "utf8"));
   const byId = new Map<string, {
     id: string;
     parent?: string;
@@ -138,7 +156,7 @@ test("Feature Map UI contract: every web UI capability is contained and verified
 
 test("Feature Map UI contract: every primary SPA route and viewport is covered by both journeys.mjs and verify-live-ui.mjs", () => {
   const journeysSrc = readFileSync(new URL("../e2e/journeys.mjs", import.meta.url), "utf8");
-  const liveUiSrc = readFileSync(new URL("../../scripts/verify-live-ui.mjs", import.meta.url), "utf8");
+  const liveUiSrc = readFileSync(repoUrl("scripts/verify-live-ui.mjs"), "utf8");
 
   const requiredHashes = [
     ...ALL_NAV_VIEWS.map((v) => `#/${v}`),

@@ -3,7 +3,9 @@
 // validation, identity reconciliation, active spine, layout/geometry and
 // zoom/gesture tables. Dense tables over the real graph module.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 
 import { normalizeFeatureMap } from "../src/features.ts";
@@ -214,8 +216,21 @@ test("gesture/escape transitions and node titles behave deterministically", () =
   assert.ok(mindMapNodeTitle(tree.nodes[tree.rootId], "en", "Core").length > 0);
 });
 
+function repoUrl(rel: string): URL {
+  const direct = new URL(`../../${rel}`, import.meta.url);
+  if (existsSync(direct)) return direct;
+  try {
+    const nm = realpathSync(fileURLToPath(new URL("../node_modules", import.meta.url)));
+    const staged = pathToFileURL(resolve(nm, "../..", rel));
+    if (existsSync(staged)) return staged;
+  } catch {
+    // Fall through to the direct URL so the caller's read fails loudly.
+  }
+  return direct;
+}
+
 test("real registry graph builds without throwing", () => {
-  const registry = JSON.parse(readFileSync(new URL("../../docs/feature-map/registry.json", import.meta.url), "utf8"));
+  const registry = JSON.parse(readFileSync(repoUrl("docs/feature-map/registry.json"), "utf8"));
   const mission = makeMission(registry.features.slice(0, 40));
   const layout = layoutMindMap(buildFeatureMindMapTree(mission), { width: 1400, height: 900 });
   assert.ok(layout.nodes.length > 0);
