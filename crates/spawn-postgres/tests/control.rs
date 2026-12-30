@@ -7,7 +7,7 @@ use postgres::Client;
 use serde_json::{Value, json};
 
 mod common;
-use common::{admin, store, url};
+use common::{admin, store};
 use spawn_postgres::{PostgresStore, PushRequest};
 
 fn tables(client: &mut Client) -> Value {
@@ -73,8 +73,11 @@ fn accept_gated(store: &PostgresStore, task: i64, rev: i64, cand: &str, scens: i
 
 #[test]
 fn control_fold_reconfigure_residents_cancel_and_lock_contract() {
-    let (store, schema) = store("ctrl_fold");
-    let mut client = admin(&schema);
+    // Dedicated database so database-scoped L1 (1399957337) never contends with sibling tests
+    // when `mission_close(..., "dropped", ...)` acquires L1.
+    let db = spawn_postgres::testing::TestDatabase::new("ctrl_fold");
+    let store = db.store();
+    let mut client = postgres::Client::connect(db.url(), postgres::NoTls).unwrap();
 
     let m = store
         .mission_add("core", &json!(["/srv/a.git"]), "human")
@@ -148,13 +151,13 @@ fn control_fold_reconfigure_residents_cancel_and_lock_contract() {
         ("cancelled", 1)
     );
 
-    assert_unfinished_close_disk_and_lock(&store, &schema, &mut client, m);
+    assert_unfinished_close_disk_and_lock(&store, db.url(), &mut client, m);
     fold_stable(&mut client, "after fold/resident/close/host_disk");
 }
 
 fn assert_unfinished_close_disk_and_lock(
     store: &PostgresStore,
-    schema: &common::Schema,
+    db_url: &str,
     client: &mut Client,
     m: i64,
 ) {
@@ -201,9 +204,8 @@ fn assert_unfinished_close_disk_and_lock(
     store.host_record(&disk).unwrap();
     assert_eq!(store.host_disk().unwrap().as_array().unwrap().len(), 1);
 
-    let second = PostgresStore::connect_in_schema_with_options(
-        &url(),
-        schema,
+    let second = PostgresStore::connect_with_options(
+        db_url,
         &spawn_postgres::testing::test_connect_options(),
     )
     .unwrap();
@@ -212,8 +214,11 @@ fn assert_unfinished_close_disk_and_lock(
 
 #[test]
 fn control_gate_verdicts_landings_halts_and_faults_contract() {
-    let (store, schema) = store("ctrl_gate");
-    let mut client = admin(&schema);
+    // Dedicated database so database-scoped L1 (1399957337) never contends with sibling tests
+    // during `landing_hold` and `mission_close(..., "dropped", ...)`.
+    let db = spawn_postgres::testing::TestDatabase::new("ctrl_gate");
+    let store = db.store();
+    let mut client = postgres::Client::connect(db.url(), postgres::NoTls).unwrap();
 
     let m1 = gate_mission(&store, "m1", "/srv/shared.git", "gate");
     let m2 = gate_mission(&store, "m2", "/srv/shared.git", "gate");
@@ -387,11 +392,12 @@ fn control_objective_workers_and_history_contract() {
 
 #[test]
 fn landing_late_gated_without_l1_cannot_escape_or_enable_cancel() {
-    let (store, schema) = store("ctrl_land_race");
-    let mut client = admin(&schema);
-    let lander = PostgresStore::connect_in_schema_with_options(
-        &url(),
-        &schema,
+    // Dedicated database so database-scoped L1 (1399957337) never contends with sibling tests.
+    let db = spawn_postgres::testing::TestDatabase::new("ctrl_land_race");
+    let store = db.store();
+    let mut client = postgres::Client::connect(db.url(), postgres::NoTls).unwrap();
+    let lander = PostgresStore::connect_with_options(
+        db.url(),
         &spawn_postgres::testing::test_connect_options(),
     )
     .unwrap();
