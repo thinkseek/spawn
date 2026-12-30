@@ -1,5 +1,5 @@
-//! Offline fail-closed SHA-256 summary of all 15 Cairn proof kernels:
-//! the 4 sealed `spec/intent/cairn.proof.json` kernels plus the 11 per-kernel
+//! Offline fail-closed SHA-256 summary of all Cairn proof kernels:
+//! the 4 sealed `spec/intent/cairn.proof.json` kernels plus all per-kernel
 //! `spec/cairn/*.proof.json` proofs. Always returns a value; never fails the endpoint.
 
 use std::path::{Path, PathBuf};
@@ -82,7 +82,7 @@ macro_rules! spec_kernel {
     };
 }
 
-const SPEC_KERNELS: [SpecKernel; 11] = [
+const SPEC_KERNELS: [SpecKernel; 13] = [
     spec_kernel!(
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs"
@@ -90,6 +90,10 @@ const SPEC_KERNELS: [SpecKernel; 11] = [
     spec_kernel!(
         "baseline_ttl_fence",
         "crates/spawn-cli/src/serve/feature_map/baseline_ttl_fence_verified.rs"
+    ),
+    spec_kernel!(
+        "canary_routing",
+        "crates/spawn-cli/src/grading/canary_routing_verified.rs"
     ),
     spec_kernel!(
         "cas_gc_fence",
@@ -116,6 +120,10 @@ const SPEC_KERNELS: [SpecKernel; 11] = [
         "crates/spawn-core/src/node_proto/lease_fence_verified.rs"
     ),
     spec_kernel!(
+        "mission_halt_fence",
+        "crates/spawn-core/src/verified/mission_halt_fence.rs"
+    ),
+    spec_kernel!(
         "result_outcome",
         "crates/spawn-core/src/node_proto/result_outcome_verified.rs"
     ),
@@ -133,14 +141,24 @@ pub(super) fn summary() -> Value {
     resolve_root().map_or_else(summarize_embedded, |root| summarize_root(&root))
 }
 
-/// Verify compile-time embedded sealed manifests and repo artifacts for all 15 kernels.
+/// Verify compile-time embedded sealed manifests and repo artifacts for all registered kernels.
 pub(super) fn summarize_embedded() -> Value {
     summarize_with(|rel| embedded_bytes(rel).map(<[u8]>::to_vec))
 }
 
-/// Verify all 15 manifests under `root` and build the unified summary.
+/// Verify all registered manifests under `root` and build the unified summary.
 pub(super) fn summarize_root(root: &Path) -> Value {
     summarize_with(|rel| std::fs::read(root.join(rel)).ok())
+}
+
+#[cfg(test)]
+pub(super) fn registered_spec_kernels() -> Vec<(&'static str, &'static str)> {
+    SPEC_KERNELS.iter().map(|k| (k.name, k.rust_rel)).collect()
+}
+
+#[cfg(test)]
+pub(super) fn is_embedded(rel: &str) -> bool {
+    embedded_bytes(rel).is_some()
 }
 
 fn embedded_bytes(rel: &str) -> Option<&'static [u8]> {
@@ -286,7 +304,7 @@ fn verify_spec_kernel(spec: &SpecKernel, read_file: &impl Fn(&str) -> Option<Vec
             &Value::Null,
         );
     };
-    let (header_reason, _) = check_header(&proof);
+    let (header_reason, _) = check_spec_header(&proof);
     let (src_reason, src_ok, src_total, _, _, _) =
         check_sources(&proof, "spec/cairn", read_file, false);
     let want = proof
@@ -361,6 +379,24 @@ fn check_sources<'a>(
         statuses.push((rel, r));
     }
     (reason, ok, sources.len(), statuses, units, ops)
+}
+
+fn check_spec_header(proof: &Value) -> (Option<&'static str>, Value) {
+    if proof.get("schema").and_then(Value::as_str) != Some("cairn.proof.v1") {
+        let ir = proof
+            .get("canonical_ir_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return (
+            Some("bad_schema"),
+            if is_hex64(ir) { json!(ir) } else { Value::Null },
+        );
+    }
+    match proof.get("canonical_ir_sha256") {
+        Some(Value::Null) => (None, Value::Null),
+        Some(Value::String(ir)) if is_hex64(ir) => (None, json!(ir)),
+        _ => (Some("bad_ir_hash"), Value::Null),
+    }
 }
 
 fn check_header(proof: &Value) -> (Option<&'static str>, Value) {
