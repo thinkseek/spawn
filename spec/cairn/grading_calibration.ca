@@ -1,0 +1,264 @@
+// Formally verified preset calibration hysteresis kernel for
+// `crates/spawn-core/src/grading.rs` (`calibrate_preset`).
+//
+// Constants anchored to `crates/spawn-core/src/grading.rs`:
+//   - `CALIBRATION_WINDOW = 10`
+//   - `DEMOTE_MIN_TOTAL = 5`, `DEMOTE_BELOW_PERCENT = 60`
+//   - `RESTORE_MIN_TOTAL = 8`, `RESTORE_AT_PERCENT = 90`
+//   - Tier P80 SLA thresholds: L1 = 360s, L2 = 540s, L3 = 780s
+//
+// Invariants enforced with zero heap allocation (`mem <= 0B`, `trace forbid io`):
+//   1. Guards run before outcome checks: locked -> non-routable -> ungraded.
+//   2. Small-total saturation: `total < 5` always yields `HoldTooFew` (never
+//      demotes, disables, or restores).
+//   3. Deadband `[60%, 90%)`: without a P80 tail breach, any pass rate with
+//      `clean_pass * 100 >= total * 60` and `clean_pass * 100 < total * 90`
+//      always holds (`HoldWithinBand`) — zero oscillation.
+//   4. Demote / Disable: requires `total >= 5` and either `< 60%` clean pass or
+//      `tail_breach` (`exec_count >= 5 && p80_exec_secs > tier_sla_secs(grade)`);
+//      at `L1` it yields `Disable`, at `L2`/`L3` it yields `Demote`.
+//   5. Restore: requires `total >= 8`, `>= 90%` clean pass, `timeout_count == 0`,
+//      no `tail_breach`, and `has_onboarded && calibrated < onboarded`.
+//   6. Overflow-free exact percentage predicates over all `i64`:
+//      `< 60%` via `3*q + ceil(3*r/5)` (`total = 5*q + r`),
+//      `>= 90%` via `total - total / 10`.
+
+unit spawn.grading_calibration v1
+
+type SkillGrade = L1 | L2 | L3
+
+type OnboardedGrade = None | OnboardedL1 | OnboardedL2 | OnboardedL3
+
+type PresetEligibility = Locked | NotRoutable | Ungraded | Eligible
+
+type CalibrationAction = HoldLocked
+  | HoldNotRoutable
+  | HoldUngraded
+  | HoldTooFew
+  | HoldWithinBand
+  | Demote
+  | Disable
+  | Restore
+
+// Tier P80 execution-duration SLA (seconds) used by calibration tail-breach detection.
+op tier_sla_secs(grade: SkillGrade) -> i64
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when grade == SkillGrade.L1 => out == 360i64
+  rule   when grade == SkillGrade.L2 => out == 540i64
+  rule   when grade == SkillGrade.L3 => out == 780i64
+{
+  match grade {
+    SkillGrade.L1 => { return 360i64; }
+    SkillGrade.L2 => { return 540i64; }
+    SkillGrade.L3 => { return 780i64; }
+  }
+}
+
+// Strict ordering on skill grades (`L1 < L2 < L3`).
+op grade_lt(a: SkillGrade, b: SkillGrade) -> bool
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when a == b => out == false
+  rule   when a == SkillGrade.L3 => out == false
+  rule   when b == SkillGrade.L1 => out == false
+  rule   when a == SkillGrade.L1 && (b == SkillGrade.L2 || b == SkillGrade.L3) => out == true
+  rule   when a == SkillGrade.L2 && b == SkillGrade.L3 => out == true
+{
+  if a == SkillGrade.L1 {
+    return b == SkillGrade.L2 || b == SkillGrade.L3;
+  }
+  if a == SkillGrade.L2 {
+    return b == SkillGrade.L3;
+  }
+  return false;
+}
+
+// Nearest-rank P80 0-based index: `max(1, ceil(n * 80 / 100)) - 1` (`0` for `n <= 0`).
+// Written without `n * 80` multiplication overflow: `n - floor(n / 5) - 1`.
+op p80_rank_index(sample_count: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when sample_count <= 0i64 => out == 0i64
+  rule   when sample_count == 1i64 => out == 0i64
+  rule   when sample_count == 5i64 => out == 3i64
+  rule   when sample_count == 10i64 => out == 7i64
+  rule   when sample_count > 0i64 => out >= 0i64 && out < sample_count
+{
+  if sample_count <= 0i64 {
+    return 0i64;
+  }
+  let rank: i64 = sample_count - sample_count / 5i64;
+  if rank <= 1i64 {
+    return 0i64;
+  }
+  return rank - 1i64;
+}
+
+// True iff at least `DEMOTE_MIN_TOTAL` (5) execution timings exist and their
+// nearest-rank P80 exceeds the tier SLA (`L1=360s`, `L2=540s`, `L3=780s`).
+op is_tail_breach(grade: SkillGrade, exec_count: i64, p80_exec_secs: i64) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when exec_count < 5i64 => out == false
+  rule   when exec_count >= 5i64 && grade == SkillGrade.L1 => out == (p80_exec_secs > 360i64)
+  rule   when exec_count >= 5i64 && grade == SkillGrade.L2 => out == (p80_exec_secs > 540i64)
+  rule   when exec_count >= 5i64 && grade == SkillGrade.L3 => out == (p80_exec_secs > 780i64)
+{
+  if exec_count < 5i64 {
+    return false;
+  }
+  return p80_exec_secs > tier_sla_secs(grade);
+}
+
+// Exact overflow-free predicate equivalent to `clean_pass * 100 < total * 60`
+// for `total >= 1` (`0 <= clean_pass <= total` when clamped).
+// Uses `ceil(3 * total / 5) = 3 * q + ceil(3 * r / 5)` where `total = 5*q + r`.
+op below_demote_percent(clean_pass: i64, total: i64) -> bool
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when total <= 0i64 => out == false
+  rule   when total > 0i64 && clean_pass <= 0i64 => out == true
+  rule   when total > 0i64 && clean_pass >= total => out == false
+  rule   when total == 5i64 => out == (clean_pass < 3i64)
+  rule   when total == 6i64 => out == (clean_pass < 4i64)
+  rule   when total == 7i64 => out == (clean_pass < 5i64)
+  rule   when total == 8i64 => out == (clean_pass < 5i64)
+  rule   when total == 9i64 => out == (clean_pass < 6i64)
+  rule   when total == 10i64 => out == (clean_pass < 6i64)
+{
+  if total <= 0i64 {
+    return false;
+  }
+  if clean_pass <= 0i64 {
+    return true;
+  }
+  if clean_pass >= total {
+    return false;
+  }
+  let q: i64 = total / 5i64;
+  let r: i64 = total % 5i64;
+  let rem_ceil: i64 = 0i64;
+  if r == 1i64 {
+    rem_ceil = 1i64;
+  } else {
+    if r == 2i64 || r == 3i64 {
+      rem_ceil = 2i64;
+    } else {
+      if r == 4i64 {
+        rem_ceil = 3i64;
+      }
+    }
+  }
+  return clean_pass < q * 3i64 + rem_ceil;
+}
+
+// Exact overflow-free predicate equivalent to `clean_pass * 100 >= total * 90`
+// for `total >= 1` (`ceil(9 * total / 10) = total - floor(total / 10)`).
+op at_restore_percent(clean_pass: i64, total: i64) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when total <= 0i64 => out == false
+  rule   when total > 0i64 && clean_pass <= 0i64 => out == false
+  rule   when total > 0i64 && clean_pass >= total => out == true
+  rule   when total == 8i64 => out == (clean_pass >= 8i64)
+  rule   when total == 9i64 => out == (clean_pass >= 9i64)
+  rule   when total == 10i64 => out == (clean_pass >= 9i64)
+{
+  if total <= 0i64 {
+    return false;
+  }
+  if clean_pass <= 0i64 {
+    return false;
+  }
+  if clean_pass >= total {
+    return true;
+  }
+  return clean_pass >= total - total / 10i64;
+}
+
+// Guard precedence classifier: `locked` > `!routable` > `!has_calibrated` > `Eligible`.
+op classify_eligibility(locked: bool, routable: bool, has_calibrated: bool) -> PresetEligibility
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when locked => out == PresetEligibility.Locked
+  rule   when !locked && !routable => out == PresetEligibility.NotRoutable
+  rule   when !locked && routable && !has_calibrated => out == PresetEligibility.Ungraded
+  rule   when !locked && routable && has_calibrated => out == PresetEligibility.Eligible
+{
+  if locked {
+    return PresetEligibility.Locked;
+  }
+  if !routable {
+    return PresetEligibility.NotRoutable;
+  }
+  if !has_calibrated {
+    return PresetEligibility.Ungraded;
+  }
+  return PresetEligibility.Eligible;
+}
+
+// True iff an onboarded grade is present and strictly above `calibrated`.
+op below_onboarded(calibrated: SkillGrade, onboarded: OnboardedGrade) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when onboarded == OnboardedGrade.None => out == false
+  rule   when onboarded == OnboardedGrade.OnboardedL1 => out == false
+  rule   when calibrated == SkillGrade.L3 => out == false
+  rule   when calibrated == SkillGrade.L1 && (onboarded == OnboardedGrade.OnboardedL2 || onboarded == OnboardedGrade.OnboardedL3) => out == true
+  rule   when calibrated == SkillGrade.L2 && onboarded == OnboardedGrade.OnboardedL3 => out == true
+{
+  match onboarded {
+    OnboardedGrade.None => { return false; }
+    OnboardedGrade.OnboardedL1 => { return false; }
+    OnboardedGrade.OnboardedL2 => { return grade_lt(calibrated, SkillGrade.L2); }
+    OnboardedGrade.OnboardedL3 => { return grade_lt(calibrated, SkillGrade.L3); }
+  }
+}
+
+// Full calibration hysteresis decision matching `grading::calibrate_preset`.
+op decide_calibration(
+  eligibility: PresetEligibility,
+  calibrated: SkillGrade,
+  onboarded: OnboardedGrade,
+  total: i64,
+  clean_pass: i64,
+  timeout_count: i64,
+  tail_breach: bool
+) -> CalibrationAction
+  budget mem <= 0B, steps <= 96
+  trace  forbid io
+  rule   when eligibility == PresetEligibility.Locked => out == CalibrationAction.HoldLocked
+  rule   when eligibility == PresetEligibility.NotRoutable => out == CalibrationAction.HoldNotRoutable
+  rule   when eligibility == PresetEligibility.Ungraded => out == CalibrationAction.HoldUngraded
+  rule   when eligibility == PresetEligibility.Eligible && total < 5i64 => out == CalibrationAction.HoldTooFew
+  rule   when eligibility == PresetEligibility.Eligible && total >= 5i64 && total < 8i64 && !tail_breach && !below_demote_percent(clean_pass, total) => out == CalibrationAction.HoldWithinBand
+  rule   when eligibility == PresetEligibility.Eligible && total >= 5i64 && !tail_breach && !below_demote_percent(clean_pass, total) && !at_restore_percent(clean_pass, total) => out == CalibrationAction.HoldWithinBand
+  rule   when out == CalibrationAction.Demote => eligibility == PresetEligibility.Eligible && total >= 5i64 && calibrated != SkillGrade.L1 && (below_demote_percent(clean_pass, total) || tail_breach)
+  rule   when out == CalibrationAction.Disable => eligibility == PresetEligibility.Eligible && total >= 5i64 && calibrated == SkillGrade.L1 && (below_demote_percent(clean_pass, total) || tail_breach)
+  rule   when out == CalibrationAction.Restore => eligibility == PresetEligibility.Eligible && below_onboarded(calibrated, onboarded) && total >= 8i64 && timeout_count == 0i64 && !tail_breach && at_restore_percent(clean_pass, total)
+{
+  match eligibility {
+    PresetEligibility.Locked => { return CalibrationAction.HoldLocked; }
+    PresetEligibility.NotRoutable => { return CalibrationAction.HoldNotRoutable; }
+    PresetEligibility.Ungraded => { return CalibrationAction.HoldUngraded; }
+    PresetEligibility.Eligible => {}
+  }
+  let cp: i64 = clean_pass;
+  if cp < 0i64 {
+    cp = 0i64;
+  }
+  if total >= 5i64 && (below_demote_percent(cp, total) || tail_breach) {
+    if calibrated == SkillGrade.L1 {
+      return CalibrationAction.Disable;
+    }
+    return CalibrationAction.Demote;
+  }
+  if below_onboarded(calibrated, onboarded) && total >= 8i64 && timeout_count == 0i64 && at_restore_percent(cp, total) {
+    return CalibrationAction.Restore;
+  }
+  if total < 5i64 {
+    return CalibrationAction.HoldTooFew;
+  }
+  return CalibrationAction.HoldWithinBand;
+}

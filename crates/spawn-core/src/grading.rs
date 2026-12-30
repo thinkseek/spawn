@@ -8,6 +8,11 @@ use thiserror::Error;
 use crate::control::GateVerdict;
 use crate::event::ModelProfile;
 
+/// Cairn-generated zero-unsafe preset calibration hysteresis kernel
+/// (`spec/cairn/grading_calibration.ca`, `spec/cairn/grading_calibration.proof.json`).
+#[allow(missing_docs, clippy::match_same_arms)]
+#[rustfmt::skip]
+pub mod calibration_verified;
 pub mod friction_analyst;
 pub mod resource_replay;
 pub mod resource_router;
@@ -1099,87 +1104,138 @@ impl CalibrationDecision {
     }
 }
 
+fn to_verified_calibration_grade(
+    grade: SkillGrade,
+) -> calibration_verified::SpawnGradingCalibrationSkillGrade {
+    match grade {
+        SkillGrade::L1 => calibration_verified::SpawnGradingCalibrationSkillGrade::L1,
+        SkillGrade::L2 => calibration_verified::SpawnGradingCalibrationSkillGrade::L2,
+        SkillGrade::L3 => calibration_verified::SpawnGradingCalibrationSkillGrade::L3,
+    }
+}
+
+fn to_verified_onboarded_grade(
+    grade: Option<SkillGrade>,
+) -> calibration_verified::SpawnGradingCalibrationOnboardedGrade {
+    match grade {
+        None => calibration_verified::SpawnGradingCalibrationOnboardedGrade::None,
+        Some(SkillGrade::L1) => {
+            calibration_verified::SpawnGradingCalibrationOnboardedGrade::OnboardedL1
+        }
+        Some(SkillGrade::L2) => {
+            calibration_verified::SpawnGradingCalibrationOnboardedGrade::OnboardedL2
+        }
+        Some(SkillGrade::L3) => {
+            calibration_verified::SpawnGradingCalibrationOnboardedGrade::OnboardedL3
+        }
+    }
+}
+
 /// Move a preset's calibrated grade on its recent outcomes (newest first;
 pub fn calibrate_preset(
     preset: &GradedPreset,
     recent_outcomes: &[TaskOutcomeSample],
 ) -> CalibrationDecision {
+    use calibration_verified::{
+        SpawnGradingCalibrationCalibrationAction as Action,
+        SpawnGradingCalibrationPresetEligibility as Eligibility,
+        SpawnGradingCalibrationSkillGrade as VGrade,
+        spawn_grading_calibration_classify_eligibility,
+        spawn_grading_calibration_decide_calibration, spawn_grading_calibration_is_tail_breach,
+        spawn_grading_calibration_p80_rank_index,
+    };
+
     let hold = |reason: &str| CalibrationDecision::Hold {
         reason: reason.to_string(),
     };
-    if preset.locked_grade.is_some() {
-        return hold("grade locked");
-    }
-    if !preset.state.is_routable() {
-        return hold(preset.state.as_str());
-    }
-    let Some(calibrated) = preset.calibrated_grade else {
-        return hold("ungraded");
-    };
-    let window: Vec<&TaskOutcomeSample> = recent_outcomes
-        .iter()
-        .filter(|sample| sample.verdict.is_judged())
-        .take(CALIBRATION_WINDOW)
-        .collect();
-    let total = u32::try_from(window.len()).unwrap_or(u32::MAX);
-    let clean_pass = u32::try_from(
-        window
+    let eligibility = spawn_grading_calibration_classify_eligibility(
+        preset.locked_grade.is_some(),
+        preset.state.is_routable(),
+        preset.calibrated_grade.is_some(),
+    );
+    let v_calibrated = preset
+        .calibrated_grade
+        .map_or(VGrade::L1, to_verified_calibration_grade);
+    let v_onboarded = to_verified_onboarded_grade(preset.onboarded_grade);
+
+    let (total, clean_pass, timeout_count, tail_breach) = if eligibility == Eligibility::Eligible {
+        let window: Vec<&TaskOutcomeSample> = recent_outcomes
             .iter()
-            .filter(|sample| sample.verdict.first_pass() && !sample.timed_out)
-            .count(),
-    )
-    .unwrap_or(u32::MAX);
-    let timeout_count = window.iter().filter(|sample| sample.timed_out).count();
-    let mut execs: Vec<u64> = window.iter().filter_map(|s| s.exec_secs).collect();
-    execs.sort_unstable();
-    let p80_exec = (!execs.is_empty()).then(|| {
-        execs[execs
-            .len()
-            .saturating_mul(80)
-            .div_ceil(100)
-            .saturating_sub(1)]
-    });
-    let tier_sla = match calibrated {
-        SkillGrade::L1 => 360,
-        SkillGrade::L2 => 540,
-        SkillGrade::L3 => 780,
+            .filter(|sample| sample.verdict.is_judged())
+            .take(CALIBRATION_WINDOW)
+            .collect();
+        let total = u32::try_from(window.len()).unwrap_or(u32::MAX);
+        let clean_pass = u32::try_from(
+            window
+                .iter()
+                .filter(|sample| sample.verdict.first_pass() && !sample.timed_out)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let timeout_count = window.iter().filter(|sample| sample.timed_out).count();
+        let mut execs: Vec<u64> = window.iter().filter_map(|s| s.exec_secs).collect();
+        execs.sort_unstable();
+        let exec_count_i64 = i64::try_from(execs.len()).unwrap_or(i64::MAX);
+        let p80_exec = (!execs.is_empty()).then(|| {
+            let idx = usize::try_from(spawn_grading_calibration_p80_rank_index(exec_count_i64))
+                .unwrap_or(0);
+            execs[idx.min(execs.len() - 1)]
+        });
+        let tail_breach = p80_exec.is_some_and(|secs| {
+            spawn_grading_calibration_is_tail_breach(
+                v_calibrated,
+                exec_count_i64,
+                i64::try_from(secs).unwrap_or(i64::MAX),
+            )
+        });
+        (total, clean_pass, timeout_count, tail_breach)
+    } else {
+        (0, 0, 0, false)
     };
-    let tail_breach = execs.len() >= usize::try_from(DEMOTE_MIN_TOTAL).unwrap_or(usize::MAX)
-        && p80_exec.is_some_and(|s| s > tier_sla);
-    if total >= DEMOTE_MIN_TOTAL && (clean_pass * 100 < total * DEMOTE_BELOW_PERCENT || tail_breach)
-    {
-        return match calibrated.demote() {
-            Some(to_grade) => CalibrationDecision::Demote {
-                from_grade: calibrated,
+
+    match spawn_grading_calibration_decide_calibration(
+        eligibility,
+        v_calibrated,
+        v_onboarded,
+        i64::from(total),
+        i64::from(clean_pass),
+        i64::try_from(timeout_count).unwrap_or(i64::MAX),
+        tail_breach,
+    ) {
+        Action::HoldLocked => hold("grade locked"),
+        Action::HoldNotRoutable => hold(preset.state.as_str()),
+        Action::HoldUngraded => hold("ungraded"),
+        Action::HoldTooFew => hold("too few outcomes"),
+        Action::HoldWithinBand => hold("within band"),
+        Action::Demote => {
+            let from_grade = preset.calibrated_grade.unwrap_or(SkillGrade::L2);
+            let to_grade = from_grade.demote().unwrap_or(SkillGrade::L1);
+            CalibrationDecision::Demote {
+                from_grade,
                 to_grade,
                 first_pass: clean_pass,
                 total,
-            },
-            None => CalibrationDecision::Disable {
-                from_grade: calibrated,
+            }
+        }
+        Action::Disable => {
+            let from_grade = preset.calibrated_grade.unwrap_or(SkillGrade::L1);
+            CalibrationDecision::Disable {
+                from_grade,
                 first_pass: clean_pass,
                 total,
-            },
-        };
+            }
+        }
+        Action::Restore => {
+            let from_grade = preset.calibrated_grade.unwrap_or(SkillGrade::L1);
+            let to_grade = from_grade.promote().unwrap_or(from_grade);
+            CalibrationDecision::Restore {
+                from_grade,
+                to_grade,
+                first_pass: clean_pass,
+                total,
+            }
+        }
     }
-    if let Some(onboarded) = preset.onboarded_grade
-        && calibrated < onboarded
-        && total >= RESTORE_MIN_TOTAL
-        && timeout_count == 0
-        && clean_pass * 100 >= total * RESTORE_AT_PERCENT
-        && let Some(to_grade) = calibrated.promote()
-    {
-        return CalibrationDecision::Restore {
-            from_grade: calibrated,
-            to_grade,
-            first_pass: clean_pass,
-            total,
-        };
-    }
-    if total < DEMOTE_MIN_TOTAL {
-        return hold("too few outcomes");
-    }
-    hold("within band")
 }
 
 /// A named execution profile a graded preset stands for (phase 2): any
@@ -2124,5 +2180,227 @@ mod tests {
         let mut ungraded = unlocked;
         ungraded.calibrated_grade = None;
         assert!(!reprobe_due(&ungraded, &[], now, interval));
+    }
+
+    #[test]
+    fn verified_calibration_sla_p80_and_guards() {
+        use calibration_verified::{
+            SpawnGradingCalibrationCalibrationAction as Action,
+            SpawnGradingCalibrationOnboardedGrade as OGrade,
+            SpawnGradingCalibrationPresetEligibility as Eligibility,
+            SpawnGradingCalibrationSkillGrade as VGrade,
+            spawn_grading_calibration_classify_eligibility,
+            spawn_grading_calibration_decide_calibration, spawn_grading_calibration_is_tail_breach,
+            spawn_grading_calibration_p80_rank_index, spawn_grading_calibration_tier_sla_secs,
+        };
+
+        assert_eq!(spawn_grading_calibration_tier_sla_secs(VGrade::L1), 360);
+        assert_eq!(spawn_grading_calibration_tier_sla_secs(VGrade::L2), 540);
+        assert_eq!(spawn_grading_calibration_tier_sla_secs(VGrade::L3), 780);
+        assert_eq!(spawn_grading_calibration_p80_rank_index(0), 0);
+        assert_eq!(spawn_grading_calibration_p80_rank_index(1), 0);
+        assert_eq!(spawn_grading_calibration_p80_rank_index(5), 3);
+        assert_eq!(spawn_grading_calibration_p80_rank_index(10), 7);
+        assert!(!spawn_grading_calibration_is_tail_breach(
+            VGrade::L1,
+            4,
+            999
+        ));
+        assert!(!spawn_grading_calibration_is_tail_breach(
+            VGrade::L1,
+            5,
+            360
+        ));
+        assert!(spawn_grading_calibration_is_tail_breach(VGrade::L1, 5, 361));
+        assert!(spawn_grading_calibration_is_tail_breach(VGrade::L2, 5, 541));
+        assert!(spawn_grading_calibration_is_tail_breach(VGrade::L3, 5, 781));
+
+        // Guard precedence: locked > not routable > ungraded.
+        assert_eq!(
+            spawn_grading_calibration_classify_eligibility(true, false, false),
+            Eligibility::Locked
+        );
+        assert_eq!(
+            spawn_grading_calibration_classify_eligibility(false, false, false),
+            Eligibility::NotRoutable
+        );
+        assert_eq!(
+            spawn_grading_calibration_classify_eligibility(false, true, false),
+            Eligibility::Ungraded
+        );
+        assert_eq!(
+            spawn_grading_calibration_classify_eligibility(false, true, true),
+            Eligibility::Eligible
+        );
+        for (elig, want) in [
+            (Eligibility::Locked, Action::HoldLocked),
+            (Eligibility::NotRoutable, Action::HoldNotRoutable),
+            (Eligibility::Ungraded, Action::HoldUngraded),
+        ] {
+            assert_eq!(
+                spawn_grading_calibration_decide_calibration(
+                    elig,
+                    VGrade::L1,
+                    OGrade::OnboardedL3,
+                    10,
+                    0,
+                    10,
+                    true,
+                ),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn verified_calibration_exhaustive_deadband_and_saturation() {
+        use calibration_verified::{
+            SpawnGradingCalibrationCalibrationAction as Action,
+            SpawnGradingCalibrationOnboardedGrade as OGrade,
+            SpawnGradingCalibrationPresetEligibility as Eligibility,
+            SpawnGradingCalibrationSkillGrade as VGrade,
+            spawn_grading_calibration_at_restore_percent,
+            spawn_grading_calibration_below_demote_percent,
+            spawn_grading_calibration_decide_calibration,
+        };
+
+        let grades = [VGrade::L1, VGrade::L2, VGrade::L3];
+        let onboarded_cases = [
+            (OGrade::None, None),
+            (OGrade::OnboardedL1, Some(0)),
+            (OGrade::OnboardedL2, Some(1)),
+            (OGrade::OnboardedL3, Some(2)),
+        ];
+        for calibrated in grades {
+            for (onboarded, onboarded_rank) in onboarded_cases {
+                for total in 0_i64..=10 {
+                    for clean_pass in 0_i64..=total {
+                        let below = clean_pass * 100 < total * i64::from(DEMOTE_BELOW_PERCENT);
+                        let restore_pct = clean_pass * 100 >= total * i64::from(RESTORE_AT_PERCENT);
+                        assert_eq!(
+                            spawn_grading_calibration_below_demote_percent(clean_pass, total),
+                            total > 0 && below
+                        );
+                        assert_eq!(
+                            spawn_grading_calibration_at_restore_percent(clean_pass, total),
+                            total > 0 && restore_pct
+                        );
+                        for timeout_count in [0_i64, 1] {
+                            for tail_breach in [false, true] {
+                                let got = spawn_grading_calibration_decide_calibration(
+                                    Eligibility::Eligible,
+                                    calibrated,
+                                    onboarded,
+                                    total,
+                                    clean_pass,
+                                    timeout_count,
+                                    tail_breach,
+                                );
+                                if total < i64::from(DEMOTE_MIN_TOTAL) {
+                                    assert_eq!(got, Action::HoldTooFew);
+                                } else if below || tail_breach {
+                                    let want = if calibrated == VGrade::L1 {
+                                        Action::Disable
+                                    } else {
+                                        Action::Demote
+                                    };
+                                    assert_eq!(got, want);
+                                } else if !restore_pct {
+                                    // Deadband [60%, 90%) never demotes, disables, or restores.
+                                    assert_eq!(got, Action::HoldWithinBand);
+                                } else if total < i64::from(RESTORE_MIN_TOTAL)
+                                    || onboarded_rank.is_none_or(|rank| calibrated.as_i32() >= rank)
+                                    || timeout_count != 0
+                                {
+                                    assert_eq!(got, Action::HoldWithinBand);
+                                } else {
+                                    assert_eq!(got, Action::Restore);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn calibrate_preset_enforces_deadband_guards_and_restore_rules() {
+        let samples = |total: usize, clean: usize, timed_out: usize, secs: u64| {
+            (0..total)
+                .map(|i| TaskOutcomeSample {
+                    task_id: i64::try_from(i).expect("idx"),
+                    verdict: if i < clean + timed_out {
+                        AgentTaskVerdict::FirstPass {}
+                    } else {
+                        AgentTaskVerdict::Reworked {
+                            quality_rejections: 1,
+                        }
+                    },
+                    timed_out: i < timed_out,
+                    exec_secs: Some(secs),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut p = sample_l2("cal", 1);
+        p.locked_grade = None;
+        p.calibrated_grade = Some(SkillGrade::L2);
+        p.onboarded_grade = Some(SkillGrade::L3);
+
+        // Deadband at 60% and 80% holds within band.
+        assert_eq!(
+            calibrate_preset(&p, &samples(10, 6, 0, 100)),
+            CalibrationDecision::Hold {
+                reason: "within band".into()
+            }
+        );
+        assert_eq!(
+            calibrate_preset(&p, &samples(10, 8, 0, 100)),
+            CalibrationDecision::Hold {
+                reason: "within band".into()
+            }
+        );
+        // 7/7 (100%) still holds because RESTORE_MIN_TOTAL = 8.
+        assert_eq!(
+            calibrate_preset(&p, &samples(7, 7, 0, 100)),
+            CalibrationDecision::Hold {
+                reason: "within band".into()
+            }
+        );
+        // 9/10 with 1 timeout blocks restore.
+        assert_eq!(
+            calibrate_preset(&p, &samples(10, 9, 1, 100)),
+            CalibrationDecision::Hold {
+                reason: "within band".into()
+            }
+        );
+        // 9/10 with 0 timeouts restores L2 -> L3.
+        assert_eq!(
+            calibrate_preset(&p, &samples(10, 9, 0, 100)),
+            CalibrationDecision::Restore {
+                from_grade: SkillGrade::L2,
+                to_grade: SkillGrade::L3,
+                first_pass: 9,
+                total: 10,
+            }
+        );
+        // Failing at L1 disables instead of demoting.
+        p.calibrated_grade = Some(SkillGrade::L1);
+        assert_eq!(
+            calibrate_preset(&p, &samples(5, 2, 0, 100)),
+            CalibrationDecision::Disable {
+                from_grade: SkillGrade::L1,
+                first_pass: 2,
+                total: 5,
+            }
+        );
+        // Guard checks return exact legacy reason strings.
+        p.state = PresetState::Disabled;
+        assert_eq!(
+            calibrate_preset(&p, &samples(5, 0, 0, 100)),
+            CalibrationDecision::Hold {
+                reason: "disabled".into()
+            }
+        );
     }
 }

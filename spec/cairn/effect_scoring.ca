@@ -1,0 +1,261 @@
+// Formally verified GlobalEffectScorer kernel for
+// `crates/spawn-core/src/grading/resource_router/effect_scoring.rs`
+// (`EffectFirstRouter` / `RoutingPolicy::Auto`).
+//
+// Models every named effect term with pure zero-allocation arithmetic
+// (`budget mem <= 0B`, `trace forbid io`) and saturating `i64` safety:
+//   - `clean_failure_penalty`: `(10_000 - clamp(clean_pass_bps, 0, 10_000)) * 1_200`.
+//   - `urgency_sla_penalty`:
+//       * Interactive: `450 * tail_total + cliff` with cliffs `+150_000` (> 300s)
+//         and `+600_000` (> 420s).
+//       * Async: `20 * tail_total + cliff` with cliff `+400_000` (> 820s).
+//   - `quota_is_scarce`: overflow-free `< 25%` (`< 2_500 bps`) remaining check
+//     (`remaining < ceil(max(total, 1) / 4)`), avoiding `saturating_mul(10_000)`
+//     false positives on pools exceeding `i64::MAX / 10_000`.
+//   - `scarce_pool_shield`: zero when `zero_cash || routed == DiffL3`; else sum of
+//     `+350_000` (async & `has_hq_unlim`), `+180_000` (L1 routed above L1 with L1
+//     cover, or L3 candidate with L2 cover), and `+80_000` (fresh quota < 25%).
+//   - `prior_uncertainty_penalty`: `4_200_000` when peer evidence is insufficient.
+//   - `cash_tiebreak_penalty`: `max(incremental_cash_micro_usd, 0) / 20_000`.
+//   - `saturating_add_nonneg`: non-negative saturating sum used to compose all
+//     five terms without overflow.
+//
+// Note: Cairn DSL v1 supports signed `i32`/`i64` (no `u64`). Sums and products
+// saturate at `i64::MAX` (`9_223_372_036_854_775_807`). `global_effect_loss`
+// is decomposed into these single-responsibility ops so `cairnc` exhaustively
+// verifies every op under the concrete machine-code cap without an external SMT
+// solver.
+
+unit spawn.effect_scoring v1
+
+type Urgency = Interactive | Async
+type Difficulty = DiffL1 | DiffL2 | DiffL3
+type SkillGrade = GradeL1 | GradeL2 | GradeL3
+type CashClass = Paid | ZeroCash
+type TierCover = NoTierCover | L1Cover | L2Cover | L1AndL2Cover
+type QuotaState = Abundant | Scarce
+
+// Non-negative saturating addition over `i64` (negative inputs clamp to 0).
+op saturating_add_nonneg(a: i64, b: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when a <= 0i64 && b <= 0i64 => out == 0i64
+  rule   when a > 0i64 && b > 0i64 && a > 9223372036854775807i64 - b => out == 9223372036854775807i64
+  rule   when a >= 0i64 && b >= 0i64 && a <= 9223372036854775807i64 - b => out == a + b
+  rule   when true => out >= 0i64
+{
+  let x: i64 = a;
+  if x < 0i64 {
+    x = 0i64;
+  }
+  let y: i64 = b;
+  if y < 0i64 {
+    y = 0i64;
+  }
+  if x > 9223372036854775807i64 - y {
+    return 9223372036854775807i64;
+  }
+  return x + y;
+}
+
+// True iff a candidate has priced billing and zero incremental cash and zero
+// subscription opportunity cost.
+op is_zero_cash(
+  billing_priced: bool,
+  incremental_cash_micro_usd: i64,
+  subscription_opportunity_micro_usd: i64
+) -> bool
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when !billing_priced => out == false
+  rule   when billing_priced && incremental_cash_micro_usd == 0i64 && subscription_opportunity_micro_usd == 0i64 => out == true
+  rule   when out == true => billing_priced && incremental_cash_micro_usd == 0i64 && subscription_opportunity_micro_usd == 0i64
+{
+  return billing_priced && incremental_cash_micro_usd == 0i64 && subscription_opportunity_micro_usd == 0i64;
+}
+
+// Tail total latency estimate: replaces expected `exec_secs` with
+// `max(p80_exec_secs, exec_secs)` when peer evidence is sufficient.
+op tail_total_secs(
+  total_expected_secs: i64,
+  exec_secs: i64,
+  evidence_sufficient: bool,
+  p80_exec_secs: i64
+) -> i64
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when true => out >= 0i64
+  rule   when !evidence_sufficient && total_expected_secs >= exec_secs && exec_secs >= 0i64 => out == total_expected_secs
+  rule   when evidence_sufficient && p80_exec_secs <= exec_secs && total_expected_secs >= exec_secs && exec_secs >= 0i64 => out == total_expected_secs
+{
+  let exp_s: i64 = total_expected_secs;
+  if exp_s < 0i64 {
+    exp_s = 0i64;
+  }
+  let exec_s: i64 = exec_secs;
+  if exec_s < 0i64 {
+    exec_s = 0i64;
+  }
+  let tail_exec: i64 = exec_s;
+  if evidence_sufficient && p80_exec_secs > tail_exec {
+    tail_exec = p80_exec_secs;
+  }
+  let non_exec: i64 = 0i64;
+  if exp_s > exec_s {
+    non_exec = exp_s - exec_s;
+  }
+  return saturating_add_nonneg(non_exec, tail_exec);
+}
+
+// Clean-pass failure loss: `(BPS_SCALE - clamp(clean_pass_bps, 0, BPS_SCALE)) * 1_200`.
+op clean_failure_penalty(clean_pass_bps: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when clean_pass_bps <= 0i64 => out == 12000000i64
+  rule   when clean_pass_bps >= 10000i64 => out == 0i64
+  rule   when clean_pass_bps > 0i64 && clean_pass_bps < 10000i64 => out == (10000i64 - clean_pass_bps) * 1200i64
+  rule   when true => out >= 0i64 && out <= 12000000i64
+{
+  if clean_pass_bps <= 0i64 {
+    return 12000000i64;
+  }
+  if clean_pass_bps >= 10000i64 {
+    return 0i64;
+  }
+  return (10000i64 - clean_pass_bps) * 1200i64;
+}
+
+// SLA latency loss with per-urgency cliffs and `i64::MAX` saturation.
+// Interactive: `450 * t + (t > 420 ? 600_000 : t > 300 ? 150_000 : 0)`.
+// Async:       `20 * t + (t > 820 ? 400_000 : 0)`.
+op urgency_sla_penalty(urgency: Urgency, tail_total: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when tail_total <= 0i64 => out == 0i64
+  rule   when urgency == Urgency.Interactive && tail_total > 0i64 && tail_total <= 300i64 => out == tail_total * 450i64
+  rule   when urgency == Urgency.Interactive && tail_total > 300i64 && tail_total <= 420i64 => out == tail_total * 450i64 + 150000i64
+  rule   when urgency == Urgency.Interactive && tail_total > 420i64 && tail_total <= 20496382304120390i64 => out == tail_total * 450i64 + 600000i64
+  rule   when urgency == Urgency.Interactive && tail_total > 20496382304120390i64 => out == 9223372036854775807i64
+  rule   when urgency == Urgency.Async && tail_total > 0i64 && tail_total <= 820i64 => out == tail_total * 20i64
+  rule   when urgency == Urgency.Async && tail_total > 820i64 && tail_total <= 461168601842718790i64 => out == tail_total * 20i64 + 400000i64
+  rule   when urgency == Urgency.Async && tail_total > 461168601842718790i64 => out == 9223372036854775807i64
+  rule   when true => out >= 0i64
+{
+  if tail_total <= 0i64 {
+    return 0i64;
+  }
+  match urgency {
+    Urgency.Interactive => {
+      let cliff: i64 = 0i64;
+      if tail_total > 420i64 {
+        cliff = 600000i64;
+      } else {
+        if tail_total > 300i64 {
+          cliff = 150000i64;
+        }
+      }
+      if tail_total > 20496382304120390i64 {
+        return 9223372036854775807i64;
+      }
+      return saturating_add_nonneg(tail_total * 450i64, cliff);
+    }
+    Urgency.Async => {
+      let cliff: i64 = 0i64;
+      if tail_total > 820i64 {
+        cliff = 400000i64;
+      }
+      if tail_total > 461168601842718790i64 {
+        return 9223372036854775807i64;
+      }
+      return saturating_add_nonneg(tail_total * 20i64, cliff);
+    }
+  }
+}
+
+// Overflow-free fresh quota scarcity predicate: true iff
+// `remaining_units / max(total_units, 1) < 2_500 / 10_000` (strictly below 25%).
+op quota_is_scarce(remaining_units: i64, total_units: i64) -> bool
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when remaining_units <= 0i64 => out == true
+  rule   when total_units <= 0i64 && remaining_units > 0i64 => out == false
+  rule   when total_units > 0i64 && remaining_units >= total_units => out == false
+  rule   when total_units > 0i64 && remaining_units > 0i64 && total_units % 4i64 == 0i64 => out == (remaining_units < total_units / 4i64)
+  rule   when total_units > 0i64 && remaining_units > 0i64 && total_units % 4i64 != 0i64 => out == (remaining_units <= total_units / 4i64)
+{
+  if remaining_units <= 0i64 {
+    return true;
+  }
+  let denom: i64 = total_units;
+  if denom <= 0i64 {
+    denom = 1i64;
+  }
+  let q: i64 = denom / 4i64;
+  if denom % 4i64 == 0i64 {
+    return remaining_units < q;
+  }
+  return remaining_units <= q;
+}
+
+// Finite-pool preservation shield (0 on zero-cash or L3-routed work).
+op scarce_pool_shield(
+  cash: CashClass,
+  routed: Difficulty,
+  urgency: Urgency,
+  cand_grade: SkillGrade,
+  has_hq_unlim: bool,
+  tier_cover: TierCover,
+  quota: QuotaState
+) -> i64
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when cash == CashClass.ZeroCash || routed == Difficulty.DiffL3 => out == 0i64
+  rule   when cash == CashClass.Paid && routed != Difficulty.DiffL3 && urgency == Urgency.Async && has_hq_unlim => out >= 350000i64
+  rule   when cash == CashClass.Paid && routed != Difficulty.DiffL3 && quota == QuotaState.Scarce => out >= 80000i64
+  rule   when cash == CashClass.Paid && routed == Difficulty.DiffL1 && cand_grade != SkillGrade.GradeL1 && (tier_cover == TierCover.L1Cover || tier_cover == TierCover.L1AndL2Cover) => out >= 180000i64
+  rule   when cash == CashClass.Paid && routed != Difficulty.DiffL3 && cand_grade == SkillGrade.GradeL3 && (tier_cover == TierCover.L2Cover || tier_cover == TierCover.L1AndL2Cover) => out >= 180000i64
+  rule   when true => out >= 0i64 && out <= 610000i64
+{
+  if cash == CashClass.ZeroCash || routed == Difficulty.DiffL3 {
+    return 0i64;
+  }
+  let has_l1: bool = tier_cover == TierCover.L1Cover || tier_cover == TierCover.L1AndL2Cover;
+  let has_l2: bool = tier_cover == TierCover.L2Cover || tier_cover == TierCover.L1AndL2Cover;
+  let shield: i64 = 0i64;
+  if urgency == Urgency.Async && has_hq_unlim {
+    shield = shield + 350000i64;
+  }
+  if (routed == Difficulty.DiffL1 && cand_grade != SkillGrade.GradeL1 && has_l1) || (cand_grade == SkillGrade.GradeL3 && has_l2) {
+    shield = shield + 180000i64;
+  }
+  if quota == QuotaState.Scarce {
+    shield = shield + 80000i64;
+  }
+  return shield;
+}
+
+// LCB risk discount against unproven `< 5`-sample priors.
+op prior_uncertainty_penalty(evidence_sufficient: bool) -> i64
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when evidence_sufficient => out == 0i64
+  rule   when !evidence_sufficient => out == 4200000i64
+{
+  if evidence_sufficient {
+    return 0i64;
+  }
+  return 4200000i64;
+}
+
+// Cash tie-breaker term: `max(incremental_cash_micro_usd, 0) / 20_000`.
+op cash_tiebreak_penalty(incremental_cash_micro_usd: i64) -> i64
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when incremental_cash_micro_usd <= 0i64 => out == 0i64
+  rule   when incremental_cash_micro_usd > 0i64 => out == incremental_cash_micro_usd / 20000i64 && out >= 0i64
+{
+  if incremental_cash_micro_usd <= 0i64 {
+    return 0i64;
+  }
+  return incremental_cash_micro_usd / 20000i64;
+}

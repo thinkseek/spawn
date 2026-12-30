@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use super::{FrictionBucket, GradedPreset, PresetState, SkillGrade, TaskDifficulty, TaskUrgency};
 
 mod effect_scoring;
+/// Cairn-generated zero-unsafe `GlobalEffectScorer` kernel
+/// (`spec/cairn/effect_scoring.ca`, `spec/cairn/effect_scoring.proof.json`).
+#[allow(missing_docs, clippy::enum_variant_names)]
+#[rustfmt::skip]
+pub mod effect_scoring_verified;
 mod explain;
 
 use effect_scoring::apply_global_effect_loss;
