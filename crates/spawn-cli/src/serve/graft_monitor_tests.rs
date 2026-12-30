@@ -29,6 +29,11 @@ fn sample(host: &str, at_ms: i64, rss_mib: f64) -> WatchdogSample {
         unhealthy_peers: Vec::new(),
         l1_actions: Vec::new(),
         alerts: Vec::new(),
+        repo: None,
+        peer: None,
+        local_oid: None,
+        peer_oid: None,
+        reason: None,
         extra,
     }
 }
@@ -294,5 +299,67 @@ fn graft_monitor_host_cache_and_answer_invalidation() {
     assert_eq!(monitor_cache_age(None), Duration::from_nanos(1));
     assert_eq!(monitor_cache_age(Some("no-cache")), Duration::ZERO);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graft_monitor_parse_and_ingest_preserves_structured_evidence() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-gm-evidence-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    private_dir(&dir);
+    let now = 1_798_300_000_000_i64;
+    let body = serde_json::to_vec(&json!({
+        "host": "desktop",
+        "ts": "2026-12-30T17:00:00Z",
+        "at_ms": now,
+        "active": true,
+        "health_ok": false,
+        "alerts": ["graft_unhealthy_peers"],
+        "unhealthy_peers": ["thinkseek/spawn"],
+        "repos": [{
+            "repo": "thinkseek/spawn",
+            "peer": {
+                "name": "origin",
+                "state": {"kind": "errored"},
+                "relation": {"kind": "diverged"},
+                "staged_oid": "1111111111111111111111111111111111111111",
+                "last_synced_oid": "2222222222222222222222222222222222222222",
+                "last_error": "push rejected https://x-access-token:ghp_secretToken987654@github.com/thinkseek/spawn.git"
+            }
+        }]
+    }))
+    .unwrap();
+
+    let parsed = parse_watchdog_sample(&body).unwrap();
+    assert_eq!(parsed.repo.as_deref(), Some("thinkseek/spawn"));
+    assert_eq!(parsed.peer.as_deref(), Some("origin"));
+    assert_eq!(
+        parsed.local_oid.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    assert_eq!(
+        parsed.peer_oid.as_deref(),
+        Some("2222222222222222222222222222222222222222")
+    );
+    let reason = parsed.reason.as_deref().unwrap();
+    assert!(reason.contains("push rejected"), "{reason}");
+    assert!(!reason.contains("ghp_secretToken987654"), "{reason}");
+
+    assert_eq!(ingest_sample_into(&dir, parsed, now).unwrap(), 1);
+    let entries = crate::alerts::desired_graft_monitor_alert_entries(&dir, now, &[]);
+    assert_eq!(entries.len(), 1);
+    let ev = &entries[0].evidence;
+    assert_eq!(ev["repo"], "thinkseek/spawn");
+    assert_eq!(ev["peer"], "origin");
+    assert_eq!(ev["local_oid"], "1111111111111111111111111111111111111111");
+    assert_eq!(ev["peer_oid"], "2222222222222222222222222222222222222222");
+    assert!(
+        ev["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("push rejected") && !r.contains("ghp_secretToken987654"))
+    );
     let _ = fs::remove_dir_all(&dir);
 }

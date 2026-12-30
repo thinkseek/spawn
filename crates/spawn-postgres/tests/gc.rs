@@ -107,6 +107,172 @@ fn gc_sweep_rbac_dry_run_bounds_and_immutable_ledgers() {
     );
 }
 
+fn seed_notice_fixture(db: &mut postgres::Client, now_ms: i64) {
+    let day = 86_400_000_i64;
+    let rows: [(&str, &str, &str, &str, bool, i64, i64); 13] = [
+        ("open:old", "memory_low", "host", "open", false, 1, 90),
+        ("open:corrupt", "task_state", "t0", "open", true, 2, 90),
+        ("cleared:old", "disk_low", "host", "cleared", false, 3, 90),
+        (
+            "source_main_synced:repo1:old",
+            "source_main_synced",
+            "repo1",
+            "notice",
+            true,
+            4,
+            40,
+        ),
+        (
+            "source_main_synced:repo1:new",
+            "source_main_synced",
+            "repo1",
+            "notice",
+            true,
+            5,
+            30,
+        ),
+        (
+            "source_main_advanced:repo1:old",
+            "source_main_advanced",
+            "repo1",
+            "notice",
+            true,
+            6,
+            40,
+        ),
+        (
+            "source_main_advanced:repo1:new",
+            "source_main_advanced",
+            "repo1",
+            "notice",
+            true,
+            7,
+            30,
+        ),
+        (
+            "task_state:1:10",
+            "task_state",
+            "t1",
+            "notice",
+            true,
+            10,
+            25,
+        ),
+        (
+            "task_state:2:11",
+            "task_state",
+            "t2",
+            "notice",
+            true,
+            11,
+            20,
+        ),
+        (
+            "command_failed:12",
+            "command_failed",
+            "c12",
+            "notice",
+            true,
+            12,
+            15,
+        ),
+        ("task_state:3:13", "task_state", "t3", "notice", true, 13, 5),
+        ("task_state:4:14", "task_state", "t4", "notice", true, 14, 2),
+        ("task_state:5:15", "task_state", "t5", "notice", true, 15, 1),
+    ];
+    for (key, kind, subject, state, notice, eid, age_days) in rows {
+        let fired = now_ms - age_days * day;
+        db.execute(
+            "insert into spawn_alerts (key, kind, subject, state, notice, text, evidence, fired_event_id, fired_at_ms) \
+             values ($1, $2, $3, $4, $5, $1, '{}'::jsonb, $6, $7)",
+            &[&key, &kind, &subject, &state, &notice, &eid, &fired],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn prune_alert_notices_respects_bounds_anchors_and_preserves_open_and_cleared() {
+    let (store, schema) = store("gc_prune_notices");
+    let mut db = admin(&schema);
+    for base in LOGIN_BASES {
+        let role = login(&schema, base);
+        assert!(
+            !db.query_one(
+                "select has_function_privilege($1::text,'spawn_prune_alert_notices(boolean,bigint,integer,integer)','execute')",
+                &[&role]
+            )
+            .unwrap()
+            .get::<_, bool>(0)
+        );
+        assert_eq!(
+            as_login(&schema, base)
+                .query_one(
+                    "select spawn_prune_alert_notices(false, 86400000, 10, 10)",
+                    &[]
+                )
+                .unwrap_err()
+                .code(),
+            Some(&SqlState::INSUFFICIENT_PRIVILEGE)
+        );
+    }
+    assert!(store.prune_alert_notices(false, 1_000, 10, 10).is_err());
+    assert!(store.prune_alert_notices(false, 86_400_000, 0, 10).is_err());
+    assert!(store.prune_alert_notices(false, 86_400_000, 10, 0).is_err());
+
+    let now_ms: i64 = db.query_one("select spawn_now_ms()", &[]).unwrap().get(0);
+    let day = 86_400_000_i64;
+    seed_notice_fixture(&mut db, now_ms);
+    let keys = |db: &mut postgres::Client| -> Vec<String> {
+        db.query("select key from spawn_alerts order by key", &[])
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect()
+    };
+
+    let dry = store
+        .prune_alert_notices(false, 14 * day, 10_000, 100)
+        .unwrap();
+    assert!(dry.dry_run && dry.pruned_notices == 5 && dry.preserved_anchors == 2);
+    assert_eq!(keys(&mut db).len(), 13);
+
+    let batch = store
+        .prune_alert_notices(true, 14 * day, 10_000, 2)
+        .unwrap();
+    assert!(!batch.dry_run && batch.pruned_notices == 2);
+    let after_batch = keys(&mut db);
+    assert!(!after_batch.contains(&"source_main_synced:repo1:old".to_string()));
+    assert!(!after_batch.contains(&"source_main_advanced:repo1:old".to_string()));
+    assert!(after_batch.contains(&"task_state:1:10".to_string()));
+
+    let sweep = store
+        .gc_sweep(&GcPolicy {
+            apply: true,
+            notice_retention_ms: 14 * day,
+            max_notice_rows: 10_000,
+            ..GcPolicy::default()
+        })
+        .unwrap();
+    assert_eq!(sweep.deleted_notice_rows, 3);
+
+    let capped = store.prune_alert_notices(true, 14 * day, 2, 100).unwrap();
+    assert_eq!(capped.pruned_notices, 1);
+    assert_eq!(capped.pruned_by_kind.get("task_state"), Some(&1));
+    assert_eq!(
+        keys(&mut db),
+        vec![
+            "cleared:old",
+            "open:corrupt",
+            "open:old",
+            "source_main_advanced:repo1:new",
+            "source_main_synced:repo1:new",
+            "task_state:4:14",
+            "task_state:5:15",
+        ]
+    );
+}
+
 #[test]
 fn backup_records_schema_validation_drill_reads_and_owner_rbac() {
     let (store, schema) = store("backup_matrix");

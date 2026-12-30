@@ -90,6 +90,16 @@ pub(super) struct WatchdogSample {
     pub(super) unhealthy_peers: Vec<String>,
     pub(super) l1_actions: Vec<String>,
     pub(super) alerts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) local_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) peer_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reason: Option<String>,
     #[serde(flatten)]
     pub(super) extra: Map<String, Value>,
 }
@@ -200,6 +210,15 @@ pub(super) fn ingest_sample_into(
     s.unhealthy_peers = clean_v(s.unhealthy_peers, 32);
     s.l1_actions = clean_v(s.l1_actions, 16);
     s.alerts = clean_v(s.alerts, 16);
+    let clean_opt = |v: Option<String>, cap| {
+        v.map(|x| clean_str(x.trim(), cap))
+            .filter(|x| !x.is_empty())
+    };
+    s.repo = clean_opt(s.repo, 160);
+    s.peer = clean_opt(s.peer, 160);
+    s.local_oid = clean_opt(s.local_oid, 64);
+    s.peer_oid = clean_opt(s.peer_oid, 64);
+    s.reason = clean_opt(s.reason, 400);
     let mut kept = 0_usize;
     s.extra.retain(|_, v| {
         if matches!(v, Value::Array(_) | Value::Object(_)) || kept >= 40 {
@@ -231,11 +250,34 @@ pub(super) fn ingest_sample_into(
     Ok(lines.len())
 }
 
+pub(super) fn parse_watchdog_sample(body: &[u8]) -> Result<WatchdogSample, String> {
+    let raw: Value =
+        serde_json::from_slice(body).map_err(|e| format!("{BAD_REQUEST}invalid sample: {e}"))?;
+    let mut sample: WatchdogSample = serde_json::from_value(raw.clone())
+        .map_err(|e| format!("{BAD_REQUEST}invalid sample: {e}"))?;
+    let extracted = crate::alerts::extract_graft_evidence_fields(&raw);
+    if sample.repo.is_none() {
+        sample.repo = extracted.repo;
+    }
+    if sample.peer.is_none() {
+        sample.peer = extracted.peer;
+    }
+    if sample.local_oid.is_none() {
+        sample.local_oid = extracted.local_oid;
+    }
+    if sample.peer_oid.is_none() {
+        sample.peer_oid = extracted.peer_oid;
+    }
+    if sample.reason.is_none() {
+        sample.reason = extracted.reason;
+    }
+    Ok(sample)
+}
+
 pub(super) fn respond_ingest(mut req: Request) -> Result<(), String> {
     let (code, val) = match (|| -> Result<Value, (u16, String)> {
         let body = read_body(&mut req)?;
-        let sample: WatchdogSample = serde_json::from_slice(&body)
-            .map_err(|e| (400, format!("{BAD_REQUEST}invalid sample: {e}")))?;
+        let sample = parse_watchdog_sample(&body).map_err(|e| (400, e))?;
         let host = sample.host.trim().to_ascii_lowercase();
         let dir = monitor_dir();
         let ts_ms = now_ms();
@@ -631,6 +673,11 @@ mod audit131_tests {
             unhealthy_peers: Vec::new(),
             l1_actions: Vec::new(),
             alerts: Vec::new(),
+            repo: None,
+            peer: None,
+            local_oid: None,
+            peer_oid: None,
+            reason: None,
             extra: Map::new(),
         };
         assert_eq!(ingest_sample_into(&dir, sample.clone(), at_ms).unwrap(), 1);

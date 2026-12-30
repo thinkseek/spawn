@@ -1455,3 +1455,243 @@ fn controller_behind_alert_handles_multibyte_utf8_prefixes() {
         "{text}"
     );
 }
+
+fn write_graft_json(dir: &std::path::Path, host: &str, sample: &Value) {
+    std::fs::write(
+        dir.join(format!("{host}.jsonl")),
+        format!("{}\n", serde_json::to_string(sample).unwrap()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn graft_host_alert_evidence_extracts_structured_fields_and_leaves_missing_absent() {
+    let at_ms = 1_798_300_000_000_i64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("spawn-gm-ev-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    write_graft_json(
+        &dir,
+        "n252",
+        &json!({
+            "host": "n252", "ts": "2026-12-30T17:00:00Z", "at_ms": at_ms,
+            "active": true, "health_ok": false, "alerts": ["graft_unhealthy_peers"],
+            "unhealthy_peers": ["thinkseek/spawn"], "repo": "thinkseek/spawn", "peer": "origin",
+            "local_oid": "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+            "peer_oid": "9999888877776666555544443333222211110000",
+            "reason": "diverged push https://user:secretPass123@github.com/thinkseek/spawn.git",
+        }),
+    );
+    write_graft_json(
+        &dir,
+        "desktop",
+        &json!({
+            "host": "desktop", "ts": "2026-12-30T17:00:00Z", "at_ms": at_ms,
+            "active": true, "health_ok": false, "alerts": ["graft_unhealthy_peers"],
+            "unhealthy_peers": ["thinkseek/graft"],
+            "repos": [
+                {"repo": "thinkseek/ok", "peer": {"state": {"kind": "synced"}}},
+                {"repo": "thinkseek/graft", "peer": {
+                    "name": "peer-east", "state": {"kind": "errored"}, "relation": {"kind": "diverged"},
+                    "staged_oid": "1234abcd", "last_synced_oid": "5678ef01", "last_error": "fast-forward refused",
+                }}
+            ],
+        }),
+    );
+    write_graft_json(
+        &dir,
+        "laptop",
+        &json!({
+            "host": "laptop", "ts": "2026-12-30T17:00:00Z", "at_ms": at_ms,
+            "active": true, "health_ok": false, "alerts": [],
+        }),
+    );
+
+    let hosts = [
+        "n252".to_string(),
+        "desktop".to_string(),
+        "laptop".to_string(),
+        "missing".to_string(),
+    ];
+    let entries = super::desired_graft_monitor_alert_entries(&dir, at_ms, &hosts);
+    let by_key: std::collections::BTreeMap<&str, &serde_json::Value> = entries
+        .iter()
+        .map(|e| (e.key_prefix.as_str(), &e.evidence))
+        .collect();
+
+    let ev_n252 = by_key["graft_host_alert:n252"];
+    assert_eq!(
+        (
+            &ev_n252["repo"],
+            &ev_n252["peer"],
+            &ev_n252["local_oid"],
+            &ev_n252["peer_oid"]
+        ),
+        (
+            &json!("thinkseek/spawn"),
+            &json!("origin"),
+            &json!("aaaa1111bbbb2222cccc3333dddd4444eeee5555"),
+            &json!("9999888877776666555544443333222211110000"),
+        )
+    );
+    let n252_reason = ev_n252["reason"].as_str().unwrap();
+    assert!(n252_reason.contains("diverged push") && !n252_reason.contains("secretPass123"));
+
+    let ev_desktop = by_key["graft_host_alert:desktop"];
+    assert_eq!(
+        (
+            &ev_desktop["repo"],
+            &ev_desktop["peer"],
+            &ev_desktop["local_oid"],
+            &ev_desktop["peer_oid"],
+            &ev_desktop["reason"]
+        ),
+        (
+            &json!("thinkseek/graft"),
+            &json!("peer-east"),
+            &json!("1234abcd"),
+            &json!("5678ef01"),
+            &json!("fast-forward refused"),
+        )
+    );
+
+    let ev_laptop = by_key["graft_host_alert:laptop"];
+    assert_eq!(ev_laptop["reason"], "graftd_health_check_failed");
+    assert!(
+        ["repo", "peer", "local_oid", "peer_oid"]
+            .iter()
+            .all(|k| ev_laptop.get(*k).is_none())
+    );
+    assert_eq!(
+        by_key["graft_watchdog_stale:missing"]["reason"],
+        "never_reported"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn graft_monitor_sync_persists_evidence_and_cleans_mixed_suppressed_evidence() {
+    let at_ms = 1_798_300_000_000_i64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("spawn-gm-ev-pg-{}-{nanos:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hosts = ["desktop".to_string()];
+
+    in_schema("graft_ev_persist", |store, _client| {
+        fire_patrol_graft_alert(
+            store,
+            &format!("graft_unhealthy:graftd:{at_ms}"),
+            "unhealthy graft peers: thinkseek/spawn",
+        );
+        let mixed = json!({
+            "host": "desktop",
+            "ts": "2026-12-30T17:00:00Z",
+            "at_ms": at_ms,
+            "active": true,
+            "health_ok": false,
+            "alerts": ["graft_unhealthy_peers", "graft_rss_warn"],
+            "unhealthy_peers": ["thinkseek/spawn"],
+        });
+        std::fs::write(
+            dir.join("desktop.jsonl"),
+            format!("{}\n", serde_json::to_string(&mixed).unwrap()),
+        )
+        .unwrap();
+
+        super::sync_graft_monitor_alerts_in(store, &dir, at_ms, &hosts);
+        let rows = store.open_alert_rows_of(&["graft_host_alert"]).unwrap();
+        assert_eq!(rows.len(), 1);
+        let ev = &rows[0]["evidence"];
+        assert_eq!(ev["source"], "graft_monitor");
+        assert_eq!(ev["host"], "desktop");
+        assert_eq!(ev["alerts"], json!(["graft_rss_warn"]));
+        assert_eq!(ev["reason"], "graft_rss_warn");
+        assert!(ev.get("unhealthy_peers").is_none());
+        assert!(ev.get("repo").is_none());
+        assert!(ev.get("peer").is_none());
+        assert!(
+            !super::graft_host_row_reports_unhealthy_peers(&rows[0]),
+            "filtered mixed row must not falsely report unhealthy_peers: {}",
+            rows[0]
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn monitor_sweep_notices_prunes_old_notices_and_keeps_open_and_known_consistent() {
+    in_schema("alerts_sweep_notices", |store, client| {
+        let now_ms: i64 = client
+            .query_one("select spawn_now_ms()", &[])
+            .unwrap()
+            .get(0);
+        let old_ms = now_ms - (20 * 86_400_000);
+        store
+            .alert_record(&json!({
+                "type": "alert.fired", "key": "task_state:1:1", "kind": "task_state",
+                "subject": "task #1", "evidence": {"task": 1}, "text": "old notice", "notice": true,
+            }))
+            .unwrap();
+        store
+            .alert_record(&json!({
+                "type": "alert.fired", "key": "memory_low:1", "kind": "memory_low",
+                "subject": "host", "evidence": {"mb": 100}, "text": "open alert", "notice": false,
+            }))
+            .unwrap();
+        client
+            .execute(
+                "update spawn_alerts set fired_at_ms = $1 where key in ('task_state:1:1', 'memory_low:1')",
+                &[&old_ms],
+            )
+            .unwrap();
+
+        let mut m = monitor();
+        m.known.insert(
+            "task_state:1:1".to_string(),
+            super::state::Row {
+                kind: "task_state".to_string(),
+                subject: "task #1".to_string(),
+                state: "notice".to_string(),
+                evidence: json!({}),
+                fired_event_id: 1,
+                fired_at_ms: old_ms,
+            },
+        );
+        m.known.insert(
+            "memory_low:1".to_string(),
+            super::state::Row {
+                kind: "memory_low".to_string(),
+                subject: "host".to_string(),
+                state: "open".to_string(),
+                evidence: json!({}),
+                fired_event_id: 2,
+                fired_at_ms: old_ms,
+            },
+        );
+
+        let mut lines = Vec::new();
+        m.sweep_notices(store, now_ms, &mut lines);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("pruned 1 historical notices")),
+            "{lines:?}"
+        );
+        assert!(!m.known.contains_key("task_state:1:1"));
+        assert!(m.known.contains_key("memory_low:1"));
+
+        let keys: Vec<String> = client
+            .query("select key from spawn_alerts order by key", &[])
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(keys, vec!["memory_low:1"]);
+    });
+}

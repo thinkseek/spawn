@@ -2134,6 +2134,8 @@ create index if not exists spawn_alerts_open on spawn_alerts (kind, fired_at_ms,
 create index if not exists spawn_alerts_kind on spawn_alerts (kind, fired_at_ms, key);
 create index if not exists spawn_alerts_cleared_time on spawn_alerts (cleared_at_ms)
     where cleared_at_ms is not null;
+create index if not exists spawn_alerts_notice_time on spawn_alerts (fired_at_ms, fired_event_id, key)
+    where state = 'notice' and notice;
 
 -- The owner's judgement of an alert (objective 092, `spawn alert judge`).
 do $$ begin

@@ -128,6 +128,9 @@ impl Monitor {
                 self.database_due_ms = now.saturating_add(self.settings.database_ms);
                 self.read_databases(store, now, &mut events, &mut lines);
             }
+            if now >= self.notice_prune_due_ms {
+                self.sweep_notices(store, now, &mut lines);
+            }
             if now >= self.guardrail_due_ms {
                 self.guardrail_due_ms = now.saturating_add(self.settings.guardrail_ms);
                 self.start_guardrails(now);

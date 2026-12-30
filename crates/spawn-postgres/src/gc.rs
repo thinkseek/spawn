@@ -14,10 +14,28 @@ pub(crate) const MAX_QUEUE_RETENTION_MS: i64 = 31_536_000_000;
 pub(crate) const DEFAULT_JOBS_RETENTION_MS: i64 = 2_592_000_000;
 pub(crate) const MIN_JOBS_RETENTION_MS: i64 = 3_600_000;
 pub(crate) const MAX_JOBS_RETENTION_MS: i64 = 31_536_000_000;
-pub(crate) const DEFAULT_MAX_ROW_DELETES: i32 = 10_000;
+/// Default retention window (14 days) for historical `state = 'notice'` rows.
+pub const DEFAULT_NOTICE_RETENTION_MS: i64 = 1_209_600_000;
+pub(crate) const MIN_NOTICE_RETENTION_MS: i64 = 3_600_000;
+pub(crate) const MAX_NOTICE_RETENTION_MS: i64 = 31_536_000_000;
+/// Default maximum non-anchor `state = 'notice'` rows retained in `spawn_alerts`.
+pub const DEFAULT_MAX_NOTICE_ROWS: i32 = 10_000;
+pub(crate) const MIN_MAX_NOTICE_ROWS: i32 = 1;
+/// Maximum allowed `max_notice_rows` bound.
+pub const MAX_MAX_NOTICE_ROWS: i32 = 100_000;
+/// Default maximum rows pruned per sweep.
+pub const DEFAULT_MAX_ROW_DELETES: i32 = 10_000;
 pub(crate) const MIN_MAX_ROW_DELETES: i32 = 1;
 /// Maximum allowed `max_row_deletes` bound.
 pub const MAX_MAX_ROW_DELETES: i32 = 100_000;
+
+fn default_notice_retention_ms() -> i64 {
+    DEFAULT_NOTICE_RETENTION_MS
+}
+
+fn default_max_notice_rows() -> i32 {
+    DEFAULT_MAX_NOTICE_ROWS
+}
 
 /// Bounded policy passed to `public.spawn_gc_sweep(p_policy)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +46,12 @@ pub struct GcPolicy {
     pub queue_retention_ms: i64,
     /// Retention window (ms) for terminal `spawn_remote_jobs` rows.
     pub jobs_retention_ms: i64,
+    /// Retention window (ms) for historical non-anchor `spawn_alerts` notice rows.
+    #[serde(default = "default_notice_retention_ms")]
+    pub notice_retention_ms: i64,
+    /// Maximum non-anchor `spawn_alerts` notice rows retained.
+    #[serde(default = "default_max_notice_rows")]
+    pub max_notice_rows: i32,
     /// Maximum expired/terminal operational rows handled per table per sweep.
     pub max_row_deletes: i32,
 }
@@ -38,6 +62,8 @@ impl Default for GcPolicy {
             apply: false,
             queue_retention_ms: DEFAULT_QUEUE_RETENTION_MS,
             jobs_retention_ms: DEFAULT_JOBS_RETENTION_MS,
+            notice_retention_ms: DEFAULT_NOTICE_RETENTION_MS,
+            max_notice_rows: DEFAULT_MAX_NOTICE_ROWS,
             max_row_deletes: DEFAULT_MAX_ROW_DELETES,
         }
     }
@@ -60,6 +86,18 @@ impl GcPolicy {
                 MAX_JOBS_RETENTION_MS,
             ),
             (
+                "notice_retention_ms",
+                self.notice_retention_ms,
+                MIN_NOTICE_RETENTION_MS,
+                MAX_NOTICE_RETENTION_MS,
+            ),
+            (
+                "max_notice_rows",
+                i64::from(self.max_notice_rows),
+                i64::from(MIN_MAX_NOTICE_ROWS),
+                i64::from(MAX_MAX_NOTICE_ROWS),
+            ),
+            (
                 "max_row_deletes",
                 i64::from(self.max_row_deletes),
                 i64::from(MIN_MAX_ROW_DELETES),
@@ -72,6 +110,28 @@ impl GcPolicy {
         }
         Ok(())
     }
+}
+
+/// Structured outcome returned by `spawn_prune_alert_notices(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticePruneOutcome {
+    /// Whether this sweep ran as a read-only dry-run.
+    pub dry_run: bool,
+    /// Historical `state = 'notice'` rows counted or deleted.
+    pub pruned_notices: i64,
+    /// `state = 'notice'` rows remaining after the sweep.
+    pub remaining_notices: i64,
+    /// Latest `source_main_synced` / `source_main_advanced` anchors preserved per `(kind, subject)`.
+    pub preserved_anchors: i64,
+    /// Timestamp cutoff (ms) used for age-based notice expiry.
+    pub cutoff_ms: i64,
+    /// Maximum non-anchor notice count enforced.
+    pub max_notices: i32,
+    /// Maximum rows eligible for deletion in this call.
+    pub max_deletes: i32,
+    /// Count of pruned notices rolled up by `kind`.
+    #[serde(default)]
+    pub pruned_by_kind: std::collections::BTreeMap<String, i64>,
 }
 
 /// Summary returned by `spawn_node_sweep()` inside [`GcSweepOutcome`].
@@ -100,6 +160,9 @@ pub struct GcSweepOutcome {
     pub deleted_queue_rows: i64,
     /// Terminal `spawn_remote_jobs` rows counted or deleted.
     pub deleted_remote_jobs: i64,
+    /// Historical `spawn_alerts` notice rows counted or deleted.
+    #[serde(default)]
+    pub deleted_notice_rows: i64,
     /// Result of `spawn_node_sweep()` when applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_sweep: Option<GcNodeSweep>,
@@ -160,6 +223,46 @@ impl PostgresStore {
         serde_json::from_value(row.get(0)).map_err(|err| StoreError::Corrupt(err.to_string()))
     }
 
+    /// Invoke `spawn_prune_alert_notices(...)` to enforce bounded notice retention.
+    pub fn prune_alert_notices(
+        &self,
+        apply: bool,
+        retention_ms: i64,
+        max_notices: i32,
+        max_deletes: i32,
+    ) -> Result<NoticePruneOutcome, StoreError> {
+        if !(MIN_NOTICE_RETENTION_MS..=MAX_NOTICE_RETENTION_MS).contains(&retention_ms) {
+            return Err(StoreError::Rejected(format!(
+                "notice_retention_ms {retention_ms} out of range ({MIN_NOTICE_RETENTION_MS}..={MAX_NOTICE_RETENTION_MS})"
+            )));
+        }
+        if !(MIN_MAX_NOTICE_ROWS..=MAX_MAX_NOTICE_ROWS).contains(&max_notices) {
+            return Err(StoreError::Rejected(format!(
+                "max_notice_rows {max_notices} out of range ({MIN_MAX_NOTICE_ROWS}..={MAX_MAX_NOTICE_ROWS})"
+            )));
+        }
+        if !(MIN_MAX_ROW_DELETES..=MAX_MAX_ROW_DELETES).contains(&max_deletes) {
+            return Err(StoreError::Rejected(format!(
+                "max_row_deletes {max_deletes} out of range ({MIN_MAX_ROW_DELETES}..={MAX_MAX_ROW_DELETES})"
+            )));
+        }
+        let row = self
+            .lock()
+            .query_one(
+                "select spawn_prune_alert_notices($1, $2, $3, $4)",
+                &[&apply, &retention_ms, &max_notices, &max_deletes],
+            )
+            .map_err(|err| {
+                if let Some(db) = err.as_db_error()
+                    && db.code() == &postgres::error::SqlState::INVALID_PARAMETER_VALUE
+                {
+                    return StoreError::Rejected(db.message().to_string());
+                }
+                backend(&err)
+            })?;
+        serde_json::from_value(row.get(0)).map_err(|err| StoreError::Corrupt(err.to_string()))
+    }
+
     /// Return active remote job IDs and referenced artifact digests so host GC preserves them.
     pub fn active_remote_job_refs(&self) -> Result<ActiveRemoteJobRefs, StoreError> {
         let rows = self.query(
@@ -198,6 +301,22 @@ mod tests {
         assert!(
             GcPolicy {
                 jobs_retention_ms: MIN_JOBS_RETENTION_MS - 1,
+                ..def
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GcPolicy {
+                notice_retention_ms: MIN_NOTICE_RETENTION_MS - 1,
+                ..def
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GcPolicy {
+                max_notice_rows: MAX_MAX_NOTICE_ROWS + 1,
                 ..def
             }
             .validate()

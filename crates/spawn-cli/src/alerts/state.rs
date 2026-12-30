@@ -278,6 +278,7 @@ pub(crate) struct Monitor {
     pub(super) messages_since: i64,
     pub(super) messages_previous_since: i64,
     pub(super) database_due_ms: i64,
+    pub(super) notice_prune_due_ms: i64,
     pub(super) guardrail_due_ms: i64,
     pub(super) guardrail_out: BTreeMap<String, i64>,
     pub(super) guardrail_back: BTreeMap<String, i64>,

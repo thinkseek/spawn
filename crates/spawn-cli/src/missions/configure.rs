@@ -56,7 +56,7 @@ pub(super) fn split_mission(rest: &[String]) -> Result<(&str, Flags), String> {
         "push" => &["gated", "urgent"],
         "list" => &["json", "table"],
         "episodes" => &["strict", "verify-parity", "json"],
-        "show" => &["json"],
+        "show" | "status" => &["json"],
         _ => &[],
     })
 }

@@ -578,13 +578,326 @@ pub(crate) fn open_graft_patrol_peers_alert(store: &spawn_postgres::PostgresStor
         .any(graft_patrol_row_reports_unhealthy_peers)
 }
 
+const GRAFT_HOST_ID_MAX_CHARS: usize = 160;
+const GRAFT_OID_MAX_CHARS: usize = 64;
+const GRAFT_REASON_MAX_CHARS: usize = 400;
+
+/// Structured evidence fields parsed from a graft monitor sample.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GraftEvidenceFields {
+    pub(crate) repo: Option<String>,
+    pub(crate) peer: Option<String>,
+    pub(crate) local_oid: Option<String>,
+    pub(crate) peer_oid: Option<String>,
+    pub(crate) reason: Option<String>,
+}
+
+/// Origin of a structured graft evidence field so mixed-alert suppression only drops inferred values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GraftFieldOrigin {
+    Explicit,
+    InferredFromUnhealthyPeers,
+    DerivedFromState,
+}
+
+/// Desired alert row evaluated from `graft-monitor/*.jsonl` samples.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GraftMonitorAlert {
+    pub(crate) key_prefix: String,
+    pub(crate) kind: &'static str,
+    pub(crate) subject: String,
+    pub(crate) text: String,
+    pub(crate) evidence: Value,
+    repo_origin: GraftFieldOrigin,
+    peer_origin: GraftFieldOrigin,
+    reason_origin: GraftFieldOrigin,
+}
+
+fn clean_graft_field(value: Option<&Value>, cap: usize) -> Option<String> {
+    let raw = value?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean: String = spawn_core::redact::redact(raw)
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .take(cap)
+        .collect();
+    (!clean.trim().is_empty()).then_some(clean)
+}
+
+fn peer_field_name(peer: Option<&Value>) -> Option<String> {
+    let peer = peer?;
+    if let Some(s) = clean_graft_field(Some(peer), GRAFT_HOST_ID_MAX_CHARS) {
+        return Some(s);
+    }
+    ["name", "host", "id", "url"]
+        .iter()
+        .find_map(|k| clean_graft_field(peer.get(*k), GRAFT_HOST_ID_MAX_CHARS))
+}
+
+fn repo_entry_is_unhealthy(entry: &Value) -> bool {
+    let peer = entry.get("peer");
+    let state = peer
+        .and_then(|p| p.get("state"))
+        .and_then(|s| s.get("kind"))
+        .or_else(|| entry.get("peer_state"))
+        .and_then(Value::as_str);
+    let relation = peer
+        .and_then(|p| p.get("relation"))
+        .and_then(|r| r.get("kind"))
+        .or_else(|| entry.get("relation"))
+        .and_then(Value::as_str);
+    matches!(state, Some("errored" | "pending_push" | "unhealthy"))
+        || matches!(relation, Some("diverged" | "conflict" | "behind"))
+        || clean_graft_field(entry.get("reason"), GRAFT_REASON_MAX_CHARS).is_some()
+        || clean_graft_field(entry.get("last_error"), GRAFT_REASON_MAX_CHARS).is_some()
+        || clean_graft_field(
+            peer.and_then(|p| p.get("last_error")),
+            GRAFT_REASON_MAX_CHARS,
+        )
+        .is_some()
+}
+
+fn select_repo_entry(sample: &Value) -> Option<&Value> {
+    let repos = sample.get("repos")?.as_array()?;
+    repos
+        .iter()
+        .find(|entry| entry.is_object() && repo_entry_is_unhealthy(entry))
+        .or_else(|| repos.iter().find(|entry| entry.is_object()))
+}
+
+fn first_unhealthy_peer(sample: &Value) -> Option<String> {
+    sample
+        .get("unhealthy_peers")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|v| clean_graft_field(Some(v), GRAFT_HOST_ID_MAX_CHARS))
+}
+
+fn first_clean_str<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a Value>>,
+    cap: usize,
+) -> Option<String> {
+    candidates
+        .into_iter()
+        .find_map(|val| clean_graft_field(val, cap))
+}
+
+fn extract_graft_oids(
+    sample: &Value,
+    nested: Option<&Value>,
+    repo_entry: Option<&Value>,
+    staged_entry: Option<&Value>,
+) -> (Option<String>, Option<String>) {
+    let repo_peer = repo_entry.and_then(|r| r.get("peer"));
+    let local_oid = first_clean_str(
+        [
+            sample.get("local_oid"),
+            nested.and_then(|e| e.get("local_oid")),
+            repo_entry.and_then(|r| r.get("local_oid")),
+            sample.get("staged_oid"),
+            repo_entry.and_then(|r| r.get("staged_oid")),
+            repo_peer.and_then(|p| p.get("staged_oid")),
+            staged_entry.and_then(|s| s.get("staged_oid")),
+        ],
+        GRAFT_OID_MAX_CHARS,
+    );
+    let peer_oid = first_clean_str(
+        [
+            sample.get("peer_oid"),
+            nested.and_then(|e| e.get("peer_oid")),
+            sample.get("remote_oid"),
+            repo_entry.and_then(|r| r.get("peer_oid")),
+            repo_peer.and_then(|p| p.get("peer_oid")),
+            sample.get("last_synced_oid"),
+            repo_entry.and_then(|r| r.get("last_synced_oid")),
+            repo_peer.and_then(|p| p.get("last_synced_oid")),
+        ],
+        GRAFT_OID_MAX_CHARS,
+    );
+    (local_oid, peer_oid)
+}
+
+fn extract_graft_reason(
+    sample: &Value,
+    nested: Option<&Value>,
+    repo_entry: Option<&Value>,
+) -> Option<String> {
+    first_clean_str(
+        [
+            sample.get("reason"),
+            nested.and_then(|e| e.get("reason")),
+            sample.get("last_error"),
+            sample.get("error"),
+            repo_entry.and_then(|r| r.get("reason")),
+            repo_entry.and_then(|r| r.get("last_error")),
+            repo_entry
+                .and_then(|r| r.get("peer"))
+                .and_then(|p| p.get("last_error")),
+        ],
+        GRAFT_REASON_MAX_CHARS,
+    )
+}
+
+fn extract_graft_evidence_meta(
+    sample: &Value,
+) -> (
+    GraftEvidenceFields,
+    GraftFieldOrigin,
+    GraftFieldOrigin,
+    GraftFieldOrigin,
+) {
+    let nested = sample.get("evidence").filter(|v| v.is_object());
+    let repo_entry = select_repo_entry(sample);
+    let staged_entry = sample
+        .get("staged_peers")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.iter().find(|v| v.is_object()));
+    let unhealthy_peer = first_unhealthy_peer(sample);
+    let unhealthy_repo = unhealthy_peer.clone().filter(|p| p.contains('/'));
+
+    let explicit_repo = first_clean_str(
+        [
+            sample.get("repo"),
+            nested.and_then(|e| e.get("repo")),
+            repo_entry.and_then(|r| r.get("repo")),
+            staged_entry.and_then(|s| s.get("repo")),
+        ],
+        GRAFT_HOST_ID_MAX_CHARS,
+    );
+    let repo_origin = if explicit_repo.is_none() && unhealthy_repo.is_some() {
+        GraftFieldOrigin::InferredFromUnhealthyPeers
+    } else {
+        GraftFieldOrigin::Explicit
+    };
+    let explicit_peer = peer_field_name(sample.get("peer"))
+        .or_else(|| peer_field_name(nested.and_then(|e| e.get("peer"))))
+        .or_else(|| peer_field_name(repo_entry.and_then(|r| r.get("peer"))))
+        .or_else(|| peer_field_name(staged_entry.and_then(|s| s.get("peer"))));
+    let peer_origin = if explicit_peer.is_none() && unhealthy_peer.is_some() {
+        GraftFieldOrigin::InferredFromUnhealthyPeers
+    } else {
+        GraftFieldOrigin::Explicit
+    };
+    let (local_oid, peer_oid) = extract_graft_oids(sample, nested, repo_entry, staged_entry);
+    let reason = extract_graft_reason(sample, nested, repo_entry);
+    let reason_origin = if reason.is_some() {
+        GraftFieldOrigin::Explicit
+    } else {
+        GraftFieldOrigin::DerivedFromState
+    };
+    (
+        GraftEvidenceFields {
+            repo: explicit_repo.or(unhealthy_repo),
+            peer: explicit_peer.or(unhealthy_peer),
+            local_oid,
+            peer_oid,
+            reason,
+        },
+        repo_origin,
+        peer_origin,
+        reason_origin,
+    )
+}
+
+/// Extract bounded, redacted `repo`, `peer`, `local_oid`, `peer_oid`, and `reason`
+/// fields from any supported graft monitor sample shape.
+pub(crate) fn extract_graft_evidence_fields(sample: &Value) -> GraftEvidenceFields {
+    extract_graft_evidence_meta(sample).0
+}
+
+fn insert_opt_str(map: &mut serde_json::Map<String, Value>, key: &str, val: Option<&str>) {
+    if let Some(s) = val.filter(|s| !s.is_empty()) {
+        map.insert(key.to_string(), Value::String(s.to_string()));
+    }
+}
+
+fn derived_host_reason(alerts: &[&str], active: bool, health_ok: bool) -> String {
+    if !alerts.is_empty() {
+        return alerts.join(",");
+    }
+    match (active, health_ok) {
+        (false, false) => "graftd_inactive,health_check_failed".to_string(),
+        (false, true) => "graftd_inactive".to_string(),
+        (true, false) => "graftd_health_check_failed".to_string(),
+        (true, true) => "graftd_unhealthy".to_string(),
+    }
+}
+
+fn build_host_alert_evidence(
+    latest: &Value,
+    host: &str,
+    alerts: &[&str],
+    active: bool,
+    health_ok: bool,
+) -> (Value, GraftFieldOrigin, GraftFieldOrigin, GraftFieldOrigin) {
+    let (fields, repo_origin, peer_origin, reason_origin) = extract_graft_evidence_meta(latest);
+    let mut map = serde_json::Map::new();
+    map.insert("source".to_string(), json!("graft_monitor"));
+    map.insert("host".to_string(), json!(host));
+    map.insert("active".to_string(), json!(active));
+    map.insert("health_ok".to_string(), json!(health_ok));
+    if !alerts.is_empty() {
+        map.insert("alerts".to_string(), json!(alerts));
+    }
+    if let Some(sample_at) = latest["at_ms"].as_i64().filter(|&v| v > 0) {
+        map.insert("sample_at_ms".to_string(), json!(sample_at));
+    }
+    insert_opt_str(&mut map, "sample_ts", latest["ts"].as_str());
+    let unhealthy_peers: Vec<String> = latest["unhealthy_peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| clean_graft_field(Some(v), GRAFT_HOST_ID_MAX_CHARS))
+        .collect();
+    if !unhealthy_peers.is_empty() {
+        map.insert("unhealthy_peers".to_string(), json!(unhealthy_peers));
+    }
+    insert_opt_str(&mut map, "repo", fields.repo.as_deref());
+    insert_opt_str(&mut map, "peer", fields.peer.as_deref());
+    insert_opt_str(&mut map, "local_oid", fields.local_oid.as_deref());
+    insert_opt_str(&mut map, "peer_oid", fields.peer_oid.as_deref());
+    let reason = fields
+        .reason
+        .unwrap_or_else(|| derived_host_reason(alerts, active, health_ok));
+    map.insert("reason".to_string(), json!(reason));
+    (Value::Object(map), repo_origin, peer_origin, reason_origin)
+}
+
+fn stale_watchdog_alert(host: &str, age_ms: i64, sample_at: i64, ts: &str) -> GraftMonitorAlert {
+    let mut ev = serde_json::Map::new();
+    ev.insert("source".to_string(), json!("graft_monitor"));
+    ev.insert("host".to_string(), json!(host));
+    ev.insert("reason".to_string(), json!("sample_stale"));
+    ev.insert("age_ms".to_string(), json!(age_ms));
+    ev.insert("threshold_ms".to_string(), json!(WATCHDOG_STALE_MS));
+    if sample_at > 0 {
+        ev.insert("sample_at_ms".to_string(), json!(sample_at));
+    }
+    insert_opt_str(&mut ev, "sample_ts", Some(ts));
+    GraftMonitorAlert {
+        key_prefix: format!("graft_watchdog_stale:{host}"),
+        kind: "graft_watchdog_stale",
+        subject: host.to_string(),
+        text: format!(
+            "graft watchdog on {host} stale for {}m (last sample {ts})",
+            age_ms / 60_000,
+        ),
+        evidence: Value::Object(ev),
+        repo_origin: GraftFieldOrigin::Explicit,
+        peer_origin: GraftFieldOrigin::Explicit,
+        reason_origin: GraftFieldOrigin::Explicit,
+    }
+}
+
 /// Evaluate disk-persisted `graft-monitor/*.jsonl` samples into desired open
-/// PG alert keys `(key, kind, subject, text)`.
-pub(crate) fn desired_graft_monitor_alerts(
+/// PG alerts with structured evidence.
+pub(crate) fn desired_graft_monitor_alert_entries(
     dir: &std::path::Path,
     at_ms: i64,
     expected_hosts: &[String],
-) -> Vec<(String, &'static str, String, String)> {
+) -> Vec<GraftMonitorAlert> {
     let mut out = Vec::new();
     let mut seen_hosts = std::collections::BTreeSet::new();
     let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
@@ -617,15 +930,7 @@ pub(crate) fn desired_graft_monitor_alerts(
         let age_ms = at_ms.saturating_sub(sample_at);
         if age_ms > WATCHDOG_STALE_MS {
             let ts = latest["ts"].as_str().unwrap_or("");
-            out.push((
-                format!("graft_watchdog_stale:{host}"),
-                "graft_watchdog_stale",
-                host.clone(),
-                format!(
-                    "graft watchdog on {host} stale for {}m (last sample {ts})",
-                    age_ms / 60_000,
-                ),
-            ));
+            out.push(stale_watchdog_alert(&host, age_ms, sample_at, ts));
         }
         let alerts: Vec<&str> = latest["alerts"]
             .as_array()
@@ -641,25 +946,54 @@ pub(crate) fn desired_graft_monitor_alerts(
             } else {
                 alerts.join(",")
             };
-            out.push((
-                format!("graft_host_alert:{host}"),
-                "graft_host_alert",
-                host,
-                format!("{GRAFT_HOST_ALERT_TEXT_PREFIX}{codes}"),
-            ));
+            let (evidence, repo_origin, peer_origin, reason_origin) =
+                build_host_alert_evidence(&latest, &host, &alerts, active, health_ok);
+            out.push(GraftMonitorAlert {
+                key_prefix: format!("graft_host_alert:{host}"),
+                kind: "graft_host_alert",
+                subject: host,
+                text: format!("{GRAFT_HOST_ALERT_TEXT_PREFIX}{codes}"),
+                evidence,
+                repo_origin,
+                peer_origin,
+                reason_origin,
+            });
         }
     }
     for host in expected_hosts {
         if !seen_hosts.contains(host) {
-            out.push((
-                format!("graft_watchdog_stale:{host}"),
-                "graft_watchdog_stale",
-                host.clone(),
-                format!("graft watchdog on expected host {host} has never reported"),
-            ));
+            out.push(GraftMonitorAlert {
+                key_prefix: format!("graft_watchdog_stale:{host}"),
+                kind: "graft_watchdog_stale",
+                subject: host.clone(),
+                text: format!("graft watchdog on expected host {host} has never reported"),
+                evidence: json!({
+                    "source": "graft_monitor",
+                    "host": host,
+                    "reason": "never_reported",
+                    "threshold_ms": WATCHDOG_STALE_MS,
+                }),
+                repo_origin: GraftFieldOrigin::Explicit,
+                peer_origin: GraftFieldOrigin::Explicit,
+                reason_origin: GraftFieldOrigin::Explicit,
+            });
         }
     }
     out
+}
+
+/// Evaluate disk-persisted `graft-monitor/*.jsonl` samples into desired open
+/// PG alert tuples `(key, kind, subject, text)`.
+#[cfg(test)]
+pub(crate) fn desired_graft_monitor_alerts(
+    dir: &std::path::Path,
+    at_ms: i64,
+    expected_hosts: &[String],
+) -> Vec<(String, &'static str, String, String)> {
+    desired_graft_monitor_alert_entries(dir, at_ms, expected_hosts)
+        .into_iter()
+        .map(|a| (a.key_prefix, a.kind, a.subject, a.text))
+        .collect()
 }
 
 pub(crate) fn sync_graft_monitor_alerts_in(
@@ -668,7 +1002,7 @@ pub(crate) fn sync_graft_monitor_alerts_in(
     at_ms: i64,
     expected_hosts: &[String],
 ) {
-    let desired = desired_graft_monitor_alerts(dir, at_ms, expected_hosts);
+    let desired = desired_graft_monitor_alert_entries(dir, at_ms, expected_hosts);
     let open = store
         .open_alert_rows_of(GRAFT_MONITOR_ALERT_KINDS)
         .unwrap_or_default();
@@ -695,31 +1029,50 @@ pub(crate) fn sync_graft_monitor_alerts_in(
     let patrol_peers_open = open_graft_patrol_peers_alert(store);
     let stamp = at_ms.max(0);
     let mut want_scopes = std::collections::BTreeSet::new();
-    for (prefix, kind, subject, text) in desired {
-        let scope = (kind.to_string(), subject.clone());
-        let effective_text = if kind == GRAFT_HOST_ALERT_KIND
+    let mut suppressed_scopes = std::collections::BTreeSet::new();
+    for entry in desired {
+        let scope = (entry.kind.to_string(), entry.subject.clone());
+        let (effective_text, effective_evidence) = if entry.kind == GRAFT_HOST_ALERT_KIND
             && patrol_peers_open
-            && graft_host_alert_codes(&text).contains(&GRAFT_UNHEALTHY_PEERS_CODE)
+            && graft_host_alert_codes(&entry.text).contains(&GRAFT_UNHEALTHY_PEERS_CODE)
         {
-            let remaining: Vec<&str> = graft_host_alert_codes(&text)
+            let remaining: Vec<&str> = graft_host_alert_codes(&entry.text)
                 .into_iter()
                 .filter(|code| *code != GRAFT_UNHEALTHY_PEERS_CODE)
                 .collect();
             if remaining.is_empty() {
                 // The peers condition is owned by the open patrol alert; leave
                 // the scope undesired so any stale host row is cleared below.
+                suppressed_scopes.insert(scope);
                 continue;
             }
-            format!("{GRAFT_HOST_ALERT_TEXT_PREFIX}{}", remaining.join(","))
+            let mut ev = entry.evidence.clone();
+            if let Some(map) = ev.as_object_mut() {
+                map.insert("alerts".to_string(), json!(remaining));
+                map.remove("unhealthy_peers");
+                if entry.repo_origin == GraftFieldOrigin::InferredFromUnhealthyPeers {
+                    map.remove("repo");
+                }
+                if entry.peer_origin == GraftFieldOrigin::InferredFromUnhealthyPeers {
+                    map.remove("peer");
+                }
+                if entry.reason_origin == GraftFieldOrigin::DerivedFromState {
+                    map.insert("reason".to_string(), json!(remaining.join(",")));
+                }
+            }
+            (
+                format!("{GRAFT_HOST_ALERT_TEXT_PREFIX}{}", remaining.join(",")),
+                ev,
+            )
         } else {
-            text
+            (entry.text, entry.evidence)
         };
         want_scopes.insert(scope.clone());
         if !open_by_scope.contains_key(&scope) {
-            let key = format!("{prefix}:{stamp}");
+            let key = format!("{}:{stamp}", entry.key_prefix);
             let rec = json!({
-                "type": "alert.fired", "key": key, "kind": kind, "subject": subject,
-                "evidence": {"source": "graft_monitor"},
+                "type": "alert.fired", "key": key, "kind": entry.kind, "subject": entry.subject,
+                "evidence": effective_evidence,
                 "text": spawn_core::redact::redact(&effective_text), "notice": false,
             });
             if let Err(error) = store.alert_record(&rec) {
@@ -728,11 +1081,17 @@ pub(crate) fn sync_graft_monitor_alerts_in(
         }
     }
     for ((kind, subject), keys) in open_by_scope {
-        if !want_scopes.contains(&(kind.clone(), subject.clone())) {
+        let scope = (kind.clone(), subject.clone());
+        if !want_scopes.contains(&scope) {
+            let reason = if suppressed_scopes.contains(&scope) {
+                "suppressed_by_patrol_alert"
+            } else {
+                "recovered"
+            };
             for key in keys {
                 let rec = json!({
                     "type": "alert.cleared", "key": key, "kind": kind, "subject": subject,
-                    "evidence": {"source": "graft_monitor"},
+                    "evidence": {"source": "graft_monitor", "host": subject, "reason": reason},
                 });
                 if let Err(error) = store.alert_record(&rec) {
                     eprintln!("spawn alerts: graft_monitor rejected alert.cleared {key}: {error}");

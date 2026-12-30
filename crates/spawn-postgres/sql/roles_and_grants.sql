@@ -31,6 +31,7 @@ begin
         'spawn_human_resume(bigint, bigint, text)', 'spawn_human_pause(bigint, text, text)',
         'spawn_agent_queue_expire_leases(text, bigint, bigint)', 'spawn_agent_queue_item_json(spawn_agent_queue)',
         'spawn_human_agent_queue(text, text, jsonb)', 'spawn_human_agent_events_ingest(text, jsonb)',
+        'spawn_prune_alert_notices(boolean, bigint, integer, integer)',
         'spawn_gc_sweep(jsonb)', 'spawn_verify_device_token(text)', 'spawn_human_device_tokens(text, jsonb)',
         'spawn_follow_up_set(text, text, bigint, text)', 'spawn_follow_up_cancel(bigint)',
         'spawn_follow_up_told(bigint, bigint)', 'spawn_prov_canonical(bigint)',
@@ -122,6 +123,7 @@ begin
     -- 3. Strip prior per-login function grants that earlier schema shapes may have left behind.
     foreach v_fn in array array[
         'spawn_append(text, text, text, text, text, jsonb)',
+        'spawn_prune_alert_notices(boolean, bigint, integer, integer)',
         'spawn_agent_queue_expire_leases(text, bigint, bigint)', 'spawn_gc_sweep(jsonb)',
         'spawn_verify_device_token(text)', 'spawn_human_device_tokens(text, jsonb)',
         'spawn_follow_up_set(text, text, bigint, text)', 'spawn_follow_up_cancel(bigint)',

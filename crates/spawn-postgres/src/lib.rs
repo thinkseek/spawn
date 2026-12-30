@@ -228,7 +228,7 @@ pub use gateway::{
     HumanInput, HumanKey, HumanMaster, HumanPause, HumanResume, HumanTask, HumanWrite,
     MAX_MASTER_KEY_BYTES, MasterMessageMode, MoveRefusal,
 };
-pub use gc::{ActiveRemoteJobRefs, GcNodeSweep, GcPolicy, GcSweepOutcome};
+pub use gc::{ActiveRemoteJobRefs, GcNodeSweep, GcPolicy, GcSweepOutcome, NoticePruneOutcome};
 pub use grading::{
     EvalFunnelSample, EvalGateEvent, EvalReviewRejection, GradingEvalTelemetry, RoutedTask,
     TaskFriction,

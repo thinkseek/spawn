@@ -1757,6 +1757,32 @@ mod tests {
     }
 
     #[test]
+    fn mission_status_parses_json_as_boolean_switch() {
+        let to_args = |words: &[&str]| words.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let args_only = to_args(&["status", "--json"]);
+        let (verb, flags) = split_mission(&args_only).expect("status --json");
+        assert_eq!(verb, "status");
+        assert!(flags.switch("json"));
+        flags
+            .reject_unknown(&super::mission_flags(verb))
+            .expect("json allowed on status");
+
+        let (_, with_id) =
+            split_mission(&to_args(&["status", "--id", "42", "--json"])).expect("--id --json");
+        assert_eq!(with_id.get("id").as_deref(), Some("42"));
+        assert!(with_id.switch("json"));
+
+        let (_, json_first) =
+            split_mission(&to_args(&["status", "--json", "--id", "42"])).expect("--json --id");
+        assert_eq!(json_first.get("id").as_deref(), Some("42"));
+        assert!(json_first.switch("json"));
+
+        let err = split_mission(&to_args(&["status", "--json", "true"]))
+            .expect_err("--json must reject value argument");
+        assert!(err.contains("--json takes no value"), "{err}");
+    }
+
+    #[test]
     fn configure_refuses_an_unknown_flag_or_a_switch_with_a_value_for_its_setting() {
         for (words, said) in [
             (

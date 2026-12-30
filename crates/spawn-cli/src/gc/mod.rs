@@ -97,6 +97,7 @@ impl GcOptions {
             queue_retention_ms: to_ms(self.queue_retention_days),
             jobs_retention_ms: to_ms(self.jobs_retention_days),
             max_row_deletes: MAX_MAX_ROW_DELETES.min(10_000),
+            ..GcPolicy::default()
         }
     }
 }
@@ -427,12 +428,13 @@ fn print_human_report(report: &GcReport) {
     );
     if let Some(db) = &report.db {
         println!(
-            "  db: active_bridges={} stale_shards={} expired_queue_leases={} deleted_queue_rows={} deleted_remote_jobs={} audit_event_id={}",
+            "  db: active_bridges={} stale_shards={} expired_queue_leases={} deleted_queue_rows={} deleted_remote_jobs={} deleted_notice_rows={} audit_event_id={}",
             db.active_bridges,
             db.stale_shards,
             db.expired_queue_leases,
             db.deleted_queue_rows,
             db.deleted_remote_jobs,
+            db.deleted_notice_rows,
             db.audit_event_id
                 .map_or_else(|| "none".to_string(), |id| id.to_string()),
         );

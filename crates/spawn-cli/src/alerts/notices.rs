@@ -1,8 +1,51 @@
 //! Read-time notice folding (`superseded_by`) for `task_state` and `mission_state` notices.
 
 use serde_json::Value;
+use spawn_postgres::PostgresStore;
+use spawn_postgres::gc::{
+    DEFAULT_MAX_NOTICE_ROWS, DEFAULT_MAX_ROW_DELETES, DEFAULT_NOTICE_RETENTION_MS,
+};
+
+use super::state::Monitor;
 
 const FOLDED: [&str; 2] = ["task_state", "mission_state"];
+pub(super) const NOTICE_PRUNE_INTERVAL_MS: i64 = 3_600_000;
+const PROTECTED_ANCHOR_KINDS: [&str; 2] = ["source_main_synced", "source_main_advanced"];
+
+impl Monitor {
+    pub(super) fn sweep_notices(
+        &mut self,
+        store: &PostgresStore,
+        now: i64,
+        lines: &mut Vec<String>,
+    ) {
+        self.notice_prune_due_ms = now.saturating_add(NOTICE_PRUNE_INTERVAL_MS);
+        match store.prune_alert_notices(
+            true,
+            DEFAULT_NOTICE_RETENTION_MS,
+            DEFAULT_MAX_NOTICE_ROWS,
+            DEFAULT_MAX_ROW_DELETES,
+        ) {
+            Ok(outcome) => {
+                if outcome.pruned_notices > 0 {
+                    lines.push(format!(
+                        "alerts: pruned {} historical notices ({} remaining)",
+                        outcome.pruned_notices, outcome.remaining_notices
+                    ));
+                    let cutoff = outcome.cutoff_ms;
+                    self.known.retain(|_, row| {
+                        row.state != "notice"
+                            || row.fired_at_ms >= cutoff
+                            || PROTECTED_ANCHOR_KINDS.contains(&row.kind.as_str())
+                    });
+                }
+            }
+            Err(error) => {
+                lines.push(format!("alerts: notice retention sweep failed: {error}"));
+            }
+        }
+    }
+}
 
 fn folded(row: &Value) -> Option<(&str, &str, i64)> {
     if row.get("state").and_then(Value::as_str) != Some("notice") {
