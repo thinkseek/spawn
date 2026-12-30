@@ -243,13 +243,19 @@ fn interactive_canary_sla_secs(target: TaskDifficulty) -> Option<u64> {
 }
 
 fn canary_interval_allowed(target: TaskDifficulty, interval_ms: i64) -> bool {
-    matches!(target, TaskDifficulty::L1 | TaskDifficulty::L2)
-        && interval_ms > 0
-        && interval_ms < i64::MAX
+    super::canary_routing_verified::spawn_canary_routing_canary_context_allowed(
+        i32::from(target.rank()),
+        true,
+        interval_ms,
+    )
 }
 
 fn canary_allowed(target: TaskDifficulty, urgency: TaskUrgency, interval_ms: i64) -> bool {
-    urgency == TaskUrgency::Async && canary_interval_allowed(target, interval_ms)
+    super::canary_routing_verified::spawn_canary_routing_canary_context_allowed(
+        i32::from(target.rank()),
+        urgency == TaskUrgency::Async,
+        interval_ms,
+    )
 }
 
 fn interactive_sla_breach_needs_canary(
@@ -338,14 +344,34 @@ fn select_canary_preset(
         .catalog
         .iter()
         .filter(|p| {
-            p.state.is_routable()
-                && !p.is_cooling_at(now_ms)
-                && p.routing_grade() == Some(required)
-                && inputs.in_flight.get(&p.preset_id).copied().unwrap_or(0) == 0
-                && !peer_map
-                    .get(&(p.preset_id.clone(), target))
-                    .is_some_and(PeerTaskStats::is_sufficient)
-                && now_ms.saturating_sub(last_for(p)) >= reprobe_interval_ms
+            let preset_grade = p.routing_grade().map_or(0, |g| i32::from(g.rank()));
+            let in_flight = inputs
+                .in_flight
+                .get(&p.preset_id)
+                .map_or(0, |&n| i32::try_from(n).unwrap_or(i32::MAX));
+            let peer_sufficient = peer_map
+                .get(&(p.preset_id.clone(), target))
+                .is_some_and(PeerTaskStats::is_sufficient);
+            let elapsed_ms = now_ms.saturating_sub(last_for(p));
+            let preset_readiness = if !p.state.is_routable() {
+                super::canary_routing_verified::CanaryPresetReadiness::NotRoutable
+            } else if p.is_cooling_at(now_ms) {
+                super::canary_routing_verified::CanaryPresetReadiness::Cooling
+            } else {
+                super::canary_routing_verified::CanaryPresetReadiness::Ready
+            };
+            super::canary_routing_verified::spawn_canary_routing_decide_canary_admissibility(
+                super::canary_routing_verified::CanaryAdmissibilityInput {
+                    target_grade: i32::from(required.rank()),
+                    preset_grade,
+                    urgency_async: true,
+                    reprobe_interval_ms,
+                    elapsed_ms,
+                    in_flight,
+                    peer_evidence_sufficient: peer_sufficient,
+                    preset_readiness,
+                },
+            ) == super::canary_routing_verified::SpawnCanaryRoutingCanaryVerdict::CanaryAllowed
         })
         .collect();
     ranked.sort_by(|a, b| {
@@ -431,7 +457,7 @@ fn preset_hard_eligible(
 }
 
 /// Fail-closed bounded async canary selection; `in_flight == 0` is a best-effort snapshot check (consistent with `preset_soft_cap()`).
-fn async_canary_for_assignment(
+pub(crate) fn async_canary_for_assignment(
     store: &PostgresStore,
     target: TaskDifficulty,
     urgency: TaskUrgency,

@@ -224,6 +224,59 @@ fn classification_json(
     }
 }
 
+fn route_with_policy(
+    store: &PostgresStore,
+    brief: &str,
+    difficulty: Option<TaskDifficulty>,
+    preset: Option<&str>,
+    explicit_urgency: Option<TaskUrgency>,
+    policy: spawn_core::grading::resource_router::RoutingPolicy,
+    reprobe_interval_ms: i64,
+) -> Result<Placement, String> {
+    let mut axis = (difficulty.is_none() || explicit_urgency.is_none())
+        .then(|| crate::grading::semantic_classifier::classify_for_dispatch(brief));
+    let urgency = explicit_urgency
+        .or_else(|| axis.as_ref().map(|a| a.urgency))
+        .unwrap_or_default();
+    if let Some(a) = &mut axis {
+        a.urgency = urgency;
+    }
+    let (target_difficulty, classified) = if let Some(d) = difficulty {
+        (d, None)
+    } else {
+        let mut c = classify_difficulty(brief);
+        if let Some(a) = &axis {
+            c.difficulty = a.difficulty;
+        }
+        (c.difficulty, Some(c))
+    };
+    if preset.is_none()
+        && let Some(decision) = crate::grading::resource_routing::async_canary_for_assignment(
+            store,
+            target_difficulty,
+            urgency,
+            None,
+            (crate::grading::now_ms(), reprobe_interval_ms),
+        )
+    {
+        return Ok(Placement::Routed(decision, classified, axis, None));
+    }
+    let (decision, explanation) = crate::grading::resource_routing::route_for_assignment(
+        store,
+        target_difficulty,
+        urgency,
+        policy,
+        preset,
+        crate::grading::now_ms(),
+    )?;
+    Ok(Placement::Routed(
+        decision,
+        classified,
+        axis,
+        Some(Box::new(explanation)),
+    ))
+}
+
 fn route_explicit(
     store: &PostgresStore,
     brief: &str,
@@ -364,37 +417,15 @@ pub(super) fn placement(
         return Ok(Placement::Model { fallback: None });
     }
     if let Some(policy) = policy {
-        let mut axis = (difficulty.is_none() || explicit_urgency.is_none())
-            .then(|| crate::grading::semantic_classifier::classify_for_dispatch(brief));
-        let urgency = explicit_urgency
-            .or_else(|| axis.as_ref().map(|a| a.urgency))
-            .unwrap_or_default();
-        if let Some(a) = &mut axis {
-            a.urgency = urgency;
-        }
-        let (target_difficulty, classified) = if let Some(d) = difficulty {
-            (d, None)
-        } else {
-            let mut c = classify_difficulty(brief);
-            if let Some(a) = &axis {
-                c.difficulty = a.difficulty;
-            }
-            (c.difficulty, Some(c))
-        };
-        let (decision, explanation) = crate::grading::resource_routing::route_for_assignment(
+        return route_with_policy(
             store,
-            target_difficulty,
-            urgency,
-            policy,
+            brief,
+            difficulty,
             preset.as_deref(),
-            crate::grading::now_ms(),
-        )?;
-        return Ok(Placement::Routed(
-            decision,
-            classified,
-            axis,
-            Some(Box::new(explanation)),
-        ));
+            explicit_urgency,
+            policy,
+            reprobe_interval_ms,
+        );
     }
     let explicit = difficulty.is_some() || preset.is_some();
     if !explicit && flags.get("kind").as_deref() == Some("resident") {

@@ -1,0 +1,23 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": null,
+  "compiler": null,
+  "sources": [
+    {
+      "path": "canary_routing.ca",
+      "sha256": "07a7cc4ee40cb45e72b09a700d86e7ed3ffa51260a757d691a1b7f11779b5670"
+    }
+  ],
+  "canonical_ir_sha256": null,
+  "verify_llvm_ir_sha256": null,
+  "release_llvm_ir_sha256": null,
+  "header_sha256": null,
+  "emitted_targets": ["rust"],
+  "rust_sha256": "f8ab3e9219779ba017cb64c63c92198e77cb21c5f1bfd185bb2d6f7f66487aff",
+  "native_archive_sha256": null,
+  "verified_cases": null,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}
