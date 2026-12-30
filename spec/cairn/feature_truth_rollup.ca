@@ -1,0 +1,174 @@
+// Formally verified FeatureTruth bottom-up rollup state machine kernel
+// for `crates/spawn-cli/src/serve/feature_map/chain_proof.rs`.
+//
+// Models the 5 closed FeatureTruth states:
+//   `Undefined | Unproven | Verified | Live | UnverifiedLiveDrift`
+//
+// Invariants enforced with zero heap allocation and no IO:
+//   1. Fail-closed dependency/child propagation: any `Undefined`, `Unproven`,
+//      or `UnverifiedLiveDrift` child/dependency never promotes a parent to
+//      `Verified` or `Live`.
+//   2. Live-drift dominance: drift in a dependency/child never stays `Live`
+//      or `Verified`.
+//   3. Conservative bottom-up propagation: `Undefined` and `Unproven` propagate
+//      conservatively; `Live` promotion under a deploy anchor requires the
+//      entire child and production-dependency closure to be `Live` and unparked.
+
+unit spawn.feature_truth_rollup v1
+
+// Closed FeatureTruth states matching `chain_proof::FeatureTruth`.
+type TruthState = Undefined
+  | Unproven
+  | Verified
+  | Live
+  | UnverifiedLiveDrift
+
+// Structural node role for base-truth derivation.
+type NodeRole = DomainEmpty | DomainWithChildren | Capability
+
+// Live-promotion policy matching `chain_proof::LivePromotionPolicy`.
+type LivePolicyMode = NoAnchor | DeployAnchor | RuntimeProbe
+
+// Fail-closed pairwise combiner for child/dependency `TruthState`s.
+// Total meet order: UnverifiedLiveDrift < Unproven < Undefined < Verified < Live.
+// `Live` is the identity element for empty dependency sets.
+op combine_dep_truth(acc: TruthState, dep: TruthState) -> TruthState
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when acc == TruthState.UnverifiedLiveDrift || dep == TruthState.UnverifiedLiveDrift => out == TruthState.UnverifiedLiveDrift
+  rule   when acc != TruthState.UnverifiedLiveDrift && dep != TruthState.UnverifiedLiveDrift && (acc == TruthState.Unproven || dep == TruthState.Unproven) => out == TruthState.Unproven
+  rule   when acc != TruthState.UnverifiedLiveDrift && dep != TruthState.UnverifiedLiveDrift && acc != TruthState.Unproven && dep != TruthState.Unproven && (acc == TruthState.Undefined || dep == TruthState.Undefined) => out == TruthState.Undefined
+  rule   when (acc == TruthState.Verified || acc == TruthState.Live) && (dep == TruthState.Verified || dep == TruthState.Live) && (acc == TruthState.Verified || dep == TruthState.Verified) => out == TruthState.Verified
+  rule   when acc == TruthState.Live && dep == TruthState.Live => out == TruthState.Live
+  rule   when out == TruthState.Live => acc == TruthState.Live && dep == TruthState.Live
+  rule   when out == TruthState.Verified || out == TruthState.Live => (acc == TruthState.Verified || acc == TruthState.Live) && (dep == TruthState.Verified || dep == TruthState.Live)
+{
+  if acc == TruthState.UnverifiedLiveDrift || dep == TruthState.UnverifiedLiveDrift {
+    return TruthState.UnverifiedLiveDrift;
+  }
+  if acc == TruthState.Unproven || dep == TruthState.Unproven {
+    return TruthState.Unproven;
+  }
+  if acc == TruthState.Undefined || dep == TruthState.Undefined {
+    return TruthState.Undefined;
+  }
+  if acc == TruthState.Verified || dep == TruthState.Verified {
+    return TruthState.Verified;
+  }
+  return TruthState.Live;
+}
+
+// Pre-deploy bottom-up base truth transition for a feature/domain node.
+// `has_defined_evidence` is `spec.verification.is_some()` for capabilities/empty
+// domains, or `spec.verification.is_some() || has_defined_descendant` for
+// non-empty domains.
+op rollup_base_truth(
+  role: NodeRole,
+  has_defined_evidence: bool,
+  own_verified: bool,
+  deps_truth: TruthState
+) -> TruthState
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when true => out != TruthState.Live && out != TruthState.UnverifiedLiveDrift
+  rule   when deps_truth == TruthState.Undefined || deps_truth == TruthState.Unproven || deps_truth == TruthState.UnverifiedLiveDrift => out != TruthState.Verified && out != TruthState.Live
+  rule   when role == NodeRole.Capability && !has_defined_evidence => out == TruthState.Undefined
+  rule   when role == NodeRole.Capability && has_defined_evidence && (!own_verified || (deps_truth != TruthState.Verified && deps_truth != TruthState.Live)) => out == TruthState.Unproven
+  rule   when role == NodeRole.Capability && has_defined_evidence && own_verified && (deps_truth == TruthState.Verified || deps_truth == TruthState.Live) => out == TruthState.Verified
+  rule   when role == NodeRole.DomainEmpty && !has_defined_evidence => out == TruthState.Undefined
+  rule   when role == NodeRole.DomainEmpty && has_defined_evidence => out == TruthState.Unproven
+  rule   when role == NodeRole.DomainWithChildren && (deps_truth == TruthState.Verified || deps_truth == TruthState.Live) => out == TruthState.Verified
+  rule   when role == NodeRole.DomainWithChildren && deps_truth != TruthState.Verified && deps_truth != TruthState.Live && !has_defined_evidence => out == TruthState.Undefined
+  rule   when role == NodeRole.DomainWithChildren && deps_truth != TruthState.Verified && deps_truth != TruthState.Live && has_defined_evidence => out == TruthState.Unproven
+  rule   when out == TruthState.Verified => deps_truth == TruthState.Verified || deps_truth == TruthState.Live
+{
+  let deps_ok: bool = deps_truth == TruthState.Verified || deps_truth == TruthState.Live;
+  match role {
+    NodeRole.Capability => {
+      if !has_defined_evidence {
+        return TruthState.Undefined;
+      }
+      if own_verified && deps_ok {
+        return TruthState.Verified;
+      }
+      return TruthState.Unproven;
+    }
+    NodeRole.DomainEmpty => {
+      if has_defined_evidence {
+        return TruthState.Unproven;
+      }
+      return TruthState.Undefined;
+    }
+    NodeRole.DomainWithChildren => {
+      if deps_ok {
+        return TruthState.Verified;
+      }
+      if has_defined_evidence {
+        return TruthState.Unproven;
+      }
+      return TruthState.Undefined;
+    }
+  }
+}
+
+// Reconcile pre-deploy base truth with live deploy anchor / runtime probe and
+// unverified live-drift evidence. Fail-closed on any unverified or drifted dep.
+op reconcile_live_truth(
+  base_truth: TruthState,
+  deps_truth: TruthState,
+  policy: LivePolicyMode,
+  parked: bool,
+  eligible_for_live: bool,
+  has_live_drift: bool
+) -> TruthState
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when base_truth == TruthState.UnverifiedLiveDrift => out == TruthState.UnverifiedLiveDrift
+  rule   when (base_truth == TruthState.Undefined || base_truth == TruthState.Unproven) && policy == LivePolicyMode.DeployAnchor && has_live_drift => out == TruthState.UnverifiedLiveDrift
+  rule   when (base_truth == TruthState.Undefined || base_truth == TruthState.Unproven) && !(policy == LivePolicyMode.DeployAnchor && has_live_drift) => out == base_truth
+  rule   when deps_truth == TruthState.UnverifiedLiveDrift => out != TruthState.Live && out != TruthState.Verified
+  rule   when deps_truth == TruthState.Undefined || deps_truth == TruthState.Unproven => out != TruthState.Live && out != TruthState.Verified
+  rule   when (base_truth == TruthState.Verified || base_truth == TruthState.Live) && (deps_truth == TruthState.Verified || deps_truth == TruthState.Live) && parked => out == TruthState.Verified
+  rule   when (base_truth == TruthState.Verified || base_truth == TruthState.Live) && policy == LivePolicyMode.NoAnchor && (deps_truth == TruthState.Verified || deps_truth == TruthState.Live) => out == TruthState.Verified
+  rule   when (base_truth == TruthState.Verified || base_truth == TruthState.Live) && policy == LivePolicyMode.DeployAnchor && !parked && eligible_for_live && deps_truth == TruthState.Live => out == TruthState.Live
+  rule   when (base_truth == TruthState.Verified || base_truth == TruthState.Live) && policy == LivePolicyMode.DeployAnchor && !parked && (deps_truth == TruthState.Verified || (deps_truth == TruthState.Live && !eligible_for_live)) => out == TruthState.Verified
+  rule   when (base_truth == TruthState.Verified || base_truth == TruthState.Live) && policy == LivePolicyMode.RuntimeProbe && !parked && eligible_for_live && (deps_truth == TruthState.Verified || deps_truth == TruthState.Live) => out == TruthState.Live
+  rule   when (base_truth == TruthState.Verified || base_truth == TruthState.Live) && policy == LivePolicyMode.RuntimeProbe && !parked && !eligible_for_live && (deps_truth == TruthState.Verified || deps_truth == TruthState.Live) => out == TruthState.Verified
+  rule   when out == TruthState.Live => (base_truth == TruthState.Verified || base_truth == TruthState.Live) && (deps_truth == TruthState.Verified || deps_truth == TruthState.Live) && !parked && eligible_for_live && policy != LivePolicyMode.NoAnchor
+{
+  if base_truth == TruthState.UnverifiedLiveDrift {
+    return TruthState.UnverifiedLiveDrift;
+  }
+  if base_truth == TruthState.Undefined || base_truth == TruthState.Unproven {
+    if policy == LivePolicyMode.DeployAnchor && has_live_drift {
+      return TruthState.UnverifiedLiveDrift;
+    }
+    return base_truth;
+  }
+  if deps_truth != TruthState.Verified && deps_truth != TruthState.Live {
+    if policy == LivePolicyMode.DeployAnchor && has_live_drift {
+      return TruthState.UnverifiedLiveDrift;
+    }
+    return TruthState.Unproven;
+  }
+  if parked {
+    return TruthState.Verified;
+  }
+  match policy {
+    LivePolicyMode.NoAnchor => {
+      return TruthState.Verified;
+    }
+    LivePolicyMode.DeployAnchor => {
+      if eligible_for_live && deps_truth == TruthState.Live {
+        return TruthState.Live;
+      }
+      return TruthState.Verified;
+    }
+    LivePolicyMode.RuntimeProbe => {
+      if eligible_for_live {
+        return TruthState.Live;
+      }
+      return TruthState.Verified;
+    }
+  }
+}

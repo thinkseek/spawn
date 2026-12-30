@@ -1,0 +1,20 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "feature_truth_rollup.ca", "sha256": "07f26a8bd6fb867c63ff6802c704ef4f91a67fe9a58d5cd1e57ab96c7aa0c835"}
+  ],
+  "canonical_ir_sha256": "a127d5f56b9a25a089773fb15b543b093087b1b5c4c76ab9bf064c0755246548",
+  "verify_llvm_ir_sha256": "3811e931214addbe6dfe93e9583ebf3b3a949a041d218624e7a83c45ebfa4aa9",
+  "release_llvm_ir_sha256": "79cd4f10a67947d3de03c7c14f161056e65c614d933cde682d5b74a9f61a0445",
+  "header_sha256": "a619ed110c9478c356a736ca7c574aa314f371d043792990238d19848de16571",
+  "emitted_targets": ["rust"],
+  "rust_sha256": "7fe5e59ca4bca2e471887d324016cf66f291d1a2dac01cb1fb3a95a5a8e11e05",
+  "native_archive_sha256": "444e106b7927bfa587f6d0efa9ed5f33f45355d6423a64d2e51b83c849bd7bce",
+  "verified_cases": 685,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

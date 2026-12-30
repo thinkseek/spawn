@@ -6,6 +6,8 @@ mod answer;
 mod baseline_ttl_fence_verified;
 mod cairn_proof;
 mod chain_proof;
+#[rustfmt::skip]
+pub mod feature_truth_rollup_verified;
 mod fields;
 mod graph;
 mod mapping;

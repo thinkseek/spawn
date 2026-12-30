@@ -1816,3 +1816,156 @@ fn build_map_enforces_spawn_deploy_vs_cross_repo_live_policy() {
     assert_eq!(m_creator["graph"]["single_truth_counts"]["live"], 1);
     assert_eq!(m_creator["graph"]["single_truth_counts"]["verified"], 1);
 }
+
+#[test]
+fn feature_truth_rollup_verified_kernel_exhaustive_state_matrix() {
+    use super::super::feature_truth_rollup_verified::{
+        SpawnFeatureTruthRollupLivePolicyMode as Policy, SpawnFeatureTruthRollupNodeRole as Role,
+        SpawnFeatureTruthRollupTruthState as State, spawn_feature_truth_rollup_combine_dep_truth,
+        spawn_feature_truth_rollup_reconcile_live_truth,
+        spawn_feature_truth_rollup_rollup_base_truth,
+    };
+
+    let all_states = [
+        State::Undefined,
+        State::Unproven,
+        State::Verified,
+        State::Live,
+        State::UnverifiedLiveDrift,
+    ];
+    for (idx, s) in all_states.iter().enumerate() {
+        let code = i32::try_from(idx).unwrap();
+        assert_eq!(State::from_i32(code), Some(*s));
+        assert_eq!(s.as_i32(), code);
+    }
+    assert_eq!(State::from_i32(5), None);
+    assert_eq!(Role::from_i32(3), None);
+    assert_eq!(Policy::from_i32(3), None);
+
+    // 1. Exhaustive 5x5 combiner matrix: associative, commutative, idempotent, fail-closed.
+    for a in all_states {
+        assert_eq!(spawn_feature_truth_rollup_combine_dep_truth(a, a), a);
+        for b in all_states {
+            let ab = spawn_feature_truth_rollup_combine_dep_truth(a, b);
+            assert_eq!(ab, spawn_feature_truth_rollup_combine_dep_truth(b, a));
+            if a == State::UnverifiedLiveDrift || b == State::UnverifiedLiveDrift {
+                assert_eq!(ab, State::UnverifiedLiveDrift);
+            }
+            if ab == State::Live {
+                assert_eq!((a, b), (State::Live, State::Live));
+            }
+            if matches!(ab, State::Verified | State::Live) {
+                assert!(matches!(a, State::Verified | State::Live));
+                assert!(matches!(b, State::Verified | State::Live));
+            }
+            for c in all_states {
+                let lhs = spawn_feature_truth_rollup_combine_dep_truth(ab, c);
+                let bc = spawn_feature_truth_rollup_combine_dep_truth(b, c);
+                assert_eq!(lhs, spawn_feature_truth_rollup_combine_dep_truth(a, bc));
+            }
+        }
+    }
+
+    // 2. Exhaustive base-truth rollup matrix.
+    for role in [
+        Role::DomainEmpty,
+        Role::DomainWithChildren,
+        Role::Capability,
+    ] {
+        for defined in [false, true] {
+            for own_ok in [false, true] {
+                for deps in all_states {
+                    let out =
+                        spawn_feature_truth_rollup_rollup_base_truth(role, defined, own_ok, deps);
+                    assert!(!matches!(out, State::Live | State::UnverifiedLiveDrift));
+                    if matches!(
+                        deps,
+                        State::Undefined | State::Unproven | State::UnverifiedLiveDrift
+                    ) {
+                        assert_ne!(out, State::Verified);
+                    }
+                    if role == Role::DomainEmpty {
+                        assert_ne!(out, State::Verified);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Exhaustive live reconciliation matrix.
+    for base in all_states {
+        for deps in all_states {
+            for policy in [Policy::NoAnchor, Policy::DeployAnchor, Policy::RuntimeProbe] {
+                for parked in [false, true] {
+                    for eligible in [false, true] {
+                        for drift in [false, true] {
+                            let out = spawn_feature_truth_rollup_reconcile_live_truth(
+                                base, deps, policy, parked, eligible, drift,
+                            );
+                            if deps == State::UnverifiedLiveDrift {
+                                assert!(!matches!(out, State::Live | State::Verified));
+                            }
+                            if matches!(deps, State::Undefined | State::Unproven) {
+                                assert!(!matches!(out, State::Live | State::Verified));
+                            }
+                            if parked || policy == Policy::NoAnchor {
+                                assert_ne!(out, State::Live);
+                            }
+                            if policy == Policy::DeployAnchor && deps != State::Live {
+                                assert_ne!(out, State::Live);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn single_truth_drifted_dependency_prevents_parent_verified_or_live() {
+    let head = "aaaa1111";
+    let anchor = json!({"event": 42, "ok": true, "head": head});
+    let specs = vec![
+        test_spec("domain-root", "domain", None, None, &[], false),
+        cap(
+            "dep-drifted",
+            Some("domain-root"),
+            "crates/a/lib.rs",
+            &[],
+            true,
+        ),
+        cap(
+            "parent-cap",
+            Some("domain-root"),
+            "crates/b/lib.rs",
+            &["dep-drifted"],
+            true,
+        ),
+    ];
+    let mut rows = rows_for(&["domain-root", "dep-drifted", "parent-cap"]);
+    let ctx = SingleTruthContext {
+        verified_tasks: vec![proof(1, "crates/b/lib.rs", head, b"parent-ok")],
+        unverified_landed_tasks: vec![UnverifiedLandedTask {
+            task_id: 2,
+            objective: None,
+            touched_files_set: BTreeSet::from(["crates/a/lib.rs".to_string()]),
+            commit: Some(head.to_string()),
+            landed_commit: None,
+        }],
+        ..Default::default()
+    };
+    let summary = attach_spawn(&specs, Some(&anchor), &ctx, &mut rows);
+    assert_eq!(rows[1]["single_truth"]["kind"], "unverified_live_drift");
+    assert_eq!(rows[2]["single_truth"]["kind"], "unproven");
+    assert_eq!(rows[0]["single_truth"]["kind"], "unproven");
+    assert_eq!(
+        (
+            summary.verified,
+            summary.live,
+            summary.unverified_live_drift
+        ),
+        (0, 0, 1)
+    );
+    assert!(summary.root_proof_hash.is_none());
+}

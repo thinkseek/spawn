@@ -16,6 +16,12 @@ use crate::coord_cli::TaskChainVerifyError;
 use crate::serve::lock::lock;
 use crate::serve::trimmed;
 
+use super::feature_truth_rollup_verified::{
+    SpawnFeatureTruthRollupLivePolicyMode as LivePolicyMode,
+    SpawnFeatureTruthRollupNodeRole as NodeRole, SpawnFeatureTruthRollupTruthState as TruthState,
+    spawn_feature_truth_rollup_combine_dep_truth, spawn_feature_truth_rollup_reconcile_live_truth,
+    spawn_feature_truth_rollup_rollup_base_truth,
+};
 use super::model::Spec;
 pub(super) use super::runtime_obs::{
     AttestationCache, BaselineLookup, BaselineTtlPolicy, BaselineTtlState, ContentAddressedProof,
@@ -1115,6 +1121,65 @@ fn build_single_truth_graph(specs: &[Spec]) -> SingleTruthGraph {
     }
 }
 
+fn node_role(spec: &Spec, children: &[String]) -> NodeRole {
+    let raw = if spec.kind == "domain" {
+        if children.is_empty() {
+            NodeRole::DomainEmpty
+        } else {
+            NodeRole::DomainWithChildren
+        }
+    } else {
+        NodeRole::Capability
+    };
+    NodeRole::from_i32(raw.as_i32()).unwrap_or(NodeRole::Capability)
+}
+
+fn combined_refs_truth(
+    children: &[String],
+    deps: &[String],
+    mut state_of: impl FnMut(&str) -> TruthState,
+) -> TruthState {
+    children
+        .iter()
+        .chain(deps.iter())
+        .fold(TruthState::Live, |acc, id| {
+            spawn_feature_truth_rollup_combine_dep_truth(acc, state_of(id.as_str()))
+        })
+}
+
+fn feature_truth_to_kernel_state(truth: &FeatureTruth) -> TruthState {
+    let raw = match truth {
+        FeatureTruth::Undefined {} => TruthState::Undefined,
+        FeatureTruth::Unproven { .. } => TruthState::Unproven,
+        FeatureTruth::Verified { .. } => TruthState::Verified,
+        FeatureTruth::Live { .. } => TruthState::Live,
+        FeatureTruth::UnverifiedLiveDrift { .. } => TruthState::UnverifiedLiveDrift,
+    };
+    TruthState::from_i32(raw.as_i32()).unwrap_or(TruthState::Unproven)
+}
+
+fn live_deps_truth(
+    id: &str,
+    graph: &SingleTruthGraph,
+    live: &BTreeSet<&str>,
+    proven: &BTreeMap<String, (String, String)>,
+) -> TruthState {
+    let children = graph
+        .children_by_parent
+        .get(id)
+        .map_or(&[][..], Vec::as_slice);
+    let deps = graph.prod_deps_by_id.get(id).map_or(&[][..], Vec::as_slice);
+    combined_refs_truth(children, deps, |r| {
+        if live.contains(r) {
+            TruthState::Live
+        } else if proven.contains_key(r) {
+            TruthState::Verified
+        } else {
+            TruthState::Unproven
+        }
+    })
+}
+
 fn solve_least_fixed_point(
     specs: &[Spec],
     graph: &SingleTruthGraph,
@@ -1135,23 +1200,32 @@ fn solve_least_fixed_point(
                 .prod_deps_by_id
                 .get(&spec.id)
                 .map_or(&[][..], Vec::as_slice);
-            if !children.iter().all(|k| proven.contains_key(k))
-                || !deps.iter().all(|d| proven.contains_key(d))
+            let deps_truth = combined_refs_truth(children, deps, |id| {
+                if proven.contains_key(id) {
+                    TruthState::Verified
+                } else {
+                    TruthState::Unproven
+                }
+            });
+            if spawn_feature_truth_rollup_rollup_base_truth(
+                node_role(spec, children),
+                spec.verification.is_some(),
+                own_verified.contains_key(&spec.id),
+                deps_truth,
+            ) != TruthState::Verified
             {
                 continue;
             }
             if spec.kind == "domain" {
-                if !children.is_empty() {
-                    let commit = children
-                        .iter()
-                        .filter_map(|k| proven.get(k).map(|(c, _)| c.clone()))
-                        .max()
-                        .unwrap_or_default();
-                    let proof_hash =
-                        compute_single_truth_node_hash(&spec.id, None, children, deps, &proven);
-                    proven.insert(spec.id.clone(), (commit, proof_hash));
-                    changed = true;
-                }
+                let commit = children
+                    .iter()
+                    .filter_map(|k| proven.get(k).map(|(c, _)| c.clone()))
+                    .max()
+                    .unwrap_or_default();
+                let proof_hash =
+                    compute_single_truth_node_hash(&spec.id, None, children, deps, &proven);
+                proven.insert(spec.id.clone(), (commit, proof_hash));
+                changed = true;
             } else if let Some(own) = own_verified.get(&spec.id) {
                 let proof_hash = if children.is_empty() && deps.is_empty() {
                     own.proof_hash.clone()
@@ -1262,6 +1336,58 @@ fn unproven(
     }
 }
 
+fn derive_base_deps_truth(
+    spec_id: &str,
+    proven: &BTreeMap<String, (String, String)>,
+    spec_by_id: &BTreeMap<&str, &Spec>,
+    graph: &SingleTruthGraph,
+) -> TruthState {
+    let children = graph
+        .children_by_parent
+        .get(spec_id)
+        .map_or(&[][..], Vec::as_slice);
+    let deps = graph
+        .prod_deps_by_id
+        .get(spec_id)
+        .map_or(&[][..], Vec::as_slice);
+    combined_refs_truth(children, deps, |id| {
+        if proven.contains_key(id) {
+            TruthState::Verified
+        } else if spec_by_id.get(id).is_some_and(|s| s.verification.is_none()) {
+            TruthState::Undefined
+        } else {
+            TruthState::Unproven
+        }
+    })
+}
+
+fn derive_domain_unproven(
+    ctx: &SingleTruthContext,
+    missing_children: Vec<String>,
+    unverified_dependencies: Vec<String>,
+) -> FeatureTruth {
+    let cause = if !missing_children.is_empty() || !unverified_dependencies.is_empty() {
+        EvidenceGap::DependencyUnverified
+    } else if ctx.baseline_rejected.is_some() {
+        EvidenceGap::UntrustedSignature
+    } else if ctx.baseline_stale.is_some() {
+        EvidenceGap::StaleSignature
+    } else {
+        EvidenceGap::MissingSignature
+    };
+    let reason = if !missing_children.is_empty() {
+        format!("missing verified children: {}", missing_children.join(", "))
+    } else if !unverified_dependencies.is_empty() {
+        format!(
+            "unverified dependencies: {}",
+            unverified_dependencies.join(", ")
+        )
+    } else {
+        "domain has no verified child features".to_string()
+    };
+    unproven(reason, cause, missing_children, unverified_dependencies)
+}
+
 fn derive_node_base_truth(
     spec: &Spec,
     ctx: &SingleTruthContext,
@@ -1270,11 +1396,35 @@ fn derive_node_base_truth(
     spec_by_id: &BTreeMap<&str, &Spec>,
     graph: &SingleTruthGraph,
 ) -> FeatureTruth {
-    if let Some((commit, proof_hash)) = proven.get(&spec.id) {
-        return FeatureTruth::Verified {
-            commit: commit.clone(),
-            proof_hash: proof_hash.clone(),
-        };
+    let children = graph
+        .children_by_parent
+        .get(&spec.id)
+        .map_or(&[][..], Vec::as_slice);
+    let deps_truth = derive_base_deps_truth(&spec.id, proven, spec_by_id, graph);
+    let has_defined_evidence = if spec.kind == "domain" {
+        spec.verification.is_some()
+            || has_defined_descendant(&spec.id, spec_by_id, &graph.children_by_parent, proven)
+    } else {
+        spec.verification.is_some()
+    };
+    let kernel_base = spawn_feature_truth_rollup_rollup_base_truth(
+        node_role(spec, children),
+        has_defined_evidence,
+        own_verified.contains_key(&spec.id),
+        deps_truth,
+    );
+    match kernel_base {
+        TruthState::Verified => {
+            if let Some((commit, proof_hash)) = proven.get(&spec.id) {
+                return FeatureTruth::Verified {
+                    commit: commit.clone(),
+                    proof_hash: proof_hash.clone(),
+                };
+            }
+            // Cycle guard: `solve_least_fixed_point` excludes cycles even when `own_verified` holds.
+        }
+        TruthState::Undefined => return FeatureTruth::Undefined {},
+        TruthState::Unproven | TruthState::Live | TruthState::UnverifiedLiveDrift => {}
     }
     let missing = |map: &BTreeMap<String, Vec<String>>| -> Vec<String> {
         map.get(&spec.id)
@@ -1287,34 +1437,7 @@ fn derive_node_base_truth(
     let missing_children = missing(&graph.children_by_parent);
     let unverified_dependencies = missing(&graph.prod_deps_by_id);
     if spec.kind == "domain" {
-        if spec.verification.is_none()
-            && !has_defined_descendant(&spec.id, spec_by_id, &graph.children_by_parent, proven)
-        {
-            return FeatureTruth::Undefined {};
-        }
-        let cause = if !missing_children.is_empty() || !unverified_dependencies.is_empty() {
-            EvidenceGap::DependencyUnverified
-        } else if ctx.baseline_rejected.is_some() {
-            EvidenceGap::UntrustedSignature
-        } else if ctx.baseline_stale.is_some() {
-            EvidenceGap::StaleSignature
-        } else {
-            EvidenceGap::MissingSignature
-        };
-        let reason = if !missing_children.is_empty() {
-            format!("missing verified children: {}", missing_children.join(", "))
-        } else if !unverified_dependencies.is_empty() {
-            format!(
-                "unverified dependencies: {}",
-                unverified_dependencies.join(", ")
-            )
-        } else {
-            "domain has no verified child features".to_string()
-        };
-        return unproven(reason, cause, missing_children, unverified_dependencies);
-    }
-    if spec.verification.is_none() {
-        return FeatureTruth::Undefined {};
+        return derive_domain_unproven(ctx, missing_children, unverified_dependencies);
     }
     let own = own_verified.contains_key(&spec.id);
     let baseline_failure = baseline_result(spec, ctx)
@@ -1458,12 +1581,20 @@ fn live_closure<'a>(
         .collect();
     loop {
         let before = live.len();
-        for (id, refs) in graph
-            .children_by_parent
-            .iter()
-            .chain(&graph.prod_deps_by_id)
-        {
-            if refs.iter().any(|r| !live.contains(r.as_str())) {
+        for id in proven.keys() {
+            if !live.contains(id.as_str()) {
+                continue;
+            }
+            let deps_truth = live_deps_truth(id, graph, &live, proven);
+            if spawn_feature_truth_rollup_reconcile_live_truth(
+                TruthState::Verified,
+                deps_truth,
+                LivePolicyMode::DeployAnchor,
+                false,
+                true,
+                false,
+            ) != TruthState::Live
+            {
                 live.remove(id.as_str());
             }
         }
@@ -1499,82 +1630,108 @@ impl<A> LivePromotionPolicy<A> {
     }
 }
 
+struct LiveReconcileCtx<'a> {
+    single_truth: &'a SingleTruthContext,
+    policy: &'a LivePromotionPolicy<LiveAnchor>,
+    live: &'a BTreeSet<&'a str>,
+    proven: &'a BTreeMap<String, (String, String)>,
+    graph: &'a SingleTruthGraph,
+}
+
 fn reconcile_with_live_anchor(
     spec: &Spec,
     base_truth: FeatureTruth,
-    ctx: &SingleTruthContext,
-    policy: &LivePromotionPolicy<LiveAnchor>,
-    live: &BTreeSet<&str>,
+    env: &LiveReconcileCtx<'_>,
     runtime: &super::runtime_obs::FeatureRuntimeVerdict,
 ) -> FeatureTruth {
     let parked = matches!(
         spec.effect_probe,
         Some(EffectProbe::ParkedUntilConsumer { .. })
     );
-    match base_truth {
-        FeatureTruth::Verified { commit, proof_hash } => match policy {
-            _ if parked => FeatureTruth::Verified { commit, proof_hash },
-            LivePromotionPolicy::SpawnDeployAnchor { anchor: Some(a) }
-                if live.contains(spec.id.as_str()) =>
-            {
-                FeatureTruth::Live {
-                    commit,
-                    proof_hash,
-                    deploy_event: a.event,
-                }
-            }
-            LivePromotionPolicy::CrossRepoRuntimeProbe {} if matches!(runtime, super::runtime_obs::FeatureRuntimeVerdict::Healthy { commit: c, .. } if c == &commit) => {
-                FeatureTruth::Live {
-                    commit,
-                    proof_hash,
-                    deploy_event: 0,
-                }
-            }
-            _ => FeatureTruth::Verified { commit, proof_hash },
-        },
-        other => {
-            if let LivePromotionPolicy::SpawnDeployAnchor { anchor: Some(a) } = policy
-                && let Some(reason) = unverified_live_drift_reason(spec, ctx, &a.head)
-            {
-                return FeatureTruth::UnverifiedLiveDrift {
-                    deploy_event: a.event,
-                    reason,
-                };
-            }
-            other
+    let deps_truth = live_deps_truth(&spec.id, env.graph, env.live, env.proven);
+    let (raw_mode, anchor_opt) = match env.policy {
+        LivePromotionPolicy::SpawnDeployAnchor { anchor: Some(a) } => {
+            (LivePolicyMode::DeployAnchor, Some(a))
         }
+        LivePromotionPolicy::SpawnDeployAnchor { anchor: None } => (LivePolicyMode::NoAnchor, None),
+        LivePromotionPolicy::CrossRepoRuntimeProbe {} => (LivePolicyMode::RuntimeProbe, None),
+    };
+    let policy_mode =
+        LivePolicyMode::from_i32(raw_mode.as_i32()).unwrap_or(LivePolicyMode::NoAnchor);
+    let eligible_for_live = match (&base_truth, policy_mode) {
+        (
+            FeatureTruth::Verified { .. } | FeatureTruth::Live { .. },
+            LivePolicyMode::DeployAnchor,
+        ) => env.live.contains(spec.id.as_str()),
+        (
+            FeatureTruth::Verified { commit, .. } | FeatureTruth::Live { commit, .. },
+            LivePolicyMode::RuntimeProbe,
+        ) => {
+            matches!(runtime, super::runtime_obs::FeatureRuntimeVerdict::Healthy { commit: c, .. } if c == commit)
+        }
+        _ => false,
+    };
+    let drift_reason = if policy_mode == LivePolicyMode::DeployAnchor {
+        anchor_opt.and_then(|a| unverified_live_drift_reason(spec, env.single_truth, &a.head))
+    } else {
+        None
+    };
+    let next_state = spawn_feature_truth_rollup_reconcile_live_truth(
+        feature_truth_to_kernel_state(&base_truth),
+        deps_truth,
+        policy_mode,
+        parked,
+        eligible_for_live,
+        drift_reason.is_some(),
+    );
+    match next_state {
+        TruthState::Live => match base_truth {
+            FeatureTruth::Verified { commit, proof_hash }
+            | FeatureTruth::Live {
+                commit, proof_hash, ..
+            } => FeatureTruth::Live {
+                commit,
+                proof_hash,
+                deploy_event: anchor_opt.map_or(0, |a| a.event),
+            },
+            other => other,
+        },
+        TruthState::Verified => match base_truth {
+            FeatureTruth::Verified { commit, proof_hash }
+            | FeatureTruth::Live {
+                commit, proof_hash, ..
+            } => FeatureTruth::Verified { commit, proof_hash },
+            other => other,
+        },
+        TruthState::UnverifiedLiveDrift => FeatureTruth::UnverifiedLiveDrift {
+            deploy_event: anchor_opt.map_or(0, |a| a.event),
+            reason: drift_reason
+                .unwrap_or_else(|| "unverified live drift on deploy anchor".to_string()),
+        },
+        TruthState::Undefined => FeatureTruth::Undefined {},
+        TruthState::Unproven => match base_truth {
+            FeatureTruth::Unproven { .. } => base_truth,
+            _ => unproven(
+                "unverified dependency prevented promotion".to_string(),
+                EvidenceGap::DependencyUnverified,
+                Vec::new(),
+                Vec::new(),
+            ),
+        },
     }
 }
 
-pub(super) fn attach_single_truth(
+fn collect_own_verified(
     specs: &[Spec],
-    live_policy: LivePromotionPolicy<&Value>,
     ctx: &SingleTruthContext,
-    features: &mut [Value],
-) -> SingleTruthSummary {
-    let graph = build_single_truth_graph(specs);
-    let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
-    let resolved_policy = live_policy.parse(parse_live_anchor);
-    let anchor_info = resolved_policy.anchor();
-    let anchor_head = anchor_info.map(|a| a.head.as_str());
-    let eval_now_ms = if ctx.evaluated_at_ms > 0 {
-        ctx.evaluated_at_ms
-    } else {
-        crate::serve::now_ms()
-    };
-    let runtime_verdicts = compute_runtime_verdicts(
-        specs,
-        &graph.children_by_parent,
-        ctx,
-        anchor_info,
-        eval_now_ms,
-    );
+    anchor_head: Option<&str>,
+) -> BTreeMap<String, OwnProof> {
     let target_head = anchor_head.or(ctx.mission_baseline.as_deref());
     let direct = ctx
         .baseline
         .as_ref()
         .is_some_and(|b| target_head == Some(b.statement.commit.as_str()));
-    let own_verified: BTreeMap<String, OwnProof> = specs
+    specs
         .iter()
         .filter_map(|spec| {
             if spec.kind == "domain" || spec.verification.is_none() {
@@ -1599,9 +1756,41 @@ pub(super) fn attach_single_truth(
             }?;
             Some((spec.id.clone(), own))
         })
-        .collect();
+        .collect()
+}
+
+pub(super) fn attach_single_truth(
+    specs: &[Spec],
+    live_policy: LivePromotionPolicy<&Value>,
+    ctx: &SingleTruthContext,
+    features: &mut [Value],
+) -> SingleTruthSummary {
+    let graph = build_single_truth_graph(specs);
+    let spec_by_id: BTreeMap<&str, &Spec> = specs.iter().map(|s| (s.id.as_str(), s)).collect();
+    let resolved_policy = live_policy.parse(parse_live_anchor);
+    let anchor_info = resolved_policy.anchor();
+    let eval_now_ms = if ctx.evaluated_at_ms > 0 {
+        ctx.evaluated_at_ms
+    } else {
+        crate::serve::now_ms()
+    };
+    let runtime_verdicts = compute_runtime_verdicts(
+        specs,
+        &graph.children_by_parent,
+        ctx,
+        anchor_info,
+        eval_now_ms,
+    );
+    let own_verified = collect_own_verified(specs, ctx, anchor_info.map(|a| a.head.as_str()));
     let proven = solve_least_fixed_point(specs, &graph, &own_verified);
     let live = live_closure(&graph, &proven, ctx, anchor_info);
+    let reconcile_ctx = LiveReconcileCtx {
+        single_truth: ctx,
+        policy: &resolved_policy,
+        live: &live,
+        proven: &proven,
+        graph: &graph,
+    };
     let mut summary = SingleTruthSummary {
         runtime: summarize_runtime(specs, &runtime_verdicts),
         ..SingleTruthSummary::default()
@@ -1612,8 +1801,7 @@ pub(super) fn attach_single_truth(
         let runtime = runtime_verdicts.get(&spec.id).unwrap_or(&fallback_unknown);
         let base_truth =
             derive_node_base_truth(spec, ctx, &own_verified, &proven, &spec_by_id, &graph);
-        let final_truth =
-            reconcile_with_live_anchor(spec, base_truth, ctx, &resolved_policy, &live, runtime);
+        let final_truth = reconcile_with_live_anchor(spec, base_truth, &reconcile_ctx, runtime);
         match &final_truth {
             FeatureTruth::Undefined {} => summary.undefined += 1,
             FeatureTruth::Unproven { .. } => summary.unproven += 1,

@@ -1,5 +1,5 @@
-//! Offline fail-closed SHA-256 summary of all 12 Cairn proof kernels:
-//! the 4 sealed `spec/intent/cairn.proof.json` kernels plus the 8 per-kernel
+//! Offline fail-closed SHA-256 summary of all 13 Cairn proof kernels:
+//! the 4 sealed `spec/intent/cairn.proof.json` kernels plus the 9 per-kernel
 //! `spec/cairn/*.proof.json` proofs. Always returns a value; never fails the endpoint.
 
 use std::path::{Path, PathBuf};
@@ -82,7 +82,7 @@ macro_rules! spec_kernel {
     };
 }
 
-const SPEC_KERNELS: [SpecKernel; 8] = [
+const SPEC_KERNELS: [SpecKernel; 9] = [
     spec_kernel!(
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs"
@@ -94,6 +94,10 @@ const SPEC_KERNELS: [SpecKernel; 8] = [
     spec_kernel!(
         "cas_gc_fence",
         "crates/spawn-cas/src/cas_gc_fence_verified.rs"
+    ),
+    spec_kernel!(
+        "feature_truth_rollup",
+        "crates/spawn-cli/src/serve/feature_map/feature_truth_rollup_verified.rs"
     ),
     spec_kernel!(
         "l0_budget",
@@ -121,12 +125,12 @@ pub(super) fn summary() -> Value {
     resolve_root().map_or_else(summarize_embedded, |root| summarize_root(&root))
 }
 
-/// Verify compile-time embedded sealed manifests and repo artifacts for all 11 kernels.
+/// Verify compile-time embedded sealed manifests and repo artifacts for all 13 kernels.
 pub(super) fn summarize_embedded() -> Value {
     summarize_with(|rel| embedded_bytes(rel).map(<[u8]>::to_vec))
 }
 
-/// Verify all 11 manifests under `root` and build the unified summary.
+/// Verify all 13 manifests under `root` and build the unified summary.
 pub(super) fn summarize_root(root: &Path) -> Value {
     summarize_with(|rel| std::fs::read(root.join(rel)).ok())
 }
