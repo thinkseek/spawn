@@ -3,16 +3,18 @@ import { CircleDollarSign, TriangleAlert, X } from "lucide-react";
 
 import { useStorePoll } from "../../storePoll";
 import {
-  billingTierBadgeLabel, billingTiersSummary, compactCount, costRowHref, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines, sortNodeUsageModels,
-  unpricedNoteTitle, unpricedShort, unpricedWord, type CostView as Figures, type Fold, type ModelTier, type Row,
+  billingTierBadgeLabel, billingTiersSummary, compactCount, costRowHref, costTabFromHash, costView, coverageView, dashboard, fetchCost, formatTokens, formatUsd, nodeUsageStatusLabel, peekCost, reconciliationView, rowLines, sortNodeUsageModels,
+  unpricedNoteTitle, unpricedShort, unpricedWord, type CostTab, type CostView as Figures, type Fold, type ModelTier, type Row,
 } from "../../cost.ts";
 import {
   CAPS_LABEL, Card, CardHeader, FOCUS_RING, LiveStatus, NoticeBanner, PageShell, cx, useLocale,
 } from "../ui";
+import { Badge } from "../ui/badge";
 import { Loading, Skeleton } from "../ui/skeleton";
 import { CostCoverage } from "./CostCoverage";
 import { CostDashboard } from "./CostDashboard";
 import { CostReconciliation } from "./CostReconciliation";
+import { CostRoiPanel } from "./CostRoiPanel";
 import { SegmentedControl } from "../aui/kit";
 
 const POLL_MS = 30_000;
@@ -172,11 +174,26 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
   const { initialMissionId = null, onNavigateHash } = p;
   const { locale, t } = useLocale();
   const [picked, setPicked] = useState<WindowId>("24h");
+  const [tab, setTab] = useState<CostTab>(() =>
+    typeof window !== "undefined" ? costTabFromHash(window.location.hash) : "overview",
+  );
   const [tierFilter, setTierFilter] = useState<"all" | ModelTier>("all");
   const [missionId, setMissionId] = useState<number | null>(initialMissionId);
   useEffect(() => {
     setMissionId(initialMissionId);
   }, [initialMissionId]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sync = () => setTab(costTabFromHash(window.location.hash));
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  const switchTab = (next: CostTab) => {
+    setTab(next);
+    const target = next === "roi" ? "#/cost?tab=roi" : missionId !== null ? `#/cost?mission=${missionId}` : "#/cost";
+    if (onNavigateHash) onNavigateHash(target);
+    else if (typeof window !== "undefined") window.location.hash = target;
+  };
   const pollKey = missionId !== null ? `cost-${picked}-m${missionId}` : `cost-${picked}`;
   const poll = useStorePoll(pollKey, (signal) => fetchCost(picked, missionId, signal), POLL_MS, {
     initial: () => peekCost(picked, missionId),
@@ -235,6 +252,16 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
           )}
           <SegmentedControl
             size="sm"
+            aria-label={t("费用视图标签", "Cost section tab")}
+            value={tab}
+            onChange={(value) => switchTab(value)}
+            options={[
+              { value: "overview" as const, label: t("账本总览", "Overview") },
+              { value: "roi" as const, label: t("ROI 分析", "ROI Analysis") },
+            ]}
+          />
+          <SegmentedControl
+            size="sm"
             aria-label={t("费用时间窗", "Cost window")}
             value={picked}
             onChange={(value) => setPicked(value)}
@@ -246,7 +273,23 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
       bodyClassName="p-4 sm:p-5"
     >
       {data && figures ? (
+        tab === "roi" ? (
+          <div className="mx-auto flex max-w-[1440px] flex-col gap-4">
+            <CostRoiPanel snapshot={data.roi_analysis ?? null} windowId={picked} />
+          </div>
+        ) : (
         <div className="mx-auto flex max-w-[1440px] flex-col gap-4">
+          {data.roi_analysis && (
+            <div data-testid="cost-roi-callout" className="flex min-w-0 flex-wrap items-center gap-2 rounded-card border border-surface-border bg-surface px-3.5 py-2 shadow-hairline">
+              <Badge tone={data.roi_analysis.health.kind === "Healthy" ? "success" : data.roi_analysis.health.kind === "Watch" ? "warning" : "danger"} className="shrink-0">
+                {t("ROI 常驻分析", "ROI")}
+              </Badge>
+              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={data.roi_analysis.summary}>{data.roi_analysis.summary}</span>
+              <button type="button" onClick={() => switchTab("roi")} className={cx("shrink-0 text-caption font-medium text-accent-ink hover:underline", FOCUS_RING)}>
+                {t("查看深度拆解 →", "Open ROI tab →")}
+              </button>
+            </div>
+          )}
           <Notice figures={figures} />
           <CostDashboard view={dashboard(data, locale)} />
           {data.billing_tiers && (
@@ -457,6 +500,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
             </div>
           </Card>
         </div>
+        )
       ) : (
         <Loading
           label={t("正在加载费用统计…", "Loading cost overview…")}
