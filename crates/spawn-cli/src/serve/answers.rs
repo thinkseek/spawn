@@ -453,7 +453,8 @@ pub(super) fn stamp(
         ],
         "/api/objectives" => [control, mark.feature_maps_max_ms, 0, 0, 0],
         "/api/grading" => [control, anchors_ns, 0, 0, 0],
-        "/api/cost" | "/api/scorecard" | "/api/scorecard/fleet" | "/api/core-lines" => {
+        "/api/cost" => [control, now_ms / 30_000, anchors_ns, 0, 0],
+        "/api/scorecard" | "/api/scorecard/fleet" | "/api/core-lines" => {
             [control, now_ms / 30_000, 0, 0, 0]
         }
         "/api/nodes" => [control, mark.node_state_max_ms / 5_000, 0, 0, 0],

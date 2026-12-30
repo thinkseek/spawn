@@ -107,7 +107,7 @@ fn env_nonempty(k: &str) -> Option<String> {
     env_value(k).filter(|v| !v.trim().is_empty())
 }
 
-fn redact_value(v: &mut Value) {
+pub(super) fn redact_value(v: &mut Value) {
     match v {
         Value::String(s) => *s = redact(s),
         Value::Array(a) => a.iter_mut().for_each(redact_value),
@@ -223,7 +223,7 @@ pub(super) fn ingest_bytes(bytes: &[u8], path: &Path) -> Result<UiEvalSnapshot, 
     Ok(snap)
 }
 
-fn read_bounded_file(path: &Path, max: usize) -> Option<Vec<u8>> {
+pub(super) fn read_bounded_file(path: &Path, max: usize) -> Option<Vec<u8>> {
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
         .bits()
         .cast_signed();

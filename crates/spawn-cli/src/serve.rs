@@ -19,6 +19,7 @@ pub(crate) mod checkpoints;
 pub(crate) mod core_lines;
 #[cfg(test)]
 mod cost_reconcile_tests;
+mod cost_roi;
 pub(crate) mod deliverables;
 mod device_auth;
 mod drain;
@@ -2201,6 +2202,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/push/settings"),
     ("POST", "/api/push/subscriptions"),
     ("POST", "/api/push/subscriptions/unregister"),
+    ("POST", "/api/cost/roi"),
     ("POST", "/api/grading/ui-eval"),
 ];
 
@@ -2456,6 +2458,7 @@ pub(in crate::serve) fn shared_answer(
         let mark = serve_watermark(pool)?;
         let anchors = match path {
             "/api/features" => trust_anchors_mtime_ns(),
+            "/api/cost" => cost_roi::report_mtime_ns(),
             "/api/grading" => ui_eval::report_mtime_ns(),
             _ => 0,
         };
@@ -2623,6 +2626,18 @@ fn dispatch_pattern_route(
                 push::unsubscribe(b, &access.identity_tag(), p)
             })
         }
+        "/api/cost/roi" => finish(guarded, |r| {
+            respond_post(r, |req| {
+                authorize_mutation_request(req, access, shared, "a cost-roi report")?;
+                if !is_json(header(req, "Content-Type")) {
+                    return Err((
+                        415,
+                        "a cost-roi report requires Content-Type: application/json".into(),
+                    ));
+                }
+                cost_roi::ingest_request(req)
+            })
+        }),
         "/api/grading/ui-eval" => finish(guarded, |r| {
             respond_post(r, |req| {
                 authorize_mutation_request(req, access, shared, "a ui-eval report")?;
@@ -2661,6 +2676,9 @@ fn handle_api_request(
         && graft_monitor::has_valid_ingest_token(guarded.request())
     {
         return finish(guarded, graft_monitor::respond_ingest);
+    }
+    if let Some(handler) = cost_roi::pre_session_handler(path, guarded.request()) {
+        return finish(guarded, handler);
     }
     if let Some(handler) = ui_eval::pre_session_handler(path, guarded.request()) {
         return finish(guarded, handler);
@@ -6552,6 +6570,7 @@ fn cost(query: &str) -> Result<Value, String> {
     let store = open_store()?;
     let mut answer = crate::cost::window(&store, name, length_ms, &recon_query)?;
     label_cost_tasks(&store, &mut answer)?;
+    answer["roi_analysis"] = cost_roi::snapshot_json();
     Ok(answer)
 }
 
