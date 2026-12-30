@@ -635,7 +635,10 @@ fn valid_crate_and_version(name: &str, version: &str) -> Option<CargoRegistryGap
     })
 }
 
-fn parse_offline_registry_gap_line(line: &str, candidate_mismatch: bool) -> Option<CargoRegistryGap> {
+fn parse_offline_registry_gap_line(
+    line: &str,
+    candidate_mismatch: bool,
+) -> Option<CargoRegistryGap> {
     if let Some(rest) = line.split("failed to download `").nth(1)
         && let Some(spec) = rest.split('`').next()
     {
@@ -659,9 +662,7 @@ fn parse_offline_registry_gap_line(line: &str, candidate_mismatch: bool) -> Opti
         {
             return valid_crate_and_version(name, version.trim());
         }
-        if candidate_mismatch
-            && let Some((_, req_ver)) = req_spec.split_once('=')
-        {
+        if candidate_mismatch && let Some((_, req_ver)) = req_spec.split_once('=') {
             let version = req_ver.trim().trim_matches(['"', '\'', '^', '~', ' ']);
             return valid_crate_and_version(name, version);
         }

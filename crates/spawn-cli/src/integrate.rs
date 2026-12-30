@@ -19,10 +19,8 @@ use spawn_core::port::CommandQueue;
 use spawn_core::verified::mission_halt_fence::{
     SpawnMissionHaltFenceAutoResumeVerdict as AutoResumeVerdict,
     SpawnMissionHaltFenceSettlementKind as SettlementKind,
-    spawn_mission_halt_fence_auto_resume_allowed,
-    spawn_mission_halt_fence_halt_strike_increments,
-    spawn_mission_halt_fence_saturating_elapsed_ms,
-    spawn_mission_halt_fence_settlement_strikes,
+    spawn_mission_halt_fence_auto_resume_allowed, spawn_mission_halt_fence_halt_strike_increments,
+    spawn_mission_halt_fence_saturating_elapsed_ms, spawn_mission_halt_fence_settlement_strikes,
 };
 use spawn_host::d6_workspace::D6Workspace;
 use spawn_host::{LocalWorkspaceStore, RefLedger};

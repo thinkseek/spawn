@@ -599,20 +599,32 @@ fn mission_halt_fence_settlement_never_strikes_on_host_or_main_red() {
 
     for (verdict, fields) in [
         ("host_fault", json!({"evidence": super::verdicts::MAIN_RED})),
-        ("host_fault", json!({"reason": "the gate cargo registry is missing flate2 v1.2.0"})),
+        (
+            "host_fault",
+            json!({"reason": "the gate cargo registry is missing flate2 v1.2.0"}),
+        ),
         ("no_room", json!({})),
         ("stale", json!({})),
         ("unknown_verdict", json!({})),
     ] {
-        assert_eq!(super::fence_settlement_verdict(&base_mission, verdict, &fields), (verdict, 2));
+        assert_eq!(
+            super::fence_settlement_verdict(&base_mission, verdict, &fields),
+            (verdict, 2)
+        );
     }
 
     let abort_failure = crate::gate::GateFailure::Aborted {
         reason: "gate exited 2".into(),
         log: String::new(),
     };
-    assert_eq!(super::settlement_kind_for_failure(&abort_failure), SettlementKind::CandidateAborted);
-    assert_eq!(super::fence_settlement_verdict(&base_mission, "aborted", &json!({})), ("aborted", 3));
+    assert_eq!(
+        super::settlement_kind_for_failure(&abort_failure),
+        SettlementKind::CandidateAborted
+    );
+    assert_eq!(
+        super::fence_settlement_verdict(&base_mission, "aborted", &json!({})),
+        ("aborted", 3)
+    );
 }
 
 #[test]

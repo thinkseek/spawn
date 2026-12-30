@@ -808,7 +808,11 @@ fn mission_halt_fence_strike_increments_and_enum_roundtrip() {
         for kind in all_kinds {
             let next = halt_strike_increments(strikes, kind);
             let expected = if kind == SettlementKind::CandidateAborted {
-                if strikes < 0 { 1 } else { strikes.saturating_add(1).min(3) }
+                if strikes < 0 {
+                    1
+                } else {
+                    strikes.saturating_add(1).min(3)
+                }
             } else {
                 strikes.max(0)
             };
