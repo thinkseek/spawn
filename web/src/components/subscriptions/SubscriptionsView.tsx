@@ -388,7 +388,45 @@ export function SubscriptionsView() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4" data-testid="subscriptions-top-strip">
+                {qs && (
+                  <Card className="px-4 py-3 sm:hidden" data-testid="subscriptions-mobile-summary">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div>
+                        <div className="text-micro font-medium text-faint-foreground">{t("主力周余量", "Active weekly avg")}</div>
+                        <div className="tnum mt-0.5 font-mono text-[1.75rem] font-semibold leading-tight text-foreground">
+                          {formatQuotaPct(qs.active_weekly_pct)}
+                        </div>
+                      </div>
+                      <span className="tnum text-micro text-muted-foreground">
+                        {t(`全部订阅 ${formatQuotaPct(qs.all_weekly_pct)} · 7d`, `All ${formatQuotaPct(qs.all_weekly_pct)} · 7d`)}
+                      </span>
+                    </div>
+                    <dl className="mt-2.5 divide-y divide-surface-border/70 border-t border-surface-border/70 text-caption">
+                      <div className="flex items-center justify-between gap-2 py-2">
+                        <dt className="shrink-0 text-muted-foreground">{t("最紧瓶颈", "Bottleneck")}</dt>
+                        <dd className="tnum min-w-0 truncate text-right font-mono text-foreground" title={qs.bottleneck?.label}>
+                          {qs.bottleneck
+                            ? `${qs.bottleneck.label} · ${qs.bottleneck.remaining_pct}%`
+                            : t("无受限池", "None")}
+                        </dd>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 py-2">
+                        <dt className="shrink-0 text-muted-foreground">{t("前沿主渠道", "Frontier")}</dt>
+                        <dd className="tnum text-right text-foreground">
+                          {t(`${frontier.length} 账号 · 均值 ${formatQuotaPct(qs.frontier_active_weekly_pct)}`, `${frontier.length} accts · ${formatQuotaPct(qs.frontier_active_weekly_pct)}`)}
+                        </dd>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-2">
+                        <dt className="shrink-0 text-muted-foreground">{t("备用与按量", "Standby / PAYG")}</dt>
+                        <dd className="tnum text-right text-foreground">
+                          {t(`${other.length} 个渠道 · 非按量 ${qs.other_active_non_pct_count} 活跃`, `${other.length} pools · ${qs.other_active_non_pct_count} active`)}
+                        </dd>
+                      </div>
+                    </dl>
+                  </Card>
+                )}
+
+                <div className={cx("grid grid-cols-2 gap-2.5 lg:grid-cols-4", qs && "hidden sm:grid")} data-testid="subscriptions-top-strip">
                   {(qs
                     ? ([
                         [
@@ -418,8 +456,8 @@ export function SubscriptionsView() {
                           t("备用与按量", "Standby & PAYG"),
                           `${other.length}`,
                           t(
-                            `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 非按量活跃 ${qs.other_active_non_pct_count}`,
-                            `Standby wk ${formatQuotaPct(qs.other_standby_weekly_pct)} · non-pct active ${qs.other_active_non_pct_count}`,
+                            `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 非按量 ${qs.other_active_non_pct_count} 活跃`,
+                            `Standby wk ${formatQuotaPct(qs.other_standby_weekly_pct)} · non-pct ${qs.other_active_non_pct_count}`,
                           ),
                         ],
                       ] as const)

@@ -72,7 +72,7 @@ import {
 } from "../ui";
 
 const TILE = cx(
-  "block rounded-control bg-inset/65 px-3 py-2 text-left transition-colors hover:bg-surface-hover",
+  "group block rounded-control bg-inset/65 px-3 py-2 text-left transition-colors hover:bg-surface-hover",
   FOCUS_RING_INSET,
 );
 const PILL = "inline-flex max-w-full items-center truncate rounded-chip px-2 py-0.5 text-micro font-medium";
@@ -93,7 +93,11 @@ function StatusTile(p: {
       <div className="flex items-center gap-1.5 text-micro text-faint-foreground">
         {p.icon}
         <span className="truncate">{p.label}</span>
-        <ArrowRight size={11} className="ml-auto shrink-0 text-faint-foreground" aria-hidden="true" />
+        <ArrowRight
+          size={11}
+          className="ml-auto shrink-0 text-faint-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+          aria-hidden="true"
+        />
       </div>
       {p.figure}
       <p className="tnum mt-0.5 truncate text-micro text-muted-foreground" title={p.subTitle}>
@@ -449,13 +453,15 @@ export function SystemStatusHero(p: {
         <div className="flex min-w-0 items-center gap-2">
           <Activity size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           <h2 className="text-title font-semibold tracking-tight text-foreground">{t("系统状态", "System Status")}</h2>
-          <span
-            data-testid="system-tone"
-            className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
-          >
-            {toneMeta.icon}
-            {t(toneMeta.zh, toneMeta.en)}
-          </span>
+          {!(bannerShown && status.tone === "attention" && expandedReasons.length === 0) && (
+            <span
+              data-testid="system-tone"
+              className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
+            >
+              {toneMeta.icon}
+              {t(toneMeta.zh, toneMeta.en)}
+            </span>
+          )}
         </div>
         <div className="w-full sm:ml-auto sm:w-auto flex flex-wrap items-center gap-2">
           {hostSummary && (
@@ -576,7 +582,7 @@ export function SystemStatusHero(p: {
           href="#/hardware"
           testId="tile-nodes"
           icon={<Server size={12} aria-hidden="true" />}
-          label={t("节点", "Nodes")}
+          label={cluster.topology.kind === "cluster" ? t("工作节点", "Workers") : t("节点", "Nodes")}
           figure={
             <div className={cx("tnum mt-1 text-title-lg font-semibold", nodes.warn ? "text-warning" : "text-foreground")}>
               {nodes.figure}
@@ -622,8 +628,8 @@ export function SystemStatusHero(p: {
           sub={
             <>
               {t(`共 ${agents.total} · 空闲 ${agents.idle}`, `${agents.total} total · ${agents.idle} idle`)}
-              {agents.waiting_human > 0 && (
-                <span className={cx("ml-1", bannerShown ? "text-muted-foreground" : "font-medium text-warning")}>
+              {!bannerShown && agents.waiting_human > 0 && (
+                <span className="ml-1 font-medium text-warning">
                   · {t(`等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`)}
                 </span>
               )}
@@ -903,8 +909,8 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
               type="button"
               onClick={() => onShowHardware(node.name)}
               className={cx(
-                "flex min-w-0 flex-col gap-2 rounded-control border border-surface-border/70",
-                "bg-inset px-3 py-2.5 text-left transition-colors hover:bg-surface-hover",
+                "group flex min-w-0 flex-col gap-2 rounded-control",
+                "bg-inset/70 px-3 py-2.5 text-left transition-colors hover:bg-surface-hover",
                 FOCUS_RING_INSET,
               )}
             >
@@ -925,7 +931,11 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
                       ? t("间歇节点", "Intermittent")
                       : t("节点", "Worker")}
                 </span>
-                <ArrowRight size={11} className="shrink-0 text-faint-foreground/70" aria-hidden="true" />
+                <ArrowRight
+                  size={11}
+                  className="shrink-0 text-faint-foreground/70 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                  aria-hidden="true"
+                />
               </div>
               <div className="tnum flex items-center justify-between gap-2 text-micro">
                 <span className={cx("font-medium", tone.text)}>{t(tone.zh, tone.en)}</span>

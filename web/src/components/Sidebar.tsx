@@ -170,7 +170,7 @@ function SideTabList(p: {
                 </span>
               )}
               {!p.compact && <span className="min-w-0 truncate">{label}</span>}
-              {!p.compact && isHome && (
+              {!p.compact && isHome && activeEntry !== "home" && (
                 <span className="ml-auto shrink-0">
                   <AttentionCount {...p.attention} />
                 </span>
@@ -254,11 +254,18 @@ function SidebarFooter(p: {
   );
 }
 
-function MasterAction(p: { readOnly: boolean; onOpenMaster?: () => void; variant: "desktop" | "compact" | "mobile" }) {
+function MasterAction(p: {
+  readOnly: boolean;
+  onOpenMaster?: () => void;
+  variant: "desktop" | "compact" | "mobile";
+  quiet?: boolean;
+}) {
   const { t } = useLocale();
   const mobile = p.variant === "mobile";
   const compact = p.variant === "compact";
   if (!p.readOnly && p.onOpenMaster) {
+    const quietTone =
+      "inline-flex items-center justify-center rounded-control border border-surface-border bg-surface font-medium text-foreground shadow-hairline transition-colors hover:bg-surface-hover";
     const btn = (
       <button
         type="button"
@@ -267,14 +274,19 @@ function MasterAction(p: { readOnly: boolean; onOpenMaster?: () => void; variant
         title={t("发消息给主控", "Message Master")}
         aria-label={t("发消息给主控", "Message Master")}
         className={cx(
-          BTN_PRIMARY,
+          p.quiet ? quietTone : BTN_PRIMARY,
           mobile
-            ? "h-8 gap-1 px-2.5 pointer-coarse:h-11"
+            ? "h-9 gap-1.5 px-3 text-caption pointer-coarse:h-11"
             : cx("gap-2 pointer-coarse:min-h-11", compact ? "size-9 px-0" : "h-9 w-full text-label"),
           FOCUS_RING_INSET,
         )}
       >
-        <MessageSquareText size={mobile ? 13 : 15} strokeWidth={2} aria-hidden="true" />
+        <MessageSquareText
+          size={mobile ? 13 : 15}
+          strokeWidth={2}
+          className={p.quiet ? "text-accent-ink" : undefined}
+          aria-hidden="true"
+        />
         {!compact && <span className={mobile ? undefined : "truncate"}>{mobile ? t("主控", "Master") : t("发消息给主控", "Message Master")}</span>}
       </button>
     );
@@ -327,7 +339,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         </button>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-        <MasterAction readOnly={p.readOnly ?? false} onOpenMaster={p.onOpenMaster} variant={compact ? "compact" : "desktop"} />
+        <MasterAction
+          readOnly={p.readOnly ?? false}
+          onOpenMaster={p.onOpenMaster}
+          variant={compact ? "compact" : "desktop"}
+          quiet={p.view === "fleet" && (p.attention.count ?? 0) > 0}
+        />
         <SideTabList view={p.view} compact={compact} attention={p.attention} onNavigate={p.onNavigate} />
       </div>
       <SidebarFooter
@@ -412,7 +429,7 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
 
   return (
     <>
-      <header className="flex h-12 shrink-0 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 md:hidden">
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 md:hidden">
         <button
           ref={triggerRef}
           type="button"

@@ -621,7 +621,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
             {t("系统交付综合分", "System Delivery Score")}
           </span>
           <span className="text-micro text-faint-foreground">
-            {t("衡量系统整体可靠性：交付成活 · 首轮无摩擦 · 零打扰自治 · 验真可靠", "Overall system reliability: completion · friction-free · hands-off · verified")}
+            {t("成活率 · 首通率 · 自治率 · 验真率", "Completion · 1st-pass · Hands-off · Verified")}
           </span>
           <a
             href="#/grading"
