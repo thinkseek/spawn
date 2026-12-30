@@ -1,8 +1,13 @@
 #!/bin/sh
-# Check: cargo clippy on the whole workspace, with no warning.
+# Check: workspace rustfmt and cargo clippy with no warnings.
 set -eu
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
+if ! cargo fmt --all -- --check >"$log" 2>&1; then
+    echo "check-clippy: FAIL: rustfmt diff detected (run 'cargo fmt --all'):"
+    head -n 20 "$log"
+    exit 1
+fi
 set -- --workspace
 if [ -n "${SPAWN_GATE_IMPACTED_CRATES-}" ]; then
     known_crates=$(awk '
