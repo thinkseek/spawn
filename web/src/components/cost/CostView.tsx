@@ -275,21 +275,29 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
       {data && figures ? (
         tab === "roi" ? (
           <div className="mx-auto flex max-w-[1440px] flex-col gap-4">
-            <CostRoiPanel snapshot={data.roi_analysis ?? null} windowId={picked} />
+            <CostRoiPanel
+              snapshot={data.roi_analysis ?? null}
+              windowId={picked}
+              fleetTokens={data.node_usage ? data.node_usage.total.tokens.input + data.node_usage.total.tokens.output + data.node_usage.total.tokens.cache_write + data.node_usage.total.tokens.cache_read : 0}
+              fleetNodes={data.node_usage?.by_node.length ?? 0}
+            />
           </div>
         ) : (
         <div className="mx-auto flex max-w-[1440px] flex-col gap-4">
-          {data.roi_analysis && (
+          {data.roi_analysis && (() => {
+            const wRoi = picked === "24h" ? data.roi_analysis.window_24h : data.roi_analysis.window_7d;
+            return (
             <div data-testid="cost-roi-callout" className="flex min-w-0 flex-wrap items-center gap-2 rounded-card border border-surface-border bg-surface px-3.5 py-2 shadow-hairline">
-              <Badge tone={data.roi_analysis.health.kind === "Healthy" ? "success" : data.roi_analysis.health.kind === "Watch" ? "warning" : "danger"} className="shrink-0">
+              <Badge tone={wRoi.health.kind === "Healthy" ? "success" : wRoi.health.kind === "Watch" ? "warning" : "danger"} className="shrink-0">
                 {t("ROI 常驻分析", "ROI")}
               </Badge>
-              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={data.roi_analysis.summary}>{data.roi_analysis.summary}</span>
+              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={wRoi.summary}>{wRoi.summary}</span>
               <button type="button" onClick={() => switchTab("roi")} className={cx("shrink-0 text-caption font-medium text-accent-ink hover:underline", FOCUS_RING)}>
                 {t("查看深度拆解 →", "Open ROI tab →")}
               </button>
             </div>
-          )}
+            );
+          })()}
           <Notice figures={figures} />
           <CostDashboard view={dashboard(data, locale)} />
           {data.billing_tiers && (

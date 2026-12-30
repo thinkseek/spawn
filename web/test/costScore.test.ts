@@ -250,10 +250,10 @@ test("cost ROI tab hash parser and window selector", () => {
   assert.equal(C.costTabFromHash("#/cost?tab=roi"), "roi");
   assert.equal(C.costTabFromHash("#/cost?mission=1&tab=roi"), "roi");
   assert.equal(C.costTabFromHash("#/cost?tab=other"), "overview");
-  const w7 = { matched_tokens: 100, threads_analyzed: 5, match_rate_pct: 99, free_cheap_tokens: 80, scarce_tokens: 20, ark_weighted_tokens: 10, directions: [], archetypes: [], marathons: [], gpt62: { total_threads: 0, total_raw_tokens: 0, total_ark_weighted: 0, micro_review_pct: 0, hard_p0_pct: 0, routine_misuse_pct: 0 }, model_bench: [], tool_bloat: [], actions: [] };
-  const w24 = { ...w7, matched_tokens: 40 };
-  const snap: C.CostRoiSnapshot = { generated_at_ms: 1, analyzer_version: "v1", sources: ["n252"], health: { kind: "Healthy" }, summary: "ok", window_7d: w7, window_24h: w24 };
-  assert.equal(C.costRoiWindow(snap, "24h")?.matched_tokens, 40);
+  const w7 = { health: { kind: "Healthy" as const }, summary: "7d ok", matched_tokens: 100, threads_analyzed: 5, match_rate_pct: 99, total_merged_prs: 4, free_cheap_tokens: 80, scarce_tokens: 20, ark_weighted_tokens: 10, models: [], directions: [], archetypes: [], marathons: [], gpt62: { total_threads: 0, total_raw_tokens: 0, total_ark_weighted: 0, micro_review_pct: 0, hard_p0_pct: 0, routine_misuse_pct: 0, cases: [] }, model_bench: [], tool_bloat: [], actions: [] };
+  const w24 = { ...w7, summary: "24h ok", matched_tokens: 40 };
+  const snap: C.CostRoiSnapshot = { generated_at_ms: 1, analyzer_version: "cost-roi-v2", sources: ["n252"], health: { kind: "Healthy" }, summary: "ok", daily_trend: [], window_7d: w7, window_24h: w24 };
+  assert.equal(C.costRoiWindow(snap, "24h")?.summary, "24h ok");
   assert.equal(C.costRoiWindow(snap, "7d")?.matched_tokens, 100);
   assert.equal(C.costRoiWindow(null, "7d"), null);
 });

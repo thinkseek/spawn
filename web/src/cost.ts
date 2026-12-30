@@ -1070,37 +1070,58 @@ export type RoiHealth =
   | { kind: "Healthy" }
   | { kind: "Watch"; alerts: number }
   | { kind: "Alert"; alerts: number };
+export type RoiTier = { kind: "High" } | { kind: "Medium" } | { kind: "Low" } | { kind: "Overhead" };
+export type ModelCostTier =
+  | { kind: "Free" } | { kind: "CheapPlan" } | { kind: "ScarceQuota" } | { kind: "HighMult" } | { kind: "Retired" };
+
+export interface RoiCaseRef {
+  title: string; model: string; tokens: number; calls: number; role_tag: string; detail: string;
+}
+
+export interface RoiHistoryPoint {
+  day: string; matched_tokens: number; free_pct: number; gpt62_raw_tokens: number;
+  gpt62_misuse_pct: number; marathons: number; tool_bloat: number; merged_prs: number;
+}
 
 export interface RoiWindowReport {
+  health: RoiHealth;
+  summary: string;
   matched_tokens: number;
   threads_analyzed: number;
   match_rate_pct: number;
+  total_merged_prs: number;
   free_cheap_tokens: number;
   scarce_tokens: number;
   ark_weighted_tokens: number;
+  models: Array<{
+    model: string; channel: string; tier: ModelCostTier; multiplier_x10: number;
+    threads: number; calls: number; total_tokens: number; ark_weighted_tokens: number;
+    share_pct: number; ark_share_pct: number; top_directions: string; top_cases: RoiCaseRef[];
+  }>;
   directions: Array<{
     id: string; label: string; threads: number; total_tokens: number;
     free_cheap_tokens: number; scarce_tokens: number; ark_weighted_tokens: number;
-    top_case: string; note: string;
+    merged_prs: number; tokens_per_pr: number; roi_tier: RoiTier;
+    model_mix: string; top_cases: RoiCaseRef[];
   }>;
   archetypes: Array<{
     code: string; label: string; threads: number;
-    free_cheap_tokens: number; scarce_tokens: number; ark_weighted_tokens: number;
+    free_cheap_tokens: number; scarce_tokens: number; ark_weighted_tokens: number; top_case: string;
   }>;
   marathons: Array<{
-    title: string; total_tokens: number; calls: number; avg_ctx_k: number;
-    pct_over_200k: number; human_msgs: number; wake_msgs: number; node: string;
+    title: string; direction: string; model: string; total_tokens: number; calls: number;
+    avg_ctx_k: number; pct_over_200k: number; human_msgs: number; wake_msgs: number; node: string;
   }>;
   gpt62: {
     total_threads: number; total_raw_tokens: number; total_ark_weighted: number;
-    micro_review_pct: number; hard_p0_pct: number; routine_misuse_pct: number;
+    micro_review_pct: number; hard_p0_pct: number; routine_misuse_pct: number; cases: RoiCaseRef[];
   };
   model_bench: Array<{
     repo: string; task_kind: string; model: string; samples: number;
     median_tokens: number; median_calls: number; median_ark_weighted: number; pass_pct: number;
   }>;
   tool_bloat: Array<{
-    title: string; total_tokens: number; calls: number;
+    title: string; direction: string; model: string; total_tokens: number; calls: number;
     read_cmds: number; dup_cmds: number; stdout_kb: number; pattern: string;
   }>;
   actions: string[];
@@ -1112,6 +1133,7 @@ export interface CostRoiSnapshot {
   sources: string[];
   health: RoiHealth;
   summary: string;
+  daily_trend: RoiHistoryPoint[];
   window_7d: RoiWindowReport;
   window_24h: RoiWindowReport;
 }
