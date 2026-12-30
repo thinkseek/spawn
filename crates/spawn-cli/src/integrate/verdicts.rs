@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use super::{
     BASE_DISAGREES_ALERT_AT, HOST_FAULT_ESCALATE_AT, Mission, NOTE_LOG_CHARS, ROOM_ESCALATE_AFTER,
-    Task, cut, extend_json, git_in, git_is_ancestor, host, retained::tail, short_commit, spoken,
+    Task, cut, extend_json, failure_digest, git_in, git_is_ancestor, host, retained::tail,
+    short_commit, spoken,
 };
 use crate::gate::{self, GateFailure, Shortfall};
 
@@ -557,11 +558,15 @@ pub(super) fn rejected_fields(reason: &str, log: &str) -> Value {
         }
         _ => rejection_reason(reason, log),
     };
+    let digest = failure_digest::build(&reason, log, "rejected", None);
+    let rendered_digest = digest.render();
     let mut record = json!({
         "log": log,
         "reason": reason,
+        "failure_digest": digest.to_json(),
         "note": format!(
-            "The gate rejected this work: {reason}.\n\nGate output (tail):\n{}",
+            "The gate rejected this work: {reason}.\n\nFailure Digest:\n{rendered_digest}\n\n\
+             Gate output (tail):\n{}",
             tail(log, NOTE_LOG_CHARS)
         ),
     });
@@ -676,12 +681,13 @@ pub(super) fn incompatible_note(
             short(main)
         );
     }
+    let digest = failure_digest::build(reason, log, "incompatible", None).render();
     let _ = write!(
         note,
         "\nMain is merged into your workspace with this revision. Adapt the work to those \
-         commits (the gate output below names what fails), check it, then report again. \
-         This is not counted as a rejection of your work.\n\nGate output on the merge \
-         (tail):\n{}",
+         commits (the digest and gate output below name what fails), check it, then report \
+         again. This is not counted as a rejection of your work.\n\nFailure Digest:\n{digest}\n\n\
+         Gate output on the merge (tail):\n{}",
         tail(log, NOTE_LOG_CHARS)
     );
     note

@@ -827,7 +827,7 @@ mod tests {
         }
         assert!(
             usage.contains(
-                "spawn mission add|configure|objectives|pause|resume|resync-d6|push|pushes|moved|landing|deployed|hold|release|list|show|close ..."
+                "spawn mission add|configure|objectives|pause|resume|resync-d6|push|pushes|moved|landing|deployed|hold|release|list|show|status|close ..."
             ) && usage.contains(HELP_HINT)
                 && usage.contains("spawn task assign|accept|")
         );

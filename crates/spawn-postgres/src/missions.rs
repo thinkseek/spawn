@@ -687,6 +687,96 @@ pub(crate) const MISSION_BY_ID: &str = concat!(
     "\n) x"
 );
 
+pub(crate) const MISSION_LOOP_HEALTH: &str = r"
+select (
+  select jsonb_build_object(
+    'now_ms', spawn_now_ms(),
+    'mission_id', m.id,
+    'state', m.state,
+    'paused', m.pause_event is not null,
+    'halted', m.halted,
+    'gate_aborts_total', m.gate_aborts,
+    'gate_host_faults_total', m.gate_host_faults,
+    'gate_rejections_total', m.gate_rejections,
+    'task_states', coalesce((
+      select jsonb_object_agg(s.state, s.cnt)
+        from (select k.state, count(*)::bigint as cnt
+                from mission_tasks k
+               where k.mission_id = m.id
+               group by k.state) s
+    ), '{}'::jsonb),
+    'waiting_tasks', coalesce((
+      select jsonb_agg(jsonb_build_object(
+               'id', k.id,
+               'state', k.state,
+               'since_ms', coalesce(k.updated_at_ms, k.created_at_ms))
+               order by coalesce(k.updated_at_ms, k.created_at_ms) asc, k.id asc)
+        from mission_tasks k
+       where k.mission_id = m.id
+         and k.state in ('assigned', 'delivered', 'reported', 'revise', 'accepted', 'landing')
+    ), '[]'::jsonb),
+    'recent_gate_counts', (
+      select jsonb_build_object(
+        'window_ms', 3600000,
+        'aborts', count(*) filter (where f.verdict = 'aborted')::bigint,
+        'host_faults', count(*) filter (where f.verdict = 'host_fault')::bigint,
+        'rejections', count(*) filter (where f.verdict = 'rejected')::bigint
+      )
+      from mission_task_stage_facts f
+      join mission_tasks k on k.id = f.task_id
+     where k.mission_id = m.id
+       and f.event_type = 'task.gated'
+       and f.recorded_at_ms >= spawn_now_ms() - 3600000
+    ),
+    'active_gate_job', (
+      select jsonb_build_object(
+        'job_id', j.job_id,
+        'task_id', j.task_id,
+        'state', j.state,
+        'node', j.node_id,
+        'started_at_ms', coalesce(j.leased_at_ms, j.enqueued_at_ms)
+      )
+      from spawn_remote_jobs j
+     where j.mission_id = m.id
+       and j.kind = 'gate'
+       and j.finished_at_ms is null
+       and j.state in ('queued', 'leased', 'result_pending')
+     order by coalesce(j.leased_at_ms, j.enqueued_at_ms) asc, j.job_id asc
+     limit 1
+    ),
+    'last_landed', (
+      select jsonb_build_object(
+        'commit', e.kind #>> '{detail,record,to}',
+        'task_id', k.id,
+        'at_ms', e.recorded_at_ms
+      )
+      from mission_task_stage_facts f
+      join mission_tasks k on k.id = f.task_id
+      join spawn_events e on e.session_id = 'session_control'
+       and e.event_name = 'control.recorded'
+       and e.session_seq = f.session_seq
+     where k.mission_id = m.id
+       and f.event_type = 'task.landed'
+     order by f.session_seq desc
+     limit 1
+    ),
+    'main_red', (
+      select jsonb_build_object(
+        'scenario', r.scenario,
+        'main', r.main,
+        'since_ms', r.since_ms,
+        'last_red_ms', r.red_ms
+      )
+      from mission_source_reds r
+     where r.source = m.sources ->> 0
+     order by r.red_ms desc, r.since_ms desc, r.scenario asc
+     limit 1
+    )
+  )
+  from mission_missions m
+  where m.id = $1
+)";
+
 pub(crate) const TASK_LABEL_FACTS: &str = r"
 select jsonb_build_object(
   'missions', coalesce((select jsonb_agg(jsonb_build_object(
@@ -2040,6 +2130,8 @@ impl PostgresStore {
         pub fn halted_missions(&self, limit: i64) -> Result<Value, StoreError> { query_json(HALTED_MISSIONS, &limit) }
         /// One mission with its tasks by id.
         pub fn mission_by_id(&self, id: i64) -> Result<Option<Value>, StoreError> { query_opt_json(MISSION_BY_ID, &id) }
+        /// Live loop-health facts for one mission by id.
+        pub fn mission_loop_health(&self, id: i64) -> Result<Option<Value>, StoreError> { query_opt_json(MISSION_LOOP_HEALTH, &id) }
         /// Dashboard label facts.
         pub fn label_facts(&self) -> Result<Value, StoreError> { query_json(LABEL_FACTS) }
         /// Label facts for specific tasks and missions.
@@ -2717,7 +2809,8 @@ mod tests {
     fn text_for_a_control_record_is_masked_within_its_limit() {
         use super::{masked, masked_strings};
         use crate::control_mask::masked_within;
-        let token = "ghp_171madeup0123456789abcdefghijklmnopq";
+        let token_owned = format!("{}_{}", "ghp", "171madeup0123456789abcdefghijklmnopq");
+        let token = token_owned.as_str();
         let said = masked(&format!("curl -H 'Authorization: Bearer {token}'"));
         assert!(
             !said.contains(token) && said.contains("[redacted]"),

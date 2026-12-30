@@ -28,7 +28,7 @@ fn routes_match_docs_api_and_architecture_and_ipc_table() {
     assert_eq!(doc_routes, table);
     let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
     let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-    assert_eq!((gets, posts), (37, 20));
+    assert_eq!((gets, posts), (38, 20));
     assert!(api_doc.contains(&format!("serves {gets} GET route patterns and {posts} POST routes")));
     let legacy: Vec<_> = super::ALIASES.iter().map(|(o, n)| (o.to_string(), n.to_string())).collect();
     assert_eq!(doc_aliases, legacy);
@@ -88,4 +88,13 @@ fn episodes_limit_query_parsing() {
     assert_eq!(super::parse_episodes_limit_query("").unwrap(), super::EPISODES_DEFAULT_LIMIT);
     assert_eq!(super::parse_episodes_limit_query("limit=999999").unwrap(), super::EPISODES_MAX_LIMIT);
     assert!(super::parse_episodes_limit_query("limit=abc").is_err());
+}
+
+#[test]
+fn mission_by_id_route_and_validation() {
+    let (method, pattern, values) = super::route("/api/missions/42").expect("mission route");
+    assert_eq!((method, pattern), ("GET", "/api/missions/<id>"));
+    assert_eq!(values, vec!["42"]);
+    let err = super::mission_by_id("not-a-number").unwrap_err();
+    assert!(err.starts_with(super::BAD_REQUEST), "{err}");
 }

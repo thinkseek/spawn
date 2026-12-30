@@ -33,6 +33,7 @@ use crate::{Flags, env_or, open_store};
 use crate::{main_merge, objectives, objectives::frontier::MapReader, sources};
 use sources::{StrErr as _, lock_unpoison};
 
+mod failure_digest;
 mod host;
 mod inputs;
 pub(crate) mod judging;

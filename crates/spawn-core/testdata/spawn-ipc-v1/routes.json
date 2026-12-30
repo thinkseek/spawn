@@ -19,6 +19,7 @@
     { "method": "GET", "pattern": "/api/fleet", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/attention", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/missions", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
+    { "method": "GET", "pattern": "/api/missions/<id>", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/events", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/sessions/<id>", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },
     { "method": "GET", "pattern": "/api/sessions/<id>/commands", "pool": "reads", "pg_role": "spawn_reader", "idempotency_key": false },

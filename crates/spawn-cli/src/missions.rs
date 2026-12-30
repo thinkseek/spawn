@@ -35,6 +35,7 @@ pub(crate) const USAGE: &str = "usage:
   spawn mission release --source <path>
   spawn mission list [--limit N] [--json | --table]
   spawn mission show --id N [--root <workspace root>] [--json]
+  spawn mission status --id N [--json]
       (also: spawn mission episodes [--mission N] [--strict] [--verify-parity] [--json])
   spawn mission close --id N --state done|dropped [--summary <text>]
   spawn task assign --mission N --kind ephemeral|resident --worker <label|resident> (--brief <text|-> | --brief-file <path>)
@@ -449,6 +450,7 @@ fn show(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
         Err(error) => return Err(error.to_string()),
     };
     let root_path = Path::new(&root);
+    let now_ms = Clock::now(&SystemClock).0;
     let mut view = mission_view(
         &mission,
         root_path,
@@ -457,13 +459,158 @@ fn show(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
             .as_ref()
             .map(|(rows, work)| (rows.as_slice(), work)),
         last_gates.as_ref(),
-        Clock::now(&SystemClock).0,
+        now_ms,
     )?;
     view["workspace_backend"] = crate::config::WorkspaceSettings::peek(root_path);
     if let Ok(audit) = store.dispatch_audit_list(Some(id), None, 20) {
         view["dispatch_admission_audit"] = json!(audit);
     }
+    if let Ok(Some(facts)) = store.mission_loop_health(id) {
+        view["loop_health"] = build_loop_health(&facts, now_ms);
+    }
     Ok(view)
+}
+
+const LOOP_HEALTH_WINDOW_S: i64 = 3600;
+
+pub(crate) fn build_loop_health(facts: &Value, fallback_now_ms: i64) -> Value {
+    let now_ms = facts
+        .get("now_ms")
+        .and_then(Value::as_i64)
+        .unwrap_or(fallback_now_ms);
+    let task_states = facts
+        .get("task_states")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let total_tasks: i64 = task_states.values().filter_map(Value::as_i64).sum();
+    let mut task_counts = serde_json::Map::new();
+    for (state, count) in task_states {
+        task_counts.insert(state, count);
+    }
+    task_counts.insert("total".to_string(), json!(total_tasks));
+
+    let recent = facts.get("recent_gate_counts").unwrap_or(&Value::Null);
+    let window_s = recent
+        .get("window_ms")
+        .and_then(Value::as_i64)
+        .map_or(LOOP_HEALTH_WINDOW_S, |ms| ms / 1000);
+
+    let oldest_waiting_task = facts
+        .get("waiting_tasks")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|w| {
+            let task_id = w.get("id").and_then(Value::as_i64)?;
+            let state = w.get("state").and_then(Value::as_str)?;
+            let since_ms = w.get("since_ms").and_then(Value::as_i64)?;
+            let age_ms = now_ms.saturating_sub(since_ms).max(0);
+            Some(json!({
+                "task_id": task_id,
+                "state": state,
+                "age_ms": age_ms,
+                "age_s": age_ms / 1000,
+            }))
+        });
+
+    let active_gate_job = facts
+        .get("active_gate_job")
+        .filter(|v| !v.is_null())
+        .and_then(|job| {
+            let job_id = job.get("job_id").and_then(Value::as_str)?;
+            let started_at_ms = job.get("started_at_ms").and_then(Value::as_i64)?;
+            let age_ms = now_ms.saturating_sub(started_at_ms).max(0);
+            Some(json!({
+                "job_id": job_id,
+                "task_id": job.get("task_id").cloned().unwrap_or(Value::Null),
+                "state": job.get("state").cloned().unwrap_or(Value::Null),
+                "node": job.get("node").cloned().unwrap_or(Value::Null),
+                "age_ms": age_ms,
+                "age_s": age_ms / 1000,
+            }))
+        });
+
+    let last_landed = facts
+        .get("last_landed")
+        .filter(|v| !v.is_null())
+        .and_then(|landed| {
+            let commit = landed.get("commit").and_then(Value::as_str)?;
+            let at_ms = landed.get("at_ms").and_then(Value::as_i64)?;
+            let age_ms = now_ms.saturating_sub(at_ms).max(0);
+            Some(json!({
+                "commit": commit,
+                "task_id": landed.get("task_id").cloned().unwrap_or(Value::Null),
+                "at_ms": at_ms,
+                "age_ms": age_ms,
+                "age_s": age_ms / 1000,
+            }))
+        });
+
+    let main_red = main_red_summary(facts, now_ms);
+
+    json!({
+        "task_counts": Value::Object(task_counts),
+        "gate_aborts": {
+            "recent": recent.get("aborts").and_then(Value::as_i64).unwrap_or(0),
+            "total": facts.get("gate_aborts_total").and_then(Value::as_i64).unwrap_or(0),
+            "window_s": window_s,
+        },
+        "host_faults": {
+            "recent": recent.get("host_faults").and_then(Value::as_i64).unwrap_or(0),
+            "total": facts.get("gate_host_faults_total").and_then(Value::as_i64).unwrap_or(0),
+            "window_s": window_s,
+        },
+        "rejections": {
+            "recent": recent.get("rejections").and_then(Value::as_i64).unwrap_or(0),
+            "total": facts.get("gate_rejections_total").and_then(Value::as_i64).unwrap_or(0),
+            "window_s": window_s,
+        },
+        "oldest_waiting_task": oldest_waiting_task,
+        "active_gate_job": active_gate_job,
+        "last_landed": last_landed,
+        "main_red": main_red,
+    })
+}
+
+fn main_red_summary(facts: &Value, now_ms: i64) -> Value {
+    match facts.get("main_red").filter(|v| !v.is_null()) {
+        Some(red) => {
+            let since_ms = red.get("since_ms").and_then(Value::as_i64);
+            let age_ms = since_ms.map(|s| now_ms.saturating_sub(s).max(0));
+            json!({
+                "active": true,
+                "scenario": red.get("scenario").cloned().unwrap_or(Value::Null),
+                "main": red.get("main").cloned().unwrap_or(Value::Null),
+                "since_ms": since_ms,
+                "age_ms": age_ms,
+            })
+        }
+        None => json!({
+            "active": false,
+            "scenario": Value::Null,
+            "main": Value::Null,
+            "since_ms": Value::Null,
+            "age_ms": Value::Null,
+        }),
+    }
+}
+
+fn status(store: &PostgresStore, flags: &Flags) -> Result<Value, String> {
+    use spawn_core::time::{Clock, SystemClock};
+    let id = id(flags, "id")?;
+    let facts = store
+        .mission_loop_health(id)
+        .se()?
+        .ok_or_else(|| format!("mission #{id} not found"))?;
+    let now_ms = Clock::now(&SystemClock).0;
+    let loop_health = build_loop_health(&facts, now_ms);
+    Ok(json!({
+        "id": id,
+        "state": facts.get("state").cloned().unwrap_or(Value::Null),
+        "paused": facts.get("paused").cloned().unwrap_or(json!(false)),
+        "halted": facts.get("halted").cloned().unwrap_or(Value::Null),
+        "loop_health": loop_health,
+    }))
 }
 
 fn id(flags: &Flags, name: &str) -> Result<i64, String> {
@@ -634,6 +781,7 @@ fn mission_flags(verb: &str) -> Vec<&'static str> {
         "release" => "source",
         "episodes" => "mission strict verify-parity json",
         "show" => "id root json",
+        "status" => "id json",
         "list" => "limit json table",
         "close" => "id state summary",
         _ => "",
@@ -690,6 +838,7 @@ pub(crate) fn mission(rest: &[String]) -> Result<i32, String> {
         "objectives" => print(&list_objectives(&store, &flags)?),
         "episodes" => return episodes_cmd(&store, &flags),
         "show" => print(&show(&store, &flags)?),
+        "status" => print(&status(&store, &flags)?),
         "list" => {
             if flags.switch("json") && flags.switch("table") {
                 return Err("use either --json or --table, not both".to_string());
@@ -2912,5 +3061,107 @@ mod database_tests {
         let message = error.to_string();
         assert!(message.contains("has contract"), "{message}");
         assert!(message.contains("never prose"), "{message}");
+    }
+
+    #[test]
+    fn build_loop_health_aggregates_fixture_facts() {
+        let now_ms = 1_700_000_120_000_i64;
+        let facts = json!({
+            "now_ms": now_ms,
+            "mission_id": 1,
+            "state": "active",
+            "paused": false,
+            "halted": null,
+            "gate_aborts_total": 7,
+            "gate_host_faults_total": 4,
+            "gate_rejections_total": 11,
+            "task_states": {
+                "assigned": 2,
+                "reported": 1,
+                "revise": 1,
+                "landed": 5
+            },
+            "waiting_tasks": [
+                { "id": 101, "state": "reported", "since_ms": now_ms - 95_000 },
+                { "id": 102, "state": "assigned", "since_ms": now_ms - 10_000 }
+            ],
+            "recent_gate_counts": {
+                "window_ms": 3_600_000,
+                "aborts": 2,
+                "host_faults": 1,
+                "rejections": 3
+            },
+            "active_gate_job": {
+                "job_id": "gate-101-0",
+                "task_id": 101,
+                "state": "leased",
+                "node": "n252",
+                "started_at_ms": now_ms - 45_000
+            },
+            "last_landed": {
+                "commit": "28d6b01155cc",
+                "task_id": 99,
+                "at_ms": now_ms - 300_000
+            },
+            "main_red": {
+                "scenario": "check-web.sh",
+                "main": "28d6b01155cc",
+                "since_ms": now_ms - 600_000,
+                "last_red_ms": now_ms - 60_000
+            }
+        });
+
+        let health = super::build_loop_health(&facts, now_ms);
+        assert_eq!(health["task_counts"]["assigned"], 2);
+        assert_eq!(health["task_counts"]["reported"], 1);
+        assert_eq!(health["task_counts"]["landed"], 5);
+        assert_eq!(health["task_counts"]["total"], 9);
+        assert_eq!(
+            health["gate_aborts"],
+            json!({"recent": 2, "total": 7, "window_s": 3600})
+        );
+        assert_eq!(
+            health["host_faults"],
+            json!({"recent": 1, "total": 4, "window_s": 3600})
+        );
+        assert_eq!(
+            health["rejections"],
+            json!({"recent": 3, "total": 11, "window_s": 3600})
+        );
+        assert_eq!(
+            health["oldest_waiting_task"],
+            json!({"task_id": 101, "state": "reported", "age_ms": 95_000, "age_s": 95})
+        );
+        assert_eq!(
+            health["active_gate_job"],
+            json!({"job_id": "gate-101-0", "task_id": 101, "state": "leased", "node": "n252", "age_ms": 45_000, "age_s": 45})
+        );
+        assert_eq!(
+            health["last_landed"],
+            json!({"commit": "28d6b01155cc", "task_id": 99, "at_ms": now_ms - 300_000, "age_ms": 300_000, "age_s": 300})
+        );
+        assert_eq!(health["main_red"]["active"], true);
+        assert_eq!(health["main_red"]["scenario"], "check-web.sh");
+        assert_eq!(health["main_red"]["age_ms"], 600_000);
+    }
+
+    #[test]
+    fn build_loop_health_handles_empty_optional_fields() {
+        let now_ms = 1_700_000_000_000_i64;
+        let facts = json!({
+            "now_ms": now_ms,
+            "task_states": {},
+            "waiting_tasks": [],
+            "recent_gate_counts": { "window_ms": 3_600_000, "aborts": 0, "host_faults": 0, "rejections": 0 },
+            "active_gate_job": null,
+            "last_landed": null,
+            "main_red": null
+        });
+        let health = super::build_loop_health(&facts, now_ms);
+        assert_eq!(health["task_counts"]["total"], 0);
+        assert!(health["oldest_waiting_task"].is_null());
+        assert!(health["active_gate_job"].is_null());
+        assert!(health["last_landed"].is_null());
+        assert_eq!(health["main_red"]["active"], false);
     }
 }

@@ -2152,6 +2152,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/fleet"),
     ("GET", "/api/attention"),
     ("GET", "/api/missions"),
+    ("GET", "/api/missions/<id>"),
     ("GET", "/api/events"),
     ("GET", "/api/sessions/<id>"),
     ("GET", "/api/sessions/<id>/commands"),
@@ -3780,6 +3781,7 @@ fn reader_with_bridge<'a>(
         "/api/automations" => Box::new(move || automations::list(query)),
         "/api/deliverables" => Box::new(move || deliverables::list(query)),
         "/api/missions" => Box::new(move || missions(query)),
+        "/api/missions/<id>" => Box::new(move || mission_by_id(id)),
         "/api/events" => Box::new(move || events(query)),
         "/api/scorecard" => Box::new(move || scorecard(query)),
         "/api/scorecard/fleet" => Box::new(move || scorecard_fleet(query)),
@@ -5051,6 +5053,25 @@ fn missions(query: &str) -> Result<Value, String> {
         answers::slim_board(&mut board);
     }
     Ok(board)
+}
+
+fn mission_by_id(id_str: &str) -> Result<Value, String> {
+    let id: i64 = id_str
+        .parse()
+        .map_err(|_| format!("{BAD_REQUEST}bad mission {id_str}"))?;
+    let store = open_store()?;
+    let mut mission = store
+        .mission_by_id(id)
+        .map_err(err)?
+        .ok_or_else(|| format!("mission {id} does not exist"))?;
+    if let Ok(Some(facts)) = store.mission_loop_health(id) {
+        set_field(
+            &mut mission,
+            "loop_health",
+            crate::missions::build_loop_health(&facts, now_ms()),
+        );
+    }
+    Ok(mission)
 }
 
 fn with_task_recovery(
