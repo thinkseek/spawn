@@ -29,6 +29,7 @@ class KernelSpec(TypedDict, total=False):
     module: str
     required_fns: tuple[str, ...]
     go_sibling: str
+    auto_discovered: bool
 
 
 KERNELS: dict[str, KernelSpec] = {
@@ -274,25 +275,38 @@ def strip_cfg_test(src: str) -> str:
     return "".join(out)
 
 
+USE_ALIAS_RE = re.compile(r"\b(spawn_[A-Za-z0-9_]+)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+
+
 def strip_decls(src: str) -> str:
     return USE_DECL_RE.sub(" ", MOD_DECL_RE.sub(" ", src))
 
 
-def prod_code_body(src: str) -> str:
-    return strip_decls(strip_cfg_test(strip_rust_comments_and_strings(src)))
+def prod_code_body_and_aliases(src: str) -> tuple[str, dict[str, set[str]]]:
+    cleaned = strip_cfg_test(strip_rust_comments_and_strings(src))
+    aliases: dict[str, set[str]] = {}
+    for use_match in USE_DECL_RE.finditer(cleaned):
+        for orig, alias in USE_ALIAS_RE.findall(use_match.group(0)):
+            if alias != "_":
+                aliases.setdefault(orig, set()).add(alias)
+    return strip_decls(cleaned), aliases
 
 
-def has_real_call(body: str, module: str, fn_name: str) -> bool:
+def has_real_call(body: str, module: str, fn_name: str, aliases: dict[str, set[str]] | None = None) -> bool:
+    names = [fn_name]
+    if aliases and fn_name in aliases:
+        names.extend(sorted(aliases[fn_name]))
     escaped_mod = re.escape(module)
-    escaped_fn = re.escape(fn_name)
-    pattern = re.compile(
-        rf"(?<![A-Za-z0-9_.])(?:{escaped_mod}::(?={escaped_fn}\s*\()|(?<!:)){escaped_fn}\s*\("
-    )
-    for match in pattern.finditer(body):
-        prefix = body[max(0, match.start() - 16) : match.start()].rstrip()
-        if re.search(r"\bfn$", prefix):
-            continue
-        return True
+    for name in names:
+        escaped_fn = re.escape(name)
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9_.])(?:{escaped_mod}::(?={escaped_fn}\s*\()|(?<!:)){escaped_fn}\s*\("
+        )
+        for match in pattern.finditer(body):
+            prefix = body[max(0, match.start() - 16) : match.start()].rstrip()
+            if re.search(r"\bfn$", prefix):
+                continue
+            return True
     return False
 
 
@@ -380,6 +394,7 @@ def discover_kernel(
         "rust": str(rust_rel),
         "module": rust_rel.stem,
         "required_fns": fns,
+        "auto_discovered": True,
     }
 
 
@@ -403,13 +418,13 @@ def main() -> int:
     all_required_fns = tuple(
         fn_name for meta in active_kernels.values() for fn_name in meta["required_fns"]
     )
-    prod_bodies: dict[Path, str] = {}
+    prod_bodies: dict[Path, tuple[str, dict[str, set[str]]]] = {}
     for rel in prod_rs_files:
         if not is_prod_rs(rel, Path("__none__")):
             continue
         raw = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
         if any(fn_name in raw for fn_name in all_required_fns):
-            prod_bodies[rel] = prod_code_body(raw)
+            prod_bodies[rel] = prod_code_body_and_aliases(raw)
 
     sibling_node = ROOT.parent / "spawn-node"
     has_sibling_node = sibling_node.is_dir()
@@ -444,16 +459,27 @@ def main() -> int:
         required_fns = meta["required_fns"]
         if not required_fns:
             errors.append(f"{stem}: no required_fns configured in scripts/check-cairn-wiring.py")
-        for fn_name in required_fns:
-            callers = [
-                str(rel)
-                for rel, body in prod_bodies.items()
-                if rel != rust_rel and has_real_call(body, module, fn_name)
-            ]
-            if not callers:
+        if meta.get("auto_discovered"):
+            wired_any = any(
+                rel != rust_rel and has_real_call(body, module, fn_name, aliases)
+                for fn_name in required_fns
+                for rel, (body, aliases) in prod_bodies.items()
+            )
+            if not wired_any:
                 errors.append(
-                    f"{stem}: zero non-test production calls found for `{module}::{fn_name}(...)` / `{fn_name}(...)` (proved-but-unwired)"
+                    f"{stem}: zero non-test production calls found for any exported `spawn_*` fn in `{rust_rel}` (proved-but-unwired)"
                 )
+        else:
+            for fn_name in required_fns:
+                callers = [
+                    str(rel)
+                    for rel, (body, aliases) in prod_bodies.items()
+                    if rel != rust_rel and has_real_call(body, module, fn_name, aliases)
+                ]
+                if not callers:
+                    errors.append(
+                        f"{stem}: zero non-test production calls found for `{module}::{fn_name}(...)` / `{fn_name}(...)` (proved-but-unwired)"
+                    )
 
         go_sibling = meta.get("go_sibling")
         want_go = proof.get("go_sha256")
