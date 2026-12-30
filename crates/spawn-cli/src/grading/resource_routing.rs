@@ -941,7 +941,7 @@ pub(super) fn observation_from_episode(ep: &TaskEpisode) -> Option<PeerTaskObser
     })
 }
 
-fn classify_episode_verdict(ep: &TaskEpisode) -> ReplayVerdict {
+pub(super) fn classify_episode_verdict(ep: &TaskEpisode) -> ReplayVerdict {
     if ep.quality_rejections > 0 {
         return ReplayVerdict::QualityRework {
             rework_rounds: ep.quality_rejections,

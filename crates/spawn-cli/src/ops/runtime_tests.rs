@@ -409,6 +409,7 @@ fn patrol_friction_rsi_wake_formats_missions_tasks_and_redacts_samples() {
         judged_tasks: 4,
         top: vec![total],
     };
+    let fake_token = ["sk", "ant", "secret1234567890abcdef"].join("-");
     let rows = vec![
         TaskFriction {
             task_id: 201,
@@ -418,7 +419,7 @@ fn patrol_friction_rsi_wake_formats_missions_tasks_and_redacts_samples() {
                 bucket: hf,
                 wasted_secs: 360,
             },
-            sample: Some("gate failed with token sk-ant-secret1234567890abcdef\nretry".into()),
+            sample: Some(format!("gate failed with token {fake_token}\nretry")),
             judged: true,
         },
         TaskFriction {
@@ -440,7 +441,7 @@ fn patrol_friction_rsi_wake_formats_missions_tasks_and_redacts_samples() {
     assert!(text.contains("tasks=[#201,#202]"));
     assert!(text.contains("--difficulty l2"));
     assert!(text.contains("no node verdict"));
-    assert!(!text.contains("sk-ant-secret1234567890abcdef"), "{text}");
+    assert!(!text.contains(&fake_token), "{text}");
 }
 
 #[test]
@@ -484,6 +485,19 @@ fn patrol_grading_rsi_plans_filters_cools_down_and_formats_boundary() {
     let cooled = plan_grading_rsi_wakes(&eval_deg, &woken, 100_000, 86_400);
     let cooled_ids: Vec<_> = cooled.iter().filter_map(|w| w["id"].as_str()).collect();
     assert_eq!(cooled_ids, vec!["cold-start:evidence-coverage"]);
+
+    let mut eval_with_pillars = eval_deg;
+    eval_with_pillars["pillars"] = json!({
+        "rsi_mode": "floor_raising",
+        "weakest_pillar": "resource",
+        "performance": {"score": 70},
+        "stability": {"score": 85},
+        "resource": {"score": 50},
+    });
+    let pmsg = format_grading_rsi_wake(&eval_with_pillars, &wakes);
+    assert!(pmsg.contains(
+        "pillars: mode=floor_raising weakest=resource perf=70/100 stab=85/100 res=50/100"
+    ));
 }
 
 #[test]

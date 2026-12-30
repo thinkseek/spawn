@@ -1338,9 +1338,15 @@ pub(super) fn format_grading_rsi_wake(eval: &Value, wakes: &[Value]) -> String {
     let cp = sc["clean_pass_score"]
         .as_u64()
         .map_or_else(|| "n/a".into(), |v| format!("{v}%"));
+    let pillars = eval
+        .get("pillars")
+        .filter(|p| p.is_object())
+        .map_or_else(String::new, |p| {
+            format!(" | {}", crate::grading::pillars::summary_line(p))
+        });
     let mut out = format!(
         "[grading-rsi] EffectFirstRouter {}/100 ({}) | clean_pass={cp} sla={}% evidence={}% | \
-         bottleneck={} ({} signal(s)). Diagnose root cause from task/gate evidence before acting \
+         bottleneck={}{pillars} ({} signal(s)). Diagnose root cause from task/gate evidence before acting \
          (never blindly disable fast models; use cooldown or scoped Mission #1 repair PR for \
          reversible/code defects; escalate owner-only catalog disable/unlock/billing via \
          \"For the owner:\" with evidence):",

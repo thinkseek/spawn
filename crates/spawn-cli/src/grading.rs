@@ -27,6 +27,7 @@ pub(crate) mod eval_router;
 pub(crate) mod evaluator_report;
 #[cfg(test)]
 mod observability_tests;
+pub(crate) mod pillars;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
 

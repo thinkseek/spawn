@@ -49,6 +49,9 @@ pub(crate) fn diagnose_command(rest: &[String]) -> Result<(), String> {
         sc["interactive_sla_score"],
         sc["evidence_coverage_score"]
     );
+    if let Some(p) = r.get("pillars").filter(|v| v.is_object()) {
+        println!("{}", super::pillars::summary_line(p));
+    }
     for d in r["rsi_diagnostics"].as_array().into_iter().flatten() {
         println!(
             "  [{}|{}] {}: {} -> {}",
@@ -124,10 +127,14 @@ pub(crate) fn api_evaluation_live(
     let mh_matrix = super::drift_matrix::build_model_harness_matrix(&board);
     let mut diags = build_rsi_diagnostics(&board, &matrix, &score, &attribution, ctx, &drift);
     super::drift_matrix::append_drift_and_harness_diagnostics(&mut diags, &drift, &mh_matrix);
+    let (pillars, p_diags) =
+        super::pillars::build_pillars(catalog, nodes, episodes, friction, &board, &drift, now_ms);
+    diags.extend(p_diags);
     let mut out = json!({
         "router_name": "EffectFirstRouter", "system_score": score, "loss_attribution": attribution,
         "model_harness_leaderboard": board, "model_harness_matrix": mh_matrix, "drift_alerts": drift,
         "scenario_matrix": matrix, "rsi_diagnostics": diags, "reprobe_interval_secs": reprobe_secs,
+        "pillars": pillars,
     });
     if let Some(cs) = &ctx.classifier_status {
         out["classifier_status"] = cs.clone();

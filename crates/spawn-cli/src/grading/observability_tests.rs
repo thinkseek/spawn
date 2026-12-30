@@ -456,6 +456,460 @@ fn active_rework_secs_excludes_idle_pause_and_preserves_fallback() {
     ));
 }
 
+fn active_node(name: &str, beat_ms: Option<i64>) -> spawn_postgres::NodeV1 {
+    spawn_postgres::NodeV1 {
+        name: name.into(),
+        status: spawn_postgres::NodeStatus::Active,
+        last_beat_ms: beat_ms,
+        ..Default::default()
+    }
+}
+
+fn staged_ep(id: i64, p: &str, diff: &str, base: i64, q: i64, ex: i64, ve: i64) -> TaskEpisode {
+    let del = base + q * 1_000;
+    let rep = del + ex * 1_000;
+    let gat = rep + ve * 1_000;
+    serde_json::from_value(json!({
+        "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
+        "session_id": format!("s{id}"), "brief": "task", "model": "default",
+        "difficulty": diff, "preset_id": p, "first_preset_id": p,
+        "pinned": false, "state": "landed", "outcome": "landed",
+        "rework": 0, "quality_rejections": 0, "reroutes": 0,
+        "restarts": 0, "steals": 0, "deliveries": 1, "reports": 1,
+        "review_sync_points": [], "gate_verdicts": [],
+        "assigned_seq": id, "assigned_at_ms": base, "delivered_at_ms": del,
+        "closed_at_ms": gat + 1_000, "updated_at_ms": gat + 1_000,
+        "stages": [
+            {"event_seq": 1, "at_ms": del, "kind": "TaskDelivered"},
+            {"event_seq": 2, "at_ms": rep, "kind": "TaskReported"},
+            {"event_seq": 3, "at_ms": gat, "kind": "TaskGated"},
+            {"event_seq": 4, "at_ms": gat + 1_000, "kind": "TaskLanded"}
+        ]
+    }))
+    .expect("valid staged episode")
+}
+
+fn closed_ep(id: i64, p: &str, diff: &str, outcome: &str, closed: i64, rej: u32) -> TaskEpisode {
+    let mut e = ep(id, p, diff, 60, closed, rej);
+    e.outcome = serde_json::from_value(json!(outcome)).expect("valid outcome");
+    e
+}
+
+fn eval_with_nodes(
+    catalog: &[GradedPreset],
+    nodes: &[spawn_postgres::NodeV1],
+    episodes: &[TaskEpisode],
+    friction: &SystemFrictionView,
+    now_ms: i64,
+) -> serde_json::Value {
+    let ctx = LiveEvalContext {
+        friction,
+        activity: &[],
+        now_ms,
+        classifier_status: None,
+        reprobe_interval_secs: None,
+    };
+    api_evaluation_live(catalog, nodes, episodes, &Prices::built_in(), &ctx)
+}
+
+#[test]
+fn pillars_performance_waterfall_percentiles_score_and_ceiling() {
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let catalog = vec![preset("p-l2", "claude", "model-l2", SkillGrade::L2, since)];
+    let q = [10, 10, 20, 20, 20, 30, 30, 40, 50, 100];
+    let ex = [100, 120, 140, 160, 180, 200, 220, 240, 260, 300];
+    let ve = [30, 30, 30, 40, 40, 50, 50, 60, 80, 120];
+    let eps: Vec<_> = (0..10)
+        .map(|i| {
+            let idx = i64::try_from(i).expect("small index");
+            staged_ep(
+                idx + 1,
+                "p-l2",
+                "l2",
+                now - 2 * DAY_MS + idx * 10_000,
+                q[i],
+                ex[i],
+                ve[i],
+            )
+        })
+        .collect();
+    let rep = eval_with_nodes(&catalog, &[], &eps, &SystemFrictionView::default(), now);
+    let p = &rep["pillars"]["performance"];
+    assert_eq!(p["samples"], json!(10));
+    assert_eq!(
+        p["waterfall"]["queue"],
+        json!({"p50_secs": 20, "p90_secs": 50})
+    );
+    assert_eq!(
+        p["waterfall"]["prep"],
+        json!({"p50_secs": 15, "p90_secs": 15})
+    );
+    assert_eq!(
+        p["waterfall"]["exec"],
+        json!({"p50_secs": 180, "p90_secs": 260})
+    );
+    assert_eq!(
+        p["waterfall"]["verify"],
+        json!({"p50_secs": 40, "p90_secs": 80})
+    );
+    assert_eq!(
+        (&p["total_p50_secs"], &p["total_p90_secs"]),
+        (&json!(255), &json!(405))
+    );
+    assert_eq!(
+        (&p["dominant_stage"], &p["dominant_share_pct"], &p["score"]),
+        (&json!("exec"), &json!(71), &json!(47))
+    );
+    assert_eq!(
+        p["ceiling_target"],
+        json!({"stage": "exec", "current_p90_secs": 260, "target_p90_secs": 195, "label": "exec p90 260s -> 195s"})
+    );
+
+    let empty = eval_with_nodes(&catalog, &[], &[], &SystemFrictionView::default(), now);
+    let ep_val = &empty["pillars"]["performance"];
+    assert_eq!(
+        (
+            &ep_val["samples"],
+            &ep_val["score"],
+            &ep_val["ceiling_target"]
+        ),
+        (&json!(0), &json!(0), &json!(null))
+    );
+    assert_eq!(ep_val["dominant_stage"], json!("queue"));
+}
+
+#[test]
+fn pillars_stability_metrics_and_score() {
+    let (now, since) = (40 * DAY_MS, 10 * DAY_MS);
+    let catalog = vec![preset("p-l2", "claude", "model-l2", SkillGrade::L2, since)];
+    let mut eps: Vec<_> = (0..5)
+        .map(|i| {
+            closed_ep(
+                i + 1,
+                "p-l2",
+                "l2",
+                "landed",
+                now - 15 * DAY_MS + i * 1_000,
+                0,
+            )
+        })
+        .collect();
+    for i in 0..5 {
+        eps.push(closed_ep(
+            10 + i,
+            "p-l2",
+            "l2",
+            "landed",
+            now - 2 * DAY_MS + i * 1_000,
+            u32::from(i < 2),
+        ));
+    }
+    eps.push(closed_ep(20, "p-l2", "l2", "aborted", now - DAY_MS, 0));
+    eps.push(closed_ep(
+        21,
+        "p-l2",
+        "l2",
+        "aborted",
+        now - DAY_MS + 1_000,
+        0,
+    ));
+    let n1 = active_node("n1", Some(now - 30_000));
+    let mut n2 = active_node("n2", Some(now - 30_000));
+    n2.degraded = true;
+    n2.host_fault_strikes = 2;
+    let mut n3 = active_node("n3", Some(now - 200_000));
+    n3.host_fault_strikes = 1;
+    let mut n4 = active_node("n4", Some(now - 10_000));
+    n4.status = spawn_postgres::NodeStatus::Revoked;
+    let rows: Vec<_> = (0..3)
+        .map(|i| TaskFriction {
+            task_id: 900 + i,
+            mission_id: Some(1),
+            recorded_at_ms: now - 3_600_000,
+            incident: FrictionIncident {
+                bucket: FrictionBucket::ControllerHostFault {},
+                wasted_secs: 30,
+            },
+            sample: None,
+            judged: true,
+        })
+        .collect();
+    let fr = SystemFrictionView::from_rows(&rows, 10, since, now);
+    let rep = eval_with_nodes(&catalog, &[n1, n2, n3, n4], &eps, &fr, now);
+    let s = &rep["pillars"]["stability"];
+    assert_eq!(s["clean_first_pass_pct"], json!(80));
+    assert_eq!(s["infra_friction_tax_bps"], json!(1666));
+    assert_eq!(s["friction_incidents_24h"], json!(3));
+    assert_eq!(
+        (&s["healthy_nodes"], &s["total_nodes"]),
+        (&json!(1), &json!(3))
+    );
+    assert_eq!(
+        (
+            &s["active_host_fault_strikes"],
+            &s["drifted_presets"],
+            &s["score"]
+        ),
+        (&json!(3), &json!(1), &json!(17))
+    );
+    let nd = rep["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "pillar:stability:degraded-nodes")
+        .expect("degraded nodes diag");
+    assert_eq!(nd["severity"], json!("high"));
+}
+
+fn test_quota(
+    (engine, profile, family): (&str, &str, &str),
+    rem: u8,
+    reset: Option<i64>,
+    fp: Option<&str>,
+    label: Option<&str>,
+    disabled: bool,
+) -> spawn_postgres::NodeLocalQuota {
+    spawn_postgres::NodeLocalQuota {
+        engine: engine.into(),
+        profile: profile.into(),
+        family: family.into(),
+        remaining_pct: Some(rem),
+        reset_at_ms: reset,
+        account_fp: fp.map(Into::into),
+        account_label: label.map(Into::into),
+        disabled,
+        ..Default::default()
+    }
+}
+
+fn resource_fixture_nodes(now: i64) -> [spawn_postgres::NodeV1; 3] {
+    let (mut n1, mut n2, mut n3) = (
+        active_node("n1", Some(now - 10_000)),
+        active_node("n2", Some(now - 10_000)),
+        active_node("n3", Some(now - 10_000)),
+    );
+    (n1.cpu_pct_tenths, n1.mem_total_bytes, n1.mem_avail_bytes) =
+        (Some(255), Some(1_000), Some(400));
+    (n2.cpu_pct_tenths, n2.mem_total_bytes, n2.mem_avail_bytes) =
+        (Some(300), Some(1_000), Some(200));
+    n1.local_quotas = vec![
+        test_quota(
+            ("agy", "pro1", "gemini"),
+            80,
+            Some(now + 30 * 60_000),
+            Some("fp-shared"),
+            Some("acct-1"),
+            false,
+        ),
+        test_quota(
+            ("codex", "work", "codex"),
+            40,
+            Some(now + 10 * 60_000),
+            None,
+            None,
+            false,
+        ),
+    ];
+    n2.local_quotas = vec![
+        test_quota(
+            ("agy", "pro2", "gemini"),
+            10,
+            None,
+            Some("fp-shared"),
+            None,
+            false,
+        ),
+        test_quota(
+            ("agy", "off", "gemini"),
+            90,
+            Some(now + 10 * 60_000),
+            Some("fp-off"),
+            None,
+            true,
+        ),
+    ];
+    (n3.status, n3.cpu_pct_tenths) = (spawn_postgres::NodeStatus::Revoked, Some(999));
+    n3.local_quotas = vec![test_quota(
+        ("agy", "rev", "gemini"),
+        100,
+        None,
+        Some("fp-rev"),
+        None,
+        false,
+    )];
+    [n1, n2, n3]
+}
+
+#[test]
+fn pillars_resource_goodput_overspend_cpu_mem_and_deduped_quotas() {
+    let (now, since) = (40 * DAY_MS, 10 * DAY_MS);
+    let catalog = vec![
+        preset("p-l1", "agy", "m1", SkillGrade::L1, since),
+        preset("p-l2", "claude", "m2", SkillGrade::L2, since),
+        preset("p-l3", "agy", "m3", SkillGrade::L3, since),
+    ];
+    let eps = vec![
+        closed_ep(1, "p-l2", "l2", "landed", now - DAY_MS, 0),
+        closed_ep(2, "p-l2", "l2", "landed", now - DAY_MS, 0),
+        closed_ep(3, "p-l3", "l1", "landed", now - DAY_MS, 0),
+        closed_ep(4, "p-l3", "l2", "accepted", now - DAY_MS, 0),
+        closed_ep(5, "p-l1", "l1", "over_budget", now - DAY_MS, 0),
+        closed_ep(6, "p-l2", "l2", "cancelled", now - DAY_MS, 0),
+    ];
+    let nodes = resource_fixture_nodes(now);
+    let rep = eval_with_nodes(&catalog, &nodes, &eps, &SystemFrictionView::default(), now);
+    let r = &rep["pillars"]["resource"];
+    assert_eq!(
+        (&r["goodput_pct"], &r["l3_overspend_pct"]),
+        (&json!(80), &json!(33))
+    );
+    assert_eq!(
+        (&r["fleet_cpu_pct"], &r["fleet_mem_used_pct"]),
+        (&json!(27.8), &json!(70.0))
+    );
+    assert_eq!(
+        (
+            r["local_quotas"].as_array().unwrap().len(),
+            &r["local_quotas"][0]["remaining_pct"]
+        ),
+        (3, &json!(80))
+    );
+    assert_eq!(
+        (
+            &r["quota_headroom_pct"],
+            &r["near_expiry_unused_buckets"],
+            &r["score"]
+        ),
+        (&json!(60), &json!(1), &json!(61))
+    );
+    let exp = rep["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "pillar:resource:expiring-quota")
+        .expect("expiring quota diag");
+    let f = exp["finding"].as_str().unwrap();
+    assert!(
+        f.contains('1') && f.contains("80%"),
+        "unexpected finding: {f}"
+    );
+    let bare = eval_with_nodes(&catalog, &[], &eps, &SystemFrictionView::default(), now);
+    let br = &bare["pillars"]["resource"];
+    assert_eq!(
+        (
+            &br["fleet_cpu_pct"],
+            &br["fleet_mem_used_pct"],
+            &br["score"]
+        ),
+        (&json!(null), &json!(null), &json!(76))
+    );
+}
+
+#[test]
+fn pillars_steering_modes_diagnostics_and_tie_break() {
+    use spawn_postgres::NodeLocalQuota;
+    let (now, since) = (60 * DAY_MS, 10 * DAY_MS);
+    let catalog = vec![
+        preset("p-l2", "claude", "m2", SkillGrade::L2, since),
+        preset("p-l3", "agy", "m3", SkillGrade::L3, since),
+    ];
+    let eps_healthy = vec![staged_ep(1, "p-l2", "l2", now - 35 * DAY_MS, 20, 20, 20)];
+    let healthy = eval_with_nodes(
+        &catalog,
+        &[active_node("n1", Some(now - 5_000))],
+        &eps_healthy,
+        &SystemFrictionView::default(),
+        now,
+    );
+    let hp = &healthy["pillars"];
+    assert_eq!(
+        (&hp["rsi_mode"], &hp["weakest_pillar"]),
+        (&json!("ceiling_raising"), &json!("performance"))
+    );
+    assert_eq!(
+        (
+            &hp["performance"]["score"],
+            &hp["stability"]["score"],
+            &hp["resource"]["score"]
+        ),
+        (&json!(100), &json!(100), &json!(100))
+    );
+
+    let mut eps_tie: Vec<_> = (0..7)
+        .map(|i| {
+            staged_ep(
+                i + 1,
+                "p-l2",
+                "l2",
+                now - 35 * DAY_MS + i * 1_000,
+                20,
+                20,
+                20,
+            )
+        })
+        .collect();
+    for i in 0..3 {
+        eps_tie.push(closed_ep(
+            10 + i,
+            "p-l3",
+            "l2",
+            "landed",
+            now - 35 * DAY_MS,
+            0,
+        ));
+    }
+    let mut tn = active_node("n1", Some(now - 5_000));
+    tn.drained = true;
+    let tie = eval_with_nodes(
+        &catalog,
+        &[tn],
+        &eps_tie,
+        &SystemFrictionView::default(),
+        now,
+    );
+    assert_eq!(tie["pillars"]["stability"]["score"], json!(90));
+    assert_eq!(tie["pillars"]["resource"]["score"], json!(90));
+    assert_eq!(tie["pillars"]["weakest_pillar"], json!("stability"));
+
+    let eps_low = vec![
+        staged_ep(1, "p-l3", "l2", now - DAY_MS, 10, 200, 10),
+        closed_ep(2, "p-l3", "l1", "over_budget", now - DAY_MS, 0),
+    ];
+    let mut dn = active_node("n1", Some(now - 5_000));
+    dn.degraded = true;
+    dn.local_quotas = vec![NodeLocalQuota {
+        engine: "agy".into(),
+        profile: "p".into(),
+        family: "gemini".into(),
+        remaining_pct: Some(85),
+        reset_at_ms: Some(now + 15 * 60_000),
+        ..Default::default()
+    }];
+    let low = eval_with_nodes(
+        &catalog,
+        &[dn],
+        &eps_low,
+        &SystemFrictionView::default(),
+        now,
+    );
+    assert_eq!(low["pillars"]["rsi_mode"], json!("floor_raising"));
+    let ids: std::collections::BTreeSet<_> = low["rsi_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    for want in [
+        "pillar:performance:dominant-stage:exec",
+        "pillar:resource:l3-overspend",
+        "pillar:resource:goodput",
+        "pillar:resource:expiring-quota",
+        "pillar:stability:degraded-nodes",
+    ] {
+        assert!(ids.contains(want), "missing {want} in {ids:?}");
+    }
+}
+
 fn canary_test_node(
     name: &str,
     engine: &str,
