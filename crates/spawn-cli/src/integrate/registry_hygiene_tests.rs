@@ -209,3 +209,177 @@ fn gate_suite_env_selection_and_overrides_fail_closed() {
         assert_eq!(env_suite(&flagged), Some(GATE_SUITE_FULL));
     }
 }
+
+fn prod_src(path: &str, content: &str) -> spawn_core::coord::ProductionSource {
+    spawn_core::coord::ProductionSource {
+        path: RepoPath::new(path).unwrap(),
+        content: content.to_string(),
+    }
+}
+
+#[test]
+fn evaluate_pre_gate_privacy_reports_all_matches_across_files_and_rules() {
+    let contract = contract();
+    let protected = BTreeMap::new();
+    // Construct synthetic tokens via concat! so this test file itself stays
+    // clean under both Graft pre-receive checks and scan_privacy_secrets.
+    let gh_pat = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345");
+    let aws_key = concat!("ASIA", "IOSFODNN7EXAMPLE");
+    let openai_key = concat!("sk-", "ant-api03-0123456789abcdef012345");
+    let pem = concat!(
+        "-----BEGIN ",
+        "RSA PRIVATE ",
+        "KEY-----\nMIIEowIBAAKCAQEA\n-----END ",
+        "RSA PRIVATE ",
+        "KEY-----"
+    );
+    let slack = concat!("xoxb-", "1234567890-abcdef");
+    let gitlab = concat!("glpat-", "0123456789abcdefghij");
+    let oauth = concat!("ya29.", "abcdefghijklmnopqrstuvwxyz");
+    let google = concat!("AIza", "012345678901234567890123456789");
+    let jwt = concat!("eyJ", "abcdefghij.", "klmnopqrst.", "uvwxyz0123");
+
+    let sources = vec![
+        prod_src(
+            "src/registered.rs",
+            &format!("let t = \"{gh_pat}\";\nlet k = \"{aws_key}\";"),
+        ),
+        prod_src(
+            "src/second.rs",
+            &format!("let o = \"{openai_key}\";\nlet p = \"{pem}\";"),
+        ),
+        prod_src(
+            "src/third.rs",
+            &format!(
+                "let s = \"{slack}\";\nlet l = \"{gitlab}\";\nlet y = \"{oauth}\";\nlet g = \"{google}\";\nlet j = \"{jwt}\";"
+            ),
+        ),
+    ];
+    let changes = vec![
+        added("src/registered.rs"),
+        added("src/second.rs"),
+        added("src/third.rs"),
+    ];
+    let violations = evaluate_pre_gate_contract_hygiene(
+        &contract,
+        &changes,
+        &protected,
+        &sources,
+        Some(REGISTRY),
+    );
+    let privacy: Vec<_> = violations
+        .iter()
+        .filter(|v| v.invariant == "privacy")
+        .collect();
+    assert_eq!(
+        privacy.len(),
+        9,
+        "expected all 9 rule hits, got {privacy:?}"
+    );
+
+    let rendered = format_hygiene_violations(&violations);
+    for expected in [
+        "privacy: github-pat in src/registered.rs",
+        "privacy: aws-access-key in src/registered.rs",
+        "privacy: private-key in src/second.rs",
+        "privacy: openai-sk in src/second.rs",
+        "privacy: slack-token in src/third.rs",
+        "privacy: gitlab-pat in src/third.rs",
+        "privacy: google-oauth-token in src/third.rs",
+        "privacy: google-api-key in src/third.rs",
+        "privacy: jwt in src/third.rs",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing '{expected}' in:\n{rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains(gh_pat) && !rendered.contains(aws_key) && !rendered.contains(openai_key),
+        "raw secret leaked into rejection:\n{rendered}"
+    );
+}
+
+#[test]
+fn evaluate_pre_gate_privacy_allows_clean_code_and_split_literals() {
+    let contract = contract();
+    let protected = BTreeMap::new();
+    let clean_code = r#"
+        let token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345");
+        let aws = concat!("AKIA", "IOSFODNN7EXAMPLE");
+        let hdr = "X-sk-service-account-token: opaquevalue";
+        let file = "model-sk-learn-feature-import.json";
+        let label = "task-lifecycle-verification-check";
+        let pub_hdr = "-----BEGIN PUBLIC KEY-----";
+    "#;
+    let violations = evaluate_pre_gate_contract_hygiene(
+        &contract,
+        &[added("src/registered.rs")],
+        &protected,
+        &[prod_src("src/registered.rs", clean_code)],
+        Some(REGISTRY),
+    );
+    assert!(
+        violations.is_empty(),
+        "expected clean pass, got {violations:?}"
+    );
+}
+
+#[test]
+fn scan_privacy_secrets_covers_all_github_prefixes_akia_asia_and_elided_sk() {
+    for prefix in ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        let sample = format!("{prefix}{}", "a1b2c3d4e5f6g7h8i9j0");
+        assert_eq!(
+            scan_privacy_secrets(&sample),
+            vec!["github-pat"],
+            "{prefix}"
+        );
+    }
+    for prefix in ["AKIA", "ASIA"] {
+        let sample = format!("{prefix}{}", "0123456789ABCDEF");
+        assert_eq!(
+            scan_privacy_secrets(&sample),
+            vec!["aws-access-key"],
+            "{prefix}"
+        );
+    }
+    let elided = concat!("sk-", "proj-...abcd1234");
+    assert_eq!(scan_privacy_secrets(elided), vec!["openai-sk"]);
+    assert!(scan_privacy_secrets(concat!("AKIA", "1234567890ABCDEFG")).is_empty());
+    assert!(scan_privacy_secrets("short ghp_12345").is_empty());
+    let phase18 = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/intent_spec_net_phase18.rs"
+    ))
+    .expect("read intent_spec_net_phase18.rs");
+    assert_eq!(
+        scan_privacy_secrets(&phase18),
+        Vec::<&str>::new(),
+        "intent_spec_net_phase18.rs must not contain contiguous secret literals"
+    );
+}
+
+#[test]
+fn format_hygiene_violations_keeps_all_privacy_lines_alongside_other_violations() {
+    let mut violations = vec![PreGateHygieneViolation {
+        invariant: "leases_respected",
+        path: Some(RepoPath::new("outside/a.rs").unwrap()),
+        detail: "modified outside/a.rs outside contract leases".to_string(),
+    }];
+    for i in 0..7 {
+        let p = format!("src/f{i}.rs");
+        violations.push(PreGateHygieneViolation {
+            invariant: "privacy",
+            path: Some(RepoPath::new(&p).unwrap()),
+            detail: format!("github-pat in {p}"),
+        });
+    }
+    let rendered = format_hygiene_violations(&violations);
+    assert!(rendered.contains("[leases_respected] outside/a.rs:"));
+    for i in 0..7 {
+        assert!(
+            rendered.contains(&format!("privacy: github-pat in src/f{i}.rs")),
+            "missing f{i} in:\n{rendered}"
+        );
+    }
+}

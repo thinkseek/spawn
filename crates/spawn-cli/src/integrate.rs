@@ -7702,6 +7702,159 @@ pub(super) struct PreGateHygieneViolation {
     pub(super) detail: String,
 }
 
+// Pre-gate secret scan rules. Graft's exact pre-receive rule definitions are
+// not stored in this repo (only `privacy_violation / github-pat` is referenced
+// in `integrate/upstream.rs`). These rules cover the documented Graft classes
+// (`github-pat`, `aws-access-key`, `openai-sk`, `private-key`) plus the
+// provider-token shapes from `spawn-postgres::swe_redact` and
+// `spawn_core::redact::elided_sk_key_len`. Prose/log rules (`stray-key-row`,
+// `bearer-token`, `url-userinfo`, `credential-header`, `json-secret-key`,
+// `credential-flag`, `secret-assignment`) are intentionally omitted to avoid
+// false positives on source code and redaction tests.
+const PRIVACY_RULE_NAMES: [&str; 9] = [
+    "private-key",
+    "github-pat",
+    "aws-access-key",
+    "openai-sk",
+    "slack-token",
+    "gitlab-pat",
+    "google-oauth-token",
+    "google-api-key",
+    "jwt",
+];
+
+fn is_secret_boundary(bytes: &[u8], at: usize) -> bool {
+    at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'-')
+}
+
+fn secret_run_len(bytes: &[u8], pred: impl Fn(u8) -> bool) -> usize {
+    bytes.iter().take_while(|&&b| pred(b)).count()
+}
+
+fn has_pem_private_key_header(text: &str) -> bool {
+    let mut at = 0;
+    while let Some(rel) = text[at..].find("-----BEGIN ") {
+        let after = &text[at + rel + "-----BEGIN ".len()..];
+        at += rel + 1;
+        let label_len = after
+            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '))
+            .unwrap_or(after.len());
+        let name = &after[..label_len];
+        if name
+            .strip_suffix(" BLOCK")
+            .unwrap_or(name)
+            .ends_with("PRIVATE KEY")
+            && after[label_len..].starts_with("-----")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_jwt_at(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(b"eyJ") else {
+        return false;
+    };
+    let b64u = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    for idx in 0..3 {
+        let len = secret_run_len(rest, b64u);
+        if len < 10 {
+            return false;
+        }
+        if idx < 2 {
+            if rest.get(len) != Some(&b'.') {
+                return false;
+            }
+            rest = &rest[len + 1..];
+        }
+    }
+    true
+}
+
+fn match_secret_rule_at(bytes: &[u8], at: usize) -> Option<usize> {
+    let tok = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let tail = &bytes[at..];
+    let has_prefixed = |prefixes: &[&str], min_len: usize, pred: &dyn Fn(u8) -> bool| {
+        prefixes.iter().any(|p| {
+            tail.strip_prefix(p.as_bytes())
+                .is_some_and(|rest| secret_run_len(rest, pred) >= min_len)
+        })
+    };
+    match bytes[at] {
+        b'g' if has_prefixed(
+            &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"],
+            20,
+            &tok,
+        ) =>
+        {
+            Some(1)
+        }
+        b'g' if has_prefixed(&["glpat-"], 20, &tok) => Some(5),
+        b'A' if tail.get(..20).is_some_and(|k| {
+            (k.starts_with(b"AKIA") || k.starts_with(b"ASIA"))
+                && k[4..]
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && tail.get(20).is_none_or(|&n| !n.is_ascii_alphanumeric())
+        }) =>
+        {
+            Some(2)
+        }
+        b'A' if has_prefixed(&["AIza"], 30, &tok) => Some(7),
+        b's' if has_prefixed(&["sk-"], 16, &tok)
+            || spawn_core::redact::elided_sk_key_len(tail).is_some() =>
+        {
+            Some(3)
+        }
+        b'x' if has_prefixed(
+            &["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"],
+            10,
+            &|b: u8| b.is_ascii_alphanumeric() || b == b'-',
+        ) =>
+        {
+            Some(4)
+        }
+        b'y' if has_prefixed(&["ya29."], 20, &|b: u8| tok(b) || b == b'.') => Some(6),
+        b'e' if is_jwt_at(tail) => Some(8),
+        _ => None,
+    }
+}
+
+pub(super) fn scan_privacy_secrets(content: &str) -> Vec<&'static str> {
+    let mut seen = [false; PRIVACY_RULE_NAMES.len()];
+    seen[0] = has_pem_private_key_header(content);
+    let bytes = content.as_bytes();
+    for (at, &b) in bytes.iter().enumerate() {
+        if !matches!(b, b'g' | b'A' | b's' | b'x' | b'y' | b'e') || !is_secret_boundary(bytes, at) {
+            continue;
+        }
+        if let Some(idx) = match_secret_rule_at(bytes, at) {
+            seen[idx] = true;
+        }
+    }
+    PRIVACY_RULE_NAMES
+        .iter()
+        .zip(seen)
+        .filter_map(|(&name, hit)| hit.then_some(name))
+        .collect()
+}
+
+fn collect_privacy_violations(
+    sources: &[spawn_core::coord::ProductionSource],
+    out: &mut Vec<PreGateHygieneViolation>,
+) {
+    for src in sources {
+        for rule in scan_privacy_secrets(&src.content) {
+            out.push(PreGateHygieneViolation {
+                invariant: "privacy",
+                path: Some(src.path.clone()),
+                detail: format!("{rule} in {}", src.path.as_str()),
+            });
+        }
+    }
+}
+
 pub(super) fn evaluate_pre_gate_contract_hygiene(
     contract: &spawn_core::coord::TaskContract,
     merkle_changes: &[spawn_core::coord::MerkleFileChange],
@@ -7804,11 +7957,14 @@ pub(super) fn evaluate_pre_gate_contract_hygiene(
             });
         }
     }
+    collect_privacy_violations(production_sources, &mut violations);
     violations
 }
 
 fn format_hygiene_violations(violations: &[PreGateHygieneViolation]) -> String {
-    let shown: Vec<String> = violations
+    let (privacy, other): (Vec<_>, Vec<_>) =
+        violations.iter().partition(|v| v.invariant == "privacy");
+    let shown: Vec<String> = other
         .iter()
         .take(5)
         .map(|v| match &v.path {
@@ -7816,13 +7972,28 @@ fn format_hygiene_violations(violations: &[PreGateHygieneViolation]) -> String {
             None => format!("[{}] {}", v.invariant, v.detail),
         })
         .collect();
-    match violations.len().saturating_sub(5) {
-        0 => format!("pre-gate contract hygiene violation: {}", shown.join("; ")),
-        extra => format!(
-            "pre-gate contract hygiene violation: {}; (+{extra} more)",
-            shown.join("; ")
-        ),
+    let header = if other.is_empty() {
+        format!(
+            "pre-gate contract hygiene violation: {} privacy violation(s):",
+            privacy.len()
+        )
+    } else {
+        match other.len().saturating_sub(5) {
+            0 => format!("pre-gate contract hygiene violation: {}", shown.join("; ")),
+            extra => format!(
+                "pre-gate contract hygiene violation: {}; (+{extra} more)",
+                shown.join("; ")
+            ),
+        }
+    };
+    if privacy.is_empty() {
+        return header;
     }
+    let lines: Vec<String> = privacy
+        .iter()
+        .map(|v| format!("privacy: {}", v.detail))
+        .collect();
+    format!("{header}\n{}", lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -7937,6 +8108,7 @@ fn parse_git_diff_entry(
     (
         spawn_core::coord::MerkleFileChange,
         Option<spawn_core::coord::ProductionSource>,
+        Option<spawn_core::coord::ProductionSource>,
     ),
     String,
 > {
@@ -7962,14 +8134,15 @@ fn parse_git_diff_entry(
                 base_blob: Sha256::of(old_oid.as_bytes()),
             },
             None,
+            None,
         ));
     }
     if !matches!(*status, "A" | "M") {
         return Err(format!("unsupported git diff status {status:?} at {path}"));
     }
-    let need_source =
-        !is_documentation_path(&path) && !spawn_core::coord::is_pure_binary_asset(&path);
-    let (result_blob, source) = if need_source {
+    let need_source = !spawn_core::coord::is_pure_binary_asset(&path);
+    let doc_path = is_documentation_path(&path);
+    let (result_blob, source, doc_source) = if need_source {
         let bytes = read_git_blob_capped(
             mirror,
             new_oid,
@@ -7978,15 +8151,28 @@ fn parse_git_diff_entry(
         )?;
         let content = String::from_utf8(bytes)
             .map_err(|_| format!("production file {path} is not valid UTF-8"))?;
-        (
-            Sha256::of(content.as_bytes()),
-            Some(ProductionSource {
-                path: path.clone(),
-                content,
-            }),
-        )
+        let blob = Sha256::of(content.as_bytes());
+        if doc_path {
+            (
+                blob,
+                None,
+                Some(ProductionSource {
+                    path: path.clone(),
+                    content,
+                }),
+            )
+        } else {
+            (
+                blob,
+                Some(ProductionSource {
+                    path: path.clone(),
+                    content,
+                }),
+                None,
+            )
+        }
     } else {
-        (Sha256::of(new_oid.as_bytes()), None)
+        (Sha256::of(new_oid.as_bytes()), None, None)
     };
     let change = if *status == "A" {
         MerkleFileChange::Added { path, result_blob }
@@ -8009,13 +8195,14 @@ fn parse_git_diff_entry(
             result_blob,
         }
     };
-    Ok((change, source))
+    Ok((change, source, doc_source))
 }
 
 type EnvPairs = Vec<(String, String)>;
 type GateEnvs = (EnvPairs, EnvPairs, Option<String>);
 type HygieneData = (
     Vec<spawn_core::coord::MerkleFileChange>,
+    Vec<spawn_core::coord::ProductionSource>,
     Vec<spawn_core::coord::ProductionSource>,
     Vec<String>,
     Option<Vec<u8>>,
@@ -8035,7 +8222,7 @@ fn git_fallback_merkle_and_impact(req: &PreGateHygieneRequest<'_>) -> Result<Hyg
         ],
         "git diff --raw failed",
     )?;
-    let (mut changes, mut prod_sources) = (Vec::new(), Vec::new());
+    let (mut changes, mut prod_sources, mut doc_sources) = (Vec::new(), Vec::new(), Vec::new());
     let mut fields = stdout.split(|&b| b == 0);
     while let Some(header_raw) = fields.next() {
         if header_raw.is_empty() {
@@ -8047,10 +8234,13 @@ fn git_fallback_merkle_and_impact(req: &PreGateHygieneRequest<'_>) -> Result<Hyg
             .map_err(|_| "git diff path is not valid UTF-8")?;
         let path = spawn_core::coord::RepoPath::new(path_str)
             .ctx(format_args!("invalid repo path {path_str:?}"))?;
-        let (change, source) = parse_git_diff_entry(req.mirror, header, path)?;
+        let (change, source, doc_source) = parse_git_diff_entry(req.mirror, header, path)?;
         changes.push(change);
         if let Some(src) = source {
             prod_sources.push(src);
+        }
+        if let Some(src) = doc_source {
+            doc_sources.push(src);
         }
     }
     let impacted = compute_impact(&changes, |rel| {
@@ -8064,7 +8254,38 @@ fn git_fallback_merkle_and_impact(req: &PreGateHygieneRequest<'_>) -> Result<Hyg
         Ok(Some(text)) => Some(text.into_bytes()),
         Ok(None) | Err(_) => None,
     };
-    Ok((changes, prod_sources, impacted, registry_json))
+    Ok((changes, prod_sources, doc_sources, impacted, registry_json))
+}
+
+fn read_d6_doc_sources(
+    cas: &spawn_host::CasMerkleStore,
+    cand_tree: &str,
+    text_changes: &[spawn_core::coord::MerkleFileChange],
+) -> Vec<spawn_core::coord::ProductionSource> {
+    text_changes
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                spawn_core::coord::MerkleFileChange::Added { .. }
+                    | spawn_core::coord::MerkleFileChange::Modified { .. }
+            ) && spawn_core::coord::is_documentation_path(c.path())
+        })
+        .filter_map(|c| {
+            crate::coord_store::keys::read_d6_tree_text_file(
+                cas,
+                cand_tree,
+                c.path(),
+                crate::coord_store::keys::MAX_SOURCE_BLOB_BYTES,
+            )
+            .ok()
+            .flatten()
+            .map(|content| spawn_core::coord::ProductionSource {
+                path: c.path().clone(),
+                content,
+            })
+        })
+        .collect()
 }
 
 fn try_pre_gate_contract_hygiene(
@@ -8110,17 +8331,18 @@ fn try_pre_gate_contract_hygiene(
                 Ok(Some(text)) => Some(text.into_bytes()),
                 Ok(None) | Err(_) => None,
             };
+            let doc_sources = read_d6_doc_sources(cas, &cand_tree, &text_changes);
             crate::coord_store::keys::read_d6_production_sources(
                 cas,
                 req.task_id,
                 &cand_tree,
                 &text_changes,
             )
-            .map(|prod_sources| (changes, prod_sources, impacted, registry_json))
+            .map(|prod_sources| (changes, prod_sources, doc_sources, impacted, registry_json))
         }
         _ => git_fallback_merkle_and_impact(req),
     };
-    let (merkle_changes, prod_sources, impacted, registry_json) = match data {
+    let (merkle_changes, prod_sources, doc_sources, impacted, registry_json) = match data {
         Ok(v) => v,
         Err(msg) => return Ok(reject(msg)),
     };
@@ -8129,9 +8351,16 @@ fn try_pre_gate_contract_hygiene(
         .map(|c| c.path().as_str().to_owned())
         .collect();
     let Some(held) = req.store.task_contract_held(req.task_id).se()? else {
-        return Ok(PreGateHygieneOutcome::Pass {
-            impacted,
-            changed_paths,
+        let mut privacy = Vec::new();
+        collect_privacy_violations(&prod_sources, &mut privacy);
+        collect_privacy_violations(&doc_sources, &mut privacy);
+        return Ok(if privacy.is_empty() {
+            PreGateHygieneOutcome::Pass {
+                impacted,
+                changed_paths,
+            }
+        } else {
+            PreGateHygieneOutcome::Rejected(format_hygiene_violations(&privacy))
         });
     };
     let protected_lists = match crate::coord_store::protected::load_lists_for_contract(
@@ -8141,13 +8370,14 @@ fn try_pre_gate_contract_hygiene(
         Ok(lists) => lists,
         Err(msg) => return Ok(reject(msg)),
     };
-    let violations = evaluate_pre_gate_contract_hygiene(
+    let mut violations = evaluate_pre_gate_contract_hygiene(
         &held.contract,
         &merkle_changes,
         &protected_lists,
         &prod_sources,
         registry_json.as_deref(),
     );
+    collect_privacy_violations(&doc_sources, &mut violations);
     Ok(if violations.is_empty() {
         PreGateHygieneOutcome::Pass {
             impacted,

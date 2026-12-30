@@ -515,13 +515,19 @@ fn assert_redact_clean_and_clean_json() {
 #[rustfmt::skip]
 fn assert_redact_rule_families() {
     use spawn_core::redact::{REDACTED, elided_sk_key_len, redact};
-    let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+    let block = concat!(
+        "-----BEGIN ",
+        "RSA PRIVATE ",
+        "KEY-----\nMIIEowIBAAKCAQEA\n-----END ",
+        "RSA PRIVATE ",
+        "KEY-----"
+    );
     assert_eq!(redact(block), REDACTED);
-    let prefixed = "ghp_abcdefghijklmnopqrstuvwxyz012345";
+    let prefixed = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345");
     assert_eq!(redact(&format!("token {prefixed} end")), "token [redacted] end");
-    assert_eq!(elided_sk_key_len(b"sk-proj-...abcd1234"), Some(19));
-    assert_eq!(redact("sk-proj-...abcd1234"), REDACTED);
-    assert_eq!(redact("key AKIAIOSFODNN7EXAMPLE done"), "key [redacted] done");
+    assert_eq!(elided_sk_key_len(concat!("sk-", "proj-...abcd1234").as_bytes()), Some(19));
+    assert_eq!(redact(concat!("sk-", "proj-...abcd1234")), REDACTED);
+    assert_eq!(redact(concat!("key AKIA", "IOSFODNN7EXAMPLE done")), "key [redacted] done");
     assert_eq!(redact("Authorization: Bearer abcdefgh12345678"), "Authorization: Bearer [redacted]");
     assert_eq!(redact("X-Api-Key: abc123def"), "X-Api-Key: [redacted]");
     assert_eq!(redact("https://alice:s3cr3t@example.com/repo"), "https://alice:[redacted]@example.com/repo");
@@ -534,8 +540,14 @@ fn assert_redact_rule_families() {
 #[rustfmt::skip]
 fn assert_redact_policy_and_traces() {
     use spawn_core::redact::{REDACTED, redact, redact_record, redact_record_traced, redact_traced};
-    let prefixed = "ghp_abcdefghijklmnopqrstuvwxyz012345";
-    let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+    let prefixed = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345");
+    let block = concat!(
+        "-----BEGIN ",
+        "RSA PRIVATE ",
+        "KEY-----\nMIIEowIBAAKCAQEA\n-----END ",
+        "RSA PRIVATE ",
+        "KEY-----"
+    );
     let pure_alpha = "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGh";
     assert_eq!(pure_alpha.len(), 60);
     let with_digits = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKlMnOpQrStUvWxYz";
@@ -576,11 +588,11 @@ fn assert_redact_policy_and_traces() {
 fn assert_redact_secret_json_and_tool_events() {
     use spawn_core::event::EventKind;
     use spawn_core::redact::{redact_event, redact_strings};
-    let mut secret_json = json!({
-        "sk-ant-0123456789abcdef": 1,
-        "sk-ant-fedcba9876543210": 2,
-        "flags": ["--password=hunter2"],
-    });
+    let mut secret_map = serde_json::Map::new();
+    secret_map.insert(concat!("sk-", "ant-0123456789abcdef").to_string(), json!(1));
+    secret_map.insert(concat!("sk-", "ant-fedcba9876543210").to_string(), json!(2));
+    secret_map.insert("flags".to_string(), json!(["--password=hunter2"]));
+    let mut secret_json = serde_json::Value::Object(secret_map);
     redact_strings(&mut secret_json);
     assert_eq!(secret_json["[redacted]"], json!(1));
     assert_eq!(secret_json["[redacted]#1"], json!(2));
@@ -599,7 +611,7 @@ fn assert_redact_secret_json_and_tool_events() {
 fn assert_redact_model_usage_keys() {
     use spawn_core::event::EventKind;
     use spawn_core::redact::redact_event;
-    let prefixed = "ghp_abcdefghijklmnopqrstuvwxyz012345";
+    let prefixed = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345");
     let mut usage = EventKind::ModelUsage { message_id: prefixed.to_string(), model: "claude-sonnet-4".into(), at_ms: 0, input_tokens: 0, output_tokens: 0, cache_write_tokens: 0, cache_read_tokens: 0 };
     redact_event(&mut usage);
     match &usage {
@@ -632,7 +644,7 @@ fn redact_engine_refusal_contract() {
         r"let line_start = bytes[..at] .iter() .rposition(|&b| b == b'\n')",
         r"let clean = |text: &mut String| *text = redact(text);",
     ]);
-    assert_eq!(redact("ghp_abcdefghijklmnopqrstuvwxyz012345"), REDACTED);
+    assert_eq!(redact(concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345")), REDACTED);
     assert_eq!(redact("Authorization: Bearer abcdefgh12345678"), "Authorization: Bearer [redacted]");
     assert_eq!(redact("X-Api-Key: abc123def"), "X-Api-Key: [redacted]");
     assert_eq!(redact("https://alice:s3cr3t@example.com/repo"), "https://alice:[redacted]@example.com/repo");
@@ -1007,7 +1019,7 @@ fn phase18_intent_spec_net_contract_oracle() {
     redact_engine_cow_policies_and_traces_behavior();
     feature_priority_engine_behavior_oracle();
     postgres_lock_order_behavior_oracle();
-    assert_eq!(spawn_core::redact::redact("ghp_abcdefghijklmnopqrstuvwxyz012345"), spawn_core::redact::REDACTED);
+    assert_eq!(spawn_core::redact::redact(concat!("ghp_", "abcdefghijklmnopqrstuvwxyz012345")), spawn_core::redact::REDACTED);
     assert_eq!(spawn_core::feature_priority::PriorityBand::P2.aged(2 * spawn_core::feature_priority::AGING_STEP_MS), spawn_core::feature_priority::PriorityBand::P0);
     assert!(read_normalized(&root, "crates/spawn-postgres/src/coord_assign.rs").contains("LOCK_CONTRACT_SOURCES"));
 }
