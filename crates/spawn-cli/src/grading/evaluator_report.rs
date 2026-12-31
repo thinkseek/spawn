@@ -103,6 +103,7 @@ impl<'a> LiveEvalContext<'a> {
 #[cfg(test)]
 pub(crate) use super::observability_tests::api_evaluation;
 
+#[cfg(test)]
 pub(crate) fn api_evaluation_live(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
@@ -257,8 +258,7 @@ pub(crate) fn build_missions_summary(
     }
     for sample in &telemetry.funnel {
         if let Some(&mission_id) = task_to_mission.get(&sample.task_id)
-            && let Some(ms) =
-                super::telemetry::ms_between(sample.gate_start_at_ms, sample.reported_at_ms)
+            && let Some(ms) = sample.gate_wait_ms()
         {
             by_mission
                 .entry(mission_id)

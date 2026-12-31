@@ -2662,6 +2662,7 @@
         "crates/spawn-postgres/src/model_prices.rs",
         "crates/spawn-postgres/tests/first-shapes.sql",
         "crates/spawn-postgres/tests/grading.rs",
+        "crates/spawn-postgres/tests/grading/eval_funnel.rs",
         "evals/onboarding/README.md",
         "evals/holdout-baseline.json",
         "evals/holdout/train.jsonl",
@@ -2743,7 +2744,8 @@
         "agents": [],
         "commits": [],
         "tests": [
-          "crates/spawn-postgres/tests/grading.rs"
+          "crates/spawn-postgres/tests/grading.rs",
+          "crates/spawn-postgres/tests/grading/eval_funnel.rs"
         ],
         "deploys": [],
         "artifacts": [

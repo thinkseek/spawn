@@ -265,6 +265,7 @@ fn funnel_samples_from_episodes(
                 leased_at_ms: ep.first_delivered_at_ms,
                 reported_at_ms: reported,
                 gate_start_at_ms: None,
+                gate_enqueued_at_ms: None,
                 gate_verdict_at_ms: accepted.or(gated),
                 landed_at_ms: landed,
             }
@@ -304,7 +305,7 @@ pub(crate) fn build_funnel(
         if let Some(ms) = ms_between(s.reported_at_ms, s.leased_at_ms) {
             exec.push(ms);
         }
-        if let Some(ms) = ms_between(s.gate_start_at_ms, s.reported_at_ms) {
+        if let Some(ms) = s.gate_wait_ms() {
             gate_wait.push(ms);
         }
         if let Some(ms) = ms_between(s.gate_verdict_at_ms, s.gate_start_at_ms) {

@@ -79,6 +79,7 @@ fn funnel_percentiles_from_pg_samples_and_empty_graceful() {
             leased_at_ms: Some(sec(1 + i)),
             reported_at_ms: Some(sec(11 + i + 60)),
             gate_start_at_ms: Some(sec(11 + i + 60 + 10 + i)),
+            gate_enqueued_at_ms: None,
             gate_verdict_at_ms: Some(sec(11 + i + 60 + 10 + i + 30 + i)),
             landed_at_ms: Some(sec(11 + i + 60 + 10 + i + 30 + i + 10 + i)),
         });
@@ -595,9 +596,43 @@ fn gate_wait_sample(task_id: i64, base: i64, wait_ms: i64) -> EvalFunnelSample {
         leased_at_ms: Some(base + 1_000),
         reported_at_ms: Some(base + 10_000),
         gate_start_at_ms: Some(base + 10_000 + wait_ms),
+        gate_enqueued_at_ms: None,
         gate_verdict_at_ms: Some(base + 10_000 + wait_ms + 5_000),
         landed_at_ms: Some(base + 10_000 + wait_ms + 10_000),
     }
+}
+
+#[test]
+fn funnel_and_missions_gate_wait_prefer_gate_enqueued_over_round1_reported() {
+    let (now, since, base) = (40 * DAY_MS, 30 * DAY_MS, 39 * DAY_MS);
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let eps = vec![
+        mission_ep(1, 1, base, 0, "landed", "landed"),
+        mission_ep(2, 2, base, 0, "landed", "landed"),
+    ];
+    let mut t = telemetry(since);
+    t.funnel = vec![
+        // Round-1 reported 2h before final gate lease, but matched gate job waited only 8s.
+        EvalFunnelSample {
+            task_id: 1,
+            created_at_ms: base,
+            leased_at_ms: Some(base + 1_000),
+            reported_at_ms: Some(base + 10_000),
+            gate_start_at_ms: Some(base + 7_218_000),
+            gate_enqueued_at_ms: Some(base + 7_210_000),
+            gate_verdict_at_ms: Some(base + 7_248_000),
+            landed_at_ms: Some(base + 7_250_000),
+        },
+        // Missing gate_enqueued_at_ms falls back to reported_at_ms (14s).
+        gate_wait_sample(2, base, 14_000),
+    ];
+    let funnel = build_funnel(&catalog, &eps, now, &t);
+    assert_eq!(funnel["gate_wait_s"]["p50_secs"], json!(8.0));
+    assert_eq!(funnel["gate_wait_s"]["p95_secs"], json!(14.0));
+
+    let rows = crate::grading::evaluator_report::build_missions_summary(&catalog, &eps, now, &t);
+    assert_eq!(rows[0]["gate_wait_p50"], json!(8.0));
+    assert_eq!(rows[1]["gate_wait_p50"], json!(14.0));
 }
 
 #[test]

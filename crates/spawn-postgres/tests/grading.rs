@@ -1250,6 +1250,9 @@ fn grading_frictions_capture_note_infra_and_omitted_quality_remote_refusal() {
     assert!(frictions.iter().all(|f| f.recorded_at_ms > 0));
 }
 
+#[path = "grading/eval_funnel.rs"]
+mod eval_funnel;
+
 #[test]
 fn urgency_changed_validation_preserves_window_and_cooling_and_refolds() {
     let (store, schema) = store("grading_urgency_changed");

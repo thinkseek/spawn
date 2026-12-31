@@ -1602,6 +1602,7 @@ fn performance_calibration_distinguishes_gate_wait_from_gate_exec() {
             leased_at_ms: Some(now - DAY_MS + 20_000),
             reported_at_ms: Some(now - DAY_MS + 345_000),
             gate_start_at_ms: Some(now - DAY_MS + 345_000 + wait_s * 1_000),
+            gate_enqueued_at_ms: None,
             gate_verdict_at_ms: Some(now - DAY_MS + 345_000 + (wait_s + exec_s) * 1_000),
             landed_at_ms: Some(now - DAY_MS + 586_000),
         }],
@@ -1717,5 +1718,135 @@ fn three_pillar_cairn_kernel_bounds_tie_breaks_and_enum_roundtrips() {
     assert_eq!(
         tps::spawn_three_pillar_score_select_rsi_mode(100, 79, 100, false),
         tps::SpawnThreePillarScoreRsiMode::FloorRaising
+    );
+}
+
+#[test]
+fn pillars_gate_wait_p90_uses_matched_gate_enqueued_and_keeps_fallback() {
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let catalog = vec![preset("p-l2", "claude", "model-l2", SkillGrade::L2, since)];
+    let eps = vec![staged_ep(1, "p-l2", "l2", now - DAY_MS, 20, 200, 60)];
+    let friction = SystemFrictionView::default();
+    let mk_ctx = |telem| super::pillars::PillarContext {
+        friction: &friction,
+        board: &[],
+        drift: &[],
+        telemetry: telem,
+        now_ms: now,
+    };
+
+    let matched = super::telemetry::EvaluationTelemetry {
+        funnel: vec![spawn_postgres::EvalFunnelSample {
+            task_id: 1,
+            created_at_ms: now - DAY_MS,
+            leased_at_ms: Some(now - DAY_MS + 20_000),
+            reported_at_ms: Some(now - DAY_MS + 60_000),
+            gate_enqueued_at_ms: Some(now - DAY_MS + 7_255_000),
+            gate_start_at_ms: Some(now - DAY_MS + 7_260_000),
+            gate_verdict_at_ms: Some(now - DAY_MS + 7_290_000),
+            landed_at_ms: Some(now - DAY_MS + 7_295_000),
+        }],
+        ..Default::default()
+    };
+    let (val, _) = super::pillars::build_pillars(&catalog, &[], &eps, &mk_ctx(&matched));
+    assert_eq!(
+        val["performance"]["calibration"]["gate_wait_p90_secs"],
+        json!(5)
+    );
+
+    let fallback = super::telemetry::EvaluationTelemetry {
+        funnel: vec![spawn_postgres::EvalFunnelSample {
+            gate_enqueued_at_ms: None,
+            ..matched.funnel[0].clone()
+        }],
+        ..Default::default()
+    };
+    let (fb_val, _) = super::pillars::build_pillars(&catalog, &[], &eps, &mk_ctx(&fallback));
+    assert_eq!(
+        fb_val["performance"]["calibration"]["gate_wait_p90_secs"],
+        json!(7200)
+    );
+}
+
+#[test]
+fn pillars_floor_breach_emits_high_diagnostic_for_any_pillar_below_40() {
+    let (now, since) = (40 * DAY_MS, 30 * DAY_MS);
+    let catalog = vec![
+        preset("p-l2", "claude", "model-l2", SkillGrade::L2, since),
+        preset("p-l3", "agy", "model-l3", SkillGrade::L3, since),
+    ];
+    let friction = SystemFrictionView::default();
+    let healthy_node = active_node("n1", Some(now - 5_000));
+    let telem = super::telemetry::EvaluationTelemetry::default();
+    let build = |nodes: &[spawn_postgres::NodeV1], eps: &[TaskEpisode]| {
+        let ctx = super::pillars::PillarContext {
+            friction: &friction,
+            board: &[],
+            drift: &[],
+            telemetry: &telem,
+            now_ms: now,
+        };
+        super::pillars::build_pillars(&catalog, nodes, eps, &ctx)
+    };
+    let find_diag =
+        |diags: &[serde_json::Value], id: &str| diags.iter().find(|d| d["id"] == id).cloned();
+
+    // Performance < 40 (and extreme ~2/100) with dominant_share_pct < 50% still emits high breach.
+    for span in [200, 3_300] {
+        let eps = vec![staged_ep(1, "p-l2", "l2", now - DAY_MS, span, span, span)];
+        let (val, diags) = build(std::slice::from_ref(&healthy_node), &eps);
+        let perf = &val["performance"];
+        assert!(perf["dominant_share_pct"].as_u64().unwrap() < 50, "{perf}");
+        assert!(perf["score"].as_u64().unwrap() < 40, "{perf}");
+        if span == 3_300 {
+            assert!(perf["score"].as_u64().unwrap() <= 5, "{perf}");
+        }
+        assert_eq!(val["rsi_mode"], json!("floor_raising"));
+        let d = find_diag(&diags, "pillar:performance:floor-breach").expect("perf floor breach");
+        assert_eq!(
+            (&d["severity"], &d["target"]),
+            (&json!("high"), &json!("performance"))
+        );
+    }
+
+    // Performance >= 40 emits no floor breach.
+    let ok_eps = vec![staged_ep(1, "p-l2", "l2", now - DAY_MS, 100, 100, 100)];
+    let (ok_val, ok_diags) = build(std::slice::from_ref(&healthy_node), &ok_eps);
+    assert!(ok_val["performance"]["score"].as_u64().unwrap() >= 40);
+    assert!(find_diag(&ok_diags, "pillar:performance:floor-breach").is_none());
+
+    // Stability < 40 emits high pillar:stability:floor-breach.
+    let bad_nodes: Vec<_> = (0..7)
+        .map(|i| {
+            let mut n = active_node(&format!("n{i}"), Some(now - 5_000));
+            n.degraded = true;
+            n
+        })
+        .collect();
+    let (stab_val, stab_diags) = build(&bad_nodes, &ok_eps);
+    assert!(stab_val["stability"]["score"].as_u64().unwrap() < 40);
+    let sd = find_diag(&stab_diags, "pillar:stability:floor-breach").expect("stab floor breach");
+    assert_eq!(
+        (&sd["severity"], &sd["target"]),
+        (&json!("high"), &json!("stability"))
+    );
+
+    // Resource < 40 emits high pillar:resource:floor-breach.
+    let res_eps = vec![closed_ep(2, "p-l3", "l1", "over_budget", now - DAY_MS, 0)];
+    let (res_val, res_diags) = build(std::slice::from_ref(&healthy_node), &res_eps);
+    assert!(res_val["resource"]["score"].as_u64().unwrap() < 40);
+    let rd = find_diag(&res_diags, "pillar:resource:floor-breach").expect("res floor breach");
+    assert_eq!(
+        (&rd["severity"], &rd["target"]),
+        (&json!("high"), &json!("resource"))
+    );
+
+    // Empty cold-start (no episodes, no nodes) emits no spurious floor-breach diagnostics.
+    let (_, empty_diags) = build(&[], &[]);
+    assert!(
+        !empty_diags.iter().any(|d| d["id"]
+            .as_str()
+            .is_some_and(|id| id.ends_with(":floor-breach"))),
+        "unexpected cold-start breach: {empty_diags:?}"
     );
 }

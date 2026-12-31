@@ -15,10 +15,12 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeCtx, WakeDecision,
-    build_graft_peer_alert, classify_gate_degradation, decide_wake,
-    enrich_graft_peer_alert_with_log, evaluate_graft_alert_transition, evaluate_graft_responses,
-    evaluate_pending_wake, format_friction_rsi_wake, format_grading_rsi_wake, is_patrol_wake_alert,
+    GRADING_RSI_COOLDOWN_SECS, GRADING_RSI_UNRESOLVED_COOLDOWN_SECS, GraftAlertAction, GraftHealth,
+    PendingWakeOutcome, ResidentState, WakeCtx, WakeDecision, build_graft_peer_alert,
+    classify_gate_degradation, decide_wake, enrich_graft_peer_alert_with_log,
+    evaluate_graft_alert_transition, evaluate_graft_responses, evaluate_pending_wake,
+    format_friction_rsi_wake, format_grading_rsi_wake, grading_rsi_cooldown_secs,
+    has_open_rsi_repair_task, is_patrol_wake_alert, is_rsi_repair_brief,
     parse_peer_reconcile_errors, plan_grading_rsi_wakes, read_graft_log_tail, read_host_load,
     resolve_graft_log_path, step_wake_with, sync_graft_alerts, sync_graft_alerts_with_log,
     unhealthy_peer_names,
@@ -498,6 +500,139 @@ fn patrol_grading_rsi_plans_filters_cools_down_and_formats_boundary() {
     assert!(pmsg.contains(
         "pillars: mode=floor_raising weakest=resource perf=70/100 stab=85/100 res=50/100"
     ));
+}
+
+#[test]
+fn patrol_grading_rsi_repair_brief_and_open_task_detection() {
+    use serde_json::json;
+    use spawn_core::control::TaskEpisode;
+
+    let ep = |id: i64, mission_id: i64, state: &str, outcome: &str, brief: &str| -> TaskEpisode {
+        serde_json::from_value(json!({
+            "task_id": id, "mission_id": mission_id, "kind": "ephemeral", "agent_id": "a1",
+            "session_id": format!("s{id}"), "brief": brief, "model": "default",
+            "difficulty": "l2", "preset_id": "p1", "first_preset_id": "p1",
+            "pinned": false, "state": state, "outcome": outcome,
+            "rework": 0, "quality_rejections": 0, "reroutes": 0,
+            "restarts": 0, "steals": 0, "deliveries": 0, "reports": 0,
+            "review_sync_points": [], "gate_verdicts": [],
+            "assigned_seq": id, "assigned_at_ms": 1_000, "updated_at_ms": 2_000, "stages": []
+        }))
+        .expect("valid episode")
+    };
+
+    for ok in [
+        "RSI repair: fix gate_wait_p90",
+        "# RSI repair: stability floor",
+        "\n  rsi repair: lower latency",
+    ] {
+        assert!(is_rsi_repair_brief(ok), "{ok:?}");
+    }
+    for bad in [
+        "normal task",
+        "context line\nRSI repair: buried",
+        "RSI repair missing colon",
+        "中文修复任务",
+    ] {
+        assert!(!is_rsi_repair_brief(bad), "{bad:?}");
+    }
+
+    assert!(!has_open_rsi_repair_task(
+        &[
+            ep(1, 1, "landed", "landed", "RSI repair: done"),
+            ep(2, 1, "cancelled", "cancelled", "RSI repair: cancelled"),
+            ep(3, 1, "accepted", "accepted", "RSI repair: accepted"),
+            ep(4, 1, "delivered", "in_flight", "Regular feature task"),
+            ep(5, 2, "assigned", "in_flight", "RSI repair: wrong mission"),
+        ],
+        1
+    ));
+    assert!(has_open_rsi_repair_task(
+        &[ep(6, 1, "assigned", "in_flight", "RSI repair: active")],
+        1
+    ));
+}
+
+#[test]
+fn patrol_grading_rsi_includes_floor_breach_and_shortens_cooldown_without_open_repair() {
+    use serde_json::json;
+
+    assert_eq!(GRADING_RSI_COOLDOWN_SECS, 24 * 3_600);
+    assert_eq!(GRADING_RSI_UNRESOLVED_COOLDOWN_SECS, 4 * 3_600);
+
+    let eval_high_with_breach = json!({
+        "system_score": {"overall_score": 85, "grade": "healthy"},
+        "rsi_diagnostics": [
+            {"id": "model-health:bad", "severity": "high"},
+            {"id": "pillar:performance:floor-breach", "severity": "high"},
+            {"id": "pillar:stability:floor-breach", "severity": "high"},
+            {"id": "pillar:resource:floor-breach", "severity": "high"},
+        ]
+    });
+    let woken = BTreeMap::new();
+    let breach_ids: Vec<_> = plan_grading_rsi_wakes(
+        &eval_high_with_breach,
+        &woken,
+        10_000,
+        GRADING_RSI_COOLDOWN_SECS,
+    )
+    .into_iter()
+    .filter_map(|w| w["id"].as_str().map(str::to_string))
+    .collect();
+    assert_eq!(
+        breach_ids,
+        vec![
+            "pillar:performance:floor-breach",
+            "pillar:stability:floor-breach",
+            "pillar:resource:floor-breach",
+        ]
+    );
+    assert_eq!(
+        grading_rsi_cooldown_secs(&eval_high_with_breach, false),
+        GRADING_RSI_UNRESOLVED_COOLDOWN_SECS
+    );
+    assert_eq!(
+        grading_rsi_cooldown_secs(&eval_high_with_breach, true),
+        GRADING_RSI_COOLDOWN_SECS
+    );
+
+    let eval_healthy = json!({
+        "system_score": {"overall_score": 85, "grade": "healthy"},
+        "rsi_diagnostics": [{"id": "model-health:bad", "severity": "high"}]
+    });
+    assert_eq!(
+        grading_rsi_cooldown_secs(&eval_healthy, false),
+        GRADING_RSI_COOLDOWN_SECS
+    );
+
+    let eval_deg = json!({
+        "system_score": {"overall_score": 60, "grade": "degraded"},
+        "rsi_diagnostics": [{"id": "pillar:performance:floor-breach", "severity": "high"}]
+    });
+    let cd_open = grading_rsi_cooldown_secs(&eval_deg, true);
+    let cd_zero = grading_rsi_cooldown_secs(&eval_deg, false);
+    assert_eq!((cd_zero, cd_open), (4 * 3_600, 24 * 3_600));
+
+    let t0 = 100_000;
+    let last = BTreeMap::from([("pillar:performance:floor-breach".to_string(), t0)]);
+    assert!(
+        plan_grading_rsi_wakes(&eval_deg, &last, t0 + 4 * 3_600 - 1, cd_zero).is_empty(),
+        "still cooling down just before 4h"
+    );
+    assert_eq!(
+        plan_grading_rsi_wakes(&eval_deg, &last, t0 + 4 * 3_600, cd_zero).len(),
+        1,
+        "re-wakes at 4h with zero open Mission #1 RSI repair tasks"
+    );
+    assert!(
+        plan_grading_rsi_wakes(&eval_deg, &last, t0 + 4 * 3_600, cd_open).is_empty(),
+        "stays debounced at 4h when an open Mission #1 RSI repair task exists"
+    );
+    assert_eq!(
+        plan_grading_rsi_wakes(&eval_deg, &last, t0 + 24 * 3_600, cd_open).len(),
+        1,
+        "re-wakes at 24h even with an open repair task"
+    );
 }
 
 #[test]

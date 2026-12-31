@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use spawn_core::command::{CommandAction, Submission};
+use spawn_core::control::{EpisodeOutcome, TaskEpisode};
 use spawn_core::grading::friction_analyst::{FrictionAnalystConfig, plan_patrol_friction_wakes};
 use spawn_core::grading::{FrictionBucket, FrictionBucketTotal, FrictionSummary};
 use spawn_core::id::{AgentId, IdempotencyKey, Principal, SessionId};
@@ -1301,7 +1302,50 @@ fn step_friction_rsi(st: &PostgresStore, state: &mut Map<String, Value>, now: i6
     }
 }
 
-const GRADING_RSI_COOLDOWN_SECS: i64 = 24 * 3_600;
+pub(super) const GRADING_RSI_COOLDOWN_SECS: i64 = 24 * 3_600;
+pub(super) const GRADING_RSI_UNRESOLVED_COOLDOWN_SECS: i64 = 4 * 3_600;
+const RSI_REPAIR_MISSION_ID: i64 = 1;
+
+fn is_pillar_floor_breach(id: &str) -> bool {
+    id.strip_prefix("pillar:")
+        .and_then(|rest| rest.strip_suffix(":floor-breach"))
+        .is_some_and(|name| !name.is_empty() && !name.contains(':'))
+}
+
+pub(super) fn is_rsi_repair_brief(brief: &str) -> bool {
+    brief
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches('#').trim_start())
+        .and_then(|line| line.get(..11))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rsi repair:"))
+}
+
+pub(super) fn has_open_rsi_repair_task(episodes: &[TaskEpisode], mission_id: i64) -> bool {
+    episodes.iter().any(|ep| {
+        ep.mission_id == mission_id
+            && ep.outcome == EpisodeOutcome::InFlight
+            && is_rsi_repair_brief(&ep.brief)
+    })
+}
+
+pub(super) fn grading_rsi_cooldown_secs(eval: &Value, has_open_rsi_repair: bool) -> i64 {
+    let overall_degraded = eval["system_score"]["overall_score"]
+        .as_u64()
+        .unwrap_or(100)
+        < 80;
+    let has_floor_breach = eval["rsi_diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|d| d["id"].as_str().is_some_and(is_pillar_floor_breach));
+    if !has_open_rsi_repair && (overall_degraded || has_floor_breach) {
+        GRADING_RSI_UNRESOLVED_COOLDOWN_SECS
+    } else {
+        GRADING_RSI_COOLDOWN_SECS
+    }
+}
 
 pub(super) fn plan_grading_rsi_wakes(
     eval: &Value,
@@ -1309,22 +1353,24 @@ pub(super) fn plan_grading_rsi_wakes(
     now: i64,
     cooldown_secs: i64,
 ) -> Vec<Value> {
-    if eval["system_score"]["overall_score"]
+    let overall_degraded = eval["system_score"]["overall_score"]
         .as_u64()
         .unwrap_or(100)
-        >= 80
-    {
-        return Vec::new();
-    }
+        < 80;
     eval["rsi_diagnostics"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|d| {
             let id = d["id"].as_str().unwrap_or("");
-            !id.is_empty()
-                && !id.starts_with("friction:")
-                && (d["severity"].as_str() == Some("high") || id == "cold-start:evidence-coverage")
+            if id.is_empty() || id.starts_with("friction:") {
+                return false;
+            }
+            let actionable = is_pillar_floor_breach(id)
+                || (overall_degraded
+                    && (d["severity"].as_str() == Some("high")
+                        || id == "cold-start:evidence-coverage"));
+            actionable
                 && last_woken_secs
                     .get(id)
                     .is_none_or(|&at| now.saturating_sub(at) >= cooldown_secs)
@@ -1412,12 +1458,15 @@ fn step_grading_rsi(
         now_ms,
         crate::grading::reprobe_interval_ms(),
     );
-    let eval = crate::grading::evaluator_report::api_evaluation_live(
+    let telemetry =
+        crate::grading::telemetry::load_evaluation_telemetry(st, &lv.catalog, now_ms, None);
+    let eval = crate::grading::evaluator_report::api_evaluation_live_with_telemetry(
         &lv.catalog,
         &lv.nodes,
         &lv.episodes,
         &lv.prices,
         &ctx,
+        &telemetry,
     );
     let overall = eval["system_score"]["overall_score"].as_u64().unwrap_or(0);
     let mut woken: BTreeMap<String, i64> = state
@@ -1425,7 +1474,9 @@ fn step_grading_rsi(
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    let wakes = plan_grading_rsi_wakes(&eval, &woken, now, GRADING_RSI_COOLDOWN_SECS);
+    let has_open_repair = has_open_rsi_repair_task(&lv.episodes, RSI_REPAIR_MISSION_ID);
+    let cooldown_secs = grading_rsi_cooldown_secs(&eval, has_open_repair);
+    let wakes = plan_grading_rsi_wakes(&eval, &woken, now, cooldown_secs);
     if snap_only {
         return format!("score={overall}/100 pending={}", wakes.len());
     }

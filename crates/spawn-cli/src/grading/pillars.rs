@@ -47,6 +47,8 @@ fn cairn_urgency(urgency: TaskUrgency) -> SpawnThreePillarScoreUrgency {
     }
 }
 
+const PILLAR_FLOOR_BREACH_SCORE: u64 = 40;
+
 /// Inputs for [`build_pillars`] beyond catalog/nodes/episodes.
 pub(crate) struct PillarContext<'a> {
     pub(crate) friction: &'a SystemFrictionView,
@@ -147,8 +149,8 @@ fn gate_phase_p90_secs(telemetry: &EvaluationTelemetry) -> (Option<u64>, Option<
     let mut wait_ms = Vec::new();
     let mut exec_ms = Vec::new();
     for s in &telemetry.funnel {
-        if let (Some(gs), Some(rep)) = (s.gate_start_at_ms, s.reported_at_ms) {
-            wait_ms.push(u64::try_from(gs.saturating_sub(rep).max(0)).unwrap_or(0));
+        if let Some(w) = s.gate_wait_ms() {
+            wait_ms.push(w);
         }
         if let (Some(gv), Some(gs)) = (s.gate_verdict_at_ms, s.gate_start_at_ms) {
             exec_ms.push(u64::try_from(gv.saturating_sub(gs).max(0)).unwrap_or(0));
@@ -207,8 +209,13 @@ pub(crate) fn build_pillars(
     let (perf, dom, ps) = build_performance(&obs, gate_wait_p90, gate_exec_p90);
     let (stab, st_m, ss) =
         build_stability(&obs, &act, ctx.friction, ctx.board, ctx.drift, ctx.now_ms);
-    let (res, res_m, rs) = build_resource(catalog, &act, &closed, ctx.now_ms);
-    let diags = pillar_diags(dom, st_m, res_m);
+    let (res, res_m, res_has_data, rs) = build_resource(catalog, &act, &closed, ctx.now_ms);
+    let diags = pillar_diags(
+        dom,
+        st_m,
+        res_m,
+        ((!obs.is_empty(), ps), ss, (res_has_data, rs)),
+    );
     let weak = match three_pillar_score_verified::spawn_three_pillar_score_weakest_pillar(
         sat_i64(ps),
         sat_i64(ss),
@@ -232,10 +239,64 @@ pub(crate) fn build_pillars(
     (val, diags)
 }
 
+fn append_pillar_floor_breaches(
+    out: &mut Vec<Value>,
+    (dn, ds, db): (&str, u64, &str),
+    (perf_has_samples, ps): (bool, u64),
+    ss: u64,
+    (res_has_data, rs): (bool, u64),
+) {
+    if perf_has_samples && ps < PILLAR_FLOOR_BREACH_SCORE {
+        push_diag_with_action(
+            out,
+            ["pillar:performance:floor-breach", "high", db, "performance"],
+            15,
+            &format!(
+                "performance pillar score {ps}/100 is below floor ({PILLAR_FLOOR_BREACH_SCORE}); dominant stage {dn} ({ds}% of p50)"
+            ),
+            "Diagnose performance floor breach across queue, exec, and gate wait/verify latency",
+            "spawn grade diagnose --json",
+        );
+    }
+    if ss < PILLAR_FLOOR_BREACH_SCORE {
+        push_diag_with_action(
+            out,
+            [
+                "pillar:stability:floor-breach",
+                "high",
+                "system_friction",
+                "stability",
+            ],
+            15,
+            &format!(
+                "stability pillar score {ss}/100 is below floor ({PILLAR_FLOOR_BREACH_SCORE})"
+            ),
+            "Diagnose stability floor breach (infra friction, degraded nodes, strikes, or preset drift)",
+            "spawn grade diagnose --json",
+        );
+    }
+    if res_has_data && rs < PILLAR_FLOOR_BREACH_SCORE {
+        push_diag_with_action(
+            out,
+            [
+                "pillar:resource:floor-breach",
+                "high",
+                "router_misclassification",
+                "resource",
+            ],
+            15,
+            &format!("resource pillar score {rs}/100 is below floor ({PILLAR_FLOOR_BREACH_SCORE})"),
+            "Diagnose resource floor breach (goodput, L3 overspend, node saturation, or expiring quotas)",
+            "spawn grade status --json",
+        );
+    }
+}
+
 fn pillar_diags(
     (dn, dp, tp, ds): (&str, u64, u64, u64),
     (deg, stk): (u64, u64),
     (gp, l3p, l3o, l12, exp, mexp): (u64, u64, u64, u64, u64, u8),
+    (perf_info, ss, res_info): ((bool, u64), u64, (bool, u64)),
 ) -> Vec<Value> {
     let mut out = Vec::new();
     let db = match dn {
@@ -321,6 +382,7 @@ fn pillar_diags(
             push_diag_with_action(&mut out, meta, gain, &f, act, cmd);
         }
     }
+    append_pillar_floor_breaches(&mut out, (dn, ds, db), perf_info, ss, res_info);
     out
 }
 
@@ -432,6 +494,8 @@ fn build_stability(
     (val, (deg, stk), score)
 }
 
+type ResourceDiagMetrics = (u64, u64, u64, u64, u64, u8);
+
 /// Goodput, L3 overspend, fleet CPU/mem means, deduplicated local quotas, and score.
 #[allow(clippy::cast_precision_loss)]
 fn build_resource(
@@ -439,7 +503,7 @@ fn build_resource(
     act: &[&NodeV1],
     closed: &[&TaskEpisode],
     now_ms: i64,
-) -> (Value, (u64, u64, u64, u64, u64, u8), u64) {
+) -> (Value, ResourceDiagMetrics, bool, u64) {
     let gr: BTreeMap<_, _> = catalog
         .iter()
         .map(|p| (&*p.preset_id, p.routing_grade()))
@@ -527,6 +591,7 @@ fn build_resource(
             sat_i64(exp),
         ),
     );
+    let has_data = gd > 0 || l12 > 0 || cpu_t.is_some() || mem_t.is_some() || exp > 0;
     let val = json!({"goodput_pct":gp,"l3_overspend_pct":l3p,"fleet_cpu_pct":cpu_t.map(|t|t as f64/10.0),"fleet_mem_used_pct":mem_t.map(|t|t as f64/10.0),"local_quotas":qs,"quota_headroom_pct":rdiv(qsum,qcnt),"near_expiry_unused_buckets":exp,"score":score});
-    (val, (gp, l3p, l3o, l12, exp, mexp), score)
+    (val, (gp, l3p, l3o, l12, exp, mexp), has_data, score)
 }

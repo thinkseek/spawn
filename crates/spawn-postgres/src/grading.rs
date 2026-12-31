@@ -151,10 +151,23 @@ pub struct EvalFunnelSample {
     pub reported_at_ms: Option<i64>,
     /// Gate start: remote gate job `leased_at_ms`, else `task.gated` time minus `gate_ms`.
     pub gate_start_at_ms: Option<i64>,
+    /// Matched remote gate job `enqueued_at_ms` (paired with `gate_start_at_ms`), when present.
+    #[serde(default)]
+    pub gate_enqueued_at_ms: Option<i64>,
     /// Gate verdict timestamp (`task.gated` accepted for landed tasks, else latest `task.gated`).
     pub gate_verdict_at_ms: Option<i64>,
     /// `task.landed` timestamp.
     pub landed_at_ms: Option<i64>,
+}
+
+impl EvalFunnelSample {
+    /// Gate queue wait in milliseconds: matched gate job `gate_start_at_ms - gate_enqueued_at_ms`,
+    /// falling back to `gate_start_at_ms - reported_at_ms` when `gate_enqueued_at_ms` is absent.
+    pub fn gate_wait_ms(&self) -> Option<u64> {
+        let start = self.gate_enqueued_at_ms.or(self.reported_at_ms)?;
+        let leased = self.gate_start_at_ms?;
+        Some(u64::try_from(leased.saturating_sub(start).max(0)).unwrap_or(0))
+    }
 }
 
 /// One `task.gated` event used for attribution grouping.
@@ -240,6 +253,7 @@ select r.id as task_id,
          case when r.accepted_seq is not null then r.accepted_at_ms - gm.ms
               when r.gated_seq is not null then r.gated_at_ms - gm.ms end
        ) as gate_start_at_ms,
+       case when gj.leased_at_ms is not null then gj.enqueued_at_ms end as gate_enqueued_at_ms,
        case when r.accepted_seq is not null then r.accepted_at_ms else r.gated_at_ms end as gate_verdict_at_ms,
        r.landed_at_ms
   from recent r
@@ -251,7 +265,7 @@ select r.id as task_id,
        limit 1
   ) aj on true
   left join lateral (
-      select j.leased_at_ms
+      select j.enqueued_at_ms, j.leased_at_ms
         from spawn_remote_jobs j
        where j.task_id = r.id and j.kind in ('gate', 'gate_shadow') and j.finished_at_ms is not null
        order by j.finished_at_ms desc, j.job_id desc
@@ -260,10 +274,10 @@ select r.id as task_id,
   left join lateral (
       select coalesce(
           case when jsonb_typeof(e.kind -> 'detail' -> 'record' -> 'gate_ms') = 'number'
-               then case when (e.kind -> 'detail' -> 'record' ->> 'gate_ms')::numeric >= 0
-                         then ((e.kind -> 'detail' -> 'record' ->> 'gate_ms')::numeric / 1000)::bigint
+               then case when (e.kind -> 'detail' -> 'record' ->> 'gate_ms')::numeric between 0 and 9223372036854775807
+                         then (e.kind -> 'detail' -> 'record' ->> 'gate_ms')::numeric::bigint
                     end end,
-          (select ((s.m[1])::numeric / 1000)::bigint
+          (select (s.m[1])::bigint
              from regexp_matches(e.kind -> 'detail' -> 'record' ->> 'log',
                   '^[ \t]*\| stage gate [^ \t\n]+ ([0-9]{1,15})ms total[ \t\r]*$', 'gn') with ordinality s(m, i)
             order by s.i desc
@@ -690,6 +704,7 @@ impl PostgresStore {
                 leased_at_ms: row.get("leased_at_ms"),
                 reported_at_ms: row.get("reported_at_ms"),
                 gate_start_at_ms: row.get("gate_start_at_ms"),
+                gate_enqueued_at_ms: row.get("gate_enqueued_at_ms"),
                 gate_verdict_at_ms: row.get("gate_verdict_at_ms"),
                 landed_at_ms: row.get("landed_at_ms"),
             })
@@ -726,5 +741,65 @@ impl PostgresStore {
             gate_verdicts_total: Some(u64::try_from(total.max(0)).unwrap_or(0)),
             main_red_gate_events: Some(u64::try_from(main_red.max(0)).unwrap_or(0)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EvalFunnelSample;
+
+    #[test]
+    fn eval_funnel_sample_gate_wait_prefers_enqueued_and_falls_back_to_reported() {
+        let multi_round = EvalFunnelSample {
+            task_id: 1,
+            created_at_ms: 0,
+            leased_at_ms: Some(1_000),
+            reported_at_ms: Some(60_000),
+            gate_start_at_ms: Some(7_335_000),
+            gate_enqueued_at_ms: Some(7_325_000),
+            gate_verdict_at_ms: Some(7_395_000),
+            landed_at_ms: Some(7_400_000),
+        };
+        assert_eq!(multi_round.gate_wait_ms(), Some(10_000));
+
+        let fallback = EvalFunnelSample {
+            gate_enqueued_at_ms: None,
+            gate_start_at_ms: Some(75_000),
+            ..multi_round.clone()
+        };
+        assert_eq!(fallback.gate_wait_ms(), Some(15_000));
+
+        let clamped = EvalFunnelSample {
+            gate_enqueued_at_ms: Some(80_000),
+            gate_start_at_ms: Some(75_000),
+            ..multi_round.clone()
+        };
+        assert_eq!(clamped.gate_wait_ms(), Some(0));
+
+        let missing_start = EvalFunnelSample {
+            reported_at_ms: None,
+            gate_enqueued_at_ms: None,
+            ..multi_round.clone()
+        };
+        assert_eq!(missing_start.gate_wait_ms(), None);
+
+        let missing_lease = EvalFunnelSample {
+            gate_start_at_ms: None,
+            ..multi_round
+        };
+        assert_eq!(missing_lease.gate_wait_ms(), None);
+
+        let legacy: EvalFunnelSample = serde_json::from_value(serde_json::json!({
+            "task_id": 2,
+            "created_at_ms": 0,
+            "leased_at_ms": 1_000,
+            "reported_at_ms": 2_000,
+            "gate_start_at_ms": 5_000,
+            "gate_verdict_at_ms": 8_000,
+            "landed_at_ms": 9_000,
+        }))
+        .expect("legacy JSON without gate_enqueued_at_ms");
+        assert_eq!(legacy.gate_enqueued_at_ms, None);
+        assert_eq!(legacy.gate_wait_ms(), Some(3_000));
     }
 }
