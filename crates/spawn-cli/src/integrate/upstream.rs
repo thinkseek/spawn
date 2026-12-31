@@ -773,9 +773,19 @@ fn resolve_controller_targets(
     (live, names)
 }
 
+fn default_live_dir() -> PathBuf {
+    if let Some(dir) = crate::config::env_value("SPAWN_RSI_DIR") {
+        return PathBuf::from(dir);
+    }
+    crate::config::env_value("HOME").map_or_else(
+        || PathBuf::from(".local/share/spawn-rsi"),
+        |h| PathBuf::from(h).join(".local/share/spawn-rsi"),
+    )
+}
+
 fn refresh_controllers(source: &str, commit: &str, gates: &[String]) {
     let live_env = crate::config::env_value("SPAWN_LIVE");
-    let fallback = crate::ops::upgrade_state::default_rsi_dir();
+    let fallback = default_live_dir();
     let (live, names) = resolve_controller_targets(live_env.as_deref(), &fallback, gates);
     if names.is_empty() {
         return;
