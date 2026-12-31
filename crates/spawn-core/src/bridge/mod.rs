@@ -53,6 +53,7 @@ pub use archive_state::{ARCHIVE_GONE, ARCHIVE_SLACK_MS, PROGRESS_REFRESH_MS};
 pub use claude::{
     CLAUDE_DIR_SENSITIVE, CROSS_SESSION_INBOUND, MODEL_SLOTS, claude_arguments, claude_dir_deny,
     claude_dir_rules, claude_session_id, claude_settings, claude_settings_in,
+    claude_settings_with_model,
 };
 pub use config::{
     BACKSTOPS_PER_PASS, BridgeConfig, ClaudeView, END_ATTEMPTS, END_RETRY_MS, ENGINE_UNAVAILABLE,

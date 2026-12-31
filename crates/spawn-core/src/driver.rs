@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bridge::{
-    ModelRelay, claude_arguments, claude_session_id, claude_settings_in,
+    ModelRelay, claude_arguments, claude_session_id, claude_settings_with_model,
     transcript_path as claude_transcript_path,
 };
 use crate::event::{EventKind, ModelProfile};
@@ -982,7 +982,12 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn launch(&self, home: &EngineHome, launch: &EngineLaunch<'_>) -> LaunchPlan {
-        let settings = claude_settings_in(launch.relay, launch.profile, launch.config_dir);
+        let settings = claude_settings_with_model(
+            launch.relay,
+            launch.profile,
+            launch.config_dir,
+            launch.model,
+        );
         LaunchPlan {
             program: home.program.clone(),
             arguments: claude_arguments(launch.session, &settings),

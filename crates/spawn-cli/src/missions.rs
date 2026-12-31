@@ -18,8 +18,8 @@ pub(crate) const USAGE: &str = "usage:
   spawn mission add --text <mission> [--kind code|media|factory|general] [--source <git repo path or URL>] [<settings>]
   spawn mission configure --id N [<settings>] [<clearing switches>]
       settings: --gate <dir> [--accept review|gate] [--minutes N] [--tool-calls N] [--daily-usd N] [--node-labels <l,...>]
-                [--backlog <dir> --resident <name> [--workers N] [--features <file>] [--model default|cheap] [--placement local|remote]]
-      clearing: --no-gate --no-budget --no-minutes --no-tool-calls --no-daily-usd --no-objectives --no-workers --no-features --no-model --no-placement --no-node-labels
+                [--backlog <dir> --resident <name> [--workers N] [--features <file>] [--model default|cheap] [--preset <preset_id>] [--placement local|remote]]
+      clearing: --no-gate --no-budget --no-minutes --no-tool-calls --no-daily-usd --no-objectives --no-workers --no-features --no-model --no-preset --no-placement --no-node-labels
   spawn mission objectives [--mission N]
   spawn mission pause --id N [--reason <text>]
   spawn mission resume --id N
@@ -64,7 +64,7 @@ const HOLD_SECS_DEFAULT: i32 = 10_800;
 const HOLD_SECS_MAX: i32 = 86_400;
 const HOLD_REASON_CHARS: usize = 500;
 
-const SETTING_FLAGS: [(&str, &str, Option<&str>); 12] = [
+const SETTING_FLAGS: [(&str, &str, Option<&str>); 13] = [
     ("gate", "gate", None),
     ("accept", "accept", None),
     ("minutes", "budget", Some("minutes")),
@@ -75,11 +75,12 @@ const SETTING_FLAGS: [(&str, &str, Option<&str>); 12] = [
     ("workers", "objectives", Some("workers")),
     ("features", "objectives", Some("features")),
     ("model", "objectives", Some("model")),
+    ("preset", "objectives", Some("preset")),
     ("placement", "objectives", Some("placement")),
     ("node-labels", "node_labels", None),
 ];
 
-const CLEARING: [(&str, &str, Option<&str>); 11] = [
+const CLEARING: [(&str, &str, Option<&str>); 12] = [
     ("no-gate", "gate", None),
     ("no-budget", "budget", None),
     ("no-minutes", "budget", Some("minutes")),
@@ -89,6 +90,7 @@ const CLEARING: [(&str, &str, Option<&str>); 11] = [
     ("no-workers", "objectives", Some("workers")),
     ("no-features", "objectives", Some("features")),
     ("no-model", "objectives", Some("model")),
+    ("no-preset", "objectives", Some("preset")),
     ("no-placement", "objectives", Some("placement")),
     ("no-node-labels", "node_labels", None),
 ];
@@ -743,11 +745,11 @@ pub(crate) use assignment::{
     CatalogRoute, ReworkReroute, assign, assign_placing, assign_with_reader, continuation_route,
     quality_reroute, reject, route_notes, route_unflagged,
 };
-pub(crate) use configure::absolute_directory;
 use configure::{
     Settings, change, directory, format_mission_board_table, list_objectives, parse_setting_i64,
     split_mission, split_with, task_remote_cmd,
 };
+pub(crate) use configure::{absolute_directory, node_labels, preset_flag};
 pub(crate) use task_land::TempDirGuard;
 #[cfg(test)]
 use task_land::{
@@ -763,10 +765,10 @@ mod audit_tests;
 fn mission_flags(verb: &str) -> Vec<&'static str> {
     let list = match verb {
         "add" => {
-            "text kind source gate accept minutes tool-calls daily-usd backlog resident workers features model placement node-labels"
+            "text kind source gate accept minutes tool-calls daily-usd backlog resident workers features model preset placement node-labels"
         }
         "configure" => {
-            "id gate accept minutes tool-calls daily-usd backlog resident workers features model placement node-labels no-gate no-budget no-minutes no-tool-calls no-daily-usd no-objectives no-workers no-features no-model no-placement no-node-labels"
+            "id gate accept minutes tool-calls daily-usd backlog resident workers features model preset placement node-labels no-gate no-budget no-minutes no-tool-calls no-daily-usd no-objectives no-workers no-features no-model no-preset no-placement no-node-labels"
         }
         "objectives" => "mission",
         "pause" => "id reason",
@@ -1754,6 +1756,35 @@ mod tests {
         let settings = super::Settings::from(&flags).expect("labels alone");
         assert!(settings.given);
         assert_eq!(settings.node_labels, ["linux", "x86_64"]);
+    }
+
+    #[test]
+    fn configure_sets_clears_and_validates_preset() {
+        assert_eq!(
+            configure(&["--id", "19", "--preset", " kimi-k3-flash "]),
+            Ok(json!({"objectives": {"preset": "kimi-k3-flash"}}))
+        );
+        assert_eq!(
+            configure(&["--id", "19", "--no-preset"]),
+            Ok(json!({"objectives": {"preset": null}}))
+        );
+        for bad in ["", "   ", "bad preset", "a/b", &"p".repeat(129)] {
+            let err = configure(&["--id", "19", "--preset", bad]).expect_err(bad);
+            assert!(err.contains("--preset"), "{bad}: {err}");
+        }
+        let conflict =
+            configure(&["--id", "19", "--preset", "kimi-k3-flash", "--no-preset"]).unwrap_err();
+        assert!(conflict.contains("same setting"), "{conflict}");
+        let model_conflict = configure(&[
+            "--id",
+            "19",
+            "--preset",
+            "kimi-k3-flash",
+            "--model",
+            "cheap",
+        ])
+        .unwrap_err();
+        assert!(model_conflict.contains("--model"), "{model_conflict}");
     }
 
     #[test]

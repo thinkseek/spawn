@@ -90,6 +90,18 @@ pub fn claude_settings_in(
     profile: ModelProfile,
     config_dir: Option<&str>,
 ) -> String {
+    claude_settings_with_model(relay, profile, config_dir, None)
+}
+
+/// [`claude_settings_in`] with an optional explicit model label override (for
+/// Claude presets that pin a specific model label instead of the host relay's
+/// default/cheap profile).
+pub fn claude_settings_with_model(
+    relay: Option<&ModelRelay>,
+    profile: ModelProfile,
+    config_dir: Option<&str>,
+    model_label: Option<&str>,
+) -> String {
     let mut deny: Vec<String> = CREDENTIAL_DENY
         .iter()
         .map(|rule| (*rule).to_string())
@@ -111,19 +123,24 @@ pub fn claude_settings_in(
         "promptSuggestionEnabled": false,
         "crossSessionInbound": CROSS_SESSION_INBOUND,
     });
+    let explicit = model_label.map(str::trim).filter(|m| !m.is_empty());
     if let Some(relay) = relay {
         let mut pin = |slot: &str, model: Option<&str>| {
             env.insert(slot.to_string(), json!(model.unwrap_or_default()));
         };
         pin("ANTHROPIC_BASE_URL", Some(&relay.url));
-        let main = relay.main_model(profile);
-        let (sonnet, opus, subagent) = match profile {
-            ModelProfile::Cheap => (main, main, main),
-            ModelProfile::Default => (
-                relay.sonnet_model.as_deref().or(main),
-                relay.opus_model.as_deref().or(main),
-                relay.subagent_model.as_deref().or(main),
-            ),
+        let main = explicit.or_else(|| relay.main_model(profile));
+        let (sonnet, opus, subagent) = if explicit.is_some() {
+            (main, main, main)
+        } else {
+            match profile {
+                ModelProfile::Cheap => (main, main, main),
+                ModelProfile::Default => (
+                    relay.sonnet_model.as_deref().or(main),
+                    relay.opus_model.as_deref().or(main),
+                    relay.subagent_model.as_deref().or(main),
+                ),
+            }
         };
         pin("ANTHROPIC_MODEL", main);
         pin("ANTHROPIC_DEFAULT_OPUS_MODEL", opus);
@@ -132,6 +149,9 @@ pub fn claude_settings_in(
         pin("ANTHROPIC_DEFAULT_HAIKU_MODEL", Some(&relay.small_model));
         pin("ANTHROPIC_SMALL_FAST_MODEL", Some(&relay.small_model));
         settings["model"] = json!(main.unwrap_or_default());
+    } else if let Some(label) = explicit {
+        env.insert("ANTHROPIC_MODEL".to_string(), json!(label));
+        settings["model"] = json!(label);
     }
     settings["env"] = serde_json::Value::Object(env);
     settings.to_string()
@@ -173,7 +193,7 @@ pub fn claude_session_id(execution: &ExecutionId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelRelay, claude_settings_in};
+    use super::{ModelRelay, claude_settings_in, claude_settings_with_model};
     use crate::event::ModelProfile;
 
     #[test]
@@ -204,5 +224,45 @@ mod tests {
                 assert_eq!(parsed["env"]["ANTHROPIC_BASE_URL"], relay.url);
             }
         }
+        let overridden_with_relay: serde_json::Value =
+            serde_json::from_str(&claude_settings_with_model(
+                Some(&relay),
+                ModelProfile::Default,
+                None,
+                Some("passthrough/kimi-k3-2-flash-261221"),
+            ))
+            .expect("valid overridden settings JSON");
+        assert_eq!(
+            overridden_with_relay["model"],
+            "passthrough/kimi-k3-2-flash-261221"
+        );
+        assert_eq!(
+            overridden_with_relay["env"]["ANTHROPIC_MODEL"],
+            "passthrough/kimi-k3-2-flash-261221"
+        );
+        assert_eq!(
+            overridden_with_relay["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+            "passthrough/kimi-k3-2-flash-261221"
+        );
+        assert_eq!(
+            overridden_with_relay["env"]["ANTHROPIC_SMALL_FAST_MODEL"],
+            relay.small_model
+        );
+        let overridden_no_relay: serde_json::Value =
+            serde_json::from_str(&claude_settings_with_model(
+                None,
+                ModelProfile::Default,
+                None,
+                Some("passthrough/kimi-k3-2-flash-261221"),
+            ))
+            .expect("valid overridden settings JSON without relay");
+        assert_eq!(
+            overridden_no_relay["model"],
+            "passthrough/kimi-k3-2-flash-261221"
+        );
+        assert_eq!(
+            overridden_no_relay["env"]["ANTHROPIC_MODEL"],
+            "passthrough/kimi-k3-2-flash-261221"
+        );
     }
 }

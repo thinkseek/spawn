@@ -419,6 +419,43 @@ fn engines_restart_pause_and_not_ready_duplicate_brief_contract() {
 }
 
 #[test]
+fn local_claude_preset_preserves_model_label_and_switches_ephemeral_worker() {
+    let claude_kimi = TaskRow {
+        preset_id: Some("kimi-k3-flash".into()),
+        preset_engine: Some("claude".into()),
+        preset_model_label: Some("passthrough/kimi-k3-2-flash-261221".into()),
+        ..task(5, TaskState::Assigned, "ephemeral")
+    };
+    let w_kimi = work(vec![claude_kimi]);
+    assert!(matches!(
+        &orders(&w_kimi, &[])[0].action,
+        CommandAction::Start {
+            engine,
+            model_label: Some(l),
+            ..
+        } if engine == "claude" && l == "passthrough/kimi-k3-2-flash-261221"
+    ));
+    let on_other_claude = Facts {
+        engine: Some("claude".into()),
+        model_label: Some("passthrough/deepseek-v4-1-flash-261214".into()),
+        ..worker(true, true)
+    };
+    assert_eq!(
+        orders(&w_kimi, &[on_other_claude])[0].key,
+        "switch-engine-5-0"
+    );
+    let on_same_claude = Facts {
+        engine: Some("claude".into()),
+        model_label: Some("passthrough/kimi-k3-2-flash-261221".into()),
+        ..worker(false, false)
+    };
+    assert!(matches!(
+        orders(&w_kimi, &[on_same_claude])[0].action,
+        CommandAction::Resume { .. }
+    ));
+}
+
+#[test]
 fn engine_revision_delivery_and_cheap_profile_resumed_contract() {
     let mut rev_e = agy_ready(&["gemini-3.8-pro"]);
     rev_e.ready.get_mut("agy").unwrap().default_label = Some("gemini-3.8-flash-low".into());
