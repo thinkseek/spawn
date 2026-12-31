@@ -59,8 +59,8 @@
   --aui-shadow-card: var(--shadow-card);
   --aui-shadow-popover: var(--shadow-overlay);
 
-  /* Fonts (index.css's stacks) and Spawn's drawer curve. */
+  /* Fonts (index.css's stacks) and Spawn's compositor-only easing curve. */
   --aui-font: var(--font-sans);
   --aui-font-mono: var(--font-mono);
-  --aui-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --aui-ease: var(--ease-spring-crisp, cubic-bezier(0.22, 1, 0.36, 1));
 }

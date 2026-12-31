@@ -72,7 +72,7 @@ import {
 } from "../ui";
 
 const TILE = cx(
-  "group block rounded-control bg-inset/65 px-3 py-2 text-left transition-colors hover:bg-surface-hover",
+  "sp-sheen group block rounded-control bg-inset/65 px-3 py-2 text-left hover:bg-surface-hover",
   FOCUS_RING_INSET,
 );
 const PILL = "inline-flex max-w-full items-center truncate rounded-chip px-2 py-0.5 text-micro font-medium";
@@ -85,6 +85,7 @@ function StatusTile(p: {
   icon: ReactNode;
   label: string;
   figure: ReactNode;
+  figureTone?: string;
   sub: ReactNode;
   subTitle?: string;
 }) {
@@ -99,7 +100,9 @@ function StatusTile(p: {
           aria-hidden="true"
         />
       </div>
-      {p.figure}
+      <div className={cx("tnum mt-1 truncate text-title-lg font-semibold leading-tight", p.figureTone ?? "text-foreground")}>
+        {p.figure}
+      </div>
       <p className="tnum mt-0.5 truncate text-micro text-muted-foreground" title={p.subTitle}>
         {p.sub}
       </p>
@@ -583,11 +586,8 @@ export function SystemStatusHero(p: {
           testId="tile-nodes"
           icon={<Server size={12} aria-hidden="true" />}
           label={cluster.topology.kind === "cluster" ? t("工作节点", "Workers") : t("节点", "Nodes")}
-          figure={
-            <div className={cx("tnum mt-1 text-title-lg font-semibold", nodes.warn ? "text-warning" : "text-foreground")}>
-              {nodes.figure}
-            </div>
-          }
+          figure={nodes.figure}
+          figureTone={nodes.warn ? "text-warning" : "text-foreground"}
           sub={nodes.line}
           subTitle={nodes.line}
         />
@@ -596,15 +596,9 @@ export function SystemStatusHero(p: {
           testId="tile-always-on"
           icon={<CheckCircle2 size={12} aria-hidden="true" />}
           label={t("常驻进程", "Always-On")}
-          figure={
-            <div
-              className={cx(
-                "tnum mt-1 text-title-lg font-semibold",
-                alwaysOn.expected === 0 ? "text-foreground" : alwaysOnDown ? "text-warning" : "text-success",
-              )}
-            >
-              {alwaysOn.running}/{alwaysOn.expected}
-            </div>
+          figure={`${alwaysOn.running}/${alwaysOn.expected}`}
+          figureTone={
+            alwaysOn.expected === 0 ? "text-foreground" : alwaysOnDown ? "text-warning" : "text-success"
           }
           sub={
             alwaysOnDown
@@ -619,15 +613,10 @@ export function SystemStatusHero(p: {
           testId="tile-agents"
           icon={<Bot size={12} aria-hidden="true" />}
           label={t("活跃 Agents", "Active Agents")}
-          figure={
-            <div className="tnum mt-1 flex items-baseline gap-1.5">
-              <span className="text-title-lg font-semibold text-foreground">{agents.running}</span>
-              <span className="text-caption text-muted-foreground">{t("运行中", "working")}</span>
-            </div>
-          }
+          figure={agents.running}
           sub={
             <>
-              {t(`共 ${agents.total} · 空闲 ${agents.idle}`, `${agents.total} total · ${agents.idle} idle`)}
+              {t(`运行中 · 共 ${agents.total} · 空闲 ${agents.idle}`, `working · ${agents.total} total · ${agents.idle} idle`)}
               {!bannerShown && agents.waiting_human > 0 && (
                 <span className="ml-1 font-medium text-warning">
                   · {t(`等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`)}
@@ -640,19 +629,16 @@ export function SystemStatusHero(p: {
               )}
             </>
           }
+          subTitle={t(`运行中 · 共 ${agents.total} · 空闲 ${agents.idle}`, `working · ${agents.total} total · ${agents.idle} idle`)}
         />
         <StatusTile
           onClick={onShowMissions}
           icon={<Target size={12} aria-hidden="true" />}
           label={t("交付进展", "Delivery")}
-          figure={
-            <div className="tnum mt-1 flex items-baseline gap-1.5">
-              <span className="text-title-lg font-semibold text-foreground">{missions.tasks.in_flight}</span>
-              <span className="text-caption text-muted-foreground">{t("进行中", "in flight")}</span>
-            </div>
-          }
+          figure={missions.tasks.in_flight}
           sub={
             <>
+              <span>{t("进行中", "in flight")} · </span>
               <span className={missions.tasks.landed_today > 0 ? "text-success" : undefined}>
                 {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed today`)}
               </span>
@@ -663,6 +649,7 @@ export function SystemStatusHero(p: {
               )}
             </>
           }
+          subTitle={t(`进行中 · 今日交付 ${missions.tasks.landed_today}`, `in flight · ${missions.tasks.landed_today} landed today`)}
         />
       </div>
     </section>
@@ -909,8 +896,8 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
               type="button"
               onClick={() => onShowHardware(node.name)}
               className={cx(
-                "group flex min-w-0 flex-col gap-2 rounded-control",
-                "bg-inset/70 px-3 py-2.5 text-left transition-colors hover:bg-surface-hover",
+                "cv-auto sp-sheen group flex min-w-0 flex-col gap-2 rounded-control",
+                "bg-inset/70 px-3 py-2.5 text-left hover:bg-surface-hover",
                 FOCUS_RING_INSET,
               )}
             >
@@ -1216,7 +1203,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
             const openProject = () =>
               row.id !== null && onOpenMission ? onOpenMission(row.id) : onShowMissions();
             return (
-              <li key={row.id ?? row.name} className="py-3 first:pt-0 last:pb-0">
+              <li key={row.id ?? row.name} className="cv-auto py-3 first:pt-0 last:pb-0">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -1423,12 +1410,12 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
             const title = agent.task?.title ?? agent.label ?? t("未绑定任务", "No task");
             const loaderTone = agent.bucket === "running" ? "success" : agent.bucket === "queued" ? "accent" : "warning";
             return (
-              <li key={agent.session_id}>
+              <li key={agent.session_id} className="cv-auto">
                 <button
                   type="button"
                   onClick={() => onOpenAgent(agent.session_id)}
                   className={cx(
-                    "flex w-full flex-col gap-1.5 rounded-control",
+                    "sp-press flex w-full flex-col gap-1.5 rounded-control",
                     "px-2 py-2 text-left hover:bg-surface-hover pointer-coarse:min-h-11",
                     FOCUS_RING_INSET,
                   )}
@@ -1442,17 +1429,24 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
                       <span className="tnum shrink-0 text-micro text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>
                     )}
                   </span>
-                  <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pl-5">
-                    <ToolChip
-                      label={agent.bucket === "waiting_human" ? bucketWords(agent.bucket, locale) : doingText(agent, locale)}
-                      tone="active"
-                    />
-                    <span className="min-w-0 truncate text-caption text-muted-foreground" title={title}>{title}</span>
-                    {nodeLine && (
-                      <span className="truncate font-mono text-micro text-faint-foreground" title={nodeLine}>
-                        {nodeLine}
-                      </span>
-                    )}
+                  <span className="flex min-w-0 flex-col gap-1 pl-5">
+                    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                      <ToolChip
+                        label={agent.bucket === "waiting_human" ? bucketWords(agent.bucket, locale) : doingText(agent, locale)}
+                        tone="active"
+                      />
+                      {nodeLine && (
+                        <span className="min-w-0 truncate font-mono text-micro text-faint-foreground" title={nodeLine}>
+                          {nodeLine}
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className="line-clamp-2 min-w-0 break-words text-caption leading-snug text-muted-foreground [text-wrap:pretty]"
+                      title={title}
+                    >
+                      {title}
+                    </span>
                   </span>
                 </button>
               </li>

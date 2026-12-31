@@ -568,7 +568,7 @@ const css = /* css */ `
 .ui-seg[data-variant="underline"] .ui-seg__opt:focus-visible { outline-offset: -2px; }
 .ui-seg[data-variant="underline"] .ui-seg__pill { top: auto; height: 2px; border-radius: 2px 2px 0 0; background: var(--ui-seg-ink); box-shadow: none; }
 
-@keyframes ui-seg-in { from { opacity: 0; transform: translateY(3px); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } }
+@keyframes ui-seg-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
 
 /* Touch screens: every option at least 40px tall */
 @media (hover: none) and (pointer: coarse) {

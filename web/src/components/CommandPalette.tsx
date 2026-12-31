@@ -1,36 +1,16 @@
-import { Command } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { desktopAlertsOptedIn, toggleDesktopAlerts } from "../attentionAlerts";
 import { browserStorage, writeStoredText } from "../browserStorage";
 import {
-  filterPaletteItems, isPaletteShortcut, nextActiveIndex, type PaletteCategory, type PaletteItem,
+  filterPaletteItems, nextActiveIndex, type PaletteCategory, type PaletteItem,
 } from "../commandPalette";
 import { useOrderWhileOpen } from "../hooks/useCommon";
 import { navLabel } from "../i18n";
 import { ALL_NAV_VIEWS, hashFor } from "../navigation";
 import { THEME_EVENT, THEME_KEY } from "../theme";
-import { BTN_ICON, FOCUS_RING, FOCUS_RING_INSET, cx, tr, useLocale, type Locale } from "./ui";
+import { FOCUS_RING, cx, tr, useLocale, type Locale } from "./ui";
 import { Badge } from "./ui/badge";
-
-const OPEN_EVENT = "spawn:command-palette";
-const isMac = () => /Mac|iPhone|iPad/.test(navigator.platform);
-
-export function PaletteButton() {
-  const { t } = useLocale();
-  const keys = isMac() ? "⌘K" : "Ctrl+K";
-  return (
-    <button
-      type="button"
-      onClick={(e) => window.dispatchEvent(new CustomEvent(OPEN_EVENT, { detail: e.currentTarget }))}
-      title={t(`命令面板（${keys}）`, `Command palette (${keys})`)}
-      aria-label={t("命令面板", "Command palette")}
-      className={cx(BTN_ICON, FOCUS_RING_INSET)}
-    >
-      <Command size={13} strokeWidth={2} aria-hidden="true" />
-    </button>
-  );
-}
 
 export interface PaletteData {
   agents: readonly { session_id: string; agent_id: string }[];
@@ -97,57 +77,33 @@ function paletteItems(data: PaletteData, locale: Locale, setLocale: (next: Local
   ];
 }
 
-export function CommandPalette({ data }: { data: PaletteData }) {
+export function CommandPalette({
+  data,
+  onClose,
+}: {
+  data: PaletteData;
+  onClose: (restoreFocus: boolean) => void;
+}) {
   const { locale, setLocale, t } = useLocale();
-  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const previousFocus = useRef<HTMLElement | null>(null);
-  const closePalette = (restore: boolean) => {
-    if (restore && previousFocus.current?.isConnected) previousFocus.current.focus();
-    previousFocus.current = null;
-    setOpen(false);
-  };
-
-  useEffect(() => {
-    const openPalette = (invoker = document.activeElement as HTMLElement | null) => {
-      previousFocus.current = invoker;
-      setQuery("");
-      setActive(0);
-      setOpen(true);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (!isPaletteShortcut(e, (e.target as Element | null)?.closest?.(".xterm") != null, isMac()))
-        return;
-      e.preventDefault();
-      if (open) closePalette(true);
-      else openPalette();
-    };
-    const onOpen = (e: Event) => openPalette((e as CustomEvent<HTMLElement | null>).detail ?? undefined);
-    window.addEventListener("keydown", onKey);
-    if (!open) window.addEventListener(OPEN_EVENT, onOpen);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener(OPEN_EVENT, onOpen);
-    };
-  }, [open]);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const shown = useOrderWhileOpen(
-    open ? filterPaletteItems(paletteItems(data, locale, setLocale), query) : [],
+    filterPaletteItems(paletteItems(data, locale, setLocale), query),
     (item) => item.id,
-    open,
+    true,
     query,
   );
-  if (!open) return null;
 
   const choose = (item: PaletteItem | undefined) => {
-    closePalette(false);
+    onClose(false);
     item?.onSelect();
   };
   const onKeyDown = (e: ReactKeyboardEvent) => {
     if (!["ArrowDown", "ArrowUp", "Enter", "Escape"].includes(e.key) || e.nativeEvent.isComposing) return;
     e.preventDefault();
-    if (e.key === "Escape") closePalette(true);
+    if (e.key === "Escape") onClose(true);
     else if (e.key === "Enter") choose(shown[active]);
     else setActive((cur) => nextActiveIndex(cur, e.key === "ArrowDown" ? 1 : -1, shown.length));
   };
@@ -156,8 +112,8 @@ export function CommandPalette({ data }: { data: PaletteData }) {
     <div className="fixed inset-0 z-50 flex items-start justify-center px-3 pt-[12vh]">
       <div
         aria-hidden="true"
-        onClick={() => closePalette(true)}
-        className="animate-fade-in absolute inset-0 bg-black/55"
+        onClick={() => onClose(true)}
+        className="animate-fade-in sp-backdrop absolute inset-0 bg-black/55"
       />
       <div
         role="dialog"
@@ -165,9 +121,10 @@ export function CommandPalette({ data }: { data: PaletteData }) {
         aria-label={t("命令面板", "Command palette")}
         data-command-palette
         onKeyDown={onKeyDown}
-        className="relative flex max-h-[70vh] w-full max-w-lg flex-col overflow-hidden rounded-card border border-border bg-surface shadow-card"
+        className="animate-enter-up relative flex max-h-[70vh] w-full max-w-lg flex-col overflow-hidden rounded-card border border-border bg-surface shadow-card"
       >
         <input
+          ref={inputRef}
           autoFocus
           value={query}
           onChange={(e) => {

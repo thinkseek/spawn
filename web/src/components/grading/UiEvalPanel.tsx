@@ -31,7 +31,7 @@ function SiteCard({ p, rum }: { p: UiEvalProject; rum?: UiTelemetryProject }) {
         <span className="tnum text-micro text-faint-foreground">{t(`${p.views_checked} 视口`, `${p.views_checked} views`)}</span>
         <Badge tone="success">PASS {p.l1_counts.pass}</Badge><Badge tone="warning">WARN {p.l1_counts.warn}</Badge><Badge tone="danger">VETO {p.l1_counts.veto}</Badge>
         {v.kind === "Warn" && <span className="text-micro text-warning">{t(`${v.count} 项缺陷`, `${v.count} findings`)}</span>}
-        {v.kind === "Veto" && <span className="inline-flex min-w-0 items-center gap-1 text-micro text-danger" title={`${v.redline} · ${v.view}`}><AlertTriangle size={11} aria-hidden="true" /><span className="truncate">{t("一票否决", "Veto")}: {v.redline || v.view}</span></span>}
+        {v.kind === "Veto" && <span className="inline-flex min-w-0 items-center gap-1 text-micro text-destructive" title={`${v.redline} · ${v.view}`}><AlertTriangle size={11} aria-hidden="true" /><span className="truncate">{t("一票否决", "Veto")}: {v.redline || v.view}</span></span>}
       </div>
       {rum && rum.samples > 0 && (
         <div className="tnum flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-micro text-muted-foreground">

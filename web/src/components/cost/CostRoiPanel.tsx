@@ -105,7 +105,7 @@ export function CostRoiPanel({ snapshot, windowId, fleetTokens = 0, fleetNodes =
             {[
               { k: t("归集总量与产出", "Matched & output"), v: `${compactCount(win.matched_tokens)} · ${win.total_merged_prs} PR`, sub: t(`${win.threads_analyzed} 线程 · 归集率 ${win.match_rate_pct}%`, `${win.threads_analyzed} threads · ${win.match_rate_pct}% matched`), tone: "text-foreground" },
               { k: t("低倍 / 免费占比", "Free / 0.6× share"), v: `${freePct}%`, sub: t(`稀缺高倍 ${scarcePct}%（${compactCount(win.scarce_tokens)}）`, `scarce ${scarcePct}% (${compactCount(win.scarce_tokens)})`), tone: freePct >= 75 ? "text-success" : "text-warning" },
-              { k: t("GPT-6.2 套餐份额", "GPT-6.2 Ark quota"), v: `${gptArkShare}%`, sub: t(`原始仅 ${compactCount(gpt.total_raw_tokens)} · 常规误用 ${gpt.routine_misuse_pct}%`, `raw ${compactCount(gpt.total_raw_tokens)} · misuse ${gpt.routine_misuse_pct}%`), tone: gpt.routine_misuse_pct >= 25 ? "text-danger" : "text-foreground" },
+              { k: t("GPT-6.2 套餐份额", "GPT-6.2 Ark quota"), v: `${gptArkShare}%`, sub: t(`原始仅 ${compactCount(gpt.total_raw_tokens)} · 常规误用 ${gpt.routine_misuse_pct}%`, `raw ${compactCount(gpt.total_raw_tokens)} · misuse ${gpt.routine_misuse_pct}%`), tone: gpt.routine_misuse_pct >= 25 ? "text-destructive" : "text-foreground" },
               { k: t("可整改异常案例", "Actionable hotspots"), v: String(anomalyCount), sub: t(`${win.marathons.length} 超长上下文 · ${win.tool_bloat.length} 刷屏 · ${misuseCases.length} 误用`, `${win.marathons.length} marathons · ${win.tool_bloat.length} bloat · ${misuseCases.length} misuse`), tone: anomalyCount > 0 ? "text-warning" : "text-success" },
             ].map((tile) => (
               <div key={tile.k} className="min-w-0 rounded-control border border-surface-border bg-inset/40 p-3">
@@ -154,7 +154,7 @@ export function CostRoiPanel({ snapshot, windowId, fleetTokens = 0, fleetNodes =
                     <span className={pt.free_pct >= 70 ? "text-success" : "text-warning"}>{t(`低倍 ${pt.free_pct}%`, `${pt.free_pct}% free`)}</span>
                     <span>{pt.merged_prs} PR</span>
                   </div>
-                  {pt.gpt62_raw_tokens > 0 && <div className="tnum truncate font-mono text-micro text-danger">6.2: {compactCount(pt.gpt62_raw_tokens)}</div>}
+                  {pt.gpt62_raw_tokens > 0 && <div className="tnum truncate font-mono text-micro text-destructive">6.2: {compactCount(pt.gpt62_raw_tokens)}</div>}
                 </div>
               );
             })}
@@ -196,7 +196,7 @@ export function CostRoiPanel({ snapshot, windowId, fleetTokens = 0, fleetNodes =
                       </td>
                       <td className="px-3 py-2"><Badge tone={mt.tone} className="shrink-0">{mt.text}</Badge></td>
                       <td className="tnum px-3 py-2 text-right font-mono text-foreground">{compactCount(m.total_tokens)} <span className="text-faint-foreground">({m.share_pct}%)</span></td>
-                      <td className={cx("tnum px-3 py-2 text-right font-mono", m.ark_share_pct >= 40 ? "font-semibold text-danger" : "text-muted-foreground")}>{m.ark_weighted_tokens > 0 ? `${m.ark_share_pct}%` : "—"}</td>
+                      <td className={cx("tnum px-3 py-2 text-right font-mono", m.ark_share_pct >= 40 ? "font-semibold text-destructive" : "text-muted-foreground")}>{m.ark_weighted_tokens > 0 ? `${m.ark_share_pct}%` : "—"}</td>
                       <td className="tnum px-3 py-2 text-right font-mono text-muted-foreground">{m.threads} / {m.calls}</td>
                       <td className="max-w-[320px] truncate px-4 py-2 text-muted-foreground" title={m.top_directions}>{m.top_directions}</td>
                     </tr>
@@ -245,7 +245,7 @@ export function CostRoiPanel({ snapshot, windowId, fleetTokens = 0, fleetNodes =
                       </td>
                       <td className="px-3 py-2"><Badge tone={rt.tone} className="shrink-0">{rt.text}</Badge></td>
                       <td className="tnum px-3 py-2 text-right font-mono">
-                        <div className="text-foreground">{compactCount(d.total_tokens)} <span className={fp >= 70 ? "text-success" : fp < 45 ? "text-danger" : "text-warning"}>({fp}%)</span></div>
+                        <div className="text-foreground">{compactCount(d.total_tokens)} <span className={fp >= 70 ? "text-success" : fp < 45 ? "text-destructive" : "text-warning"}>({fp}%)</span></div>
                         <div className="ml-auto mt-1 flex h-1.5 w-24 overflow-hidden rounded-full bg-inset">
                           {fp > 0 && <span className="h-full bg-success" style={{ width: `${fp}%` }} />}
                           {fp < 100 && <span className="h-full bg-destructive" style={{ width: `${100 - fp}%` }} />}
@@ -357,7 +357,7 @@ export function CostRoiPanel({ snapshot, windowId, fleetTokens = 0, fleetNodes =
             <li key={`m-${i}`} className="flex flex-col gap-0.5 py-2">
               <div className="flex min-w-0 items-baseline justify-between gap-2">
                 <span className="flex min-w-0 items-center gap-2"><Badge tone="danger" className="shrink-0">{t("超长上下文", "Marathon")}</Badge><span className="min-w-0 truncate font-medium text-foreground" title={m.title}>{m.title}</span></span>
-                <span className="tnum shrink-0 font-mono text-micro text-danger">{compactCount(m.total_tokens)} · 均 {m.avg_ctx_k}k</span>
+                <span className="tnum shrink-0 font-mono text-micro text-destructive">{compactCount(m.total_tokens)} · 均 {m.avg_ctx_k}k</span>
               </div>
               <div className="tnum flex flex-wrap gap-x-2 text-micro text-faint-foreground">
                 <span>{m.direction}</span><span>· {m.model}</span><span>· {m.calls} 次调用</span><span>· ≥200k 占 {m.pct_over_200k}%</span>
@@ -380,7 +380,7 @@ export function CostRoiPanel({ snapshot, windowId, fleetTokens = 0, fleetNodes =
             <li key={`g-${i}`} className="flex flex-col gap-0.5 py-2">
               <div className="flex min-w-0 items-baseline justify-between gap-2">
                 <span className="flex min-w-0 items-center gap-2"><Badge tone="danger" className="shrink-0">{t("GPT-6.2 误用", "GPT-6.2 Misuse")}</Badge><span className="min-w-0 truncate font-medium text-foreground" title={c.title}>{c.title}</span></span>
-                <span className="tnum shrink-0 font-mono text-micro text-danger">{compactCount(c.tokens)} 原始</span>
+                <span className="tnum shrink-0 font-mono text-micro text-destructive">{compactCount(c.tokens)} 原始</span>
               </div>
               <div className="tnum text-micro text-faint-foreground">{c.detail} · {c.calls} 步 · 常规编码应切至 Ark DS Flash 0.6×</div>
             </li>

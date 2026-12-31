@@ -1,5 +1,6 @@
 import {
   ChevronRight,
+  Command,
   FolderKanban,
   House,
   KeyRound,
@@ -26,10 +27,28 @@ import { prefetchIntent, type PrefetchTarget } from "../routePrefetch";
 import type { TransportHealth } from "../stream";
 import { THEME_CHOICES, THEME_EVENT, THEME_KEY, useTheme, type ThemeChoice } from "../theme";
 import { browserStorage, readStoredText } from "../browserStorage";
-import { PaletteButton } from "./CommandPalette";
 import { useStoredChoice } from "./ViewToggle";
 import { sseUp } from "../linkHealth";
 import { BTN_ICON, BTN_PRIMARY, FOCUS_RING_INSET, cx, useLinkHealth, useLocale } from "./ui";
+
+const PALETTE_OPEN_EVENT = "spawn:command-palette";
+const isMacPlatform = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+
+function PaletteButton() {
+  const { t } = useLocale();
+  const keys = isMacPlatform() ? "⌘K" : "Ctrl+K";
+  return (
+    <button
+      type="button"
+      onClick={(e) => window.dispatchEvent(new CustomEvent(PALETTE_OPEN_EVENT, { detail: e.currentTarget }))}
+      title={t(`命令面板（${keys}）`, `Command palette (${keys})`)}
+      aria-label={t("命令面板", "Command palette")}
+      className={cx(BTN_ICON, FOCUS_RING_INSET)}
+    >
+      <Command size={13} strokeWidth={2} aria-hidden="true" />
+    </button>
+  );
+}
 
 export interface HumanCount {
   count: number | null;
@@ -258,14 +277,11 @@ function MasterAction(p: {
   readOnly: boolean;
   onOpenMaster?: () => void;
   variant: "desktop" | "compact" | "mobile";
-  quiet?: boolean;
 }) {
   const { t } = useLocale();
   const mobile = p.variant === "mobile";
   const compact = p.variant === "compact";
   if (!p.readOnly && p.onOpenMaster) {
-    const quietTone =
-      "inline-flex items-center justify-center rounded-control border border-surface-border bg-surface font-medium text-foreground shadow-hairline transition-colors hover:bg-surface-hover";
     const btn = (
       <button
         type="button"
@@ -274,7 +290,7 @@ function MasterAction(p: {
         title={t("发消息给主控", "Message Master")}
         aria-label={t("发消息给主控", "Message Master")}
         className={cx(
-          p.quiet ? quietTone : BTN_PRIMARY,
+          BTN_PRIMARY,
           mobile
             ? "h-9 gap-1.5 px-3 text-caption pointer-coarse:h-11"
             : cx("gap-2 pointer-coarse:min-h-11", compact ? "size-9 px-0" : "h-9 w-full text-label"),
@@ -284,7 +300,6 @@ function MasterAction(p: {
         <MessageSquareText
           size={mobile ? 13 : 15}
           strokeWidth={2}
-          className={p.quiet ? "text-accent-ink" : undefined}
           aria-hidden="true"
         />
         {!compact && <span className={mobile ? undefined : "truncate"}>{mobile ? t("主控", "Master") : t("发消息给主控", "Message Master")}</span>}
@@ -343,7 +358,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           readOnly={p.readOnly ?? false}
           onOpenMaster={p.onOpenMaster}
           variant={compact ? "compact" : "desktop"}
-          quiet={p.view === "fleet" && (p.attention.count ?? 0) > 0}
         />
         <SideTabList view={p.view} compact={compact} attention={p.attention} onNavigate={p.onNavigate} />
       </div>
@@ -429,7 +443,7 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
 
   return (
     <>
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 md:hidden">
+      <header className="flex min-h-14 shrink-0 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 pt-[env(safe-area-inset-top,0px)] md:hidden">
         <button
           ref={triggerRef}
           type="button"
@@ -459,7 +473,7 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
           <div
             aria-hidden="true"
             onClick={() => setDrawerOpen(false)}
-            className="animate-fade-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+            className="animate-fade-in sp-backdrop absolute inset-0 bg-black/55"
           />
           <aside
             ref={drawerRef}
@@ -467,7 +481,7 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
             role="dialog"
             aria-modal="true"
             aria-label={t("侧边导航栏", "Side navigation")}
-            className="relative flex h-full w-72 max-w-[85vw] flex-col border-r border-sidebar-border bg-sidebar shadow-[var(--floating-shadow)] focus:outline-none"
+            className="relative flex h-full w-72 max-w-[85vw] flex-col border-r border-sidebar-border bg-sidebar pt-[env(safe-area-inset-top,0px)] pb-[env(safe-area-inset-bottom,0px)] shadow-[var(--floating-shadow)] focus:outline-none"
           >
             <div className="flex h-12 shrink-0 items-center justify-between border-b border-sidebar-border px-3.5">
               <Brand />

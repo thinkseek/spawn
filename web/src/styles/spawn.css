@@ -242,6 +242,7 @@
 
 @keyframes spawn-drawer-in { from { transform: translateX(24px); opacity: 0; } }
 @keyframes spawn-fade-in { from { opacity: 0; } }
+@keyframes spawn-enter-up { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @keyframes spawn-live-edge { 0%, 100% { opacity: 0.9; } 50% { opacity: 0.3; } }
 @keyframes agent-observe-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 @keyframes presence-steam {
@@ -443,9 +444,46 @@
   color: var(--presence-ink);
 }
 
-.animate-drawer-in { animation: spawn-drawer-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
-.animate-fade-in { animation: spawn-fade-in 160ms ease both; }
+.animate-drawer-in { animation: spawn-drawer-in var(--dur-enter, 180ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both; }
+.animate-fade-in { animation: spawn-fade-in var(--dur-exit, 140ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)) both; }
+.animate-enter-up { animation: spawn-enter-up var(--dur-enter, 180ms) var(--ease-spring-crisp, cubic-bezier(0.22, 1, 0.36, 1)) both; }
 .animate-live-edge { animation: spawn-live-edge 2.4s ease-in-out infinite; }
+
+/* Compositor-only tactile press (<60ms perceived feedback) and 1px hairline hover sheen. */
+.sp-press {
+  transition: transform var(--dur-press, 90ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    opacity var(--dur-press, 90ms) ease,
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+.sp-press:active:not(:disabled) { transform: scale(0.985); }
+
+.sp-sheen {
+  transition: transform var(--dur-press, 90ms) var(--ease-out-expo, cubic-bezier(0.16, 1, 0.3, 1)),
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+.sp-sheen:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px var(--line-strong), inset 0 1px 0 color-mix(in oklch, var(--ink) 7%, transparent);
+}
+.sp-sheen:active:not(:disabled) { transform: scale(0.985); }
+
+/* macOS / iOS Safari glass scrim parity. */
+.sp-backdrop {
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+/* Defer off-screen layout & paint work on long card/list collections (INP < 40ms). */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 72px;
+}
+.cv-auto-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 160px;
+}
 
 .font-mono,
 pre,
@@ -641,6 +679,7 @@ body .ui-buttonc[data-variant="primary"]:disabled {
 @media (prefers-reduced-motion: reduce) {
   .animate-drawer-in,
   .animate-fade-in,
+  .animate-enter-up,
   .animate-live-edge,
   .animate-ping,
   .presence-anim-steam,
@@ -657,5 +696,13 @@ body .ui-buttonc[data-variant="primary"]:disabled {
   .agent-observe-notice-dot[data-attach-dot="connecting"],
   .agent-observe-notice-dot[data-attach-dot="reconnecting"] {
     animation: none;
+  }
+  .sp-press,
+  .sp-sheen {
+    transition: none;
+  }
+  .sp-press:active:not(:disabled),
+  .sp-sheen:active:not(:disabled) {
+    transform: none;
   }
 }

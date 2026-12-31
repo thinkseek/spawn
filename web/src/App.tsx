@@ -44,7 +44,7 @@ import { markNeedsHuman, needsHuman } from "./attention";
 import { RouteErrorBoundary, retryableLazy } from "./components/RouteErrorBoundary";
 import { MobileNav, Sidebar } from "./components/Sidebar";
 import { AuthGateShell } from "./components/AuthGateShell";
-import { CommandPalette } from "./components/CommandPalette";
+import { isPaletteShortcut } from "./commandPalette";
 import { useAttentionAlerts } from "./attentionAlerts";
 import { actionDestination, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
 import { HOME_URL } from "./homeApi";
@@ -115,6 +115,7 @@ const lazyOf = <M, C extends ComponentType<any>>(load: () => Promise<M>, pick: (
 
 const loadNewChat = () => import("./components/NewChatDialog");
 const NewChatDialog = lazyOf(loadNewChat, (m) => m.NewChatDialog);
+const CommandPalette = lazyOf(() => import("./components/CommandPalette"), (m) => m.CommandPalette);
 const TokenGate = lazyOf(() => import("./components/TokenGate"), (m) => m.TokenGate);
 
 const LOADERS = {
@@ -961,6 +962,33 @@ function DashboardShellBody(p: {
   const [masterOpen, setMasterOpen] = useState(false);
   const [masterContext, setMasterContext] = useState<MasterContext | undefined>(undefined);
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteFocusRef = useRef<HTMLElement | null>(null);
+  const closePalette = useCallback((restore: boolean) => {
+    if (restore && paletteFocusRef.current?.isConnected) paletteFocusRef.current.focus();
+    paletteFocusRef.current = null;
+    setPaletteOpen(false);
+  }, []);
+  useEffect(() => {
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const open = (invoker = document.activeElement as HTMLElement | null) => {
+      paletteFocusRef.current = invoker;
+      setPaletteOpen(true);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (!isPaletteShortcut(e, (e.target as Element | null)?.closest?.(".xterm") != null, mac)) return;
+      e.preventDefault();
+      if (paletteOpen) closePalette(true);
+      else open();
+    };
+    const onOpen = (e: Event) => open((e as CustomEvent<HTMLElement | null>).detail ?? undefined);
+    window.addEventListener("keydown", onKey);
+    if (!paletteOpen) window.addEventListener("spawn:command-palette", onOpen);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("spawn:command-palette", onOpen);
+    };
+  }, [paletteOpen, closePalette]);
   const openMaster = useCallback(() => {
     setMasterContext(undefined);
     setMasterOpen(true);
@@ -1232,9 +1260,9 @@ function DashboardShellBody(p: {
       ? {
           label: t("首页分区", "Home sections"),
           tabs: [
-            makeTab("fleet", "系统总览", "Overview", { view: "fleet", detail: null }, view === "fleet"),
-            makeTab("inbox", "待处理中心", "Action Inbox", { view: "inbox", detail: null }, view === "inbox", undefined, humanCount.count),
-            makeTab("graft", "Graft 监控", "Graft Monitor", { view: "graft", detail: null }, view === "graft"),
+            makeTab("fleet", "系统总览", "Overview", { view: "fleet", detail: null }, view === "fleet", undefined, undefined, "总览", "Overview"),
+            makeTab("inbox", "待处理中心", "Action Inbox", { view: "inbox", detail: null }, view === "inbox", undefined, humanCount.count, "待办", "Inbox"),
+            makeTab("graft", "Graft 监控", "Graft Monitor", { view: "graft", detail: null }, view === "graft", undefined, undefined, "Graft", "Graft"),
           ],
           trailing: <LinkHealthBadge compact />,
         }
@@ -1286,17 +1314,24 @@ function DashboardShellBody(p: {
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
       <MobileNav {...navProps} />
       <Sidebar {...navProps} />
-      <CommandPalette
-        data={{
-          agents: fleetPoll.data?.agents ?? [],
-          names: pollNames,
-          terminals: peekGlobalAgents,
-          missions: missions.data?.missions ?? [],
-          nodes: home.data?.cluster.nodes ?? [],
-          onOpenMaster: isReadOnly ? undefined : openMaster,
-          onOpenDevices: openDevices,
-        }}
-      />
+      {paletteOpen && (
+        <RouteErrorBoundary resetKey="command-palette">
+          <Suspense fallback={null}>
+            <CommandPalette
+              onClose={closePalette}
+              data={{
+                agents: fleetPoll.data?.agents ?? [],
+                names: pollNames,
+                terminals: peekGlobalAgents,
+                missions: missions.data?.missions ?? [],
+                nodes: home.data?.cluster.nodes ?? [],
+                onOpenMaster: isReadOnly ? undefined : openMaster,
+                onOpenDevices: openDevices,
+              }}
+            />
+          </Suspense>
+        </RouteErrorBoundary>
+      )}
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <ServerStallBanner />
@@ -1454,12 +1489,14 @@ function DashboardShellBody(p: {
 
       {newChatOpen && !isReadOnly && (
         <RouteErrorBoundary resetKey="new-chat-dialog">
-          <NewChatDialog
-            missions={missions.data?.missions ?? []}
-            initialMissionId={newChatMissionId}
-            role={tokenRole}
-            onClose={() => setNewChatOpen(false)}
-          />
+          <Suspense fallback={null}>
+            <NewChatDialog
+              missions={missions.data?.missions ?? []}
+              initialMissionId={newChatMissionId}
+              role={tokenRole}
+              onClose={() => setNewChatOpen(false)}
+            />
+          </Suspense>
         </RouteErrorBoundary>
       )}
       {masterOpen && !isReadOnly && (

@@ -238,8 +238,8 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
       >
         <div
           className={cx(
-            "sticky top-0 z-[1] hidden h-8 items-center gap-3 border-b border-surface-border",
-            "bg-page-canvas/95 px-4 backdrop-blur md:grid sm:px-5",
+            "sp-backdrop sticky top-0 z-[1] hidden h-8 items-center gap-3 border-b border-surface-border",
+            "bg-page-canvas/95 px-4 md:grid sm:px-5",
             CAPS_LABEL,
             COLUMNS,
           )}
@@ -267,7 +267,7 @@ function EventList({ events, header }: { events: TimelineEvent[]; header: ReactN
                 )}
                 <li
                   className={cx(
-                    "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-0.5 border-b",
+                    "cv-auto grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-0.5 border-b",
                     "border-surface-border/60 px-4 py-2 transition-colors hover:bg-surface-hover sm:px-5",
                     "md:min-h-9 md:items-center md:py-1.5",
                     COLUMNS,

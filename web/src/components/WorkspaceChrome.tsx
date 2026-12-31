@@ -59,7 +59,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
       : undefined;
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-3 py-2 sm:px-5">
+    <div className="flex shrink-0 flex-nowrap items-center gap-2 border-b border-surface-border bg-surface px-3 py-1.5 sm:flex-wrap sm:px-5 sm:py-2">
       <nav
         ref={navRef}
         aria-label={p.label}
@@ -67,7 +67,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
         data-fade-left={fade.left || undefined}
         data-fade-right={fade.right || undefined}
         style={fadeMask ? { WebkitMaskImage: fadeMask, maskImage: fadeMask } : undefined}
-        className="flex min-w-0 flex-nowrap items-center gap-0.5 overflow-x-auto sm:gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex min-w-0 flex-1 flex-nowrap items-center gap-0.5 overflow-x-auto sm:flex-none sm:gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {p.tabs.map((tab) => (
           <a
@@ -78,7 +78,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
-              "inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2 text-caption font-medium transition-colors sm:px-2.5 pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center",
+              "sp-press inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2 text-caption font-medium sm:px-2.5 pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center",
               tab.active
                 ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -102,7 +102,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
         ))}
       </nav>
       {p.trailing && (
-        <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">{p.trailing}</div>
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">{p.trailing}</div>
       )}
     </div>
   );
