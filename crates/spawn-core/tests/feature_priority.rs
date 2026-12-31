@@ -182,3 +182,132 @@ fn effect_probe_boosts_verified_not_live_and_parks_consumerless_assets() {
     assert_eq!(parked.band, PriorityBand::P2);
     assert!(parked.priority_score <= 25);
 }
+
+#[test]
+fn feature_priority_cairn_kernel_enums_and_extremes() {
+    use spawn_core::feature_priority_verified as fp;
+
+    // Exhaustive enum from_i32/as_i32 roundtrips and out-of-range rejections.
+    for code in 0..=2 {
+        assert_eq!(
+            fp::SpawnFeaturePriorityChainTier::from_i32(code)
+                .unwrap()
+                .as_i32(),
+            code
+        );
+        assert_eq!(
+            fp::SpawnFeaturePriorityPriorityBand::from_i32(code)
+                .unwrap()
+                .as_i32(),
+            code
+        );
+        assert_eq!(
+            fp::SpawnFeaturePriorityEffectProbe::from_i32(code)
+                .unwrap()
+                .as_i32(),
+            code
+        );
+    }
+    for code in 0..=3 {
+        assert_eq!(
+            fp::SpawnFeaturePriorityLiveTruth::from_i32(code)
+                .unwrap()
+                .as_i32(),
+            code
+        );
+    }
+    assert_eq!(fp::SpawnFeaturePriorityChainTier::from_i32(-1), None);
+    assert_eq!(fp::SpawnFeaturePriorityChainTier::from_i32(3), None);
+    assert_eq!(fp::SpawnFeaturePriorityPriorityBand::from_i32(-1), None);
+    assert_eq!(fp::SpawnFeaturePriorityPriorityBand::from_i32(3), None);
+    assert_eq!(fp::SpawnFeaturePriorityEffectProbe::from_i32(-1), None);
+    assert_eq!(fp::SpawnFeaturePriorityEffectProbe::from_i32(3), None);
+    assert_eq!(fp::SpawnFeaturePriorityLiveTruth::from_i32(-1), None);
+    assert_eq!(fp::SpawnFeaturePriorityLiveTruth::from_i32(4), None);
+
+    // Extreme i64 safety and output bounds across all arithmetic/aging ops.
+    let extremes = [
+        i64::MIN,
+        -1,
+        0,
+        1,
+        100,
+        1_799_999,
+        1_800_000,
+        3_599_999,
+        3_600_000,
+        90_000_000_000_000_000,
+        i64::MAX - 1,
+        i64::MAX,
+    ];
+    for v in extremes {
+        let band = fp::spawn_feature_priority_band_from_score(v);
+        assert!((0..=2).contains(&fp::spawn_feature_priority_queue_rank(band)));
+        assert_eq!(
+            fp::spawn_feature_priority_aged_gate_job_priority(band, true, v),
+            8
+        );
+        let non_repair = fp::spawn_feature_priority_aged_gate_job_priority(band, false, v);
+        assert!((0..=6).contains(&non_repair));
+
+        assert!(fp::spawn_feature_priority_cross_repo_effective_fan(v, false) >= 0);
+        assert!(fp::spawn_feature_priority_cross_repo_effective_fan(v, true) >= 4);
+        assert!((0..=100).contains(&fp::spawn_feature_priority_normalize_pct(v, v)));
+        assert!((0..=100).contains(&fp::spawn_feature_priority_normalize_pct(v, i64::MAX)));
+        assert_eq!(fp::spawn_feature_priority_normalize_pct(v, 0), 0);
+
+        for tier in [
+            fp::SpawnFeaturePriorityChainTier::Main,
+            fp::SpawnFeaturePriorityChainTier::Core,
+            fp::SpawnFeaturePriorityChainTier::Support,
+        ] {
+            let fat = fp::spawn_feature_priority_fatality_score(tier, v, v);
+            assert!((30..=100).contains(&fat));
+        }
+
+        let active = fp::spawn_feature_priority_weighted_priority_score(
+            v,
+            v,
+            v,
+            fp::SpawnFeaturePriorityEffectProbe::Active,
+        );
+        let parked = fp::spawn_feature_priority_weighted_priority_score(
+            v,
+            v,
+            v,
+            fp::SpawnFeaturePriorityEffectProbe::Parked,
+        );
+        assert!((0..=100).contains(&active));
+        assert!((0..=25).contains(&parked));
+    }
+}
+
+#[test]
+fn feature_priority_cairn_kernel_unproven_penalty_truth_table() {
+    use spawn_core::feature_priority_verified::{
+        SpawnFeaturePriorityEffectProbe as Eff, SpawnFeaturePriorityLiveTruth as Truth,
+        spawn_feature_priority_unproven_penalty,
+    };
+
+    let mut cases = 0;
+    for eff in [Eff::NotDeclared, Eff::Active, Eff::Parked] {
+        for truth in [Truth::Live, Truth::Verified, Truth::Other, Truth::Absent] {
+            for has_spec in [false, true] {
+                let want = match (eff, truth, has_spec) {
+                    (Eff::Active, Truth::Verified, _) => 10,
+                    (Eff::Parked, _, _)
+                    | (_, Truth::Live | Truth::Verified, _)
+                    | (_, Truth::Absent, true) => 0,
+                    (_, Truth::Other, _) | (_, Truth::Absent, false) => 15,
+                };
+                assert_eq!(
+                    spawn_feature_priority_unproven_penalty(eff, truth, has_spec),
+                    want,
+                    "eff={eff:?} truth={truth:?} has_spec={has_spec}"
+                );
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 24);
+}

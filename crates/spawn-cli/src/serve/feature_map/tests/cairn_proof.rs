@@ -19,7 +19,7 @@ const INTENT_KERNELS: [&str; 4] = [
     "task_lifecycle",
 ];
 
-const SPEC_KERNELS: [(&str, &str); 15] = [
+const SPEC_KERNELS: [(&str, &str); 16] = [
     (
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs",
@@ -39,6 +39,10 @@ const SPEC_KERNELS: [(&str, &str); 15] = [
     (
         "effect_scoring",
         "crates/spawn-core/src/grading/resource_router/effect_scoring_verified.rs",
+    ),
+    (
+        "feature_priority",
+        "crates/spawn-core/src/feature_priority_verified.rs",
     ),
     (
         "feature_truth_rollup",

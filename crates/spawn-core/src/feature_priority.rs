@@ -6,7 +6,55 @@ use std::hash::BuildHasher;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const CROSS_REPO_FAN_BONUS: usize = 4;
+use crate::feature_priority_verified::{
+    SpawnFeaturePriorityChainTier, SpawnFeaturePriorityEffectProbe, SpawnFeaturePriorityLiveTruth,
+    SpawnFeaturePriorityPriorityBand, spawn_feature_priority_aged_band,
+    spawn_feature_priority_aged_gate_job_priority, spawn_feature_priority_band_from_score,
+    spawn_feature_priority_cross_repo_effective_fan, spawn_feature_priority_fatality_base,
+    spawn_feature_priority_fatality_score, spawn_feature_priority_gate_job_priority,
+    spawn_feature_priority_normalize_pct, spawn_feature_priority_queue_rank,
+    spawn_feature_priority_unproven_penalty, spawn_feature_priority_weighted_priority_score,
+};
+
+fn sat_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn to_u32(value: i64) -> u32 {
+    u32::try_from(value.max(0)).unwrap_or(u32::MAX)
+}
+
+fn to_cairn_tier(tier: ChainTier) -> SpawnFeaturePriorityChainTier {
+    match tier {
+        ChainTier::Main => SpawnFeaturePriorityChainTier::Main,
+        ChainTier::Core => SpawnFeaturePriorityChainTier::Core,
+        ChainTier::Support => SpawnFeaturePriorityChainTier::Support,
+    }
+}
+
+fn to_cairn_band(band: PriorityBand) -> SpawnFeaturePriorityPriorityBand {
+    match band {
+        PriorityBand::P0 => SpawnFeaturePriorityPriorityBand::P0,
+        PriorityBand::P1 => SpawnFeaturePriorityPriorityBand::P1,
+        PriorityBand::P2 => SpawnFeaturePriorityPriorityBand::P2,
+    }
+}
+
+fn from_cairn_band(band: SpawnFeaturePriorityPriorityBand) -> PriorityBand {
+    match band {
+        SpawnFeaturePriorityPriorityBand::P0 => PriorityBand::P0,
+        SpawnFeaturePriorityPriorityBand::P1 => PriorityBand::P1,
+        SpawnFeaturePriorityPriorityBand::P2 => PriorityBand::P2,
+    }
+}
+
+fn to_cairn_effect(state: EffectProbeState) -> SpawnFeaturePriorityEffectProbe {
+    match state {
+        EffectProbeState::NotDeclared {} => SpawnFeaturePriorityEffectProbe::NotDeclared,
+        EffectProbeState::Active {} => SpawnFeaturePriorityEffectProbe::Active,
+        EffectProbeState::Parked {} => SpawnFeaturePriorityEffectProbe::Parked,
+    }
+}
 
 /// Continuous queue wait threshold (`30 min`) per anti-starvation priority promotion step.
 pub const AGING_STEP_MS: i64 = 30 * 60 * 1_000;
@@ -38,12 +86,8 @@ impl ChainTier {
     }
     /// Base fatality score (`0..=100`).
     #[must_use]
-    pub const fn fatality_base(self) -> u32 {
-        match self {
-            Self::Main => 85,
-            Self::Core => 60,
-            Self::Support => 30,
-        }
+    pub fn fatality_base(self) -> u32 {
+        to_u32(spawn_feature_priority_fatality_base(to_cairn_tier(self)))
     }
     /// Parse a registry tier string.
     #[must_use]
@@ -71,14 +115,8 @@ pub enum PriorityBand {
 impl PriorityBand {
     /// Derive priority band from `0..=100` score.
     #[must_use]
-    pub const fn from_score(score: u32) -> Self {
-        if score >= 75 {
-            Self::P0
-        } else if score >= 50 {
-            Self::P1
-        } else {
-            Self::P2
-        }
+    pub fn from_score(score: u32) -> Self {
+        from_cairn_band(spawn_feature_priority_band_from_score(i64::from(score)))
     }
     /// Canonical label (`"P0"`, `"P1"`, `"P2"`).
     #[must_use]
@@ -91,43 +129,35 @@ impl PriorityBand {
     }
     /// Remote gate job priority weight (strictly below `OWNER_PRIORITY = 10`).
     #[must_use]
-    pub const fn gate_job_priority(self, is_main_green_repair: bool) -> i32 {
-        if is_main_green_repair {
-            8
-        } else {
-            match self {
-                Self::P0 => 6,
-                Self::P1 => 3,
-                Self::P2 => 0,
-            }
-        }
+    pub fn gate_job_priority(self, is_main_green_repair: bool) -> i32 {
+        i32::try_from(spawn_feature_priority_gate_job_priority(
+            to_cairn_band(self),
+            is_main_green_repair,
+        ))
+        .unwrap_or(0)
     }
     /// Local gate queue sort rank (lower runs first).
     #[must_use]
-    pub const fn queue_rank(self) -> u8 {
-        match self {
-            Self::P0 => 0,
-            Self::P1 => 1,
-            Self::P2 => 2,
-        }
+    pub fn queue_rank(self) -> u8 {
+        u8::try_from(spawn_feature_priority_queue_rank(to_cairn_band(self))).unwrap_or(2)
     }
     /// Anti-starvation aged band: promote 1 tier per 30 min waiting (capped at `P0`).
     #[must_use]
-    pub const fn aged(self, wait_ms: i64) -> Self {
-        if wait_ms <= 0 {
-            return self;
-        }
-        let steps = wait_ms / AGING_STEP_MS;
-        match (self, steps) {
-            (Self::P1, 0) | (Self::P2, 1) => Self::P1,
-            (Self::P2, 0) => Self::P2,
-            _ => Self::P0,
-        }
+    pub fn aged(self, wait_ms: i64) -> Self {
+        from_cairn_band(spawn_feature_priority_aged_band(
+            to_cairn_band(self),
+            wait_ms,
+        ))
     }
     /// Remote gate priority weight with anti-starvation aging (never preempts red-main repair `8`).
     #[must_use]
-    pub const fn aged_gate_job_priority(self, is_main_green_repair: bool, wait_ms: i64) -> i32 {
-        self.aged(wait_ms).gate_job_priority(is_main_green_repair)
+    pub fn aged_gate_job_priority(self, is_main_green_repair: bool, wait_ms: i64) -> i32 {
+        i32::try_from(spawn_feature_priority_aged_gate_job_priority(
+            to_cairn_band(self),
+            is_main_green_repair,
+            wait_ms,
+        ))
+        .unwrap_or(0)
     }
 }
 
@@ -338,25 +368,21 @@ fn has_cross_repo_surface(files: &[String], tags: &[String]) -> bool {
 }
 
 fn unproven_penalty_for(cap: &CapabilityInput<'_>, signals: &LiveSignals<'_>) -> u32 {
-    if matches!(cap.effect_state, EffectProbeState::Parked {}) {
-        return 0;
-    }
-    match signals.truth_kinds.get(cap.id).copied() {
-        Some("verified") if matches!(cap.effect_state, EffectProbeState::Active {}) => 10,
-        Some("live" | "verified") => 0,
-        Some(_) => 15,
-        None => u32::from(!cap.has_verification_spec) * 15,
-    }
+    let live_truth = match signals.truth_kinds.get(cap.id).copied() {
+        Some("live") => SpawnFeaturePriorityLiveTruth::Live,
+        Some("verified") => SpawnFeaturePriorityLiveTruth::Verified,
+        Some(_) => SpawnFeaturePriorityLiveTruth::Other,
+        None => SpawnFeaturePriorityLiveTruth::Absent,
+    };
+    to_u32(spawn_feature_priority_unproven_penalty(
+        to_cairn_effect(cap.effect_state),
+        live_truth,
+        cap.has_verification_spec,
+    ))
 }
 
-/// Score capabilities from inputs, deduplicated code churn, and live signals.
-#[must_use]
-pub fn score_capabilities(
-    inputs: &[CapabilityInput<'_>],
-    churn: &GitChurn,
-    signals: &LiveSignals<'_>,
-) -> PriorityReport {
-    let mut owners: HashMap<&str, usize> = HashMap::new();
+fn owner_counts<'a>(inputs: &[CapabilityInput<'a>]) -> HashMap<&'a str, usize> {
+    let mut owners: HashMap<&'a str, usize> = HashMap::new();
     for cap in inputs {
         for p in cap
             .files
@@ -367,6 +393,17 @@ pub fn score_capabilities(
             *owners.entry(p).or_insert(0) += 1;
         }
     }
+    owners
+}
+
+/// Score capabilities from inputs, deduplicated code churn, and live signals.
+#[must_use]
+pub fn score_capabilities(
+    inputs: &[CapabilityInput<'_>],
+    churn: &GitChurn,
+    signals: &LiveSignals<'_>,
+) -> PriorityReport {
+    let owners = owner_counts(inputs);
     let raw: Vec<_> = inputs
         .iter()
         .enumerate()
@@ -385,7 +422,11 @@ pub fn score_capabilities(
                 }
             }
             let cross = has_cross_repo_surface(cap.files, cap.tags);
-            let eff_fan = cap.fan_in + if cross { CROSS_REPO_FAN_BONUS } else { 0 };
+            let eff_fan = usize::try_from(spawn_feature_priority_cross_repo_effective_fan(
+                sat_i64(cap.fan_in as u64),
+                cross,
+            ))
+            .unwrap_or(usize::MAX);
             let friction = signals.friction_hits.get(cap.id).copied().unwrap_or(0);
             let unproven = unproven_penalty_for(cap, signals);
             (
@@ -412,18 +453,25 @@ pub fn score_capabilities(
                         .unwrap_or(usize::MAX)
                         .max(1)
                 };
-                let heat_score = u32::try_from((centi * 100) / max_centi).unwrap_or(100);
-                let blast_score = u32::try_from((eff_fan * 100) / max_fan).unwrap_or(100);
-                let fatality_score = (cap.chain_tier.fatality_base()
-                    + unproven_penalty
-                    + u32::try_from(friction_hits.min(3)).unwrap_or(3) * 5)
-                    .min(100);
-                let raw_priority =
-                    ((55 * fatality_score + 30 * heat_score + 15 * blast_score) / 100).min(100);
-                let priority_score = match cap.effect_state {
-                    EffectProbeState::Parked {} => raw_priority.min(25),
-                    _ => raw_priority,
-                };
+                let heat_score = to_u32(spawn_feature_priority_normalize_pct(
+                    sat_i64(centi),
+                    sat_i64(max_centi),
+                ));
+                let blast_score = to_u32(spawn_feature_priority_normalize_pct(
+                    sat_i64(eff_fan as u64),
+                    sat_i64(max_fan as u64),
+                ));
+                let fatality_score = to_u32(spawn_feature_priority_fatality_score(
+                    to_cairn_tier(cap.chain_tier),
+                    i64::from(unproven_penalty),
+                    sat_i64(friction_hits as u64),
+                ));
+                let priority_score = to_u32(spawn_feature_priority_weighted_priority_score(
+                    i64::from(fatality_score),
+                    i64::from(heat_score),
+                    i64::from(blast_score),
+                    to_cairn_effect(cap.effect_state),
+                ));
                 CapabilityPriority {
                     id: cap.id.into(),
                     domain: cap.domain.into(),

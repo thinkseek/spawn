@@ -129,6 +129,11 @@ pub mod event;
 pub mod feature_coverage;
 pub mod feature_deps;
 pub mod feature_priority;
+/// Cairn-verified zero-unsafe capability priority scoring, band, aging, and gate-priority kernel
+/// (`spec/cairn/feature_priority.ca`, `spec/cairn/feature_priority.proof.json`).
+#[allow(missing_docs, clippy::manual_range_contains, clippy::manual_clamp)]
+#[rustfmt::skip]
+pub mod feature_priority_verified;
 pub mod follow_up;
 pub mod grading;
 pub mod id;

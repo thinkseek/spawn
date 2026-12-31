@@ -181,7 +181,7 @@ recomputes state.
 
 ### 9.1 Capability priority
 
-`spawn features priority [--days <N>] [--root <dir>] [--registry <file>] [--json]` (backed by the zero-IO `spawn_core::feature_priority` kernel) ranks capabilities with `score = (55 * fatality + 30 * heat + 15 * blast) / 100` (`P0: 75–100`, `P1: 50–74`, `P2: 0–49`):
+`spawn features priority [--days <N>] [--root <dir>] [--registry <file>] [--json]` (backed by the zero-IO `spawn_core::feature_priority` kernel and its Cairn-verified `spec/cairn/feature_priority.ca` -> `spawn_core::feature_priority_verified` module) ranks capabilities with `score = (55 * fatality + 30 * heat + 15 * blast) / 100` (`P0: 75–100`, `P1: 50–74`, `P2: 0–49`):
 
 - **SSOT `chain_tier` (`Fatality 55%`)**: declared directly in `docs/feature-map/registry.json` (`main = 85`, `core = 60`, `support = 30`, default `support`). Adds `+15` when live `single_truth` is unproven/undefined/drift (offline CLI falls back to missing `verification` spec), `+10` when an active `effect_probe` is declared and the capability is `verified` in code but not yet `live` in production, plus `+5` per recent system-friction hit (capped at `+15`), clamped to `100`. Capabilities declaring `effect_probe: {"kind": "parked_until_consumer", ...}` carry `0` unproven penalty and are capped in `P2` (`<= 25`) so parked assets never steal active compute.
 - **Deduplicated code heat (`Heat 30%`)**: counts unique commits over non-doc/non-lockfile code paths (`docs/**`, `*.md`, `*.txt`, lockfiles excluded) and splits shared-file commit credit proportionally across owning capabilities (`100 / owners`) so shared files are never double-counted. `top_hotspots` lists up to 12 code files.

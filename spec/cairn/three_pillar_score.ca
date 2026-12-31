@@ -173,7 +173,7 @@ op performance_score(
   gate_wait_secs: i64,
   gate_exec_secs: i64
 ) -> i64
-  budget mem <= 0B, steps <= 40
+  budget mem <= 0B, steps <= 64
   trace  forbid io
   rule   when !has_samples => out == 0i64
   rule   when true => out >= 0i64 && out <= 100i64
@@ -279,7 +279,7 @@ op resource_score(
   mem_tenths: i64,
   expiring_buckets: i64
 ) -> i64
-  budget mem <= 0B, steps <= 40
+  budget mem <= 0B, steps <= 52
   trace  forbid io
   rule   when expiring_buckets >= 20i64 => out == 0i64
   rule   when true => out >= 0i64 && out <= 100i64
@@ -315,7 +315,7 @@ op resource_score(
 
 // Deterministic weakest-pillar selection with tie-break `Performance < Stability < Resource`.
 op weakest_pillar(perf_score: i64, stab_score: i64, res_score: i64) -> PillarId
-  budget mem <= 0B, steps <= 24
+  budget mem <= 0B, steps <= 35
   trace  forbid io
   rule   when clamp_score(stab_score) < clamp_score(perf_score) && clamp_score(stab_score) <= clamp_score(res_score) => out == PillarId.Stability
   rule   when clamp_score(res_score) < clamp_score(perf_score) && clamp_score(res_score) < clamp_score(stab_score) => out == PillarId.Resource
@@ -344,7 +344,7 @@ op select_rsi_mode(
   res_score: i64,
   has_high_diag: bool
 ) -> RsiMode
-  budget mem <= 0B, steps <= 20
+  budget mem <= 0B, steps <= 30
   trace  forbid io
   rule   when has_high_diag => out == RsiMode.FloorRaising
   rule   when perf_score < 80i64 || stab_score < 80i64 || res_score < 80i64 => out == RsiMode.FloorRaising

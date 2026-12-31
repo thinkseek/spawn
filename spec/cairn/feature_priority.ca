@@ -1,0 +1,310 @@
+// Formally verified capability importance & priority scoring kernel for
+// `crates/spawn-core/src/feature_priority.rs`.
+//
+// Mirrors exact production constants and formulas:
+//   - ChainTier fatality bases: Main=85, Core=60, Support=30.
+//   - PriorityBand thresholds: P0 >= 75, P1 = 50..=74, P2 = 0..=49.
+//   - Queue ranks: P0=0, P1=1, P2=2.
+//   - Gate job priorities: red-main repair=8, P0=6, P1=3, P2=0 (strictly < OWNER_PRIORITY=10).
+//   - Anti-starvation aging: promote 1 tier per 30m (1_800_000ms), capped at P0;
+//     aged non-repair jobs never preempt red-main repair (8).
+//   - Unproven fatality penalty: Parked=0, Verified+Active=10, Live/Verified=0,
+//     Other=15, Absent=(has_verification_spec ? 0 : 15).
+//   - Cross-repo blast fan-in bonus: +4 (saturating at i64::MAX).
+//   - Overflow-safe percentage normalization into `[0, 100]`.
+//   - Weighted priority: `(55 * fatality + 30 * heat + 15 * blast) / 100`,
+//     capped at `25` when `EffectProbe::Parked`.
+//
+// Every op is pure (`budget mem <= 0B`, `trace forbid io`) and total across `i64`.
+
+unit spawn.feature_priority v1
+
+type ChainTier = Main | Core | Support
+type PriorityBand = P0 | P1 | P2
+type EffectProbe = NotDeclared | Active | Parked
+type LiveTruth = Live | Verified | Other | Absent
+
+// Base fatality score for a declared registry chain tier.
+op fatality_base(tier: ChainTier) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when tier == ChainTier.Main => out == 85i64
+  rule   when tier == ChainTier.Core => out == 60i64
+  rule   when tier == ChainTier.Support => out == 30i64
+  rule   when true => out >= 30i64 && out <= 85i64
+{
+  match tier {
+    ChainTier.Main => { return 85i64; }
+    ChainTier.Core => { return 60i64; }
+    ChainTier.Support => { return 30i64; }
+  }
+}
+
+// Derive closed priority band from a score (`P0 >= 75`, `P1 = 50..=74`, `P2 < 50`).
+op band_from_score(score: i64) -> PriorityBand
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when score >= 75i64 => out == PriorityBand.P0
+  rule   when score >= 50i64 && score < 75i64 => out == PriorityBand.P1
+  rule   when score < 50i64 => out == PriorityBand.P2
+{
+  if score >= 75i64 {
+    return PriorityBand.P0;
+  }
+  if score >= 50i64 {
+    return PriorityBand.P1;
+  }
+  return PriorityBand.P2;
+}
+
+// Local gate queue sort rank (lower runs first).
+op queue_rank(band: PriorityBand) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when band == PriorityBand.P0 => out == 0i64
+  rule   when band == PriorityBand.P1 => out == 1i64
+  rule   when band == PriorityBand.P2 => out == 2i64
+  rule   when true => out >= 0i64 && out <= 2i64
+{
+  match band {
+    PriorityBand.P0 => { return 0i64; }
+    PriorityBand.P1 => { return 1i64; }
+    PriorityBand.P2 => { return 2i64; }
+  }
+}
+
+// Remote gate job priority weight (strictly below OWNER_PRIORITY = 10).
+op gate_job_priority(band: PriorityBand, is_main_green_repair: bool) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when is_main_green_repair => out == 8i64
+  rule   when !is_main_green_repair && band == PriorityBand.P0 => out == 6i64
+  rule   when !is_main_green_repair && band == PriorityBand.P1 => out == 3i64
+  rule   when !is_main_green_repair && band == PriorityBand.P2 => out == 0i64
+  rule   when !is_main_green_repair => out < 8i64
+  rule   when true => out >= 0i64 && out < 10i64
+{
+  if is_main_green_repair {
+    return 8i64;
+  }
+  match band {
+    PriorityBand.P0 => { return 6i64; }
+    PriorityBand.P1 => { return 3i64; }
+    PriorityBand.P2 => { return 0i64; }
+  }
+}
+
+// Anti-starvation aged band: promote 1 tier per 30 min (1_800_000 ms), capped at P0.
+op aged_band(band: PriorityBand, wait_ms: i64) -> PriorityBand
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when wait_ms <= 0i64 => out == band
+  rule   when band == PriorityBand.P0 => out == PriorityBand.P0
+  rule   when band == PriorityBand.P1 && wait_ms >= 1800000i64 => out == PriorityBand.P0
+  rule   when band == PriorityBand.P1 && wait_ms > 0i64 && wait_ms < 1800000i64 => out == PriorityBand.P1
+  rule   when band == PriorityBand.P2 && wait_ms >= 3600000i64 => out == PriorityBand.P0
+  rule   when band == PriorityBand.P2 && wait_ms >= 1800000i64 && wait_ms < 3600000i64 => out == PriorityBand.P1
+  rule   when band == PriorityBand.P2 && wait_ms > 0i64 && wait_ms < 1800000i64 => out == PriorityBand.P2
+{
+  if wait_ms <= 0i64 {
+    return band;
+  }
+  let steps: i64 = wait_ms / 1800000i64;
+  match band {
+    PriorityBand.P0 => {
+      return PriorityBand.P0;
+    }
+    PriorityBand.P1 => {
+      if steps >= 1i64 {
+        return PriorityBand.P0;
+      }
+      return PriorityBand.P1;
+    }
+    PriorityBand.P2 => {
+      if steps >= 2i64 {
+        return PriorityBand.P0;
+      }
+      if steps == 1i64 {
+        return PriorityBand.P1;
+      }
+      return PriorityBand.P2;
+    }
+  }
+}
+
+// Aged remote gate priority weight (never preempts red-main repair = 8).
+op aged_gate_job_priority(band: PriorityBand, is_main_green_repair: bool, wait_ms: i64) -> i64
+  budget mem <= 0B, steps <= 44
+  trace  forbid io
+  rule   when is_main_green_repair => out == 8i64
+  rule   when !is_main_green_repair => out >= 0i64 && out <= 6i64
+  rule   when true => out >= 0i64 && out < 10i64
+{
+  return gate_job_priority(aged_band(band, wait_ms), is_main_green_repair);
+}
+
+// Unproven / effect-gap fatality penalty.
+op unproven_penalty(
+  effect_state: EffectProbe,
+  live_truth: LiveTruth,
+  has_verification_spec: bool
+) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when effect_state == EffectProbe.Parked => out == 0i64
+  rule   when effect_state == EffectProbe.Active && live_truth == LiveTruth.Verified => out == 10i64
+  rule   when effect_state != EffectProbe.Parked && live_truth == LiveTruth.Live => out == 0i64
+  rule   when effect_state == EffectProbe.NotDeclared && live_truth == LiveTruth.Verified => out == 0i64
+  rule   when effect_state != EffectProbe.Parked && live_truth == LiveTruth.Other => out == 15i64
+  rule   when effect_state != EffectProbe.Parked && live_truth == LiveTruth.Absent && has_verification_spec => out == 0i64
+  rule   when effect_state != EffectProbe.Parked && live_truth == LiveTruth.Absent && !has_verification_spec => out == 15i64
+  rule   when true => out == 0i64 || out == 10i64 || out == 15i64
+{
+  if effect_state == EffectProbe.Parked {
+    return 0i64;
+  }
+  match live_truth {
+    LiveTruth.Verified => {
+      if effect_state == EffectProbe.Active {
+        return 10i64;
+      }
+      return 0i64;
+    }
+    LiveTruth.Live => {
+      return 0i64;
+    }
+    LiveTruth.Other => {
+      return 15i64;
+    }
+    LiveTruth.Absent => {
+      if has_verification_spec {
+        return 0i64;
+      }
+      return 15i64;
+    }
+  }
+}
+
+// Effective blast fan-in with +4 cross-repo wire-protocol bonus (saturating on i64).
+op cross_repo_effective_fan(fan_in: i64, cross_repo: bool) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when fan_in <= 0i64 && !cross_repo => out == 0i64
+  rule   when fan_in <= 0i64 && cross_repo => out == 4i64
+  rule   when fan_in >= 0i64 && !cross_repo => out == fan_in
+  rule   when fan_in >= 0i64 && fan_in <= 9223372036854775803i64 && cross_repo => out == fan_in + 4i64
+  rule   when true => out >= 0i64
+{
+  let base: i64 = fan_in;
+  if base < 0i64 {
+    base = 0i64;
+  }
+  if !cross_repo {
+    return base;
+  }
+  if base > 9223372036854775803i64 {
+    return 9223372036854775807i64;
+  }
+  return base + 4i64;
+}
+
+// Overflow-safe integer percentage normalization into `[0, 100]`.
+op normalize_pct(value: i64, max_value: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when value <= 0i64 || max_value <= 0i64 => out == 0i64
+  rule   when max_value > 0i64 && value >= max_value => out == 100i64
+  rule   when true => out >= 0i64 && out <= 100i64
+{
+  if value <= 0i64 || max_value <= 0i64 {
+    return 0i64;
+  }
+  if value >= max_value {
+    return 100i64;
+  }
+  if value <= 90000000000000000i64 {
+    return (value * 100i64) / max_value;
+  }
+  let scaled_max: i64 = max_value / 100i64;
+  let pct: i64 = value / scaled_max;
+  if pct > 100i64 {
+    return 100i64;
+  }
+  return pct;
+}
+
+// Combined fatality score: base + unproven_penalty + min(friction_hits, 3) * 5, capped at 100.
+op fatality_score(tier: ChainTier, unproven_pen: i64, friction_hits: i64) -> i64
+  budget mem <= 0B, steps <= 32
+  trace  forbid io
+  rule   when true => out >= 30i64 && out <= 100i64
+  rule   when unproven_pen <= 0i64 && friction_hits <= 0i64 => out == fatality_base(tier)
+  rule   when tier == ChainTier.Main && unproven_pen >= 15i64 => out == 100i64
+{
+  let base: i64 = fatality_base(tier);
+  let up: i64 = unproven_pen;
+  if up < 0i64 {
+    up = 0i64;
+  }
+  if up > 100i64 {
+    up = 100i64;
+  }
+  let fh: i64 = friction_hits;
+  if fh < 0i64 {
+    fh = 0i64;
+  }
+  if fh > 3i64 {
+    fh = 3i64;
+  }
+  let total: i64 = base + up + fh * 5i64;
+  if total > 100i64 {
+    return 100i64;
+  }
+  return total;
+}
+
+// Weighted priority score: `(55 * fatality + 30 * heat + 15 * blast) / 100`,
+// capped at `25` (inside P2) when `effect_state == EffectProbe.Parked`.
+op weighted_priority_score(
+  fatality: i64,
+  heat: i64,
+  blast: i64,
+  effect_state: EffectProbe
+) -> i64
+  budget mem <= 0B, steps <= 40
+  trace  forbid io
+  rule   when true => out >= 0i64 && out <= 100i64
+  rule   when effect_state == EffectProbe.Parked => out >= 0i64 && out <= 25i64
+  rule   when effect_state != EffectProbe.Parked && fatality >= 100i64 && heat >= 100i64 && blast >= 100i64 => out == 100i64
+  rule   when fatality <= 0i64 && heat <= 0i64 && blast <= 0i64 => out == 0i64
+{
+  let f: i64 = fatality;
+  if f < 0i64 {
+    f = 0i64;
+  }
+  if f > 100i64 {
+    f = 100i64;
+  }
+  let h: i64 = heat;
+  if h < 0i64 {
+    h = 0i64;
+  }
+  if h > 100i64 {
+    h = 100i64;
+  }
+  let b: i64 = blast;
+  if b < 0i64 {
+    b = 0i64;
+  }
+  if b > 100i64 {
+    b = 100i64;
+  }
+  let raw: i64 = (55i64 * f + 30i64 * h + 15i64 * b) / 100i64;
+  if raw > 100i64 {
+    raw = 100i64;
+  }
+  if effect_state == EffectProbe.Parked && raw > 25i64 {
+    return 25i64;
+  }
+  return raw;
+}

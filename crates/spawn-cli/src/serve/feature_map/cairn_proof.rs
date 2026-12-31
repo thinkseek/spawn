@@ -82,7 +82,7 @@ macro_rules! spec_kernel {
     };
 }
 
-const SPEC_KERNELS: [SpecKernel; 15] = [
+const SPEC_KERNELS: [SpecKernel; 16] = [
     spec_kernel!(
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs"
@@ -102,6 +102,10 @@ const SPEC_KERNELS: [SpecKernel; 15] = [
     spec_kernel!(
         "effect_scoring",
         "crates/spawn-core/src/grading/resource_router/effect_scoring_verified.rs"
+    ),
+    spec_kernel!(
+        "feature_priority",
+        "crates/spawn-core/src/feature_priority_verified.rs"
     ),
     spec_kernel!(
         "feature_truth_rollup",
