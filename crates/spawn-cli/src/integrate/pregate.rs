@@ -286,6 +286,17 @@ pub(super) struct PreGateNode {
     pub(super) gate_capable: bool,
     pub(super) ready: bool,
     pub(super) active_grants: i32,
+    pub(super) free_slots: Option<u64>,
+}
+
+impl PreGateNode {
+    fn effective_active_grants(&self) -> i32 {
+        if self.free_slots.is_some_and(|free| free > 0) {
+            0
+        } else {
+            self.active_grants
+        }
+    }
 }
 
 pub(super) fn node_from_v1(node: &spawn_postgres::NodeV1) -> PreGateNode {
@@ -294,10 +305,9 @@ pub(super) fn node_from_v1(node: &spawn_postgres::NodeV1) -> PreGateNode {
         && !node.degraded
         && node.unready_reasons.is_empty()
         && node.beat_state.as_deref() != Some("draining");
-    let active_grants = node
-        .capacities
-        .as_ref()
-        .and_then(|c| c.get("gate_sandbox"))
+    let gate_cap = node.capacities.as_ref().and_then(|c| c.get("gate_sandbox"));
+    let free_slots = gate_cap.and_then(|g| g.get("free")?.as_u64());
+    let active_grants = gate_cap
         .and_then(|g| {
             let free = g.get("free")?.as_u64()?;
             let total = g.get("total")?.as_u64()?;
@@ -312,6 +322,7 @@ pub(super) fn node_from_v1(node: &spawn_postgres::NodeV1) -> PreGateNode {
         gate_capable: node.is_gate_capable(),
         ready,
         active_grants,
+        free_slots,
     }
 }
 
@@ -321,7 +332,7 @@ pub(super) fn count_eligible_idle_nodes(nodes: &[PreGateNode]) -> i32 {
         if spawn_gate_pregate_scheduler_node_is_idle_eligible(
             node.gate_capable,
             node.ready,
-            node.active_grants,
+            node.effective_active_grants(),
         ) {
             eligible = eligible.saturating_add(1);
         }
