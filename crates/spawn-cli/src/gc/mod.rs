@@ -27,7 +27,9 @@ use self::host::{
     HostFacts, HostFlags, HostGcOutcome, Mounts, Ttls, print_host_report, sweep_host,
 };
 use self::releases::sweep_releases;
-pub(crate) use self::releases::{ArtifactSweepCtx, acquire_release_gc_lock, sweep_artifacts};
+pub(crate) use self::releases::{
+    ArtifactSweepCtx, acquire_release_gc_lock, collect_digests_from_text, sweep_artifacts,
+};
 use crate::config::{Flags, env_value, open_store};
 
 pub(crate) const USAGE: &str = "\

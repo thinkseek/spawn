@@ -2185,6 +2185,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/deliverables/media/<sha256>"),
     ("GET", "/api/auth/sso-bounce"),
     ("GET", "/api/push/config"),
+    ("GET", "/api/storage/tree"),
     ("POST", "/api/sessions/<id>/input"),
     ("POST", "/api/sessions/<id>/key"),
     ("POST", "/api/sessions/<id>/restart"),
@@ -3777,6 +3778,7 @@ fn reader_with_bridge<'a>(
         }
         "/api/home" => Box::new(move || home::home(freshness)),
         "/api/fleet" => Box::new(move || fleet_with_bridge(freshness, gateway_bridge)),
+        "/api/storage/tree" => Box::new(move || Ok(storage::storage_tree(query))),
         "/api/attention" => Box::new(move || attention::attention(freshness)),
         "/api/automations" => Box::new(move || automations::list(query)),
         "/api/deliverables" => Box::new(move || deliverables::list(query)),

@@ -166,8 +166,13 @@ Owned copy of Claude Code JSONL transcripts (`spawn_core::transcripts` / `spawn_
 - **Under floor**: holds new `start`/`resume` commands & resident revivals (`recover` classifies `disk_full`); running executions, inputs, stops, digests, and
   supervisor liveness continue.
 - **Maintenance timer**: `spawn-maintenance.timer` (hourly `spawn ops maintenance`, [install](../deploy/systemd/README.md#disk-room);
-  `--dry-run` / `SPAWN_MAINTENANCE_DRY_RUN=1`) reaps dead `spawn-gate.XXXXXX` dirs, rotates `spawn-*.dump` beyond newest 5, vacuums test catalogs, and cleans stale workspace archives/idle workers. Does not prune kache, `.sources`, or
-  `.transcripts`.
+  `--dry-run` / `SPAWN_MAINTENANCE_DRY_RUN=1`) reaps dead `spawn-gate.XXXXXX` dirs, rotates `spawn-*.dump` beyond newest 5, vacuums test catalogs, cleans stale workspace archives/idle workers, and bounds CAS
+  `node-artifacts/{sha256,blake3}` (`SPAWN_NODE_ARTIFACTS` or `<SPAWN_RSI_DIR|~/.local/share/spawn-rsi>/node-artifacts`): removes non-protected blobs older than `SPAWN_MAINTENANCE_ARTIFACT_TTL_DAYS` (default `7`) and then
+  oldest non-protected blobs until at most `SPAWN_MAINTENANCE_ARTIFACT_MAX_BYTES` (default `2` GiB = `2147483648`) remains. Protected digests come from PostgreSQL non-terminal tasks (`mission_tasks.state not in
+  ('landed', 'cancelled')`, their jobs' `spec`/`requires`/`result`, task brief/report/gate_log digests, active remote jobs, active `node_release` assets, and `registry-manifest.json`); if protection refs cannot be
+  loaded the sweep fails closed (skips). Symlinks are never followed, mtime is re-checked before pure-Rust `fs::remove_file`, and `raw-sessions/` (immutable `SRW1` archive) and other subtrees are never visited. Does
+  not prune kache, `.sources`, or `.transcripts`. Directory size breakdown: `GET /api/storage/tree` (`?limit=` children per root, default 32); aggregate storage summary/runway canonical endpoint: `GET /api/fleet`
+  (`health.storage`).
 
 ## Resource envelopes
 

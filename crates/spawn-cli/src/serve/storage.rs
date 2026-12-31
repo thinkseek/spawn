@@ -559,6 +559,180 @@ pub(crate) fn report(store: &PostgresStore, now_ms: i64) -> Result<Value, String
     Ok(attach_host_info(sizes, root.as_deref()))
 }
 
+pub(crate) const STORAGE_TREE_CHILDREN_DEFAULT: usize = 32;
+pub(crate) const STORAGE_TREE_CHILDREN_MAX: usize = 128;
+const STORAGE_TREE_WALK_BUDGET: usize = 200_000;
+
+struct TreeBudget {
+    left: usize,
+}
+
+fn storage_tree_sizes(path: &Path, budget: &mut TreeBudget) -> (u64, u64, bool) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return (0, 0, false);
+    };
+    if meta.file_type().is_symlink() {
+        return (0, 0, false);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1, false);
+    }
+    let (mut bytes, mut files) = (0_u64, 0_u64);
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if budget.left == 0 {
+                return (bytes, files, true);
+            }
+            budget.left -= 1;
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file()
+                && let Ok(m) = entry.metadata()
+            {
+                bytes = bytes.saturating_add(m.len());
+                files = files.saturating_add(1);
+            }
+        }
+    }
+    (bytes, files, false)
+}
+
+fn storage_tree_dir_summary(path: &Path, budget: &mut TreeBudget) -> Value {
+    let exists =
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let (bytes, files, truncated) = storage_tree_sizes(path, budget);
+    json!({
+        "path": path.display().to_string(),
+        "exists": exists,
+        "bytes": bytes,
+        "files": files,
+        "truncated": truncated,
+    })
+}
+
+fn storage_tree_root(name: &str, path: &Path, limit: usize, budget: &mut TreeBudget) -> Value {
+    let exists =
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    let mut children: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for entry in rd.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let child = entry.path();
+            let mut c = storage_tree_dir_summary(&child, budget);
+            c["name"] = json!(entry.file_name().to_string_lossy());
+            c["is_dir"] = json!(kind.is_dir());
+            children.push(c);
+        }
+    }
+    let bytes = children.iter().fold(0_u64, |acc, c| {
+        acc.saturating_add(c["bytes"].as_u64().unwrap_or(0))
+    });
+    let files = children.iter().fold(0_u64, |acc, c| {
+        acc.saturating_add(c["files"].as_u64().unwrap_or(0))
+    });
+    let walk_truncated = budget.left == 0
+        || children
+            .iter()
+            .any(|c| c["truncated"].as_bool().unwrap_or(false));
+    children.sort_by(|a, b| {
+        let ab = a["bytes"].as_u64().unwrap_or(0);
+        let bb = b["bytes"].as_u64().unwrap_or(0);
+        bb.cmp(&ab)
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+    let children_truncated = children.len() > limit;
+    children.truncate(limit);
+    json!({
+        "name": name,
+        "path": path.display().to_string(),
+        "exists": exists,
+        "bytes": bytes,
+        "files": files,
+        "truncated": walk_truncated,
+        "children": children,
+        "children_truncated": children_truncated,
+    })
+}
+
+pub(crate) fn storage_tree_children_limit(query: &str) -> usize {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| *k == "limit")
+        .and_then(|(_, v)| v.parse::<usize>().ok())
+        .map_or(STORAGE_TREE_CHILDREN_DEFAULT, |n| {
+            n.clamp(1, STORAGE_TREE_CHILDREN_MAX)
+        })
+}
+
+pub(crate) fn storage_tree_for_roots(
+    artifacts_dir: &Path,
+    rsi_dir: &Path,
+    workspace_root: Option<&Path>,
+    limit: usize,
+    now_ms: i64,
+) -> Value {
+    let mut budget = TreeBudget {
+        left: STORAGE_TREE_WALK_BUDGET,
+    };
+    let mut roots = vec![
+        storage_tree_root("node-artifacts", artifacts_dir, limit, &mut budget),
+        storage_tree_root("spawn-rsi", rsi_dir, limit, &mut budget),
+    ];
+    if let Some(ws) = workspace_root {
+        roots.push(storage_tree_root("workspace", ws, limit, &mut budget));
+    }
+    json!({
+        "canonical": "/api/storage/tree",
+        "summary_endpoint": "/api/fleet",
+        "summary_field": "health.storage",
+        "generated_at_ms": now_ms,
+        "walk_budget": STORAGE_TREE_WALK_BUDGET,
+        "budget_exhausted": budget.left == 0,
+        "roots": roots,
+    })
+}
+
+/// `GET /api/storage/tree`: bounded per-directory byte/file tree for `node-artifacts`, `SPAWN_RSI_DIR`
+/// and (when set) `SPAWN_WORKSPACE_ROOT`. Aggregate disk/DB growth stays on `/api/fleet` (`health.storage`).
+pub(crate) fn storage_tree(query: &str) -> Value {
+    let hm = crate::config::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let rsi = crate::env_value("SPAWN_RSI_DIR")
+        .map_or_else(|| hm.join(".local/share/spawn-rsi"), PathBuf::from);
+    let artifacts = crate::env_value("SPAWN_NODE_ARTIFACTS")
+        .map_or_else(|| rsi.join("node-artifacts"), PathBuf::from);
+    let ws = crate::env_value("SPAWN_WORKSPACE_ROOT").map(PathBuf::from);
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    storage_tree_for_roots(
+        &artifacts,
+        &rsi,
+        ws.as_deref(),
+        storage_tree_children_limit(query),
+        now_ms,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

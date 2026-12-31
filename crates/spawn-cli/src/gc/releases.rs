@@ -754,7 +754,7 @@ pub(crate) struct ArtifactSweepCtx<'a> {
     pub(crate) now: SystemTime,
 }
 
-pub(super) fn collect_digests_from_text(text: &str, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_digests_from_text(text: &str, out: &mut BTreeSet<String>) {
     for algo in ["sha256:", "blake3:"] {
         let mut rest = text;
         while let Some(pos) = rest.find(algo) {

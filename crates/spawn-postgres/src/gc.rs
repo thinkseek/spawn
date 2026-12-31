@@ -203,6 +203,21 @@ fn collect_json_digests(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_text_digests(text: &str, out: &mut BTreeSet<String>) {
+    for algo in ["sha256:", "blake3:"] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(algo) {
+            let after = &rest[pos + algo.len()..];
+            if let Some(hex) = after.get(..64)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                out.insert(format!("{algo}{}", hex.to_ascii_lowercase()));
+            }
+            rest = after;
+        }
+    }
+}
+
 impl PostgresStore {
     /// Invoke `spawn_gc_sweep(p_policy)`.
     pub fn gc_sweep(&self, policy: &GcPolicy) -> Result<GcSweepOutcome, StoreError> {
@@ -279,6 +294,38 @@ impl PostgresStore {
         }
         Ok(refs)
     }
+
+    /// Return artifact digests referenced by active remote jobs or non-terminal mission tasks
+    /// (`mission_tasks.state not in ('landed', 'cancelled')`, plus any job of such a task).
+    pub fn nonterminal_task_artifact_refs(&self) -> Result<BTreeSet<String>, StoreError> {
+        let mut out = BTreeSet::new();
+        let job_rows = self.query(
+            "select j.spec, j.requires, coalesce(j.result, 'null'::jsonb) \
+             from spawn_remote_jobs j \
+             where j.state in ('queued', 'leased', 'result_pending') \
+                or (j.kind = 'agent' and j.state = 'completed' and j.result ->> 'lease_epoch' = j.lease_epoch::text) \
+                or exists (select 1 from mission_tasks k where k.id = j.task_id and k.state not in ('landed', 'cancelled'))",
+            &[],
+        )?;
+        for row in job_rows {
+            for col in 0..3 {
+                collect_json_digests(&row.get::<_, Value>(col), &mut out);
+            }
+        }
+        let task_rows = self.query(
+            "select left(brief, 262144), left(coalesce(report, ''), 262144), \
+                    left(coalesce(gate_log, ''), 262144) \
+             from mission_tasks where state not in ('landed', 'cancelled')",
+            &[],
+        )?;
+        for row in task_rows {
+            let texts: (String, String, String) = (row.get(0), row.get(1), row.get(2));
+            for text in [texts.0, texts.1, texts.2] {
+                collect_text_digests(&text, &mut out);
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +397,122 @@ mod tests {
             out.contains("blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn collect_text_digests_finds_embedded_urls_and_lowercases_hex() {
+        let hex = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        let text = format!(
+            "download https://gw.example/node/v1/artifacts/sha256:{hex} and blake3:{hex}\n\
+             ignore sha256:short and sha256:nothex_{}",
+            "z".repeat(64)
+        );
+        let mut out = BTreeSet::new();
+        collect_text_digests(&text, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.contains(&format!("sha256:{}", hex.to_ascii_lowercase())));
+        assert!(out.contains(&format!("blake3:{}", hex.to_ascii_lowercase())));
+    }
+
+    #[test]
+    fn nonterminal_task_artifact_refs_protects_open_tasks_not_terminal_only() {
+        let hex_a = "a".repeat(64);
+        let hex_b = "b".repeat(64);
+        let hex_c = "c".repeat(64);
+        let hex_d = "d".repeat(64);
+        let hex_e = "e".repeat(64);
+        let schema = crate::testing::TestSchema::new("artrefs");
+        let store = schema.store();
+        let mission = store
+            .mission_add("artifact refs", &serde_json::json!([]), "human")
+            .expect("mission");
+        let open_task = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "worker-open",
+                &format!("fetch https://gw/node/v1/artifacts/sha256:{hex_a}"),
+                "default",
+            )
+            .expect("open task");
+        let done_task = store
+            .task_assign(
+                mission,
+                "ephemeral",
+                "worker-done",
+                &format!("fetch sha256:{hex_b}"),
+                "default",
+            )
+            .expect("done task");
+
+        let mut client = postgres::Client::connect(&crate::testing::url(), postgres::NoTls)
+            .expect("admin client");
+        client
+            .batch_execute(&format!("set search_path to {}", schema.name()))
+            .expect("search_path");
+        client
+            .execute(
+                "update mission_tasks set state = 'landed' where id = $1",
+                &[&done_task],
+            )
+            .expect("close done task");
+        let jobs = [
+            (
+                "job-active-open1",
+                "queued",
+                open_task,
+                format!("{{\"digest\":\"blake3:{hex_c}\"}}"),
+            ),
+            (
+                "job-done-open001",
+                "completed",
+                open_task,
+                format!("{{\"artifact\":\"sha256:{hex_d}\"}}"),
+            ),
+            (
+                "job-active-done1",
+                "queued",
+                done_task,
+                format!("{{\"digest\":\"blake3:{hex_c}\"}}"),
+            ),
+            (
+                "job-done-done0001",
+                "completed",
+                done_task,
+                format!("{{\"digest\":\"sha256:{hex_e}\"}}"),
+            ),
+        ];
+        for (job_id, state, task_id, spec) in jobs {
+            let spec_val: serde_json::Value = serde_json::from_str(&spec).expect("spec json");
+            client
+                .execute(
+                    "insert into spawn_remote_jobs (job_id, kind, state, task_id, spec, enqueued_at_ms) \
+                     values ($1, 'gate', $2, $3, $4, 1)",
+                    &[&job_id, &state, &task_id, &spec_val],
+                )
+                .expect("insert job");
+        }
+
+        let refs = store.nonterminal_task_artifact_refs().expect("refs");
+        assert!(
+            refs.contains(&format!("sha256:{hex_a}")),
+            "non-terminal brief digest protected"
+        );
+        assert!(
+            refs.contains(&format!("blake3:{hex_c}")),
+            "queued job digest protected"
+        );
+        assert!(
+            refs.contains(&format!("sha256:{hex_d}")),
+            "completed job of open task protected"
+        );
+        assert!(
+            !refs.contains(&format!("sha256:{hex_b}")),
+            "landed task brief not protected"
+        );
+        assert!(
+            !refs.contains(&format!("sha256:{hex_e}")),
+            "completed job of landed task not protected"
+        );
     }
 }
