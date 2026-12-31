@@ -542,12 +542,58 @@ fn resolve_verify_auth(
     }
 }
 
+fn parse_positive_mission_id(raw: Option<String>) -> Result<Option<i64>, String> {
+    raw.map(|m| {
+        m.trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| format!("--mission must be a positive integer, not {m:?}"))
+    })
+    .transpose()
+}
+
+fn persist_baseline_attestation(
+    store: &spawn_postgres::PostgresStore,
+    mission: i64,
+    commit: &str,
+    merge_only: bool,
+    statement: Statement,
+    key: &SigningKey,
+) -> Result<(), String> {
+    let row = store
+        .feature_attestation_get_for_signer(mission, commit, statement.signer.as_str())
+        .map_err(err)?
+        .filter(|_| merge_only);
+    let statement = merge(&row.unwrap_or_default(), statement, &key.public_key().0)?;
+    let text = String::from_utf8(statement.encode().map_err(err)?).map_err(err)?;
+    let sig = key.sign_b64u(text.as_bytes());
+    store
+        .feature_attestation_upsert_for_signer(
+            mission,
+            commit,
+            statement.signer.as_str(),
+            &text,
+            &sig,
+        )
+        .map_err(err)?;
+    println!("{text}");
+    Ok(())
+}
+
 pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
+    cmd_verify_with_store(args, None)
+}
+
+pub(crate) fn cmd_verify_with_store(
+    args: &[String],
+    store_override: Option<&spawn_postgres::PostgresStore>,
+) -> Result<i32, String> {
     let (mut flags, dry_run, incremental) = parse_verify_flags(args)?;
     let only = flags.remove("--only").unwrap_or_default();
     let flag = |name: &str| flags.get(name).and_then(|v| v.last().cloned());
     let env = crate::config::env_value;
-    let mission = flag("--mission").and_then(|m| m.parse::<i64>().ok());
+    let mission = parse_positive_mission_id(flag("--mission"))?;
     if incremental && mission.is_none() {
         return Err(format!("--incremental requires --mission\n{USAGE}"));
     }
@@ -563,13 +609,24 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
         signer.as_deref(),
         key.as_deref(),
     )?;
-    let store = match (mission, dry_run, incremental) {
-        (Some(_), false, _) | (Some(_), _, true) => Some(crate::config::open_store()?),
-        (Some(_), true, false) => crate::config::open_store().ok(),
-        (None, ..) => None,
+    let owned_store = if store_override.is_none() {
+        match (mission, dry_run, incremental) {
+            (Some(_), false, _) | (Some(_), _, true) => Some(crate::config::open_store()?),
+            (Some(_), true, false) => crate::config::open_store().ok(),
+            (None, ..) => None,
+        }
+    } else {
+        None
     };
+    let store = store_override.or(owned_store.as_ref());
+    if !dry_run
+        && let (Some(st), Some(m)) = (store, mission)
+        && st.mission_by_id(m).map_err(err)?.is_none()
+    {
+        return Err(format!("mission #{m} does not exist"));
+    }
     let mission_gate = || {
-        let row = store.as_ref()?.mission_by_id(mission?).ok()??;
+        let row = store?.mission_by_id(mission?).ok()??;
         Some(PathBuf::from(row["gate"].as_str()?)).filter(|g| g.is_dir())
     };
     let work = TempDirGuard::create("spawn-baseline")?;
@@ -585,7 +642,7 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     let (mut reused, to_run) = if incremental {
         let auth = signer.as_deref().zip(sign_key.as_ref());
         resolve_incremental_runs(
-            store.as_ref(),
+            store,
             mission,
             auth,
             selected,
@@ -596,15 +653,14 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
     } else {
         (Vec::new(), selected)
     };
-    let fresh = run_checks(
+    reused.extend(run_checks(
         &repo,
         &commit,
         &work.path,
         gate.as_deref(),
         &to_run,
         &input_digests,
-    )?;
-    reused.extend(fresh);
+    )?);
     reused.sort_by(|a, b| a.id.cmp(&b.id));
     let statement = Statement {
         commit: spawn_core::id::CommitId::new(commit.clone()).map_err(err)?,
@@ -616,28 +672,18 @@ pub(crate) fn cmd_verify(args: &[String]) -> Result<i32, String> {
         results: reused,
     };
     let code = i32::from(statement.results.iter().any(|r| !r.passed));
-    let Some((mission, key)) = sign_mission.zip(sign_key) else {
-        println!("{}", serde_json::to_string(&statement).map_err(err)?);
-        return Ok(code);
-    };
-    let store = store.ok_or(USAGE)?;
-    let row = store
-        .feature_attestation_get_for_signer(mission, &commit, statement.signer.as_str())
-        .map_err(err)?
-        .filter(|_| !only.is_empty());
-    let statement = merge(&row.unwrap_or_default(), statement, &key.public_key().0)?;
-    let text = String::from_utf8(statement.encode().map_err(err)?).map_err(err)?;
-    let sig = key.sign_b64u(text.as_bytes());
-    store
-        .feature_attestation_upsert_for_signer(
+    if let Some((mission, key)) = sign_mission.zip(sign_key) {
+        persist_baseline_attestation(
+            store.ok_or(USAGE)?,
             mission,
             &commit,
-            statement.signer.as_str(),
-            &text,
-            &sig,
-        )
-        .map_err(err)?;
-    println!("{text}");
+            !only.is_empty(),
+            statement,
+            &key,
+        )?;
+    } else {
+        println!("{}", serde_json::to_string(&statement).map_err(err)?);
+    }
     Ok(code)
 }
 

@@ -38,7 +38,8 @@ pub(crate) use self::export_chain::{
 };
 #[cfg(test)]
 pub(crate) use self::export_chain::{
-    test_ed25519_public_key, test_ed25519_sign_b64u, with_test_trust_policy,
+    test_ed25519_public_key, test_ed25519_sign_b64u, with_test_trust_anchors_env,
+    with_test_trust_policy,
 };
 pub(crate) use self::revision::{ContractFile, assign_contracted};
 use crate::coord_store::cas::ContextCas;

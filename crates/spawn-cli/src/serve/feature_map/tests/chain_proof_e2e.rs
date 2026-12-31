@@ -29,7 +29,7 @@ use super::super::model::{Relation, Spec};
 use super::read_map;
 use crate::serve::tests::{UdsScratch, short_uds_sock_dir};
 
-fn feature_row<'a>(map: &'a Value, id: &str) -> &'a Value {
+pub(super) fn feature_row<'a>(map: &'a Value, id: &str) -> &'a Value {
     map["missions"][0]["features"]
         .as_array()
         .expect("features array")
@@ -52,14 +52,14 @@ fn proof(task_id: i64, file: &str, commit: &str, tag: &[u8]) -> VerifiedTaskProo
     }
 }
 
-fn connect_test_schema(tag: &str) -> (TestSchema, String, PostgresStore) {
+pub(super) fn connect_test_schema(tag: &str) -> (TestSchema, String, PostgresStore) {
     let schema = TestSchema::new(tag);
     let db_url = spawn_postgres::testing::common::schema_url(&schema);
     let store = schema.store();
     (schema, db_url, store)
 }
 
-fn mk_contract(
+pub(super) fn mk_contract(
     task: i64,
     mission: i64,
     source: &str,
@@ -97,7 +97,7 @@ fn mk_contract(
     }
 }
 
-fn seal_handoff(
+pub(super) fn seal_handoff(
     store: &PostgresStore,
     task: i64,
     contract: Sha256,
@@ -760,7 +760,10 @@ fn proof_cache_caches_cryptographic_rejections_and_skips_transient_or_empty() {
     assert_eq!(transient_calls.get(), 2);
 }
 
-fn put_src_tree(cas: &spawn_host::CasMerkleStore, files: &[(&[u8], &[u8])]) -> spawn_cas::Digest {
+pub(super) fn put_src_tree(
+    cas: &spawn_host::CasMerkleStore,
+    files: &[(&[u8], &[u8])],
+) -> spawn_cas::Digest {
     use spawn_cas::{Tree, TreeEntry, TreeEntryKind};
 
     let entries = files
@@ -788,7 +791,7 @@ fn put_src_tree(cas: &spawn_host::CasMerkleStore, files: &[(&[u8], &[u8])]) -> s
         .expect("put root tree")
 }
 
-fn record_warm_snap(
+pub(super) fn record_warm_snap(
     store: &PostgresStore,
     source: &str,
     label: &str,
@@ -1479,6 +1482,47 @@ fn fallback_baseline_still_reanchors_past_older_gaps_and_domain_contains_rolls_u
     assert_eq!(summary2.unverified_live_drift, 0);
 }
 
+fn assert_missing_trust_and_config_error(fix: &WarmPairFixture) {
+    let empty_m = json!({"id": fix.mission_id, "baseline": null, "tasks": []});
+    for (config_error, expected_reason, expected_step) in [
+        (None, "not set", "Configure SPAWN_TRUST_ANCHORS_FILE"),
+        (
+            Some("trust anchors file /missing/trust.json does not exist (No such file)"),
+            "does not exist",
+            "exists on this host",
+        ),
+    ] {
+        let env = VerifyEnv {
+            cas_dir: None,
+            trust: None,
+            trust_digest: None,
+            config_error,
+            clock: VerifyClock::from_env(crate::serve::now_ms()),
+            prefetched_probes: None,
+            prefetched_source_reds: None,
+            current_input_digests: None,
+            attestation_cache: None,
+        };
+        let ctx = verify_mission_tasks_crypto(&fix.store, &empty_m, None, None, &env);
+        let mut rows = rows_for(&["leaf-a"]);
+        attach_spawn(&fix.specs[..1], None, &ctx, &mut rows);
+        let truth = &rows[0]["single_truth"];
+        assert_eq!(truth["cause"], "verification_unavailable");
+        assert!(
+            truth["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains(expected_reason)),
+            "{truth}"
+        );
+        assert!(
+            truth["next_step"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected_step)),
+            "{truth}"
+        );
+    }
+}
+
 #[test]
 fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     let fix = setup_warm_pair_fixture("closure_squash", 37);
@@ -1522,26 +1566,8 @@ fn live_closure_source_move_trust_error_and_squash_drift_contract() {
     let summary = attach_spawn(&specs, Some(&anchor), &bridged, &mut rows);
     assert_eq!((summary.live, summary.verified), (0, 3), "{rows:?}");
 
-    // 2. Missing trust config with zero tasks reports verification_unavailable (not missing_signature).
-    let no_trust = VerifyEnv {
-        cas_dir: None,
-        trust: None,
-        trust_digest: None,
-        config_error: None,
-        clock: VerifyClock::from_env(crate::serve::now_ms()),
-        prefetched_probes: None,
-        prefetched_source_reds: None,
-        current_input_digests: None,
-        attestation_cache: None,
-    };
-    let empty_m = json!({"id": fix.mission_id, "baseline": null, "tasks": []});
-    let ctx_nt = verify_mission_tasks_crypto(&fix.store, &empty_m, None, None, &no_trust);
-    let mut nt_rows = rows_for(&["leaf-a"]);
-    attach_spawn(&fix.specs[..1], None, &ctx_nt, &mut nt_rows);
-    assert_eq!(
-        nt_rows[0]["single_truth"]["cause"],
-        "verification_unavailable"
-    );
+    // 2. Missing trust config vs config_error with zero tasks both report verification_unavailable.
+    assert_missing_trust_and_config_error(&fix);
 
     // 3. Squash landing (`landed_commit != candidate`): unverified squash landing on deploy anchor
     //    surfaces UnverifiedLiveDrift naming both commits; verified candidate stays Verified (never Live).

@@ -76,6 +76,7 @@ fn reload_refusal_valid_swap_and_ipc_core_contracts() {
         "SPAWN_FEATURE_COVERAGE_SNAPSHOT",
         "SPAWN_FEATURE_REGISTRY",
         "SPAWN_FEATURE_ROOT",
+        "SPAWN_TRUST_ANCHORS_FILE",
         "SPAWN_WEB_DIR",
     ] {
         let (mut r, _streams, dir) = reloader_over(&format!("{key}=/elsewhere\n"));

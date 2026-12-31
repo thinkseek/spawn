@@ -1,18 +1,28 @@
 #![cfg(test)]
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use serde_json::json;
 use spawn_core::coord::{
-    BaselineAttestationStatement, BaselineCheckResult, Sha256, Text, TrustPolicy,
-    baseline_check_digest,
+    AttestationKind, AttestationStatement, BaseRef, BaselineAttestationStatement,
+    BaselineCheckResult, Canonical, LeasePath, MerkleFileChange, RepoPath, ResultMerge, Sha256,
+    Text, TrustPolicy, attestation_statement_bytes, baseline_check_digest, merkle_changes_digest,
 };
 use spawn_core::id::CommitId;
 use spawn_node_proto::SigningKey;
+use spawn_postgres::PostgresStore;
 use spawn_postgres::testing::TestSchema;
 
 use super::super::chain_proof::{
     LivePromotionPolicy, VerifyClock, VerifyEnv, attach_single_truth, verify_mission_tasks_crypto,
 };
-use super::chain_proof_e2e::test_spec;
+use super::chain_proof_e2e::{
+    connect_test_schema, feature_row, mk_contract, put_src_tree, record_warm_snap, seal_handoff,
+    test_spec,
+};
+use super::read_map;
+use crate::serve::tests::{UdsScratch, short_uds_sock_dir};
 
 const SIGNER: &str = "orb-gate";
 
@@ -762,4 +772,534 @@ fn attestation_cache_deduplicates_mission_lookups() {
         &env,
     );
     assert!(ctx3.baseline.is_none() && ctx3.baseline_rejected.is_none());
+}
+
+struct W5cReanchorFixture {
+    _dir: UdsScratch,
+    _schema: TestSchema,
+    store: PostgresStore,
+    dir: PathBuf,
+    repo: PathBuf,
+    mission_id: i64,
+    anchor_sha: String,
+    head_sha: String,
+    key_path: PathBuf,
+    anchors_path: PathBuf,
+}
+
+fn w5c_git(repo: &Path, args: &[&str]) -> String {
+    let out = spawn_host::test_git_command()
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn init_w5c_repo_and_mission(store: &PostgresStore, dir: &Path) -> (PathBuf, i64, String, String) {
+    let repo = dir.join("spawn-repo");
+    fs::create_dir_all(repo.join("docs/feature-map")).unwrap();
+    fs::create_dir_all(repo.join("rsi/scenarios")).unwrap();
+    fs::create_dir_all(repo.join("scripts/rsi")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    let reg = json!({
+        "schema_version": spawn_core::feature_coverage::SCHEMA_VERSION,
+        "initiative_id": "spawn-w5c",
+        "boundary": {
+            "project_name": "spawn-w5c", "description": "w5c",
+            "included_categories": ["tracked-source"], "exclusions": []
+        },
+        "features": [
+            {
+                "id": "dom-root", "title": "Root Domain", "kind": "domain", "parent": null,
+                "summary": "Root", "files": [],
+                "relations": [{"kind": "contains", "target": "cap-a"}, {"kind": "contains", "target": "cap-b"}],
+                "provenance": {}
+            },
+            {
+                "id": "cap-a", "title": "Cap A", "kind": "capability", "parent": "dom-root",
+                "summary": "Cap A", "files": ["src/a.rs"], "relations": [], "provenance": {},
+                "verification": {"check": {"kind": "test", "command": "echo '# pass 1'"}}
+            },
+            {
+                "id": "cap-b", "title": "Cap B", "kind": "capability", "parent": "dom-root",
+                "summary": "Cap B", "files": ["src/b.rs"], "relations": [], "provenance": {},
+                "verification": {"check": {"kind": "test", "command": "echo '# pass 2'"}}
+            }
+        ]
+    });
+    let reg_path = repo.join("docs/feature-map/registry.json");
+    fs::write(&reg_path, serde_json::to_vec_pretty(&reg).unwrap()).unwrap();
+    fs::write(repo.join("scripts/rsi/gate.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(repo.join("rsi/scenarios/check-noop.sh"), "echo ok\n").unwrap();
+    fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(repo.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+    w5c_git(&repo, &["init", "-q"]);
+    w5c_git(&repo, &["add", "-A"]);
+    w5c_git(&repo, &["commit", "-qm", "anchor commit after task 29"]);
+    let anchor_sha = w5c_git(&repo, &["rev-parse", "HEAD"]);
+    fs::write(repo.join("src/b.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
+    w5c_git(&repo, &["commit", "-qam", "task 30 on top of anchor"]);
+    let head_sha = w5c_git(&repo, &["rev-parse", "HEAD"]);
+
+    let source = repo.to_str().unwrap();
+    let mission_id = store
+        .mission_add(
+            "Mission 1",
+            &json!([source, "https://github.com/thinkseek/spawn.git"]),
+            "human",
+        )
+        .unwrap();
+    let backlog = dir.join("backlog");
+    fs::create_dir_all(&backlog).unwrap();
+    store
+        .mission_configure(
+            mission_id,
+            Some("/bin/true"),
+            "gate",
+            None,
+            Some(&json!({
+                "backlog": backlog.display().to_string(),
+                "resident": "rsi",
+                "features": reg_path.display().to_string(),
+            })),
+            &[],
+        )
+        .unwrap();
+    (repo, mission_id, anchor_sha, head_sha)
+}
+
+fn seed_w5c_legacy_tasks(store: &PostgresStore, mission_id: i64, source: &str, anchor_sha: &str) {
+    for idx in 1..=28 {
+        let tid = store
+            .task_assign(
+                mission_id,
+                "ephemeral",
+                "w-old",
+                &format!("old {idx}"),
+                "default",
+            )
+            .unwrap();
+        if idx == 28 {
+            let c28 = mk_contract(
+                tid,
+                mission_id,
+                source,
+                (&"1".repeat(40), Sha256::of(b"old-s")),
+                "legacy contracted",
+                LeasePath::File(RepoPath::new("src/a.rs").unwrap()),
+                Sha256::of(b"old-b"),
+            );
+            store.task_contract(&c28).unwrap();
+            let hd28 = seal_handoff(
+                store,
+                tid,
+                c28.digest().unwrap(),
+                &"2".repeat(40),
+                "done",
+                "src/a.rs",
+            );
+            store
+                .integrator_record(&json!({
+                    "type": "task.gated", "id": tid, "revision": 0, "verdict": "accepted",
+                    "base": "1".repeat(40), "candidate": "2".repeat(40),
+                    "handoff_commit": "2".repeat(40), "handoff_digest": hd28.to_string(),
+                    "verifier": "orb-gate", "verifier_digest": Sha256::of(b"old-gate").to_string(),
+                    "log": "ok", "attestation_signature": crate::coord_cli::test_ed25519_sign_b64u(&[19; 32], b"old-gate"),
+                }))
+                .unwrap();
+            store
+                .integrator_record(&json!({"type": "task.landed", "id": tid, "from": "1".repeat(40), "to": "2".repeat(40)}))
+                .unwrap();
+        } else {
+            store.task_cancel(tid).unwrap();
+        }
+    }
+    let t29 = store
+        .task_assign(
+            mission_id,
+            "ephemeral",
+            "w-legacy",
+            "legacy task 29",
+            "default",
+        )
+        .unwrap();
+    assert_eq!(t29, 29);
+    store.task_delivered(t29, 1).unwrap();
+    store.task_reported(t29, "done").unwrap();
+    store
+        .integrator_record(&json!({"type": "task.gated", "id": t29, "revision": 0, "verdict": "accepted", "base": "2".repeat(40), "candidate": anchor_sha}))
+        .unwrap();
+    store
+        .integrator_record(
+            &json!({"type": "task.landed", "id": t29, "from": "2".repeat(40), "to": anchor_sha}),
+        )
+        .unwrap();
+}
+
+fn write_w5c_gate_material(
+    dir: &Path,
+    repo: &Path,
+    gate_seed: &[u8; 32],
+) -> (PathBuf, PathBuf, Sha256, spawn_node_proto::PublicKey) {
+    let gate_key = spawn_node_proto::SigningKey::from_seed(gate_seed).unwrap();
+    let gate_pub = gate_key.public_key();
+    let key_path = dir.join("gate.seed");
+    fs::write(&key_path, spawn_node_proto::PublicKey(*gate_seed).to_b64u()).unwrap();
+    let scenarios_sha = spawn_cas::scenarios_sha256(&repo.join("rsi/scenarios")).unwrap();
+    let gate_sha =
+        crate::feature_landings::sha256_file_hex(&repo.join("scripts/rsi/gate.sh")).unwrap();
+    let verifier_digest = crate::integrate::resolve_gate_verifier_digest(
+        &json!({ "scenarios_sha256": scenarios_sha }),
+        &json!({ "gate_script_sha256": gate_sha }),
+    )
+    .unwrap();
+    let anchors_path = dir.join("trust-anchors.json");
+    fs::write(
+        &anchors_path,
+        serde_json::to_vec(&json!({
+            "gate_keys": { "orb-gate": gate_pub.to_b64u() },
+            "gate_verifier_digests": { "orb-gate": [verifier_digest.to_string()] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    (key_path, anchors_path, verifier_digest, gate_pub)
+}
+
+fn record_w5c_task30_snaps(
+    store: &PostgresStore,
+    cas_dir: &Path,
+    source: &str,
+    anchor_sha: &str,
+    head_sha: &str,
+) -> (Sha256, Sha256) {
+    let cas = spawn_host::CasMerkleStore::open(cas_dir).unwrap();
+    let s0 = record_warm_snap(
+        store,
+        source,
+        "w5c-s0",
+        anchor_sha,
+        &put_src_tree(&cas, &[(b"b.rs", b"pub fn b() {}\n")]),
+        &[],
+    );
+    let s0_d = spawn_cas::Digest::parse(&Sha256::of(b"w5c-s0").to_string()).unwrap();
+    let s1 = record_warm_snap(
+        store,
+        source,
+        "w5c-s1",
+        head_sha,
+        &put_src_tree(&cas, &[(b"b.rs", b"pub fn b() -> u32 { 2 }\n")]),
+        &[&s0_d],
+    );
+    (s0, s1)
+}
+
+fn seed_w5c_contracted_task_30(
+    store: &PostgresStore,
+    dir: &Path,
+    repo: &Path,
+    mission_id: i64,
+    anchor_sha: &str,
+    head_sha: &str,
+) -> (PathBuf, PathBuf) {
+    let source = repo.to_str().unwrap();
+    let cas_dir = dir.join("cas");
+    let (s0, s1) = record_w5c_task30_snaps(store, &cas_dir, source, anchor_sha, head_sha);
+
+    let gate_seed = [41u8; 32];
+    let (key_path, anchors_path, verifier_digest, gate_pub) =
+        write_w5c_gate_material(dir, repo, &gate_seed);
+
+    let task_id = store
+        .task_assign(
+            mission_id,
+            "ephemeral",
+            "w-30",
+            "contracted task 30",
+            "default",
+        )
+        .unwrap();
+    assert_eq!(task_id, 30);
+    let c30 = mk_contract(
+        task_id,
+        mission_id,
+        source,
+        (anchor_sha, s0),
+        "Deliver cap-b",
+        LeasePath::File(RepoPath::new("src/b.rs").unwrap()),
+        Sha256::of(b"bundle-30"),
+    );
+    let d30 = c30.digest().unwrap();
+    store.task_contract(&c30).unwrap();
+    let hd30 = seal_handoff(store, task_id, d30, head_sha, "done", "src/b.rs");
+    let ctx30 = store.task_signing_context(task_id).unwrap().unwrap();
+    let mut gated30 = json!({
+        "type": "task.gated", "id": task_id, "verdict": "accepted", "revision": ctx30.revisions,
+        "handoff_digest": hd30.to_string(), "handoff_commit": head_sha,
+        "base": anchor_sha, "candidate": head_sha,
+        "verifier": "orb-gate", "verifier_digest": verifier_digest.to_string(), "log": "ok",
+    });
+    let ev30 = spawn_postgres::evidence_record_digest("task.gated", &gated30).unwrap();
+    let merkle30 = vec![MerkleFileChange::Modified {
+        path: RepoPath::new("src/b.rs").unwrap(),
+        base_blob: Sha256::of(b"pub fn b() {}\n"),
+        result_blob: Sha256::of(b"pub fn b() -> u32 { 2 }\n"),
+    }];
+    let stmt30 = AttestationStatement {
+        contract: d30,
+        handoff: hd30,
+        producer: Text::new(&ctx30.producer).unwrap(),
+        producer_model: ctx30
+            .producer_model
+            .as_deref()
+            .map(|r| Text::new(r).unwrap()),
+        result: BaseRef {
+            commit: CommitId::new(head_sha).unwrap(),
+            snapshot: s1,
+        },
+        result_merge: ResultMerge::Direct {},
+        acceptance: ctx30.held.contract.acceptance,
+        merkle_changes_digest: merkle_changes_digest(&merkle30),
+        signer: Text::new("orb-gate").unwrap(),
+        kind: AttestationKind::Gate {
+            verifier_digest,
+            evidence_digest: ev30,
+        },
+    };
+    gated30["attestation_signature"] = json!(crate::coord_cli::test_ed25519_sign_b64u(
+        &gate_seed,
+        &attestation_statement_bytes(&stmt30).unwrap(),
+    ));
+    store.integrator_record(&gated30).unwrap();
+    store
+        .integrator_record(
+            &json!({"type": "task.landed", "id": task_id, "from": anchor_sha, "to": head_sha}),
+        )
+        .unwrap();
+
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key("orb-gate", gate_pub.0);
+    trust.insert_gate_verifier_digest("orb-gate", verifier_digest);
+    let (bundle30, receipt30) = crate::coord_cli::verify_task_chain_classified(
+        store,
+        Some(&cas_dir),
+        task_id,
+        Some(head_sha),
+        &trust,
+    )
+    .unwrap();
+    crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle30, &receipt30).unwrap();
+    store
+        .deploy_record(&json!({"type": "deploy.finished", "ok": true, "head": head_sha, "by": "landing", "reason": ""}))
+        .unwrap();
+    (key_path, anchors_path)
+}
+
+fn setup_w5c_reanchor_fixture() -> W5cReanchorFixture {
+    let (schema, _, store) = connect_test_schema("fm_w5c_reanchor_e2e");
+    let scratch = short_uds_sock_dir("w5c-reanchor");
+    let dir = scratch.to_path_buf();
+    let (repo, mission_id, anchor_sha, head_sha) = init_w5c_repo_and_mission(&store, &dir);
+    seed_w5c_legacy_tasks(&store, mission_id, repo.to_str().unwrap(), &anchor_sha);
+    let (key_path, anchors_path) =
+        seed_w5c_contracted_task_30(&store, &dir, &repo, mission_id, &anchor_sha, &head_sha);
+    W5cReanchorFixture {
+        _dir: scratch,
+        _schema: schema,
+        store,
+        dir,
+        repo,
+        mission_id,
+        anchor_sha,
+        head_sha,
+        key_path,
+        anchors_path,
+    }
+}
+
+fn assert_trust_anchor_error_causes(fix: &W5cReanchorFixture) {
+    let read_with = |raw: Option<&str>| {
+        crate::coord_cli::with_test_trust_anchors_env(raw, || {
+            read_map(&fix.store, Some(fix.mission_id), 10).unwrap()
+        })
+    };
+    let unset_map = read_with(None);
+    assert_eq!(
+        feature_row(&unset_map, "cap-a")["single_truth"]["cause"],
+        "verification_unavailable"
+    );
+    assert!(
+        feature_row(&unset_map, "cap-a")["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("not set"))
+    );
+
+    let empty_map = read_with(Some("  "));
+    assert!(
+        feature_row(&empty_map, "cap-a")["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("empty path"))
+    );
+
+    let missing_path = fix.dir.join("missing-anchors.json");
+    let missing_map = read_with(Some(missing_path.to_str().unwrap()));
+    assert!(
+        feature_row(&missing_map, "cap-a")["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("does not exist"))
+    );
+    assert!(
+        feature_row(&missing_map, "cap-a")["single_truth"]["next_step"]
+            .as_str()
+            .is_some_and(|s| s.contains("exists on this host"))
+    );
+
+    let bad_path = fix.dir.join("bad-anchors.json");
+    fs::write(&bad_path, b"{bad").unwrap();
+    let bad_map = read_with(Some(bad_path.to_str().unwrap()));
+    assert!(
+        feature_row(&bad_map, "cap-a")["single_truth"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("malformed JSON"))
+    );
+}
+
+#[test]
+fn read_map_trust_anchors_errors_and_signed_baseline_reanchors_past_legacy_task_29() {
+    let fix = setup_w5c_reanchor_fixture();
+    assert_trust_anchor_error_causes(&fix);
+
+    let anchors = fix.anchors_path.to_str().unwrap();
+    let before_map = crate::coord_cli::with_test_trust_anchors_env(Some(anchors), || {
+        read_map(&fix.store, Some(fix.mission_id), 10).unwrap()
+    });
+    let cap_a_before = &feature_row(&before_map, "cap-a")["single_truth"];
+    assert!(
+        !cap_a_before["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SPAWN_TRUST_ANCHORS_FILE"),
+        "{cap_a_before}"
+    );
+    assert!(
+        !cap_a_before["next_step"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SPAWN_TRUST_ANCHORS_FILE"),
+        "{cap_a_before}"
+    );
+    let reanchor_before = &before_map["missions"][0]["release_evidence"]["reanchor"];
+    assert_eq!(reanchor_before["blocking_task_id"], json!(29));
+    assert_eq!(reanchor_before["baseline_signed"], json!(false));
+    assert_eq!(
+        reanchor_before["remediation_hint"],
+        json!(format!("spawn features verify --commit {}", fix.head_sha))
+    );
+
+    let verify_args = [
+        "--commit",
+        &fix.anchor_sha,
+        "--repo",
+        fix.repo.to_str().unwrap(),
+        "--mission",
+        &fix.mission_id.to_string(),
+        "--signer",
+        "orb-gate",
+        "--key",
+        fix.key_path.to_str().unwrap(),
+    ]
+    .map(str::to_string);
+    assert_eq!(
+        crate::feature_verify::cmd_verify_with_store(&verify_args, Some(&fix.store)).unwrap(),
+        0
+    );
+
+    let after_map = crate::coord_cli::with_test_trust_anchors_env(Some(anchors), || {
+        read_map(&fix.store, Some(fix.mission_id), 10).unwrap()
+    });
+    let m0_row = &after_map["missions"][0];
+    assert_eq!(
+        m0_row["graph"]["single_truth_counts"]["live"],
+        json!(3),
+        "{m0_row}"
+    );
+    assert_eq!(
+        m0_row["graph"]["single_truth_counts"]["unproven"],
+        json!(0),
+        "{m0_row}"
+    );
+    assert!(m0_row["graph"]["single_truth_root_proof_hash"].is_string());
+    assert_eq!(
+        m0_row["release_evidence"]["reanchor"],
+        json!({"blocking_task_id": null, "baseline_signed": true, "remediation_hint": null})
+    );
+    for id in ["dom-root", "cap-a", "cap-b"] {
+        assert_eq!(
+            feature_row(&after_map, id)["single_truth"]["kind"],
+            "live",
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn signed_baseline_on_head_following_remediation_hint_lifts_past_legacy_task_29_and_post_gap_task()
+{
+    let fix = setup_w5c_reanchor_fixture();
+    let anchors = fix.anchors_path.to_str().unwrap();
+
+    // Follow remediation_hint literally: sign the currently deployed head_sha
+    // even though task #30 landed on top of legacy task #29.
+    let verify_args = [
+        "--commit",
+        &fix.head_sha,
+        "--repo",
+        fix.repo.to_str().unwrap(),
+        "--mission",
+        &fix.mission_id.to_string(),
+        "--signer",
+        "orb-gate",
+        "--key",
+        fix.key_path.to_str().unwrap(),
+    ]
+    .map(str::to_string);
+    assert_eq!(
+        crate::feature_verify::cmd_verify_with_store(&verify_args, Some(&fix.store)).unwrap(),
+        0
+    );
+
+    let after_map = crate::coord_cli::with_test_trust_anchors_env(Some(anchors), || {
+        read_map(&fix.store, Some(fix.mission_id), 10).unwrap()
+    });
+    let m0_row = &after_map["missions"][0];
+    assert_eq!(
+        m0_row["graph"]["single_truth_counts"]["live"],
+        json!(3),
+        "{m0_row}"
+    );
+    assert_eq!(
+        m0_row["graph"]["single_truth_counts"]["unverified_live_drift"],
+        json!(0),
+        "{m0_row}"
+    );
+    assert_eq!(
+        m0_row["graph"]["single_truth_counts"]["unproven"],
+        json!(0),
+        "{m0_row}"
+    );
+    assert!(m0_row["graph"]["single_truth_root_proof_hash"].is_string());
+    assert_eq!(
+        m0_row["release_evidence"]["reanchor"],
+        json!({"blocking_task_id": null, "baseline_signed": true, "remediation_hint": null})
+    );
+    for id in ["dom-root", "cap-a", "cap-b"] {
+        assert_eq!(
+            feature_row(&after_map, id)["single_truth"]["kind"],
+            "live",
+            "{id}"
+        );
+    }
 }

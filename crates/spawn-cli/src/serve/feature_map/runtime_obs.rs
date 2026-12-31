@@ -26,8 +26,8 @@ use super::baseline_ttl_fence_verified::{
     spawn_baseline_ttl_fence_verdict_is_live_eligible as kernel_verdict_is_live_eligible,
 };
 use super::chain_proof::{
-    EvidenceGap, FeatureTruth, LiveAnchor, OwnProof, SingleTruthContext, SingleTruthSummary,
-    VerifiedBaseline, VerifyClock, short_commit,
+    EvidenceGap, FeatureTruth, OwnProof, SingleTruthContext, SingleTruthSummary, VerifiedBaseline,
+    VerifyClock, short_commit,
 };
 use super::model::Spec;
 
@@ -35,6 +35,27 @@ pub(crate) const MAX_FUTURE_CLOCK_SKEW_MS: i64 = 300_000;
 
 fn opt_trimmed<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
     item.get(key).and_then(trimmed)
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LiveAnchor {
+    pub(super) event: i64,
+    pub(super) head: String,
+    pub(super) at_ms: Option<i64>,
+    pub(super) reason: Option<String>,
+}
+
+pub(super) fn parse_live_anchor(live_anchor: Option<&Value>) -> Option<LiveAnchor> {
+    let anchor = live_anchor?.as_object()?;
+    if anchor.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some(LiveAnchor {
+        event: anchor.get("event").and_then(Value::as_i64)?,
+        head: anchor.get("head").and_then(trimmed).map(str::to_string)?,
+        at_ms: anchor.get("at_ms").and_then(Value::as_i64),
+        reason: anchor.get("reason").and_then(trimmed).map(str::to_string),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1252,7 +1273,7 @@ pub(super) fn mission_release_evidence(
     summary: &SingleTruthSummary,
     blocker: Option<&Value>,
 ) -> Value {
-    let anchor = super::chain_proof::parse_live_anchor(live_anchor);
+    let anchor = parse_live_anchor(live_anchor);
     let mission_baseline = ctx
         .mission_baseline
         .as_deref()
@@ -1324,6 +1345,83 @@ pub(super) fn mission_release_evidence(
         },
         "runtime": runtime,
     })
+}
+
+fn gap_next_step(gap: EvidenceGap) -> &'static str {
+    match gap {
+        EvidenceGap::MissingSignature => {
+            "Run the trusted gate verifier on the deployed commit and store its signed baseline."
+        }
+        EvidenceGap::StaleSignature => {
+            "Re-run the trusted gate verifier on the deployed commit to issue a fresh signed baseline."
+        }
+        EvidenceGap::UntrustedSignature => {
+            "Store a baseline signed by a trusted gate verifier for the deployed commit."
+        }
+        EvidenceGap::ChainBroken => {
+            "Re-verify the rejected task's chain and re-land it with a valid proof."
+        }
+        EvidenceGap::VerificationFailed => {
+            "Fix the failing check, then re-run the trusted verifier and sign a new baseline."
+        }
+        EvidenceGap::DependencyUnverified => {
+            "Prove the named dependencies and children first; this feature inherits their evidence."
+        }
+        EvidenceGap::VerificationUnavailable => {
+            "Configure SPAWN_TRUST_ANCHORS_FILE so cryptographic chain verification can run."
+        }
+    }
+}
+
+fn verification_unavailable_next_step(ctx: &SingleTruthContext) -> &'static str {
+    const MALFORMED_HINTS: [&str; 8] = [
+        "malformed JSON",
+        "gate_verifier_digests",
+        "must configure",
+        "invalid ",
+        "empty path",
+        "uses '~'",
+        "not valid UTF-8",
+        "read trust anchors",
+    ];
+    if !ctx.trust_unavailable && ctx.verification_error.is_some() {
+        return "Run the trusted gate verifier on the deployed commit to store a signed baseline past legacy tasks, or persist missing task chain bundles.";
+    }
+    if let Some(err) = ctx.verification_error.as_deref() {
+        if err.contains("does not exist") || err.contains("No such file") {
+            return "Ensure the SPAWN_TRUST_ANCHORS_FILE path exists on this host and is set on both spawn-core and spawn-serve.";
+        }
+        if err.contains("is unreadable") || err.contains("Permission denied") {
+            return "Grant read permissions on SPAWN_TRUST_ANCHORS_FILE to the service user.";
+        }
+        if MALFORMED_HINTS.iter().any(|hint| err.contains(hint)) {
+            return "Fix SPAWN_TRUST_ANCHORS_FILE so it is a valid trust-anchors JSON file with gate_keys/review_keys and gate_verifier_digests.";
+        }
+    } else if ctx.content_addressed_error.is_some() {
+        return "Check PostgreSQL connectivity so content-addressed baseline attestations can be loaded.";
+    }
+    gap_next_step(EvidenceGap::VerificationUnavailable)
+}
+
+pub(super) fn unproven(
+    ctx: Option<&SingleTruthContext>,
+    reason: String,
+    cause: EvidenceGap,
+    [missing_children, unverified_dependencies]: [Vec<String>; 2],
+) -> FeatureTruth {
+    let next_step = match cause {
+        EvidenceGap::VerificationUnavailable => {
+            ctx.map_or_else(|| gap_next_step(cause), verification_unavailable_next_step)
+        }
+        _ => gap_next_step(cause),
+    };
+    FeatureTruth::Unproven {
+        reason,
+        missing_children,
+        unverified_dependencies,
+        cause: Some(cause),
+        next_step: Some(next_step.to_string()),
+    }
 }
 
 #[cfg(test)]

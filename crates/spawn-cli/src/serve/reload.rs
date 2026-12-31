@@ -11,7 +11,7 @@ use spawn_host::systemd::Notify;
 use super::Slots;
 use super::stream::{SSE_SLOTS, STREAMS_PER_PEER};
 
-const IMMUTABLE: [&str; 18] = [
+const IMMUTABLE: [&str; 19] = [
     "CREDENTIALS_DIRECTORY",
     "HC_SOCKET",
     "SPAWN_CAS_ROOT",
@@ -29,6 +29,7 @@ const IMMUTABLE: [&str; 18] = [
     "SPAWN_SERVE_READS_POOL",
     "SPAWN_SERVE_TOKEN",
     "SPAWN_SERVE_WRITES_POOL",
+    "SPAWN_TRUST_ANCHORS_FILE",
     "SPAWN_WEB_DIR",
 ];
 

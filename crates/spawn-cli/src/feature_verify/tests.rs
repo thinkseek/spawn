@@ -909,3 +909,97 @@ fn cmd_verify_full_registry_emits_input_digest() {
     .unwrap();
     assert_eq!(res[0].input_digest, Some(digests["cap-a"]));
 }
+
+fn setup_verify_store_repo(dir: &Path, seed: [u8; 32]) -> (PathBuf, String, PathBuf, SigningKey) {
+    let reg = json!({
+        "schema_version": spawn_core::feature_coverage::SCHEMA_VERSION,
+        "initiative_id": "fv-store",
+        "boundary": {
+            "project_name": "fv-store",
+            "description": "t",
+            "included_categories": ["tracked-source"],
+            "exclusions": []
+        },
+        "features": [{
+            "id": "cap-pass",
+            "title": "Pass",
+            "kind": "capability",
+            "summary": "Pass",
+            "files": ["docs/feature-map/registry.json"],
+            "relations": [],
+            "provenance": {},
+            "verification": {"check": {"kind": "test", "command": "echo '# pass 1'"}}
+        }]
+    })
+    .to_string();
+    let repo = init_repo(
+        dir,
+        &[
+            ("docs/feature-map/registry.json", &reg),
+            ("scripts/rsi/gate.sh", "#!/bin/sh\n"),
+            ("rsi/scenarios/check-noop.sh", "echo ok\n"),
+        ],
+    );
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let key = SigningKey::from_seed(&seed).unwrap();
+    let key_path = dir.join("gate.seed");
+    std::fs::write(&key_path, spawn_node_proto::PublicKey(seed).to_b64u()).unwrap();
+    (repo, head, key_path, key)
+}
+
+#[test]
+fn cmd_verify_with_store_signs_persists_and_verifies_fail_closed() {
+    use spawn_core::coord::TrustPolicy;
+    use spawn_postgres::testing::TestSchema;
+
+    let schema = TestSchema::new("fv_store_sign");
+    let store = schema.store();
+    let dir = scratch("store-sign");
+    let (repo, head, key_path, key) = setup_verify_store_repo(&dir.path, [63u8; 32]);
+    let mk_args = |mission: &str| {
+        [
+            "--commit",
+            &head,
+            "--repo",
+            repo.to_str().unwrap(),
+            "--mission",
+            mission,
+            "--signer",
+            "orb-gate",
+            "--key",
+            key_path.to_str().unwrap(),
+        ]
+        .map(str::to_string)
+    };
+    assert!(
+        super::cmd_verify_with_store(&mk_args("not-a-number"), Some(&store))
+            .unwrap_err()
+            .contains("positive integer")
+    );
+    assert!(
+        super::cmd_verify_with_store(&mk_args("99999"), Some(&store))
+            .unwrap_err()
+            .contains("does not exist")
+    );
+    let mission_id = store
+        .mission_add("Verify Store", &json!([repo.to_str().unwrap()]), "human")
+        .unwrap();
+    assert_eq!(
+        super::cmd_verify_with_store(&mk_args(&mission_id.to_string()), Some(&store)).unwrap(),
+        0
+    );
+
+    let row = store
+        .feature_attestation_get_for_signer(mission_id, &head, "orb-gate")
+        .unwrap()
+        .expect("stored baseline row");
+    let stmt_text = row["statement"].as_str().unwrap();
+    let sig = row["signature"].as_str().unwrap();
+    let stmt = BaselineAttestationStatement::decode(stmt_text.as_bytes()).unwrap();
+    let mut trust = TrustPolicy::default();
+    trust.insert_gate_key("orb-gate", key.public_key().0);
+    trust.insert_gate_verifier_digest("orb-gate", stmt.verifier_digest);
+    assert!(stmt.verify_trusted(sig, &trust, crate::coord_store::keys::verify_ed25519_raw));
+    assert_eq!(stmt.commit.as_str(), head);
+    assert!(stmt.results.iter().any(|r| r.id == "cap-pass" && r.passed));
+}

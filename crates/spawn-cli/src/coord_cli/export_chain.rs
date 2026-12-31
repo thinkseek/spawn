@@ -233,8 +233,17 @@ fn assemble_cas_bundle(
 }
 
 #[cfg(test)]
+#[derive(Clone)]
+enum TestTrustAnchorsEnv {
+    Unset,
+    Path(String),
+}
+
+#[cfg(test)]
 std::thread_local! {
     static TEST_TRUST_POLICY: std::cell::RefCell<Option<TrustPolicy>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_TRUST_ANCHORS_ENV: std::cell::RefCell<Option<TestTrustAnchorsEnv>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -247,6 +256,23 @@ pub(crate) fn with_test_trust_policy<T>(trust: &TrustPolicy, f: impl FnOnce() ->
         }
     }
     let prev = TEST_TRUST_POLICY.with(|slot| slot.borrow_mut().replace(trust.clone()));
+    let _reset = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_trust_anchors_env<T>(raw: Option<&str>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<TestTrustAnchorsEnv>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TRUST_ANCHORS_ENV.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let next = match raw {
+        Some(path) => TestTrustAnchorsEnv::Path(path.to_string()),
+        None => TestTrustAnchorsEnv::Unset,
+    };
+    let prev = TEST_TRUST_ANCHORS_ENV.with(|slot| slot.borrow_mut().replace(next));
     let _reset = Reset(prev);
     f()
 }
@@ -271,12 +297,35 @@ pub(crate) fn configured_trust_policy() -> Result<Option<TrustPolicy>, String> {
     if let Some(trust) = TEST_TRUST_POLICY.with(|slot| slot.borrow().clone()) {
         return Ok(Some(trust));
     }
-    let Some(raw) = crate::config::env_value("SPAWN_TRUST_ANCHORS_FILE") else {
-        return Ok(None);
+    #[cfg(test)]
+    if let Some(override_env) = TEST_TRUST_ANCHORS_ENV.with(|slot| slot.borrow().clone()) {
+        let raw = match override_env {
+            TestTrustAnchorsEnv::Unset => Err(std::env::VarError::NotPresent),
+            TestTrustAnchorsEnv::Path(p) => Ok(p),
+        };
+        return configured_trust_policy_from_raw(raw);
+    }
+    configured_trust_policy_from_raw(crate::config::process_var("SPAWN_TRUST_ANCHORS_FILE"))
+}
+
+fn configured_trust_policy_from_raw(
+    raw: Result<String, std::env::VarError>,
+) -> Result<Option<TrustPolicy>, String> {
+    let raw = match raw {
+        Ok(val) => val,
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("SPAWN_TRUST_ANCHORS_FILE is not valid UTF-8".to_string());
+        }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Err("SPAWN_TRUST_ANCHORS_FILE is set to an empty path".to_string());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") {
+        return Err(format!(
+            "SPAWN_TRUST_ANCHORS_FILE ({trimmed}) uses '~' which is not expanded in service units; set an absolute path"
+        ));
     }
     crate::coord_store::keys::load_trust_policy(Path::new(trimmed)).map(Some)
 }

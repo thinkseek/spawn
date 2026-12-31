@@ -80,10 +80,17 @@ fn insert_keys(
 }
 
 pub(crate) fn load_trust_policy(path: &Path) -> Result<TrustPolicy, String> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("read trust anchors {}: {e}", path.display()))?;
+    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("trust anchors file {} does not exist ({e})", path.display())
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            format!("trust anchors file {} is unreadable ({e})", path.display())
+        }
+        _ => format!("read trust anchors {}: {e}", path.display()),
+    })?;
     let wire: TrustPolicyFile = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("trust anchors {} refused: {e}", path.display()))?;
+        .map_err(|e| format!("trust anchors {} is malformed JSON: {e}", path.display()))?;
     if wire.gate.is_empty() && wire.review.is_empty() {
         return Err(format!(
             "trust anchors {} must configure at least one gate_keys or review_keys entry",
@@ -531,6 +538,19 @@ mod tests {
                 .gate_verifier_digests
                 .get("gate-n252")
                 .is_some_and(|s| s.contains(&ok_digest))
+        );
+        let absent_p = dir.0.join("absent.json");
+        assert!(
+            load_trust_policy(&absent_p)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        let malformed_p = dir.0.join("malformed.json");
+        std::fs::write(&malformed_p, b"{not-json").unwrap();
+        assert!(
+            load_trust_policy(&malformed_p)
+                .unwrap_err()
+                .contains("malformed JSON")
         );
 
         let cas = spawn_host::CasMerkleStore::open(dir.0.join("cas")).unwrap();

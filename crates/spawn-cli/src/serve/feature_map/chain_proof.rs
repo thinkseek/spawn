@@ -25,10 +25,11 @@ use super::feature_truth_rollup_verified::{
 use super::model::Spec;
 pub(super) use super::runtime_obs::{
     AttestationCache, BaselineLookup, BaselineTtlPolicy, BaselineTtlState, ContentAddressedProof,
-    RuntimeProbeObservation, RuntimeSummary, SourceRedEpisode, StaleBaseline,
+    LiveAnchor, RuntimeProbeObservation, RuntimeSummary, SourceRedEpisode, StaleBaseline,
     cached_attested_commits, compute_runtime_verdicts, feature_release_evidence,
     load_content_addressed_proofs, load_mission_baseline, load_verified_baseline,
-    mission_release_evidence, parse_runtime_probes, parse_source_reds, summarize_runtime,
+    mission_release_evidence, parse_live_anchor, parse_runtime_probes, parse_source_reds,
+    summarize_runtime, unproven,
 };
 
 pub(super) const PROOF_CACHE_CAP: usize = 2048;
@@ -151,6 +152,7 @@ pub(super) struct SingleTruthContext {
     pub(super) verified_chain_anchor: Option<String>,
     pub(super) verified_chain_commits: BTreeSet<String>,
     pub(super) mission_baseline: Option<String>,
+    pub(super) trust_unavailable: bool,
     pub(super) verification_error: Option<String>,
     pub(super) baseline: Option<VerifiedBaseline>,
     pub(super) baseline_stale: Option<StaleBaseline>,
@@ -175,6 +177,7 @@ impl Default for SingleTruthContext {
             verified_chain_anchor: None,
             verified_chain_commits: BTreeSet::new(),
             mission_baseline: None,
+            trust_unavailable: false,
             verification_error: None,
             baseline: None,
             baseline_stale: None,
@@ -829,6 +832,27 @@ fn run_contracted_verification(
     ctx.verified_tasks.sort_by_key(|p| p.task_id);
 }
 
+fn partition_reanchored_tasks<'a>(
+    store: &spawn_postgres::PostgresStore,
+    missions: &[i64],
+    tasks: &'a [Value],
+    stream: Option<Vec<&'a Value>>,
+    parsed_anchor: Option<&LiveAnchor>,
+    lookup: BaselineLookup<'_>,
+) -> (PartitionedTasks<'a>, Option<VerifiedBaseline>) {
+    let mut reanchor = None;
+    let partition = partition_mission_tasks(tasks, stream, |task| {
+        let base = trimmed(&task["base"]).or_else(|| trimmed(&task["chain"]["base_commit"]));
+        reanchor = base
+            .filter(|b| lookup.attested.is_some_and(|set| set.contains(*b)))
+            .and_then(|b| {
+                load_verified_baseline(store, missions, Some(b), parsed_anchor, lookup).valid
+            });
+        reanchor.is_some()
+    });
+    (partition, reanchor)
+}
+
 pub(super) fn verify_mission_tasks_crypto(
     store: &spawn_postgres::PostgresStore,
     mission: &Value,
@@ -893,14 +917,14 @@ pub(super) fn verify_mission_tasks_crypto(
         Err(error) => ctx.content_addressed_error = Some(error),
     }
     let tasks = mission["tasks"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut reanchor = None;
-    let partition = partition_mission_tasks(tasks, stream, |task| {
-        let base = trimmed(&task["base"]).or(task["chain"]["base_commit"].as_str());
-        reanchor = base
-            .filter(|b| attested.as_ref().is_some_and(|set| set.contains(*b)))
-            .and_then(|b| load_verified_baseline(store, &missions, Some(b), None, lookup).valid);
-        reanchor.is_some()
-    });
+    let (partition, reanchor) = partition_reanchored_tasks(
+        store,
+        &missions,
+        tasks,
+        stream,
+        parsed_anchor.as_ref(),
+        lookup,
+    );
     let Some(trust) = begin_verification(&mut ctx, tasks, &partition, config_error, trust) else {
         return ctx;
     };
@@ -946,16 +970,21 @@ fn begin_verification<'a>(
     let empty = partition.contiguous_landed.is_empty()
         && partition.post_gap_contracted.is_empty()
         && partition.other_contracted.is_empty();
+    let trust_unavailable = config_error.is_some() || trust.is_none();
     let reason = if let Some(err) = config_error {
         Some(err.to_string())
     } else if trust.is_none() {
-        Some("SPAWN_TRUST_ANCHORS_FILE is not configured for chain verification".to_string())
+        Some(
+            "SPAWN_TRUST_ANCHORS_FILE is not set in process environment for chain verification"
+                .to_string(),
+        )
     } else if empty {
         None
     } else {
         return trust;
     };
     ctx.unverified_landed_tasks = collect_unverified_landed_tasks(tasks);
+    ctx.trust_unavailable = trust_unavailable;
     ctx.verification_error = reason;
     None
 }
@@ -1328,68 +1357,6 @@ fn has_defined_descendant(
     false
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct LiveAnchor {
-    pub(super) event: i64,
-    pub(super) head: String,
-    pub(super) at_ms: Option<i64>,
-    pub(super) reason: Option<String>,
-}
-
-pub(super) fn parse_live_anchor(live_anchor: Option<&Value>) -> Option<LiveAnchor> {
-    let anchor = live_anchor?.as_object()?;
-    if anchor.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
-    }
-    Some(LiveAnchor {
-        event: anchor.get("event").and_then(Value::as_i64)?,
-        head: opt_nonempty_str(anchor, "head")?,
-        at_ms: anchor.get("at_ms").and_then(Value::as_i64),
-        reason: opt_nonempty_str(anchor, "reason"),
-    })
-}
-
-fn gap_next_step(gap: EvidenceGap) -> &'static str {
-    match gap {
-        EvidenceGap::MissingSignature => {
-            "Run the trusted gate verifier on the deployed commit and store its signed baseline."
-        }
-        EvidenceGap::StaleSignature => {
-            "Re-run the trusted gate verifier on the deployed commit to issue a fresh signed baseline."
-        }
-        EvidenceGap::UntrustedSignature => {
-            "Store a baseline signed by a trusted gate verifier for the deployed commit."
-        }
-        EvidenceGap::ChainBroken => {
-            "Re-verify the rejected task's chain and re-land it with a valid proof."
-        }
-        EvidenceGap::VerificationFailed => {
-            "Fix the failing check, then re-run the trusted verifier and sign a new baseline."
-        }
-        EvidenceGap::DependencyUnverified => {
-            "Prove the named dependencies and children first; this feature inherits their evidence."
-        }
-        EvidenceGap::VerificationUnavailable => {
-            "Configure SPAWN_TRUST_ANCHORS_FILE so cryptographic chain verification can run."
-        }
-    }
-}
-
-fn unproven(
-    reason: String,
-    cause: EvidenceGap,
-    missing_children: Vec<String>,
-    unverified_dependencies: Vec<String>,
-) -> FeatureTruth {
-    FeatureTruth::Unproven {
-        reason,
-        missing_children,
-        unverified_dependencies,
-        cause: Some(cause),
-        next_step: Some(gap_next_step(cause).to_string()),
-    }
-}
-
 fn derive_base_deps_truth(
     spec_id: &str,
     proven: &BTreeMap<String, (String, String)>,
@@ -1422,6 +1389,8 @@ fn derive_domain_unproven(
 ) -> FeatureTruth {
     let cause = if !missing_children.is_empty() || !unverified_dependencies.is_empty() {
         EvidenceGap::DependencyUnverified
+    } else if ctx.verification_error.is_some() || ctx.content_addressed_error.is_some() {
+        EvidenceGap::VerificationUnavailable
     } else if ctx.baseline_rejected.is_some() {
         EvidenceGap::UntrustedSignature
     } else if ctx.baseline_stale.is_some() {
@@ -1436,10 +1405,21 @@ fn derive_domain_unproven(
             "unverified dependencies: {}",
             unverified_dependencies.join(", ")
         )
+    } else if let Some(err) = ctx
+        .verification_error
+        .as_deref()
+        .or(ctx.content_addressed_error.as_deref())
+    {
+        err.to_string()
     } else {
         "domain has no verified child features".to_string()
     };
-    unproven(reason, cause, missing_children, unverified_dependencies)
+    unproven(
+        Some(ctx),
+        reason,
+        cause,
+        [missing_children, unverified_dependencies],
+    )
 }
 
 fn derive_node_base_truth(
@@ -1540,7 +1520,12 @@ fn derive_node_base_truth(
     } else {
         "no cryptographically verified task for feature".to_string()
     };
-    unproven(reason, cause, missing_children, unverified_dependencies)
+    unproven(
+        Some(ctx),
+        reason,
+        cause,
+        [missing_children, unverified_dependencies],
+    )
 }
 
 pub(super) fn short_commit(commit: &str) -> &str {
@@ -1552,11 +1537,19 @@ fn unverified_live_drift_reason(
     ctx: &SingleTruthContext,
     anchor_head: &str,
 ) -> Option<String> {
+    if ctx.trust_unavailable {
+        return None;
+    }
     let prod_files = spec_prod_files(spec);
     let anchor_attested = ctx
         .baseline
         .as_ref()
         .is_some_and(|b| b.statement.commit.as_str() == anchor_head);
+    let ca_attested = ctx.content_addressed_target.as_deref() == Some(anchor_head)
+        && content_addressed_result(spec, ctx).is_some_and(|r| r.is_ok());
+    if (anchor_attested && baseline_result(spec, ctx).is_some_and(|r| r.is_ok())) || ca_attested {
+        return None;
+    }
     let baseline_matches = !anchor_attested && ctx.mission_baseline.as_deref() == Some(anchor_head);
     let on_anchor =
         |obj, files: &BTreeSet<String>, commit: Option<&str>, landed_commit: Option<&str>| {
@@ -1766,10 +1759,10 @@ fn reconcile_with_live_anchor(
         TruthState::Unproven => match base_truth {
             FeatureTruth::Unproven { .. } => base_truth,
             _ => unproven(
+                None,
                 "unverified dependency prevented promotion".to_string(),
                 EvidenceGap::DependencyUnverified,
-                Vec::new(),
-                Vec::new(),
+                [Vec::new(), Vec::new()],
             ),
         },
     }
