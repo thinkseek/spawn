@@ -884,6 +884,14 @@ select coalesce(jsonb_agg(jsonb_build_object('objective', x.objective, 'metric',
       and e.kind -> 'detail' -> 'record' ->> 'type' = 'objective.solved'
       and e.kind -> 'detail' -> 'record' ->> 'id' = $1::text
    union all
+   select substring(split_part(ltrim(k.brief, E' \t\r\n'), E'\n', 1) from
+                    '(?:^|[[:space:]#])Objective[[:space:]]+0*([1-9][0-9]{0,8})(?:[[:space:]:—-]|$)')::integer,
+          null, false, k.updated_at_ms, k.id
+     from mission_tasks k
+    where k.mission_id = $1 and k.state = 'landed' and k.objective is null
+      and split_part(ltrim(k.brief, E' \t\r\n'), E'\n', 1)
+          ~ '(?:^|[[:space:]#])Objective[[:space:]]+0*([1-9][0-9]{0,8})(?:[[:space:]:—-]|$)'
+   union all
    select o.objective, null, true, o.at_ms, o.event
      from mission_retired_objectives o
     where o.mission_id = $1) x";

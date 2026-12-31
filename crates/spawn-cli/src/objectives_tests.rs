@@ -1658,3 +1658,78 @@ fn objective_backlog_intent_validated_before_contract_creation() {
         Some("obj-3")
     );
 }
+
+#[test]
+fn objective_from_brief_matches_headers_and_rejects_non_objectives() {
+    for (brief, expected) in [
+        ("Objective 1: fix it", Some(1)),
+        ("# Objective 001: fix it", Some(1)),
+        ("# Objective 002: fix it", Some(2)),
+        ("# OGE Factory Objective 001: fix it", Some(1)),
+        ("OGE Factory Objective 1: fix it", Some(1)),
+        ("  # OGE Factory Objective 12 — fix it\nbody", Some(12)),
+        ("Objective 3 - fix it", Some(3)),
+        ("Objective 4", Some(4)),
+        ("Objective\t5\tfix", Some(5)),
+        ("\n\n  # Objective 006: after blanks", Some(6)),
+        ("NoObjective 3:", None),
+        ("objective 3:", None),
+        ("Objective abc", None),
+        ("Objective 0:", None),
+        ("Objective 000:", None),
+        ("Objective 1.5", None),
+        ("Objective 12x", None),
+        ("Objective", None),
+        ("Objective1: no space", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            super::objective_from_brief(brief),
+            expected,
+            "brief {brief:?}"
+        );
+    }
+}
+
+#[test]
+fn objective_landings_include_landed_brief_matched_tasks_once() {
+    let schema = spawn_postgres::testing::TestSchema::new("obj_landings_brief");
+    let store = schema.store();
+    let mission = store
+        .mission_add("m", &json!(["/tmp/src"]), "human")
+        .unwrap();
+    let mut client = postgres::Client::connect(schema.url(), postgres::NoTls).unwrap();
+    client
+        .batch_execute(&format!("set search_path to {}", schema.name()))
+        .unwrap();
+
+    for (brief, state, objective) in [
+        ("# OGE Factory Objective 001: landed ad-hoc", "landed", None),
+        ("Objective 2: landed plain", "landed", None),
+        ("# Objective 003: explicit column", "landed", Some(3)),
+        (
+            "# OGE Factory Objective 001: still in flight",
+            "reported",
+            None,
+        ),
+        ("NoObjective 9: not an objective", "landed", None),
+        ("Objective 0: zero id", "landed", None),
+    ] {
+        let id = store
+            .task_assign(mission, "ephemeral", "w", brief, "default")
+            .unwrap();
+        client
+            .execute(
+                "update mission_tasks set state = $2, objective = $3 where id = $1",
+                &[&id, &state, &objective],
+            )
+            .unwrap();
+    }
+
+    let landings: Vec<super::Landing> =
+        serde_json::from_value(store.objective_landings(mission).unwrap()).unwrap();
+    let mut ids: Vec<u32> = landings.iter().map(|l| l.objective).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2, 3]);
+    assert!(landings.iter().all(|l| l.metric.is_none() && !l.retired));
+}
