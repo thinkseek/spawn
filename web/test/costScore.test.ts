@@ -616,3 +616,38 @@ test("evaluator v2.1 funnel, attribution, counterfactual, proof_chain and calibr
   assert.equal(bare.evaluation?.counterfactual, undefined);
   assert.equal(bare.evaluation?.proof_chain, undefined);
 });
+
+test("evaluation missions_summary normalizes valid, missing, and malformed entries", () => {
+  const score = { overall_score: 75, grade: "degraded", clean_pass_score: 80, interactive_sla_score: 67, evidence_coverage_score: 60, pool_readiness_score: 100 };
+  const rich = G.normalizeGrading({
+    presets: [],
+    evaluation: {
+      system_score: score,
+      missions_summary: [
+        { mission_id: 1, repo: "spawn.git", landed: 12, first_pass_bps: 7500, gate_wait_p50: 18.5, active_tasks: 3 },
+        { mission_id: 2, repo: "game-10001.git", landed: 4, first_pass_bps: 10000, gate_wait_p50: 9, active_tasks: 0 },
+        { mission_id: 3, repo: "   ", landed: 0, first_pass_bps: null, gate_wait_p50: null, active_tasks: 0 },
+        { mission_id: 4, repo: "bad-metrics", landed: -2, first_pass_bps: -10, gate_wait_p50: "nope", active_tasks: "x" },
+        { mission_id: "5", repo: "skip-string-id" },
+        { mission_id: 1.5, repo: "skip-float-id" },
+        { mission_id: -1, repo: "skip-neg-id" },
+        null,
+        "bad-entry",
+      ],
+    },
+  });
+  assert.deepEqual(rich.evaluation?.missions_summary, [
+    { mission_id: 1, repo: "spawn.git", landed: 12, first_pass_bps: 7500, gate_wait_p50: 18.5, active_tasks: 3 },
+    { mission_id: 2, repo: "game-10001.git", landed: 4, first_pass_bps: 10000, gate_wait_p50: 9, active_tasks: 0 },
+    { mission_id: 3, repo: "mission-3", landed: 0, first_pass_bps: null, gate_wait_p50: null, active_tasks: 0 },
+    { mission_id: 4, repo: "bad-metrics", landed: 0, first_pass_bps: null, gate_wait_p50: null, active_tasks: 0 },
+  ]);
+
+  for (const bad of [undefined, null, "bad", {}, 42]) {
+    const oldPayload = G.normalizeGrading({
+      presets: [],
+      evaluation: { system_score: score, ...(bad !== undefined ? { missions_summary: bad } : {}) },
+    });
+    assert.deepEqual(oldPayload.evaluation?.missions_summary, []);
+  }
+});

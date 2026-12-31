@@ -505,6 +505,22 @@ function normalizeProofChain(value: unknown) {
 }
 export type EvaluationProofChain = NonNullable<ReturnType<typeof normalizeProofChain>>;
 
+function normalizeMissionSummary(value: unknown) {
+  if (!isObject(value)) return null;
+  const mission_id = optNum(value.mission_id);
+  if (mission_id === null || !Number.isInteger(mission_id) || mission_id < 0) return null;
+  const rawRepo = typeof value.repo === "string" ? value.repo.trim() : "";
+  return {
+    mission_id,
+    repo: rawRepo || `mission-${mission_id}`,
+    landed: readNum(value.landed),
+    first_pass_bps: readOptNonNeg(value.first_pass_bps),
+    gate_wait_p50: readOptNonNeg(value.gate_wait_p50),
+    active_tasks: readNum(value.active_tasks),
+  };
+}
+export type EvaluationMissionSummary = NonNullable<ReturnType<typeof normalizeMissionSummary>>;
+
 function normalizeEvaluation(value: unknown) {
   if (!isObject(value) || !isObject(value.system_score)) return undefined;
   const sc = value.system_score;
@@ -652,6 +668,7 @@ function normalizeEvaluation(value: unknown) {
   const attribution = "attribution" in value ? normalizeAttribution(value.attribution) : undefined;
   const counterfactual = "counterfactual" in value ? normalizeCounterfactual(value.counterfactual) : undefined;
   const proof_chain = "proof_chain" in value ? normalizeProofChain(value.proof_chain) : undefined;
+  const missions_summary = readMapped(value.missions_summary, normalizeMissionSummary);
   return {
     router_name: optionalText(value.router_name) ?? "EffectFirstRouter",
     system_score,
@@ -668,6 +685,7 @@ function normalizeEvaluation(value: unknown) {
     ...(attribution ? { attribution } : {}),
     ...(counterfactual ? { counterfactual } : {}),
     ...(proof_chain ? { proof_chain } : {}),
+    missions_summary,
   };
 }
 export type EvaluationReport = NonNullable<ReturnType<typeof normalizeEvaluation>>;

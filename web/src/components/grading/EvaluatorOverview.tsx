@@ -1,4 +1,4 @@
-import { Activity, ArrowUpRight, Compass, Gauge, GitCompare, Layers, MessageSquareText, Scale, ShieldCheck, Sparkles, Trophy } from "lucide-react";
+import { Activity, ArrowUpRight, Compass, Gauge, GitBranch, GitCompare, Layers, MessageSquareText, Scale, ShieldCheck, Sparkles, Trophy } from "lucide-react";
 
 import { formatPct } from "../../format.ts";
 import {
@@ -8,6 +8,7 @@ import {
   type EvaluationAttribution,
   type EvaluationCounterfactual,
   type EvaluationFunnel,
+  type EvaluationMissionSummary,
   type EvaluationPillars,
   type EvaluationProofChain,
   type GradingCatalog,
@@ -505,6 +506,57 @@ function CounterfactualCard({ counterfactual }: { counterfactual: EvaluationCoun
   );
 }
 
+function MissionsSummaryCard({ missions }: { missions: EvaluationMissionSummary[] }) {
+  const { t } = useLocale();
+  return (
+    <Card data-testid="evaluator-missions-summary">
+      <CardHeader
+        icon={<GitBranch size={14} />}
+        title={<span>{t("多项目白盒对比", "Per-Mission Breakdown")}</span>}
+        meta={
+          <span className="tnum text-caption text-muted-foreground">
+            {t(
+              `${missions.length} 个项目 · 首过率分母=窗口内已落地任务`,
+              `${missions.length} mission(s) · first-pass over landed tasks`,
+            )}
+          </span>
+        }
+      />
+      <div className="overflow-x-auto">
+        <table className="tnum w-full min-w-[520px] border-collapse text-left text-caption">
+          <thead>
+            <tr className="border-b border-surface-border bg-inset/30">
+              <th className={TH_CLS}>{t("项目 / 仓库", "Mission / Repo")}</th>
+              <th className={cx(TH_CLS, "text-right")}>{t("已落地", "Landed")}</th>
+              <th className={cx(TH_CLS, "text-right")}>{t("首过率", "First-pass")}</th>
+              <th className={cx(TH_CLS, "text-right")}>{t("门禁等待 P50", "Gate wait P50")}</th>
+              <th className={cx(TH_CLS, "text-right")}>{t("活跃任务", "Active")}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-surface-border">
+            {missions.map((m) => (
+              <tr key={m.mission_id} className="hover:bg-surface-hover/40">
+                <td className={TD_CLS}>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="shrink-0 font-mono text-micro text-faint-foreground">{`#${m.mission_id}`}</span>
+                    <span className="min-w-0 truncate font-mono font-semibold text-foreground" title={m.repo}>{m.repo}</span>
+                  </div>
+                </td>
+                <td className={cx(TD_CLS, "text-right font-mono")}>{m.landed}</td>
+                <td className={cx(TD_CLS, "text-right font-mono font-semibold")}>{formatBpsPercent(m.first_pass_bps)}</td>
+                <td className={cx(TD_CLS, "text-right font-mono")}>{fmtOptSecs(m.gate_wait_p50)}</td>
+                <td className={cx(TD_CLS, "text-right font-mono")}>
+                  {m.active_tasks > 0 ? <Badge tone="info">{String(m.active_tasks)}</Badge> : <span className="text-faint-foreground">0</span>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
 export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
   const { locale, t } = useLocale();
   const ev = catalog.evaluation;
@@ -638,6 +690,8 @@ export function EvaluatorOverview({ catalog }: { catalog: GradingCatalog }) {
       {ev.proof_chain && <ProofChainCard proofChain={ev.proof_chain} />}
 
       {(ev.funnel || ev.attribution) && <FunnelAndAttributionCard funnel={ev.funnel} attribution={ev.attribution} />}
+
+      {ev.missions_summary.length > 0 && <MissionsSummaryCard missions={ev.missions_summary} />}
 
       {ev.counterfactual && <CounterfactualCard counterfactual={ev.counterfactual} />}
 

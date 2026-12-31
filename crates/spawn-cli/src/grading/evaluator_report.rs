@@ -173,17 +173,117 @@ pub(crate) fn api_evaluation_live_with_telemetry(
         super::telemetry::build_attribution(catalog, episodes, now_ms, telemetry);
     let counterfactual = super::telemetry::build_counterfactual(catalog, episodes, prices);
     let proof_chain = super::telemetry::build_proof_chain(catalog, episodes, now_ms, telemetry);
+    let missions_summary = build_missions_summary(catalog, episodes, now_ms, telemetry);
     let mut out = json!({
         "router_name": "EffectFirstRouter", "system_score": score, "loss_attribution": attribution,
         "model_harness_leaderboard": board, "model_harness_matrix": mh_matrix, "drift_alerts": drift,
         "scenario_matrix": matrix, "rsi_diagnostics": diags, "reprobe_interval_secs": reprobe_secs,
         "pillars": pillars, "funnel": funnel, "attribution": telem_attribution,
         "counterfactual": counterfactual, "proof_chain": proof_chain,
+        "missions_summary": missions_summary,
     });
     if let Some(cs) = &ctx.classifier_status {
         out["classifier_status"] = cs.clone();
     }
     out
+}
+
+#[derive(Default)]
+struct MissionAcc {
+    repo: Option<String>,
+    landed: u64,
+    first_pass: u64,
+    active_tasks: u64,
+    gate_waits_ms: Vec<u64>,
+}
+
+/// Extract a repo basename from a local path, URL, or SCP-style git source.
+pub(crate) fn repo_basename(source: &str) -> Option<String> {
+    let trimmed = source.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = if trimmed.contains("://") {
+        trimmed.rsplit('/').next()?
+    } else {
+        trimmed.rsplit(['/', '\\', ':']).next()?
+    };
+    let base = base.trim();
+    (!base.is_empty() && base != "." && base != "..").then(|| base.to_string())
+}
+
+fn mission_repo(mission_id: i64, sources: &[String]) -> String {
+    sources
+        .iter()
+        .find_map(|s| repo_basename(s))
+        .unwrap_or_else(|| format!("mission-{mission_id}"))
+}
+
+/// Build `evaluation.missions_summary`: per-mission landed count, first-pass
+/// rate (basis points over windowed landed tasks, matching `build_attribution`),
+/// nearest-rank median gate wait seconds (from `telemetry.funnel`, matching
+/// `build_funnel`), and currently active (`InFlight`) tasks.
+pub(crate) fn build_missions_summary(
+    catalog: &[GradedPreset],
+    episodes: &[TaskEpisode],
+    now_ms: i64,
+    telemetry: &EvaluationTelemetry,
+) -> Value {
+    let floor = super::telemetry::window_floor(catalog, now_ms, telemetry);
+    let mut by_mission: BTreeMap<i64, MissionAcc> = BTreeMap::new();
+    for m in &telemetry.missions {
+        let acc = by_mission.entry(m.mission_id).or_default();
+        if acc.repo.is_none() {
+            acc.repo = Some(mission_repo(m.mission_id, &m.sources));
+        }
+    }
+    let mut task_to_mission: BTreeMap<i64, i64> = BTreeMap::new();
+    for ep in episodes {
+        task_to_mission.insert(ep.task_id, ep.mission_id);
+        let acc = by_mission.entry(ep.mission_id).or_default();
+        if ep.outcome == EpisodeOutcome::InFlight {
+            acc.active_tasks = acc.active_tasks.saturating_add(1);
+        }
+    }
+    for ep in super::telemetry::closed_in_window(catalog, episodes, floor) {
+        if ep.outcome != EpisodeOutcome::Landed {
+            continue;
+        }
+        let acc = by_mission.entry(ep.mission_id).or_default();
+        acc.landed = acc.landed.saturating_add(1);
+        if super::telemetry::episode_revisions(ep) == 0 {
+            acc.first_pass = acc.first_pass.saturating_add(1);
+        }
+    }
+    for sample in &telemetry.funnel {
+        if let Some(&mission_id) = task_to_mission.get(&sample.task_id)
+            && let Some(ms) =
+                super::telemetry::ms_between(sample.gate_start_at_ms, sample.reported_at_ms)
+        {
+            by_mission
+                .entry(mission_id)
+                .or_default()
+                .gate_waits_ms
+                .push(ms);
+        }
+    }
+    let rows = by_mission
+        .into_iter()
+        .map(|(mission_id, mut acc)| {
+            acc.gate_waits_ms.sort_unstable();
+            let repo = acc.repo.unwrap_or_else(|| format!("mission-{mission_id}"));
+            json!({
+                "mission_id": mission_id,
+                "repo": repo,
+                "landed": acc.landed,
+                "first_pass_bps": super::telemetry::bps(acc.first_pass, acc.landed),
+                "gate_wait_p50": super::telemetry::nearest_rank(&acc.gate_waits_ms, 50)
+                    .map(super::telemetry::secs3),
+                "active_tasks": acc.active_tasks,
+            })
+        })
+        .collect();
+    Value::Array(rows)
 }
 
 fn fit_tag(p: &GradedPreset, s: &PeerTaskStats, clean: u32, p80: u64) -> &'static str {

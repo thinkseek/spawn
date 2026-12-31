@@ -1323,3 +1323,41 @@ test("T3 panel, fleet decisions and UI labels ignore Object.prototype keys", asy
     hasAll(html, [key]); assert.equal(html.includes("function"), false);
   }
 });
+
+test("EvaluatorOverview renders multi-mission breakdown rows side-by-side", async () => {
+  const [{ EvaluatorOverview }, { normalizeGrading }] = await Promise.all([
+    import("../src/components/grading/EvaluatorOverview.tsx"),
+    import("../src/grading.ts"),
+  ]);
+  const baseEval = {
+    system_score: { overall_score: 84, grade: "healthy", clean_pass_score: 88, interactive_sla_score: 100, evidence_coverage_score: 80, pool_readiness_score: 100 },
+  };
+  const emptyCat = normalizeGrading({ presets: [], evaluation: baseEval });
+  lacksAll(renderAt("en", EvaluatorOverview, { catalog: emptyCat }), ['data-testid="evaluator-missions-summary"']);
+
+  const multiCat = normalizeGrading({
+    presets: [],
+    evaluation: {
+      ...baseEval,
+      missions_summary: [
+        { mission_id: 1, repo: "spawn.git", landed: 12, first_pass_bps: 7500, gate_wait_p50: 18.5, active_tasks: 3 },
+        { mission_id: 2, repo: "game-10001.git", landed: 4, first_pass_bps: 10000, gate_wait_p50: 9, active_tasks: 1 },
+        { mission_id: 3, repo: "mission-3", landed: 0, first_pass_bps: null, gate_wait_p50: null, active_tasks: 0 },
+      ],
+    },
+  });
+  const enHtml = renderAt("en", EvaluatorOverview, { catalog: multiCat });
+  hasAll(enHtml, [
+    'data-testid="evaluator-missions-summary"',
+    "Per-Mission Breakdown",
+    "spawn.git",
+    "game-10001.git",
+    "mission-3",
+    "75.0%",
+    "100.0%",
+    "18.5s",
+    "9s",
+  ]);
+  const zhHtml = renderAt("zh", EvaluatorOverview, { catalog: multiCat });
+  hasAll(zhHtml, ['data-testid="evaluator-missions-summary"', "多项目白盒对比", "spawn.git", "game-10001.git"]);
+});

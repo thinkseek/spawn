@@ -555,10 +555,202 @@ fn evaluation_payload_includes_new_fields_alongside_pillars() {
         "attribution",
         "counterfactual",
         "proof_chain",
+        "missions_summary",
     ] {
         assert!(rep.get(key).is_some(), "missing {key}");
     }
     assert_eq!(rep["funnel"]["sample_tasks"], json!(0));
     assert_eq!(rep["attribution"]["landed_tasks"], json!(0));
     assert_eq!(rep["counterfactual"]["rows"], json!([]));
+    assert_eq!(rep["missions_summary"], json!([]));
+}
+
+fn mission_ep(
+    id: i64,
+    mission_id: i64,
+    assigned: i64,
+    rework: u32,
+    state: &str,
+    outcome: &str,
+) -> TaskEpisode {
+    let mut e = ep(
+        id,
+        "p-l2",
+        "l2",
+        assigned,
+        assigned + 60_000,
+        rework,
+        outcome,
+    );
+    e.mission_id = mission_id;
+    e.state = state.parse().expect("valid task state");
+    e
+}
+
+fn gate_wait_sample(task_id: i64, base: i64, wait_ms: i64) -> EvalFunnelSample {
+    EvalFunnelSample {
+        task_id,
+        created_at_ms: base,
+        leased_at_ms: Some(base + 1_000),
+        reported_at_ms: Some(base + 10_000),
+        gate_start_at_ms: Some(base + 10_000 + wait_ms),
+        gate_verdict_at_ms: Some(base + 10_000 + wait_ms + 5_000),
+        landed_at_ms: Some(base + 10_000 + wait_ms + 10_000),
+    }
+}
+
+#[test]
+fn missions_summary_multi_mission_metrics_and_gate_wait() {
+    let (now, since, base) = (40 * DAY_MS, 30 * DAY_MS, 39 * DAY_MS);
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let eps = vec![
+        mission_ep(1, 1, base, 0, "landed", "landed"),
+        mission_ep(2, 1, base + 1_000, 1, "landed", "landed"),
+        mission_ep(3, 1, since - 1_000, 0, "landed", "landed"),
+        mission_ep(4, 1, since - 5_000, 0, "delivered", "in_flight"),
+        mission_ep(5, 1, base + 2_000, 0, "revise", "in_flight"),
+        mission_ep(6, 1, base + 3_000, 0, "cancelled", "cancelled"),
+        mission_ep(7, 2, base, 0, "landed", "landed"),
+        mission_ep(8, 2, base + 1_000, 0, "landed", "landed"),
+        mission_ep(9, 2, base + 2_000, 0, "landed", "landed"),
+        mission_ep(10, 2, base + 3_000, 0, "accepted", "accepted"),
+        mission_ep(11, 2, base + 4_000, 0, "landing", "in_flight"),
+    ];
+    let mut t = telemetry(since);
+    t.missions = vec![
+        MissionSummaryMeta {
+            mission_id: 1,
+            sources: vec!["/data01/sources/spawn.git".into()],
+        },
+        MissionSummaryMeta {
+            mission_id: 2,
+            sources: vec!["/data01/sources/game-10001.git/".into()],
+        },
+    ];
+    t.funnel = vec![
+        gate_wait_sample(1, base, 12_000),
+        gate_wait_sample(2, base, 18_500),
+        gate_wait_sample(5, base, 30_000),
+        gate_wait_sample(7, base, 9_000),
+    ];
+    let rows = crate::grading::evaluator_report::build_missions_summary(&catalog, &eps, now, &t);
+    assert_eq!(
+        rows,
+        json!([
+            {
+                "mission_id": 1,
+                "repo": "spawn.git",
+                "landed": 2,
+                "first_pass_bps": 5000,
+                "gate_wait_p50": 18.5,
+                "active_tasks": 2,
+            },
+            {
+                "mission_id": 2,
+                "repo": "game-10001.git",
+                "landed": 3,
+                "first_pass_bps": 10000,
+                "gate_wait_p50": 9.0,
+                "active_tasks": 1,
+            },
+        ])
+    );
+    let attr = build_attribution(&catalog, &eps, now, &t);
+    let landed_sum: u64 = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["landed"].as_u64().unwrap())
+        .sum();
+    assert_eq!(Some(landed_sum), attr["landed_tasks"].as_u64());
+}
+
+#[test]
+fn missions_summary_handles_empty_no_source_and_missing_meta() {
+    let (now, since, base) = (40 * DAY_MS, 30 * DAY_MS, 39 * DAY_MS);
+    let catalog = vec![preset("p-l2", "model-l2", SkillGrade::L2, since)];
+    let eps = vec![mission_ep(99, 4, base, 0, "assigned", "in_flight")];
+    let mut t = telemetry(since);
+    t.missions = vec![
+        MissionSummaryMeta {
+            mission_id: 3,
+            sources: vec![],
+        },
+        MissionSummaryMeta {
+            mission_id: 5,
+            sources: vec!["   ".into(), "/".into(), "/tmp/.".into(), "/tmp/..".into()],
+        },
+    ];
+    let rows = crate::grading::evaluator_report::build_missions_summary(&catalog, &eps, now, &t);
+    assert_eq!(
+        rows,
+        json!([
+            {
+                "mission_id": 3,
+                "repo": "mission-3",
+                "landed": 0,
+                "first_pass_bps": null,
+                "gate_wait_p50": null,
+                "active_tasks": 0,
+            },
+            {
+                "mission_id": 4,
+                "repo": "mission-4",
+                "landed": 0,
+                "first_pass_bps": null,
+                "gate_wait_p50": null,
+                "active_tasks": 1,
+            },
+            {
+                "mission_id": 5,
+                "repo": "mission-5",
+                "landed": 0,
+                "first_pass_bps": null,
+                "gate_wait_p50": null,
+                "active_tasks": 0,
+            },
+        ])
+    );
+    let basename = crate::grading::evaluator_report::repo_basename;
+    assert_eq!(
+        basename("https://github.com/thinkseek/spawn.git").as_deref(),
+        Some("spawn.git")
+    );
+    assert_eq!(
+        basename("git@github.com:thinkseek/game-10001.git").as_deref(),
+        Some("game-10001.git")
+    );
+    assert_eq!(
+        basename("/foo/bar/spawn.git/").as_deref(),
+        Some("spawn.git")
+    );
+    assert_eq!(basename("/foo/.."), None);
+    assert_eq!(basename("   "), None);
+}
+
+#[test]
+fn missions_from_board_parses_defensively() {
+    let board = json!({
+        "missions": [
+            {"id": 1, "sources": ["/srv/spawn.git", 42, null]},
+            {"id": 2, "sources": "not-an-array"},
+            {"sources": ["/srv/ignored.git"]},
+            "malformed"
+        ]
+    });
+    assert_eq!(
+        missions_from_board(&board),
+        vec![
+            MissionSummaryMeta {
+                mission_id: 1,
+                sources: vec!["/srv/spawn.git".into()],
+            },
+            MissionSummaryMeta {
+                mission_id: 2,
+                sources: vec![],
+            },
+        ]
+    );
+    assert!(missions_from_board(&json!({})).is_empty());
+    assert!(missions_from_board(&json!({"missions": "bad"})).is_empty());
 }

@@ -20,6 +20,8 @@ use crate::model_prices::Prices;
 
 /// Bound on raw rows fetched per telemetry query.
 pub(crate) const TELEMETRY_ROW_LIMIT: i64 = 2_000;
+/// Bound on missions fetched from `mission_board_summary` for per-mission observability.
+const MISSION_SUMMARY_LIMIT: i64 = 200;
 /// Bound on funnel samples kept for percentile computation.
 const MAX_FUNNEL_SAMPLES: usize = 2_000;
 /// Bound on per-preset x difficulty counterfactual rows in the payload.
@@ -51,6 +53,13 @@ pub(crate) struct FeatureTruthCounts {
     pub(crate) unverified_live_drift: u64,
 }
 
+/// Minimal mission metadata loaded for `evaluation.missions_summary`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MissionSummaryMeta {
+    pub(crate) mission_id: i64,
+    pub(crate) sources: Vec<String>,
+}
+
 /// Bounded live telemetry passed alongside the evaluator inputs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EvaluationTelemetry {
@@ -61,6 +70,7 @@ pub(crate) struct EvaluationTelemetry {
     pub(crate) gate_verdicts_total: Option<u64>,
     pub(crate) main_red_gate_events: Option<u64>,
     pub(crate) proof_chain: ProofChainInputs,
+    pub(crate) missions: Vec<MissionSummaryMeta>,
 }
 
 /// Caller-supplied proof-chain snapshot provider (feature-map/cairn live outside grading).
@@ -80,6 +90,10 @@ pub(crate) fn load_evaluation_telemetry(
     let proof_chain = proof_chain_snapshot
         .map(proof_chain_from_snapshot)
         .unwrap_or_default();
+    let missions = store
+        .mission_board_summary(MISSION_SUMMARY_LIMIT)
+        .map(|board| missions_from_board(&board))
+        .unwrap_or_default();
     EvaluationTelemetry {
         floor_ms: Some(floor),
         funnel: raw.funnel,
@@ -88,7 +102,33 @@ pub(crate) fn load_evaluation_telemetry(
         gate_verdicts_total: raw.gate_verdicts_total,
         main_red_gate_events: raw.main_red_gate_events,
         proof_chain,
+        missions,
     }
+}
+
+/// Extract `(mission_id, sources)` defensively from a `mission_board_summary` payload.
+pub(crate) fn missions_from_board(board: &Value) -> Vec<MissionSummaryMeta> {
+    board
+        .get("missions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let mission_id = m.get("id").and_then(Value::as_i64)?;
+            let sources = m
+                .get("sources")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            Some(MissionSummaryMeta {
+                mission_id,
+                sources,
+            })
+        })
+        .collect()
 }
 
 fn proof_chain_from_snapshot(snapshot: &Value) -> ProofChainInputs {
@@ -122,11 +162,11 @@ fn rdiv(n: u64, d: u64) -> u64 {
     n.saturating_add(d / 2).checked_div(d).unwrap_or(0)
 }
 
-fn bps(n: u64, d: u64) -> Option<u32> {
+pub(super) fn bps(n: u64, d: u64) -> Option<u32> {
     (d > 0).then(|| u32::try_from(rdiv(n.saturating_mul(10_000), d)).unwrap_or(u32::MAX))
 }
 
-fn nearest_rank(sorted: &[u64], p: usize) -> Option<u64> {
+pub(super) fn nearest_rank(sorted: &[u64], p: usize) -> Option<u64> {
     if sorted.is_empty() {
         return None;
     }
@@ -138,7 +178,7 @@ fn nearest_rank(sorted: &[u64], p: usize) -> Option<u64> {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn secs3(ms: u64) -> f64 {
+pub(super) fn secs3(ms: u64) -> f64 {
     ((ms as f64 / 1000.0) * 1000.0).round() / 1000.0
 }
 
@@ -151,18 +191,22 @@ fn stage_percentiles(mut samples_ms: Vec<u64>) -> Value {
     })
 }
 
-fn ms_between(end: Option<i64>, start: Option<i64>) -> Option<u64> {
+pub(super) fn ms_between(end: Option<i64>, start: Option<i64>) -> Option<u64> {
     let (end, start) = (end?, start?);
     Some(u64::try_from(end.saturating_sub(start).max(0)).unwrap_or(0))
 }
 
-fn window_floor(catalog: &[GradedPreset], now_ms: i64, telemetry: &EvaluationTelemetry) -> i64 {
+pub(super) fn window_floor(
+    catalog: &[GradedPreset],
+    now_ms: i64,
+    telemetry: &EvaluationTelemetry,
+) -> i64 {
     telemetry
         .floor_ms
         .unwrap_or_else(|| telemetry_floor_ms(catalog, now_ms))
 }
 
-fn closed_in_window<'a>(
+pub(super) fn closed_in_window<'a>(
     catalog: &[GradedPreset],
     episodes: &'a [TaskEpisode],
     floor: i64,
@@ -304,7 +348,7 @@ impl Tally {
     }
 }
 
-fn episode_revisions(ep: &TaskEpisode) -> u64 {
+pub(super) fn episode_revisions(ep: &TaskEpisode) -> u64 {
     u64::from(ep.rework.max(ep.quality_rejections))
 }
 
