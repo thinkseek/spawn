@@ -331,7 +331,7 @@ finalize_gate_slot() {
 }
 
 overlay_default_gate_harness() {
-  local name=$1 tmp=$2 harness
+  local name=$1 tmp=$2 harness helper
   [ "$name" != spawn ] && [ -d "$tmp/rsi/scenarios" ] &&
     [ ! -e "$tmp/scripts/rsi/gate.sh" ] && [ ! -L "$tmp/scripts/rsi/gate.sh" ] || return 0
   if [ -L "$dir/spawn" ] && [ -d "$dir/spawn/scripts/rsi" ]; then
@@ -349,11 +349,23 @@ overlay_default_gate_harness() {
   tar -C "$harness/scripts/rsi" --exclude=./scenarios --exclude=scenarios -cf - . |
     tar -C "$tmp/scripts/rsi" -xf - || die "failed to overlay default scripts/rsi"
   chmod -R u+w "$tmp/scripts/rsi" || die "failed to unlock staged scripts/rsi"
+  for helper in disk.sh stage.sh pg-url.sh; do
+    if [ -f "$harness/scripts/$helper" ] && [ ! -e "$tmp/scripts/$helper" ] && [ ! -L "$tmp/scripts/$helper" ]; then
+      cp -p -- "$harness/scripts/$helper" "$tmp/scripts/$helper" || die "failed to overlay scripts/$helper"
+      chmod u+w -- "$tmp/scripts/$helper" || die "failed to unlock staged scripts/$helper"
+    fi
+  done
   if [ -d "$harness/deploy/gate" ] && [ ! -e "$tmp/deploy/gate" ] && [ ! -L "$tmp/deploy/gate" ]; then
     [ ! -L "$tmp/deploy" ] || die "refusing gate harness overlay through symlinked deploy"
     mkdir -p -- "$tmp/deploy" || die "cannot create $tmp/deploy"
     tar -C "$harness/deploy" -cf - gate | tar -C "$tmp/deploy" -xf - || die "failed to overlay deploy/gate"
     chmod -R u+w "$tmp/deploy/gate" || die "failed to unlock staged deploy/gate"
+  fi
+  if [ -f "$harness/deploy/gate-env.sh" ] && [ ! -e "$tmp/deploy/gate-env.sh" ] && [ ! -L "$tmp/deploy/gate-env.sh" ]; then
+    [ ! -L "$tmp/deploy" ] || die "refusing gate harness overlay through symlinked deploy"
+    mkdir -p -- "$tmp/deploy" || die "cannot create $tmp/deploy"
+    cp -p -- "$harness/deploy/gate-env.sh" "$tmp/deploy/gate-env.sh" || die "failed to overlay deploy/gate-env.sh"
+    chmod u+w -- "$tmp/deploy/gate-env.sh" || die "failed to unlock staged deploy/gate-env.sh"
   fi
   say "overlaid default gate harness from $harness"
 }
