@@ -1228,7 +1228,8 @@ fn eval_router_fail_closed_hardening_guards() {
 
     let llm_low = json!({"method":"llm-two-axis","difficulty_acc_bps":7000,"urgency_acc_bps":9500,"fatal_l3_to_l1_misses":0});
     let llm_ok = json!({"method":"llm-two-axis","difficulty_acc_bps":9000,"urgency_acc_bps":9500,"fatal_l3_to_l1_misses":0});
-    let rule_ok = json!({"method":"rule-two-axis","difficulty_acc_bps":5000,"urgency_acc_bps":9000,"fatal_l3_to_l1_misses":0});
+    let rule_low = json!({"method":"rule-two-axis","difficulty_acc_bps":5000,"urgency_acc_bps":9000,"fatal_l3_to_l1_misses":0});
+    let rule_ok = json!({"method":"rule-two-axis","difficulty_acc_bps":8500,"urgency_acc_bps":9000,"fatal_l3_to_l1_misses":0});
     let r_low = build_gate_report(&llm_low, None, RoutingPolicy::Auto);
     assert_eq!(r_low["verdict"], "reject_regression");
     assert_eq!(r_low["difficulty_floor_bps"], 8_500);
@@ -1236,6 +1237,10 @@ fn eval_router_fail_closed_hardening_guards() {
     assert_eq!(
         build_gate_report(&llm_ok, None, RoutingPolicy::Auto)["verdict"],
         "promote"
+    );
+    assert_eq!(
+        build_gate_report(&rule_low, None, RoutingPolicy::Auto)["verdict"],
+        "reject_regression"
     );
     assert_eq!(
         build_gate_report(&rule_ok, None, RoutingPolicy::Auto)["verdict"],
