@@ -759,4 +759,23 @@ expect "gate-pg skips LD_LIBRARY_PATH for self-contained PG" "$rpath_ld" 'id=ok 
 needs_ld=$(SPAWN_GATE_PG_IMAGE="" SPAWN_GATE_PG_BIN="$pg_probe/needs-ld/bin" sh -c '. "$1"; gate_pg_identify && printf "id=%s ld=%s" "${gate_pg_id:+ok}" "$gate_pg_ld_path"' _ "$(dirname "$gate")/gate-pg.sh")
 expect "gate-pg keeps LD_LIBRARY_PATH fallback when PG needs it" "$needs_ld" "id=ok ld=$pg_probe/needs-ld/lib"
 
+# SPAWN_GATE_SUITE=web_docs_fast runs only web/features/code-health and skips Rust/numeric scenarios
+wdf=$work/wdf; mkdir -p "$wdf"; cp "$scenarios/build" "$scenarios/protected" "$wdf/"
+printf '#!/bin/sh\necho "WDF_WEB_RAN"\n' >"$wdf/check-web.sh"
+printf '#!/bin/sh\necho "WDF_FEATURES_RAN"\n' >"$wdf/check-features.sh"
+printf '#!/bin/sh\necho "WDF_HEALTH_RAN"\n' >"$wdf/check-code-health.sh"
+printf '#!/bin/sh\necho "WDF_RUST_TESTS_RAN"\n[ "$(cat value)" != three ]\n' >"$wdf/check-tests.sh"
+printf '#!/bin/sh\necho "WDF_NUMERIC_RAN"\n[ "$(cat value)" != three ]\n' >"$wdf/096.sh"
+expect "web_docs_fast skips check-tests.sh and numeric scenarios" \
+    "$(SPAWN_GATE_SUITE=web_docs_fast judge "$breaks" "" "$wdf")" 'exit=0 {"verdict":"accepted"}'
+expect "web_docs_fast runs check-web.sh" "$(cat "$work/gate.out")" 'WDF_WEB_RAN'
+refuse "web_docs_fast does not run check-tests.sh" "$(cat "$work/gate.out")" 'WDF_RUST_TESTS_RAN'
+refuse "web_docs_fast does not run numeric 096.sh" "$(cat "$work/gate.out")" 'WDF_NUMERIC_RAN'
+expect "full suite still rejects failing check-tests.sh" \
+    "$(SPAWN_GATE_SUITE=full judge "$breaks" "" "$wdf")" 'regression: check-tests.sh fails on the candidate'
+wdf_none=$work/wdf-none; mkdir -p "$wdf_none"; cp "$scenarios/build" "$scenarios/protected" "$wdf_none/"
+printf '#!/bin/sh\necho "WDF_ONLY_CUSTOM"\n[ "$(cat value)" != three ]\n' >"$wdf_none/check-custom.sh"
+expect "web_docs_fast fails closed when no fast scenarios exist" \
+    "$(SPAWN_GATE_SUITE=web_docs_fast judge "$breaks" "" "$wdf_none")" 'regression: check-custom.sh fails on the candidate'
+
 echo "gate: all cases pass"
