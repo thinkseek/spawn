@@ -19,7 +19,7 @@ use spawn_host::CasMerkleStore;
 use super::super::invariants::{REGISTRY, RegistryFile, Sources, Violation, added, check};
 use super::super::seal::{
     CommitView, Entry, HandoffPreflight, MAX_SEAL_BLOB_BYTES, SealRefusal, Sealing, parse_draft,
-    parse_draft_for_seal, preflight, preflight_file, seal,
+    parse_draft_for_seal, preflight, preflight_file, seal, truncate_prose,
 };
 use super::super::seal_d6::{D6Tree, main_parent};
 use super::super::seal_git::{
@@ -248,40 +248,7 @@ fn handoff_draft_parser_and_preflight_contract() {
     );
     assert!(parse_draft(&vec![b' '; RECORD_CAP + 1]).is_err());
 
-    // Seal-time parser auto-fits moderately oversized summary prose (ASCII & UTF-8)
-    // to 2048 bytes when every other field is valid, while strict parse_draft/preflight
-    // still flag it and field-named diagnostics surface for non-summary violations.
-    let over_ascii = edited(|v| v["summary"] = "a".repeat(2200).into());
-    assert!(parse_draft(&over_ascii).is_err());
-    let fitted_ascii = parse_draft_for_seal(&over_ascii).expect("auto-fit 2200B ASCII summary");
-    assert!(fitted_ascii.summary.as_str().len() <= 2048);
-    assert!(fitted_ascii.summary.as_str().ends_with("..."));
-
-    let over_zh = edited(|v| v["summary"] = "中".repeat(750).into()); // 2250 UTF-8 bytes
-    let fitted_zh = parse_draft_for_seal(&over_zh).expect("auto-fit 2250B UTF-8 summary");
-    assert!(fitted_zh.summary.as_str().len() <= 2048);
-    assert!(fitted_zh.summary.as_str().ends_with("..."));
-
-    let bad_claim = edited(|v| v["facts"][1]["claim"] = "c".repeat(301).into());
-    let err_claim = parse_draft_for_seal(&bad_claim)
-        .expect_err("oversized claim still refused")
-        .describe();
-    assert!(
-        err_claim.contains("`facts[1]`"),
-        "expected field name in refusal: {err_claim}"
-    );
-
-    let summary_and_bad_artifact = edited(|v| {
-        v["summary"] = "a".repeat(2200).into();
-        v["artifacts"] = serde_json::json!(["/etc/passwd"]);
-    });
-    let err_both = parse_draft_for_seal(&summary_and_bad_artifact)
-        .expect_err("invalid artifact not masked by summary auto-fit")
-        .describe();
-    assert!(
-        err_both.contains("`artifacts[0]`"),
-        "expected artifact field in refusal: {err_both}"
-    );
+    assert_seal_summary_and_claim_autofit();
 
     let s = Scratch::new("preflight-file");
     let f = s.0.join("handoff.json");
@@ -298,6 +265,50 @@ fn handoff_draft_parser_and_preflight_contract() {
             matches!(preflight_file(p, None), Ok(HandoffPreflight::Invalid { violations }) if violations[0].contains(why))
         );
     }
+}
+
+fn assert_seal_summary_and_claim_autofit() {
+    // Seal-time parser auto-fits moderately oversized prose fields (ASCII & UTF-8)
+    // to their wire caps when every other field is valid, while strict
+    // parse_draft/preflight still flag them and field-named diagnostics surface
+    // for non-prose violations.
+    let over_ascii = edited_golden(|v| v["summary"] = "a".repeat(2200).into());
+    assert!(parse_draft(&over_ascii).is_err());
+    let fitted_ascii = parse_draft_for_seal(&over_ascii).expect("auto-fit 2200B ASCII summary");
+    assert!(
+        fitted_ascii.summary.as_str().len() <= 2048
+            && fitted_ascii.summary.as_str().ends_with("...")
+    );
+    let over_zh = edited_golden(|v| v["summary"] = "中".repeat(750).into()); // 2250 UTF-8 bytes
+    let fitted_zh = parse_draft_for_seal(&over_zh).expect("auto-fit 2250B UTF-8 summary");
+    assert!(
+        fitted_zh.summary.as_str().len() <= 2048 && fitted_zh.summary.as_str().ends_with("...")
+    );
+    let bad_claim = edited_golden(|v| v["facts"][1]["claim"] = "c".repeat(301).into());
+    assert!(parse_draft(&bad_claim).is_err());
+    let fitted_claim = parse_draft_for_seal(&bad_claim).expect("auto-fit 301B fact claim");
+    assert!(
+        fitted_claim.facts[1].claim.as_str().len() <= 300
+            && fitted_claim.facts[1].claim.as_str().ends_with("...")
+    );
+    let bad_name = edited_golden(|v| v["facts"][1]["evidence"]["name"] = "n".repeat(201).into());
+    assert!(
+        parse_draft_for_seal(&bad_name)
+            .unwrap_err()
+            .describe()
+            .contains("`facts[1]`")
+    );
+    let summary_and_bad_artifact = edited_golden(|v| {
+        v["summary"] = "a".repeat(2200).into();
+        v["artifacts"] = serde_json::json!(["/etc/passwd"]);
+    });
+    let err_both = parse_draft_for_seal(&summary_and_bad_artifact)
+        .expect_err("invalid artifact not masked by summary auto-fit")
+        .describe();
+    assert!(
+        err_both.contains("`artifacts[0]`"),
+        "expected artifact field in refusal: {err_both}"
+    );
 }
 
 fn d6_cas(tag: &str) -> (Scratch, CasMerkleStore) {
@@ -1499,4 +1510,314 @@ fn handoff_preseal_redaction_log_caps_named_fields() {
     assert!(note.contains("11 field(s):"), "{note}");
     assert!(note.contains("and 3 more field(s)"), "{note}");
     assert_eq!(note.matches("$.facts[").count(), 8);
+}
+
+fn edited_golden(f: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut v: serde_json::Value = serde_json::from_slice(&GOLDEN_DRAFT[MAGIC.len()..]).unwrap();
+    f(&mut v);
+    serde_json::to_vec(&v).unwrap()
+}
+
+#[test]
+fn handoff_seal_truncates_open_and_outcome_blocked_prose() {
+    use spawn_core::coord::{Blocker, Outcome};
+
+    // open[0].question at 616B: strict parse fails, seal-time fits <= 512B and round-trips.
+    let open_616 = edited_golden(|v| {
+        v["open"] = serde_json::json!([{"type": "decision", "question": "q".repeat(616)}]);
+    });
+    assert!(parse_draft(&open_616).is_err());
+    let fitted = parse_draft_for_seal(&open_616).expect("auto-fit 616B open[0].question");
+    let Blocker::Decision { ref question } = fitted.open[0] else {
+        panic!("expected decision blocker");
+    };
+    assert!(question.as_str().len() == 512 && question.as_str().ends_with("..."));
+    let contract = fitted.contract;
+    let (pkt, _) = seal(
+        fitted,
+        Sealing {
+            task: 1983,
+            contract,
+            commit: CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap(),
+            touched: rps(&[PROMPTS]),
+        },
+        &FakeTree::with_files(&[PROMPTS]),
+    )
+    .expect("seal fitted open[0]");
+    assert_eq!(HandoffPacket::decode(&pkt.encode().unwrap()).unwrap(), pkt);
+
+    // open[*] with Decision, Environment, and Dependency side-by-side.
+    let open_mix = edited_golden(|v| {
+        v["open"] = serde_json::json!([
+            {"type": "decision", "question": "d".repeat(616)},
+            {"type": "environment", "what": "e".repeat(616)},
+            {"type": "dependency", "task": 9}
+        ]);
+    });
+    let fitted = parse_draft_for_seal(&open_mix).expect("auto-fit mixed open[*]");
+    assert!(
+        matches!(&fitted.open[0], Blocker::Decision { question } if question.as_str().len() == 512 && question.as_str().ends_with("..."))
+    );
+    assert!(
+        matches!(&fitted.open[1], Blocker::Environment { what } if what.as_str().len() == 512 && what.as_str().ends_with("..."))
+    );
+    assert!(matches!(fitted.open[2], Blocker::Dependency { task: 9 }));
+
+    // outcome.on[*] (Blocked) with Decision and Environment.
+    let blocked = edited_golden(|v| {
+        v["outcome"] = serde_json::json!({
+            "type": "blocked",
+            "on": [
+                {"type": "decision", "question": "b".repeat(616)},
+                {"type": "environment", "what": "w".repeat(616)}
+            ]
+        });
+    });
+    assert!(parse_draft(&blocked).is_err());
+    let fitted = parse_draft_for_seal(&blocked).expect("auto-fit outcome.on[*]");
+    let Outcome::Blocked { on } = fitted.outcome else {
+        panic!("expected blocked");
+    };
+    assert!(
+        matches!(&on[0], Blocker::Decision { question } if question.as_str().len() == 512 && question.as_str().ends_with("..."))
+    );
+    assert!(
+        matches!(&on[1], Blocker::Environment { what } if what.as_str().len() == 512 && what.as_str().ends_with("..."))
+    );
+}
+
+#[test]
+fn handoff_seal_truncates_failure_claims_and_multiple_fields() {
+    use spawn_core::coord::{Blocker, Failure, Outcome};
+
+    // outcome.failure.why (1024B exact vs 1300B truncated) & error (512B exact vs 700B truncated).
+    let why_exact = edited_golden(|v| {
+        v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "infeasible", "why": "y".repeat(1024)}});
+    });
+    let exact = parse_draft(&why_exact).expect("1024B why valid");
+    assert!(
+        matches!(exact.outcome, Outcome::Failed { failure: Failure::Infeasible { ref why } } if why.as_str().len() == 1024 && !why.as_str().ends_with("..."))
+    );
+
+    let why_over = edited_golden(|v| {
+        v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "infeasible", "why": "y".repeat(1300)}});
+    });
+    assert!(parse_draft(&why_over).is_err());
+    let fitted = parse_draft_for_seal(&why_over).expect("auto-fit 1300B why");
+    assert!(
+        matches!(fitted.outcome, Outcome::Failed { failure: Failure::Infeasible { ref why } } if why.as_str().len() == 1024 && why.as_str().ends_with("..."))
+    );
+
+    let err_exact = edited_golden(|v| {
+        v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "engine", "error": "x".repeat(512)}});
+    });
+    assert!(
+        matches!(parse_draft(&err_exact).unwrap().outcome, Outcome::Failed { failure: Failure::Engine { ref error } } if error.as_str().len() == 512 && !error.as_str().ends_with("..."))
+    );
+
+    let err_over = edited_golden(|v| {
+        v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "engine", "error": "x".repeat(700)}});
+    });
+    assert!(parse_draft(&err_over).is_err());
+    assert!(
+        matches!(parse_draft_for_seal(&err_over).unwrap().outcome, Outcome::Failed { failure: Failure::Engine { ref error } } if error.as_str().len() == 512 && error.as_str().ends_with("..."))
+    );
+
+    // facts[*].claim + simultaneous multi-field truncation in one pass.
+    let multi = edited_golden(|v| {
+        v["summary"] = "s".repeat(2500).into();
+        v["open"] = serde_json::json!([{"type": "decision", "question": "q".repeat(616)}]);
+        v["outcome"] = serde_json::json!({"type": "blocked", "on": [{"type": "environment", "what": "w".repeat(616)}]});
+        v["facts"][0]["claim"] = "c".repeat(420).into();
+        v["facts"][1]["claim"] = "k".repeat(300).into();
+    });
+    let fitted = parse_draft_for_seal(&multi).expect("auto-fit multiple prose fields at once");
+    assert!(fitted.summary.as_str().len() == 2048 && fitted.summary.as_str().ends_with("..."));
+    assert!(
+        matches!(&fitted.open[0], Blocker::Decision { question } if question.as_str().len() == 512 && question.as_str().ends_with("..."))
+    );
+    assert!(
+        matches!(&fitted.outcome, Outcome::Blocked { on } if matches!(&on[0], Blocker::Environment { what } if what.as_str().len() == 512 && what.as_str().ends_with("...")))
+    );
+    assert!(
+        fitted.facts[0].claim.as_str().len() == 300
+            && fitted.facts[0].claim.as_str().ends_with("...")
+    );
+    assert!(
+        fitted.facts[1].claim.as_str().len() == 300
+            && !fitted.facts[1].claim.as_str().ends_with("...")
+    );
+}
+
+#[test]
+fn handoff_seal_truncation_utf8_boundaries_and_edge_guards() {
+    // 2-byte, 3-byte, and 4-byte UTF-8 chars straddling max_bytes - 3 at offsets 0..4.
+    for ch in ['é', '中', '🔥'] {
+        for off in 0..4usize {
+            let input = format!("{}{}", "a".repeat(off), ch.to_string().repeat(260));
+            assert!(input.len() > 512 && input.len() <= 16 * 1024);
+            let out = truncate_prose(&input, 512).expect("utf-8 truncation");
+            let expected_prefix = off + ((509 - off) / ch.len_utf8()) * ch.len_utf8();
+            assert!(out.len() <= 512 && out.ends_with("..."));
+            assert_eq!(out.len(), expected_prefix + 3);
+        }
+    }
+
+    // Via parse_draft_for_seal across open[0], outcome.failure.why, and facts[0].claim.
+    let utf8_draft = edited_golden(|v| {
+        v["open"] = serde_json::json!([
+            {"type": "decision", "question": "中".repeat(206)},
+            {"type": "environment", "what": format!("ab{}", "🔥".repeat(154))}
+        ]);
+        v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "infeasible", "why": "中".repeat(400)}});
+        v["facts"][0]["claim"] = "🔥".repeat(100).into();
+    });
+    let fitted = parse_draft_for_seal(&utf8_draft).expect("auto-fit multi-byte UTF-8 draft");
+    assert!(
+        matches!(&fitted.open[0], spawn_core::coord::Blocker::Decision { question } if question.as_str().len() <= 512 && question.as_str().ends_with("..."))
+    );
+    assert!(
+        matches!(&fitted.open[1], spawn_core::coord::Blocker::Environment { what } if what.as_str().len() <= 512 && what.as_str().ends_with("..."))
+    );
+    assert!(
+        matches!(&fitted.outcome, spawn_core::coord::Outcome::Failed { failure: spawn_core::coord::Failure::Infeasible { why } } if why.as_str().len() <= 1024 && why.as_str().ends_with("..."))
+    );
+    assert!(
+        fitted.facts[0].claim.as_str().len() <= 300
+            && fitted.facts[0].claim.as_str().ends_with("...")
+    );
+
+    // Edge guards: whitespace-only prefix, within-cap text, and tiny max_bytes (<= 3).
+    let spaces = format!("{}tail", " ".repeat(600));
+    assert_eq!(truncate_prose(&spaces, 512), None);
+    let space_draft = edited_golden(|v| {
+        v["open"] = serde_json::json!([{"type": "decision", "question": spaces}]);
+    });
+    assert!(parse_draft_for_seal(&space_draft).is_err());
+    assert_eq!(truncate_prose(&"a".repeat(512), 512), None);
+    for tiny in 0..=3usize {
+        assert_eq!(truncate_prose("abcdef", tiny), None);
+    }
+}
+
+#[test]
+fn handoff_seal_truncation_control_chars() {
+    // Allowed whitespace controls (\n, \t) truncate cleanly.
+    let ok_ws = edited_golden(|v| {
+        v["open"] = serde_json::json!([{"type": "decision", "question": format!("line1\n\t{}", "q".repeat(610))}]);
+        v["facts"][0]["claim"] = format!("c1\t\n{}", "c".repeat(400)).into();
+    });
+    let fitted = parse_draft_for_seal(&ok_ws).expect("allow newline and tab");
+    assert!(fitted.facts[0].claim.as_str().ends_with("..."));
+    assert!(
+        matches!(&fitted.open[0], spawn_core::coord::Blocker::Decision { question } if question.as_str().ends_with("..."))
+    );
+
+    // Disallowed controls in either prefix or truncated tail are rejected.
+    for ctl in ['\0', '\x07', '\r', '\x1b'] {
+        let prefix_ctl = format!("{ctl}{}", "a".repeat(615));
+        let tail_ctl = format!("{}{ctl}tail", "a".repeat(615));
+        assert_eq!(truncate_prose(&prefix_ctl, 512), None);
+        assert_eq!(truncate_prose(&tail_ctl, 512), None);
+        for bad in [&prefix_ctl, &tail_ctl] {
+            let b_open = edited_golden(|v| {
+                v["open"] = serde_json::json!([{"type": "decision", "question": bad}]);
+            });
+            assert!(
+                parse_draft_for_seal(&b_open)
+                    .unwrap_err()
+                    .describe()
+                    .contains("`open[0]`")
+            );
+            let b_out = edited_golden(|v| {
+                v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "engine", "error": bad}});
+            });
+            assert!(
+                parse_draft_for_seal(&b_out)
+                    .unwrap_err()
+                    .describe()
+                    .contains("`outcome`")
+            );
+            let b_fact = edited_golden(|v| v["facts"][0]["claim"] = bad.clone().into());
+            assert!(
+                parse_draft_for_seal(&b_fact)
+                    .unwrap_err()
+                    .describe()
+                    .contains("`facts[0]`")
+            );
+        }
+    }
+}
+
+#[test]
+fn handoff_seal_truncation_enforces_16k_ceiling() {
+    // Exact 16 KiB ceiling truncates; 16 KiB + 1 is rejected across every prose field.
+    let exact_16k = "a".repeat(16 * 1024);
+    let over_16k = "a".repeat(16 * 1024 + 1);
+    for (bytes, cap) in [
+        (
+            edited_golden(|v| {
+                v["open"] = serde_json::json!([{"type": "decision", "question": &exact_16k}]);
+            }),
+            512usize,
+        ),
+        (
+            edited_golden(|v| {
+                v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "infeasible", "why": &exact_16k}});
+            }),
+            1024,
+        ),
+        (
+            edited_golden(|v| v["facts"][0]["claim"] = exact_16k.as_str().into()),
+            300,
+        ),
+    ] {
+        let d = parse_draft_for_seal(&bytes).expect("exact 16 KiB allowed");
+        assert!(match cap {
+            512 =>
+                matches!(&d.open[0], spawn_core::coord::Blocker::Decision { question } if question.as_str().len() == 512),
+            1024 =>
+                matches!(&d.outcome, spawn_core::coord::Outcome::Failed { failure: spawn_core::coord::Failure::Infeasible { why } } if why.as_str().len() == 1024),
+            _ => d.facts[0].claim.as_str().len() == 300,
+        });
+    }
+    for (bytes, field) in [
+        (
+            edited_golden(|v| v["summary"] = over_16k.as_str().into()),
+            "`summary`",
+        ),
+        (
+            edited_golden(|v| {
+                v["open"] = serde_json::json!([{"type": "decision", "question": &over_16k}]);
+            }),
+            "`open[0]`",
+        ),
+        (
+            edited_golden(|v| {
+                v["outcome"] = serde_json::json!({"type": "blocked", "on": [{"type": "environment", "what": &over_16k}]});
+            }),
+            "`outcome`",
+        ),
+        (
+            edited_golden(|v| {
+                v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "infeasible", "why": &over_16k}});
+            }),
+            "`outcome`",
+        ),
+        (
+            edited_golden(|v| {
+                v["outcome"] = serde_json::json!({"type": "failed", "failure": {"type": "engine", "error": &over_16k}});
+            }),
+            "`outcome`",
+        ),
+        (
+            edited_golden(|v| v["facts"][0]["claim"] = over_16k.as_str().into()),
+            "`facts[0]`",
+        ),
+    ] {
+        let err = parse_draft_for_seal(&bytes)
+            .expect_err("over 16 KiB refused")
+            .describe();
+        assert!(err.contains(field), "expected {field} in refusal: {err}");
+    }
 }

@@ -133,11 +133,16 @@ pub(crate) fn parse_draft(bytes: &[u8]) -> Result<HandoffDraft, SealRefusal> {
 }
 
 const MAX_SEAL_SUMMARY_BYTES: usize = 2048;
-const MAX_AUTO_TRUNCATE_SUMMARY_BYTES: usize = 16 * 1024;
-const SUMMARY_ELLIPSIS: &str = "...";
+const MAX_SEAL_BLOCKER_BYTES: usize = 512;
+const MAX_SEAL_FAILURE_WHY_BYTES: usize = 1024;
+const MAX_SEAL_FAILURE_ERROR_BYTES: usize = 512;
+const MAX_SEAL_FACT_CLAIM_BYTES: usize = 300;
+const MAX_AUTO_TRUNCATE_PROSE_BYTES: usize = 16 * 1024;
+const PROSE_ELLIPSIS: &str = "...";
 
-fn truncate_summary_prose(text: &str) -> Option<String> {
-    if text.len() <= MAX_SEAL_SUMMARY_BYTES || text.len() > MAX_AUTO_TRUNCATE_SUMMARY_BYTES {
+pub(crate) fn truncate_prose(text: &str, max_bytes: usize) -> Option<String> {
+    let budget = max_bytes.checked_sub(PROSE_ELLIPSIS.len())?;
+    if budget == 0 || text.len() <= max_bytes || text.len() > MAX_AUTO_TRUNCATE_PROSE_BYTES {
         return None;
     }
     if text
@@ -146,18 +151,88 @@ fn truncate_summary_prose(text: &str) -> Option<String> {
     {
         return None;
     }
-    let keep = text.floor_char_boundary(MAX_SEAL_SUMMARY_BYTES - SUMMARY_ELLIPSIS.len());
+    let keep = text.floor_char_boundary(budget);
     let prefix = text[..keep].trim_end();
     if prefix.is_empty() {
         return None;
     }
-    Some(format!("{prefix}{SUMMARY_ELLIPSIS}"))
+    Some(format!("{prefix}{PROSE_ELLIPSIS}"))
+}
+
+fn truncate_object_field(obj: &mut Map<String, Value>, key: &str, max_bytes: usize) -> bool {
+    let Some(fitted) = obj
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|text| truncate_prose(text, max_bytes))
+    else {
+        return false;
+    };
+    obj.insert(key.to_string(), Value::String(fitted));
+    true
+}
+
+fn truncate_blocker_value(value: &mut Value) -> bool {
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    let key = match obj.get("type").and_then(Value::as_str) {
+        Some("decision") => "question",
+        Some("environment") => "what",
+        _ => return false,
+    };
+    truncate_object_field(obj, key, MAX_SEAL_BLOCKER_BYTES)
+}
+
+fn truncate_failure_value(obj: &mut Map<String, Value>) -> bool {
+    let (key, max_bytes) = match obj.get("type").and_then(Value::as_str) {
+        Some("infeasible") => ("why", MAX_SEAL_FAILURE_WHY_BYTES),
+        Some("engine") => ("error", MAX_SEAL_FAILURE_ERROR_BYTES),
+        _ => return false,
+    };
+    truncate_object_field(obj, key, max_bytes)
+}
+
+fn truncate_draft_prose(obj: &mut Map<String, Value>) -> bool {
+    let mut changed = truncate_object_field(obj, "summary", MAX_SEAL_SUMMARY_BYTES);
+    if let Some(Value::Array(open)) = obj.get_mut("open") {
+        for blocker in open {
+            changed |= truncate_blocker_value(blocker);
+        }
+    }
+    if let Some(Value::Object(outcome)) = obj.get_mut("outcome") {
+        match outcome.get("type").and_then(Value::as_str) {
+            Some("blocked") => {
+                if let Some(Value::Array(on)) = outcome.get_mut("on") {
+                    for blocker in on {
+                        changed |= truncate_blocker_value(blocker);
+                    }
+                }
+            }
+            Some("failed") => {
+                if let Some(Value::Object(failure)) = outcome.get_mut("failure") {
+                    changed |= truncate_failure_value(failure);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Value::Array(facts)) = obj.get_mut("facts") {
+        for fact in facts {
+            if let Some(fact_obj) = fact.as_object_mut() {
+                changed |= truncate_object_field(fact_obj, "claim", MAX_SEAL_FACT_CLAIM_BYTES);
+            }
+        }
+    }
+    changed
 }
 
 /// Parse a handoff draft for sealing: accepts valid drafts directly, safely
-/// fits moderately oversized `summary` prose (`2048 < len <= 16 KiB`) to the
-/// 2048-byte wire cap when every other field is valid, and surfaces per-field
-/// diagnostics when a draft is still refused.
+/// fits moderately oversized prose fields (`max_bytes < len <= 16 KiB`) to
+/// their wire caps (`summary`: 2048B, `open[*].{question,what}` and
+/// `outcome.on[*].{question,what}`: 512B, `outcome.failure.why`: 1024B,
+/// `outcome.failure.error`: 512B, `facts[*].claim`: 300B) when every other
+/// field is valid, and surfaces per-field diagnostics when a draft is still
+/// refused.
 pub(crate) fn parse_draft_for_seal(bytes: &[u8]) -> Result<HandoffDraft, SealRefusal> {
     let refusal = match parse_draft(bytes) {
         Ok(draft) => return Ok(draft),
@@ -166,15 +241,10 @@ pub(crate) fn parse_draft_for_seal(bytes: &[u8]) -> Result<HandoffDraft, SealRef
     if bytes.len() <= RECORD_CAP {
         let json = bytes.strip_prefix(MAGIC).unwrap_or(bytes);
         if let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(json)
-            && let Some(fitted) = obj
-                .get("summary")
-                .and_then(Value::as_str)
-                .and_then(truncate_summary_prose)
+            && truncate_draft_prose(&mut obj)
+            && let Ok(draft) = serde_json::from_value::<HandoffDraft>(Value::Object(obj))
         {
-            obj.insert("summary".to_string(), Value::String(fitted));
-            if let Ok(draft) = serde_json::from_value::<HandoffDraft>(Value::Object(obj)) {
-                return Ok(draft);
-            }
+            return Ok(draft);
         }
         let fields = field_violations(bytes);
         if !fields.is_empty() {
@@ -502,12 +572,12 @@ fn fit_masked_prose<const N: usize>(masked: &str) -> Option<Text<N>> {
     if masked.len() <= N {
         return Text::new(masked).ok();
     }
-    let keep = masked.floor_char_boundary(N.saturating_sub(SUMMARY_ELLIPSIS.len()));
+    let keep = masked.floor_char_boundary(N.saturating_sub(PROSE_ELLIPSIS.len()));
     let prefix = masked[..keep].trim_end();
     if prefix.is_empty() {
         return None;
     }
-    let fitted = format!("{prefix}{SUMMARY_ELLIPSIS}");
+    let fitted = format!("{prefix}{PROSE_ELLIPSIS}");
     if spawn_core::redact::redact_record_traced(&fitted).0 != fitted {
         return None;
     }
