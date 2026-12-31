@@ -345,8 +345,15 @@ check "3-arg update preserved legacy/x86_64/aarch64 slots" bash -c 'echo "$1" | 
 # 10. External controllers inherit spawn gate slots and overlay default gate harness
 sp_gen=$dir/spawn-fakeharness
 mkdir -p "$sp_gen/scripts/rsi/scenarios" "$sp_gen/deploy/gate"
+printf 'DISK_HELPER=ok\n' >"$sp_gen/scripts/disk.sh"
+printf 'STAGE_HELPER=ok\n' >"$sp_gen/scripts/stage.sh"
+printf 'PGURL_HELPER=ok\n' >"$sp_gen/scripts/pg-url.sh"
+printf 'GATE_ENV_HELPER=ok\n' >"$sp_gen/deploy/gate-env.sh"
 mk_exec "$sp_gen/scripts/rsi/gate.sh" '#!/bin/sh
-echo "spawn-gate-harness"'
+. "$(dirname "$0")/../disk.sh"
+. "$(dirname "$0")/../stage.sh"
+. "$(dirname "$0")/../pg-url.sh"
+echo "spawn-gate-harness:${DISK_HELPER}:${STAGE_HELPER}:${PGURL_HELPER}"'
 mk_exec "$sp_gen/scripts/rsi/scenarios/spawn-only.sh" '#!/bin/sh
 echo "spawn-only"'
 mk_exec "$sp_gen/deploy/gate/helper.sh" '#!/bin/sh
@@ -372,6 +379,10 @@ check "external overlay gate.sh exists, read-only, executable" bash -c '
   [ -f "$1/scripts/rsi/gate.sh" ] && [ -x "$1/scripts/rsi/gate.sh" ] &&
   [ "$(find "$1/scripts/rsi/gate.sh" -perm /0222 | wc -l)" -eq 0 ]' _ "$ext_gen"
 check "external overlay gate.sh matches spawn" cmp -s "$sp_gen/scripts/rsi/gate.sh" "$ext_gen/scripts/rsi/gate.sh"
+assert_eq "external overlay gate.sh sources disk/stage/pg-url helpers" "$("$ext_gen/scripts/rsi/gate.sh")" "spawn-gate-harness:ok:ok:ok"
+check "external overlay deploy/gate-env.sh matches spawn and is read-only" bash -c '
+  cmp -s "$2/deploy/gate-env.sh" "$1/deploy/gate-env.sh" &&
+  [ "$(find "$1/deploy/gate-env.sh" -perm /0222 | wc -l)" -eq 0 ]' _ "$ext_gen" "$sp_gen"
 check "external overlay excludes spawn scenarios" [ ! -e "$ext_gen/scripts/rsi/scenarios/spawn-only.sh" ]
 check "external own rsi/scenarios intact" cmp -s "$ext_src/rsi/scenarios/001.sh" "$ext_gen/rsi/scenarios/001.sh"
 assert_eq "external deploy/gate overlaid" "$("$ext_gen/deploy/gate/helper.sh")" "gate-helper"
