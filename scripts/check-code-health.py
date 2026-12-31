@@ -2,7 +2,7 @@
 """Code-health watch (#380), script risk observability (#386), Rust ratchets and unused Cargo dep checker."""
 from __future__ import annotations
 
-import argparse, ast, json, os, re, shlex, subprocess, sys
+import argparse, ast, collections, json, os, re, shlex, subprocess, sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -48,6 +48,14 @@ WORD_RE = re.compile(r"\w+")
 BRACE_RE = re.compile(r"[{}]")
 TOP_DELIM_RE = re.compile(r"[,{}\[\]()]")
 STALE_SHRINK = 200
+COUPLING_DEBT_TRIGGER = 40.0
+COUPLING_RADIUS_TRIGGER = 5.0
+COUPLING_RADIUS_MIN_TOUCHES = 4
+COUPLING_HEADROOM_TRIGGER = 150
+COUPLING_HEADROOM_MIN_TOUCHES = 3
+COUPLING_STATIC_FAN_TRIGGER = 6
+COUPLING_STATIC_MIN_TOUCHES = 3
+CRATE_REF_RE = re.compile(r"\bcrate\s*::\s*([A-Za-z_]\w*)")
 PRUNE_DIRS = {".git", "target", "node_modules", "dist", ".venv", "__pycache__", ".cache"}
 SHELL_COMMENT_RE = re.compile(r"""'(?:[^']*)'|"(?:\\.|[^"\\])*"|(?:^|(?<=[\s;|&]))#.*""")
 SHELL_RULES = (
@@ -694,7 +702,164 @@ class SourceCache:
         return scan
 
 
-def analyze(root: Path) -> dict:
+def _module_key(path: str) -> str | None:
+    """Map a tracked path to its coarse architectural module key for coupling analysis."""
+    parts = path.split("/")
+    if parts[0] == "crates" and len(parts) >= 4 and parts[2] == "src":
+        return f"{parts[1]}::{parts[3].removesuffix('.rs')}"
+    if parts[0] == "crates" and len(parts) >= 3:
+        return f"{parts[1]}::{parts[2]}"
+    if len(parts) >= 3 and parts[0] == "web" and parts[1] == "src":
+        return f"web/src/{parts[2]}" if len(parts) >= 4 else "web/src"
+    return parts[0] if parts[0] in ("scripts", "deploy") else None
+
+
+def _is_coupling_test_path(path: str, test_only: set[str]) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return (
+        path in test_only
+        or "/__tests__/" in path
+        or name.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", "-test.py"))
+        or (path.startswith(("scripts/", "deploy/")) and name.startswith("test-"))
+    )
+
+
+def _static_rust_coupling(
+    crate_src: dict[str, list[str]], test_only: set[str], cache: SourceCache
+) -> dict[str, dict[str, int]]:
+    """Compute production-only Rust cross-module fan-in, fan-out, and cross-crate edges."""
+    ws_idents = {c.replace("-", "_"): c for c in crate_src}
+    known_mods = {
+        m for files in crate_src.values() for p in files
+        if p not in test_only and (m := _module_key(p)) is not None
+    }
+    ext_re = (
+        re.compile(rf"(?<![A-Za-z0-9_:])({'|'.join(re.escape(k) for k in sorted(ws_idents))})\s*::\s*([A-Za-z_]\w*)")
+        if ws_idents else None
+    )
+    out_edges: dict[str, set[str]] = collections.defaultdict(set)
+    in_edges: dict[str, set[str]] = collections.defaultdict(set)
+    cross_crates: dict[str, set[str]] = collections.defaultdict(set)
+    for crate, files in crate_src.items():
+        for p in files:
+            if p in test_only or not (src_mod := _module_key(p)):
+                continue
+            prod = rust_prod_mask(cache.rust_scan(p).masked)
+            for mod_name in CRATE_REF_RE.findall(prod):
+                dst = f"{crate}::{mod_name}"
+                if dst != src_mod and dst in known_mods:
+                    out_edges[src_mod].add(dst); in_edges[dst].add(src_mod)
+            if ext_re is not None:
+                for dep_ident, seg in ext_re.findall(prod):
+                    dep_crate = ws_idents[dep_ident]
+                    if dep_crate == crate:
+                        continue
+                    cross_crates[src_mod].add(dep_crate)
+                    cand = f"{dep_crate}::{seg}"
+                    dst = cand if cand in known_mods else f"{dep_crate}::lib"
+                    if dst != src_mod:
+                        out_edges[src_mod].add(dst); in_edges[dst].add(src_mod)
+    return {
+        m: {
+            "fan_in": len(in_edges.get(m, ())),
+            "fan_out": len(out_edges.get(m, ())),
+            "cross_crate_out": len(cross_crates.get(m, ())),
+            "static_coupling": len(in_edges.get(m, ())) * len(out_edges.get(m, ())),
+        }
+        for m in known_mods | set(out_edges) | set(in_edges)
+    }
+
+
+def _git_cochange_commits(root: Path, window: int) -> list[list[str]]:
+    if not (root / ".git").exists():
+        return []
+    proc = subprocess.run(
+        ["git", "-C", str(root), "log", "-n", str(window), "--no-merges", "--name-only", "--pretty=format:COMMIT:%H"],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    commits: list[list[str]] = []
+    cur: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if line.startswith("COMMIT:"):
+            if cur: commits.append(cur)
+            cur = []
+        elif line and line.startswith(WATCH_PREFIX):
+            cur.append(line)
+    if cur: commits.append(cur)
+    return commits
+
+
+def analyze_coupling(
+    root: Path,
+    crate_src: dict[str, list[str]],
+    test_only: set[str],
+    rows: list[dict],
+    cache: SourceCache,
+    window: int = 100,
+) -> dict:
+    """Measure Coupling Complexity (static fan-in/out + co-change blast radius) and Compress-History triggers."""
+    static = _static_rust_coupling(crate_src, test_only, cache)
+    min_headroom: dict[str, int] = {}
+    for r in rows:
+        if (m := _module_key(r["path"])) is not None:
+            min_headroom[m] = r["remaining"] if m not in min_headroom else min(min_headroom[m], r["remaining"])
+
+    commits = _git_cochange_commits(root, window)
+    touches, radius_sum, test_sum, xcrate_touches = (collections.Counter() for _ in range(4))
+    pair_counts: collections.Counter[tuple[str, str]] = collections.Counter()
+    cross_crate_commits = 0
+    for files in commits:
+        prod_files = [f for f in files if not _is_coupling_test_path(f, test_only)]
+        test_count = len(files) - len(prod_files)
+        mods = sorted({m for f in prod_files if (m := _module_key(f)) is not None})
+        if not mods:
+            continue
+        is_xcrate = len({f.split("/")[1] for f in prod_files if f.startswith("crates/")}) >= 2
+        cross_crate_commits += int(is_xcrate)
+        for i, m in enumerate(mods):
+            touches[m] += 1; radius_sum[m] += len(mods); test_sum[m] += test_count
+            if is_xcrate: xcrate_touches[m] += 1
+            for other in mods[i + 1:]:
+                pair_counts[(m, other)] += 1
+
+    modules, candidates = [], []
+    zero_st = {"fan_in": 0, "fan_out": 0, "cross_crate_out": 0, "static_coupling": 0}
+    for m in sorted(set(static) | set(touches) | set(min_headroom)):
+        t = touches.get(m, 0)
+        avg_r = round(radius_sum[m] / t, 2) if t else 0.0
+        debt = round(t * avg_r, 1) if t else 0.0
+        st = static.get(m, zero_st)
+        hr = min_headroom.get(m)
+        reasons = [
+            tag for cond, tag in (
+                (hr is not None and hr <= COUPLING_HEADROOM_TRIGGER and t >= COUPLING_HEADROOM_MIN_TOUCHES, "headroom_critical"),
+                (debt >= COUPLING_DEBT_TRIGGER, "high_cochange_debt"),
+                (t >= COUPLING_RADIUS_MIN_TOUCHES and avg_r >= COUPLING_RADIUS_TRIGGER, "high_blast_radius"),
+                (st["fan_in"] >= COUPLING_STATIC_FAN_TRIGGER and st["fan_out"] >= COUPLING_STATIC_FAN_TRIGGER and t >= COUPLING_STATIC_MIN_TOUCHES, "high_static_coupling"),
+            ) if cond
+        ]
+        entry = {
+            "module": m, "touches": t, "avg_cochange_radius": avg_r, "cochange_debt": debt,
+            "cross_crate_touches": xcrate_touches.get(m, 0),
+            "test_cochange_ratio": round(test_sum[m] / t, 2) if t else 0.0,
+            **st, "min_headroom": hr, "reasons": reasons,
+        }
+        modules.append(entry)
+        if reasons: candidates.append(entry)
+    modules.sort(key=lambda x: (-x["cochange_debt"], -x["static_coupling"], x["module"]))
+    candidates.sort(key=lambda x: (-len(x["reasons"]), -x["cochange_debt"], -x["static_coupling"], x["module"]))
+    return {
+        "window_commits": window, "analyzed_commits": len(commits), "cross_crate_commits": cross_crate_commits,
+        "compress_history_due": bool(candidates), "compress_candidates": candidates,
+        "top_modules": modules[:15],
+        "top_cochange_pairs": [{"a": a, "b": b, "commits": c} for (a, b), c in pair_counts.most_common(10)],
+    }
+
+
+def analyze(root: Path, *, include_coupling: bool = False, coupling_window: int = 100) -> dict:
     """Run #380 large-file watch and #386 script risk checks under root."""
     cfg = json.loads((root / "scripts" / "code-health-watch.json").read_text(encoding="utf-8"))
     if not isinstance(cfg, dict): raise ValueError("config must be a JSON object")
@@ -808,8 +973,11 @@ def analyze(root: Path) -> dict:
     for sig, cap in sorted(caps.items()):
         if rust[sig] > cap: flag("crates/", 0, "rust-ratchet-exceeded", f"{sig}: {rust[sig]} > cap {cap}", False)
     rows.sort(key=lambda r: (-r["lines"], r["path"]))
-    return {"ok": not blocking, "headroom_lines": headroom, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n}, "acknowledged": ack,
-            "rust_ratchets": {s: {"actual": rust[s], "cap": caps.get(s)} for s in RUST_SIGNALS}, "findings": blocking}
+    out = {"ok": not blocking, "headroom_lines": headroom, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n}, "acknowledged": ack,
+           "rust_ratchets": {s: {"actual": rust[s], "cap": caps.get(s)} for s in RUST_SIGNALS}, "findings": blocking}
+    if include_coupling:
+        out["coupling"] = analyze_coupling(root, crate_src, test_only, rows, cache, window=coupling_window)
+    return out
 
 
 def ratchet_down(root: Path, res: dict) -> int:
@@ -828,21 +996,32 @@ def ratchet_down(root: Path, res: dict) -> int:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for code-health watch and script risk checks."""
     ap = argparse.ArgumentParser(description="Code-health watch and script risk checker")
-    for opt in ("--report", "--json", "--enforce", "--ratchet-down"): ap.add_argument(opt, action="store_true")
+    for opt in ("--report", "--json", "--enforce", "--ratchet-down", "--coupling"): ap.add_argument(opt, action="store_true")
+    ap.add_argument("--coupling-window", type=int, default=100)
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     args = ap.parse_args(argv)
-    try: res = analyze(args.root.resolve())
+    if not (1 <= args.coupling_window <= 2000):
+        print("code-health config/git error: --coupling-window must be 1..=2000", file=sys.stderr); return 2
+    try: res = analyze(args.root.resolve(), include_coupling=args.coupling, coupling_window=args.coupling_window)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"code-health config/git error: {exc}", file=sys.stderr); return 2
     if args.ratchet_down:
         print(f"code-health: ratcheted down {ratchet_down(args.root.resolve(), res)} baseline(s)/cap(s)", file=sys.stderr)
-        res = analyze(args.root.resolve())
+        res = analyze(args.root.resolve(), include_coupling=args.coupling, coupling_window=args.coupling_window)
     if args.json: print(json.dumps(res, indent=2))
     else:
         print(f"code-health: watched={res['large_files_watched']} headroom=+{res['headroom_lines']} sh={res['scripts_scanned']['sh']} py={res['scripts_scanned']['py']} ack={res['acknowledged']} blocking={len(res['findings'])}")
         for tag, items in (("top", res["large_files"][:5]), ("grow", [x for x in res["large_files"] if x["delta"] > 0][:5])):
             for r in items: print(f"  {tag:4s} {r['path']}: {r['lines']} ({r['delta']:+d}, rem {r['remaining']})")
         print("  rust " + " ".join(f"{s}={v['actual']}/{v['cap']}" for s, v in res["rust_ratchets"].items()))
+        if "coupling" in res:
+            cp = res["coupling"]
+            print(f"  coupling commits={cp['analyzed_commits']}/{cp['window_commits']} cross_crate={cp['cross_crate_commits']} compress_due={cp['compress_history_due']} candidates={len(cp['compress_candidates'])}")
+            for c in cp["compress_candidates"][:5]:
+                hr = f" rem={c['min_headroom']}" if c["min_headroom"] is not None else ""
+                print(f"    compress {c['module']}: debt={c['cochange_debt']} touches={c['touches']} radius={c['avg_cochange_radius']} fan={c['fan_in']}/{c['fan_out']} test_ratio={c['test_cochange_ratio']}{hr} [{','.join(c['reasons'])}]")
+            for p in cp["top_cochange_pairs"][:5]:
+                print(f"    pair     {p['a']} <-> {p['b']}: {p['commits']}")
         for f in res["findings"]: print(f"  FAIL {f['path']}:{f['line']} [{f['rule']}] {f['detail']}")
     return 1 if (args.enforce and not res["ok"]) else 0
 
