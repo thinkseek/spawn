@@ -250,13 +250,16 @@ function CoreLinesLive() {
   return <CoreLinesBody answer={lines.data} error={lines.data ? null : lines.error} now={now} />;
 }
 
-export function CoreLinesSection() {
+export function CoreLinesSection({ defaultOpen = false }: { defaultOpen?: boolean }) {
   const { t } = useLocale();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   return (
     <details
+      open={open}
       className="group min-w-0 rounded-card bg-surface shadow-card"
-      onToggle={(e) => setOpen(e.currentTarget.open)}
+      onToggle={(e) => {
+        if (e.currentTarget.open !== open) setOpen(e.currentTarget.open);
+      }}
     >
       <summary
         className={cx(

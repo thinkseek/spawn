@@ -4096,6 +4096,7 @@
         "web/src/components/agents/T3ThreadPanel.tsx",
         "web/src/components/agents/agentConsoleHelpers.ts",
         "web/src/components/agents/agentPresence.ts",
+        "web/src/components/agents/swarmLoad.ts",
         "web/src/components/agents/terminalFit.ts",
         "web/src/components/agents/terminalPrimitives.tsx",
         "web/src/components/agents/xtermTheme.ts",
@@ -4138,6 +4139,7 @@
         "web/test/attach.test.ts",
         "web/test/console.test.ts",
         "web/test/liveTopics.test.ts",
+        "web/test/swarmLoad.test.ts",
         "web/test/runtime.test.ts",
         "web/test/terminalFit.test.ts",
         "web/test/triage.test.ts",
@@ -4234,6 +4236,7 @@
           "crates/spawn-cli/src/serve.rs",
           "web/test/liveTopics.test.ts",
           "web/test/validated.test.ts",
+          "web/test/swarmLoad.test.ts",
           "crates/spawn-postgres/tests/dashboard.rs"
         ],
         "deploys": [],
@@ -4945,6 +4948,7 @@
         "web/src/components/grading/UiEvalPanel.tsx",
         "web/src/components/scorecard/AbAutomationWorkbench.tsx",
         "web/src/components/scorecard/AbJourneyChart.tsx",
+        "web/src/components/scorecard/DeliveryConservation.tsx",
         "web/src/components/scorecard/FleetDecisions.tsx",
         "web/src/components/scorecard/ScorecardView.tsx",
         "web/src/components/scorecard/SystemFriction.tsx",
@@ -4953,7 +4957,8 @@
         "web/src/scorecard.ts",
         "web/src/scorecardFormat.ts",
         "web/src/tokenReach.ts",
-        "web/test/costScore.test.ts"
+        "web/test/costScore.test.ts",
+        "web/test/deliveryScorecard.test.ts"
       ],
       "relations": [
         {
@@ -4994,6 +4999,7 @@
         "tests": [
           "web/test/abExperiments.test.ts",
           "web/test/costScore.test.ts",
+          "web/test/deliveryScorecard.test.ts",
           "web/e2e/journeys.mjs"
         ],
         "deploys": [],

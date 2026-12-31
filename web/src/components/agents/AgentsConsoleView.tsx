@@ -17,6 +17,7 @@ import {
 } from "../../globalAgents";
 import { fetchRecentSources } from "../../rawArchive";
 import { relativeTime } from "../../format";
+import type { FleetHealth } from "../../fleet.ts";
 import { getAuthEpoch } from "../../api";
 import {
   useAuthReset,
@@ -44,6 +45,7 @@ interface AgentsConsoleViewProps {
   missions?: readonly Mission[];
   liveResidents?: readonly LiveResidentSummary[];
   onOpenMission?: (missionId: number) => void;
+  health?: FleetHealth | null;
 }
 
 function RecentSources({ node }: { node: string }) {
@@ -228,6 +230,7 @@ export function AgentsConsoleView(p: AgentsConsoleViewProps) {
         missions={p.missions}
         liveResidents={p.liveResidents}
         onOpenMission={p.onOpenMission}
+        health={p.health}
       />
     </main>
   );

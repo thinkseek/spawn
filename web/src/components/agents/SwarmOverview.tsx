@@ -1,6 +1,8 @@
 import {
+  Activity,
   ChevronDown,
   Cpu,
+  DoorOpen,
   History,
   LayoutGrid,
   Loader2,
@@ -24,6 +26,7 @@ import {
 import type { AgentControlLease } from "../../agent-runtime/validators.ts";
 import type { DiscoveredTerminal } from "../../agentRuntime.ts";
 import { statusSince, statusWords } from "../../agentStatus.ts";
+import type { FleetHealth } from "../../fleet.ts";
 import { relativeTime } from "../../format.ts";
 import { currentToolText, shortAgentId } from "../../home.ts";
 import type { Locale } from "../../i18n.ts";
@@ -54,6 +57,7 @@ import {
   type AgentPresenceKind,
 } from "./agentPresence.ts";
 import { AgentPresenceScene, PRESENCE_ACTIVE_KINDS } from "./AgentPresenceScene";
+import { deriveSwarmLoadSummary, formatRssKib } from "./swarmLoad.ts";
 
 export type SwarmStatusFilter = "all" | SwarmPulseBucket;
 export type SwarmDensityMode = "auto" | "cards" | "compact";
@@ -911,11 +915,13 @@ export interface SwarmOverviewProps {
   missions?: readonly Mission[];
   liveResidents?: readonly LiveResidentSummary[];
   onOpenMission?: (missionId: number) => void;
+  health?: FleetHealth | null;
 }
 
 export function SwarmOverview(p: SwarmOverviewProps) {
   const { locale, isReadOnly, roster, rawAgents } = p;
   const t = (zh: string, en: string) => tr(locale, zh, en);
+  const load = useMemo(() => deriveSwarmLoadSummary(p.health, rawAgents), [p.health, rawAgents]);
 
   const guardians = useMemo(
     () => deriveNodeGuardians(p.nodes, roster.agents, rawAgents, locale),
@@ -1255,6 +1261,101 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               <History size={11} aria-hidden="true" />
               <span>{t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`)}</span>
             </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Compact Agent Utilization + Gate Queue + Node RSS Density bar */}
+      <section
+        data-testid="swarm-load-bar"
+        aria-label={t("负载、门禁队列与节点内存概览", "Utilization, gate queue and node RSS")}
+        className="grid min-w-0 grid-cols-1 gap-2.5 rounded-card border border-surface-border bg-surface/80 px-3 py-2 shadow-hairline sm:grid-cols-3 sm:gap-4"
+      >
+        <div data-testid="swarm-load-util" className="flex min-w-0 flex-col gap-1">
+          <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
+            <span className="inline-flex items-center gap-1 font-medium text-foreground">
+              <Activity size={11} aria-hidden="true" className="text-faint-foreground" />
+              <span>{t("代理利用率", "Agent utilization")}</span>
+            </span>
+            <span
+              className="tnum font-mono text-caption font-semibold text-foreground"
+              title={t("近 24h 代理执行总时长（agent_hours_24h）", "Total agent execution hours in last 24h (agent_hours_24h)")}
+            >
+              {load.agent_hours_24h !== null ? `${load.agent_hours_24h.toFixed(1)}h` : "—"}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+              <div
+                className="h-full bg-success"
+                style={{ width: `${load.live_agents > 0 ? Math.min(100, (load.working_agents / load.live_agents) * 100) : 0}%` }}
+              />
+            </div>
+            <span className="tnum shrink-0 text-[10px] text-muted-foreground">
+              {t(
+                `均载 ${load.avg_concurrency_24h !== null ? load.avg_concurrency_24h.toFixed(1) : "—"} · 执行 ${load.working_agents}/${load.live_agents}`,
+                `avg ${load.avg_concurrency_24h !== null ? load.avg_concurrency_24h.toFixed(1) : "—"} · working ${load.working_agents}/${load.live_agents}`,
+              )}
+            </span>
+          </div>
+        </div>
+
+        <div data-testid="swarm-load-gate" className="flex min-w-0 flex-col gap-1">
+          <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
+            <span className="inline-flex items-center gap-1 font-medium text-foreground">
+              <DoorOpen size={11} aria-hidden="true" className="text-faint-foreground" />
+              <span>{t("门禁队列", "Gate queue")}</span>
+            </span>
+            <span className="tnum font-mono text-caption font-semibold text-foreground" title={t("门禁占用任务数 / 开放门禁房间数", "Active gate-room tasks / open gate rooms")}>
+              {load.gate_active_tasks}/{load.gate_rooms}
+            </span>
+          </div>
+          <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
+            <span className="tnum truncate">{t(`累计等待 ${load.gate_waits} 次`, `${load.gate_waits} waits`)}</span>
+            <span
+              className={cx(
+                "tnum shrink-0 rounded px-1 py-px font-medium",
+                load.gate_escalated > 0 ? "bg-wait-tint text-warning" : "text-faint-foreground",
+              )}
+            >
+              {t(`${load.gate_escalated} 升级`, `${load.gate_escalated} escalated`)}
+            </span>
+          </div>
+        </div>
+
+        <div data-testid="swarm-load-rss" className="flex min-w-0 flex-col gap-1">
+          <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
+            <span className="inline-flex items-center gap-1 font-medium text-foreground">
+              <Cpu size={11} aria-hidden="true" className="text-faint-foreground" />
+              <span>{t("节点 RSS 密度", "Node RSS density")}</span>
+            </span>
+            <span className="tnum font-mono text-caption font-semibold text-foreground">
+              {formatRssKib(load.rss_total_kib)}
+            </span>
+          </div>
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+              {load.rss_nodes.map((n, idx) => {
+                const tones = ["bg-info", "bg-success", "bg-warning", "bg-destructive/70", "bg-muted-foreground/60"] as const;
+                const pct = Math.round(n.share * 100);
+                return (
+                  <div
+                    key={n.node}
+                    className={cx("h-full", tones[idx % tones.length])}
+                    style={{ width: `${n.share * 100}%` }}
+                    title={`${n.node}: ${formatRssKib(n.rss_kib)} (${pct}%)`}
+                  />
+                );
+              })}
+            </div>
+            <span className="tnum shrink-0 truncate text-[10px] text-muted-foreground">
+              {load.rss_nodes.length > 0
+                ? t(
+                    `${load.rss_nodes[0].node} ${Math.round(load.rss_nodes[0].share * 100)}% · ${load.rss_nodes.length} 节点`,
+                    `${load.rss_nodes[0].node} ${Math.round(load.rss_nodes[0].share * 100)}% · ${load.rss_nodes.length} nodes`,
+                  )
+                : t("暂无遥测", "No telemetry")}
+            </span>
           </div>
         </div>
       </section>

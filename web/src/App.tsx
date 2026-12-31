@@ -1409,6 +1409,7 @@ function DashboardShellBody(p: {
                   missions={missions.data?.missions}
                   liveResidents={home.data?.always_on.residents}
                   onOpenMission={selectMissionInProjects}
+                  health={fleet.data?.health ?? null}
                 />
               ) : view === "missions" ? (
                 <MissionsView

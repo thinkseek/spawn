@@ -254,6 +254,213 @@ export function scorecardQuery(query: ScorecardQuery): string {
 export const fetchScorecard = (query: ScorecardQuery, signal: AbortSignal): Promise<Scorecard> =>
   readApi(`/api/scorecard${scorecardQuery(query)}`, signal, normalizeScorecard);
 
+// Read model for `/api/scorecard/delivery` (6-axis delivery outcome + 2 conservation laws).
+export const WALL_PHASE_KEYS = [
+  "dispatch_setup_ms",
+  "agent_active_and_queue_ms",
+  "reported_to_gated_ms",
+  "gate_fault_backoff_ms",
+  "post_accept_regate_ms",
+  "drift_and_recovery_ms",
+  "post_reject_rework_ms",
+  "reported_to_cancel_ms",
+  "accept_to_land_ms",
+  "other_stage_ms",
+] as const;
+export type WallPhaseKey = (typeof WALL_PHASE_KEYS)[number];
+
+export const EVENT_DOMAIN_KEYS = [
+  "agent_quality",
+  "landing_and_verify_infra",
+  "controller_and_node_infra",
+  "drift_and_stall",
+] as const;
+export type EventDomainKey = (typeof EVENT_DOMAIN_KEYS)[number];
+
+const sumValues = (rec: Record<string, number>): number =>
+  Object.values(rec).reduce((sum, n) => sum + n, 0);
+
+function normalizeWallClock(value: unknown) {
+  const raw = object(value);
+  const total_ms = number(raw.total_ms);
+  const unaccounted_ms = number(raw.unaccounted_ms);
+  const phases = WALL_PHASE_KEYS.map((key) => ({ key, ms: number(raw[key]) }));
+  const accounted_ms = phases.reduce((sum, p) => sum + p.ms, 0);
+  return {
+    total_ms,
+    unaccounted_ms,
+    accounted_ms,
+    phases,
+    law_ok: accounted_ms + unaccounted_ms === total_ms,
+  };
+}
+
+function normalizeComputeMs(value: unknown) {
+  const raw = object(value);
+  return {
+    agent_completed_exec_ms: number(raw.agent_completed_exec_ms),
+    agent_dead_letter_exec_ms: number(raw.agent_dead_letter_exec_ms),
+    agent_cancelled_lease_dangle_ms: number(raw.agent_cancelled_lease_dangle_ms),
+    gate_completed_exec_ms: number(raw.gate_completed_exec_ms),
+    gate_fallback_local_exec_ms: number(raw.gate_fallback_local_exec_ms),
+  };
+}
+
+function normalizeQueueMs(value: unknown) {
+  const raw = object(value);
+  return { agent_queue_ms: number(raw.agent_queue_ms), gate_queue_ms: number(raw.gate_queue_ms) };
+}
+
+function normalizeEventDomains(value: unknown) {
+  const raw = object(value);
+  const domains = EVENT_DOMAIN_KEYS.map((key) => {
+    const by_kind = readNumRecord(raw[key]);
+    return { key, count: sumValues(by_kind), by_kind };
+  });
+  const classified_count = domains.reduce((sum, d) => sum + d.count, 0);
+  const unclassified_count = sumValues(readNumRecord(raw.unclassified));
+  const total = number(raw.total);
+  return {
+    domains,
+    classified_count,
+    unclassified_count,
+    total,
+    law_ok: classified_count + unclassified_count === total,
+  };
+}
+
+function normalizeDeliveryScope(value: unknown) {
+  const raw = object(value);
+  const c = object(raw.cost);
+  const actors = object(raw.actors);
+  const wc = normalizeWallClock(raw.wall_clock_ms);
+  const wall_gap_ms = number(raw.wall_gap_ms);
+  return {
+    window_tasks: number(raw.window_tasks),
+    classified_tasks: number(raw.classified_tasks),
+    closed_tasks: number(raw.closed_tasks),
+    accepted_tasks: number(raw.accepted_tasks),
+    failed_tasks: number(raw.failed_tasks),
+    in_flight_tasks: number(raw.in_flight_tasks),
+    unknown_tasks: number(raw.unknown_tasks),
+    success_rate: optionalNumber(raw.success_rate),
+    delivery_p50_ms: optionalNumber(raw.delivery_p50_ms),
+    delivery_p95_ms: optionalNumber(raw.delivery_p95_ms),
+    human_intervention_rate: optionalNumber(raw.human_intervention_rate),
+    ambiguous_intervention_rate: optionalNumber(raw.ambiguous_intervention_rate),
+    failure_reasons: readNumRecord(raw.failure_reasons),
+    wall_clock_ms: wc,
+    wall_gap_ms,
+    wall_law_ok: wc.law_ok && wall_gap_ms === 0,
+    compute_ms: normalizeComputeMs(raw.compute_ms),
+    queue_ms: normalizeQueueMs(raw.queue_ms),
+    job_counts: readNumRecord(raw.job_counts),
+    cost: {
+      covered_tasks: number(c.covered_tasks),
+      total_usd: number(c.total_usd),
+      landed_usd: number(c.landed_usd),
+      cancelled_sunk_usd: number(c.cancelled_sunk_usd),
+      in_flight_usd: number(c.in_flight_usd),
+      rework_tasks_usd: number(c.rework_tasks_usd),
+      total_tokens: number(c.total_tokens),
+    },
+    events: normalizeEventDomains(raw.events),
+    unclassified_events: number(raw.unclassified_events),
+    actors: {
+      human: number(actors.human),
+      system: number(actors.system),
+      ambiguous: number(actors.ambiguous),
+    },
+  };
+}
+
+export function normalizeDeliveryScorecard(value: unknown) {
+  const raw = object(value);
+  const cov = object(raw.coverage);
+  const aw = object(raw.activity_window);
+  const awCost = object(aw.cost);
+  return {
+    since_ms: optionalNumber(raw.since_ms),
+    until_ms: optionalNumber(raw.until_ms),
+    mission_id: optionalNumber(raw.mission_id),
+    window_mode: text(raw.window_mode, "cohort_created"),
+    coverage: {
+      window_tasks: number(cov.window_tasks),
+      classified_tasks: number(cov.classified_tasks),
+      in_flight_tasks: number(cov.in_flight_tasks),
+      unknown_tasks: number(cov.unknown_tasks),
+      coverage_rate: optionalNumber(cov.coverage_rate),
+      target_coverage_rate: number(cov.target_coverage_rate, 0.95),
+      meets_target: typeof cov.meets_target === "boolean" ? cov.meets_target : null,
+      gaps: readNumRecord(cov.gaps),
+    },
+    overall: normalizeDeliveryScope(raw.overall),
+    by_task_type: list(raw.by_task_type).map((entry) => {
+      const e = object(entry);
+      return { task_type: text(e.task_type, "unknown"), ...normalizeDeliveryScope(e) };
+    }),
+    by_mission: list(raw.by_mission).map((entry) => {
+      const e = object(entry);
+      return {
+        mission_id: number(e.mission_id),
+        title: text(e.title),
+        accept_mode: text(e.accept_mode),
+        ...normalizeDeliveryScope(e),
+      };
+    }),
+    activity_window: {
+      window_mode: text(aw.window_mode, "activity_events"),
+      compute_ms: normalizeComputeMs(aw.compute_ms),
+      queue_ms: normalizeQueueMs(aw.queue_ms),
+      cost: {
+        messages: number(awCost.messages),
+        total_usd: optionalNumber(awCost.total_usd),
+        total_tokens: number(awCost.total_tokens),
+      },
+      events: normalizeEventDomains(aw.events),
+    },
+    intent_drift: list(raw.intent_drift).map((entry) => {
+      const d = object(entry);
+      return {
+        node_id: text(d.node_id),
+        witness_id: text(d.witness_id),
+        metric: text(d.metric),
+        observed: number(d.observed),
+        max_violation: number(d.max_violation),
+        claim: text(d.claim),
+      };
+    }),
+    signal_limitations: list(raw.signal_limitations)
+      .map((v) => text(v).trim())
+      .filter((v) => v.length > 0),
+  };
+}
+
+export type DeliveryScorecard = ReturnType<typeof normalizeDeliveryScorecard>;
+
+export const fetchDeliveryScorecard = (query: ScorecardQuery, signal: AbortSignal): Promise<DeliveryScorecard> =>
+  readApi(`/api/scorecard/delivery${scorecardQuery(query)}`, signal, normalizeDeliveryScorecard);
+
+export const WALL_PHASE_LABELS: Record<WallPhaseKey, Words> = {
+  dispatch_setup_ms: { zh: "派发准备", en: "Dispatch setup" },
+  agent_active_and_queue_ms: { zh: "代理执行与排队", en: "Agent active & queue" },
+  reported_to_gated_ms: { zh: "报告到门禁", en: "Reported → gated" },
+  gate_fault_backoff_ms: { zh: "门禁故障退避", en: "Gate fault backoff" },
+  post_accept_regate_ms: { zh: "通过后重门禁", en: "Post-accept regate" },
+  drift_and_recovery_ms: { zh: "漂移与恢复", en: "Drift & recovery" },
+  post_reject_rework_ms: { zh: "拒后返工", en: "Post-reject rework" },
+  reported_to_cancel_ms: { zh: "报告到取消", en: "Reported → cancel" },
+  accept_to_land_ms: { zh: "通过到落地", en: "Accept → land" },
+  other_stage_ms: { zh: "其他阶段", en: "Other stage" },
+};
+
+export const EVENT_DOMAIN_LABELS: Record<EventDomainKey, Words> = {
+  agent_quality: { zh: "代理质量域", en: "Agent quality" },
+  landing_and_verify_infra: { zh: "落地与验真设施", en: "Landing & verify infra" },
+  controller_and_node_infra: { zh: "控制器与节点设施", en: "Controller & node infra" },
+  drift_and_stall: { zh: "漂移与停滞", en: "Drift & stall" },
+};
+
 const dim = (lzh: string, len: string, uzh: string, uen: string): DimensionInfo => ({
   label: { zh: lzh, en: len },
   unit: { zh: uzh, en: uen },

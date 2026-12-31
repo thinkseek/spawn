@@ -1,4 +1,4 @@
-import { ArrowUpRight, Gauge, Info, OctagonAlert, ShieldCheck, Target } from "lucide-react";
+import { ArrowUpRight, FlaskConical, Gauge, Info, OctagonAlert, Scale, ShieldCheck, Target } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { buildFeatureLookup, normalizeFeatureRefs } from "../../abExperiments";
@@ -61,8 +61,15 @@ import { keptAnswer } from "../../keptAnswer.ts";
 import { tokenReachNote } from "../../tokenReach.ts";
 import { AbAutomationWorkbench } from "./AbAutomationWorkbench";
 import { CoreLinesSection } from "./CoreLines";
+import { DeliveryOutcomeSection } from "./DeliveryConservation";
 import { FleetDecisions } from "./FleetDecisions";
 import { SystemFrictionPanel } from "./SystemFriction";
+
+const SCORECARD_TABS = [
+  { id: "delivery", zh: "交付与守恒", en: "Delivery & conservation", Icon: Scale },
+  { id: "ab", zh: "A/B 演进与核心线", en: "A/B evolution & core lines", Icon: FlaskConical },
+] as const;
+type ScorecardTab = (typeof SCORECARD_TABS)[number]["id"];
 
 const POLL_MS = 60_000;
 const PRIMARY_DIMENSIONS: readonly DimensionKey[] = ["throughput", "first_pass", "cost"];
@@ -120,12 +127,14 @@ export function ScorecardView({
   health,
   initialMissionId = null,
   initialFeatureId = null,
+  initialTab,
   onNavigateHash,
 }: {
   missions: Missions | null;
   health: FleetHealth | null;
   initialMissionId?: number | null;
   initialFeatureId?: string | null;
+  initialTab?: "delivery" | "ab";
   onNavigateHash?: (hash: string) => void;
 }) {
   useNow(10_000);
@@ -140,6 +149,10 @@ export function ScorecardView({
   useEffect(() => {
     setMission(initialMissionId);
   }, [initialMissionId]);
+  const [tab, setTab] = useState<ScorecardTab>(initialTab ?? (initialFeatureId ? "ab" : "delivery"));
+  useEffect(() => {
+    if (initialFeatureId) setTab("ab");
+  }, [initialFeatureId]);
   const [lastLoaded, setLastLoaded] = useEpochState<Loaded | null>(resetCount, null);
   const [seen, setSeen] = useEpochState<number[]>(resetCount, []);
   const featureMap = useStorePoll(
@@ -256,74 +269,128 @@ export function ScorecardView({
           </div>
         </div>
       }
-      bodyClassName={!data ? "grid place-items-center px-6 text-center" : undefined}
     >
-      {!data ? (
-        <p className="max-w-xl text-caption text-faint-foreground">
-          {scorecard.error
-            ? `${t("评分卡加载失败：", "Could not load the scorecard: ")}${scorecard.error}`
-            : t("正在加载评分卡…", "Loading the scorecard…")}
-        </p>
-      ) : (
-        <div className="mx-auto flex max-w-[1440px] flex-col gap-3.5 p-3 pb-[max(2rem,env(safe-area-inset-bottom))] sm:gap-5 sm:p-5">
-            {scorecard.error && (
-              <NoticeBanner tone="fail" icon={<OctagonAlert size={14} className="text-destructive" />}>
-                <div className="text-label">
-                  <span className="font-medium text-destructive">
-                    {t("最近一次刷新失败", "The last refresh failed")}
-                  </span>
-                  <span className="text-foreground/85"> — {scorecard.error}</span>
-                  <div className="text-caption text-muted-foreground">
-                    {t("显示的是", "Showing the answer from")} {relativeTime(loaded?.at_ms, locale)}
-                    {t("的结果。", ".")}
-                  </div>
-                </div>
-              </NoticeBanner>
-            )}
-            <WindowNotes card={data} />
-            {scopes.length === 0 ? (
-              <Card>
-                <EmptyState
-                  icon={<Gauge size={20} />}
-                  title={t("暂无可评分数据", "Nothing to score")}
-                  hint={t("此时间窗内没有舰队或任务数据。", "No fleet or mission scope in this window.")}
-                />
-              </Card>
+      <div className="mx-auto flex max-w-[1440px] flex-col gap-3.5 p-3 pb-[max(2rem,env(safe-area-inset-bottom))] sm:gap-5 sm:p-5">
+        <div
+          data-testid="scorecard-tabs"
+          role="tablist"
+          aria-label={t("评分卡分区", "Scorecard sections")}
+          className="flex flex-wrap items-center gap-1 border-b border-surface-border"
+        >
+          {SCORECARD_TABS.map(({ id, zh, en, Icon }) => {
+            const active = tab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                id={`scorecard-tab-${id}`}
+                data-scorecard-tab={id}
+                aria-selected={active}
+                aria-controls={`scorecard-panel-${id}`}
+                onClick={() => setTab(id)}
+                className={cx(
+                  "inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-caption font-medium transition-colors pointer-coarse:h-11",
+                  FOCUS_RING,
+                  active
+                    ? "border-accent-ink text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <Icon size={13} aria-hidden="true" />
+                <span>{t(zh, en)}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {tab === "delivery" ? (
+          <div
+            role="tabpanel"
+            id="scorecard-panel-delivery"
+            aria-labelledby="scorecard-tab-delivery"
+            data-testid="scorecard-panel-delivery"
+            className="flex min-w-0 flex-col gap-5"
+          >
+            <DeliveryOutcomeSection query={query} />
+            {!data ? (
+              <p className="max-w-xl text-caption text-faint-foreground">
+                {scorecard.error
+                  ? `${t("评分卡加载失败：", "Could not load the scorecard: ")}${scorecard.error}`
+                  : t("正在加载评分卡…", "Loading the scorecard…")}
+              </p>
             ) : (
               <>
-                {mission === null ? (
-                  <>
-                    {heroScope && (
-                      <ScopeCard
-                        scope={heroScope}
-                        minN={data.min_n}
-                        title={heroScope.mission === null ? null : (titles.get(heroScope.mission) ?? null)}
-                        sinceMs={data.since_ms}
-                        ownerRunsFromMs={data.owner_runs_from_ms}
-                      />
-                    )}
-                    <MissionBreakdownCard
-                      scopes={breakdownScopes}
-                      titles={titles}
-                      onSelectMission={setMission}
-                    />
-                  </>
-                ) : (
-                  activeScopes.map((scope, index) => (
-                    <ScopeCard
-                      key={`${scope.scope}-${scope.mission ?? "all"}-${index}`}
-                      scope={scope}
-                      minN={data.min_n}
-                      title={scope.mission === null ? null : (titles.get(scope.mission) ?? null)}
-                      sinceMs={data.since_ms}
-                      ownerRunsFromMs={data.owner_runs_from_ms}
-                    />
-                  ))
+                {scorecard.error && (
+                  <NoticeBanner tone="fail" icon={<OctagonAlert size={14} className="text-destructive" />}>
+                    <div className="text-label">
+                      <span className="font-medium text-destructive">
+                        {t("最近一次刷新失败", "The last refresh failed")}
+                      </span>
+                      <span className="text-foreground/85"> — {scorecard.error}</span>
+                      <div className="text-caption text-muted-foreground">
+                        {t("显示的是", "Showing the answer from")} {relativeTime(loaded?.at_ms, locale)}
+                        {t("的结果。", ".")}
+                      </div>
+                    </div>
+                  </NoticeBanner>
                 )}
-                <QuietScopes scopes={quietScopes} window={since} titles={titles} />
+                <WindowNotes card={data} />
+                {scopes.length === 0 ? (
+                  <Card>
+                    <EmptyState
+                      icon={<Gauge size={20} />}
+                      title={t("暂无可评分数据", "Nothing to score")}
+                      hint={t("此时间窗内没有舰队或任务数据。", "No fleet or mission scope in this window.")}
+                    />
+                  </Card>
+                ) : (
+                  <>
+                    {mission === null ? (
+                      <>
+                        {heroScope && (
+                          <ScopeCard
+                            scope={heroScope}
+                            minN={data.min_n}
+                            title={heroScope.mission === null ? null : (titles.get(heroScope.mission) ?? null)}
+                            sinceMs={data.since_ms}
+                            ownerRunsFromMs={data.owner_runs_from_ms}
+                          />
+                        )}
+                        <MissionBreakdownCard
+                          scopes={breakdownScopes}
+                          titles={titles}
+                          onSelectMission={setMission}
+                        />
+                      </>
+                    ) : (
+                      activeScopes.map((scope, index) => (
+                        <ScopeCard
+                          key={`${scope.scope}-${scope.mission ?? "all"}-${index}`}
+                          scope={scope}
+                          minN={data.min_n}
+                          title={scope.mission === null ? null : (titles.get(scope.mission) ?? null)}
+                          sinceMs={data.since_ms}
+                          ownerRunsFromMs={data.owner_runs_from_ms}
+                        />
+                      ))
+                    )}
+                    <QuietScopes scopes={quietScopes} window={since} titles={titles} />
+                  </>
+                )}
+                <FleetDecisions decisions={decisions} mission={mission} />
               </>
             )}
-            {primaryScope && (
+          </div>
+        ) : (
+          <div
+            role="tabpanel"
+            id="scorecard-panel-ab"
+            aria-labelledby="scorecard-tab-ab"
+            data-testid="scorecard-panel-ab"
+            className="flex min-w-0 flex-col gap-5"
+          >
+            {primaryScope ? (
               <AbAutomationWorkbench
                 scopeTitle={scopeLabel(primaryScope, locale)}
                 missionId={mission}
@@ -336,11 +403,19 @@ export function ScorecardView({
                 }
                 onNavigateHash={onNavigateHash}
               />
+            ) : (
+              <Card>
+                <EmptyState
+                  icon={<Gauge size={20} />}
+                  title={t("暂无 A/B 实验作用域", "No A/B scope in this window")}
+                  hint={t("此时间窗内没有舰队或任务评分数据。", "No fleet or mission scorecard scope in this window.")}
+                />
+              </Card>
             )}
-            <FleetDecisions decisions={decisions} mission={mission} />
-            {mission === null && <CoreLinesSection />}
-        </div>
-      )}
+            <CoreLinesSection defaultOpen />
+          </div>
+        )}
+      </div>
     </PageShell>
   );
 }
