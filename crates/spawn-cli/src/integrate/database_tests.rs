@@ -1515,3 +1515,134 @@ fn unqueued_remote_refusal_and_aborted_gate_always_record_integer_gate_ms() {
     );
     cleanup_paths(&[&base]);
 }
+
+fn push_empty_work(base: &Path, source: &str, agent: &str, tag: &str) {
+    let clone = base.join(format!("empty-{tag}"));
+    let clone_s = clone.to_string_lossy().to_string();
+    git(&["clone", "-q", source, &clone_s]).expect("clone");
+    git(&[
+        "-C",
+        &clone_s,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "--allow-empty",
+        "--no-gpg-sign",
+        "-qm",
+        "empty",
+    ])
+    .expect("empty commit");
+    git(&[
+        "-C",
+        &clone_s,
+        "push",
+        "-q",
+        "origin",
+        &format!("HEAD:refs/heads/spawn/{agent}"),
+    ])
+    .expect("push empty branch");
+}
+
+#[test]
+fn zero_diff_objective_tasks_never_land_empty_merge_commits() {
+    let gate = "printf '{\"verdict\":\"accepted\"}\\n' >\"$SPAWN_GATE_VERDICT\"\n\
+                echo '{\"verdict\":\"accepted\"}'\n";
+    let (base, source, scenarios, integrator) = world("zero-diff-obj", gate);
+    std::fs::write(scenarios.join("001.sh"), "#!/bin/sh\nexit 0\n").expect("scenario");
+    let db = Db::new("zero_diff_obj");
+    let base_main = source_main(&source);
+    let mirror = mirror_of(&integrator, &source);
+
+    let run = |tag: &str, objective: Option<i32>, scenario: Option<&str>, file: Option<&str>| {
+        let (mission, task_id, agent) = reported_w(&db, &source, &scenarios);
+        if let Some(file) = file {
+            push_work(&base, &source, &agent, file);
+        } else {
+            push_empty_work(&base, &source, &agent, tag);
+        }
+        let branch_ref = format!("refs/heads/spawn/{agent}");
+        git(&[
+            "--git-dir",
+            &mirror,
+            "fetch",
+            "-q",
+            &source,
+            &format!("+{branch_ref}:{branch_ref}"),
+        ])
+        .expect("fetch branch into mirror");
+        let scen_opt = scenario.map(str::to_string);
+        db.admin()
+            .execute(
+                "update mission_tasks set objective = $2, scenario = $3 where id = $1",
+                &[&task_id, &objective, &scen_opt],
+            )
+            .unwrap();
+        let row = db.gated(mission);
+        let mut task_row = db.ready_task(task_id);
+        task_row.objective = objective.map(|v| u32::try_from(v).unwrap());
+        task_row.scenario = scen_opt;
+        integrator
+            .judge
+            .judge_pushed_using(
+                &super::JudgeTask {
+                    store: &db.store,
+                    mirror: Path::new(&mirror),
+                    source: &source,
+                    main: &base_main,
+                    mission: &row,
+                    count: 0,
+                    task: &task_row,
+                    jobs: None,
+                },
+                Some(&branch_ref),
+                super::landing_candidate,
+            )
+            .expect("judged");
+        task_id
+    };
+
+    // 1. Objective without a scenario and no diff: rejected before gating, main unmoved.
+    let t1 = run("no-scenario", Some(1), None, None);
+    let r1: Vec<Value> = db
+        .control_records("task.gated")
+        .into_iter()
+        .filter(|r| r["id"] == t1)
+        .collect();
+    assert_eq!(r1.len(), 1, "{r1:?}");
+    assert_eq!(r1[0]["verdict"], json!("rejected"));
+    assert_eq!(
+        r1[0]["reason"],
+        json!("the work changes nothing on main"),
+        "{r1:?}"
+    );
+
+    // 2. Non-recurring objective with a passing scenario on the base: solved on base, no landing.
+    let cancelled_before = db.control_records("task.cancelled").len();
+    let t2 = run("with-scenario", Some(1), Some("001.sh"), None);
+    assert!(
+        db.control_records("task.cancelled")[cancelled_before..]
+            .iter()
+            .any(|r| r["id"] == t2 && r["solved"].is_i64()),
+        "expected solved task.cancelled for task {t2}"
+    );
+    let solved = db.control_records("objective.solved");
+    assert_eq!(solved.len(), 1, "{solved:?}");
+    assert_eq!(solved[0]["objective"], json!(1));
+    assert!(db.control_records("task.landed").is_empty());
+    assert_eq!(source_main(&source), base_main);
+
+    // 3. A real diff on an objective task still lands normally.
+    let t3 = run(
+        "real-diff",
+        Some(2),
+        Some("001.sh"),
+        Some("real-change.txt"),
+    );
+    let landed = db.control_records("task.landed");
+    assert_eq!(landed.len(), 1, "task {t3} should land: {landed:?}");
+    assert_ne!(source_main(&source), base_main);
+
+    cleanup_paths(&[&base]);
+}

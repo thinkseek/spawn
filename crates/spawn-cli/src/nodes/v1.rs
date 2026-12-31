@@ -200,6 +200,7 @@ pub(super) fn json_of(
     release: Option<&NodeRelease>,
 ) -> Value {
     let rollout = rollout_for(node, release);
+    let spec = node.spec.as_ref();
     json!({
         "name": node.name, "proto": "node-v1", "node_id": node.node_id, "cell_id": node.cell_id,
         "status": node.status, "state": state_of(node, now, lost_after_ms),
@@ -207,6 +208,9 @@ pub(super) fn json_of(
         "host_fault_strikes": node.host_fault_strikes, "last_beat_ms": node.last_beat_ms,
         "spec_sha256": node.spec_sha256, "warm_bases": node.warm_bases, "power": node.power,
         "build_sha": node.build_sha, "node_version": node.node_version,
+        "labels": spec.and_then(|s| s.get("labels")).cloned().unwrap_or_else(|| json!([])),
+        "capacities_total": spec.and_then(|s| s.get("capacities_total")).cloned().unwrap_or_else(|| json!({})),
+        "engine_models": spec.and_then(|s| s.get("engine_models")).cloned().unwrap_or_else(|| json!({})),
         "upgrade": node.upgrade, "rollout": rollout_json(rollout.as_ref()),
     })
 }
@@ -661,6 +665,45 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|r| r["rollout"].is_null())
+        );
+    }
+
+    #[test]
+    fn v1_json_of_projects_spec_labels_capacities_and_engine_models() {
+        let now = 1_020_000;
+        let mut n = node("spec-node");
+        n.spec = Some(json!({
+            "labels": ["sandbox:namespace", "arch:x86_64"],
+            "capacities_total": {"gate_sandbox": 4},
+            "engine_models": {"agy": ["ark/kimi-k3.2-flash"]},
+        }));
+        let full = json_of(&n, now, DEFAULT_NODE_LOST_MS, None);
+        assert_eq!(full["labels"], json!(["sandbox:namespace", "arch:x86_64"]));
+        assert_eq!(full["capacities_total"], json!({"gate_sandbox": 4}));
+        assert_eq!(
+            full["engine_models"],
+            json!({"agy": ["ark/kimi-k3.2-flash"]})
+        );
+
+        n.spec = None;
+        let bare = json_of(&n, now, DEFAULT_NODE_LOST_MS, None);
+        assert_eq!(
+            (
+                &bare["labels"],
+                &bare["capacities_total"],
+                &bare["engine_models"]
+            ),
+            (&json!([]), &json!({}), &json!({}))
+        );
+        n.spec = Some(json!({"labels": ["gpu"]}));
+        let partial = json_of(&n, now, DEFAULT_NODE_LOST_MS, None);
+        assert_eq!(
+            (
+                &partial["labels"],
+                &partial["capacities_total"],
+                &partial["engine_models"]
+            ),
+            (&json!(["gpu"]), &json!({}), &json!({}))
         );
     }
 

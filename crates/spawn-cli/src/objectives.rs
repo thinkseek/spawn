@@ -1316,13 +1316,32 @@ fn apply_yields(
 }
 
 fn objective_from_brief(brief: &str) -> Option<u32> {
+    const KEY: &str = "Objective";
     let first = brief.lines().find(|l| !l.trim().is_empty())?.trim();
-    let rest = first
-        .trim_start_matches('#')
-        .trim_start()
-        .strip_prefix("Objective ")?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+    first.match_indices(KEY).find_map(|(idx, _)| {
+        if idx > 0
+            && !first[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '#')
+        {
+            return None;
+        }
+        let after = &first[idx + KEY.len()..];
+        if !after.chars().next().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        let rest = after.trim_start();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !rest[digits.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == ':' || c == '-' || c == '—' || c.is_whitespace())
+        {
+            return None;
+        }
+        digits.parse().ok().filter(|id| *id > 0)
+    })
 }
 
 pub(crate) fn assign_next(

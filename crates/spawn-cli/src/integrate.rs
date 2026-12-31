@@ -5622,7 +5622,8 @@ impl Judge {
             .replace(inputs::known(Some(req.main), Some(&candidate)));
         if Self::store_tree_id(repo, mirror_path, &candidate)?
             == Self::store_tree_id(repo, mirror_path, req.main)?
-            && req.task.objective.is_none()
+            && (req.task.objective.is_none()
+                || task_scenario(scenarios, req.task.scenario.as_deref()).is_none())
         {
             sink.rejected("the work changes nothing on main", "")?;
             return Ok(None);
@@ -5974,6 +5975,16 @@ impl Judge {
         let (req, test_database) = (sink.req, head_spec.test_database);
         match judged {
             Ok(verdict) if verdict.accepted => {
+                if Self::store_tree_id(sink.repo, mirror_path, candidate)?
+                    == Self::store_tree_id(sink.repo, mirror_path, req.main)?
+                {
+                    return landing::reject_or_solve_empty(
+                        &self.root,
+                        sink,
+                        head_spec.scenario,
+                        &verdict.output,
+                    );
+                }
                 let mut accepted_extra = json!({"candidate": candidate, "log": verdict.output, "metric": verdict.metric,
                            "stage_progress": verdict.stage_progress});
                 if !verdict.ab_benchmarks.is_empty() {
