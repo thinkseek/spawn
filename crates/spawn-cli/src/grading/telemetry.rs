@@ -20,7 +20,7 @@ use crate::model_prices::Prices;
 
 /// Bound on raw rows fetched per telemetry query.
 pub(crate) const TELEMETRY_ROW_LIMIT: i64 = 2_000;
-/// Bound on missions fetched from `mission_board_summary` for per-mission observability.
+/// Bound on missions fetched from `mission_summary_meta` for per-mission observability.
 const MISSION_SUMMARY_LIMIT: i64 = 200;
 /// Bound on funnel samples kept for percentile computation.
 const MAX_FUNNEL_SAMPLES: usize = 2_000;
@@ -91,7 +91,7 @@ pub(crate) fn load_evaluation_telemetry(
         .map(proof_chain_from_snapshot)
         .unwrap_or_default();
     let missions = store
-        .mission_board_summary(MISSION_SUMMARY_LIMIT)
+        .mission_summary_meta(MISSION_SUMMARY_LIMIT)
         .map(|board| missions_from_board(&board))
         .unwrap_or_default();
     EvaluationTelemetry {
@@ -106,7 +106,7 @@ pub(crate) fn load_evaluation_telemetry(
     }
 }
 
-/// Extract `(mission_id, sources)` defensively from a `mission_board_summary` payload.
+/// Extract `(mission_id, sources)` defensively from a mission summary metadata payload.
 pub(crate) fn missions_from_board(board: &Value) -> Vec<MissionSummaryMeta> {
     board
         .get("missions")

@@ -14,7 +14,7 @@ use spawn_postgres::NodeV1;
 
 use super::SystemFrictionView;
 use super::resource_routing::{
-    build_live_candidates, episode_in_preset_window, load_live_routing_inputs,
+    LiveCandidateContext, episode_in_preset_window, load_live_routing_inputs,
     observation_from_episode, preset_window_starts,
 };
 use super::telemetry::EvaluationTelemetry;
@@ -129,6 +129,19 @@ pub(crate) fn api_evaluation_live_with_telemetry(
     ctx: &LiveEvalContext<'_>,
     telemetry: &EvaluationTelemetry,
 ) -> Value {
+    api_evaluation_live_with_prepared(catalog, nodes, episodes, prices, ctx, telemetry, None)
+}
+
+/// Evaluator payload with optional precomputed live routing candidates shared across builders.
+pub(crate) fn api_evaluation_live_with_prepared(
+    catalog: &[GradedPreset],
+    nodes: &[NodeV1],
+    episodes: &[TaskEpisode],
+    prices: &Prices,
+    ctx: &LiveEvalContext<'_>,
+    telemetry: &EvaluationTelemetry,
+    prepared: Option<&LiveCandidateContext>,
+) -> Value {
     let (friction, now_ms, reprobe_secs) = (ctx.friction, ctx.now_ms, ctx.reprobe_interval_secs);
     let mut by_preset: BTreeMap<String, Vec<PeerTaskObservation>> = BTreeMap::new();
     let mut by_preset_diff: BTreeMap<String, BTreeMap<TaskDifficulty, Vec<PeerTaskObservation>>> =
@@ -153,7 +166,14 @@ pub(crate) fn api_evaluation_live_with_telemetry(
             .push(flat);
     }
     let board = build_leaderboard(catalog, &by_preset, &by_preset_diff, ctx);
-    let matrix = build_scenario_matrix(catalog, nodes, episodes, prices, now_ms);
+    let local_cand_ctx;
+    let cand_ctx = if let Some(ctx) = prepared {
+        ctx
+    } else {
+        local_cand_ctx = LiveCandidateContext::new(catalog, nodes, episodes, now_ms);
+        &local_cand_ctx
+    };
+    let matrix = build_scenario_matrix(catalog, nodes, prices, now_ms, cand_ctx);
     let score = build_system_score(&board, &matrix);
     let attribution = build_loss_attribution(catalog, episodes, friction, now_ms);
     let (drift, _) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
@@ -413,14 +433,14 @@ fn build_leaderboard(
 fn build_scenario_matrix(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
-    episodes: &[TaskEpisode],
     prices: &Prices,
     now_ms: i64,
+    cand_ctx: &LiveCandidateContext,
 ) -> Vec<Value> {
     let mut cells = Vec::with_capacity(6);
     for (difficulty, sla) in SLA_SECS {
-        let (cands, pools) =
-            build_live_candidates(catalog, nodes, episodes, prices, difficulty, now_ms);
+        let cands = cand_ctx.candidates_for(catalog, nodes, prices, difficulty, now_ms);
+        let pools = cand_ctx.pools();
         for urgency in [TaskUrgency::Interactive, TaskUrgency::Async] {
             let req = ResourceRoutingRequest {
                 difficulty,
@@ -428,7 +448,7 @@ fn build_scenario_matrix(
                 policy: RoutingPolicy::Auto,
                 ..Default::default()
             };
-            let dec = select_resource(&req, &cands, &pools, now_ms);
+            let dec = select_resource(&req, &cands, pools, now_ms);
             let sel = dec.selected.as_ref();
             let secs = sel.map(|s| s.summary.estimate.time.total_expected_secs);
             let mode = match sel.map(|s| s.summary.estimate.evidence) {

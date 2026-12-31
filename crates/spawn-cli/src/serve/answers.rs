@@ -22,7 +22,7 @@ pub(super) const EXCERPT_LINES: usize = 6;
 pub(super) const EXCERPT_BYTES: usize = 480;
 const PROMPT_LINES: usize = 10;
 const PROMPT_BYTES: usize = 240;
-const REASON_BYTES: usize = 300;
+pub(super) const REASON_BYTES: usize = 300;
 const SUMMARY_GATE_FIELDS: &[&str] = &["verdict", "reason", "metric", "candidate", "at_ms"];
 const SUMMARY_STAGE_FIELDS: &[&str] = &["stage", "verdict", "at_ms", "took_ms"];
 
@@ -378,6 +378,18 @@ pub(super) fn accepted_age(cache_control: Option<&str>) -> Duration {
     age
 }
 
+/// Age budget for shared endpoints: only `/api/grading` and `/api/missions` validate an absent
+/// `Cache-Control` header against their watermark stamp inside `valid_for` instead of forcing
+/// a cold recompute. All other shared routes keep `accepted_age` (`Duration::ZERO` when absent)
+/// because their stamps do not cover every input (e.g. chain-bundle writes behind `/api/features`).
+/// Explicit `no-cache` or `no-store` always yields `Duration::ZERO` and bypasses the kept answer.
+pub(super) fn shared_cache_age(path: &str, cache_control: Option<&str>) -> Duration {
+    match (path, cache_control) {
+        ("/api/grading" | "/api/missions", None) => Duration::from_nanos(1),
+        (_, header) => accepted_age(header),
+    }
+}
+
 pub(super) fn shared(path: &str) -> bool {
     matches!(
         path,
@@ -452,7 +464,14 @@ pub(super) fn stamp(
             mark.runtime_probes_max_ms,
         ],
         "/api/objectives" => [control, mark.feature_maps_max_ms, 0, 0, 0],
-        "/api/grading" => [control, anchors_ns, 0, 0, 0],
+        "/api/grading" => [
+            control,
+            anchors_ns,
+            mark.feature_maps_max_ms,
+            mark.attestations_max_ms,
+            now_ms / 30_000,
+        ],
+        "/api/missions" => [control, sessions, now_ms / 30_000, 0, 0],
         "/api/cost" => [control, now_ms / 30_000, anchors_ns, 0, 0],
         "/api/scorecard" | "/api/scorecard/fleet" | "/api/core-lines" => {
             [control, now_ms / 30_000, 0, 0, 0]
@@ -596,12 +615,15 @@ impl AnswerLanding {
                 && self.generation > state.published
             {
                 state.published = self.generation;
-                state.kept = Some(Kept {
-                    computed_at: self.at,
-                    validated_at: self.at,
-                    stamp: self.stamp,
-                    answer: Arc::clone(answer),
-                });
+                // Never keep errors as warm answers: callers revalidate and retry next read.
+                if answer.status == 200 {
+                    state.kept = Some(Kept {
+                        computed_at: self.at,
+                        validated_at: self.at,
+                        stamp: self.stamp,
+                        answer: Arc::clone(answer),
+                    });
+                }
             }
             if let Some(flight) = &self.flight
                 && state
@@ -938,7 +960,13 @@ fn closed(mission: &Value) -> bool {
 }
 
 pub(super) fn slim_board(board: &mut Value) {
+    for resident in items_mut(board, "residents") {
+        trim_texts(resident, &["charter"], EXCERPT_LINES, EXCERPT_BYTES, true);
+    }
     for mission in items_mut(board, "missions") {
+        for retired in items_mut(mission, "retired") {
+            cap_reason(retired);
+        }
         let folded = closed(mission);
         for task in items_mut(mission, "tasks") {
             let cancelled = task["state"] == "cancelled";
@@ -956,6 +984,18 @@ pub(super) fn slim_board(board: &mut Value) {
                 EXCERPT_BYTES,
                 !folded && !cancelled,
             );
+            let Some(obj) = task.as_object_mut() else {
+                continue;
+            };
+            if let Some(stages) = obj.get_mut("stages").and_then(Value::as_array_mut) {
+                for stage in stages {
+                    pick_fields(stage, SUMMARY_STAGE_FIELDS);
+                }
+            }
+            if let Some(last_gate) = obj.get_mut("last_gate") {
+                pick_fields(last_gate, SUMMARY_GATE_FIELDS);
+                cap_reason(last_gate);
+            }
         }
     }
 }
@@ -999,6 +1039,7 @@ pub(super) fn summary_board(board: &mut Value) {
                 }
             } else if let Some(last_gate) = obj.get_mut("last_gate") {
                 pick_fields(last_gate, SUMMARY_GATE_FIELDS);
+                cap_reason(last_gate);
             }
         }
     }
@@ -1058,14 +1099,16 @@ pub(super) fn slim_rsi(missions: &mut [Value]) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use serde_json::json;
 
     use super::{
-        Answer, AnswerStamp, Answers, SHARE_FOR, accepted_age, answer, excerpt, file_cache_control,
-        key, not_modified, shared, slim_board, slim_rsi, summary_board, trim_texts, valid_for,
+        Answer, AnswerStamp, Answers, SHARE_FOR, ServeWatermark, accepted_age, answer, excerpt,
+        file_cache_control, key, not_modified, shared, shared_cache_age, slim_board, slim_rsi,
+        stamp, summary_board, trim_texts, valid_for,
     };
 
     #[test]
@@ -1198,5 +1241,281 @@ mod tests {
         let mut val = json!({"text": "a".repeat(2000)});
         trim_texts(&mut val, &["text"], 4, 64, true);
         assert!(excerpt("line1\nline2\nline3", 2, 100).lines().count() <= 2);
+    }
+
+    #[test]
+    fn shared_cache_age_absent_header_reuses_warm_stamp_window_and_no_cache_bypasses() {
+        for path in ["/api/grading", "/api/missions"] {
+            assert_eq!(shared_cache_age(path, None), Duration::from_nanos(1));
+            assert!(!shared_cache_age(path, None).is_zero());
+            assert_eq!(shared_cache_age(path, Some("max-age=5")), SHARE_FOR);
+            assert_eq!(shared_cache_age(path, Some("no-cache")), Duration::ZERO);
+            assert_eq!(shared_cache_age(path, Some("no-store")), Duration::ZERO);
+        }
+        // Regression guard: routes whose watermark stamp does not cover every backing write
+        // (such as chain-bundle tampering behind `/api/features`) must not reuse a kept answer
+        // on an absent Cache-Control header.
+        for path in [
+            "/api/features",
+            "/api/home",
+            "/api/fleet",
+            "/api/objectives",
+            "/api/overview",
+            "/api/nodes",
+        ] {
+            assert_eq!(shared_cache_age(path, None), Duration::ZERO, "{path}");
+            assert_eq!(
+                shared_cache_age(path, Some("max-age=5")),
+                shared_cache_age("/api/grading", Some("max-age=5")),
+                "{path} explicit max-age still shares"
+            );
+        }
+
+        let mark = ServeWatermark {
+            control_seq: 42,
+            session_events_max_id: 77,
+            triage_max_ms: 1,
+            feature_maps_max_ms: 100,
+            attestations_max_ms: 200,
+            runtime_probes_max_ms: 300,
+            node_state_max_ms: 400,
+        };
+        assert_eq!(
+            stamp("/api/missions", &mark, 95_000, 0),
+            AnswerStamp::from_raw([42, 77, 95_000 / 30_000, 0, 0])
+        );
+        // Slot 4 is a 30s time bucket (same as /api/missions) so non-watermarked inputs such as
+        // `grading_presets.cooling_until_ms` or `model_prices` still bound staleness to <=30s.
+        assert_eq!(
+            stamp("/api/grading", &mark, 95_000, 999),
+            AnswerStamp::from_raw([42, 999, 100, 200, 95_000 / 30_000])
+        );
+
+        let cache = Answers::default();
+        let leads = AtomicUsize::new(0);
+        let epoch = std::sync::atomic::AtomicI64::new(10);
+        let read = |age: Duration,
+                    cache: &Answers,
+                    leads: &AtomicUsize,
+                    epoch: &std::sync::atomic::AtomicI64| {
+            let before = leads.load(Ordering::SeqCst);
+            let answer = cache.get_validated(
+                "warm-window",
+                age,
+                Duration::from_mins(1),
+                || {
+                    Some(AnswerStamp::from_raw([
+                        epoch.load(Ordering::SeqCst),
+                        0,
+                        0,
+                        0,
+                        0,
+                    ]))
+                },
+                || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    leads.fetch_add(1, Ordering::SeqCst);
+                    Answer::new(200, r#"{"warm":true}"#.into(), None)
+                },
+            );
+            (answer, before != leads.load(Ordering::SeqCst))
+        };
+
+        let warm_age = shared_cache_age("/api/grading", None);
+        let (cold, recomputed) = read(warm_age, &cache, &leads, &epoch);
+        assert!(recomputed && cold.status == 200);
+        let warm_start = std::time::Instant::now();
+        for _ in 0..20 {
+            let (warm, recomputed) = read(warm_age, &cache, &leads, &epoch);
+            assert!(!recomputed, "warm stamp window must not recompute");
+            assert_eq!(warm.body, cold.body);
+        }
+        let warm_elapsed = warm_start.elapsed();
+        assert!(
+            warm_elapsed < Duration::from_millis(30),
+            "20 warm watermark reads ({warm_elapsed:?}) must beat one 30ms cold compute"
+        );
+        assert_eq!(cache.lead_count("warm-window"), 1);
+
+        // Matching explicit max-age and absent-header callers share the same warm slot.
+        let (_, recomputed) = read(
+            shared_cache_age("/api/grading", Some("max-age=1")),
+            &cache,
+            &leads,
+            &epoch,
+        );
+        assert!(!recomputed);
+
+        // Watermark movement inside valid_for invalidates once; explicit no-cache bypasses.
+        epoch.store(11, Ordering::SeqCst);
+        let (_, recomputed) = read(warm_age, &cache, &leads, &epoch);
+        assert!(recomputed && cache.lead_count("warm-window") == 2);
+        let (_, recomputed) = read(Duration::ZERO, &cache, &leads, &epoch);
+        assert!(recomputed && cache.lead_count("warm-window") == 3);
+    }
+
+    #[test]
+    fn answers_do_not_sticky_cache_error_statuses() {
+        let cache = Answers::default();
+        let leads = AtomicUsize::new(0);
+        let stamp = || Some(AnswerStamp::from_raw([5, 0, 0, 0, 0]));
+        let first =
+            cache.get_validated("err", Duration::ZERO, Duration::from_mins(1), stamp, || {
+                leads.fetch_add(1, Ordering::SeqCst);
+                Answer::new(503, r#"{"error":"busy"}"#.into(), None)
+            });
+        assert_eq!(first.status, 503);
+        let second = cache.get_validated(
+            "err",
+            shared_cache_age("/api/grading", None),
+            Duration::from_mins(1),
+            stamp,
+            || {
+                leads.fetch_add(1, Ordering::SeqCst);
+                Answer::new(200, r#"{"ok":true}"#.into(), None)
+            },
+        );
+        assert_eq!(second.status, 200);
+        assert_eq!(leads.load(Ordering::SeqCst), 2);
+        // A transient explicit-bypass failure leaves the prior good warm answer reusable.
+        let bypass_err =
+            cache.get_validated("err", Duration::ZERO, Duration::from_mins(1), stamp, || {
+                leads.fetch_add(1, Ordering::SeqCst);
+                Answer::new(500, r#"{"error":"transient"}"#.into(), None)
+            });
+        assert_eq!(bypass_err.status, 500);
+        let after_err = cache.get_validated(
+            "err",
+            shared_cache_age("/api/grading", None),
+            Duration::from_mins(1),
+            stamp,
+            || panic!("kept 200 must survive a transient bypass error"),
+        );
+        assert_eq!(after_err.body, second.body);
+    }
+
+    #[test]
+    fn slim_and_summary_board_trim_unbounded_verbose_fields_non_breakingly() {
+        let long = "x".repeat(2_000);
+        let mut board = json!({
+            "residents": [{"name": "r1", "charter": format!("line1\n{long}")}],
+            "missions": [{
+                "id": 7,
+                "state": "active",
+                "retired": [{"objective": 1, "reason": long}],
+                "tasks": [{
+                    "id": 70,
+                    "state": "delivered",
+                    "brief": "fix bug",
+                    "report": "partial report",
+                    "stages": [{"stage": "gated", "verdict": "rejected", "at_ms": 10, "took_ms": 5, "inputs": {"cmd": long}, "env": {"K": "V"}, "class": "gate"}],
+                    "last_gate": {"verdict": "rejected", "reason": long, "metric": null, "candidate": null, "at_ms": 10, "inputs": {"cmd": "x"}, "class": "gate"}
+                }]
+            }]
+        });
+        slim_board(&mut board);
+        let stage = &board["missions"][0]["tasks"][0]["stages"][0];
+        assert_eq!(
+            stage,
+            &json!({"stage": "gated", "verdict": "rejected", "at_ms": 10, "took_ms": 5})
+        );
+        let gate = &board["missions"][0]["tasks"][0]["last_gate"];
+        assert_eq!(gate["verdict"], json!("rejected"));
+        assert_eq!(gate["at_ms"], json!(10));
+        assert!(gate.get("inputs").is_none() && gate.get("class").is_none());
+        assert!(
+            gate["reason"]
+                .as_str()
+                .is_some_and(|s| s.len() <= super::REASON_BYTES && !s.is_empty())
+        );
+        let retired_reason = board["missions"][0]["retired"][0]["reason"]
+            .as_str()
+            .unwrap();
+        assert_eq!(retired_reason.len(), super::REASON_BYTES);
+        let charter = board["residents"][0]["charter"].as_str().unwrap();
+        assert!(charter.starts_with("line1\n") && charter.len() <= super::EXCERPT_BYTES);
+        assert!(board["residents"][0]["charter_bytes"].as_u64().unwrap() > 2_000);
+        assert_eq!(board["missions"][0]["tasks"][0]["brief"], json!("fix bug"));
+
+        summary_board(&mut board);
+        assert!(
+            board["missions"][0]["tasks"][0]["last_gate"]["reason"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= super::REASON_BYTES
+        );
+
+        // Payload-bloat regression: verbose gate bindings across many stage rows collapse.
+        let stages: Vec<serde_json::Value> = (0..80)
+            .map(|i| {
+                json!({
+                    "stage": "gated", "verdict": "rejected", "at_ms": 100 + i, "took_ms": 50,
+                    "inputs": {"patch": "p".repeat(4_000)}, "head_inputs": ["h".repeat(2_000)],
+                    "env": {"RUSTFLAGS": "-C link-arg=".repeat(200)}, "class": "cargo"
+                })
+            })
+            .collect();
+        let raw_stage_bytes = json!({"stages": stages}).to_string().len();
+        let mut heavy = json!({"missions": [{"id": 1, "state": "landed", "tasks": [{"id": 1, "state": "landed", "stages": stages}]}]});
+        slim_board(&mut heavy);
+        let slim_stage_bytes = heavy.to_string().len();
+        assert!(
+            slim_stage_bytes * 20 < raw_stage_bytes,
+            "verbose stage bindings must be trimmed ({slim_stage_bytes} vs {raw_stage_bytes} bytes)"
+        );
+        let task = &heavy["missions"][0]["tasks"][0];
+        assert_eq!(task["stages"].as_array().map(Vec::len), Some(80));
+    }
+
+    #[test]
+    fn grading_and_missions_warm_watermark_cache_regression() {
+        for path in ["/api/grading", "/api/missions"] {
+            let cache = Answers::default();
+            let mark = std::cell::RefCell::new(ServeWatermark {
+                control_seq: 100,
+                session_events_max_id: 10,
+                ..ServeWatermark::default()
+            });
+            let compute_n = std::cell::Cell::new(0usize);
+            let read = |accepted: Duration| {
+                cache.get_validated(
+                    &key(path, ""),
+                    accepted,
+                    valid_for(path),
+                    || Some(stamp(path, &mark.borrow(), 95_000, 77)),
+                    || {
+                        compute_n.set(compute_n.get() + 1);
+                        answer(path, Ok(json!({"gen": compute_n.get()})), "bad: ")
+                    },
+                )
+            };
+            let warm_age = shared_cache_age(path, None);
+            let cold = read(warm_age);
+            assert!(cold.body.contains("\"gen\":1"));
+            for _ in 0..32 {
+                let warm = read(warm_age);
+                assert!(
+                    Arc::ptr_eq(&cold, &warm),
+                    "{path} warm hit must reuse kept Arc"
+                );
+            }
+            assert_eq!(
+                compute_n.get(),
+                1,
+                "{path} cold compute ran once for warm window"
+            );
+
+            mark.borrow_mut().control_seq = 101;
+            let after_watermark = read(warm_age);
+            assert!(after_watermark.body.contains("\"gen\":2"));
+            assert!(!Arc::ptr_eq(&cold, &after_watermark));
+
+            let bypass = read(accepted_age(Some("no-cache")));
+            assert!(
+                bypass.body.contains("\"gen\":3"),
+                "explicit no-cache recomputes"
+            );
+        }
     }
 }

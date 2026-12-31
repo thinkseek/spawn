@@ -2830,7 +2830,8 @@ fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String
         if let Some(asset) = pwa::asset(path) {
             return pwa::respond(request, asset, &shared.web);
         }
-        let accepted = answers::accepted_age(header_list(&request, "Cache-Control").as_deref());
+        let cache_control = header_list(&request, "Cache-Control");
+        let accepted = answers::accepted_age(cache_control.as_deref());
         let freshness = Freshness::of(accepted);
         if reader(path, query, freshness).is_none() {
             return static_file(request, &shared.web, path);
@@ -2839,7 +2840,7 @@ fn handle_guarded(guarded: GuardedRequest, shared: &Shared) -> Result<(), String
             shared_answer(
                 path,
                 query,
-                accepted,
+                answers::shared_cache_age(path, cache_control.as_deref()),
                 reader_pool(shared),
                 shared.gateway_bridge.as_ref(),
             )
@@ -5027,8 +5028,12 @@ fn for_each_board_task(board: &mut Value, mut f: impl FnMut(&mut Value)) {
 }
 
 fn missions(query: &str) -> Result<Value, String> {
-    let summary = flag_param(query, "summary");
     let store = open_store()?;
+    missions_on(&store, query)
+}
+
+fn missions_on(store: &spawn_postgres::PostgresStore, query: &str) -> Result<Value, String> {
+    let summary = flag_param(query, "summary");
     let mut board = if summary {
         store.mission_board_summary(50)
     } else {
@@ -5047,7 +5052,7 @@ fn missions(query: &str) -> Result<Value, String> {
         with_task_recovery(&mut board, &recoveries);
     }
     with_task_liveness(&mut board, now_ms());
-    checkpoints::with_task_sync_state(&store, &mut board, now_ms());
+    checkpoints::with_task_sync_state(store, &mut board, now_ms());
     labels::label_board(&mut board);
     if summary {
         answers::summary_board(&mut board);
@@ -5103,12 +5108,16 @@ fn verifications() -> Result<Value, String> {
 
 fn grading() -> Result<Value, String> {
     let store = open_store()?;
+    grading_on(&store)
+}
+
+fn grading_on(store: &spawn_postgres::PostgresStore) -> Result<Value, String> {
     let catalog = store.grading_catalog().map_err(err)?;
     let activity = store.grading_activity().map_err(err)?;
     let samples = store.grading_pv5_samples().map_err(err)?;
     let now = now_ms();
     let reprobe_ms = crate::grading::reprobe_interval_ms();
-    let friction = crate::grading::system_friction_view_30d(&store, &catalog, now).map_err(err)?;
+    let friction = crate::grading::system_friction_view_30d(store, &catalog, now).map_err(err)?;
     let mut payload = crate::grading::api_catalog_with_friction_view(
         &catalog, &activity, &samples, &friction, now, reprobe_ms,
     );
@@ -5117,24 +5126,33 @@ fn grading() -> Result<Value, String> {
         .replay_episodes_in_memory(None, false, &crate::grading::GRADING_REPLAY_CACHE)
         .map(|(eps, _)| eps)
         .unwrap_or_default();
-    if let Ok(prices) = crate::model_prices::Prices::with_store(&store) {
+    if let Ok(prices) = crate::model_prices::Prices::with_store(store) {
+        // Peer evidence, drift filtering and quota pools are difficulty-independent: compute once.
+        let cand_ctx = crate::grading::resource_routing::LiveCandidateContext::new(
+            &catalog, &nodes, &episodes, now,
+        );
         payload["resource_routing"] = crate::grading::resource_routing::api_resource_routing(
-            &catalog, &nodes, &episodes, &prices, now,
+            &catalog, &nodes, &episodes, &prices, now, &cand_ctx,
         );
         let ctx = crate::grading::evaluator_report::LiveEvalContext::live(
             &friction, &activity, now, reprobe_ms,
         );
-        let proof_chain = crate::serve::feature_map::proof_chain_snapshot(&store);
+        let proof_chain = crate::serve::feature_map::proof_chain_snapshot(store);
         let telemetry = crate::grading::telemetry::load_evaluation_telemetry(
-            &store,
+            store,
             &catalog,
             now,
             Some(&proof_chain),
         );
-        payload["evaluation"] =
-            crate::grading::evaluator_report::api_evaluation_live_with_telemetry(
-                &catalog, &nodes, &episodes, &prices, &ctx, &telemetry,
-            );
+        payload["evaluation"] = crate::grading::evaluator_report::api_evaluation_live_with_prepared(
+            &catalog,
+            &nodes,
+            &episodes,
+            &prices,
+            &ctx,
+            &telemetry,
+            Some(&cand_ctx),
+        );
     }
     payload["ui_eval"] = ui_eval::snapshot_json();
     payload["ui_telemetry"] = ui_eval::telemetry_summary_json();

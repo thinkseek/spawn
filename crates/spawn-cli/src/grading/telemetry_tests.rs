@@ -790,3 +790,93 @@ fn missions_from_board_parses_defensively() {
     assert!(missions_from_board(&json!({})).is_empty());
     assert!(missions_from_board(&json!({"missions": "bad"})).is_empty());
 }
+
+#[test]
+fn live_candidate_context_shared_across_routing_and_evaluation_matches_legacy() {
+    use spawn_core::grading::TaskDifficulty;
+    use spawn_core::grading::resource_router::{
+        ResourceRoutingRequest, RoutingPolicy, select_resource,
+    };
+
+    use crate::grading::evaluator_report::{
+        api_evaluation_live_with_prepared, api_evaluation_live_with_telemetry,
+    };
+    use crate::grading::resource_routing::{
+        LiveCandidateContext, api_resource_routing, build_live_candidates,
+    };
+
+    let now = 40 * DAY_MS;
+    let since = 30 * DAY_MS;
+    let catalog = vec![
+        preset("p-l1", "model-l1", SkillGrade::L1, since),
+        preset("p-l2", "model-l2", SkillGrade::L2, since),
+        preset("p-l3", "model-l3", SkillGrade::L3, since),
+    ];
+    let nodes = Vec::new();
+    let mut episodes = Vec::new();
+    for i in 0..30i64 {
+        let diff = ["l1", "l2", "l3"][usize::try_from(i % 3).unwrap()];
+        let outcome = if i % 5 == 0 { "over_budget" } else { "landed" };
+        episodes.push(ep(
+            i + 1,
+            &format!("p-{diff}"),
+            diff,
+            since + 1_000_000 + i * 600_000,
+            since + 1_060_000 + i * 600_000,
+            u32::from(i % 4 == 0),
+            outcome,
+        ));
+    }
+    let prices = Prices::built_in();
+    let ctx = LiveCandidateContext::new(&catalog, &nodes, &episodes, now);
+
+    for difficulty in TaskDifficulty::ALL {
+        assert_eq!(
+            ctx.candidates_for(&catalog, &nodes, &prices, difficulty, now),
+            build_live_candidates(&catalog, &nodes, &episodes, &prices, difficulty, now).0,
+            "shared context candidates for {difficulty:?}"
+        );
+    }
+
+    let routing = api_resource_routing(&catalog, &nodes, &episodes, &prices, now, &ctx);
+    for difficulty in TaskDifficulty::ALL {
+        let (legacy_cands, legacy_pools) =
+            build_live_candidates(&catalog, &nodes, &episodes, &prices, difficulty, now);
+        for &policy in &RoutingPolicy::ALL {
+            let req = ResourceRoutingRequest {
+                difficulty,
+                policy,
+                ..ResourceRoutingRequest::default()
+            };
+            assert_eq!(
+                routing["decisions"][difficulty.as_str()][policy.as_str()],
+                json!(select_resource(&req, &legacy_cands, &legacy_pools, now)),
+            );
+        }
+    }
+
+    let friction = SystemFrictionView::default();
+    let activity = Vec::new();
+    let eval_ctx = LiveEvalContext {
+        friction: &friction,
+        activity: &activity,
+        now_ms: now,
+        classifier_status: None,
+        reprobe_interval_secs: None,
+    };
+    let telemetry = EvaluationTelemetry::default();
+    let legacy_eval = api_evaluation_live_with_telemetry(
+        &catalog, &nodes, &episodes, &prices, &eval_ctx, &telemetry,
+    );
+    let shared_eval = api_evaluation_live_with_prepared(
+        &catalog,
+        &nodes,
+        &episodes,
+        &prices,
+        &eval_ctx,
+        &telemetry,
+        Some(&ctx),
+    );
+    assert_eq!(shared_eval, legacy_eval);
+    assert_eq!(routing["decisions"]["l1"]["auto"]["policy"], json!("auto"));
+}

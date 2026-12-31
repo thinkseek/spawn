@@ -685,7 +685,7 @@ fn handle_api_get(_pattern: &str, req: &IpcRequest, state: &IpcState) -> IpcResp
         return resp;
     }
 
-    let accepted = answers::accepted_age(req.header("cache-control"));
+    let accepted = answers::shared_cache_age(&req.path, req.header("cache-control"));
     if answers::shared(&req.path) {
         let answer = serve::shared_answer(
             &req.path,

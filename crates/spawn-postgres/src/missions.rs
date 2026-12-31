@@ -670,6 +670,12 @@ pub(crate) const MISSION_BOARD_SUMMARY: &str = mission_board_sql!(
     "'review_note', left(k.review_note, 600), 'report', left(k.report, 600),"
 );
 
+/// Mission `id` + `sources` only, without task/stage/model board aggregation.
+pub(crate) const MISSION_SUMMARY_META: &str = r"
+select jsonb_build_object(
+  'missions', coalesce(jsonb_agg(jsonb_build_object('id', m.id, 'sources', m.sources) order by m.id desc), '[]'::jsonb))
+  from (select id, sources from mission_missions order by id desc limit $1) m";
+
 pub(crate) const HALTED_MISSIONS: &str = r"
 select jsonb_build_object(
   'missions', coalesce((select jsonb_agg(jsonb_build_object(
@@ -2134,6 +2140,8 @@ impl PostgresStore {
         pub fn mission_board(&self, limit: i64) -> Result<Value, StoreError> { query_json(MISSION_BOARD, &limit) }
         /// Missions board with truncated task review notes and reports for `?summary=1`.
         pub fn mission_board_summary(&self, limit: i64) -> Result<Value, StoreError> { query_json(MISSION_BOARD_SUMMARY, &limit) }
+        /// Lightweight `{missions: [{id, sources}]}` header rows for per-mission grading metadata.
+        pub fn mission_summary_meta(&self, limit: i64) -> Result<Value, StoreError> { query_json(MISSION_SUMMARY_META, &limit) }
         /// Open/active unpaused halted missions within the latest `limit` rows (for approvals).
         pub fn halted_missions(&self, limit: i64) -> Result<Value, StoreError> { query_json(HALTED_MISSIONS, &limit) }
         /// One mission with its tasks by id.

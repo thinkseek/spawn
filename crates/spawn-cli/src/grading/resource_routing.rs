@@ -598,17 +598,19 @@ pub(crate) fn route_auto_with_canary(
     Ok((decision, Some(selection)))
 }
 
+/// Shared `/api/grading` resource-routing view built over a precomputed [`LiveCandidateContext`].
 pub(crate) fn api_resource_routing(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
     episodes: &[TaskEpisode],
     prices: &Prices,
     now_ms: i64,
+    ctx: &LiveCandidateContext,
 ) -> Value {
     let mut by_difficulty = serde_json::Map::new();
     for difficulty in TaskDifficulty::ALL {
-        let (candidates, pools) =
-            build_live_candidates(catalog, nodes, episodes, prices, difficulty, now_ms);
+        let candidates = ctx.candidates_for(catalog, nodes, prices, difficulty, now_ms);
+        let pools = ctx.pools();
         let by_policy: serde_json::Map<String, Value> = RoutingPolicy::ALL
             .iter()
             .map(|&policy| {
@@ -619,7 +621,7 @@ pub(crate) fn api_resource_routing(
                 };
                 (
                     policy.as_str().to_string(),
-                    json!(select_resource(&req, &candidates, &pools, now_ms)),
+                    json!(select_resource(&req, &candidates, pools, now_ms)),
                 )
             })
             .collect();
@@ -637,6 +639,73 @@ pub(crate) fn api_resource_routing(
     })
 }
 
+/// Difficulty-independent live routing inputs (drift-filtered peer evidence, quota pools, presets)
+/// computed once and reused across per-difficulty candidate assembly.
+pub(crate) struct LiveCandidateContext {
+    peer_map: BTreeMap<(String, TaskDifficulty), PeerTaskStats>,
+    pools: Vec<SharedQuotaPool>,
+    preset_pools: BTreeMap<String, String>,
+    local_pool_ids: BTreeSet<String>,
+}
+
+impl LiveCandidateContext {
+    pub(crate) fn new(
+        catalog: &[GradedPreset],
+        nodes: &[NodeV1],
+        episodes: &[TaskEpisode],
+        now_ms: i64,
+    ) -> Self {
+        let (_, drifted) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
+        let recent_floor =
+            now_ms.saturating_sub(super::drift_matrix::RECENT_DAYS * super::drift_matrix::DAY_MS);
+        let windows = preset_window_starts(catalog);
+        let observations: Vec<_> = episodes
+            .iter()
+            .filter(|ep| episode_in_preset_window(ep, &windows))
+            .filter(|ep| {
+                ep.first_preset_id
+                    .as_deref()
+                    .is_none_or(|id| !drifted.contains(id))
+                    || ep.closed_at_ms.unwrap_or(ep.updated_at_ms) >= recent_floor
+            })
+            .filter_map(observation_from_episode)
+            .collect();
+        let peer_map = aggregate_peer_evidence(&observations);
+        let mut pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
+        let local_pool_ids = append_node_local_quota_pools(&mut pools, nodes, now_ms);
+        let preset_pools: BTreeMap<String, String> = json_env("SPAWN_PRESET_POOLS");
+        Self {
+            peer_map,
+            pools,
+            preset_pools,
+            local_pool_ids,
+        }
+    }
+
+    pub(crate) fn pools(&self) -> &[SharedQuotaPool] {
+        &self.pools
+    }
+
+    pub(crate) fn candidates_for(
+        &self,
+        catalog: &[GradedPreset],
+        nodes: &[NodeV1],
+        prices: &Prices,
+        difficulty: TaskDifficulty,
+        now_ms: i64,
+    ) -> Vec<ResourceCandidate> {
+        assemble_candidates(
+            catalog,
+            nodes,
+            &self.peer_map,
+            (&self.preset_pools, &self.local_pool_ids),
+            prices,
+            difficulty,
+            (now_ms, true),
+        )
+    }
+}
+
 pub(crate) fn build_live_candidates(
     catalog: &[GradedPreset],
     nodes: &[NodeV1],
@@ -645,35 +714,11 @@ pub(crate) fn build_live_candidates(
     difficulty: TaskDifficulty,
     now_ms: i64,
 ) -> (Vec<ResourceCandidate>, Vec<SharedQuotaPool>) {
-    let (_, drifted) = super::drift_matrix::detect_preset_drift(catalog, episodes, now_ms);
-    let recent_floor =
-        now_ms.saturating_sub(super::drift_matrix::RECENT_DAYS * super::drift_matrix::DAY_MS);
-    let windows = preset_window_starts(catalog);
-    let observations: Vec<_> = episodes
-        .iter()
-        .filter(|ep| episode_in_preset_window(ep, &windows))
-        .filter(|ep| {
-            ep.first_preset_id
-                .as_deref()
-                .is_none_or(|id| !drifted.contains(id))
-                || ep.closed_at_ms.unwrap_or(ep.updated_at_ms) >= recent_floor
-        })
-        .filter_map(observation_from_episode)
-        .collect();
-    let peer_map = aggregate_peer_evidence(&observations);
-    let mut pools: Vec<SharedQuotaPool> = json_env("SPAWN_QUOTA_POOLS");
-    let local_pool_ids = append_node_local_quota_pools(&mut pools, nodes, now_ms);
-    let preset_pools: BTreeMap<String, String> = json_env("SPAWN_PRESET_POOLS");
-    let candidates = assemble_candidates(
-        catalog,
-        nodes,
-        &peer_map,
-        (&preset_pools, &local_pool_ids),
-        prices,
-        difficulty,
-        (now_ms, true),
-    );
-    (candidates, pools)
+    let ctx = LiveCandidateContext::new(catalog, nodes, episodes, now_ms);
+    (
+        ctx.candidates_for(catalog, nodes, prices, difficulty, now_ms),
+        ctx.pools().to_vec(),
+    )
 }
 
 fn local_quota_family(engine: &str, model: &str) -> Option<&'static str> {
