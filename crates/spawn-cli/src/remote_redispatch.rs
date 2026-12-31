@@ -1,13 +1,19 @@
 //! Automatic dispatch of remote work no local session delivers: unattended
-//! remote `revise` tasks and first deliveries of `objectives.placement=remote`
-//! tasks, gated by `SPAWN_REMOTE_AGENT_AUTO_REDISPATCH`, `SPAWN_REMOTE_AGENT_MAX_REVISIONS`,
-//! and per-key exponential backoff (30s/60s/120s).
+//! remote `revise` tasks (including bounded retries of terminal non-running
+//! agent jobs after the `30s/60s/120s` grace/backoff ladder, capped at
+//! `MAX_TERMINAL_JOB_RETRIES` per `(task, revision)`) and first deliveries of
+//! `objectives.placement=remote` tasks, gated by `SPAWN_REMOTE_AGENT_AUTO_REDISPATCH`,
+//! `SPAWN_REMOTE_AGENT_MAX_REVISIONS`, and per-key exponential backoff (30s/60s/120s).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use spawn_postgres::{PostgresStore, RemoteAgentRevision, RemotePlacementTask};
+#[cfg(test)]
+use spawn_postgres::{
+    MAX_TERMINAL_JOB_RETRIES, RemoteJobState, RevisionPriorJob, terminal_job_backoff_ms,
+};
+use spawn_postgres::{PostgresStore, RemoteAgentRevision, RemotePlacementTask, TerminalRetryGate};
 
 use crate::agent_jobs::{self, MAX_REVISIONS_ENV, Remote, max_auto_remote_revisions};
 #[cfg(test)]
@@ -259,6 +265,20 @@ where
             }
             continue;
         }
+        match row.prior_job.retry_gate(max_revisions) {
+            TerminalRetryGate::Eligible => {}
+            TerminalRetryGate::Cooling { .. } => continue,
+            TerminalRetryGate::Exhausted { attempts, cap } => {
+                if state.mark_exhausted(key) {
+                    lines.push(format!(
+                        "remote-redispatch: task {} revision {} exhausted {attempts} prior \
+                         terminal-job retries (cap {cap}); leaving it for a person",
+                        row.task_id, row.revisions
+                    ));
+                }
+                continue;
+            }
+        }
         state.attempt(
             key,
             now,
@@ -317,6 +337,14 @@ mod tests {
     use super::*;
 
     fn row(task_id: i64, revisions: i32) -> RemoteAgentRevision {
+        row_with_prior(task_id, revisions, RevisionPriorJob::Completed)
+    }
+
+    fn row_with_prior(
+        task_id: i64,
+        revisions: i32,
+        prior_job: RevisionPriorJob,
+    ) -> RemoteAgentRevision {
         RemoteAgentRevision {
             task_id,
             mission_id: 3,
@@ -325,6 +353,7 @@ mod tests {
             engine: Some("claude".into()),
             model: Some("claude-sonnet".into()),
             timeout_s: Some(14_400),
+            prior_job,
         }
     }
 
@@ -611,5 +640,125 @@ mod tests {
         });
         assert_eq!((c31, c32, pl2.len()), (1, 2, 1));
         assert!(pl2[0].contains("task 32") && pl2[0].contains("after 60s"));
+    }
+
+    #[test]
+    fn terminal_prior_job_backoff_cap_and_kill_switch_contract() {
+        let now_ms = 1_700_000_500_000_i64;
+        const { assert!(MAX_TERMINAL_JOB_RETRIES < MAX_AUTO_REMOTE_REVISIONS) };
+        assert_eq!(terminal_job_backoff_ms(0), 30_000);
+        assert_eq!(terminal_job_backoff_ms(1), 30_000);
+        assert_eq!(terminal_job_backoff_ms(2), 60_000);
+        assert_eq!(terminal_job_backoff_ms(3), 120_000);
+
+        let term = |state: RemoteJobState, age_ms: i64, attempts: i32| RevisionPriorJob::Terminal {
+            state,
+            finished_at_ms: now_ms - age_ms,
+            attempts,
+            observed_at_ms: now_ms,
+        };
+
+        // Non-terminal branches stay immediately eligible regardless of max_revisions.
+        assert_eq!(
+            RevisionPriorJob::None.retry_gate(0),
+            TerminalRetryGate::Eligible
+        );
+        assert_eq!(
+            RevisionPriorJob::Completed.retry_gate(0),
+            TerminalRetryGate::Eligible
+        );
+
+        // Cancelled / dead_letter / fallback_local wait 30s / 60s / 120s from finished_at_ms.
+        for (state, attempts, wait_ms) in [
+            (RemoteJobState::Cancelled, 1, 30_000),
+            (RemoteJobState::DeadLetter, 2, 60_000),
+            (RemoteJobState::FallbackLocal, 3, 120_000),
+        ] {
+            assert_eq!(
+                term(state, wait_ms - 1, attempts).retry_gate(MAX_AUTO_REMOTE_REVISIONS),
+                TerminalRetryGate::Cooling { remaining_ms: 1 }
+            );
+            assert_eq!(
+                term(state, wait_ms, attempts).retry_gate(MAX_AUTO_REMOTE_REVISIONS),
+                TerminalRetryGate::Eligible
+            );
+        }
+
+        // Backward clock never bypasses grace window.
+        assert_eq!(
+            term(RemoteJobState::Cancelled, -5_000, 1).retry_gate(MAX_AUTO_REMOTE_REVISIONS),
+            TerminalRetryGate::Cooling {
+                remaining_ms: 30_000
+            }
+        );
+
+        // Durable cap stops after MAX_TERMINAL_JOB_RETRIES (even if max_revisions is raised)
+        // and clamps down when max_revisions is lower.
+        assert_eq!(
+            term(
+                RemoteJobState::Cancelled,
+                600_000,
+                MAX_TERMINAL_JOB_RETRIES + 1
+            )
+            .retry_gate(10),
+            TerminalRetryGate::Exhausted {
+                attempts: MAX_TERMINAL_JOB_RETRIES + 1,
+                cap: MAX_TERMINAL_JOB_RETRIES,
+            }
+        );
+        assert_eq!(
+            term(RemoteJobState::Cancelled, 600_000, 3).retry_gate(2),
+            TerminalRetryGate::Exhausted {
+                attempts: 3,
+                cap: 2,
+            }
+        );
+        assert_eq!(
+            term(RemoteJobState::Cancelled, 600_000, 0).retry_gate(0),
+            TerminalRetryGate::Exhausted {
+                attempts: 0,
+                cap: 0,
+            }
+        );
+
+        // Kill switch disables terminal-job retries just like completed and no-job rows.
+        let t0 = Instant::now();
+        let mut state = RedispatchState::default();
+        let rows = [
+            row_with_prior(41, 1, term(RemoteJobState::Cancelled, 29_999, 1)),
+            row_with_prior(42, 1, term(RemoteJobState::Cancelled, 30_000, 1)),
+            row_with_prior(43, 1, term(RemoteJobState::DeadLetter, 60_000, 2)),
+            row_with_prior(44, 1, term(RemoteJobState::FallbackLocal, 120_000, 3)),
+            row_with_prior(45, 1, term(RemoteJobState::Cancelled, 600_000, 4)),
+            row_with_prior(46, 1, RevisionPriorJob::None),
+            row_with_prior(47, 1, RevisionPriorJob::Completed),
+        ];
+        let mut dispatched = Vec::new();
+        assert!(
+            redispatch_revisions(&rows, false, 6, t0, &mut state, |r| {
+                dispatched.push(r.task_id);
+                Ok(())
+            })
+            .is_empty()
+        );
+        assert!(dispatched.is_empty());
+
+        let l1 = redispatch_revisions(&rows, true, 6, t0, &mut state, |r| {
+            dispatched.push(r.task_id);
+            Ok(())
+        });
+        assert_eq!(dispatched, vec![42, 43, 44, 46, 47]);
+        assert_eq!(l1.len(), 1);
+        assert!(l1[0].contains("task 45") && l1[0].contains("exhausted 4 prior"));
+
+        // Second pass does not re-log exhausted task 45. Even though prior dispatches succeeded
+        // (clearing `state.retries`), a task returning with durable attempts=4 remains blocked.
+        dispatched.clear();
+        let l2 = redispatch_revisions(&rows, true, 6, t0, &mut state, |r| {
+            dispatched.push(r.task_id);
+            Ok(())
+        });
+        assert!(l2.is_empty());
+        assert_eq!(dispatched, vec![42, 43, 44, 46, 47]);
     }
 }

@@ -331,6 +331,133 @@ pub struct RemoteAgentCompleted {
     pub node: String,
 }
 
+/// Maximum automatic re-dispatches per `(task, revision)` after a prior agent job ends
+/// terminal non-running (`cancelled`, `dead_letter`, or `fallback_local`).
+///
+/// With the `30s / 60s / 120s` backoff ladder ([`terminal_job_backoff_ms`]), attempts 1..=3
+/// schedule retries 1..=3 (up to 4 total deliveries for one revision); attempt 4 stops so a
+/// permanently un-leasable queue stays plainly stalled instead of spinning.
+/// Bounded below `MAX_AUTO_REMOTE_REVISIONS` (6) and further clamped by the runtime cap.
+pub const MAX_TERMINAL_JOB_RETRIES: i32 = 3;
+
+/// Grace/backoff in ms after a prior terminal non-running agent job finishes before it is
+/// eligible for automatic re-dispatch (`30s / 60s / 120s`, matching `remote_redispatch`'s
+/// retry ladder).
+#[must_use]
+pub const fn terminal_job_backoff_ms(attempts: i32) -> i64 {
+    match attempts {
+        i32::MIN..=1 => 30_000,
+        2 => 60_000,
+        _ => 120_000,
+    }
+}
+
+/// Prior agent job state attached to a [`RemoteAgentRevision`] row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevisionPriorJob {
+    /// No prior agent job exists (first delivery of a `placement = 'remote'` revise task).
+    None,
+    /// Prior agent job completed (standard revision re-dispatch).
+    Completed,
+    /// Prior agent job ended non-running (`cancelled`, `dead_letter`, or `fallback_local`),
+    /// eligible for bounded retry after its grace/backoff elapses.
+    Terminal {
+        /// The terminal non-running state (`Cancelled`, `DeadLetter`, or `FallbackLocal`).
+        state: RemoteJobState,
+        /// Terminal timestamp (`finished_at_ms`, falling back to `enqueued_at_ms`) in epoch ms.
+        finished_at_ms: i64,
+        /// Prior non-running attempts already recorded for this `(task, revision)`.
+        attempts: i32,
+        /// Database observation timestamp (`statement_timestamp()`) in epoch ms.
+        observed_at_ms: i64,
+    },
+}
+
+/// Result of checking whether a [`RevisionPriorJob`] may be automatically re-dispatched now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalRetryGate {
+    /// Eligible to dispatch now (non-terminal branch, or grace/backoff elapsed under cap).
+    Eligible,
+    /// Still within the grace/backoff window after the prior terminal job ended.
+    Cooling {
+        /// Remaining milliseconds before retry becomes eligible (`>= 1`).
+        remaining_ms: i64,
+    },
+    /// Durable per-`(task, revision)` retry cap reached; leave stalled for a person.
+    Exhausted {
+        /// Prior non-running attempts observed for this `(task, revision)`.
+        attempts: i32,
+        /// Effective retry cap that was exceeded (or `0` when disabled).
+        cap: i32,
+    },
+}
+
+impl RevisionPriorJob {
+    /// Evaluate durable retry eligibility against `max_revisions` (clamped by
+    /// [`MAX_TERMINAL_JOB_RETRIES`]).
+    #[must_use]
+    pub fn retry_gate(self, max_revisions: i32) -> TerminalRetryGate {
+        let Self::Terminal {
+            finished_at_ms,
+            attempts,
+            observed_at_ms,
+            ..
+        } = self
+        else {
+            return TerminalRetryGate::Eligible;
+        };
+        let cap = MAX_TERMINAL_JOB_RETRIES.min(max_revisions.max(0));
+        if cap == 0 || attempts > cap {
+            return TerminalRetryGate::Exhausted { attempts, cap };
+        }
+        let elapsed_ms = observed_at_ms.saturating_sub(finished_at_ms).max(0);
+        let wait_ms = terminal_job_backoff_ms(attempts);
+        if elapsed_ms < wait_ms {
+            TerminalRetryGate::Cooling {
+                remaining_ms: wait_ms.saturating_sub(elapsed_ms),
+            }
+        } else {
+            TerminalRetryGate::Eligible
+        }
+    }
+}
+
+fn decode_prior_job(
+    state: Option<&str>,
+    finished_at_ms: Option<i64>,
+    attempts: Option<i32>,
+    observed_at_ms: Option<i64>,
+) -> RevisionPriorJob {
+    match (state, finished_at_ms, attempts, observed_at_ms) {
+        (Some("completed"), _, _, _) => RevisionPriorJob::Completed,
+        (Some("cancelled"), Some(finished_at_ms), Some(attempts), Some(observed_at_ms)) => {
+            RevisionPriorJob::Terminal {
+                state: RemoteJobState::Cancelled,
+                finished_at_ms,
+                attempts,
+                observed_at_ms,
+            }
+        }
+        (Some("dead_letter"), Some(finished_at_ms), Some(attempts), Some(observed_at_ms)) => {
+            RevisionPriorJob::Terminal {
+                state: RemoteJobState::DeadLetter,
+                finished_at_ms,
+                attempts,
+                observed_at_ms,
+            }
+        }
+        (Some("fallback_local"), Some(finished_at_ms), Some(attempts), Some(observed_at_ms)) => {
+            RevisionPriorJob::Terminal {
+                state: RemoteJobState::FallbackLocal,
+                finished_at_ms,
+                attempts,
+                observed_at_ms,
+            }
+        }
+        _ => RevisionPriorJob::None,
+    }
+}
+
 /// Remote `revise` task eligible for automatic re-dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteAgentRevision {
@@ -348,6 +475,8 @@ pub struct RemoteAgentRevision {
     pub model: Option<String>,
     /// Prior job timeout in seconds, if recorded.
     pub timeout_s: Option<u64>,
+    /// Prior agent job state and durable retry metadata.
+    pub prior_job: RevisionPriorJob,
 }
 
 /// Stale open remote-agent alert ready to clear.
@@ -2276,25 +2405,87 @@ impl PostgresStore {
     }
 
     /// Unattended remote `revise` tasks eligible for automatic re-dispatch.
+    ///
+    /// Covers: (1) completed unattended agent jobs, (2) remote-placement revise tasks with no
+    /// prior job, and (3) unattended terminal non-running agent jobs (`cancelled`, `dead_letter`,
+    /// `fallback_local`) excluding `task_terminal`/`mission_terminal` cancellations, gated by
+    /// [`terminal_job_backoff_ms`] (30s/60s/120s from `finished_at_ms`) and capped at
+    /// [`MAX_TERMINAL_JOB_RETRIES`] per `(task, revision)`. Active jobs (`queued`, `leased`,
+    /// `result_pending`) are never selected.
     pub fn remote_agent_revisions_waiting(&self) -> Result<Vec<RemoteAgentRevision>, StoreError> {
+        let backoff_1 = terminal_job_backoff_ms(1);
+        let backoff_2 = terminal_job_backoff_ms(2);
+        let backoff_3 = terminal_job_backoff_ms(3);
         self.query_map(
             "select k.id, k.mission_id, k.revisions, k.updated_at_ms, \
                     coalesce(j.spec->'inputs'->>'engine', k.engine, gp.engine_label), \
                     coalesce(j.spec->'inputs'->>'model', nullif(btrim(k.model_label), ''), nullif(btrim(gp.model_label), '')), \
-                    (j.spec->>'timeout_s')::bigint \
+                    (j.spec->>'timeout_s')::bigint, \
+                    j.state, tr.finished_at_ms, tr.attempts, tr.now_ms \
                from mission_tasks k join mission_missions m on m.id = k.mission_id \
                left join spawn_remote_jobs j on j.job_id = spawn_task_remote_job(k.id) \
                left join grading_presets gp on gp.preset_id = k.preset_id \
+               left join lateral ( \
+                   select e.session_seq, e.recorded_at_ms \
+                     from spawn_events e \
+                    where j.kind = 'agent' \
+                      and j.state in ('cancelled', 'dead_letter', 'fallback_local') \
+                      and e.session_id = 'session_control' \
+                      and e.event_name = 'control.recorded' \
+                      and e.kind -> 'detail' -> 'record' ->> 'id' = k.id::text \
+                      and ((e.kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' \
+                            and e.kind -> 'detail' -> 'record' ->> 'verdict' in ('rejected', 'conflict', 'incompatible')) \
+                        or (e.kind -> 'detail' -> 'record' ->> 'type' = 'task.reviewed' \
+                            and e.kind -> 'detail' -> 'record' ->> 'accepted' = 'false')) \
+                      and (e.kind -> 'detail' -> 'record' ->> 'revision' is null \
+                        or e.kind -> 'detail' -> 'record' ->> 'revision' = (k.revisions - 1)::text) \
+                    order by e.session_seq desc limit 1 \
+               ) rev on true \
+               left join lateral ( \
+                   select greatest( \
+                       (select count(*)::integer \
+                          from mission_task_stage_facts f \
+                         where f.task_id = k.id \
+                           and f.event_type = 'task.delivered' \
+                           and f.session_seq > coalesce(rev.session_seq, 0)), \
+                       (select count(*)::integer \
+                          from spawn_remote_jobs j2 \
+                         where j2.task_id = k.id \
+                           and j2.kind = 'agent' \
+                           and j2.state in ('cancelled', 'dead_letter', 'fallback_local') \
+                           and j2.attended_on is null \
+                           and coalesce(j2.result ->> 'cancelled_reason', '') not in ('task_terminal', 'mission_terminal') \
+                           and not exists ( \
+                               select 1 from spawn_remote_jobs r \
+                                where r.task_id = k.id and r.kind = 'agent' \
+                                  and (r.spec ->> 'recovered_from_job_id') = j2.job_id) \
+                           and (rev.recorded_at_ms is null or j2.enqueued_at_ms > rev.recorded_at_ms)) \
+                   ) as attempts, \
+                   coalesce(j.finished_at_ms, j.enqueued_at_ms) as finished_at_ms, \
+                   (extract(epoch from statement_timestamp()) * 1000)::bigint as now_ms \
+                   where j.kind = 'agent' \
+                     and j.state in ('cancelled', 'dead_letter', 'fallback_local') \
+               ) tr on true \
               where k.state = 'revise' and m.state in ('open', 'active') and m.pause_event is null and m.halted is null \
                 and ((j.kind = 'agent' and j.state = 'completed' and j.attended_on is null) \
-                  or (j.job_id is null and coalesce(k.placement, m.objectives ->> 'placement', 'local') = 'remote')) \
+                  or (j.job_id is null and coalesce(k.placement, m.objectives ->> 'placement', 'local') = 'remote') \
+                  or (j.kind = 'agent' \
+                      and j.state in ('cancelled', 'dead_letter', 'fallback_local') \
+                      and j.attended_on is null \
+                      and coalesce(j.result ->> 'cancelled_reason', '') not in ('task_terminal', 'mission_terminal') \
+                      and tr.attempts <= $1::integer \
+                      and tr.now_ms - tr.finished_at_ms >= case \
+                            when tr.attempts <= 1 then $2::bigint \
+                            when tr.attempts = 2 then $3::bigint \
+                            else $4::bigint \
+                          end)) \
                 and not exists (select 1 from spawn_remote_return_locks l where l.task_id = k.id) \
                 and not exists (select 1 from mission_tasks sib where sib.session_id = k.session_id and sib.id <> k.id and sib.state = 'delivered') \
                 and not (coalesce(k.review_note, '') like '%ends as blocked (%' \
                   and coalesce(k.report_contract, '') <> '' \
                   and k.report_contract = (select c.digest from coord_contracts c where c.task = k.id order by c.revision desc limit 1)) \
               order by k.updated_at_ms asc, k.id asc",
-            &[],
+            &[&MAX_TERMINAL_JOB_RETRIES, &backoff_1, &backoff_2, &backoff_3],
             |row| RemoteAgentRevision {
                 task_id: row.get(0),
                 mission_id: row.get(1),
@@ -2303,6 +2494,7 @@ impl PostgresStore {
                 engine: row.get(4),
                 model: row.get(5),
                 timeout_s: row.get::<_, Option<i64>>(6).and_then(|v| u64::try_from(v).ok()),
+                prior_job: decode_prior_job(row.get(7), row.get(8), row.get(9), row.get(10)),
             },
         )
     }

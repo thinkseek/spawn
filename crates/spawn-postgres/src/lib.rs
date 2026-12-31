@@ -258,15 +258,16 @@ pub use raw_sessions::{
 pub use remote_jobs::{
     Committed, DEFAULT_NODE_GRACE_MS, DEFAULT_NODE_LEASE_TTL_MS, DEFAULT_NODE_LOST_MS,
     DeliveryFence, FaultNext, FaultOutcome, FaultStrike, GateDegradationRow, GateTmpfsSample,
-    HeldReturn, MAX_NODE_FAILOVER_MS, MIN_NODE_GRACE_MS, MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS,
-    NodeAction, NodeBeatCheck, NodeDisk, NodeDiskRole, NodeEnroll, NodeFailoverPolicy,
-    NodeGateToolchain, NodeGateToolchainAsset, NodeGateToolchainBackoff, NodeGateToolchainBeat,
-    NodeGateToolchainReason, NodeGateToolchainState, NodeLocalQuota, NodeOutage, NodeRelease,
-    NodeReturn, NodeStatus, NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication,
-    RemoteAgentCompleted, RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob,
-    RemoteJobKind, RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState,
-    RemotePlacementTask, RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState,
-    ReturnWriter, SweepOutcome,
+    HeldReturn, MAX_NODE_FAILOVER_MS, MAX_TERMINAL_JOB_RETRIES, MIN_NODE_GRACE_MS,
+    MIN_NODE_LEASE_TTL_MS, MIN_NODE_LOST_MS, NodeAction, NodeBeatCheck, NodeDisk, NodeDiskRole,
+    NodeEnroll, NodeFailoverPolicy, NodeGateToolchain, NodeGateToolchainAsset,
+    NodeGateToolchainBackoff, NodeGateToolchainBeat, NodeGateToolchainReason,
+    NodeGateToolchainState, NodeLocalQuota, NodeOutage, NodeRelease, NodeReturn, NodeStatus,
+    NodeUpgrade, NodeUpgradeReason, NodeUpgradeState, NodeV1, Publication, RemoteAgentCompleted,
+    RemoteAgentRevision, RemoteCheckpointRow, RemoteDeliveryFence, RemoteJob, RemoteJobKind,
+    RemoteJobProgress, RemoteJobResult, RemoteJobSpec, RemoteJobState, RemotePlacementTask,
+    RemoteReportRefusedOutcome, Reservation, ResultPreflight, ReturnState, ReturnWriter,
+    RevisionPriorJob, SweepOutcome, TerminalRetryGate, terminal_job_backoff_ms,
 };
 pub use replay_cache::{MemoryReplayCache, ReplayCache, ReplayPath};
 pub use row::RETIRED_EVENTS;

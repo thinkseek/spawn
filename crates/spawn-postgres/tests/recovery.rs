@@ -12,7 +12,10 @@ use spawn_core::task_recovery::{
     RecoveryAttemptRecord, RemoteFaultKind, TaskRecoveryEvent,
 };
 use spawn_core::time::Timestamp;
-use spawn_postgres::{RemoteJobKind, RemoteJobSpec};
+use spawn_postgres::{
+    MAX_TERMINAL_JOB_RETRIES, RemoteJobKind, RemoteJobSpec, RemoteJobState, RevisionPriorJob,
+    terminal_job_backoff_ms,
+};
 mod common;
 use common::{admin, as_login, login_store, store};
 
@@ -415,4 +418,315 @@ fn task_trace_aggregates_jobs_sessions_cost_recovery_and_gate_edges() {
     assert!(stages.iter().any(|s| s["stage"] == "gated"));
     assert!(stages.iter().any(|s| s["stage"] == "reviewed"));
     assert!(owner.task_trace(task + 999_999).unwrap().is_none());
+}
+
+fn agent_job_spec(job_id: &str) -> Value {
+    let base = "c".repeat(40);
+    json!({"timeout_s": 14_400, "inputs": {"engine": "claude", "terminal": job_id, "workspace": {"repo": "r", "base": base}, "prompt_mode": "oneshot", "initial_prompt": "fix"}})
+}
+
+struct TerminalRetryFixture<'a> {
+    store: &'a spawn_postgres::PostgresStore,
+    client: &'a mut postgres::Client,
+    mission: i64,
+    now_ms: i64,
+}
+
+impl TerminalRetryFixture<'_> {
+    fn make_revise_task(&mut self, worker: &str) -> i64 {
+        let task = self
+            .store
+            .task_assign(self.mission, "ephemeral", worker, "fix bug", "default")
+            .unwrap();
+        self.client
+            .execute(
+                "update mission_tasks set state = 'revise', revisions = 1, engine = 'claude' where id = $1",
+                &[&task],
+            )
+            .unwrap();
+        task
+    }
+
+    fn deliver_job(&mut self, task: i64, job_id: &str, enqueued_ms: i64) {
+        let spec = agent_job_spec(job_id);
+        self.client
+            .execute(
+                "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, cost, enqueued_at_ms, queue_deadline_ms) \
+                 values ($1, 'agent', 'queued', $2, $3, $4, '{}'::jsonb, $5, $6)",
+                &[
+                    &job_id,
+                    &self.mission,
+                    &task,
+                    &spec,
+                    &enqueued_ms,
+                    &(enqueued_ms + 30_000),
+                ],
+            )
+            .unwrap();
+        self.client
+            .execute(
+                "select spawn_control_record(jsonb_build_object('type', 'task.delivered', 'id', $1::bigint, 'remote_job', $2::text))",
+                &[&task, &job_id],
+            )
+            .unwrap();
+        self.client
+            .execute(
+                "update mission_tasks set state = 'revise', updated_at_ms = $2 where id = $1",
+                &[&task, &enqueued_ms],
+            )
+            .unwrap();
+    }
+
+    fn finish_job(&mut self, job_id: &str, state: &str, fin_ms: i64, result: &Value) {
+        self.client
+            .execute(
+                "update spawn_remote_jobs set state = $2, finished_at_ms = $3, result = $4 where job_id = $1",
+                &[&job_id, &state, &fin_ms, result],
+            )
+            .unwrap();
+    }
+
+    fn seed_completed_and_cancelled_cases(&mut self) -> (i64, i64) {
+        let now_ms = self.now_ms;
+        let expired = json!({"cancelled_reason": "queue_deadline_expired"});
+
+        // 1. Completed job stays immediately eligible (RevisionPriorJob::Completed).
+        let t_done = self.make_revise_task("w_done");
+        self.deliver_job(t_done, "agent-done-01", now_ms - 5_000);
+        self.finish_job("agent-done-01", "completed", now_ms - 1_000, &json!({}));
+
+        // 2. Cancelled (queue_deadline_expired): cooling at 5s, eligible after 30s.
+        let t_cancel_cool = self.make_revise_task("w_ccool");
+        self.deliver_job(t_cancel_cool, "agent-ccool-01", now_ms - 95_000);
+        self.finish_job("agent-ccool-01", "cancelled", now_ms - 5_000, &expired);
+        let t_cancel_ok = self.make_revise_task("w_cok");
+        self.deliver_job(t_cancel_ok, "agent-cok-01", now_ms - 130_000);
+        self.finish_job(
+            "agent-cok-01",
+            "cancelled",
+            now_ms - (terminal_job_backoff_ms(1) + 2_000),
+            &expired,
+        );
+
+        // 3. Cancelled for task_terminal / mission_terminal must never be retried.
+        for (worker, job_id, reason) in [
+            ("w_tterm", "agent-tterm-01", "task_terminal"),
+            ("w_mterm", "agent-mterm-01", "mission_terminal"),
+        ] {
+            let task = self.make_revise_task(worker);
+            self.deliver_job(task, job_id, now_ms - 600_000);
+            self.finish_job(
+                job_id,
+                "cancelled",
+                now_ms - 500_000,
+                &json!({"cancelled_reason": reason}),
+            );
+        }
+
+        (t_done, t_cancel_ok)
+    }
+
+    fn seed_dead_letter_and_fallback_cases(&mut self) -> (i64, i64) {
+        let now_ms = self.now_ms;
+        let expired = json!({"cancelled_reason": "queue_deadline_expired"});
+
+        // 4. Dead-letter (2 prior attempts): cooling at 35s, eligible after 60s.
+        let t_dead_cool = self.make_revise_task("w_dcool");
+        self.deliver_job(t_dead_cool, "agent-dcool-01", now_ms - 200_000);
+        self.finish_job("agent-dcool-01", "cancelled", now_ms - 110_000, &expired);
+        self.deliver_job(t_dead_cool, "agent-dcool-02", now_ms - 100_000);
+        self.finish_job("agent-dcool-02", "dead_letter", now_ms - 35_000, &json!({}));
+        let t_dead_ok = self.make_revise_task("w_dok");
+        self.deliver_job(t_dead_ok, "agent-dok-01", now_ms - 220_000);
+        self.finish_job("agent-dok-01", "cancelled", now_ms - 130_000, &expired);
+        self.deliver_job(t_dead_ok, "agent-dok-02", now_ms - 120_000);
+        self.finish_job(
+            "agent-dok-02",
+            "dead_letter",
+            now_ms - (terminal_job_backoff_ms(2) + 2_000),
+            &json!({}),
+        );
+
+        // 5. FallbackLocal (3 prior attempts): eligible after 120s. Recovery-hop dedup ensures a
+        //    cancelled job superseded via `recovered_from_job_id` is not double-counted.
+        let t_fb_ok = self.make_revise_task("w_fbok");
+        self.deliver_job(t_fb_ok, "agent-fbok-01", now_ms - 500_000);
+        self.finish_job("agent-fbok-01", "cancelled", now_ms - 450_000, &json!({}));
+        let mut rec_spec = agent_job_spec("agent-fbok-01r");
+        rec_spec["recovered_from_job_id"] = json!("agent-fbok-01");
+        self.client
+            .execute(
+                "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, cost, enqueued_at_ms, finished_at_ms, result) \
+                 values ('agent-fbok-01r', 'agent', 'cancelled', $1, $2, $3, '{}'::jsonb, $4, $5, '{\"cancelled_reason\":\"queue_deadline_expired\"}'::jsonb)",
+                &[&self.mission, &t_fb_ok, &rec_spec, &(now_ms - 440_000), &(now_ms - 400_000)],
+            )
+            .unwrap();
+        self.deliver_job(t_fb_ok, "agent-fbok-02", now_ms - 350_000);
+        self.finish_job("agent-fbok-02", "cancelled", now_ms - 300_000, &expired);
+        self.deliver_job(t_fb_ok, "agent-fbok-03", now_ms - 250_000);
+        self.finish_job(
+            "agent-fbok-03",
+            "fallback_local",
+            now_ms - (terminal_job_backoff_ms(3) + 2_000),
+            &json!({}),
+        );
+
+        (t_dead_ok, t_fb_ok)
+    }
+
+    fn seed_cap_and_newrev_cases(&mut self) -> i64 {
+        let now_ms = self.now_ms;
+        let expired = json!({"cancelled_reason": "queue_deadline_expired"});
+
+        // 6. Cap exhausted (MAX_TERMINAL_JOB_RETRIES + 1 attempts): excluded even far past 120s.
+        let t_cap = self.make_revise_task("w_cap");
+        for i in 1..=(MAX_TERMINAL_JOB_RETRIES + 1) {
+            let jid = format!("agent-cap-0{i}");
+            let enq = now_ms - 900_000 + i64::from(i) * 20_000;
+            self.deliver_job(t_cap, &jid, enq);
+            self.finish_job(&jid, "cancelled", enq + 10_000, &expired);
+        }
+
+        // 7. Revision boundary resets retry count: 4 old dead jobs before task.gated(rejected).
+        let t_newrev = self
+            .store
+            .task_assign(self.mission, "ephemeral", "w_newrev", "fix bug", "default")
+            .unwrap();
+        for i in 1..=4 {
+            let jid = format!("agent-oldrev-0{i}");
+            let enq = now_ms - 900_000 + i64::from(i) * 20_000;
+            self.deliver_job(t_newrev, &jid, enq);
+            self.finish_job(&jid, "dead_letter", enq + 10_000, &json!({}));
+        }
+        self.client
+            .execute(
+                "update mission_tasks set state = 'reported', revisions = 0 where id = $1",
+                &[&t_newrev],
+            )
+            .unwrap();
+        self.client
+            .execute(
+                "select spawn_control_record(jsonb_build_object('type', 'task.gated', 'id', $1::bigint, 'verdict', 'rejected', 'revision', 0, 'note', 'fix'))",
+                &[&t_newrev],
+            )
+            .unwrap();
+        self.deliver_job(t_newrev, "agent-newrev-01", now_ms - 100_000);
+        self.finish_job(
+            "agent-newrev-01",
+            "cancelled",
+            now_ms - (terminal_job_backoff_ms(1) + 2_000),
+            &expired,
+        );
+
+        t_newrev
+    }
+
+    fn seed_excluded_and_nojob_cases(&mut self) -> i64 {
+        let now_ms = self.now_ms;
+
+        // 8. Active jobs (queued / leased / result_pending) and attended terminal jobs are excluded.
+        let t_queued = self.make_revise_task("w_q");
+        self.deliver_job(t_queued, "agent-queued-01", now_ms - 500_000);
+        let t_leased = self.make_revise_task("w_l");
+        self.deliver_job(t_leased, "agent-leased-01", now_ms - 500_000);
+        self.client
+            .execute(
+                "update spawn_remote_jobs set state = 'leased', node_id = 'node-1', lease_expires_ms = $1 where job_id = 'agent-leased-01'",
+                &[&(now_ms + 60_000)],
+            )
+            .unwrap();
+        let t_pend = self.make_revise_task("w_p");
+        self.deliver_job(t_pend, "agent-pend-01", now_ms - 500_000);
+        self.client
+            .execute(
+                "update spawn_remote_jobs set state = 'result_pending', node_id = 'node-1', lease_expires_ms = $1, grace_until_ms = $2 where job_id = 'agent-pend-01'",
+                &[&(now_ms + 60_000), &(now_ms + 120_000)],
+            )
+            .unwrap();
+        let t_att = self.make_revise_task("w_att");
+        self.deliver_job(t_att, "agent-att-01", now_ms - 500_000);
+        self.client
+            .execute(
+                "update spawn_remote_jobs set state = 'cancelled', attended_on = 'n1', finished_at_ms = $1, result = '{\"cancelled_reason\":\"queue_deadline_expired\"}'::jsonb where job_id = 'agent-att-01'",
+                &[&(now_ms - 400_000)],
+            )
+            .unwrap();
+
+        // 9. No-job remote-placement branch stays immediately eligible (RevisionPriorJob::None).
+        let t_nojob = self.make_revise_task("w_nojob");
+        self.client
+            .execute(
+                "update mission_tasks set placement = 'remote' where id = $1",
+                &[&t_nojob],
+            )
+            .unwrap();
+
+        t_nojob
+    }
+}
+
+#[test]
+fn revise_terminal_prior_jobs_respect_grace_backoff_cap_and_guards() {
+    let (store, schema) = store("recovery_revise_terminal_retry");
+    let mut client = admin(&schema);
+    let now_ms: i64 = client
+        .query_one("select spawn_now_ms()", &[])
+        .unwrap()
+        .get(0);
+    let mission = store
+        .mission_add(
+            "terminal retry test",
+            &json!(["https://example.invalid/repo.git"]),
+            "human",
+        )
+        .unwrap();
+
+    let mut fx = TerminalRetryFixture {
+        store: &store,
+        client: &mut client,
+        mission,
+        now_ms,
+    };
+    let (t_done, t_cancel_ok) = fx.seed_completed_and_cancelled_cases();
+    let (t_dead_ok, t_fb_ok) = fx.seed_dead_letter_and_fallback_cases();
+    let t_newrev = fx.seed_cap_and_newrev_cases();
+    let t_nojob = fx.seed_excluded_and_nojob_cases();
+
+    let got: BTreeMap<i64, (Option<RemoteJobState>, Option<i32>)> = store
+        .remote_agent_revisions_waiting()
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            let tag = match r.prior_job {
+                RevisionPriorJob::None => (None, None),
+                RevisionPriorJob::Completed => (Some(RemoteJobState::Completed), None),
+                RevisionPriorJob::Terminal {
+                    state, attempts, ..
+                } => (Some(state), Some(attempts)),
+            };
+            (r.task_id, tag)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        BTreeMap::from([
+            (t_done, (Some(RemoteJobState::Completed), None)),
+            (t_cancel_ok, (Some(RemoteJobState::Cancelled), Some(1))),
+            (t_dead_ok, (Some(RemoteJobState::DeadLetter), Some(2))),
+            (t_fb_ok, (Some(RemoteJobState::FallbackLocal), Some(3))),
+            (t_newrev, (Some(RemoteJobState::Cancelled), Some(1))),
+            (t_nojob, (None, None)),
+        ])
+    );
+
+    // 10. Return-lock guard still blocks a terminal-retry row.
+    client
+        .execute(
+            "insert into spawn_remote_return_locks (task_id, job_id, lease_epoch, head, reserved_at_ms, writer_id, fence_token, deadline_ms) \
+             values ($1, 'agent-cok-01', 1, $2, $3, 'w', 'f', $4)",
+            &[&t_cancel_ok, &"a".repeat(40), &now_ms, &(now_ms + 60_000)],
+        )
+        .unwrap();
+    let waiting_locked = store.remote_agent_revisions_waiting().unwrap();
+    assert!(!waiting_locked.iter().any(|r| r.task_id == t_cancel_ok));
 }
