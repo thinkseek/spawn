@@ -347,6 +347,10 @@ sp_gen=$dir/spawn-fakeharness
 mkdir -p "$sp_gen/scripts/rsi/scenarios" "$sp_gen/deploy/gate"
 mk_exec "$sp_gen/scripts/rsi/gate.sh" '#!/bin/sh
 echo "spawn-gate-harness"'
+for helper in disk.sh stage.sh pg-url.sh; do
+  mk_exec "$sp_gen/scripts/$helper" "#!/bin/sh
+echo \"helper-$helper\""
+done
 mk_exec "$sp_gen/scripts/rsi/scenarios/spawn-only.sh" '#!/bin/sh
 echo "spawn-only"'
 mk_exec "$sp_gen/deploy/gate/helper.sh" '#!/bin/sh
@@ -373,6 +377,9 @@ check "external overlay gate.sh exists, read-only, executable" bash -c '
   [ "$(find "$1/scripts/rsi/gate.sh" -perm /0222 | wc -l)" -eq 0 ]' _ "$ext_gen"
 check "external overlay gate.sh matches spawn" cmp -s "$sp_gen/scripts/rsi/gate.sh" "$ext_gen/scripts/rsi/gate.sh"
 check "external overlay excludes spawn scenarios" [ ! -e "$ext_gen/scripts/rsi/scenarios/spawn-only.sh" ]
+for helper in disk.sh stage.sh pg-url.sh; do
+  check "external overlay scripts/$helper matches spawn" cmp -s "$sp_gen/scripts/$helper" "$ext_gen/scripts/$helper"
+done
 check "external own rsi/scenarios intact" cmp -s "$ext_src/rsi/scenarios/001.sh" "$ext_gen/rsi/scenarios/001.sh"
 assert_eq "external deploy/gate overlaid" "$("$ext_gen/deploy/gate/helper.sh")" "gate-helper"
 rc=0; ext_v=$(ctl verify extgame 2>"$scratch/extgame-verify.err") || rc=$?

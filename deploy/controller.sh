@@ -348,6 +348,12 @@ overlay_default_gate_harness() {
   mkdir -p -- "$tmp/scripts/rsi" || die "cannot create $tmp/scripts/rsi"
   tar -C "$harness/scripts/rsi" --exclude=./scenarios --exclude=scenarios -cf - . |
     tar -C "$tmp/scripts/rsi" -xf - || die "failed to overlay default scripts/rsi"
+  for helper in disk.sh stage.sh pg-url.sh; do
+    if [ -f "$harness/scripts/$helper" ] && [ ! -e "$tmp/scripts/$helper" ] && [ ! -L "$tmp/scripts/$helper" ]; then
+      cp -p -- "$harness/scripts/$helper" "$tmp/scripts/$helper" || die "failed to overlay scripts/$helper"
+      chmod u+w "$tmp/scripts/$helper" || die "failed to unlock staged scripts/$helper"
+    fi
+  done
   chmod -R u+w "$tmp/scripts/rsi" || die "failed to unlock staged scripts/rsi"
   if [ -d "$harness/deploy/gate" ] && [ ! -e "$tmp/deploy/gate" ] && [ ! -L "$tmp/deploy/gate" ]; then
     [ ! -L "$tmp/deploy" ] || die "refusing gate harness overlay through symlinked deploy"
