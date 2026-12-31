@@ -736,6 +736,23 @@ case "${SPAWN_GATE_OWNER_CANDIDATE-}" in '' | 0) ;; 1) owner_candidate=1 ;; *) e
 gate_reuse=${SPAWN_GATE_REUSE-}
 case "$gate_reuse" in '' | 1) gate_reuse=1 ;; 0) ;; *) echo "gate: SPAWN_GATE_REUSE is 0 or 1, not '$gate_reuse'" >&2; exit 3 ;; esac
 
+gate_suite_fast=""
+if [ "${SPAWN_GATE_SUITE-}" = web_docs_fast ] && [ -z "$base_only" ] && [ -z "$base_keys_only" ] &&
+    [ -z "$scenario" ] && [ -z "$owner_candidate" ] &&
+    [ -z "${SPAWN_GATE_RED_UNSOLVED-}" ] && [ -z "${SPAWN_GATE_BASE_CHECK-}" ]; then
+    if [ -f "$scenarios/check-web.sh" ] || [ -f "$scenarios/check-features.sh" ] || [ -f "$scenarios/check-code-health.sh" ]; then
+        gate_suite_fast=1
+        gate_pg=""
+    fi
+fi
+gate_suite_allows() {
+    [ -z "$gate_suite_fast" ] && return 0
+    case "$(basename "$1")" in
+    check-web.sh | check-features.sh | check-code-health.sh) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
 slot_dir=$HOME/.cache/spawn/gate-slots slot_stated=""
 if [ -f "$slot_dir/host_jobs" ]; then
     slot_stated=$(tr -d ' \t\n' <"$slot_dir/host_jobs" 2>/dev/null || true)
@@ -2101,6 +2118,7 @@ if [ -z "$base_keys_only" ]; then
     for needy in ${scenario:+"$scenario"} "$scenarios"/*.sh; do
         [ -f "$needy" ] || continue
         if [ "$needy" != "$scenario" ]; then
+            gate_suite_allows "$needy" || continue
             not_a_regression "$needy" && continue
             is_quarantined "$needy" && continue
             if [ -n "$base_only" ]; then
@@ -2172,6 +2190,7 @@ base_count=0 base_misses=0
 for objective in "$scenarios"/*.sh ${scenario:+"$scenario"}; do
     [ -f "$objective" ] || continue
     if [ "$objective" != "$scenario" ]; then
+        [ -z "$gate_suite_fast" ] || continue
         case "$(basename "$objective")" in *[!0-9].sh | .sh) continue ;; esac
         not_a_regression "$objective" && continue
         is_quarantined "$objective" && continue
@@ -2517,7 +2536,7 @@ tests_judge() {
     fi
 }
 
-if [ -f "$work/baseline/Cargo.toml" ] && [ -f "$work/candidate/Cargo.toml" ] &&
+if [ -z "$gate_suite_fast" ] && [ -f "$work/baseline/Cargo.toml" ] && [ -f "$work/candidate/Cargo.toml" ] &&
     [ "$base_commit" != "$candidate_commit" ]; then
     section "tests: what cargo runs, base and candidate"
     listing_started=$(date +%s)
@@ -3079,6 +3098,7 @@ seed() {
 [ -z "${tests_pending-}" ] || add_listing_job
 known_first=""
 if [ -n "$known_failure" ] && [ "$scenarios/$known_failure" != "$scenario" ] &&
+    gate_suite_allows "$scenarios/$known_failure" &&
     ! not_a_regression "$scenarios/$known_failure" && ! is_quarantined "$scenarios/$known_failure"; then
     known_first=$scenarios/$known_failure
     echo "| known failure first: $known_failure ended the last gate of these scenarios that it failed in ($known_failure_file): judged first"
@@ -3098,6 +3118,7 @@ for other in "$scenarios"/check-tests.sh "$scenarios"/*.sh; do
     [ "$other" = "$known_first" ] && continue
     [ "$other" = "$scenarios/check-tests.sh" ] && [ -n "${tests_queued-}" ] && continue
     [ "$other" = "$scenarios/check-tests.sh" ] && tests_queued=1
+    gate_suite_allows "$other" || continue
     not_a_regression "$other" && continue
     if is_quarantined "$other"; then
         printf '%s\n' "$(basename "$other")" >>"$work/list-quarantined"
