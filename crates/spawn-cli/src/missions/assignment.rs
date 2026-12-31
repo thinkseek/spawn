@@ -217,7 +217,7 @@ fn classification_json(
             "rules": if matches!(a.source, ClassifierSource::LlmTwoAxis { .. }) {
                 "llm-two-axis"
             } else {
-                "brief-v3"
+                spawn_core::grading::CLASSIFIER_RULES
             },
         })),
         (None, None) => None,

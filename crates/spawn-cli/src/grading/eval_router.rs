@@ -146,13 +146,8 @@ pub(super) fn build_gate_report(
 ) -> Value {
     let u = |k: &str| cls[k].as_u64().unwrap_or(0);
     let req_llm = cls["requested_llm"].as_bool().unwrap_or(false);
-    let llm_used = cls["method"].as_str() == Some("llm-two-axis");
     let llm_missing = req_llm && u("llm_cases") == 0;
-    let (df, uf) = if req_llm || llm_used {
-        (8_500, 9_000)
-    } else {
-        (4_500, 8_000)
-    };
+    let (df, uf) = (8_500, 9_000);
     let cls_ok = !llm_missing
         && u("fatal_l3_to_l1_misses") == 0
         && u("difficulty_acc_bps") >= df
@@ -200,4 +195,62 @@ pub(super) fn build_gate_report(
         ("promote", "empirical net gain verified")
     };
     json!({"verdict":v,"reason":r,"difficulty_floor_bps":df,"urgency_floor_bps":uf,"classifier_gate":cls,"replay_gate":{"status":"evaluated","policy":policy,"empirical_switched_count":cf.empirical_switched_count,"baseline_judged_count":base_judged,"prior_quarantined_count":cf.prior_backed_switched_count,"empirical_clean_pass_delta_bps":cp_d,"empirical_p90_delta_secs":p90_d,"regressed":reg}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn norm_prompt(raw: &str) -> String {
+        raw.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    #[test]
+    fn compiled_rule_classifier_passes_dev_and_non_leaking_holdout_within_budget() {
+        let dev_raw = include_str!("../../../../evals/routing/adversarial_60.json");
+        let holdout_raw = include_str!("../../../../evals/routing/holdout_60.json");
+        let dev: Vec<EvalCase> = serde_json::from_str(dev_raw).unwrap();
+        let holdout: Vec<EvalCase> = serde_json::from_str(holdout_raw).unwrap();
+        assert_eq!(dev.len(), 60);
+        assert_eq!(holdout.len(), 60);
+        let dev_keys: Vec<(String, String)> = dev
+            .iter()
+            .map(|c| (c.id.clone(), norm_prompt(&c.prompt)))
+            .collect();
+        for c in &holdout {
+            let p = norm_prompt(&c.prompt);
+            assert!(
+                !dev_keys.iter().any(|(id, dp)| id == &c.id || dp == &p),
+                "leak detected between adversarial_60 and holdout_60 on {}",
+                c.id
+            );
+        }
+        let start = std::time::Instant::now();
+        let dev_cls = eval_classifier(&dev, false);
+        let holdout_cls = eval_classifier(&holdout, false);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "120 compiled classifications exceeded 200ms: {:?}",
+            start.elapsed()
+        );
+        for (label, cls) in [("dev", &dev_cls), ("holdout", &holdout_cls)] {
+            assert_eq!(cls["fatal_l3_to_l1_misses"], 0, "{label}: {cls}");
+            assert!(
+                cls["difficulty_acc_bps"].as_u64().unwrap() >= 8_500,
+                "{label}: {cls}"
+            );
+            assert!(
+                cls["urgency_acc_bps"].as_u64().unwrap() >= 9_000,
+                "{label}: {cls}"
+            );
+            assert_eq!(
+                build_gate_report(cls, None, RoutingPolicy::Auto)["verdict"],
+                "promote",
+                "{label}: {cls}"
+            );
+        }
+    }
 }

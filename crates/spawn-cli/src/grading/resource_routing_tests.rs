@@ -1485,7 +1485,7 @@ fn classification_record_with_axis_tracks_urgency_and_classifier_source() {
         source: ClassifierSource::RuleTwoAxis {},
     };
     let rec_rule = classification_record_with_axis(&cls, &dec, Some(&rule_axis));
-    assert_eq!(rec_rule["rules"], "brief-v3");
+    assert_eq!(rec_rule["rules"], spawn_core::grading::CLASSIFIER_RULES);
     assert_eq!(rec_rule["urgency"], "interactive");
     assert_eq!(rec_rule["classifier"]["method"], "rule-two-axis");
 }
