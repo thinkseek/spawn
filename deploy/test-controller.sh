@@ -196,14 +196,14 @@ check "activate clears own exact pin marker" [ ! -f "$dir/.pins/$(basename "$p4_
 
 # Writable planted dir at content-addressed name is NOT reused -> advances to .g2
 r5c=$(commit R5)
-ctl update r5 "$git_dir" "$r5c" "" >/dev/null 2>&1
+ctl build r5 "$git_dir" "$r5c" "" >/dev/null 2>&1
 planted="$dir/r5-$r5c-$sha1"
 mkdir -p "$planted/bin"; echo "$r5c" >"$planted/.controller"; cp "$scratch/fake-gate-1" "$planted/bin/spawn-gate"
 r5_alloc=$(ctl build r5 "$git_dir" "$r5c" "" "$scratch/fake-gate-1" 2>/dev/null)
 assert_eq "writable plant forces .g2 allocation" "$r5_alloc" "$planted.g2"
 
 # Unbounded .g<N> allocation past .g12
-ctl update r6 "$git_dir" "$r5c" "" >/dev/null 2>&1
+ctl build r6 "$git_dir" "$r5c" "" >/dev/null 2>&1
 mkdir -p "$dir/r6-$r5c-$sha1"
 for i in $(seq 2 12); do mkdir -p "$dir/r6-$r5c-$sha1.g$i"; done
 r6_g13=$(ctl build r6 "$git_dir" "$r5c" "" "$scratch/fake-gate-1" 2>/dev/null)
@@ -341,5 +341,68 @@ ctl update r10 "$git_dir" "$r_co" >/dev/null 2>"$scratch/rco.err"
 assert_grep "3-arg update carries over gate slots" "carrying over gate slot" "$scratch/rco.err"
 rco_v=$(ctl verify r10 2>/dev/null)
 check "3-arg update preserved legacy/x86_64/aarch64 slots" bash -c 'echo "$1" | grep -q "gate-sha256=" && echo "$1" | grep -q "gate-linux-x86_64-sha256=" && echo "$1" | grep -q "gate-linux-aarch64-sha256="' _ "$rco_v"
+
+# 10. External controllers inherit spawn gate slots and overlay default gate harness
+sp_gen=$dir/spawn-fakeharness
+mkdir -p "$sp_gen/scripts/rsi/scenarios" "$sp_gen/deploy/gate"
+mk_exec "$sp_gen/scripts/rsi/gate.sh" '#!/bin/sh
+echo "spawn-gate-harness"'
+mk_exec "$sp_gen/scripts/rsi/scenarios/spawn-only.sh" '#!/bin/sh
+echo "spawn-only"'
+mk_exec "$sp_gen/deploy/gate/helper.sh" '#!/bin/sh
+echo "gate-helper"'
+mk_exec "$sp_gen/bin/spawn-gate" '#!/bin/sh
+echo "ext-gate"'
+mk_exec "$sp_gen/bin/spawn-gate-linux-x86_64" '#!/bin/sh
+echo "ext-gate-x86"'
+mk_exec "$sp_gen/bin/spawn-gate-linux-aarch64" '#!/bin/sh
+echo "ext-gate-arm"'
+chmod -R a-w "$sp_gen"
+rm -f "$dir/spawn" && ln -s "spawn-fakeharness" "$dir/spawn"
+
+ext_src=$scratch/extgame; git init -q "$ext_src"
+mkdir -p "$ext_src/rsi/scenarios"
+printf '#!/bin/sh\necho ext-1\n' >"$ext_src/rsi/scenarios/001.sh"
+git -C "$ext_src" add -A && git -C "$ext_src" -c user.name=t -c user.email=t@t commit -qm EXT1
+EXT1=$(git -C "$ext_src" rev-parse HEAD)
+ctl update extgame "$ext_src/.git" "$EXT1" >/dev/null 2>"$scratch/extgame.err"
+ext_gen=$dir/extgame
+
+check "external overlay gate.sh exists, read-only, executable" bash -c '
+  [ -f "$1/scripts/rsi/gate.sh" ] && [ -x "$1/scripts/rsi/gate.sh" ] &&
+  [ "$(find "$1/scripts/rsi/gate.sh" -perm /0222 | wc -l)" -eq 0 ]' _ "$ext_gen"
+check "external overlay gate.sh matches spawn" cmp -s "$sp_gen/scripts/rsi/gate.sh" "$ext_gen/scripts/rsi/gate.sh"
+check "external overlay excludes spawn scenarios" [ ! -e "$ext_gen/scripts/rsi/scenarios/spawn-only.sh" ]
+check "external own rsi/scenarios intact" cmp -s "$ext_src/rsi/scenarios/001.sh" "$ext_gen/rsi/scenarios/001.sh"
+assert_eq "external deploy/gate overlaid" "$("$ext_gen/deploy/gate/helper.sh")" "gate-helper"
+rc=0; ext_v=$(ctl verify extgame 2>"$scratch/extgame-verify.err") || rc=$?
+assert_eq "external verify extgame passes" "$rc" "0"
+check "external 3-arg update inherited all 3 spawn slots" bash -c '
+  echo "$1" | grep -q "gate-sha256=" && echo "$1" | grep -q "gate-linux-x86_64-sha256=" &&
+  echo "$1" | grep -q "gate-linux-aarch64-sha256="' _ "$ext_v"
+check "external inherited slot binaries match spawn" bash -c '
+  cmp -s "$2/bin/spawn-gate" "$1/bin/spawn-gate" &&
+  cmp -s "$2/bin/spawn-gate-linux-x86_64" "$1/bin/spawn-gate-linux-x86_64" &&
+  cmp -s "$2/bin/spawn-gate-linux-aarch64" "$1/bin/spawn-gate-linux-aarch64"' _ "$ext_gen" "$sp_gen"
+
+ext_own=$scratch/extown; git init -q "$ext_own"
+mkdir -p "$ext_own/rsi/scenarios" "$ext_own/scripts/rsi"
+echo ok >"$ext_own/rsi/scenarios/001.sh"
+mk_exec "$ext_own/scripts/rsi/gate.sh" '#!/bin/sh
+echo "own-gate"'
+git -C "$ext_own" add -A && git -C "$ext_own" -c user.name=t -c user.email=t@t commit -qm OWN1
+OWN1=$(git -C "$ext_own" rev-parse HEAD)
+ctl update extown "$ext_own/.git" "$OWN1" >/dev/null 2>&1
+check "own gate.sh is not clobbered" cmp -s "$ext_own/scripts/rsi/gate.sh" "$dir/extown/scripts/rsi/gate.sh"
+
+ext_evil=$scratch/ext-evil; git init -q "$ext_evil"
+mkdir -p "$ext_evil/rsi/scenarios" "$scratch/escape-scripts"
+echo ok >"$ext_evil/rsi/scenarios/001.sh"
+ln -s "$scratch/escape-scripts" "$ext_evil/scripts"
+git -C "$ext_evil" add -A && git -C "$ext_evil" -c user.name=t -c user.email=t@t commit -qm EVIL1
+EVIL1=$(git -C "$ext_evil" rev-parse HEAD)
+rc=0; ctl update extevil "$ext_evil/.git" "$EVIL1" >/dev/null 2>"$scratch/extevil.err" || rc=$?
+check "symlinked scripts/ refused on external overlay" [ "$rc" -ne 0 ]
+check "symlinked scripts/ escape dir untouched" [ -z "$(ls -A "$scratch/escape-scripts")" ]
 
 finish_suite "test-controller"
