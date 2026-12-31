@@ -11,7 +11,7 @@ use crate::feature_inventory::DEFAULT_REGISTRY_REL;
 use crate::sources::main_blobs;
 
 pub(crate) const USAGE: &str = "usage: spawn project up --source <dir> [--gate <dir>] \
-    [--placement local|remote] [--root <dir>]\n       \
+    [--placement local|remote] [--preset <preset_id>] [--node-labels <l,...>] [--root <dir>]\n       \
     spawn project plan --mission <N> [--dry-run]";
 
 const NAME_MAX: usize = 31;
@@ -76,13 +76,22 @@ pub(crate) fn command(
     }
     let flags = crate::Flags::parse(tail)?;
     flags
-        .reject_unknown(&["source", "gate", "placement", "root"])
+        .reject_unknown(&[
+            "source",
+            "gate",
+            "placement",
+            "preset",
+            "node-labels",
+            "root",
+        ])
         .map_err(|e| format!("{e}\n{USAGE}"))?;
     let source = flags
         .get("source")
         .ok_or_else(|| format!("--source is required\n{USAGE}"))?;
     check_source(&source)?;
     let placement = PlacementFlag::parse(flags.get("placement").as_deref())?;
+    let preset = crate::missions::preset_flag(&flags)?;
+    let node_labels = crate::missions::node_labels(&flags)?.unwrap_or_default();
     let gate = match flags.get("gate") {
         Some(g) => Some(crate::missions::absolute_directory("gate", &g)?),
         None => None,
@@ -106,6 +115,8 @@ pub(crate) fn command(
             source: &source,
             gate: gate.as_deref(),
             placement,
+            preset: preset.as_deref(),
+            node_labels: &node_labels,
             mirror: &mirror,
             project: &project,
         },
@@ -122,6 +133,8 @@ struct Up<'a> {
     source: &'a str,
     gate: Option<&'a str>,
     placement: PlacementFlag,
+    preset: Option<&'a str>,
+    node_labels: &'a [String],
     mirror: &'a Path,
     project: &'a str,
 }
@@ -322,8 +335,17 @@ fn mission_of<'a>(
 fn mission_text(plan: &DomainPlan, project: &str) -> String {
     format!("{project}: {} (FeatureMap domain {})", plan.title, plan.id)
 }
-fn obj_setting(plan: &DomainPlan, p: PlacementFlag) -> Value {
-    json!({ "backlog": plan.backlog, "resident": plan.resident, "workers": 1, "placement": p.word() })
+fn obj_setting(plan: &DomainPlan, p: PlacementFlag, preset: Option<&str>) -> Value {
+    let mut obj = json!({
+        "backlog": plan.backlog,
+        "resident": plan.resident,
+        "workers": 1,
+        "placement": p.word(),
+    });
+    if let Some(pr) = preset {
+        obj["preset"] = json!(pr);
+    }
+    obj
 }
 fn res_row<'a>(roster: &'a [Value], plan: &DomainPlan) -> Option<&'a Value> {
     roster
@@ -422,23 +444,30 @@ fn up(store: &PostgresStore, at: &Up<'_>, plans: &[DomainPlan]) -> Result<Value,
         let text = mission_text(p, at.project);
         let existing = mission_of(&missions, p, &text, at.source);
         let configured = existing.is_some_and(|m| !m["objectives"].is_null());
-        let setting = obj_setting(p, at.placement);
+        let setting = obj_setting(p, at.placement, at.preset);
+        let mut add_settings = json!({ "gate": at.gate, "accept": "gate", "objectives": setting });
+        if !at.node_labels.is_empty() {
+            add_settings["node_labels"] = json!(at.node_labels);
+        }
         let (mission, added) = match existing.and_then(|m| m["id"].as_i64()) {
             Some(id) => (id, false),
             None => (
                 store
-                    .mission_add_configured(
-                        &text,
-                        &json!([at.source]),
-                        &json!({ "gate": at.gate, "accept": "gate", "objectives": setting }),
-                    )
+                    .mission_add_configured(&text, &json!([at.source]), &add_settings)
                     .map_err(err)?,
                 true,
             ),
         };
         if !added && !configured {
             store
-                .mission_configure(mission, at.gate, "gate", None, Some(&setting), &[])
+                .mission_configure(
+                    mission,
+                    at.gate,
+                    "gate",
+                    None,
+                    Some(&setting),
+                    at.node_labels,
+                )
                 .map_err(err)?;
         }
         domains.push(json!({
@@ -812,6 +841,8 @@ mod tests {
             source: &path,
             gate: Some(&gate),
             placement: PlacementFlag::Remote,
+            preset: None,
+            node_labels: &[],
             mirror: &mirror,
             project: "acme",
         };
@@ -891,6 +922,8 @@ mod tests {
                 source: &bare,
                 gate: Some(&g_dry_s),
                 placement: PlacementFlag::Local,
+                preset: None,
+                node_labels: &[],
                 mirror: std::path::Path::new(&bare),
                 project: "acme",
             },
@@ -936,6 +969,8 @@ mod tests {
             source: &p_rd,
             gate: Some(&g_rd),
             placement: PlacementFlag::Local,
+            preset: None,
+            node_labels: &[],
             mirror: &m_rd,
             project: "acme",
         };
@@ -993,5 +1028,35 @@ mod tests {
         assert!(configure(sourced, "rsi/backlog/core", Some("elsewhere")).is_err());
         assert!(configure(bare_m, "rsi/backlog/core", None).is_err());
         assert!(configure(bare_m, "/srv/acme/rsi/backlog", None).is_ok());
+
+        let pinned_plans = plan(&parse_reg(registry_json("Pinned")), "pinned").unwrap();
+        let pin_dir = TestScratch::new("project", "pinned_preset");
+        let (pin_src, pin_mirror) = source_with_registry(&pin_dir);
+        let pin_gate = pin_dir.join("gate").display().to_string();
+        let labels = vec!["gpu:lavapipe".to_string(), "n252".to_string()];
+        let report = up(
+            &read_store,
+            &Up {
+                source: &pin_src,
+                gate: Some(&pin_gate),
+                placement: PlacementFlag::Remote,
+                preset: Some("kimi-k3-flash"),
+                node_labels: &labels,
+                mirror: &pin_mirror,
+                project: "pinned",
+            },
+            &pinned_plans,
+        )
+        .expect("project up with preset and node_labels");
+        assert_eq!(steps(&report, "mission_step"), ["added"; 3]);
+        let ms = read_store.objective_missions().unwrap();
+        let m = ms
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["objectives"]["resident"] == "pinned_web")
+            .expect("pinned_web mission");
+        assert_eq!(m["objectives"]["preset"], json!("kimi-k3-flash"));
+        assert_eq!(m["node_labels"], json!(["gpu:lavapipe", "n252"]));
     }
 }

@@ -1853,7 +1853,15 @@ fn assign(
         &history,
         continues,
     );
-    let (route, fallback) = resolve_assignment_route(store, task, continues, explicit_model);
+    let mission_preset = mission
+        .objectives
+        .as_ref()
+        .and_then(|c| c.get("preset"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (route, fallback) =
+        resolve_assignment_route(store, task, continues, explicit_model, mission_preset);
     let (model, difficulty, preset, classification) = match &route {
         Some((dec, cls, axis)) => (
             dec.model_profile.as_str(),
@@ -1918,13 +1926,19 @@ fn resolve_assignment_route(
     task: &Task,
     continues: Option<&Overrun>,
     explicit_model: Option<ModelProfile>,
+    mission_preset: Option<&str>,
 ) -> (Option<ObjectiveRoute>, &'static str) {
-    let fresh = || match explicit_model {
-        Some(p) => (None, p.as_str()),
-        None => (
-            grading_route(store, task).map(|(d, c, a)| (d, Some(c), Some(a))),
-            "default",
-        ),
+    let fresh = || {
+        if let Some(p) = explicit_model {
+            (None, p.as_str())
+        } else {
+            let pinned = mission_preset.and_then(|id| pinned_preset_route(store, task, id));
+            (
+                pinned
+                    .or_else(|| grading_route(store, task).map(|(d, c, a)| (d, Some(c), Some(a)))),
+                "default",
+            )
+        }
     };
     let Some(over) = continues else {
         return fresh();
@@ -1948,6 +1962,70 @@ fn resolve_assignment_route(
             (None, explicit_model.map_or("default", ModelProfile::as_str))
         }
     }
+}
+
+fn pinned_preset_route(
+    store: &PostgresStore,
+    task: &Task,
+    preset_id: &str,
+) -> Option<ObjectiveRoute> {
+    let now_ms = crate::grading::now_ms();
+    let raw_catalog = match store.grading_catalog() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "integrate: objective {}: mission preset {preset_id} could not read grading catalog ({e}); falling back to grading catalog",
+                task.id
+            );
+            return None;
+        }
+    };
+    let nodes = store.nodes_v1().unwrap_or_default();
+    let catalog =
+        crate::grading::resource_routing::filter_catalog_by_live_nodes(raw_catalog, &nodes, now_ms);
+    let Some(preset) = catalog.iter().find(|p| p.preset_id == preset_id) else {
+        println!(
+            "integrate: objective {}: mission preset {preset_id} unavailable on live nodes or unknown in grading catalog; falling back to grading catalog",
+            task.id
+        );
+        return None;
+    };
+    if !preset.state.is_routable() {
+        println!(
+            "integrate: objective {}: mission preset {preset_id} is {} (not routable); falling back to grading catalog",
+            task.id, preset.state
+        );
+        return None;
+    }
+    if preset.is_cooling_at(now_ms) {
+        println!(
+            "integrate: objective {}: mission preset {preset_id} is cooling; falling back to grading catalog",
+            task.id
+        );
+        return None;
+    }
+    let text = grading_text(task);
+    let axis = crate::grading::semantic_classifier::classify_for_dispatch(&text);
+    let mut classified = spawn_core::grading::classify_difficulty(&text);
+    classified.difficulty = axis.difficulty;
+    let grade = preset
+        .routing_grade()
+        .unwrap_or(spawn_core::grading::SkillGrade::L2);
+    let decision = RoutingDecision {
+        preset_id: preset.preset_id.clone(),
+        model_profile: preset.model_profile,
+        engine_label: (!preset.engine_label.is_empty()).then(|| preset.engine_label.clone()),
+        model_label: (!preset.model_label.is_empty()).then(|| preset.model_label.clone()),
+        difficulty: classified.difficulty,
+        routed_difficulty: classified.difficulty,
+        required_grade: classified.difficulty.required_grade(),
+        preset_grade: grade,
+        cost_rank: preset.cost_rank,
+        explicit: true,
+        execution_profile: preset.execution_profile.clone(),
+        reprobe: false,
+    };
+    Some((decision, Some(classified), Some(axis)))
 }
 
 pub(crate) fn grading_text(task: &Task) -> String {

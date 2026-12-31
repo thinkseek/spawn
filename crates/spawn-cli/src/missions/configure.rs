@@ -38,7 +38,7 @@ pub(super) fn split_with(
 }
 
 pub(super) fn split_mission(rest: &[String]) -> Result<(&str, Flags), String> {
-    const CLEARING_SWITCHES: [&str; 11] = [
+    const CLEARING_SWITCHES: [&str; 12] = [
         "no-gate",
         "no-budget",
         "no-minutes",
@@ -48,6 +48,7 @@ pub(super) fn split_mission(rest: &[String]) -> Result<(&str, Flags), String> {
         "no-workers",
         "no-features",
         "no-model",
+        "no-preset",
         "no-placement",
         "no-node-labels",
     ];
@@ -147,14 +148,20 @@ impl Settings {
         let workers = parse_setting_i64(flags, "workers", false)?;
         let features = features_file(flags, "features", 0)?;
         let model = parse_model_opt(flags)?;
+        let preset = preset_flag(flags)?;
+        if model.is_some() && preset.is_some() {
+            return Err(format!(
+                "--model and --preset cannot be combined: give one\n{USAGE}"
+            ));
+        }
         let placement = placement_flag(flags)?;
         let gate = directory(flags, "gate")?;
         let objectives = match (backlog_flag(flags)?, flags.get("resident")) {
             (Some(backlog), Some(resident)) => {
                 if gate.is_none() {
                     return Err(format!(
-                        "add with --backlog, --resident, --workers, --features or --model needs \
-                         --gate: an objective lands only through a gate\n{USAGE}"
+                        "add with --backlog, --resident, --workers, --features, --model or \
+                         --preset needs --gate: an objective lands only through a gate\n{USAGE}"
                     ));
                 }
                 let mut obj = json!({"backlog": backlog, "resident": resident});
@@ -167,6 +174,9 @@ impl Settings {
                 if let Some(m) = model {
                     obj["model"] = json!(m.as_str());
                 }
+                if let Some(pr) = preset {
+                    obj["preset"] = json!(pr);
+                }
                 if let Some(p) = placement {
                     obj["placement"] = json!(p);
                 }
@@ -176,14 +186,15 @@ impl Settings {
                 if workers.is_none()
                     && features.is_none()
                     && model.is_none()
+                    && preset.is_none()
                     && placement.is_none() =>
             {
                 None
             }
             (None, None) => {
                 return Err(format!(
-                    "--workers, --features, --model and --placement go with --backlog and \
-                     --resident\n{USAGE}"
+                    "--workers, --features, --model, --preset and --placement go with --backlog \
+                     and --resident\n{USAGE}"
                 ));
             }
             _ => return Err(format!("--backlog and --resident go together\n{USAGE}")),
@@ -202,7 +213,7 @@ impl Settings {
     }
 }
 
-pub(super) fn node_labels(flags: &Flags) -> Result<Option<Vec<String>>, String> {
+pub(crate) fn node_labels(flags: &Flags) -> Result<Option<Vec<String>>, String> {
     let Some(text) = flags.get("node-labels") else {
         return Ok(None);
     };
@@ -248,6 +259,24 @@ pub(super) fn dollars(flags: &Flags) -> Result<Option<f64>, String> {
     }
 }
 
+pub(crate) fn preset_flag(flags: &Flags) -> Result<Option<String>, String> {
+    let Some(raw) = flags.get("preset") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    if !valid {
+        return Err(format!(
+            "--preset {raw:?} is not a valid preset id (1..=128 ASCII letters, digits, '.', '-', '_', ':')\n{USAGE}"
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 pub(super) fn placement_flag(flags: &Flags) -> Result<Option<String>, String> {
     match flags.get("placement") {
         Some(text) if text != "local" && text != "remote" => Err(format!(
@@ -274,32 +303,17 @@ pub(super) fn features_file(
     Ok(Some(path.display().to_string()))
 }
 
-pub(super) fn change(flags: &Flags) -> Result<Value, String> {
-    if let Some(unknown) = flags
-        .names()
-        .find(|n| *n != "id" && !SETTING_FLAGS.iter().any(|(f, _, _)| f == n))
-    {
+type ConfigureEntry = (&'static str, Option<&'static str>, Option<Value>);
+
+fn configure_entries(flags: &Flags, mission: i64) -> Result<[ConfigureEntry; 13], String> {
+    let model = parse_model_opt(flags)?;
+    let preset = preset_flag(flags)?;
+    if model.is_some() && preset.is_some() {
         return Err(format!(
-            "spawn mission configure has no --{unknown}\n{USAGE}"
+            "--model and --preset cannot be combined: give one\n{USAGE}"
         ));
     }
-    let mut change = serde_json::Map::new();
-    let mut part = |setting: &str, key: Option<&str>, value: Value| match key {
-        None => {
-            change.insert(setting.to_string(), value);
-        }
-        Some(key) => {
-            if let Some(map) = change
-                .entry(setting.to_string())
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-            {
-                map.insert(key.to_string(), value);
-            }
-        }
-    };
-    let mission = flags.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let entries: [(&str, Option<&str>, Option<Value>); 12] = [
+    Ok([
         ("gate", None, directory(flags, "gate")?.map(|v| json!(v))),
         ("accept", None, flags.get("accept").map(|v| json!(v))),
         (
@@ -340,16 +354,44 @@ pub(super) fn change(flags: &Flags) -> Result<Value, String> {
         (
             "objectives",
             Some("model"),
-            parse_model_opt(flags)?.map(|v| json!(v.as_str())),
+            model.map(|v| json!(v.as_str())),
         ),
+        ("objectives", Some("preset"), preset.map(|v| json!(v))),
         (
             "objectives",
             Some("placement"),
             placement_flag(flags)?.map(|v| json!(v)),
         ),
         ("node_labels", None, node_labels(flags)?.map(|v| json!(v))),
-    ];
-    for (setting, key, val) in entries {
+    ])
+}
+
+pub(super) fn change(flags: &Flags) -> Result<Value, String> {
+    if let Some(unknown) = flags
+        .names()
+        .find(|n| *n != "id" && !SETTING_FLAGS.iter().any(|(f, _, _)| f == n))
+    {
+        return Err(format!(
+            "spawn mission configure has no --{unknown}\n{USAGE}"
+        ));
+    }
+    let mut change = serde_json::Map::new();
+    let mut part = |setting: &str, key: Option<&str>, value: Value| match key {
+        None => {
+            change.insert(setting.to_string(), value);
+        }
+        Some(key) => {
+            if let Some(map) = change
+                .entry(setting.to_string())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+            {
+                map.insert(key.to_string(), value);
+            }
+        }
+    };
+    let mission = flags.get("id").and_then(|s| s.parse().ok()).unwrap_or(0);
+    for (setting, key, val) in configure_entries(flags, mission)? {
         if let Some(v) = val {
             part(setting, key, v);
         }

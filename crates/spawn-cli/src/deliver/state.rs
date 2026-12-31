@@ -821,7 +821,11 @@ pub(crate) enum Runs {
 impl Engines {
     pub(crate) fn runs(&self, engine: &str, label: Option<&str>) -> Runs {
         if engine == DEFAULT {
-            return Runs::On(DEFAULT.to_string(), None);
+            let valid = label
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && spawn_core::command::is_model_label(l))
+                .map(str::to_string);
+            return Runs::On(DEFAULT.to_string(), valid);
         }
         if !self.probed {
             return Runs::Unknown;
@@ -858,9 +862,6 @@ impl Engines {
 fn task_engine<'a>(task: &'a TaskRow, engines: &'a Engines) -> (&'a str, Option<&'a str>) {
     if let Some(label) = task.preset_engine.as_deref() {
         let driver = spawn_core::grading::preset_driver(label).driver;
-        if driver == DEFAULT {
-            return (DEFAULT, None);
-        }
         return (
             driver,
             task.preset_model_label.as_deref().filter(|l| !l.is_empty()),
@@ -900,8 +901,7 @@ pub(super) fn switches_engine(task: &TaskRow, found: Option<&Facts>, engines: &E
     task.kind == "ephemeral"
         && found.is_some_and(|f| {
             worker_engine(f).is_some_and(|w| {
-                w != engine
-                    || (engine != DEFAULT && label.is_some() && f.model_label.as_deref() != label)
+                w != engine || (label.is_some() && f.model_label.as_deref() != label)
             })
         })
 }

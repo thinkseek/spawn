@@ -267,6 +267,8 @@ impl Bridge {
                     }
                 },
             }
+        } else if let Some(named) = model_label.map(str::trim).filter(|l| !l.is_empty()) {
+            label = Some(named.to_string());
         }
         if let Some(why) = self.no_engine_view(driver) {
             return Ok(Err(why));
@@ -280,11 +282,15 @@ impl Bridge {
             Ok(settings) => settings,
             Err(why) => return Ok(Err(why)),
         };
-        if label.is_some() {
-            launch = LaunchSummary {
-                model: label.clone(),
-                ..LaunchSummary::default()
-            };
+        if let Some(named) = &label {
+            if driver.id() == crate::driver::DEFAULT {
+                launch.model = Some(named.clone());
+            } else {
+                launch = LaunchSummary {
+                    model: Some(named.clone()),
+                    ..LaunchSummary::default()
+                };
+            }
         }
         let fork = match self.ensure_branch(claimed, branch, from, report) {
             Ok(fork) => fork,
