@@ -1310,7 +1310,7 @@ pub fn registered_profile(
 }
 
 /// The version of [`classify_difficulty`]'s rules, carried on every
-pub const CLASSIFIER_RULES: &str = "brief-v3";
+pub const CLASSIFIER_RULES: &str = "brief-v4";
 
 /// A classification's score at or above which a task is `l3`.
 pub const CLASSIFY_L3_AT: i32 = 4;
@@ -1319,7 +1319,7 @@ pub const CLASSIFY_L3_AT: i32 = 4;
 pub const CLASSIFY_L1_AT: i32 = -2;
 
 /// The longest brief [`classify_difficulty`] may call `l1`.
-pub const CLASSIFY_L1_MAX_CHARS: usize = 400;
+pub const CLASSIFY_L1_MAX_CHARS: usize = 1500;
 
 /// One rule of [`classify_difficulty`] that matched: its name, the points
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1378,12 +1378,10 @@ impl DifficultyClassification {
 }
 
 const SECURITY_STEMS: &[&str] = &[
-    "security",
     "vulnerab",
     "exploit",
     "cve-",
-    "authenticat",
-    "authoriz",
+    "unauthenticat",
     "credential",
     "password",
     "privilege",
@@ -1391,73 +1389,146 @@ const SECURITY_STEMS: &[&str] = &[
     "csrf",
     "xss",
     "sandbox",
+    "rbac",
+    "mtls",
     "secret",
 ];
 
 const SECURITY_PHRASES: &[&str] = &[
-    "安全", "凭据", "密钥", "权限", "沙箱", "鉴权", "认证", "提权", "漏洞", "注入", "逃逸", "红队",
+    "auth bypass",
+    "authentication bypass",
+    "authorization bypass",
+    "bypass hmac",
+    "auth middleware",
+    "security audit",
+    "red-team",
+    "red team",
+    "threat model",
+    "key rotation",
+    "sandbox escape",
+    "symlink escape",
+    "凭据",
+    "凭证代理",
+    "密钥",
+    "权限模型",
+    "沙箱",
+    "鉴权",
+    "认证绕过",
+    "提权",
+    "越权",
+    "漏洞",
+    "注入",
+    "逃逸",
+    "红队",
+    "对抗安全",
+    "信任边界",
+    "威胁建模",
 ];
-const MIGRATION_STEMS: &[&str] = &["migrat", "schema", "backfill", "refold"];
+const MIGRATION_STEMS: &[&str] = &["backfill", "refold"];
 const MIGRATION_PHRASES: &[&str] = &[
     "alter table",
+    "schema migration",
+    "database migration",
     "data loss",
     "breaking change",
-    "迁移",
+    "zero-downtime",
+    "wire protocol",
+    "wire-protocol",
+    "backwards compat",
+    "crash-safe",
+    "object-db",
+    "reflog",
+    "redos",
+    "catastrophic backtracking",
+    "catastrophic-backtracking",
+    "数据库迁移",
     "数据库表",
+    "平滑迁移",
+    "数据丢失",
+    "丢 commit",
+    "误删",
     "不可逆",
     "破坏性变更",
     "线协议",
     "零停机",
+    "零中断",
+    "热升级",
+    "断电崩溃",
+    "指数回溯",
 ];
 const ARCHITECTURE_PHRASES: &[&str] = &[
-    "architecture",
-    "architectural",
-    "rfc",
-    "adr",
-    "protocol",
+    "architecture redesign",
+    "cross-crate",
+    "across crates",
+    "every crate",
     "consensus",
-    "threat model",
-    "key rotation",
-    "redos",
+    "distributed consistency",
+    "distributed transaction",
+    "jepsen",
+    "fault injection",
     "soundness",
+    "unsat",
+    "smt-lib",
+    "incremental solver",
+    "bitwuzla",
+    "formal proof",
+    "formal liveness",
+    "formal bmc",
+    "starvation-freedom",
+    "regret",
+    "bandit",
     "重大决策",
     "架构设计",
     "架构重构",
     "核心架构",
+    "动态路由架构",
     "协议设计",
     "分级重构",
     "全局重构",
     "顶层设计",
+    "重新设计",
+    "跨 crate",
+    "跨crate",
     "共识",
+    "分布式一致性",
+    "故障注入",
     "健全性",
+    "编译器核心",
+    "编译器后端",
+    "翻译器",
+    "求解器",
+    "形式化建模",
     "反饥饿",
+    "原型验证",
 ];
-const CONCURRENCY_STEMS: &[&str] = &["deadlock", "concurren", "transaction", "atomic"];
+const CONCURRENCY_STEMS: &[&str] = &["deadlock"];
 const CONCURRENCY_PHRASES: &[&str] = &[
     "race condition",
     "advisory lock",
+    "advisory-lock",
     "lock-free",
+    "weak memory",
+    "memory ordering",
+    "memory-ordering",
+    "split-brain",
+    "raft",
     "figure 8",
-    "并发",
+    "epoch-based",
+    "loom model",
     "死锁",
     "竞态",
     "锁顺序",
-    "原子性",
     "无锁",
+    "脑裂",
+    "分区恢复",
+    "旧任期",
+    "并发抢占",
+    "内存可见性",
+    "aba",
 ];
-const CROSS_CUTTING_STEMS: &[&str] = &["refactor", "redesign", "architect", "rewrite"];
-const CROSS_CUTTING_PHRASES: &[&str] = &[
-    "across crates",
-    "every crate",
-    "backwards compat",
-    "架构重构",
-    "全局重构",
-    "分级重构",
-    "跨模块",
-    "跨crate",
-    "全局改造",
-];
-const MULTI_STEP_STEMS: &[&str] = &["multi-step", "end-to-end", "phase", "pipeline"];
+const CROSS_CUTTING_STEMS: &[&str] = &["redesign"];
+const CROSS_CUTTING_PHRASES: &[&str] = &["跨模块", "全局改造"];
+const MULTI_STEP_STEMS: &[&str] = &["multi-step", "end-to-end"];
 const LOW_RISK_STEMS: &[&str] = &[
     "typo",
     "spelling",
@@ -1466,18 +1537,65 @@ const LOW_RISK_STEMS: &[&str] = &[
     "rustfmt",
     "mechanical",
     "repetitive",
+    "unused",
+    "rename",
+    "boilerplate",
+    "template",
+    "copyright",
+    "badge",
+    "anchor",
+    "grep",
 ];
 const LOW_RISK_PHRASES: &[&str] = &[
     "cargo fmt",
     "registry entry",
+    "dead code",
+    "dead feature",
+    "dead link",
+    "broken link",
+    "heading anchor",
+    "trailing whitespace",
+    "batch-rename",
+    "default timeout",
+    "aria-label",
+    "viewbox",
+    "--version",
     "拼写",
     "错别字",
     "格式化",
     "排版",
     "注释",
     "重命名",
+    "机械",
+    "照搬",
+    "模板",
+    "逐一",
+    "批量",
+    "白名单",
+    "文案",
+    "按钮",
+    "版本号",
+    "默认",
+    "死链",
+    "尾逗号",
+    "查一下",
+    "看下",
+    "列给我看",
+    "列出来",
+    "巡检",
+    "检查全仓",
+    "清理",
+    "替换成",
+    "修正成",
+    "改成",
+    "补一个",
+    "补全",
+    "统一补上",
+    "统一加上",
+    "退出码常量",
 ];
-const LOW_RISK_LEAD_WORDS: &[&str] = &["tag", "label"];
+const LOW_RISK_LEAD_WORDS: &[&str] =
+    &["tag", "label", "list", "scan", "delete", "remove", "update"];
 const LOW_RISK_LEAD_PREFIX: &str = "bulk-";
 const REGENERATE_STEM: &str = "regenerat";
 const GENERATED_ARTIFACT_STEMS: &[&str] =
@@ -1485,66 +1603,74 @@ const GENERATED_ARTIFACT_STEMS: &[&str] =
 const DETERMINERS: &[&str] = &[
     "the", "a", "an", "all", "its", "their", "our", "this", "these",
 ];
-const BROADENING_STEMS: &[&str] = &[
-    "every",
-    "whatever",
-    "caller",
+const ENGINEERING_STEMS: &[&str] = &[
     "implement",
-    "support",
-    "feature",
-    "writ",
-    "rewrit",
-    "draft",
-    "document",
-    "explain",
-    "explan",
-    "describ",
-    "summar",
-    "clarif",
-    "reword",
-    "rephras",
-    "comment",
-    "filter",
-    "render",
-    "pars",
-    "endpoint",
-    "api",
-    "display",
-    "bug",
+    "parser",
+    "lexer",
+    "codec",
+    "algorithm",
+    "benchmark",
+    "playwright",
+    "fuzz",
+    "bugfix",
+    "panic",
     "crash",
-    "debug",
-    "hang",
-    "cause",
-    "speed",
-    "optimi",
-    "perf",
-    "slow",
-    "retry",
-    "validat",
-    "dedup",
-    "automat",
-    "handl",
-    "fail",
-    "lost",
-    "lose",
-    "wrong",
-    "missing",
-    "vanish",
-    "broke",
-    "corrupt",
-    "delete",
-    "remove",
-    "drop",
-    "replace",
-    "change",
-    "redesign",
+    "streaming",
+    "pathfinder",
+    "optimizer",
+    "normalizer",
+    "trimmer",
+    "prometheus",
+    "caching",
+    "cache",
+    "subcommand",
 ];
-const BROADENING_PHRASES: &[&str] = &[
-    "删除", "移除", "修复", "实现", "设计", "重构", "优化", "修改", "新增", "逻辑", "架构",
-];
-
-const PATH_EXTENSIONS: &[&str] = &[
-    ".rs", ".sql", ".ts", ".tsx", ".md", ".sh", ".toml", ".json", ".py", ".yml", ".yaml",
+const ENGINEERING_PHRASES: &[&str] = &[
+    "write a",
+    "build a",
+    "build an",
+    "state machine",
+    "property test",
+    "regression test",
+    "e2e",
+    "contrast audit",
+    "replay analysis",
+    "bug",
+    "实现",
+    "编写",
+    "引擎",
+    "解析器",
+    "编解码",
+    "算法",
+    "压测",
+    "基准",
+    "回放评估",
+    "统计工具",
+    "端到端",
+    "回归测试",
+    "契约测试",
+    "状态机",
+    "定位",
+    "排查",
+    "修复",
+    "修掉",
+    "崩溃",
+    "空指针",
+    "折线图",
+    "图表",
+    "缓存",
+    "翻译成",
+    "迁移成",
+    "对齐器",
+    "无头试玩",
+    "通关回放",
+    "子命令",
+    "列表接口",
+    "聚合",
+    "并发锁",
+    "轮询",
+    "cairn",
+    ".ca",
 ];
 
 fn matched(words: &[&str], text: &str, stems: &[&str], phrases: &[&str]) -> Vec<String> {
@@ -1569,20 +1695,6 @@ fn enumerated_steps(text: &str) -> usize {
                 })
         })
         .count()
-}
-
-fn named_paths(tokens: &[&str]) -> usize {
-    let mut paths: Vec<&str> = tokens
-        .iter()
-        .copied()
-        .filter(|token| {
-            PATH_EXTENSIONS.iter().any(|ext| token.ends_with(ext))
-                || (token.contains('/') && token.bytes().any(|b| b.is_ascii_alphabetic()))
-        })
-        .collect();
-    paths.sort_unstable();
-    paths.dedup();
-    paths.len()
 }
 
 fn named_crates(tokens: &[&str]) -> usize {
@@ -1653,18 +1765,18 @@ fn low_risk_markers(words: &[&str], text: &str) -> Vec<String> {
     markers
 }
 
-const ASYNC_URGENCY_TOKENS: &str = "overnight nightly background non-urgent scheduled batch async cron 今晚 明早 明天 后台 不急 不着急 异步 定期 巡检 下班前 今天之内 今日内 本周 空闲 夜间 离线 不用盯着 不用实时 下个周期 批跑 批量 队列";
-const INTERACTIVE_OVERRIDE: &str =
-    "incident|urgent now|immediately|right now|线上报警|正在报警|立刻|马上|立即|现在就要";
+const ASYNC_URGENCY_TOKENS: &str = "overnight|nightly|background|non-urgent|scheduled|batch|async|no rush|tonight|tomorrow|before end of day|by eod|this week|next cycle|to scratch|offline|periodic|idle compute|今晚|明早|明天|后台|不急|不着急|异步|定期|巡检|下班前|今天之内|今日内|本周|空闲|夜间|离线|不用盯着|不用实时|下个周期|批跑|批量|队列|scratch";
+const INTERACTIVE_OVERRIDE: &str = "incident|production alert|urgent now|immediately|right now|blocking deploys|线上报警|正在报警|立刻|马上|立即|现在就要|现在处理|现在需要|等着测|要联调|照着配|今天测试要用";
 
 /// Classify whether a task brief is foreground [`TaskUrgency::Interactive`] (default)
 /// or deferred [`TaskUrgency::Async`].
 pub fn classify_urgency(brief: &str) -> TaskUrgency {
-    let text = brief.to_ascii_lowercase();
+    let text = brief
+        .to_ascii_lowercase()
+        .replace("interactive/async", "")
+        .replace("sync/async", "");
     let overridden = INTERACTIVE_OVERRIDE.split('|').any(|p| text.contains(p));
-    let deferred = ASYNC_URGENCY_TOKENS
-        .split_whitespace()
-        .any(|p| text.contains(p));
+    let deferred = ASYNC_URGENCY_TOKENS.split('|').any(|p| text.contains(p));
     if deferred && !overridden {
         TaskUrgency::Async
     } else {
@@ -1689,7 +1801,12 @@ pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
     };
     let security = matched(&words, &text, SECURITY_STEMS, SECURITY_PHRASES);
     let migration = matched(&words, &text, MIGRATION_STEMS, MIGRATION_PHRASES);
-    let architecture = matched(&words, &text, &[], ARCHITECTURE_PHRASES);
+    let mut architecture = matched(&words, &text, &[], ARCHITECTURE_PHRASES);
+    // Standalone greenfield solver/compiler toys (e.g. "写一个 SAT 求解器") stay L2 unless
+    // modifying a production compiler/verifier backend or proving formal soundness.
+    if architecture == ["求解器"] && !text.contains("cairnc") && !text.contains("增量") {
+        architecture.clear();
+    }
     let concurrency = matched(&words, &text, CONCURRENCY_STEMS, CONCURRENCY_PHRASES);
     let risky = !(security.is_empty()
         && migration.is_empty()
@@ -1697,8 +1814,8 @@ pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
         && concurrency.is_empty());
     add("security", 4, security);
     add("migration", 4, migration);
-    add("architecture", 3, architecture);
-    add("concurrency", 2, concurrency);
+    add("architecture", 4, architecture);
+    add("concurrency", 4, concurrency);
     add(
         "cross_cutting",
         2,
@@ -1717,16 +1834,6 @@ pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
         step_evidence.extend(markers);
     }
     add("multi_step", step_points, step_evidence);
-    let files = named_paths(&tokens);
-    add(
-        "file_scope",
-        match files {
-            0..=2 => 0,
-            3..=5 => 1,
-            _ => 2,
-        },
-        vec![format!("{files} paths")],
-    );
     let crate_count = named_crates(&tokens);
     add(
         "crate_scope",
@@ -1738,18 +1845,17 @@ pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
         vec![format!("{crate_count} crates")],
     );
     let chars = brief.chars().count();
-    add(
-        "long_brief",
-        i32::from(chars > 2000),
-        vec![format!("{chars} chars")],
-    );
-    if !risky && matched(&words, &text, BROADENING_STEMS, BROADENING_PHRASES).is_empty() {
+    let eng = matched(&words, &text, ENGINEERING_STEMS, ENGINEERING_PHRASES);
+    if !eng.is_empty() {
+        add("engineering", 1, eng.clone());
+    }
+    if !risky && eng.is_empty() {
         add("low_risk", -2, low_risk_markers(&words, &text));
     }
     let score: i32 = signals.iter().map(|signal| signal.points).sum();
     let difficulty = if score >= CLASSIFY_L3_AT {
         TaskDifficulty::L3
-    } else if score <= CLASSIFY_L1_AT && !risky && files <= 1 && chars <= CLASSIFY_L1_MAX_CHARS {
+    } else if score <= CLASSIFY_L1_AT && !risky && chars <= CLASSIFY_L1_MAX_CHARS {
         TaskDifficulty::L1
     } else {
         TaskDifficulty::L2

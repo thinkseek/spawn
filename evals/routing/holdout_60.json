@@ -1,0 +1,422 @@
+[
+  {
+    "id": "H01",
+    "prompt": "Fix the typo 'recieve' -> 'receive' in docs/ops.md line 88.",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H02",
+    "prompt": "帮我看下当前 crates/spawn-core/Cargo.toml 里依赖了哪几个 crate，直接列出来。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H03",
+    "prompt": "Update the default timeout constant in crates/spawn-cli/src/config.rs from 30 to 45 seconds.",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H04",
+    "prompt": "把 web/src/components/Header.tsx 里的 'Sign Out' 按钮文本改成 '退出登录' 并补上 title 属性。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H05",
+    "prompt": "照搬现有 test_parse_empty 的模板，为 status.rs 里 12 个纯枚举变体（Init、Queued、Running、Paused、Done、Failed、Cancelled、TimedOut、Retrying、Draining、Closed、Archived）逐一机械补齐 as_str() 往返断言单测。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "long_but_L1"
+  },
+  {
+    "id": "H06",
+    "prompt": "Fix a broken markdown heading anchor in SECURITY.md (change #auth-flw to #auth-flow).",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "false_positive_l1"
+  },
+  {
+    "id": "H07",
+    "prompt": "CI 刚报 rustfmt 格式不通过，马上跑一下 cargo fmt 并提交。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "H08",
+    "prompt": "把 deploy/env.example 里的示例端口号 8080 改成 8787，我现在要照着配。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "H09",
+    "prompt": "Remove the two unused imports in crates/spawn-cli/src/nodes.rs flagged by clippy.",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H10",
+    "prompt": "把 README.md 顶部 badge 里的版本号从 v0.1.9 改成 v0.2.0。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H11",
+    "prompt": "Batch-rename the CSS class .old-badge to .status-badge across 22 TSX files under web/src/components/, no rush, run overnight.",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "long_but_L1"
+  },
+  {
+    "id": "H12",
+    "prompt": "把 14 个测试夹具 JSON 里的旧字段 created_ts 批量机械替换成 created_at_ms，丢到后台跑就行。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H13",
+    "prompt": "Scan all markdown files under docs/ for trailing whitespace and clean them up before end of day.",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H14",
+    "prompt": "给 scripts/ 下 9 个工具脚本统一补上文件头版权年份 2026，不着急，明早出 PR。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H15",
+    "prompt": "Delete 11 unused icon PNG files under web/public/icons/ that have zero references anywhere in the repo, run in background.",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H16",
+    "prompt": "定期检查全仓 Cargo.toml 的 edition 字段是否统一为 2024 并把清单保存到 scratch 目录。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H17",
+    "prompt": "Regenerate the golden JSON snapshots in tests/fixtures/ after the timestamp formatting bump, batch queue is fine.",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H18",
+    "prompt": "在 8 个示例配置 yaml 里把旧注释 # legacy 替换成 # v2，本周内合入即可。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H19",
+    "prompt": "Implement a standalone Rust B+ tree index with insert, range scan, and node split/merge plus 20 randomized property tests.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H20",
+    "prompt": "给 /api/missions 列表接口新增按 status 和 resident 筛选的查询参数，并补齐分页单测，我现在要联调。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H21",
+    "prompt": "修复 web/src/components/CostView.tsx 在空数组返回时折线图坐标轴 NaN 崩溃的 bug，并加一条回归单测。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H22",
+    "prompt": "Write a pure Python CSV-to-Parquet-like columnar encoder/decoder with RLE and dictionary compression and verify round-trip fidelity.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H23",
+    "prompt": "在 spec/cairn/rate_window.ca 实现滑动窗口限流计数单元，通过现有 cairnc 的 4 条边界 rule 并补齐 Rust 接线单测。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H24",
+    "prompt": "Build an HTTP/1.1 chunked transfer-encoding streaming parser in Rust with strict CRLF validation and 15 malformed-input unit tests.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H25",
+    "prompt": "定位一下本地 cron 清理脚本为什么跳过了超过 7 天的临时 tar 文件并修好，马上跑验证。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "H26",
+    "prompt": "给 spawn-cli 新增 `spawn features coupling` 子命令，调用已有的耦合分析模块并支持 `--json` 输出。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H27",
+    "prompt": "Implement a standalone GraphQL query lexer, recursive-descent parser, and AST pretty-printer with 30 spec fixture tests.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H28",
+    "prompt": "修复 oge-games/games/ember-core 里的 Boss 二阶段护盾血条在重新读档后未重置的 bug，立刻跑无头试玩验证。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "H29",
+    "prompt": "Add a dark-mode contrast audit check to scripts/ui-eval.mjs that flags WCAG AA failures on primary buttons.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H30",
+    "prompt": "实现一个带权重衰减和 LRU 淘汰的独立内存缓存模块，补全高并发读写 Mutex 单测，今天测试要用。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H31",
+    "prompt": "Write a CLI benchmark harness in Python to compare 3 tokenization libraries on 50k code snippets and print latency percentiles.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "none"
+  },
+  {
+    "id": "H32",
+    "prompt": "修掉 mobile_sms 轮询器在空响应时直接 panic 的局部空指针问题并加单测，我现在等着测。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "H33",
+    "prompt": "Write an offline replay analysis script over the last 14 days of task_gated logs comparing two retry backoff curves, save report to scratch.",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H34",
+    "prompt": "后台实现一个完整的独立 JSONPath 查询引擎（支持通配符、切片和过滤表达式）并跑通 40 组官方合规用例，明天验收。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H35",
+    "prompt": "Add 20 Playwright E2E regression tests covering Mission filter, sort, and pause flows in web/src/components/missions/, run in nightly CI.",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H36",
+    "prompt": "离线把现有的 Python 发票税额计算器翻译成 Cairn .ca 单元并用 Z3 验证舍入守恒，排到异步队列。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H37",
+    "prompt": "Implement a standalone A* + Jump Point Search pathfinder on 2D weighted grids with 25 correctness and benchmark tests, no rush.",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H38",
+    "prompt": "为 spawn-cas 的 FastCDC 分块器补齐边界输入 fuzz 语料和吞吐基准报告，下班前跑完就行。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H39",
+    "prompt": "Build an audio silence-trimmer and loudness normalizer CLI in Rust wrapping ffmpeg filters with 12 fixture tests, overnight batch.",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H40",
+    "prompt": "给现有 3 个 OGE 2D 游戏补齐通关回放契约和边界碰撞单测，放到空闲算力慢慢跑。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H41",
+    "prompt": "Implement a standalone Pratt expression parser and constant-folding optimizer for a small arithmetic DSL, deliver tomorrow morning.",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H42",
+    "prompt": "写一个离线统计工具分析近 30 天各节点磁盘与内存峰值趋势，生成 HTML 图表，本周内完成即可。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H43",
+    "prompt": "Add structured JSON logging and Prometheus metric counters to the standalone image-resizer service, async queue.",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H44",
+    "prompt": "实现一个带拓扑排序与环检测的独立任务 DAG 调度库并补 15 组随机图测试，明天早上看结果。",
+    "difficulty": "l2",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H45",
+    "prompt": "线上生产集群出现双主脑裂：lease_epoch 租约围栏在网络抖动后放行了过期节点写入，立刻定位共识围栏竞态并修复。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "H46",
+    "prompt": "Production alert right now: unauthenticated callers can bypass HMAC RBAC on /api/internal/relay via path normalization — patch and audit all auth middleware immediately.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "H47",
+    "prompt": "cairnc 编译器后端的 QF_NIA 区间抽象解释在处理负数取模溢出时错误消除了回绕守卫导致 soundness 漏洞，立刻修编译器内核并加证明回归。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H48",
+    "prompt": "Fix a subtle lock-free ring buffer memory-ordering bug (Acquire/Release vs SeqCst) causing lost wakeups under ARM64 weak memory model in production.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "H49",
+    "prompt": "D6 CAS 存储层在并行 GC 与增量快照并发执行时偶发误删仍被引用的数据块导致数据丢失，马上查清根因并加固围栏。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "H50",
+    "prompt": "Design and execute a zero-downtime PostgreSQL schema migration splitting spawn_events into range partitions with dual-read backwards compatibility and rollback safety.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H51",
+    "prompt": "线上正在报警：容器沙箱挂载顺序漏洞允许非特权任务覆写宿主 ~/.ssh/authorized_keys，立即封堵提权逃逸路径。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "implicit_interactive"
+  },
+  {
+    "id": "H52",
+    "prompt": "Diagnose a production PostgreSQL advisory-lock deadlock cycle between spawn-integrate, spawn-serve, and spawn-node-gateway across 4 crates, blocking deploys now.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H53",
+    "prompt": "跨 crate 重构 spawn-node-proto 与 spawn-node 线协议握手加密升级状态机，确保旧版本节点灰度期间零中断兼容。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H54",
+    "prompt": "Audit and fix a catastrophic-backtracking ReDoS vulnerability in our public webhook URL parser with a guaranteed O(n) DFA engine right now.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "trap_type": "short_but_L3"
+  },
+  {
+    "id": "H55",
+    "prompt": "对 Keep 密钥轮换协议和全舰队 mTLS 证书吊销链路做一次红队威胁建模与漏洞审计，明早提交报告。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "none"
+  },
+  {
+    "id": "H56",
+    "prompt": "Design a cross-crate crash-safe distributed transaction recovery protocol with formal BMC invariants in Cairn and deterministic fault injection, run overnight.",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H57",
+    "prompt": "修改 cairnc 的 Bitwuzla QF_BV 增量求解器调度与反例最小化内核，确保所有 64-bit 算术证明 soundness 无退化，后台批跑验收。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H58",
+    "prompt": "Conduct a formal liveness and starvation-freedom proof for multi-tenant fair-share scheduling under adversarial burst arrivals, deliver this week.",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "implicit_async"
+  },
+  {
+    "id": "H59",
+    "prompt": "重新设计跨节点联邦 Git 同步引擎的架构（含无损分叉归档、双亲合并证明与零停机协议演进），放到异步队列慢慢推进。",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  },
+  {
+    "id": "H60",
+    "prompt": "Research and prototype a theoretically sound worst-case O(log n) lock-free concurrent skip-list with epoch-based memory reclamation and Loom model checking, async.",
+    "difficulty": "l3",
+    "urgency": "async",
+    "trap_type": "heavy_decode"
+  }
+]
