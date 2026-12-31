@@ -509,9 +509,22 @@ fn pregate_scheduler_kernel_bounds_and_node_mapping() {
         ..Default::default()
     };
     let mapped = pregate::node_from_v1(&v1);
-    assert!(mapped.gate_capable && mapped.ready && mapped.active_grants == 0);
+    assert!(
+        mapped.gate_capable
+            && mapped.ready
+            && mapped.active_grants == 0
+            && mapped.free_slots == Some(4)
+    );
     v1.capacities = Some(serde_json::json!({"gate_sandbox": {"free": 3, "total": 4}}));
-    assert_eq!(pregate::node_from_v1(&v1).active_grants, 1);
+    let partially_used = pregate::node_from_v1(&v1);
+    assert_eq!(partially_used.active_grants, 1);
+    assert_eq!(partially_used.free_slots, Some(3));
+    assert_eq!(pregate::count_eligible_idle_nodes(&[partially_used]), 1);
+    v1.capacities = Some(serde_json::json!({"gate_sandbox": {"free": 0, "total": 4}}));
+    assert_eq!(
+        pregate::count_eligible_idle_nodes(&[pregate::node_from_v1(&v1)]),
+        0
+    );
     v1.drained = true;
     assert!(!pregate::node_from_v1(&v1).ready);
     v1.drained = false;
@@ -529,26 +542,31 @@ fn pregate_scheduler_admission_decisions() {
             gate_capable: true,
             ready: true,
             active_grants: 0,
+            free_slots: None,
         },
         pregate::PreGateNode {
             gate_capable: true,
             ready: true,
             active_grants: 1,
+            free_slots: None,
         },
         pregate::PreGateNode {
             gate_capable: false,
             ready: true,
             active_grants: 0,
+            free_slots: None,
         },
         pregate::PreGateNode {
             gate_capable: true,
             ready: false,
             active_grants: 0,
+            free_slots: None,
         },
         pregate::PreGateNode {
             gate_capable: true,
             ready: true,
             active_grants: -1,
+            free_slots: None,
         },
     ];
     assert_eq!(pregate::count_eligible_idle_nodes(&nodes), 1);
