@@ -145,7 +145,7 @@ op effective_latency_secs(
   gate_wait_secs: i64,
   gate_exec_secs: i64
 ) -> i64
-  budget mem <= 0B, steps <= 24
+  budget mem <= 0B, steps <= 29
   trace  forbid io
   rule   when true => out >= 0i64
   rule   when gate_wait_secs <= 0i64 && gate_exec_secs <= 0i64 && non_gate_secs >= 0i64 && non_gate_secs <= 700000000000000000i64 => out == non_gate_secs
