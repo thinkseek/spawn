@@ -1,7 +1,9 @@
 //! Speculative pre-gate admission and suite-aware floor helpers backed by the
 //! verified Cairn kernel `spec/cairn/gate_pregate_scheduler.ca`.
 
-use spawn_core::verified::GateSuite;
+use std::path::Path;
+
+use spawn_core::verified::{GateSuite, gate_suite_for};
 
 use super::gate_pregate_scheduler_verified::{
     SpawnGatePregateSchedulerPregateVerdict as PregateVerdict,
@@ -10,7 +12,113 @@ use super::gate_pregate_scheduler_verified::{
     spawn_gate_pregate_scheduler_decide_pregate_admission,
     spawn_gate_pregate_scheduler_node_is_idle_eligible,
 };
-use super::{GATE_SUITE_ENV, GATE_SUITE_WEB_DOCS_FAST, Mission, ScenarioFloor};
+use super::{Mission, ScenarioFloor, halt_naming};
+
+pub(super) const GATE_SUITE_ENV: &str = "SPAWN_GATE_SUITE";
+pub(super) const GATE_SUITE_FULL: &str = "full";
+pub(super) const GATE_SUITE_WEB_DOCS_FAST: &str = "web_docs_fast";
+
+fn has_ext_ci(path: &str, ext: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, e)| !e.contains('/') && e.eq_ignore_ascii_case(ext))
+}
+
+fn is_safe_repo_rel(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Classify candidate-vs-main paths via the Cairn-verified `gate_suite_for` kernel.
+/// Fails closed to `GateSuite::Full` for empty, invalid, Rust, SQL, script,
+/// protected `web/` config/scripts, SSOT docs pinned by Rust tests, or unknown paths.
+pub(super) fn classify_gate_suite(paths: &[String]) -> GateSuite {
+    let (mut rust, mut sql, mut script, mut other, mut web, mut docs) =
+        (false, false, false, false, false, false);
+    for raw in paths {
+        let path = raw.as_str();
+        if !is_safe_repo_rel(path) {
+            other = true;
+        } else if path.starts_with("crates/")
+            || has_ext_ci(path, "rs")
+            || matches!(
+                path,
+                "Cargo.toml"
+                    | "Cargo.lock"
+                    | "rust-toolchain"
+                    | "rustfmt.toml"
+                    | "clippy.toml"
+                    | ".clippy.toml"
+                    | ".cargo"
+            )
+            || path.starts_with("rust-toolchain.")
+            || path.starts_with(".cargo/")
+        {
+            rust = true;
+        } else if has_ext_ci(path, "sql") {
+            sql = true;
+        } else if path.starts_with("scripts/")
+            || path.starts_with("rsi/")
+            || path.starts_with("deploy/")
+            || has_ext_ci(path, "sh")
+            || has_ext_ci(path, "py")
+            || (has_ext_ci(path, "mjs")
+                && !path.starts_with("web/src/")
+                && !path.starts_with("web/test/"))
+        {
+            script = true;
+        } else if path.starts_with("web/src/")
+            || path.starts_with("web/test/")
+            || path == "web/index.html"
+        {
+            web = true;
+        } else if path.starts_with("docs/")
+            && !matches!(path, "docs/api.md" | "docs/SPAWN-MANUAL.tree.md")
+        {
+            docs = true;
+        } else {
+            other = true;
+        }
+    }
+    gate_suite_for(rust, sql, script, other, web, docs)
+}
+
+/// Record the Cairn-verified gate suite intent in `gate_env`.
+/// Probes, base checks, task-scoped scenarios, owner-candidate runs, and
+/// red-unsolved runs always fail closed to `full`.
+/// Note: protected `scripts/rsi/gate.sh` currently ignores `SPAWN_GATE_SUITE`
+/// and runs the full suite until wired on the protected side.
+pub(super) fn apply_gate_suite_env(
+    gate_env: &mut Vec<(String, String)>,
+    changed_paths: &[String],
+    probe: bool,
+    base_check_target: Option<&str>,
+    task_scenario: Option<&str>,
+) -> GateSuite {
+    let has_override = gate_env.iter().any(|(n, v)| {
+        matches!(
+            n.as_str(),
+            "SPAWN_GATE_RED_UNSOLVED" | "SPAWN_GATE_BASE_CHECK" | "SPAWN_GATE_OWNER_CANDIDATE"
+        ) && !v.is_empty()
+    });
+    let allowed = !probe && base_check_target.is_none() && task_scenario.is_none() && !has_override;
+    let suite = if allowed {
+        classify_gate_suite(changed_paths)
+    } else {
+        GateSuite::Full
+    };
+    gate_env.retain(|(n, _)| n != GATE_SUITE_ENV);
+    let value = match suite {
+        GateSuite::Full => GATE_SUITE_FULL,
+        GateSuite::WebDocsFastPath => GATE_SUITE_WEB_DOCS_FAST,
+    };
+    gate_env.push((GATE_SUITE_ENV.to_string(), value.to_string()));
+    suite
+}
 
 /// Reduced scenario set enforced when `SPAWN_GATE_SUITE=web_docs_fast` is active
 /// (preparing for protected `scripts/rsi/gate.sh` wiring).
@@ -19,18 +127,6 @@ pub(super) const WEB_DOCS_FAST_SCENARIOS: &[&str] =
 
 pub(super) fn is_web_docs_fast_scenario(name: &str) -> bool {
     WEB_DOCS_FAST_SCENARIOS.contains(&name)
-}
-
-/// Parse `SPAWN_GATE_SUITE`, failing closed to `GateSuite::Full` for unset or unknown values.
-pub(super) fn parse_gate_suite_env(raw: Option<&str>) -> GateSuite {
-    match raw.map(str::trim) {
-        Some(GATE_SUITE_WEB_DOCS_FAST) => GateSuite::WebDocsFastPath,
-        _ => GateSuite::Full,
-    }
-}
-
-pub(super) fn active_gate_suite_from_env() -> GateSuite {
-    parse_gate_suite_env(crate::config::env_value(GATE_SUITE_ENV).as_deref())
 }
 
 fn fast_suite_floor_names<'a>(then: &'a [String]) -> Vec<&'a str> {
@@ -77,7 +173,7 @@ pub(super) fn floor_reason_for_suite(
     })
 }
 
-pub(super) fn floor_gone_for_suite(
+pub(crate) fn floor_gone_for_suite(
     mission: &Mission,
     now: &[String],
     suite: GateSuite,
@@ -106,6 +202,65 @@ pub(super) fn floor_gone_for_suite(
     gone.sort();
     gone.dedup();
     Some(gone)
+}
+
+pub(super) fn run_scenarios_for_suite(
+    mission: &Mission,
+    dir_names: &[String],
+    suite: GateSuite,
+) -> Vec<String> {
+    let mut names: Vec<String> = match suite {
+        GateSuite::Full => dir_names.to_vec(),
+        GateSuite::WebDocsFastPath => {
+            let has_fast_floor = match mission.scenario_floor_state() {
+                Ok(ScenarioFloor::Set {
+                    names: Some(then), ..
+                }) => !fast_suite_floor_names(then).is_empty(),
+                _ => dir_names.iter().any(|n| is_web_docs_fast_scenario(n)),
+            };
+            if has_fast_floor {
+                dir_names
+                    .iter()
+                    .filter(|n| is_web_docs_fast_scenario(n))
+                    .cloned()
+                    .collect()
+            } else {
+                dir_names.to_vec()
+            }
+        }
+    };
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub(super) fn per_run_floor_halt(
+    mission: &Mission,
+    dir_names: &[String],
+    suite: GateSuite,
+) -> Option<(String, Option<Vec<String>>)> {
+    let run_names = run_scenarios_for_suite(mission, dir_names, suite);
+    let run_count = u32::try_from(run_names.len()).unwrap_or(u32::MAX);
+    let reason = floor_reason_for_suite(mission, run_count, suite)?;
+    let gone = floor_gone_for_suite(mission, &run_names, suite);
+    Some((reason, gone))
+}
+
+pub(super) fn halt_for_run_floor(
+    store: &spawn_postgres::PostgresStore,
+    mission: &Mission,
+    scenarios: &Path,
+    suite: GateSuite,
+) -> Result<bool, String> {
+    let dir_names = match &mission.scenarios_now {
+        Some(names) => names.clone(),
+        None => crate::gate::scenario_names(scenarios)?,
+    };
+    if let Some((reason, gone)) = per_run_floor_halt(mission, &dir_names, suite) {
+        halt_naming(store, mission, &reason, gone)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub(super) fn admission_wait_reason(

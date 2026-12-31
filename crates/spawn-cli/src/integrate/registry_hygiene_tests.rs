@@ -214,15 +214,6 @@ fn gate_suite_env_selection_and_overrides_fail_closed() {
 fn suite_aware_floor_reason_and_floor_gone() {
     use spawn_core::verified::GateSuite;
 
-    assert_eq!(parse_gate_suite_env(None), GateSuite::Full);
-    assert_eq!(parse_gate_suite_env(Some("")), GateSuite::Full);
-    assert_eq!(parse_gate_suite_env(Some("full")), GateSuite::Full);
-    assert_eq!(parse_gate_suite_env(Some("unknown")), GateSuite::Full);
-    assert_eq!(
-        parse_gate_suite_env(Some(" web_docs_fast ")),
-        GateSuite::WebDocsFastPath
-    );
-
     let named: Mission = serde_json::from_value(serde_json::json!({
         "id": 1,
         "gate": "/g",
@@ -297,6 +288,183 @@ fn suite_aware_floor_reason_and_floor_gone() {
     );
     assert!(floor_reason_for_suite(&legacy, 2, GateSuite::WebDocsFastPath).is_some());
     assert!(floor_reason_for_suite(&legacy, 6, GateSuite::Full).is_some());
+}
+
+fn mission_32() -> (Vec<String>, Mission) {
+    let mut all_32: Vec<String> = strs(&[
+        "check-web.sh",
+        "check-features.sh",
+        "check-code-health.sh",
+        "check-tests.sh",
+    ]);
+    for i in 1..=28 {
+        all_32.push(format!("{i:03}.sh"));
+    }
+    assert_eq!(all_32.len(), 32);
+    let mission: Mission = serde_json::from_value(serde_json::json!({
+        "id": 1,
+        "gate": "/g",
+        "accept": "gate",
+        "scenario_floor": 32,
+        "scenario_names": all_32
+    }))
+    .unwrap();
+    (all_32, mission)
+}
+
+#[test]
+fn per_run_gate_suite_floor_check_web_docs_fast_vs_full_on_32_scenario_mission() {
+    use spawn_core::verified::GateSuite;
+
+    let (all_32, mission32) = mission_32();
+    let legacy32: Mission = serde_json::from_value(serde_json::json!({
+        "id": 2,
+        "gate": "/g",
+        "accept": "gate",
+        "scenario_floor": 32
+    }))
+    .unwrap();
+
+    let fast_suite = apply_gate_suite_env(
+        &mut Vec::new(),
+        &strs(&["web/src/App.tsx"]),
+        false,
+        None,
+        None,
+    );
+    let full_suite = apply_gate_suite_env(
+        &mut Vec::new(),
+        &strs(&["crates/spawn-cli/src/integrate.rs"]),
+        false,
+        None,
+        None,
+    );
+    let probe_suite = apply_gate_suite_env(
+        &mut Vec::new(),
+        &strs(&["web/src/App.tsx"]),
+        true,
+        None,
+        None,
+    );
+    let base_check_suite = apply_gate_suite_env(
+        &mut Vec::new(),
+        &strs(&["web/src/App.tsx"]),
+        false,
+        Some("check-tests.sh"),
+        None,
+    );
+    assert_eq!(fast_suite, GateSuite::WebDocsFastPath);
+    assert_eq!(
+        (full_suite, probe_suite, base_check_suite),
+        (GateSuite::Full, GateSuite::Full, GateSuite::Full)
+    );
+
+    let fast_now = strs(&["check-web.sh", "check-features.sh", "check-code-health.sh"]);
+    // web_docs_fast with 3 scenarios on scenario_floor=32 does NOT falsely halt.
+    assert_eq!(floor_reason(&mission32, 3, fast_suite), None);
+    assert_eq!(halt_reason_for_suite(&mission32, 3, fast_suite), None);
+    assert_eq!(
+        floor_gone(&mission32, &fast_now, fast_suite),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        pregate::per_run_floor_halt(&mission32, &fast_now, fast_suite),
+        None
+    );
+    assert_eq!(
+        pregate::per_run_floor_halt(&mission32, &all_32, fast_suite),
+        None
+    );
+    assert_eq!(floor_reason(&legacy32, 3, fast_suite), None);
+    assert_eq!(halt_reason_for_suite(&legacy32, 3, fast_suite), None);
+    assert_eq!(
+        pregate::per_run_floor_halt(&legacy32, &fast_now, fast_suite),
+        None
+    );
+
+    // full with 3 scenarios on scenario_floor=32 fails closed as before.
+    assert!(floor_reason(&mission32, 3, full_suite).is_some_and(|r| r.contains("from 32 to 3")));
+    assert!(
+        halt_reason_for_suite(&mission32, 3, full_suite)
+            .is_some_and(|r| r.contains("from 32 to 3"))
+    );
+    assert!(halt_reason(&mission32, 3).is_some_and(|r| r.contains("from 32 to 3")));
+    assert_eq!(
+        floor_gone(&mission32, &fast_now, full_suite).map(|g| g.len()),
+        Some(29)
+    );
+    let (reason, gone) =
+        pregate::per_run_floor_halt(&mission32, &fast_now, full_suite).expect("full must halt");
+    assert!(reason.contains("from 32 to 3"), "{reason}");
+    assert_eq!(gone.map(|g| g.len()), Some(29));
+    assert!(floor_reason(&legacy32, 3, full_suite).is_some());
+    assert!(matches!(
+        pregate::per_run_floor_halt(&legacy32, &fast_now, full_suite),
+        Some((_, None))
+    ));
+}
+
+#[test]
+fn per_run_gate_suite_floor_edge_cases_spoofing_abort_and_non_web() {
+    use spawn_core::verified::GateSuite;
+
+    let (_, mission32) = mission_32();
+    let fast_suite = GateSuite::WebDocsFastPath;
+
+    // Missing fast-path scenario fails closed on web_docs_fast.
+    let missing_web = strs(&["check-features.sh", "check-code-health.sh"]);
+    assert!(
+        floor_reason(&mission32, 2, fast_suite)
+            .is_some_and(|r| r.contains("from 3 to 2") && r.contains("web_docs_fast"))
+    );
+    assert_eq!(
+        floor_gone(&mission32, &missing_web, fast_suite),
+        Some(strs(&["check-web.sh"]))
+    );
+    let (reason, gone) =
+        pregate::per_run_floor_halt(&mission32, &missing_web, fast_suite).expect("missing web");
+    assert!(
+        reason.contains("from 3 to 2") && reason.contains("web_docs_fast"),
+        "{reason}"
+    );
+    assert_eq!(gone, Some(strs(&["check-web.sh"])));
+
+    // Duplicate spoofing does not satisfy the 3-scenario fast-path floor.
+    let dup_spoof = strs(&["check-web.sh", "check-web.sh", "check-web.sh"]);
+    let (_, gone) =
+        pregate::per_run_floor_halt(&mission32, &dup_spoof, fast_suite).expect("dup spoof");
+    assert_eq!(
+        gone,
+        Some(strs(&["check-code-health.sh", "check-features.sh"]))
+    );
+
+    // Unrelated scenario spoofing does not satisfy the 3-scenario fast-path floor.
+    let unrelated_spoof = strs(&["001.sh", "check-features.sh", "check-code-health.sh"]);
+    let (_, gone) = pregate::per_run_floor_halt(&mission32, &unrelated_spoof, fast_suite)
+        .expect("unrelated spoof");
+    assert_eq!(gone, Some(strs(&["check-web.sh"])));
+
+    // Abort-streak precedence holds even on web_docs_fast.
+    let mut aborted32 = mission32.clone();
+    aborted32.gate_aborts = 3;
+    assert!(halt_reason_for_suite(&aborted32, 3, fast_suite).is_some_and(|r| r.contains("aborts")));
+
+    // Non-spawn mission without web/docs scenarios checks its full scenario list.
+    let non_web: Mission = serde_json::from_value(serde_json::json!({
+        "id": 3,
+        "gate": "/g",
+        "accept": "gate",
+        "scenario_floor": 2,
+        "scenario_names": ["a.sh", "b.sh"]
+    }))
+    .unwrap();
+    assert_eq!(
+        pregate::per_run_floor_halt(&non_web, &strs(&["a.sh", "b.sh"]), fast_suite),
+        None
+    );
+    let (_, gone) =
+        pregate::per_run_floor_halt(&non_web, &strs(&["a.sh"]), fast_suite).expect("non-web halt");
+    assert_eq!(gone, Some(strs(&["b.sh"])));
 }
 
 #[test]

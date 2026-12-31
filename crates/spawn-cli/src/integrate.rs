@@ -914,23 +914,28 @@ fn metric_only(verdict: &gate::Verdict) -> bool {
     verdict.metric.is_some() && verdict.reason.trim() == "scenario fails on the candidate"
 }
 
+pub(crate) use pregate::floor_gone_for_suite as floor_gone;
+use pregate::floor_reason_for_suite as floor_reason;
+use pregate::{GATE_SUITE_ENV, GATE_SUITE_FULL, apply_gate_suite_env};
+#[cfg(test)]
+use pregate::{
+    GATE_SUITE_WEB_DOCS_FAST, classify_gate_suite, floor_gone_for_suite, floor_reason_for_suite,
+};
+use spawn_core::verified::GateSuite;
+
 pub(crate) fn halt_reason(mission: &Mission, scenarios: u32) -> Option<String> {
+    halt_reason_for_suite(mission, scenarios, GateSuite::Full)
+}
+
+pub(crate) fn halt_reason_for_suite(
+    mission: &Mission,
+    scenarios: u32,
+    suite: GateSuite,
+) -> Option<String> {
     if mission.gate_aborts >= HALT_AFTER {
         return Some(format!("{} gate aborts in a row", mission.gate_aborts));
     }
-    floor_reason(mission, scenarios)
-}
-
-#[cfg(test)]
-use pregate::parse_gate_suite_env;
-use pregate::{active_gate_suite_from_env, floor_gone_for_suite, floor_reason_for_suite};
-
-fn floor_reason(mission: &Mission, scenarios: u32) -> Option<String> {
-    floor_reason_for_suite(mission, scenarios, active_gate_suite_from_env())
-}
-
-pub(crate) fn floor_gone(mission: &Mission, now: &[String]) -> Option<Vec<String>> {
-    floor_gone_for_suite(mission, now, active_gate_suite_from_env())
+    floor_reason(mission, scenarios, suite)
 }
 
 fn exp_backoff(base: Duration, max: Duration, count: u32) -> Duration {
@@ -3859,8 +3864,8 @@ impl Integrator {
         let names = gate::scenario_names(&scenarios)?;
         let count = u32::try_from(names.len()).unwrap_or(u32::MAX);
         if let Some(reason) = halt_reason(mission, count) {
-            let gone = (floor_reason(mission, count).as_ref() == Some(&reason))
-                .then(|| floor_gone(mission, &names))
+            let gone = (floor_reason(mission, count, GateSuite::Full).as_ref() == Some(&reason))
+                .then(|| floor_gone(mission, &names, GateSuite::Full))
                 .flatten();
             return halt_naming(store, mission, &reason, gone).map(|()| false);
         }
@@ -4329,6 +4334,16 @@ impl<'a> VerdictSink<'a> {
         let mut meta = self.meta.borrow_mut();
         meta.impacted_crates = impacted;
         meta.changed_paths = changed_paths;
+    }
+
+    fn set_verdict_meta(&self, v: &gate::Verdict) {
+        let mut m = self.meta.borrow_mut();
+        m.flakes.clone_from(&v.flakes);
+        m.red_scenarios.clone_from(&v.main_red_scenarios);
+        m.quarantined.clone_from(&v.quarantined);
+        m.passed.clone_from(&v.passed);
+        m.reused.clone_from(&v.reused);
+        m.verified_tests.clone_from(&v.verified_tests);
     }
 
     fn stamp_gate_ms(&self, verdict: &str, rec: &mut Value) {
@@ -5683,14 +5698,14 @@ impl Judge {
         if !impacted.is_empty() {
             gate_env.push(("SPAWN_GATE_IMPACTED_CRATES".to_string(), impacted.join(",")));
         }
-        apply_gate_suite_env(
+        let suite = apply_gate_suite_env(
             &mut gate_env,
             &changed_paths,
             sink.probe,
             base_check_target.as_deref(),
             req.task.scenario.as_deref(),
         );
-        (gate_env, head_env, base_check_target)
+        (gate_env, head_env, base_check_target, suite)
     }
 
     fn run_candidate_gate(
@@ -5793,7 +5808,10 @@ impl Judge {
         }
         materialize_candidate(req.store, &self.root, req.mirror, &candidate)?;
         let scenario = task_scenario(scenarios, req.task.scenario.as_deref());
-        let (gate_env, head_env, base_check_target) = self.build_gate_envs(&sink, scenarios);
+        let (gate_env, head_env, base_check_target, suite) = self.build_gate_envs(&sink, scenarios);
+        if pregate::halt_for_run_floor(req.store, req.mission, scenarios, suite)? {
+            return Ok(());
+        }
         let gate_path = pinned(&resolve_gate_script(&self.gate, scenarios));
         let test_database = needs_test_database(scenarios);
         let started = self.adopted.as_ref().map_or_else(now_ms, |a| a.started_ms);
@@ -5812,13 +5830,7 @@ impl Judge {
             );
         }
         if let Ok(v) = &judged {
-            let mut m = sink.meta.borrow_mut();
-            m.flakes.clone_from(&v.flakes);
-            m.red_scenarios.clone_from(&v.main_red_scenarios);
-            m.quarantined.clone_from(&v.quarantined);
-            m.passed.clone_from(&v.passed);
-            m.reused.clone_from(&v.reused);
-            m.verified_tests.clone_from(&v.verified_tests);
+            sink.set_verdict_meta(v);
         }
         if let (Some(expected), Some(passed)) =
             (base_check_target.as_deref(), base_check.as_deref())
@@ -7664,112 +7676,6 @@ enum PreGateHygieneOutcome {
     Rejected(String),
 }
 
-pub(super) const GATE_SUITE_ENV: &str = "SPAWN_GATE_SUITE";
-pub(super) const GATE_SUITE_FULL: &str = "full";
-pub(super) const GATE_SUITE_WEB_DOCS_FAST: &str = "web_docs_fast";
-
-fn has_ext_ci(path: &str, ext: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, e)| !e.contains('/') && e.eq_ignore_ascii_case(ext))
-}
-
-fn is_safe_repo_rel(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.ends_with('/')
-        && !path.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
-        && path
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
-}
-
-/// Classify candidate-vs-main paths via the Cairn-verified `gate_suite_for` kernel.
-/// Fails closed to `GateSuite::Full` for empty, invalid, Rust, SQL, script,
-/// protected `web/` config/scripts, SSOT docs pinned by Rust tests, or unknown paths.
-pub(super) fn classify_gate_suite(paths: &[String]) -> spawn_core::verified::GateSuite {
-    let (mut rust, mut sql, mut script, mut other, mut web, mut docs) =
-        (false, false, false, false, false, false);
-    for raw in paths {
-        let path = raw.as_str();
-        if !is_safe_repo_rel(path) {
-            other = true;
-        } else if path.starts_with("crates/")
-            || has_ext_ci(path, "rs")
-            || matches!(
-                path,
-                "Cargo.toml"
-                    | "Cargo.lock"
-                    | "rust-toolchain"
-                    | "rustfmt.toml"
-                    | "clippy.toml"
-                    | ".clippy.toml"
-                    | ".cargo"
-            )
-            || path.starts_with("rust-toolchain.")
-            || path.starts_with(".cargo/")
-        {
-            rust = true;
-        } else if has_ext_ci(path, "sql") {
-            sql = true;
-        } else if path.starts_with("scripts/")
-            || path.starts_with("rsi/")
-            || path.starts_with("deploy/")
-            || has_ext_ci(path, "sh")
-            || has_ext_ci(path, "py")
-            || (has_ext_ci(path, "mjs")
-                && !path.starts_with("web/src/")
-                && !path.starts_with("web/test/"))
-        {
-            script = true;
-        } else if path.starts_with("web/src/")
-            || path.starts_with("web/test/")
-            || path == "web/index.html"
-        {
-            web = true;
-        } else if path.starts_with("docs/")
-            && !matches!(path, "docs/api.md" | "docs/SPAWN-MANUAL.tree.md")
-        {
-            docs = true;
-        } else {
-            other = true;
-        }
-    }
-    spawn_core::verified::gate_suite_for(rust, sql, script, other, web, docs)
-}
-
-/// Record the Cairn-verified gate suite intent in `gate_env`.
-/// Probes, base checks, task-scoped scenarios, owner-candidate runs, and
-/// red-unsolved runs always fail closed to `full`.
-/// Note: protected `scripts/rsi/gate.sh` currently ignores `SPAWN_GATE_SUITE`
-/// and runs the full suite until wired on the protected side.
-pub(super) fn apply_gate_suite_env(
-    gate_env: &mut Vec<(String, String)>,
-    changed_paths: &[String],
-    probe: bool,
-    base_check_target: Option<&str>,
-    task_scenario: Option<&str>,
-) -> spawn_core::verified::GateSuite {
-    let has_override = gate_env.iter().any(|(n, v)| {
-        matches!(
-            n.as_str(),
-            "SPAWN_GATE_RED_UNSOLVED" | "SPAWN_GATE_BASE_CHECK" | "SPAWN_GATE_OWNER_CANDIDATE"
-        ) && !v.is_empty()
-    });
-    let allowed = !probe && base_check_target.is_none() && task_scenario.is_none() && !has_override;
-    let suite = if allowed {
-        classify_gate_suite(changed_paths)
-    } else {
-        spawn_core::verified::GateSuite::Full
-    };
-    gate_env.retain(|(n, _)| n != GATE_SUITE_ENV);
-    let value = match suite {
-        spawn_core::verified::GateSuite::Full => GATE_SUITE_FULL,
-        spawn_core::verified::GateSuite::WebDocsFastPath => GATE_SUITE_WEB_DOCS_FAST,
-    };
-    gate_env.push((GATE_SUITE_ENV.to_string(), value.to_string()));
-    suite
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PreGateHygieneViolation {
     pub(super) invariant: &'static str,
@@ -8274,7 +8180,7 @@ fn parse_git_diff_entry(
 }
 
 type EnvPairs = Vec<(String, String)>;
-type GateEnvs = (EnvPairs, EnvPairs, Option<String>);
+type GateEnvs = (EnvPairs, EnvPairs, Option<String>, GateSuite);
 type HygieneData = (
     Vec<spawn_core::coord::MerkleFileChange>,
     Vec<spawn_core::coord::ProductionSource>,
