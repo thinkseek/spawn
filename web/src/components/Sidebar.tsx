@@ -1,4 +1,5 @@
 import {
+  Bot,
   ChevronRight,
   Command,
   FolderKanban,
@@ -7,12 +8,12 @@ import {
   Lock,
   LogOut,
   Menu,
-  MessageSquare,
   MessageSquareText,
   Monitor,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Radar,
   Settings,
   Sun,
   WifiOff,
@@ -70,8 +71,8 @@ interface SidebarProps {
 const ENTRY_ICONS: Record<PrimaryEntryId, ReactNode> = {
   home: <House size={15} />,
   projects: <FolderKanban size={15} />,
-  chat: <MessageSquare size={15} />,
-  automation: <Workflow size={15} />,
+  agents: <Bot size={15} />,
+  observe: <Radar size={15} />,
   settings: <Settings size={15} />,
 };
 const THEME_ICON = { system: Monitor, light: Sun, dark: Moon } as const;
@@ -155,6 +156,11 @@ function SideTabList(p: {
 }) {
   const { locale, t } = useLocale();
   const activeEntry = primaryEntryOf(p.view);
+  // `#/automation` is grouped under Observe, but keeps a direct sidebar quick link
+  // (and its own aria-current page marker) so the legacy #/automation hash stays
+  // one click away and addressable in both desktop and mobile navigation.
+  const onAutomation = p.view === "automation";
+  const automationLabel = navLabel("automation", locale);
   return (
     <nav aria-label={t("主导航", "Sections")} className="px-2 pt-2.5 pb-2">
       <div className="space-y-0.5">
@@ -168,7 +174,7 @@ function SideTabList(p: {
               type="button"
               onClick={() => p.onNavigate(entry.defaultView)}
               {...intentProps(entry.defaultView)}
-              aria-current={active ? "page" : undefined}
+              aria-current={active && !onAutomation ? "page" : undefined}
               title={p.compact ? label : undefined}
               aria-label={p.compact ? label : undefined}
               className={cx(
@@ -197,6 +203,29 @@ function SideTabList(p: {
             </button>
           );
         })}
+      </div>
+      <div className="mt-1.5 border-t border-sidebar-border/50 pt-1.5">
+        <button
+          type="button"
+          onClick={() => p.onNavigate("automation")}
+          {...intentProps("automation")}
+          aria-current={onAutomation ? "page" : undefined}
+          title={p.compact ? automationLabel : undefined}
+          aria-label={p.compact ? automationLabel : undefined}
+          className={cx(
+            "relative flex h-7 w-full items-center rounded-control text-left text-caption transition-colors pointer-coarse:h-10",
+            p.compact ? "justify-center px-0" : "gap-2 pl-8 pr-2.5",
+            FOCUS_RING_INSET,
+            onAutomation
+              ? "bg-surface-selected font-semibold text-foreground"
+              : "font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+          )}
+        >
+          <span className={onAutomation ? "text-foreground" : "text-faint-foreground"}>
+            <Workflow size={13} />
+          </span>
+          {!p.compact && <span className="min-w-0 truncate">{automationLabel}</span>}
+        </button>
       </div>
     </nav>
   );
@@ -462,7 +491,9 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
           </span>
         </button>
         <span className="min-w-0 flex-1 truncate text-body font-semibold text-foreground">
-          {navLabel(primaryEntryOf(p.view) ?? p.view, locale)}
+          {p.view === "automation"
+            ? navLabel("automation", locale)
+            : navLabel(primaryEntryOf(p.view) ?? p.view, locale)}
         </span>
         <OfflineNote transport={p.transport} compact />
         <MasterAction readOnly={p.readOnly ?? false} onOpenMaster={p.onOpenMaster} variant="mobile" />

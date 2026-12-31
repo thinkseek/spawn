@@ -19,7 +19,7 @@ export type NavView =
   | "show"
   | "push";
 
-export type PrimaryEntryId = "home" | "projects" | "chat" | "automation" | "settings";
+export type PrimaryEntryId = "home" | "projects" | "agents" | "observe" | "settings";
 
 export interface PrimaryNavEntry {
   id: PrimaryEntryId;
@@ -48,7 +48,7 @@ export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
     },
   },
   {
-    id: "chat",
+    id: "agents",
     defaultView: "agents",
     views: ["agents", "sessions", "terminal"],
     description: {
@@ -57,21 +57,21 @@ export const FIVE_ENTRIES: readonly PrimaryNavEntry[] = [
     },
   },
   {
-    id: "automation",
-    defaultView: "automation",
-    views: ["automation"],
+    id: "observe",
+    defaultView: "hardware",
+    views: ["hardware", "scorecard", "grading", "cost", "automation"],
     description: {
-      zh: "运行中的任务线、常驻循环与执行记录",
-      en: "Active task lines, resident loops and execution records",
+      zh: "硬件遥测、系统评分卡、模型评估路由、费用与自动化执行记录",
+      en: "Hardware telemetry, scorecard, evaluator & routing, cost and automation runs",
     },
   },
   {
     id: "settings",
     defaultView: "settings",
-    views: ["settings", "cost", "hardware", "scorecard", "grading"],
+    views: ["settings"],
     description: {
-      zh: "订阅、策略、费用、硬件与系统诊断",
-      en: "Subscriptions, policies, cost, hardware and diagnostics",
+      zh: "只读订阅凭据、策略与访问控制",
+      en: "Read-only subscription credentials, policies and access control",
     },
   },
 ];
@@ -156,6 +156,26 @@ export const routeContextFromHash = (hash: string): RouteContext => ({
   taskId: positiveIdParam(hash, "task"),
   from: safeInternalHash(queryParam(hash, "from")),
 });
+
+export type GradingTab = "rsi" | "models" | "replay";
+export const GRADING_TABS: readonly GradingTab[] = ["rsi", "models", "replay"];
+
+export function gradingTabFromHash(hash: string): GradingTab {
+  const explicit = GRADING_TABS.find((t) => t === queryParam(hash, "tab"));
+  if (explicit) return explicit;
+  return positiveIdParam(hash, "task") !== null ? "replay" : "rsi";
+}
+
+export function gradingHashForTab(tab: GradingTab, currentHash = ""): string {
+  const params = new URLSearchParams();
+  if (tab !== "rsi") params.set("tab", tab);
+  const { missionId, taskId, from } = routeContextFromHash(currentHash);
+  if (missionId !== null) params.set("mission", String(missionId));
+  if (taskId !== null) params.set("task", String(taskId));
+  if (from !== null) params.set("from", from);
+  const qs = params.toString();
+  return qs ? `#/grading?${qs}` : "#/grading";
+}
 
 export function missionTargetFromHash(hash: string): MissionTarget {
   const { missionId, taskId } = routeContextFromHash(hash);
@@ -307,10 +327,12 @@ export function hashFor(route: Route, current = ""): string {
           ? "#/cost?tab=roi"
           : "#/cost";
       break;
+    case "grading":
+      base = gradingHashForTab(gradingTabFromHash(current), current);
+      break;
     case "graft":
     case "missions":
     case "automation":
-    case "grading":
       base = `#/${route.view}`;
       break;
     default: {

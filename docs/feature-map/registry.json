@@ -4433,7 +4433,7 @@
       "title": "Web Shell, Routing, Auth Token & Design System",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "React/Vite/Tailwind app shell, routing (seven listed views, retired routes redirected), sidebar & mobile nav, design tokens, affectUI & reusable UI primitives (`useNow` among them), ETag fetch client, pnpm frozen install, and contrast verification.",
+      "summary": "React/Vite/Tailwind app shell, routing (15 NavView routes under five primary entries Home / Projects / Agents / Observe / Settings, legacy `#/chat` & `#/settings/*` hashes preserved, retired routes redirected), sidebar & mobile nav, design tokens, affectUI & reusable UI primitives (`useNow` among them), ETag fetch client, pnpm frozen install, and contrast verification.",
       "files": [
         "rsi/backlog/119.json",
         "rsi/backlog/120.json",
@@ -4569,7 +4569,8 @@
         "commits": [],
         "tests": [
           "web/test/validated.test.ts",
-          "web/test/primitiveStyleLint.test.ts"
+          "web/test/primitiveStyleLint.test.ts",
+          "web/test/navigation.test.ts"
         ],
         "deploys": [],
         "artifacts": [
@@ -4927,7 +4928,7 @@
       "title": "Web Scorecard & Token Cost Dashboards",
       "kind": "capability",
       "parent": "domain-dashboard-web",
-      "summary": "Scorecard view, fleet decisions breakdown, cost dashboard, per-landing cost & token-reach formatting, and node-backed cost contract tests.",
+      "summary": "Scorecard view, fleet decisions breakdown, cost dashboard, per-landing cost & token-reach formatting, and node-backed cost contract tests. The `#/grading` evaluator splits into three tabs (`RSI 闭环 / 模型与路由 / 任务回放`, `?tab=rsi|models|replay`) with a shared 5-dimension status strip and contextual brief at top (`evaluatorSummary.ts`) and `overall_score` demoted to a subtitle badge.",
       "files": [
         "crates/spawn-cli/tests/cost_page.rs",
         "rsi/backlog/041.json",
@@ -4955,6 +4956,7 @@
         "web/src/components/scorecard/ScorecardView.tsx",
         "web/src/components/scorecard/SystemFriction.tsx",
         "web/src/cost.ts",
+        "web/src/evaluatorSummary.ts",
         "web/src/fleetDecisions.ts",
         "web/src/scorecard.ts",
         "web/src/scorecardFormat.ts",
@@ -5002,7 +5004,8 @@
           "web/test/abExperiments.test.ts",
           "web/test/costScore.test.ts",
           "web/test/deliveryScorecard.test.ts",
-          "web/e2e/journeys.mjs"
+          "web/e2e/journeys.mjs",
+          "web/test/webRenderSmoke.test.ts"
         ],
         "deploys": [],
         "artifacts": [],

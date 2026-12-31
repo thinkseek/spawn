@@ -1281,9 +1281,9 @@ function DashboardShellBody(p: {
             focusedProjectId,
           ),
         }
-      : primaryEntry === "chat"
+      : primaryEntry === "agents"
         ? {
-            label: t("对话分区", "Chat sections"),
+            label: t("代理分区", "Agent sections"),
             tabs: [
               makeTab("agents", "实时对话与终端", "Live & Terminal", { view: "agents", detail: null }, view === "agents"),
               makeTab("sessions", "会话与调用链", "Sessions & Traces", { view: "sessions", detail: null }, view === "sessions"),
@@ -1296,19 +1296,26 @@ function DashboardShellBody(p: {
               routeContext.missionId ?? activeProjectId,
             ),
           }
-        : primaryEntry === "settings"
+        : primaryEntry === "observe"
           ? {
-              label: t("设置分区", "Settings sections"),
+              label: t("观测分区", "Observe sections"),
               tabs: [
-                makeTab("subscriptions", "订阅", "Subscriptions", { view: "settings", detail: "subscriptions" }, view === "settings" && route.detail !== "policies", undefined, undefined, "订阅", "Subs"),
-                makeTab("policies", "策略与访问", "Policies & Access", { view: "settings", detail: "policies" }, view === "settings" && route.detail === "policies", undefined, undefined, "策略", "Policies"),
-                makeTab("cost", "费用", "Cost", { view: "cost", detail: null }, view === "cost"),
                 makeTab("hardware", "硬件", "Hardware", { view: "hardware", detail: null }, view === "hardware", undefined, undefined, "硬件", "Nodes"),
-                makeTab("grading", "评估与路由", "Evaluator", { view: "grading", detail: null }, view === "grading", undefined, undefined, "评估", "Eval"),
                 makeTab("scorecard", "系统评分卡", "Scorecard", { view: "scorecard", detail: null }, view === "scorecard", undefined, undefined, "评分卡", "Score"),
+                makeTab("grading", "评估与路由", "Evaluator", { view: "grading", detail: null }, view === "grading", undefined, undefined, "评估", "Eval"),
+                makeTab("cost", "费用", "Cost", { view: "cost", detail: null }, view === "cost"),
+                makeTab("automation", "自动化", "Automation", { view: "automation", detail: null }, view === "automation"),
               ],
             }
-          : null;
+          : primaryEntry === "settings"
+            ? {
+                label: t("设置分区", "Settings sections"),
+                tabs: [
+                  makeTab("subscriptions", "订阅", "Subscriptions", { view: "settings", detail: "subscriptions" }, view === "settings" && route.detail !== "policies", undefined, undefined, "订阅", "Subs"),
+                  makeTab("policies", "策略与访问", "Policies & Access", { view: "settings", detail: "policies" }, view === "settings" && route.detail === "policies", undefined, undefined, "策略", "Policies"),
+                ],
+              }
+            : null;
 
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-app-shell text-label text-foreground md:flex-row">
@@ -1440,7 +1447,7 @@ function DashboardShellBody(p: {
                   onNavigateHash={navigateHash}
                 />
               ) : view === "grading" ? (
-                <GradingView initialMissionId={routeContext.missionId} initialTaskId={routeContext.taskId} />
+                <GradingView initialMissionId={routeContext.missionId} initialTaskId={routeContext.taskId} onNavigateHash={navigateHash} />
               ) : view === "features" ? (
                 <FeatureMapView
                   onOpenSession={selectSession}

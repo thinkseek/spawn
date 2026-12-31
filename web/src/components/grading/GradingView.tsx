@@ -33,7 +33,13 @@ import {
   type SkillGrade,
   type TopDownTierId,
 } from "../../grading.ts";
-import { hashFor } from "../../navigation.ts";
+import {
+  gradingHashForTab,
+  gradingTabFromHash,
+  hashFor,
+  type GradingTab,
+} from "../../navigation.ts";
+import { EVALUATOR_GRADE_META } from "../../evaluatorSummary.ts";
 import { Badge } from "../ui/badge";
 import {
   Card,
@@ -51,7 +57,8 @@ import {
 } from "../ui";
 import { SystemFrictionPanel } from "../scorecard/SystemFriction";
 import { hasSystemFriction } from "../../systemFriction.ts";
-import { EvaluatorOverview } from "./EvaluatorOverview";
+import { EvaluatorOverview, EvaluatorStatusHeader } from "./EvaluatorOverview";
+import { SegmentedControl } from "../ui/segmented-control";
 import { UiEvalPanel } from "./UiEvalPanel";
 
 const POLL_MS = 10_000;
@@ -127,11 +134,36 @@ export async function warmGrading(): Promise<void> {
 export function GradingView({
   initialMissionId = null,
   initialTaskId = null,
-}: { initialMissionId?: number | null; initialTaskId?: number | null } = {}) {
-  const { locale, t } = useLocale();
+  onNavigateHash,
+}: {
+  initialMissionId?: number | null;
+  initialTaskId?: number | null;
+  onNavigateHash?: (hash: string) => void;
+} = {}) {
+  const { t } = useLocale();
   const grading = useStorePoll<GradingCatalog>("grading", fetchGrading, POLL_MS, {
     initial: peekGrading,
   });
+  const [tab, setTab] = useState<GradingTab>(() =>
+    typeof window !== "undefined" ? gradingTabFromHash(window.location.hash) : "rsi",
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const sync = () => setTab(gradingTabFromHash(window.location.hash));
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+
+  const switchTab = (next: GradingTab) => {
+    setTab(next);
+    const target = gradingHashForTab(
+      next,
+      typeof window !== "undefined" ? window.location.hash : "",
+    );
+    if (onNavigateHash) onNavigateHash(target);
+    else if (typeof window !== "undefined") window.location.hash = target;
+  };
+
   const [epData, setEpData] = useState<EpisodesResponse | null>(null);
   const [epError, setEpError] = useState<string | null>(null);
   const etagRef = useRef<string | null>(null);
@@ -160,15 +192,27 @@ export function GradingView({
 
   const data = grading.data;
   const routableCount = data?.presets.filter((p) => p.routing_grade !== null).length ?? 0;
-  const groups = data ? groupByTopDownTier(data.presets) : [];
-  const stats = epData ? episodeStatsByPreset(epData.episodes) : null;
-  const boardByPreset = new Map(
-    (data?.evaluation?.model_harness_leaderboard ?? []).map((r) => [r.preset_id, r]),
-  );
+  const sc = data?.evaluation?.system_score;
+  const scMeta = sc ? EVALUATOR_GRADE_META[sc.grade] : null;
 
   return (
     <PageShell
-      title={t("模型评估与路由", "Model × Harness Evaluator & Router")}
+      title={
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground [text-wrap:initial]">
+            {t("模型评估与路由", "Model × Harness Evaluator & Router")}
+          </h1>
+          {sc && scMeta && (
+            <Badge
+              tone={scMeta.tone}
+              data-testid="grading-overall-score-badge"
+              title={t("系统评估综合分（辅助参考指标）", "Overall evaluator score (secondary signal)")}
+            >
+              {t(`综合 ${sc.overall_score}/100`, `Overall ${sc.overall_score}/100`)}
+            </Badge>
+          )}
+        </div>
+      }
       actions={
         <LiveStatus
           error={grading.error}
@@ -191,225 +235,266 @@ export function GradingView({
             : t("正在加载评级目录…", "Loading grading catalog…")}
         </p>
       ) : (
-        <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 sm:p-5">
-          <EvaluatorOverview catalog={data} />
-          <UiEvalPanel snapshot={data.uiEval} telemetry={data.uiTelemetry} />
-          {hasSystemFriction(data.systemFriction) && (
-            <Card>
-              <div className="px-4 py-3">
-                <SystemFrictionPanel friction={data.systemFriction} />
-              </div>
-            </Card>
-          )}
-          {data.resourceRouting && <ResourceRoutingSection routing={data.resourceRouting} />}
-          <Card>
-            <CardHeader
-              icon={<Layers size={14} />}
-              title={<span>{t("分级与预设", "Tiers & presets")}</span>}
-              meta={
-                <span className="min-w-0 text-caption text-muted-foreground">
-                  {t(
-                    "任务按难度路由到对应层级，返工时逐级上升",
-                    "Tasks route by difficulty; rework steps up a tier",
-                  )}
-                </span>
-              }
-            />
-            {data.presets.length === 0 ? (
-              <EmptyState
-                icon={<Layers size={20} />}
-                title={t("评级目录为空", "Grading catalog is empty")}
-                hint={
-                  <span>
-                    {t("用以下命令初始化：", "Seed the stack with ")}
-                    <code className="font-mono select-all">spawn grade init-topdown</code>
-                    {t("（加 ", " (add ")}
-                    <code className="font-mono select-all">--with-l1</code>
-                    {t(" 启用机械分流）", " for mechanical offload)")}
-                  </span>
-                }
-              />
-            ) : (
-              <div className="divide-y divide-surface-border">
-                {groups.map((g) => {
-                  const [zhName, enName, zhRole, enRole] = TIER_COPY[g.id];
-                  const active = g.presets.filter((p) => p.state === "active").length;
-                  return (
-                    <section key={g.id} className="min-w-0">
-                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 bg-inset/40 px-4 py-2.5">
-                        {g.grade && <Badge tone={gradeTone(g.grade)}>{g.grade.toUpperCase()}</Badge>}
-                        <h3 className="text-label font-semibold text-foreground">{t(zhName, enName)}</h3>
-                        <span className="min-w-0 flex-1 basis-48 text-caption text-muted-foreground">
-                          {t(zhRole, enRole)}
-                        </span>
-                        <span className="tnum text-micro text-faint-foreground">
-                          {t(`${active}/${g.presets.length} 启用`, `${active}/${g.presets.length} active`)}
-                        </span>
-                      </div>
-                      {g.presets.length === 0 ? (
-                        <div className="flex flex-col items-start gap-1.5 px-4 py-2.5 text-caption text-faint-foreground">
-                          {g.id === "t1" ? (
-                            <>
-                              <span>{t("未启用（L1 任务当前由 T2 承接）。选择已定价模型后运行：", "Off (L1 tasks run on T2). Choose a priced model and run:")}</span>
-                              <code data-allow-x-scroll="true" className="block max-w-full overflow-x-auto whitespace-nowrap rounded-control border border-surface-border bg-inset px-2 py-0.5 font-mono text-micro text-foreground select-all">
-                                spawn grade init-topdown --with-l1 --l1-model &lt;model&gt;
-                              </code>
-                            </>
-                          ) : (
-                            <span>{t("此层级暂无预设。", "No presets in this tier.")}</span>
-                          )}
-                        </div>
-                      ) : (
-                        <ul className="divide-y divide-surface-border">
-                          {g.presets.map((p) => {
-                            const ps = stats?.get(p.preset_id) ?? null;
-                            const lb = boardByPreset.get(p.preset_id) ?? null;
-                            const grades = [
-                              p.calibrated_grade && t(`校准 ${p.calibrated_grade.toUpperCase()}`, `calibrated ${p.calibrated_grade.toUpperCase()}`),
-                              p.onboarded_grade && t(`入职 ${p.onboarded_grade.toUpperCase()}`, `onboarded ${p.onboarded_grade.toUpperCase()}`),
-                            ].filter(Boolean);
-                            const statItems = lb
-                              ? [
-                                  { label: t("实证样本", "Samples"), value: p.state === "active" && lb.judged_samples < 5 ? `${lb.judged_samples}/5` : String(lb.judged_samples), warn: p.state === "active" && lb.judged_samples < 5 },
-                                  { label: t("净通过率", "CleanPass"), value: formatBpsPercent(lb.clean_pass_bps), warn: lb.clean_pass_bps !== null && lb.clean_pass_bps < 7_500 },
-                                  { label: "p50 / p80", value: lb.p80_exec_secs !== null ? `${lb.median_exec_secs ?? "—"}s/${lb.p80_exec_secs}s` : "—", warn: false },
-                                  { label: t("执行中", "In flight"), value: String(ps?.inFlight ?? 0), warn: false },
-                                ]
-                              : ps
-                                ? [
-                                    { label: t("回放", "Episodes"), value: String(ps.total), warn: false },
-                                    { label: t("落地率", "Landed"), value: ps.closed > 0 ? `${Math.round((ps.landed / ps.closed) * 100)}%` : "—", warn: false },
-                                    { label: t("执行中", "In flight"), value: String(ps.inFlight), warn: false },
-                                    { label: t("返工", "Rework"), value: String(ps.rework), warn: ps.rework > 0 },
-                                  ]
-                                : null;
-                            return (
-                              <li
-                                key={p.preset_id}
-                                className="flex min-w-0 flex-col gap-2 px-4 py-3.5 md:flex-row md:items-center md:gap-6"
-                              >
-                                <div className="min-w-0 flex-1 space-y-1.5">
-                                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                                    <span className="min-w-0 truncate font-mono text-label font-semibold text-foreground">
-                                      {p.preset_id}
-                                    </span>
-                                    <Badge tone={presetStateTone(p.state)}>
-                                      {trKey(locale, PRESET_STATE_LABELS, p.state)}
-                                    </Badge>
-                                    {p.routing_grade === null && (
-                                      <Badge tone="neutral">{t("不参与路由", "not routed")}</Badge>
-                                    )}
-                                    {p.locked_grade && (
-                                      <Badge
-                                        tone="info"
-                                        icon={<Lock size={11} />}
-                                        title={t(
-                                          `评级锁定在 ${p.locked_grade.toUpperCase()}，校准不会改动`,
-                                          `Grade locked at ${p.locked_grade.toUpperCase()}; calibration leaves it alone`,
-                                        )}
-                                      >
-                                        {t(`锁定 ${p.locked_grade.toUpperCase()}`, `locked ${p.locked_grade.toUpperCase()}`)}
-                                      </Badge>
-                                    )}
-                                    {lb?.canary_due && (
-                                      <Badge
-                                        tone="success"
-                                        title={t(
-                                          "异步 L1/L2 Canary 已就绪，将收集实证样本",
-                                          "Async L1/L2 canary ready to collect empirical samples",
-                                        )}
-                                      >
-                                        {t("Canary 就绪", "canary due")}
-                                      </Badge>
-                                    )}
-                                    {p.reprobe_due && (
-                                      <Badge
-                                        tone="warning"
-                                        icon={<RefreshCw size={11} />}
-                                        title={t(
-                                          "未锁定预设的 PV5 重新校准已到期",
-                                          "PV5 recalibration due on unlocked preset",
-                                        )}
-                                      >
-                                        {t("PV5 重测", "PV5 re-probe")}
-                                      </Badge>
-                                    )}
-                                  </div>
-                                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground">
-                                    <span
-                                      className="min-w-0 truncate font-mono text-foreground/90"
-                                      title={presetEngineModelLabel(p)}
-                                    >
-                                      {presetEngineModelLabel(p)}
-                                    </span>
-                                    <span aria-hidden="true">·</span>
-                                    <span className="font-mono">{p.profile}</span>
-                                    {p.label_only && (
-                                      <span className="text-faint-foreground">{t("仅标签", "label-only")}</span>
-                                    )}
-                                    <span aria-hidden="true">·</span>
-                                    <span className="tnum">{t(`成本档 ${p.cost_rank}`, `cost rank ${p.cost_rank}`)}</span>
-                                    {grades.length > 0 && (
-                                      <>
-                                        <span aria-hidden="true">·</span>
-                                        <span className="font-mono">{grades.join(" · ")}</span>
-                                      </>
-                                    )}
-                                  </div>
-                                </div>
-                                {(lb !== null || stats !== null) &&
-                                  (statItems ? (
-                                    <dl className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 text-left sm:grid-cols-[minmax(0,0.9fr)_minmax(0,1fr)_minmax(6.75rem,1.45fr)_minmax(0,0.85fr)] md:w-[25rem] md:text-right">
-                                      {statItems.map((s) => (
-                                        <div key={s.label} className="min-w-0">
-                                          <dt className="truncate text-micro text-faint-foreground">{s.label}</dt>
-                                          <dd
-                                            className={
-                                              s.warn
-                                                ? "tnum whitespace-nowrap text-body font-semibold text-warning"
-                                                : "tnum whitespace-nowrap text-body font-semibold text-foreground"
-                                            }
-                                          >
-                                            {s.value}
-                                          </dd>
-                                        </div>
-                                      ))}
-                                    </dl>
-                                  ) : (
-                                    <span className="shrink-0 text-micro text-faint-foreground">
-                                      {t("暂无回放", "No episodes yet")}
-                                    </span>
-                                  ))}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      )}
-                    </section>
-                  );
-                })}
-              </div>
-            )}
-            {data.profiles.length > 0 && (
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-surface-border px-4 py-2 text-micro text-faint-foreground">
-                <span>{t("执行配置", "Execution profiles")}</span>
-                {data.profiles.map((p) => (
-                  <Badge key={p} tone="neutral">
-                    <span className="font-mono">{p}</span>
-                  </Badge>
-                ))}
-              </div>
-            )}
-          </Card>
-          <EpisodesTimelineSection
-            data={epData}
-            error={epError}
-            initialMissionId={initialMissionId}
-            initialTaskId={initialTaskId}
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-4 p-4 sm:p-5">
+          <EvaluatorStatusHeader catalog={data} />
+
+          <SegmentedControl<GradingTab>
+            kind="tabs"
+            size="sm"
+            aria-label={t("评估视图标签", "Evaluator section tab")}
+            value={tab}
+            onChange={(next) => switchTab(next)}
+            options={[
+              { value: "rsi", label: t("RSI 闭环", "RSI Loop"), controls: "grading-panel-rsi" },
+              { value: "models", label: t("模型与路由", "Models & Routing"), controls: "grading-panel-models" },
+              { value: "replay", label: t("任务回放", "Task Replay"), controls: "grading-panel-replay" },
+            ]}
           />
+
+          {tab === "rsi" ? (
+            <div role="tabpanel" id="grading-panel-rsi" aria-label={t("RSI 闭环", "RSI Loop")} className="flex flex-col gap-4">
+              <EvaluatorOverview catalog={data} tab="rsi" />
+              {hasSystemFriction(data.systemFriction) && (
+                <Card>
+                  <div className="px-4 py-3">
+                    <SystemFrictionPanel friction={data.systemFriction} />
+                  </div>
+                </Card>
+              )}
+              <UiEvalPanel snapshot={data.uiEval} telemetry={data.uiTelemetry} />
+            </div>
+          ) : tab === "models" ? (
+            <div role="tabpanel" id="grading-panel-models" aria-label={t("模型与路由", "Models & Routing")} className="flex flex-col gap-4">
+              <EvaluatorOverview catalog={data} tab="models" />
+              {data.resourceRouting && <ResourceRoutingSection routing={data.resourceRouting} />}
+              <TiersPresetsCard data={data} epData={epData} />
+            </div>
+          ) : (
+            <div role="tabpanel" id="grading-panel-replay" aria-label={t("任务回放", "Task Replay")} className="flex flex-col gap-4">
+              <EpisodesTimelineSection
+                data={epData}
+                error={epError}
+                initialMissionId={initialMissionId}
+                initialTaskId={initialTaskId}
+              />
+              <EvaluatorOverview catalog={data} tab="replay" />
+            </div>
+          )}
         </div>
       )}
     </PageShell>
+  );
+}
+
+function TiersPresetsCard({ data, epData }: { data: GradingCatalog; epData: EpisodesResponse | null }) {
+  const { locale, t } = useLocale();
+  const groups = groupByTopDownTier(data.presets);
+  const stats = epData ? episodeStatsByPreset(epData.episodes) : null;
+  const boardByPreset = new Map(
+    (data.evaluation?.model_harness_leaderboard ?? []).map((r) => [r.preset_id, r]),
+  );
+  return (
+    <>
+      <Card>
+        <CardHeader
+          icon={<Layers size={14} />}
+          title={<span>{t("分级与预设", "Tiers & presets")}</span>}
+          meta={
+            <span className="min-w-0 text-caption text-muted-foreground">
+              {t(
+                "任务按难度路由到对应层级，返工时逐级上升",
+                "Tasks route by difficulty; rework steps up a tier",
+              )}
+            </span>
+          }
+        />
+        {data.presets.length === 0 ? (
+          <EmptyState
+            icon={<Layers size={20} />}
+            title={t("评级目录为空", "Grading catalog is empty")}
+            hint={
+              <span>
+                {t("用以下命令初始化：", "Seed the stack with ")}
+                <code className="font-mono select-all">spawn grade init-topdown</code>
+                {t("（加 ", " (add ")}
+                <code className="font-mono select-all">--with-l1</code>
+                {t(" 启用机械分流）", " for mechanical offload)")}
+              </span>
+            }
+          />
+        ) : (
+          <div className="divide-y divide-surface-border">
+            {groups.map((g) => {
+              const [zhName, enName, zhRole, enRole] = TIER_COPY[g.id];
+              const active = g.presets.filter((p) => p.state === "active").length;
+              return (
+                <section key={g.id} className="min-w-0">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 bg-inset/40 px-4 py-2.5">
+                    {g.grade && <Badge tone={gradeTone(g.grade)}>{g.grade.toUpperCase()}</Badge>}
+                    <h3 className="text-label font-semibold text-foreground">{t(zhName, enName)}</h3>
+                    <span className="min-w-0 flex-1 basis-48 text-caption text-muted-foreground">
+                      {t(zhRole, enRole)}
+                    </span>
+                    <span className="tnum text-micro text-faint-foreground">
+                      {t(`${active}/${g.presets.length} 启用`, `${active}/${g.presets.length} active`)}
+                    </span>
+                  </div>
+                  {g.presets.length === 0 ? (
+                    <div className="flex flex-col items-start gap-1.5 px-4 py-2.5 text-caption text-faint-foreground">
+                      {g.id === "t1" ? (
+                        <>
+                          <span>{t("未启用（L1 任务当前由 T2 承接）。选择已定价模型后运行：", "Off (L1 tasks run on T2). Choose a priced model and run:")}</span>
+                          <code data-allow-x-scroll="true" className="block max-w-full overflow-x-auto whitespace-nowrap rounded-control border border-surface-border bg-inset px-2 py-0.5 font-mono text-micro text-foreground select-all">
+                            spawn grade init-topdown --with-l1 --l1-model &lt;model&gt;
+                          </code>
+                        </>
+                      ) : (
+                        <span>{t("此层级暂无预设。", "No presets in this tier.")}</span>
+                      )}
+                    </div>
+                  ) : (
+                    <ul className="divide-y divide-surface-border">
+                      {g.presets.map((p) => {
+                        const ps = stats?.get(p.preset_id) ?? null;
+                        const lb = boardByPreset.get(p.preset_id) ?? null;
+                        const grades = [
+                          p.calibrated_grade && t(`校准 ${p.calibrated_grade.toUpperCase()}`, `calibrated ${p.calibrated_grade.toUpperCase()}`),
+                          p.onboarded_grade && t(`入职 ${p.onboarded_grade.toUpperCase()}`, `onboarded ${p.onboarded_grade.toUpperCase()}`),
+                        ].filter(Boolean);
+                        const statItems = lb
+                          ? [
+                              { label: t("实证样本", "Samples"), value: p.state === "active" && lb.judged_samples < 5 ? `${lb.judged_samples}/5` : String(lb.judged_samples), warn: p.state === "active" && lb.judged_samples < 5 },
+                              { label: t("净通过率", "CleanPass"), value: formatBpsPercent(lb.clean_pass_bps), warn: lb.clean_pass_bps !== null && lb.clean_pass_bps < 7_500 },
+                              { label: "p50 / p80", value: lb.p80_exec_secs !== null ? `${lb.median_exec_secs ?? "—"}s/${lb.p80_exec_secs}s` : "—", warn: false },
+                              { label: t("执行中", "In flight"), value: String(ps?.inFlight ?? 0), warn: false },
+                            ]
+                          : ps
+                            ? [
+                                { label: t("回放", "Episodes"), value: String(ps.total), warn: false },
+                                { label: t("落地率", "Landed"), value: ps.closed > 0 ? `${Math.round((ps.landed / ps.closed) * 100)}%` : "—", warn: false },
+                                { label: t("执行中", "In flight"), value: String(ps.inFlight), warn: false },
+                                { label: t("返工", "Rework"), value: String(ps.rework), warn: ps.rework > 0 },
+                              ]
+                            : null;
+                        return (
+                          <li
+                            key={p.preset_id}
+                            className="flex min-w-0 flex-col gap-2 px-4 py-3.5 md:flex-row md:items-center md:gap-6"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                <span className="min-w-0 truncate font-mono text-label font-semibold text-foreground">
+                                  {p.preset_id}
+                                </span>
+                                <Badge tone={presetStateTone(p.state)}>
+                                  {trKey(locale, PRESET_STATE_LABELS, p.state)}
+                                </Badge>
+                                {p.routing_grade === null && (
+                                  <Badge tone="neutral">{t("不参与路由", "not routed")}</Badge>
+                                )}
+                                {p.locked_grade && (
+                                  <Badge
+                                    tone="info"
+                                    icon={<Lock size={11} />}
+                                    title={t(
+                                      `评级锁定在 ${p.locked_grade.toUpperCase()}，校准不会改动`,
+                                      `Grade locked at ${p.locked_grade.toUpperCase()}; calibration leaves it alone`,
+                                    )}
+                                  >
+                                    {t(`锁定 ${p.locked_grade.toUpperCase()}`, `locked ${p.locked_grade.toUpperCase()}`)}
+                                  </Badge>
+                                )}
+                                {lb?.canary_due && (
+                                  <Badge
+                                    tone="success"
+                                    title={t(
+                                      "异步 L1/L2 Canary 已就绪，将收集实证样本",
+                                      "Async L1/L2 canary ready to collect empirical samples",
+                                    )}
+                                  >
+                                    {t("Canary 就绪", "canary due")}
+                                  </Badge>
+                                )}
+                                {p.reprobe_due && (
+                                  <Badge
+                                    tone="warning"
+                                    icon={<RefreshCw size={11} />}
+                                    title={t(
+                                      "未锁定预设的 PV5 重新校准已到期",
+                                      "PV5 recalibration due on unlocked preset",
+                                    )}
+                                  >
+                                    {t("PV5 重测", "PV5 re-probe")}
+                                  </Badge>
+                                )}
+                              </div>
+                              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-muted-foreground">
+                                <span
+                                  className="min-w-0 truncate font-mono text-foreground/90"
+                                  title={presetEngineModelLabel(p)}
+                                >
+                                  {presetEngineModelLabel(p)}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono">{p.profile}</span>
+                                {p.label_only && (
+                                  <span className="text-faint-foreground">{t("仅标签", "label-only")}</span>
+                                )}
+                                <span aria-hidden="true">·</span>
+                                <span className="tnum">{t(`成本档 ${p.cost_rank}`, `cost rank ${p.cost_rank}`)}</span>
+                                {grades.length > 0 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono">{grades.join(" · ")}</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                            {(lb !== null || stats !== null) &&
+                              (statItems ? (
+                                <dl className="grid shrink-0 grid-cols-2 gap-x-4 gap-y-2 text-left sm:grid-cols-[minmax(0,0.9fr)_minmax(0,1fr)_minmax(6.75rem,1.45fr)_minmax(0,0.85fr)] md:w-[25rem] md:text-right">
+                                  {statItems.map((s) => (
+                                    <div key={s.label} className="min-w-0">
+                                      <dt className="truncate text-micro text-faint-foreground">{s.label}</dt>
+                                      <dd
+                                        className={
+                                          s.warn
+                                            ? "tnum whitespace-nowrap text-body font-semibold text-warning"
+                                            : "tnum whitespace-nowrap text-body font-semibold text-foreground"
+                                        }
+                                      >
+                                        {s.value}
+                                      </dd>
+                                    </div>
+                                  ))}
+                                </dl>
+                              ) : (
+                                <span className="shrink-0 text-micro text-faint-foreground">
+                                  {t("暂无回放", "No episodes yet")}
+                                </span>
+                              ))}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        )}
+        {data.profiles.length > 0 && (
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-surface-border px-4 py-2 text-micro text-faint-foreground">
+            <span>{t("执行配置", "Execution profiles")}</span>
+            {data.profiles.map((p) => (
+              <Badge key={p} tone="neutral">
+                <span className="font-mono">{p}</span>
+              </Badge>
+            ))}
+          </div>
+        )}
+      </Card>
+    </>
   );
 }
 

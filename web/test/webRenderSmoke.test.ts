@@ -1324,40 +1324,114 @@ test("T3 panel, fleet decisions and UI labels ignore Object.prototype keys", asy
   }
 });
 
-test("EvaluatorOverview renders multi-mission breakdown rows side-by-side", async () => {
-  const [{ EvaluatorOverview }, { normalizeGrading }] = await Promise.all([
+test("EvaluatorOverview splits cleanly across rsi, models and replay tabs", async () => {
+  const [{ EvaluatorOverview, EvaluatorStatusHeader }, { normalizeGrading }, summary] = await Promise.all([
     import("../src/components/grading/EvaluatorOverview.tsx"),
     import("../src/grading.ts"),
+    import("../src/evaluatorSummary.ts"),
   ]);
   const baseEval = {
-    system_score: { overall_score: 84, grade: "healthy", clean_pass_score: 88, interactive_sla_score: 100, evidence_coverage_score: 80, pool_readiness_score: 100 },
-  };
-  const emptyCat = normalizeGrading({ presets: [], evaluation: baseEval });
-  lacksAll(renderAt("en", EvaluatorOverview, { catalog: emptyCat }), ['data-testid="evaluator-missions-summary"']);
-
-  const multiCat = normalizeGrading({
-    presets: [],
-    evaluation: {
-      ...baseEval,
-      missions_summary: [
-        { mission_id: 1, repo: "spawn.git", landed: 12, first_pass_bps: 7500, gate_wait_p50: 18.5, active_tasks: 3 },
-        { mission_id: 2, repo: "game-10001.git", landed: 4, first_pass_bps: 10000, gate_wait_p50: 9, active_tasks: 1 },
-        { mission_id: 3, repo: "mission-3", landed: 0, first_pass_bps: null, gate_wait_p50: null, active_tasks: 0 },
-      ],
+    system_score: { overall_score: 84, grade: "healthy", clean_pass_score: 88, interactive_sla_score: 66, evidence_coverage_score: 40, pool_readiness_score: 100 },
+    rsi_diagnostics: [
+      { id: "d1", severity: "high", category: "low_clean_pass", blame_bucket: "model_capability_or_speed", target: "preset-slow", expected_score_gain: 9, finding: "CleanPass low", recommended_action: "Disable slow preset or route async", rsi_command: "spawn grade disable preset-slow" },
+    ],
+    missions_summary: [
+      { mission_id: 1, repo: "spawn.git", landed: 12, first_pass_bps: 7500, gate_wait_p50: 18.5, active_tasks: 3 },
+      { mission_id: 2, repo: "game-10001.git", landed: 4, first_pass_bps: 10000, gate_wait_p50: 9, active_tasks: 1 },
+    ],
+    pillars: {
+      rsi_mode: "floor_raising", weakest_pillar: "stability",
+      performance: { score: 82, samples: 20, total_p50_secs: 100, total_p90_secs: 160, dominant_stage: "exec", dominant_share_pct: 70, waterfall: { queue: { p50_secs: 5, p90_secs: 10 }, prep: { p50_secs: 10, p90_secs: 15 }, exec: { p50_secs: 70, p90_secs: 110 }, verify: { p50_secs: 15, p90_secs: 25 } } },
+      stability: { score: 55, clean_first_pass_pct: 62, infra_friction_tax_bps: 1200, friction_incidents_24h: 4, healthy_nodes: 3, total_nodes: 4, active_host_fault_strikes: 1, drifted_presets: 1 },
+      resource: { score: 76, goodput_pct: 78, l3_overspend_pct: 5, fleet_cpu_pct: 40, fleet_mem_used_pct: 50, local_quotas: [], quota_headroom_pct: 60, near_expiry_unused_buckets: 0 },
     },
+    proof_chain: { cairn_verified_ok: true, cairn_kernels_verified: 14, cairn_kernels_total: 14, main_green_ratio_bps: 9800, gate_verdicts_total: 50, main_red_gate_events: 1, baseline_ttl_state: "fresh" },
+  };
+  const emptyCat = normalizeGrading({ presets: [], evaluation: { system_score: baseEval.system_score } });
+  lacksAll(renderAt("en", EvaluatorOverview, { catalog: emptyCat, tab: "replay" }), ['data-testid="evaluator-missions-summary"']);
+
+  const cat = normalizeGrading({ presets: [], evaluation: baseEval });
+  assert.ok(cat);
+  const dims = summary.evaluatorDimensions(cat);
+  assert.equal(dims.length, 5);
+  assert.equal(dims.find((d) => d.id === "stability")?.status, "risk");
+  assert.equal(dims.find((d) => d.id === "sla")?.status, "watch");
+  assert.equal(dims.find((d) => d.id === "clean_pass")?.status, "healthy");
+  const bareDims = summary.evaluatorDimensions(emptyCat);
+  assert.equal(bareDims.find((d) => d.id === "clean_pass")?.score, 88);
+  assert.equal(bareDims.find((d) => d.id === "stability")?.status, "unknown");
+
+  const brief = summary.buildEvaluatorBrief(cat);
+  assert.equal(brief.highCount, 1);
+  assert.ok(brief.bodyEn.includes("preset-slow") && brief.bodyEn.includes("stability"), brief.bodyEn);
+
+  const headerEn = renderAt("en", EvaluatorStatusHeader, { catalog: cat });
+  hasAll(headerEn, [
+    'data-testid="evaluator-status-header"',
+    'data-testid="evaluator-brief"',
+    'data-dimension="clean_pass"', 'data-dimension="sla"', 'data-dimension="evidence"', 'data-dimension="stability"', 'data-dimension="resource"',
+    "5-Dimension Status &amp; Evaluator Brief",
+    "preset-slow",
+  ]);
+  lacksAll(headerEn, ['text-title-lg']); // overall_score is demoted out of the header hero
+
+  const coldHeaderZh = renderAt("zh", EvaluatorStatusHeader, {
+    catalog: normalizeGrading({ presets: [], evaluation: { system_score: { overall_score: 30, grade: "cold_start", clean_pass_score: null, interactive_sla_score: 0, evidence_coverage_score: 20, pool_readiness_score: 50 } } }),
   });
-  const enHtml = renderAt("en", EvaluatorOverview, { catalog: multiCat });
-  hasAll(enHtml, [
+  hasAll(coldHeaderZh, ["五维状态与评估简报", "冷启动积累中", "待积累", "—"]);
+
+  const rsiHtml = renderAt("zh", EvaluatorOverview, { catalog: cat, tab: "rsi" });
+  hasAll(rsiHtml, ["RSI 自进化诊断清单", "preset-slow", 'data-testid="evaluator-proof-chain"', "三柱白盒系统评估"]);
+  lacksAll(rsiHtml, ['data-testid="evaluator-missions-summary"', "Model × Harness 实测排行榜", "场景路由速查矩阵"]);
+
+  const modelsHtml = renderAt("en", EvaluatorOverview, { catalog: cat, tab: "models" });
+  hasAll(modelsHtml, ["Scenario Routing Matrix", "Model × Harness Leaderboard"]);
+  lacksAll(modelsHtml, ["RSI Upgrade Signals", 'data-testid="evaluator-missions-summary"', 'data-testid="evaluator-proof-chain"']);
+
+  const replayHtml = renderAt("en", EvaluatorOverview, { catalog: cat, tab: "replay" });
+  hasAll(replayHtml, [
     'data-testid="evaluator-missions-summary"',
     "Per-Mission Breakdown",
     "spawn.git",
     "game-10001.git",
-    "mission-3",
     "75.0%",
-    "100.0%",
     "18.5s",
-    "9s",
   ]);
-  const zhHtml = renderAt("zh", EvaluatorOverview, { catalog: multiCat });
-  hasAll(zhHtml, ['data-testid="evaluator-missions-summary"', "多项目白盒对比", "spawn.git", "game-10001.git"]);
+  lacksAll(replayHtml, ["RSI Upgrade Signals", "Model × Harness Leaderboard", "5-Dimension Status"]);
+  hasAll(renderAt("zh", EvaluatorOverview, { catalog: cat, tab: "replay" }), ['data-testid="evaluator-missions-summary"', "多项目白盒对比", "spawn.git"]);
+});
+
+
+test("Sidebar keeps five primary entries while preserving legacy 对话 / 自动化 quick-nav targets", async () => {
+  const { Sidebar, MobileNav } = await import("../src/components/Sidebar.tsx");
+  const noopNav = (_v: unknown) => {};
+  const baseProps = { transport: { kind: "connected" }, attention: { count: 0, error: null }, onNavigate: noopNav };
+  const buttonHtml = (html: string) => {
+    const nav = /<nav\b[^>]*>[\s\S]*?<\/nav>/.exec(html)?.[0] ?? "";
+    return (nav.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? []).map((b) => ({
+      current: b.includes('aria-current="page"'),
+      text: b.replace(/<button\b[^>]*>/, "").replace(/<\/button>/, "").replace(/<[^>]+>/g, "").trim(),
+    }));
+  };
+
+  const routeChecks = [
+    ["fleet", "首页"],
+    ["missions", "项目"],
+    ["agents", "对话"],
+    ["automation", "自动化"],
+    ["settings", "设置"],
+  ] as const;
+
+  for (const [view, label] of routeChecks) {
+    const html = renderAt("zh", Sidebar, { ...baseProps, view });
+    const buttons = buttonHtml(html);
+    assert.deepEqual(buttons.map((b) => b.text), ["首页", "项目", "对话", "观测", "设置", "自动化"]);
+    const current = buttons.filter((b) => b.current);
+    assert.deepEqual(current.map((b) => b.text), [label], `aria-current for ${view}`);
+    const mHtml = renderAt("zh", MobileNav, { ...baseProps, view });
+    assert.ok(mHtml.includes(`">${label}</span>`), `mobile header shows ${label} for ${view}`);
+  }
+
+  const enHtml = renderAt("en", Sidebar, { ...baseProps, view: "fleet" });
+  assert.deepEqual(buttonHtml(enHtml).map((b) => b.text), ["Home", "Projects", "Agents", "Observe", "Settings", "Automation"]);
 });

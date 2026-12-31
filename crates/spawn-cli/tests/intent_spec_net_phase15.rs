@@ -1328,19 +1328,26 @@ import { pathToFileURL } from "node:url";
 
 const nav = await import(pathToFileURL(path.resolve("web/src/navigation.ts")).href);
 const snapshot = await import(pathToFileURL(path.resolve("web/src/agent-runtime/snapshot.ts")).href);
-assert.deepEqual(nav.FIVE_ENTRIES.map((e) => e.id), ["home", "projects", "chat", "automation", "settings"]);
-const chat = nav.FIVE_ENTRIES.find((e) => e.id === "chat");
-assert.equal(chat.defaultView, "agents");
-assert.deepEqual([...chat.views], ["agents", "sessions", "terminal"]);
+assert.deepEqual(nav.FIVE_ENTRIES.map((e) => e.id), ["home", "projects", "agents", "observe", "settings"]);
+const agentsEntry = nav.FIVE_ENTRIES.find((e) => e.id === "agents");
+assert.equal(agentsEntry.defaultView, "agents");
+assert.deepEqual([...agentsEntry.views], ["agents", "sessions", "terminal"]);
+const observe = nav.FIVE_ENTRIES.find((e) => e.id === "observe");
+assert.equal(observe.defaultView, "hardware");
+assert.deepEqual([...observe.views], ["hardware", "scorecard", "grading", "cost", "automation"]);
 const settings = nav.FIVE_ENTRIES.find((e) => e.id === "settings");
 assert.equal(settings.defaultView, "settings");
-assert.deepEqual([...settings.views], ["settings", "cost", "hardware", "scorecard", "grading"]);
+assert.deepEqual([...settings.views], ["settings"]);
 assert.deepEqual([...nav.SETTINGS_TABS], ["subscriptions", "policies"]);
-assert.equal(nav.primaryEntryOf("agents"), "chat");
-assert.equal(nav.primaryEntryOf("sessions"), "chat");
-assert.equal(nav.primaryEntryOf("terminal"), "chat");
+assert.equal(nav.primaryEntryOf("agents"), "agents");
+assert.equal(nav.primaryEntryOf("sessions"), "agents");
+assert.equal(nav.primaryEntryOf("terminal"), "agents");
 assert.equal(nav.primaryEntryOf("settings"), "settings");
-assert.equal(nav.primaryEntryOf("hardware"), "settings");
+assert.equal(nav.primaryEntryOf("hardware"), "observe");
+assert.equal(nav.primaryEntryOf("scorecard"), "observe");
+assert.equal(nav.primaryEntryOf("grading"), "observe");
+assert.equal(nav.primaryEntryOf("cost"), "observe");
+assert.equal(nav.primaryEntryOf("automation"), "observe");
 assert.ok(!nav.ALL_NAV_VIEWS.includes("terminal"));
 
 const cases = [
@@ -1373,6 +1380,11 @@ assert.equal(nav.hashFor({ view: "settings", detail: "subscriptions" }), "#/sett
 assert.equal(nav.hashFor({ view: "agents", detail: "n252/t7" }, "#/agents?terminal=n252%2Ft7&mission=4"), "#/agents?terminal=n252%2Ft7&mission=4");
 assert.equal(nav.hashFor({ view: "settings", detail: "policies" }, "#/settings/policies?mission=4"), "#/settings/policies?mission=4");
 assert.equal(nav.hashFor({ view: "settings", detail: null }), "#/settings");
+assert.equal(nav.hashFor({ view: "grading", detail: null }, "#/grading?tab=models"), "#/grading?tab=models");
+assert.equal(nav.hashFor({ view: "grading", detail: null }, "#/grading?tab=replay&mission=4"), "#/grading?tab=replay&mission=4");
+assert.equal(nav.gradingTabFromHash("#/grading?tab=replay"), "replay");
+assert.equal(nav.gradingTabFromHash("#/grading"), "rsi");
+assert.equal(nav.gradingTabFromHash("#/grading?task=42"), "replay");
 
 const terminals = [
   { address: "n1/t1", origin: { kind: "spawn_managed", owner_session: "s1", terminal_name: "t1", workspace: null }, labels: {} },
@@ -1393,8 +1405,9 @@ fn assert_web_shell_navigation_source(root: &Path) {
         &read_normalized(root, rel),
         rel,
         &[
-            r#"id: "chat", defaultView: "agents", views: ["agents", "sessions", "terminal"],"#,
-            r#"id: "settings", defaultView: "settings", views: ["settings", "cost", "hardware", "scorecard", "grading"],"#,
+            r#"id: "agents", defaultView: "agents", views: ["agents", "sessions", "terminal"],"#,
+            r#"id: "observe", defaultView: "hardware", views: ["hardware", "scorecard", "grading", "cost", "automation"],"#,
+            r#"id: "settings", defaultView: "settings", views: ["settings"],"#,
             r#"export const SETTINGS_TABS: readonly SettingsTab[] = ["subscriptions", "policies"];"#,
             r#"case "chat": if (detail === "sessions") return { view: "sessions", detail: null }; if (detail?.startsWith("sessions/")) return { view: "sessions", detail: detail.slice(9) || null }; return { view: "agents", detail: queryParam(hash, "terminal") ?? (detail === "agents" ? null : detail), };"#,
             r#"case "subscriptions": case "policies": return { view: "settings", detail: head };"#,
