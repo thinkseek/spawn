@@ -1125,6 +1125,25 @@ pub(super) fn solved_on_base(
     Ok(())
 }
 
+pub(super) fn reject_or_solve_empty(
+    root: &Path,
+    sink: &super::VerdictSink<'_>,
+    scenario: Option<&Path>,
+    log: &str,
+) -> Result<(), String> {
+    let req = sink.req;
+    if scenario.is_some()
+        && req
+            .task
+            .objective
+            .is_some_and(|obj| !crate::objectives::recurring(Some(root), req.mission, obj))
+    {
+        solved_on_base(req.store, req.mission, req.task, scenario, req.main, log)
+    } else {
+        sink.rejected("the work changes nothing on main", "")
+    }
+}
+
 pub(super) fn unlandable(source: &str) -> Option<String> {
     (!source.starts_with('/')).then(|| {
         format!(
