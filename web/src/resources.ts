@@ -175,6 +175,32 @@ export function storageSize(bytes: number | null | undefined): string {
   return mb < 1024 ? `${mb.toFixed(1)} MB` : `${(mb / 1024).toFixed(1)} GB`;
 }
 
+export type StorageHealth = NonNullable<ReturnType<typeof normalizeStorage>>;
+export type BackupsHealth = ReturnType<typeof normalizeBackups>;
+
+/** Shared pure projection of `/api/fleet` storage + backups for Hardware and Home. */
+export function storageBreakdown(storage: StorageHealth, backups?: BackupsHealth | null) {
+  const pgBytes = storage.database?.bytes ?? null;
+  const bd = storage.workspace_breakdown;
+  const wsBytes = bd?.total_bytes ?? storage.workspaces?.bytes ?? null;
+  const dumpAtMs = backups?.dump?.at_ms ?? null;
+  const bundleAtMs = backups?.bundle?.at_ms ?? null;
+  const backupsAt = [dumpAtMs, bundleAtMs].filter((v): v is number => v !== null);
+  return {
+    daysLeft: storage.days_left, freeBytes: storage.free_bytes,
+    growthBytesPerDay: storage.persistent_growth_bytes_per_day, pgBytes, dumpAtMs, bundleAtMs,
+    lastBackupAtMs: backupsAt.length > 0 ? Math.max(...backupsAt) : null,
+    topTables: [...(storage.database?.tables ?? [])]
+      .sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name)).slice(0, 5)
+      .map((t) => ({ name: t.name, bytes: t.bytes, sharePct: pgBytes && pgBytes > 0 ? Math.min(100, (t.bytes / pgBytes) * 100) : null })),
+    workspaces: wsBytes === null ? null : {
+      totalBytes: wsBytes, count: bd?.workspace_count ?? null,
+      repoBytes: bd?.repo_bytes ?? null, gitBytes: bd?.git_bytes ?? null, buildCacheBytes: bd?.build_cache_bytes ?? null,
+      top: (bd?.workspaces ?? []).slice(0, 5).map((w) => ({ name: w.name, bytes: w.total_bytes })),
+    },
+  };
+}
+
 const normalizeBackupRecord = (value: unknown) => {
   const r = obj(value);
   const at = r ? optNum(r.at_ms) : null;

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Activity, Coins, Cpu, MemoryStick, Server, SquareTerminal } from "lucide-react";
+import { Activity, Coins, Cpu, HardDrive, MemoryStick, Server, SquareTerminal } from "lucide-react";
 
 import { terminalMachine as parseTerminalMachine } from "../../terminalGeometry";
 import { compareTerminalListOrder } from "../../agentRoster";
@@ -30,6 +30,8 @@ import {
   type HardwareResponse,
   type HardwareWindow,
 } from "../../hardware";
+import { fetchFleet, peekFleet, type Fleet, type FleetHealth } from "../../fleet";
+import { storageBreakdown } from "../../resources";
 import { absoluteTitle, formatPct, relativeTime } from "../../format";
 import {
   nodeVersionText,
@@ -62,7 +64,7 @@ import {
   type Locale,
 } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
-import { HostPressureBanner } from "./HostPressureBanner";
+import { HostPressureAgentsContext, HostPressureBanner } from "./HostPressureBanner";
 import { TelemetryChart } from "./TelemetryChart";
 
 const POLL_MS = 15_000;
@@ -586,6 +588,67 @@ function HardwareBootstrap(p: {
   );
 }
 
+export function StorageBreakdownCard({ health }: { health: FleetHealth | null }) {
+  const { locale, t } = useLocale();
+  const now = useNow(60_000);
+  const s = health?.storage ? storageBreakdown(health.storage, health.backups) : null;
+  const ws = s?.workspaces ?? null;
+  const ago = (ms: number | null) => (ms !== null ? relativeTime(ms, locale, now) : t("无记录", "never"));
+  const row = (label: string, value: string, warn = false) => (
+    <div key={label} className="flex items-baseline justify-between gap-2">
+      <span className="min-w-0 truncate text-muted-foreground">{label}</span>
+      <span className={cx("tnum shrink-0", warn ? "text-warning" : "text-foreground")}>{value}</span>
+    </div>
+  );
+  const topList = (items: Array<{ name: string; bytes: number }>, testId: string) =>
+    items.length > 0 && (
+      <ul className="space-y-1" data-testid={testId}>
+        {items.map((it) => (
+          <li key={it.name} className="flex items-baseline justify-between gap-2 text-micro">
+            <span className="min-w-0 truncate font-mono text-foreground" title={it.name}>{it.name}</span>
+            <span className="tnum shrink-0 text-muted-foreground">{formatMemBytes(it.bytes)}</span>
+          </li>
+        ))}
+      </ul>
+    );
+  return (
+    <Card data-testid="storage-breakdown-card">
+      <CardHeader icon={<HardDrive size={14} />} title={t("存储明细", "Storage breakdown")}
+        meta={s && <span className="tnum">{t("磁盘可用", "Free")} {formatMemBytes(s.freeBytes)}</span>} />
+      {!s ? (
+        <p className="px-4 py-3 text-caption text-muted-foreground">{t("存储统计尚未上报", "Storage metrics have not been reported yet.")}</p>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 px-4 py-3 text-caption md:grid-cols-3 [&>section]:min-w-0">
+          <section aria-label={t("PostgreSQL 大表排行", "PostgreSQL largest tables")}>
+            <p className="mb-2 flex justify-between font-medium text-muted-foreground">PostgreSQL Top 5 <span className="tnum text-foreground">{formatMemBytes(s.pgBytes)}</span></p>
+            {topList(s.topTables, "storage-pg-tables") || <p className="text-micro text-faint-foreground">{t("暂无表大小统计", "No table sizes reported")}</p>}
+          </section>
+          <section aria-label={t("工作区磁盘分解", "Workspace breakdown")}>
+            <p className="mb-2 flex justify-between font-medium text-muted-foreground">
+              {t("工作区", "Workspaces")}{ws?.count != null && ` · ${ws.count}`} <span className="tnum text-foreground">{formatMemBytes(ws?.totalBytes)}</span>
+            </p>
+            {ws?.repoBytes != null && (
+              <p className="tnum mb-2 text-micro text-muted-foreground">
+                {t("代码", "repo")} {formatMemBytes(ws.repoBytes)} · git {formatMemBytes(ws.gitBytes)} · {t("缓存", "cache")} {formatMemBytes(ws.buildCacheBytes)}
+              </p>
+            )}
+            {(ws && topList(ws.top, "storage-workspace-top")) ||
+              <p className="text-micro text-faint-foreground">{ws ? t("仅目录总量", "Directory total only") : t("未配置工作区目录", "No workspace root configured")}</p>}
+          </section>
+          <section aria-label={t("存储续航与备份", "Storage runway and backups")} className="space-y-1.5">
+            {row(t("磁盘续航", "Disk runway"), s.daysLeft !== null ? t(`约 ${Math.round(s.daysLeft)} 天`, `~${Math.round(s.daysLeft)} days`) : "—", s.daysLeft !== null && s.daysLeft < 14)}
+            {s.growthBytesPerDay !== null && row(t("持续增长", "Persistent growth"), `${formatMemBytes(s.growthBytesPerDay)}/d`)}
+            <div className="border-t border-surface-border pt-1.5 text-micro" data-testid="storage-backups">
+              {row(t("Dump 备份", "Dump backup"), ago(s.dumpAtMs))}
+              {row("Bundle", ago(s.bundleAtMs))}
+            </div>
+          </section>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function HardwareView({
   initialNode,
   onSelectNode,
@@ -612,6 +675,7 @@ export function HardwareView({
     },
   );
   const agentsPoll = useGlobalAgentsPoll("hardware:agents", true);
+  const fleetPoll = useStorePoll<Fleet>("fleet", fetchFleet, 60_000, { initial: peekFleet });
   const missionsPoll = useStorePoll<Missions>("hardware:missions", fetchMissionsSummary, POLL_MS, {
     initial: () => peekApi("/api/missions?summary=1", normalizeMissions),
   });
@@ -788,7 +852,9 @@ export function HardwareView({
     >
       {data ? (
         <div aria-busy={switching} className="mx-auto flex max-w-[1440px] min-w-0 flex-col gap-4">
-          <LiveHostPressureBanner nodes={data.nodes} locale={locale} canMutate={!readOnly} />
+          <HostPressureAgentsContext.Provider value={agentsPoll.data ?? []}>
+            <LiveHostPressureBanner nodes={data.nodes} locale={locale} canMutate={!readOnly} />
+          </HostPressureAgentsContext.Provider>
           <div className="grid grid-cols-2 gap-3 xl:grid-cols-4 [&>*]:min-w-0">
             <StatTile
               icon={<Cpu size={12} />}
@@ -884,6 +950,8 @@ export function HardwareView({
               }
             />
           </div>
+
+          <StorageBreakdownCard health={fleetPoll.data?.health ?? null} />
 
           <Card>
             <CardHeader

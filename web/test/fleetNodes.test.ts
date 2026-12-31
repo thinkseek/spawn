@@ -127,3 +127,62 @@ test("fleet, commands and agent page ignore Object.prototype keys", async () => 
     assert.equal(AP.judgementLine({ judge: "rules", state: "working", reason: key, rules_state: null, attention: false }, (r) => r, "en"), `Rules: working · ${key}`); assert.equal(AP.judgementLine({ judge: "rules", state: key, reason: null, rules_state: null, attention: false }, (r) => r, "zh"), `规则: ${key.toLowerCase()}`);
   }
 });
+test("storageBreakdown and storage views project /api/fleet storage truth", async () => {
+  const [{ normalizeFleet }, R, { createElement }, { renderToStaticMarkup }, i18n] = await Promise.all([
+    import("../src/fleet.ts"), import("../src/resources.ts"), import("react"),
+    import("react-dom/server"), import("../src/i18n.ts"),
+  ]);
+  const GiB = 1024 ** 3, now = Date.now(), locale0 = i18n.getLocale();
+  i18n.setLocale("en");
+  const fleet = normalizeFleet({ health: { storage: {
+    free_bytes: 120 * GiB, days_left: 42, persistent_growth_bytes_per_day: 2 * GiB,
+    database: { bytes: 1000, tables: [{ name: "t5", bytes: 60 }, { name: "t1", bytes: 400 }, { name: "t6", bytes: 10 }, { name: "t3", bytes: 100 }, { name: "t2", bytes: 200 }, { name: "t4", bytes: 80 }] },
+    workspace_breakdown: { workspace_count: 7, total_bytes: 80 * GiB, repo_bytes: 30 * GiB, git_bytes: 10 * GiB, build_cache_bytes: 40 * GiB,
+      workspaces: [{ name: "ws-small", total_bytes: 10 * GiB }, { name: "agent-work-1", total_bytes: 20 * GiB }] },
+  }, backups: { dump: { at_ms: now - 3_600_000, key: null, bytes: null }, bundle: { at_ms: now - 7_200_000, key: null, bytes: null } } } });
+  const { storage, backups } = fleet.health, s = R.storageBreakdown(storage!, backups);
+  assert.deepEqual(s.topTables.map((t) => t.name), ["t1", "t2", "t3", "t4", "t5"]);
+  assert.deepEqual([s.topTables[0]?.sharePct, s.daysLeft, s.lastBackupAtMs, s.workspaces?.count], [40, 42, now - 3_600_000, 7]);
+  assert.deepEqual(s.workspaces?.top.map((w) => w.name), ["agent-work-1", "ws-small"]);
+  const minimal = R.storageBreakdown(R.normalizeStorage({ workspaces: { path: "/ws", bytes: 999 } })!, null);
+  assert.deepEqual([minimal.workspaces?.totalBytes, minimal.workspaces?.count, minimal.daysLeft, minimal.lastBackupAtMs], [999, null, null, null]);
+
+  const { StorageBreakdownCard } = await import("../src/components/hardware/HardwareView.tsx");
+  const { StoragePulseStrip } = await import("../src/components/home/Home.tsx");
+  const card = renderToStaticMarkup(createElement(StorageBreakdownCard, { health: { ...fleet.health, storage: {
+    ...storage!, database: { ...storage!.database!, tables: Array.from({ length: 6 }, (_, n) => ({ name: n === 5 ? "pg_table_sixth" : `pg_table_${n + 1}`, bytes: (6 - n) * GiB })) },
+    workspace_breakdown: { ...storage!.workspace_breakdown!, workspaces: [{ name: "agent-work-1", total_bytes: 20 * GiB, repo_bytes: 0, git_bytes: 0, build_cache_bytes: 0, files: 0, truncated: false }] },
+  } } }));
+  assert.ok(card.includes('data-testid="storage-breakdown-card"') && card.includes("PostgreSQL Top 5"));
+  assert.ok(card.includes("pg_table_1") && card.includes("pg_table_5") && !card.includes("pg_table_sixth"));
+  assert.ok(card.includes("agent-work-1") && card.includes("~42 days") && card.includes("1h ago") && card.includes("2h ago"));
+  const nullCard = renderToStaticMarkup(createElement(StorageBreakdownCard, { health: null }));
+  assert.ok(nullCard.includes("Storage metrics have not been reported yet."));
+  i18n.setLocale("zh");
+  assert.ok(renderToStaticMarkup(createElement(StorageBreakdownCard, { health: null })).includes("存储统计尚未上报"));
+  i18n.setLocale("en");
+  const pulse = renderToStaticMarkup(createElement(StoragePulseStrip, { storage, backups }));
+  assert.equal((pulse.match(/data-testid="pulse-storage-/g) ?? []).length, 4);
+  assert.ok(pulse.includes("~42d") && pulse.includes("t1") && pulse.includes("7 workspaces") && pulse.includes('href="#/hardware"'));
+  assert.equal(renderToStaticMarkup(createElement(StoragePulseStrip, { storage: null })), "");
+  i18n.setLocale(locale0);
+});
+
+test("HostPressureBanner renders context agents without own polling", async () => {
+  const [{ readFileSync }, { createElement }, { renderToStaticMarkup }, B] = await Promise.all([
+    import("node:fs"), import("react"), import("react-dom/server"),
+    import("../src/components/hardware/HostPressureBanner.tsx"),
+  ]);
+  const bannerSrc = readFileSync(new URL("../src/components/hardware/HostPressureBanner.tsx", import.meta.url), "utf8");
+  const hwSrc = readFileSync(new URL("../src/components/hardware/HardwareView.tsx", import.meta.url), "utf8");
+  assert.ok(!bannerSrc.includes("fetchGlobalAgents") && !bannerSrc.includes("useVisiblePoll"));
+  assert.ok(hwSrc.includes("value={agentsPoll.data ?? []}"));
+  const nodes = [{ name: "node-a", kind: "worker", os: "linux", pressure: [{ kind: "memory", severeSinceMs: null }] }] as never;
+  const agents = [{ address: "node-a/alpha", machine: "node-a", name: "alpha-offender",
+    state: { state: "live", pid: 4242 }, telemetry: { total_rss_kib: 512 * 1024 } }] as never;
+  const html = renderToStaticMarkup(createElement(B.HostPressureAgentsContext.Provider, { value: agents },
+    createElement(B.HostPressureBanner, { nodes, now: Date.now(), locale: "en" })));
+  assert.ok(html.includes("alpha-offender") && html.includes("RSS 512M"));
+  const empty = renderToStaticMarkup(createElement(B.HostPressureBanner, { nodes, now: Date.now(), locale: "en" }));
+  assert.ok(!empty.includes("alpha-offender"));
+});

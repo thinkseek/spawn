@@ -27,6 +27,7 @@ import {
   ClusterNodesStrip,
   MissionCompletionCard,
   QuickRequestBar,
+  StoragePulseStrip,
   SupervisorCard,
   SystemStatusHero,
 } from "../home/Home";
@@ -240,6 +241,7 @@ export function FleetView(p: FleetViewProps) {
                 onShowAgents={onShowAgents}
               />
             );
+            const storagePulse = <StoragePulseStrip storage={fleet.data?.health.storage} backups={fleet.data?.health.backups} />;
             const supSessionId =
               data.supervisor.state.kind !== "not_started" ? data.supervisor.state.session_id : null;
             const hasActiveAgentsCard = data.agents.items.some((a) => a.session_id !== supSessionId);
@@ -293,6 +295,7 @@ export function FleetView(p: FleetViewProps) {
                       onOpenInbox={onOpenInbox}
                     />
                     {statusHero}
+                    {storagePulse}
                     {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
                     {quickRequest}
                     {workGrid}
@@ -300,6 +303,7 @@ export function FleetView(p: FleetViewProps) {
                 ) : (
                   <>
                     {statusHero}
+                    {storagePulse}
                     {quickRequest}
                     {workGrid}
                   </>

@@ -1,11 +1,15 @@
 import { memo, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity,
+  Archive,
   ArrowRight,
   Bot,
   CheckCircle2,
   CircleAlert,
   Crown,
+  Database,
+  Folders,
+  HardDrive,
   MessageSquarePlus,
   MessageSquareText,
   SendHorizontal,
@@ -20,7 +24,8 @@ import { fetchAlertHistory, postMaster, type Alert } from "../../api";
 import { newKey, textProblem } from "../../input";
 import { masterBody, masterVerdict } from "../../master";
 import { formatPct, relativeTime } from "../../format";
-import type { HardwareNode, HardwareResponse } from "../../hardware";
+import { formatMemBytes, type HardwareNode, type HardwareResponse } from "../../hardware";
+import { storageBreakdown, type BackupsHealth, type StorageHealth } from "../../resources";
 import { alertTitle, conflictText, localizeHaltReason, taskLabelText } from "../../home";
 import { handlerDisplay, recoveryToneClass, type HandlerKind } from "../../taskRecovery";
 import {
@@ -833,6 +838,35 @@ export function QuickRequestBar(p: {
     </section>
   );
 }
+
+export const StoragePulseStrip = memo(function StoragePulseStrip(p: { storage: StorageHealth | null | undefined; backups?: BackupsHealth | null }) {
+  const { locale, t } = useLocale();
+  const now = useNow(60_000);
+  if (!p.storage) return null;
+  const s = storageBreakdown(p.storage, p.backups);
+  const topTable = s.topTables[0]?.name;
+  const age = (ms: number | null) => (ms !== null ? relativeTime(ms, locale, now) : "—");
+  const fig = (text: string, warn = false) => (
+    <p className={cx("tnum mt-1 text-title-lg font-semibold", warn ? "text-warning" : "text-foreground")}>{text}</p>
+  );
+  return (
+    <section aria-label={t("存储概览", "Storage overview")} data-testid="home-storage-pulse" className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+      <StatusTile href="#/hardware" testId="pulse-storage-runway" icon={<HardDrive size={12} aria-hidden="true" />}
+        label={t("磁盘可用天数", "Disk runway")}
+        figure={fig(s.daysLeft !== null ? t(`约 ${Math.round(s.daysLeft)} 天`, `~${Math.round(s.daysLeft)}d`) : "—", s.daysLeft !== null && s.daysLeft < 14)}
+        sub={s.freeBytes !== null ? t(`剩余 ${formatMemBytes(s.freeBytes)}`, `${formatMemBytes(s.freeBytes)} free`) : t("剩余空间未上报", "free space unreported")} />
+      <StatusTile href="#/hardware" testId="pulse-storage-pg" icon={<Database size={12} aria-hidden="true" />}
+        label="PostgreSQL" figure={fig(formatMemBytes(s.pgBytes))} subTitle={topTable}
+        sub={topTable ? t(`最大表 ${topTable}`, `Top: ${topTable}`) : t("暂无表统计", "No table stats")} />
+      <StatusTile href="#/hardware" testId="pulse-storage-workspaces" icon={<Folders size={12} aria-hidden="true" />}
+        label={t("工作区占用", "Workspaces")} figure={fig(formatMemBytes(s.workspaces?.totalBytes))}
+        sub={s.workspaces?.count != null ? t(`${s.workspaces.count} 个工作区`, `${s.workspaces.count} workspaces`) : t("工作区目录总量", "Workspace directory total")} />
+      <StatusTile href="#/hardware" testId="pulse-storage-backups" icon={<Archive size={12} aria-hidden="true" />}
+        label={t("最近备份", "Latest backup")} figure={fig(s.lastBackupAtMs !== null ? age(s.lastBackupAtMs) : t("无记录", "never"), s.lastBackupAtMs === null)}
+        sub={`Dump ${age(s.dumpAtMs)} · Bundle ${age(s.bundleAtMs)}`} />
+    </section>
+  );
+});
 
 export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
   cluster: ClusterNodesSummary;

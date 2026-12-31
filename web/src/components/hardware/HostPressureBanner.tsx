@@ -1,12 +1,10 @@
-import { useState } from "react";
+import { createContext, useContext, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 
 import { postGlobalAgentAction } from "../../agentRuntimeApi";
-import { fetchGlobalAgents, peekGlobalAgents } from "../../globalAgents";
 import type { DiscoveredTerminal } from "../../agent-runtime/types";
 import { browserStorage } from "../../browserStorage";
 import { formatMemBytes, type HardwareNode } from "../../hardware";
-import { useVisiblePoll } from "../../hooks/useCommon";
 import {
   liveMutes,
   muteChoices,
@@ -91,30 +89,23 @@ function OffenderRow({
   );
 }
 
+/** Shared /api/agents result supplied by HardwareView's agentsPoll (no banner-local polling). */
+export const HostPressureAgentsContext = createContext<readonly DiscoveredTerminal[]>([]);
+
 export function HostPressureBanner(p: {
   nodes: readonly HardwareNode[];
+  agents?: readonly DiscoveredTerminal[];
   now: number;
   locale: Locale;
   canMutate?: boolean;
 }) {
+  const ctxAgents = useContext(HostPressureAgentsContext);
   const { nodes, now, locale, canMutate = true } = p;
+  const agents = p.agents ?? ctxAgents;
   const t = (zh: string, en: string) => tr(locale, zh, en);
   const [mutes, setMutes] = useState(() => readMutes(browserStorage()));
-  const [agents, setAgents] = useState<DiscoveredTerminal[]>(() => peekGlobalAgents()?.agents ?? []);
   const visible = visiblePressures(nodes, mutes, now);
   const nodeOf = (name: string) => nodes.find((n) => n.name === name);
-  const needAgents = visible.some(
-    (v) => v.pressure.kind === "memory" && nodeOf(v.node)?.os?.toLowerCase() === "linux",
-  );
-  useVisiblePoll(
-    needAgents,
-    15_000,
-    async (signal) => {
-      const res = await fetchGlobalAgents(false, signal);
-      if (res.ok) setAgents(res.data.agents);
-    },
-    [],
-  );
   if (visible.length === 0) return null;
 
   const mute = (item: VisiblePressure, choice: HostPressureMuteChoice) => {
