@@ -510,4 +510,58 @@ run_chg_doc chg_web_sha web/affectui.sha256 '0000  x'
 has_line "$OUT" "python3 -I scripts/check-docs.py"
 run_chg_doc chg_ipc_manifest crates/spawn-core/testdata/spawn-ipc-v1/MANIFEST.sha256 '0000  x'
 has_line "$OUT" "python3 -I scripts/check-docs.py"
+# 15. Coupling complexity & Compress-History trigger (--coupling / --coupling-window)
+python3 -I "$CHK" --root "$ROOT" --coupling --json |
+  python3 -c 'import json,sys; d=json.load(sys.stdin); c=d["coupling"]; assert d["ok"] and c["analyzed_commits"]>=1 and isinstance(c["compress_candidates"], list) and c["top_modules"]' &&
+  passed=$((passed + 1))
+if python3 -I "$CHK" --root "$ROOT" --coupling --coupling-window 0 >/dev/null 2>&1; then
+  die_fail "window=0 must exit 2"
+else
+  [ "$?" = 2 ] && passed=$((passed + 1)) || die_fail "window=0 wrong rc"
+fi
+CP="$WORK/coupling_fx"; mkdir -p "$CP/crates/alpha/src" "$CP/crates/beta/src" "$CP/scripts"
+cat > "$CP/crates/alpha/Cargo.toml" <<'EOF'
+[package]
+name = "alpha"
+EOF
+cat > "$CP/crates/beta/Cargo.toml" <<'EOF'
+[package]
+name = "beta"
+[dependencies]
+alpha = { path = "../alpha" }
+EOF
+printf 'pub mod core;\npub mod hub;\n' > "$CP/crates/alpha/src/lib.rs"
+printf 'pub fn c() {}\n' > "$CP/crates/alpha/src/core.rs"
+printf 'use crate::core::c;\npub fn h() { c(); }\n#[cfg(test)]\nmod tests { use crate::unused_test_edge::x; }\n' > "$CP/crates/alpha/src/hub.rs"
+printf 'use alpha::hub::h;\npub fn b() { h(); }\n' > "$CP/crates/beta/src/lib.rs"
+printf 'pub fn t() {}\n' > "$CP/crates/beta/src/lib_tests.rs"
+printf '{"headroom_lines":100,"large_files":{"crates/alpha/src/hub.rs":4},%s,"shell_libs":[],"allowlist":{}}\n' "$FULL_RATCHETS" > "$CP/scripts/code-health-watch.json"
+git -C "$CP" init -q && git -C "$CP" add -A && git -C "$CP" -c user.name=t -c user.email=t@e commit -q -m "c0"
+for i in 1 2 3 4; do
+  printf '// touch %s\n' "$i" >> "$CP/crates/alpha/src/hub.rs"
+  printf '// touch %s\n' "$i" >> "$CP/crates/beta/src/lib.rs"
+  printf '// test %s\n' "$i" >> "$CP/crates/beta/src/lib_tests.rs"
+  git -C "$CP" add -A && git -C "$CP" -c user.name=t -c user.email=t@e commit -q -m "c$i"
+done
+python3 -I "$CHK" --root "$CP" --coupling --coupling-window 10 --json |
+  python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+c = d["coupling"]
+assert d["ok"], d
+assert c["analyzed_commits"] == 5 and c["cross_crate_commits"] >= 4, c
+mods = {m["module"]: m for m in c["top_modules"]}
+hub = mods["alpha::hub"]
+assert hub["fan_in"] == 1 and hub["fan_out"] == 1 and hub["static_coupling"] == 1, hub
+assert hub["touches"] == 5 and hub["cross_crate_touches"] >= 4 and hub["test_cochange_ratio"] >= 0.8, hub
+assert "headroom_critical" in hub["reasons"], hub
+assert c["compress_history_due"] is True, c
+assert any(p["a"] == "alpha::hub" and p["b"] == "beta::lib" and p["commits"] >= 4 for p in c["top_cochange_pairs"]), c
+' && passed=$((passed + 1))
+# Non-git archive export degrades cleanly with analyzed_commits == 0
+CP_EXP="$WORK/coupling_export"; mkdir -p "$CP_EXP"
+git -C "$CP" archive HEAD | tar -x -C "$CP_EXP"
+python3 -I "$CHK" --root "$CP_EXP" --coupling --json |
+  python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["coupling"]["analyzed_commits"] == 0 and d["coupling"]["top_modules"]' &&
+  passed=$((passed + 1))
 echo "test-check-code-health: $passed assertions passed"
