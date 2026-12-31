@@ -92,6 +92,13 @@ fn path_role_classification_and_predicates() {
                 "assets/anim.webp",
                 "assets/font.eot",
                 "assets/image.bmp",
+                "games/ember-vault/assets/audio/sfx_crystal.wav",
+                "assets/audio/bgm_boss.ogg",
+                "assets/audio/hit.mp3",
+                "assets/models/knight.glb",
+                "assets/media/demo.mp4",
+                "assets/runtime/game.wasm",
+                "assets/textures/sky.ktx2",
             ],
         ),
     ];
