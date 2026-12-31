@@ -1221,3 +1221,282 @@ fn stub_prompt_intent_budget_and_report_line_contract() {
         .contains("adversarial-brief")
     );
 }
+
+#[test]
+fn handoff_preseal_redaction_masks_summary_and_facts_and_passes_gate() {
+    use super::super::seal::{format_masked_fields, redact_draft_credentials};
+    use spawn_core::coord::Blocker;
+
+    let pat = concat!("ghp_", "0123456789abcdefABCDEF0123");
+    let hdr_val = format!("{}-{}", "hdrval", "9876543210");
+    let cookie_val = format!("sid={}{}", "cook", "11223344");
+    let env_val = format!("{}{}", "pw", "778899");
+    let check_val = format!("{}{}", "chk", "556677");
+
+    let mut draft = HandoffDraft::decode(GOLDEN_DRAFT).unwrap();
+    draft.artifacts.clear();
+    draft.summary = Text::new(format!("Verified deploy token {pat} in summary")).unwrap();
+    draft.facts = vec![
+        DraftFact {
+            claim: Text::new("release.ll=26fae89176e8 ok").unwrap(),
+            evidence: EvidenceRef::Check {
+                name: Text::new("release-ll").unwrap(),
+                passed: true,
+            },
+        },
+        DraftFact {
+            claim: Text::new(format!("observed header X-Api-Key: {hdr_val}")).unwrap(),
+            evidence: EvidenceRef::Check {
+                name: Text::new("header-check").unwrap(),
+                passed: true,
+            },
+        },
+        DraftFact {
+            claim: Text::new("env guard check ran").unwrap(),
+            evidence: EvidenceRef::Check {
+                name: Text::new(format!("PGPASSWORD={check_val}")).unwrap(),
+                passed: true,
+            },
+        },
+    ];
+    draft.open = vec![
+        Blocker::Decision {
+            question: Text::new(format!("Should we drop Cookie: {cookie_val}?")).unwrap(),
+        },
+        Blocker::Environment {
+            what: Text::new(format!("Missing PGPASSWORD={env_val}")).unwrap(),
+        },
+    ];
+
+    let masked = redact_draft_credentials(&mut draft);
+    let note = format_masked_fields(&masked);
+    for expected in [
+        "5 field(s):",
+        "$.summary [prefixed-key]",
+        "$.facts[1].claim [credential-header]",
+        "$.facts[2].evidence.name [secret-assignment]",
+        "$.open[0].question [credential-header]",
+        "$.open[1].what [secret-assignment]",
+    ] {
+        assert!(note.contains(expected), "missing `{expected}` in `{note}`");
+    }
+    for secret in [pat, &hdr_val, &cookie_val, &env_val, &check_val] {
+        assert!(!note.contains(secret), "secret leaked into log: {note}");
+    }
+
+    let sealing = Sealing {
+        task: 1955,
+        contract: draft.contract,
+        commit: CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap(),
+        touched: BTreeSet::new(),
+    };
+    let (packet, _) = seal(draft, sealing, &FakeTree::default()).unwrap();
+    spawn_postgres::credential_free("handoff", &packet)
+        .expect("masked sealed packet must pass credential_free");
+    let encoded = String::from_utf8(packet.encode().unwrap()).unwrap();
+    assert!(encoded.contains("[redacted]"), "{encoded}");
+    for secret in [pat, &hdr_val, &cookie_val, &env_val, &check_val] {
+        assert!(
+            !encoded.contains(secret),
+            "secret leaked into packet: {encoded}"
+        );
+    }
+}
+
+#[test]
+fn handoff_preseal_redaction_masks_outcome_blocked_and_failed() {
+    use super::super::seal::{format_masked_fields, redact_draft_credentials};
+    use spawn_core::coord::{Blocker, Failure, NonEmpty, Outcome};
+
+    let basic_b64 = format!("{}{}", "dXNlcjp", "wYXNzMTIz");
+    let err_secret = format!("{}{}", "errpw", "4455");
+    let why_secret = format!("{}{}", "whypw", "6677");
+
+    let base = HandoffDraft::decode(GOLDEN_DRAFT).unwrap();
+    let sealing = |contract: Sha256| Sealing {
+        task: 1937,
+        contract,
+        commit: CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap(),
+        touched: BTreeSet::new(),
+    };
+
+    let mut blocked = base.clone();
+    blocked.artifacts.clear();
+    blocked.facts.clear();
+    blocked.outcome = Outcome::Blocked {
+        on: NonEmpty::new(vec![Blocker::Environment {
+            what: Text::new(format!("Authorization: Basic {basic_b64}")).unwrap(),
+        }])
+        .unwrap(),
+    };
+    let masked = redact_draft_credentials(&mut blocked);
+    let note = format_masked_fields(&masked);
+    assert!(
+        note.contains("$.outcome.on[0].what [credential-header]"),
+        "{note}"
+    );
+    assert!(!note.contains(&basic_b64), "{note}");
+    let (pkt, _) = seal(blocked, sealing(base.contract), &FakeTree::default()).unwrap();
+    spawn_postgres::credential_free("handoff", &pkt).unwrap();
+    assert!(
+        !String::from_utf8(pkt.encode().unwrap())
+            .unwrap()
+            .contains(&basic_b64)
+    );
+
+    let mut infeasible = base.clone();
+    infeasible.artifacts.clear();
+    infeasible.facts.clear();
+    infeasible.outcome = Outcome::Failed {
+        failure: Failure::Infeasible {
+            why: Text::new(format!("bad PGPASSWORD={why_secret}")).unwrap(),
+        },
+    };
+    let masked = redact_draft_credentials(&mut infeasible);
+    assert_eq!(masked[0].path, "$.outcome.failure.why");
+    let (pkt, _) = seal(infeasible, sealing(base.contract), &FakeTree::default()).unwrap();
+    spawn_postgres::credential_free("handoff", &pkt).unwrap();
+
+    let mut engine = base.clone();
+    engine.artifacts.clear();
+    engine.facts.clear();
+    engine.outcome = Outcome::Failed {
+        failure: Failure::Engine {
+            error: Text::new(format!("failed with PGPASSWORD={err_secret}")).unwrap(),
+        },
+    };
+    let masked = redact_draft_credentials(&mut engine);
+    assert_eq!(masked[0].path, "$.outcome.failure.error");
+    let (pkt, _) = seal(engine, sealing(base.contract), &FakeTree::default()).unwrap();
+    spawn_postgres::credential_free("handoff", &pkt).unwrap();
+    assert!(
+        !String::from_utf8(pkt.encode().unwrap())
+            .unwrap()
+            .contains(&err_secret)
+    );
+}
+
+#[test]
+fn handoff_preseal_redaction_leaves_benign_draft_byte_identical() {
+    use super::super::seal::redact_draft_credentials;
+
+    let mut original = HandoffDraft::decode(GOLDEN_DRAFT).unwrap();
+    original.artifacts.clear();
+    original.summary = Text::new(
+        "Companion turn-stream work verified; release.ll=26fae89176e8 matches the build.",
+    )
+    .unwrap();
+    original.facts = vec![DraftFact {
+        claim: Text::new("release.ll=26fae89176e8 reproduced green").unwrap(),
+        evidence: EvidenceRef::Test {
+            name: Text::new("companionApplyLiveProgressSupportsBothPrefixesAndUpdatesTurnPhase")
+                .unwrap(),
+            passed: true,
+        },
+    }];
+    let mut candidate = original.clone();
+    let masked = redact_draft_credentials(&mut candidate);
+    assert!(masked.is_empty(), "unexpected masking: {masked:?}");
+    assert_eq!(candidate, original);
+
+    let sealing = Sealing {
+        task: 1943,
+        contract: original.contract,
+        commit: CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap(),
+        touched: BTreeSet::new(),
+    };
+    let (p1, d1) = seal(original, sealing.clone(), &FakeTree::default()).unwrap();
+    let (p2, d2) = seal(candidate, sealing, &FakeTree::default()).unwrap();
+    assert_eq!(d1, d2);
+    assert_eq!(p1.encode().unwrap(), p2.encode().unwrap());
+}
+
+#[test]
+fn handoff_preseal_redaction_handles_near_cap_and_keeps_belt_and_braces_refusal() {
+    use super::super::seal::redact_draft_credentials;
+
+    let short_val = format!("{}{}", "ab", "91z");
+    let base = HandoffDraft::decode(GOLDEN_DRAFT).unwrap();
+    let contract = base.contract;
+    let sealing = || Sealing {
+        task: 1952,
+        contract,
+        commit: CommitId::new("c41a2b3d4e5f60718293a4b5c6d7e8f901234567").unwrap(),
+        touched: BTreeSet::new(),
+    };
+
+    // Short secret in the middle of a 300-byte claim grows past 300 bytes on
+    // masking, then fits cleanly with an ellipsis and passes credential_free.
+    let prefix = format!("api_key={short_val} ");
+    let mid_claim = format!("{prefix}{}", "a".repeat(300 - prefix.len()));
+    assert_eq!(mid_claim.len(), 300);
+    let mut mid = base.clone();
+    mid.artifacts.clear();
+    mid.facts = vec![DraftFact {
+        claim: Text::new(mid_claim).unwrap(),
+        evidence: EvidenceRef::Check {
+            name: Text::new("cap-mid").unwrap(),
+            passed: true,
+        },
+    }];
+    let masked = redact_draft_credentials(&mut mid);
+    assert_eq!(masked.len(), 1);
+    assert!(mid.facts[0].claim.as_str().ends_with("..."));
+    let (mid_pkt, _) = seal(mid, sealing(), &FakeTree::default()).unwrap();
+    spawn_postgres::credential_free("handoff", &mid_pkt).unwrap();
+    assert!(!mid_pkt.facts[0].claim.as_str().contains(&short_val));
+
+    // Short secret at the exact tail cannot safely truncate without clipping
+    // `[redacted]`, so it stays untouched and credential_free refuses it.
+    let suffix = format!(" api_key={short_val}");
+    let tail_claim = format!("{}{suffix}", "a".repeat(300 - suffix.len()));
+    assert_eq!(tail_claim.len(), 300);
+    let mut tail = base.clone();
+    tail.artifacts.clear();
+    tail.facts = vec![DraftFact {
+        claim: Text::new(tail_claim).unwrap(),
+        evidence: EvidenceRef::Check {
+            name: Text::new("cap-tail").unwrap(),
+            passed: true,
+        },
+    }];
+    assert!(redact_draft_credentials(&mut tail).is_empty());
+    let (tail_pkt, _) = seal(tail, sealing(), &FakeTree::default()).unwrap();
+    let msg = spawn_postgres::credential_free("handoff", &tail_pkt)
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("$.facts[0].claim"), "{msg}");
+    assert!(msg.contains("secret-assignment"), "{msg}");
+    assert!(!msg.contains(&short_val), "{msg}");
+
+    // RepoPath fields are never mutated; credential_free still refuses them.
+    let hdr_val = format!("{}{}", "pathval", "12345");
+    let weird_path = format!("logs/X-Api-Key: {hdr_val}.txt");
+    let mut with_path = base;
+    with_path.facts.clear();
+    with_path.artifacts = vec![rp(&weird_path)];
+    assert!(redact_draft_credentials(&mut with_path).is_empty());
+    let (path_pkt, _) = seal(with_path, sealing(), &FakeTree::with_files(&[&weird_path])).unwrap();
+    let msg = spawn_postgres::credential_free("handoff", &path_pkt)
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("$.artifacts[0].path"), "{msg}");
+    assert!(msg.contains("credential-header"), "{msg}");
+    assert!(!msg.contains(&hdr_val), "{msg}");
+}
+
+#[test]
+fn handoff_preseal_redaction_log_caps_named_fields() {
+    use super::super::seal::{MaskedField, format_masked_fields};
+
+    let entries: Vec<MaskedField> = (0..11)
+        .map(|i| MaskedField {
+            path: format!("$.facts[{i}].claim"),
+            rules: vec!["credential-header"],
+        })
+        .collect();
+    let note = format_masked_fields(&entries);
+    assert!(note.contains("11 field(s):"), "{note}");
+    assert!(note.contains("and 3 more field(s)"), "{note}");
+    assert_eq!(note.matches("$.facts[").count(), 8);
+}

@@ -6,8 +6,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use spawn_cas::{Digest, OnDamage, TreeEntryKind};
 use spawn_core::coord::{
-    Artifact, Canonical, DraftFact, Evidence, EvidenceRef, Fact, HandoffDraft, HandoffPacket,
-    Invariant, MAGIC, Outcome, RECORD_CAP, RepoPath, Sha256, TaskContract, Text, WitnessOracle,
+    Artifact, Blocker, Canonical, DraftFact, Evidence, EvidenceRef, Fact, Failure, HandoffDraft,
+    HandoffPacket, Invariant, MAGIC, NonEmpty, Outcome, RECORD_CAP, RepoPath, Sha256, TaskContract,
+    Text, WitnessOracle,
 };
 use spawn_core::feature_coverage::{FeatureRegistry, InventoryEntry, scan_coverage};
 use spawn_core::id::CommitId;
@@ -366,6 +367,173 @@ fn blob(view: &impl CommitView, path: &RepoPath) -> Result<Sha256, SealRefusal> 
             path: path.clone(),
             kind: other.kind(),
         }),
+    }
+}
+
+const MAX_REDACT_PASSES: usize = 4;
+const MAX_LOGGED_MASKED_FIELDS: usize = 8;
+
+/// One draft string field changed by structured credential redaction before sealing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MaskedField {
+    pub(crate) path: String,
+    pub(crate) rules: Vec<&'static str>,
+}
+
+/// Format masked field paths and rule slugs without excerpts or secret values.
+pub(crate) fn format_masked_fields(masked: &[MaskedField]) -> String {
+    let shown = masked
+        .iter()
+        .take(MAX_LOGGED_MASKED_FIELDS)
+        .map(|f| format!("{} [{}]", f.path, f.rules.join(",")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let more = masked.len().saturating_sub(MAX_LOGGED_MASKED_FIELDS);
+    if more > 0 {
+        format!(
+            "{} field(s): {shown}; and {more} more field(s)",
+            masked.len()
+        )
+    } else {
+        format!("{} field(s): {shown}", masked.len())
+    }
+}
+
+/// Redact credential-shaped text in `draft`'s string fields in place using the
+/// same structured `Record` policy that `spawn_postgres::credential_free` enforces.
+/// Benign text is left untouched. `RepoPath` fields are never mutated so commit
+/// path checks remain intact; the caller still enforces `credential_free` after sealing.
+pub(crate) fn redact_draft_credentials(draft: &mut HandoffDraft) -> Vec<MaskedField> {
+    let mut masked = Vec::new();
+    redact_text_field(&mut draft.summary, "$.summary", true, &mut masked);
+    redact_outcome(&mut draft.outcome, &mut masked);
+    for (idx, fact) in draft.facts.iter_mut().enumerate() {
+        redact_text_field(
+            &mut fact.claim,
+            &format!("$.facts[{idx}].claim"),
+            true,
+            &mut masked,
+        );
+        match &mut fact.evidence {
+            EvidenceRef::Test { name, .. } | EvidenceRef::Check { name, .. } => {
+                redact_text_field(
+                    name,
+                    &format!("$.facts[{idx}].evidence.name"),
+                    false,
+                    &mut masked,
+                );
+            }
+            EvidenceRef::Blob { .. } => {}
+        }
+    }
+    for (idx, blocker) in draft.open.iter_mut().enumerate() {
+        redact_blocker(blocker, &format!("$.open[{idx}]"), &mut masked);
+    }
+    masked
+}
+
+fn redact_outcome(outcome: &mut Outcome, masked: &mut Vec<MaskedField>) {
+    match std::mem::replace(outcome, Outcome::Done {}) {
+        Outcome::Done {} => {}
+        Outcome::Blocked { on } => {
+            let mut items = on.into_inner();
+            for (idx, blocker) in items.iter_mut().enumerate() {
+                redact_blocker(blocker, &format!("$.outcome.on[{idx}]"), masked);
+            }
+            let Ok(on) = NonEmpty::new(items) else {
+                unreachable!("redacting blockers preserves non-empty list");
+            };
+            *outcome = Outcome::Blocked { on };
+        }
+        Outcome::Failed { mut failure } => {
+            match &mut failure {
+                Failure::Infeasible { why } => {
+                    redact_text_field(why, "$.outcome.failure.why", true, masked);
+                }
+                Failure::Engine { error } => {
+                    redact_text_field(error, "$.outcome.failure.error", true, masked);
+                }
+                Failure::Budget {} => {}
+            }
+            *outcome = Outcome::Failed { failure };
+        }
+    }
+}
+
+fn redact_blocker(blocker: &mut Blocker, path: &str, masked: &mut Vec<MaskedField>) {
+    match blocker {
+        Blocker::Decision { question } => {
+            redact_text_field(question, &format!("{path}.question"), true, masked);
+        }
+        Blocker::Environment { what } => {
+            redact_text_field(what, &format!("{path}.what"), true, masked);
+        }
+        Blocker::Lease { .. } | Blocker::Dependency { .. } => {}
+    }
+}
+
+fn redact_record_fixed(text: &str) -> Option<(String, Vec<&'static str>)> {
+    let (mut current, hits) = spawn_core::redact::redact_record_traced(text);
+    if current == text {
+        return None;
+    }
+    let mut rules = Vec::new();
+    for hit in hits {
+        if !rules.contains(&hit.rule) {
+            rules.push(hit.rule);
+        }
+    }
+    for _ in 1..MAX_REDACT_PASSES {
+        let (next, next_hits) = spawn_core::redact::redact_record_traced(&current);
+        if next == current {
+            break;
+        }
+        for hit in next_hits {
+            if !rules.contains(&hit.rule) {
+                rules.push(hit.rule);
+            }
+        }
+        current = next;
+    }
+    Some((current, rules))
+}
+
+fn fit_masked_prose<const N: usize>(masked: &str) -> Option<Text<N>> {
+    if masked.len() <= N {
+        return Text::new(masked).ok();
+    }
+    let keep = masked.floor_char_boundary(N.saturating_sub(SUMMARY_ELLIPSIS.len()));
+    let prefix = masked[..keep].trim_end();
+    if prefix.is_empty() {
+        return None;
+    }
+    let fitted = format!("{prefix}{SUMMARY_ELLIPSIS}");
+    if spawn_core::redact::redact_record_traced(&fitted).0 != fitted {
+        return None;
+    }
+    Text::new(fitted).ok()
+}
+
+fn redact_text_field<const N: usize>(
+    field: &mut Text<N>,
+    path: &str,
+    allow_truncate: bool,
+    masked: &mut Vec<MaskedField>,
+) {
+    let Some((out, rules)) = redact_record_fixed(field.as_str()) else {
+        return;
+    };
+    let next = if allow_truncate {
+        fit_masked_prose::<N>(&out)
+    } else {
+        Text::new(out).ok()
+    };
+    if let Some(next) = next {
+        *field = next;
+        masked.push(MaskedField {
+            path: path.to_string(),
+            rules,
+        });
     }
 }
 

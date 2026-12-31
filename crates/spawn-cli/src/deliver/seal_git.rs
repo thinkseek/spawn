@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use sha2::Digest as _;
 use spawn_core::coord::{
     Evidence, FileLockLease, HandoffDraft, HandoffPacket, RECORD_CAP, RepoPath, Sha256,
+    TaskContract,
 };
 use spawn_core::id::CommitId;
 use spawn_postgres::PostgresStore;
@@ -23,7 +24,8 @@ use super::prompts::HANDOFF;
 use super::reports::context_store;
 use super::seal::{
     CommitView, Entry, MAX_SEAL_BLOB_BYTES, REGISTRY, RegistryFile, SealRefusal, Sealing, Sources,
-    Violation, added, check, check_intent, fits, parse_draft_for_seal, seal,
+    Violation, added, check, check_intent, fits, format_masked_fields, parse_draft_for_seal,
+    redact_draft_credentials, seal,
 };
 use crate::coord_store::cas::ContextCas;
 
@@ -1011,33 +1013,62 @@ pub(crate) fn remote_report(
         commit: CommitId::new(head).map_err(|e| e.to_string())?,
         touched: changed.touched,
     };
-    let (packet, _) = match seal(draft, sealing, &turn) {
-        Ok(s) => s,
-        Err(SealRefusal::Store(e)) => return Err(e),
-        Err(r @ (SealRefusal::StaleContract { .. } | SealRefusal::Forged { .. })) => {
-            return Ok(work_invalid(r.describe()));
-        }
-        Err(r) => return Ok(draft_only(r.describe())),
+    let packet = match seal_redacted_draft(draft, &contracted.contract, sealing, &turn)? {
+        Ok(p) => p,
+        Err(refusal) => return Ok(RemoteReport::Refused(refusal)),
     };
-    let intent_violations = check_intent(&contracted.contract, &packet);
-    if !intent_violations.is_empty() {
-        return Ok(work_invalid(
-            intent_violations
-                .iter()
-                .map(Violation::describe)
-                .collect::<Vec<_>>()
-                .join("; "),
-        ));
-    }
-    if let Err(e) = spawn_postgres::credential_free("handoff", &packet) {
-        return Ok(draft_only(e.to_string()));
-    }
     if let ContextAccess::Open(cas) = cas
         && let Err(e) = keep_sealed(cas, task, &packet, &turn)
     {
         eprintln!("integrate: task {task}: its sealed handoff is not in the context store: {e}");
     }
     Ok(RemoteReport::Sealed(packet))
+}
+
+fn seal_redacted_draft(
+    mut draft: HandoffDraft,
+    contract: &TaskContract,
+    sealing: Sealing,
+    turn: &GitTree<'_>,
+) -> Result<Result<HandoffPacket, RemoteRefusal>, String> {
+    let task = sealing.task;
+    let masked = redact_draft_credentials(&mut draft);
+    let (packet, _) = match seal(draft, sealing, turn) {
+        Ok(s) => s,
+        Err(SealRefusal::Store(e)) => return Err(e),
+        Err(r @ (SealRefusal::StaleContract { .. } | SealRefusal::Forged { .. })) => {
+            return Ok(Err(RemoteRefusal::WorkInvalid {
+                detail: r.describe(),
+            }));
+        }
+        Err(r) => {
+            return Ok(Err(RemoteRefusal::DraftOnly {
+                detail: r.describe(),
+            }));
+        }
+    };
+    if !masked.is_empty() {
+        eprintln!(
+            "integrate: task {task}: masked credential-shaped text in handoff draft before sealing: {}",
+            format_masked_fields(&masked)
+        );
+    }
+    let intent_violations = check_intent(contract, &packet);
+    if !intent_violations.is_empty() {
+        return Ok(Err(RemoteRefusal::WorkInvalid {
+            detail: intent_violations
+                .iter()
+                .map(Violation::describe)
+                .collect::<Vec<_>>()
+                .join("; "),
+        }));
+    }
+    if let Err(e) = spawn_postgres::credential_free("handoff", &packet) {
+        return Ok(Err(RemoteRefusal::DraftOnly {
+            detail: e.to_string(),
+        }));
+    }
+    Ok(Ok(packet))
 }
 
 pub(super) fn fresh_draft(
