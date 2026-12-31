@@ -1264,7 +1264,7 @@ function DashboardShellBody(p: {
               "chat-new-button",
               "新建对话",
               "New chat",
-              BTN_PRIMARY,
+              view === "sessions" ? cx(BTN_SUBTLE, "gap-1.5 bg-inset text-foreground") : BTN_PRIMARY,
               routeContext.missionId ?? activeProjectId,
             ),
           }

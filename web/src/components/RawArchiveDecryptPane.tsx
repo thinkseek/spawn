@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchRawSessionSegments,
   fetchSegmentCiphertext,
+  formatArchiveSessionDisplay,
   formatBytes,
+  formatSourceLabel,
   saveRememberedArchiveKey,
   type RawSessionSegment,
   type RawSessionSummary,
@@ -221,21 +223,41 @@ export function RawArchiveDecryptPane(p: {
   }
 
   const hasMoreSegments = allSegments.length > loadedSegCount;
+  const display = formatArchiveSessionDisplay(session);
+  const sourceLabel = formatSourceLabel(session.source_kind, locale);
   return (
     <>
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-4 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-surface-border bg-surface px-4 py-2.5">
         <div className="min-w-0 flex-1">
-          <div className="truncate font-mono text-caption font-medium text-foreground" title={logicalPath}>{logicalPath}</div>
-          <div className="text-micro text-muted-foreground tnum">{nodeName} · {session.source_kind} · {session.engine} · {formatBytes(session.plain_bytes)}</div>
+          <div className="flex items-baseline gap-2">
+            <span className="truncate text-label font-semibold text-foreground" title={logicalPath}>
+              {display.title}
+            </span>
+            {display.subtitle && (
+              <span className="shrink-0 font-mono text-micro text-muted-foreground">
+                {display.subtitle}
+              </span>
+            )}
+          </div>
+          <div className="truncate text-micro text-muted-foreground tnum" title={logicalPath}>
+            {nodeName} · {sourceLabel} · {formatBytes(session.plain_bytes)}
+            {session.segment_count > 1 ? ` · ${t(`${session.segment_count} 分片`, `${session.segment_count} segs`)}` : ""}
+          </div>
         </div>
         {(plainBytes || allSegments.length > 0) && (
-          <button type="button" disabled={downloadingFull} onClick={handleDownload} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-10", FOCUS_RING)}>
+          <button
+            type="button"
+            disabled={downloadingFull}
+            onClick={handleDownload}
+            className={cx(BTN_SUBTLE, "h-8 shrink-0 gap-1.5 pointer-coarse:h-10", FOCUS_RING)}
+          >
             <Download size={13} aria-hidden="true" />
             <span>{downloadingFull ? t("打包下载中…", "Downloading…") : t("下载原文", "Download")}</span>
           </button>
         )}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        <div className="mx-auto w-full max-w-3xl">
         {statusNote && <p role="status" className="mb-2 text-caption text-muted-foreground">{statusNote}</p>}
         {decryptError && <NoticeBanner tone="fail">{decryptError}</NoticeBanner>}
         {plainBytes && (
@@ -252,6 +274,7 @@ export function RawArchiveDecryptPane(p: {
             <RawTranscriptPane key={streamKey} text={previewText} truncated={hasMoreSegments || plainBytes.byteLength > MAX_INLINE_PREVIEW_BYTES} />
           </>
         )}
+        </div>
       </div>
     </>
   );
