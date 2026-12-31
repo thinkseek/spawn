@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -749,11 +749,16 @@ fn import_d6(
         .se()
 }
 
-fn refresh_controllers(source: &str, commit: &str, gates: &[String]) {
-    let Some(live) = crate::config::env_value("SPAWN_LIVE").filter(|s| !s.trim().is_empty()) else {
-        return;
-    };
-    let dir = Path::new(&live).join("controllers");
+fn resolve_controller_targets(
+    live_override: Option<&str>,
+    fallback_live: &Path,
+    gates: &[String],
+) -> (PathBuf, BTreeSet<String>) {
+    let live = live_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| fallback_live.to_path_buf(), PathBuf::from);
+    let dir = live.join("controllers");
     let mut names = BTreeSet::new();
     for g in gates {
         if let Ok(rel) = Path::new(g).strip_prefix(&dir)
@@ -762,10 +767,21 @@ fn refresh_controllers(source: &str, commit: &str, gates: &[String]) {
             && n.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            names.insert(n);
+            names.insert(n.to_string());
         }
     }
-    for name in names {
+    (live, names)
+}
+
+fn refresh_controllers(source: &str, commit: &str, gates: &[String]) {
+    let live_env = crate::config::env_value("SPAWN_LIVE");
+    let fallback = crate::ops::upgrade_state::default_rsi_dir();
+    let (live, names) = resolve_controller_targets(live_env.as_deref(), &fallback, gates);
+    if names.is_empty() {
+        return;
+    }
+    let dir = live.join("controllers");
+    for name in &names {
         let own = dir.join(name).join("deploy/controller.sh");
         let script = if own.is_file() {
             own
@@ -777,7 +793,7 @@ fn refresh_controllers(source: &str, commit: &str, gates: &[String]) {
         }
         let mut cmd = Command::new("bash");
         cmd.arg(&script)
-            .args(["update", name, source, commit])
+            .args(["update", name.as_str(), source, commit])
             .env("SPAWN_LIVE", &live);
         if crate::config::env_value("SPAWN_BIN").is_none()
             && let Ok(exe) = std::env::current_exe()
@@ -1703,5 +1719,21 @@ mod reject_landing_tests {
         assert_eq!(rec["reason"], reason);
         assert_eq!(rec["note"], reason);
         assert!(rec.get("pr_url").is_none());
+    }
+
+    #[test]
+    fn resolve_controller_targets_falls_back_when_spawn_live_unset() {
+        let fallback = std::path::Path::new("/home/ckl/.local/share/spawn-rsi");
+        let gates = vec![
+            "/home/ckl/.local/share/spawn-rsi/controllers/spawn/rsi/scenarios".to_string(),
+            "/home/ckl/.local/share/spawn-rsi/controllers/oge-games/rsi/scenarios".to_string(),
+            "/tmp/other/controllers/ignored/rsi/scenarios".to_string(),
+        ];
+        let (live, names) = super::resolve_controller_targets(None, fallback, &gates);
+        assert_eq!(live, fallback);
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            vec!["oge-games".to_string(), "spawn".to_string()]
+        );
     }
 }
