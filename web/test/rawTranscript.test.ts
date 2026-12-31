@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { formatArchiveSessionDisplay, formatSourceLabel, formatTranscriptTime } from "../src/rawArchive.ts";
 import { parseRawTranscript } from "../src/rawTranscript.ts";
 
 test("parseRawTranscript extracts Claude, Codex, and PA turns cleanly", () => {
@@ -53,4 +54,36 @@ test("parseRawTranscript extracts Claude, Codex, and PA turns cleanly", () => {
   assert.equal(parsed.items[6]!.text, "PA prompt verbatim");
   assert.equal(parsed.items[7]!.text, "AGY user turn");
   assert.equal(parsed.items[9]!.text, "Root cause found");
+});
+
+test("rawArchive formatting helpers humanize sources, UUID session paths, and timestamps", () => {
+  assert.equal(formatSourceLabel("claude_cli", "zh"), "Claude Code");
+  assert.equal(formatSourceLabel("t3_code", "zh"), "T3 Code");
+  assert.equal(formatSourceLabel("spawn_remote_job", "zh"), "远端任务");
+  assert.deepEqual(
+    formatArchiveSessionDisplay({
+      logical_path: "claude-cli/-home-tiger/3039c4d2-743c-47a0-a0db-a2c7718655bc.jsonl",
+      job_id: null,
+      session_key: "k1",
+    }),
+    { title: "tiger", subtitle: "#3039c4d2" },
+  );
+  assert.deepEqual(
+    formatArchiveSessionDisplay({
+      logical_path: "claude-cli/-tmp-mmdata-todo-25cc75bb8b7e0533/9a8dfb2-f85f-4a41-8d1c-22cee70a4541.jsonl",
+      job_id: null,
+      session_key: "k2",
+    }),
+    { title: "mmdata-todo", subtitle: "#9a8dfb2" },
+  );
+  assert.deepEqual(
+    formatArchiveSessionDisplay({
+      logical_path: "t3-code/mac24/transcript.jsonl",
+      job_id: null,
+      session_key: "k3",
+    }),
+    { title: "transcript.jsonl", subtitle: "mac24" },
+  );
+  assert.match(formatTranscriptTime("2026-12-30T07:25:10.542Z"), /^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.equal(formatTranscriptTime(""), "");
 });

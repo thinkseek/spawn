@@ -209,3 +209,59 @@ export function formatBytes(bytes: number): string {
   }
   return `${v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)} ${units[i]}`;
 }
+
+const SOURCE_LABELS: Record<string, readonly [string, string]> = {
+  t3_code: ["T3 Code", "T3 Code"],
+  claude_cli: ["Claude Code", "Claude Code"],
+  codex_cli: ["Codex", "Codex"],
+  agy_cli: ["Antigravity", "Antigravity"],
+  spawn_bridge: ["Spawn 桥接", "Spawn Bridge"],
+  spawn_remote_job: ["远端任务", "Remote Job"],
+  pa_phone: ["PA 云手机", "PA Phone"],
+  pa_wal: ["PA 日志", "PA WAL"],
+};
+
+export function formatSourceLabel(sourceKind: string, locale: "zh" | "en" = "zh"): string {
+  const hit = SOURCE_LABELS[sourceKind];
+  if (hit) return locale === "zh" ? hit[0] : hit[1];
+  return sourceKind.replace(/[_-]+/g, " ");
+}
+
+const UUID_LIKE_FILE = /^[0-9a-f]{7,}(?:-[0-9a-f]{4,}){2,}(?:\.[a-z0-9]+)?$/i;
+
+function cleanDirSegment(seg: string): string {
+  return seg
+    .replace(/^-+(?:home|users|var|tmp|data\d*)-/i, "")
+    .replace(/-[0-9a-f]{12,}$/i, "")
+    .replace(/^-+/, "")
+    .trim();
+}
+
+export function formatArchiveSessionDisplay(
+  s: Pick<RawSessionSummary, "logical_path" | "job_id" | "session_key">,
+): { title: string; subtitle: string | null } {
+  const parts = s.logical_path.split("/").filter(Boolean);
+  const file = parts[parts.length - 1] ?? s.session_key;
+  const parent = parts.length >= 2 ? parts[parts.length - 2]! : "";
+  const cleanParent = cleanDirSegment(parent);
+  if (UUID_LIKE_FILE.test(file)) {
+    const stem = file.replace(/\.[^.]+$/, "");
+    const shortId = (stem.split("-")[0] || stem).slice(0, 8);
+    if (s.job_id) return { title: s.job_id, subtitle: cleanParent ? `${cleanParent} · #${shortId}` : `#${shortId}` };
+    if (cleanParent) return { title: cleanParent, subtitle: `#${shortId}` };
+    return { title: `#${shortId}`, subtitle: null };
+  }
+  if (cleanParent && cleanParent !== file) {
+    return { title: file, subtitle: s.job_id ? `${cleanParent} · ${s.job_id}` : cleanParent };
+  }
+  return { title: file, subtitle: s.job_id };
+}
+
+export function formatTranscriptTime(raw?: string): string {
+  if (!raw) return "";
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return raw;
+  const d = new Date(ms);
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+}
