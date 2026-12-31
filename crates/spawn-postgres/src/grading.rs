@@ -27,7 +27,7 @@ macro_rules! closed_outcome_where {
 
 const CATALOG: &str = "select preset_id, engine_label, model_label, model_profile, cost_rank, \
     state, onboarded_grade, calibrated_grade, locked_grade, window_start_ms, created_at_ms, \
-    updated_at_ms, last_event, execution_profile, cooling_until_ms \
+    updated_at_ms, last_event, execution_profile, cooling_until_ms, async_only \
     from grading_presets order by preset_id";
 
 const ACTIVITY: &str = "select first_preset_id, difficulty, max(created_at_ms) from mission_tasks \
@@ -470,6 +470,7 @@ fn preset(row: &postgres::Row) -> Result<GradedPreset, StoreError> {
         updated_at_ms: row.get("updated_at_ms"),
         last_event: row.get("last_event"),
         cooling_until_ms: row.get("cooling_until_ms"),
+        async_only: row.get("async_only"),
     })
 }
 

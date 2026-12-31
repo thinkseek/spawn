@@ -65,6 +65,7 @@ fn test_preset(id: &str, engine: &str, model: &str, grade: SkillGrade) -> Graded
         created_at_ms: 0,
         updated_at_ms: 0,
         last_event: 1,
+        async_only: false,
     }
 }
 

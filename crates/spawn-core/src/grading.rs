@@ -236,6 +236,10 @@ pub struct GradedPreset {
     /// Until when routing skips it (a `preset.cooling` record: a
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling_until_ms: Option<i64>,
+    /// When `true`, routing skips this preset for [`TaskUrgency::Interactive`] tasks
+    /// (it remains eligible for [`TaskUrgency::Async`] tasks).
+    #[serde(default)]
+    pub async_only: bool,
 }
 
 /// The engine a preset's worker runs ([`GradedPreset::driver_id`]).
@@ -284,6 +288,11 @@ impl GradedPreset {
     /// Whether routing skips it at `now_ms` (its `cooling_until_ms` has not
     pub fn is_cooling_at(&self, now_ms: i64) -> bool {
         self.cooling_until_ms.is_some_and(|until| until > now_ms)
+    }
+
+    /// Whether routing permits this preset for a task with `urgency`.
+    pub fn allows_urgency(&self, urgency: TaskUrgency) -> bool {
+        !self.async_only || urgency == TaskUrgency::Async
     }
 
     /// The name of the profile it runs as: its [`ExecutionProfile`], else
@@ -2191,6 +2200,7 @@ mod tests {
             updated_at_ms: 1_000,
             last_event: 1,
             cooling_until_ms: None,
+            async_only: false,
         }
     }
 
@@ -2508,5 +2518,44 @@ mod tests {
                 reason: "disabled".into()
             }
         );
+    }
+
+    #[test]
+    fn async_only_defaults_false_and_urgency_changed_record_roundtrips() {
+        let mut legacy_json = serde_json::to_value(sample_l2("legacy", 1)).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("async_only");
+        let parsed: GradedPreset = serde_json::from_value(legacy_json).unwrap();
+        assert!(!parsed.async_only);
+        assert!(parsed.allows_urgency(TaskUrgency::Interactive));
+        assert!(parsed.allows_urgency(TaskUrgency::Async));
+
+        let mut restricted = parsed;
+        restricted.async_only = true;
+        let wire = serde_json::to_value(&restricted).unwrap();
+        assert_eq!(wire["async_only"], serde_json::json!(true));
+        assert!(!restricted.allows_urgency(TaskUrgency::Interactive));
+        assert!(restricted.allows_urgency(TaskUrgency::Async));
+
+        let ev = serde_json::json!({
+            "type": "preset.urgency_changed",
+            "preset_id": "legacy",
+            "from_async_only": false,
+            "to_async_only": true,
+        });
+        let rec = crate::control::GradingRecord::from_value_strict(&ev).unwrap();
+        assert_eq!(
+            rec.kind(),
+            crate::control::GradingRecordKind::PresetUrgencyChanged
+        );
+        assert_eq!(serde_json::to_value(&rec).unwrap(), ev);
+
+        let extra = serde_json::json!({
+            "type": "preset.urgency_changed",
+            "preset_id": "legacy",
+            "from_async_only": false,
+            "to_async_only": true,
+            "unexpected": 1,
+        });
+        assert!(crate::control::GradingRecord::from_value_strict(&extra).is_err());
     }
 }

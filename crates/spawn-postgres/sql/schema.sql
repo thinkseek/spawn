@@ -1989,6 +1989,9 @@ alter table grading_presets add column if not exists execution_profile text
 -- Until when routing skips the preset (`preset.cooling`): a quota-exhausted engine's account, or a person's hold.
 alter table grading_presets add column if not exists cooling_until_ms bigint;
 
+-- When true, routing skips the preset for interactive tasks (`preset.urgency_changed`); async tasks remain eligible.
+alter table grading_presets add column if not exists async_only boolean not null default false;
+
 -- Calibration's window: the tasks first assigned to a preset, at one difficulty, newest first (spawn-postgres grading.rs `OUTCOMES`).
 create index if not exists mission_tasks_first_preset on mission_tasks (first_preset_id, difficulty, updated_at_ms)
     where first_preset_id is not null;
@@ -5192,6 +5195,11 @@ begin
                                  (p_record ->> 'cooling_until_ms')::bigint) end,
                updated_at_ms = p_at, last_event = p_event
          where preset_id = v_id;
+    when 'preset.urgency_changed' then
+        -- Urgency restriction keeps calibration window and active cooldown intact.
+        update grading_presets set async_only = (p_record ->> 'to_async_only')::boolean,
+               updated_at_ms = p_at, last_event = p_event
+         where preset_id = v_id;
     else
         raise exception 'unknown grading record %', p_record ->> 'type';
     end case;
@@ -5225,6 +5233,7 @@ begin
         when 'preset.grade_locked' then
             array['type', 'preset_id', 'from_grade', 'to_grade', 'from_state', 'to_state']
         when 'preset.state_changed' then array['type', 'preset_id', 'from_state', 'to_state']
+        when 'preset.urgency_changed' then array['type', 'preset_id', 'from_async_only', 'to_async_only']
         end;
     if v_keys is null then
         raise exception 'not a grading record: %', v_type;
@@ -5269,7 +5278,7 @@ begin
         if v_preset.preset_id is null then
             raise exception 'preset % is not in the grading catalog', v_id;
         end if;
-        if p_record ->> 'from_state' is distinct from v_preset.state then
+        if v_type <> 'preset.urgency_changed' and p_record ->> 'from_state' is distinct from v_preset.state then
             raise exception 'preset % is %, not %', v_id, v_preset.state, p_record -> 'from_state';
         end if;
         case v_type
@@ -5352,6 +5361,18 @@ begin
                 if p_record ->> 'to_state' is distinct from v_state then
                     raise exception 'preset % enabled is %, not %', v_id, v_state, p_record -> 'to_state';
                 end if;
+            end if;
+        when 'preset.urgency_changed' then
+            if jsonb_typeof(p_record -> 'from_async_only') is distinct from 'boolean'
+               or jsonb_typeof(p_record -> 'to_async_only') is distinct from 'boolean' then
+                raise exception 'preset urgency flags must be booleans';
+            end if;
+            if (p_record ->> 'from_async_only')::boolean is distinct from v_preset.async_only then
+                raise exception 'preset % async_only is %, not %', v_id, v_preset.async_only, p_record -> 'from_async_only';
+            end if;
+            if (p_record ->> 'to_async_only')::boolean = v_preset.async_only then
+                raise exception 'preset % is % already', v_id,
+                    case when v_preset.async_only then 'async-only' else 'any' end;
             end if;
         end case;
     end if;

@@ -62,6 +62,8 @@ pub(crate) const USAGE: &str = "usage:
        unlocking the only grade of a routed preset leaves it unexamined)
   spawn grade enable <preset_id>
   spawn grade disable <preset_id>
+  spawn grade set-urgency <preset_id> --urgency any|async-only
+      (restricts a preset to async-only tasks or allows any urgency; emits preset.urgency_changed)
   spawn grade calibrate [--apply] [--json]
       (each routed preset's newest 10 closed tasks first assigned to it at its calibrated
        grade, since its window started: demoted below 60% first pass (from 5 tasks;
@@ -211,7 +213,8 @@ pub(crate) fn command_with_proof(
                 CASE_TIMEOUT,
             )?);
         }
-        verb @ ("register" | "onboard" | "lock-grade" | "unlock-grade" | "enable" | "disable") => {
+        verb @ ("register" | "onboard" | "lock-grade" | "unlock-grade" | "enable" | "disable"
+        | "set-urgency") => {
             record_command(verb, rest)?;
         }
         other => return Err(format!("unknown grade command {other}\n{USAGE}")),
@@ -260,6 +263,12 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
             "unlock-grade" => {
                 only(&flags, &[])?;
                 grade_locked(preset, None)?
+            }
+            "set-urgency" => {
+                only(&flags, &["urgency"])?;
+                let text = flags.required("urgency")?;
+                let async_only = parse_urgency_flag(&text)?;
+                urgency_change(preset, async_only)?
             }
             _ => {
                 only(&flags, &[])?;
@@ -664,6 +673,27 @@ fn state_change(preset: &GradedPreset, enable: bool) -> Result<Value, String> {
     Ok(
         json!({"type": "preset.state_changed", "preset_id": preset.preset_id, "from_state": preset.state, "to_state": to}),
     )
+}
+
+fn parse_urgency_flag(raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "any" => Ok(false),
+        "async-only" => Ok(true),
+        other => Err(format!("--urgency is any or async-only, not {other}")),
+    }
+}
+
+fn urgency_change(preset: &GradedPreset, async_only: bool) -> Result<Value, String> {
+    if preset.async_only == async_only {
+        let label = if async_only { "async-only" } else { "any" };
+        return Err(format!("preset {} is {label} already", preset.preset_id));
+    }
+    Ok(json!({
+        "type": "preset.urgency_changed",
+        "preset_id": preset.preset_id,
+        "from_async_only": preset.async_only,
+        "to_async_only": async_only,
+    }))
 }
 
 fn calibrate(store: &PostgresStore, apply: bool) -> Result<Value, String> {
@@ -1144,7 +1174,7 @@ fn status_text(report: &Value) -> String {
 fn table(catalog: &[GradedPreset]) -> String {
     let g = |grade: Option<SkillGrade>| grade.map_or("-", SkillGrade::as_str);
     let mut lines = vec![format!(
-        "{:<24} {:<10} {:<7} {:<16} {:>4} {:<5} {:<5} {:<5} {:<5} {}",
+        "{:<24} {:<10} {:<7} {:<16} {:>4} {:<5} {:<5} {:<5} {:<5} {:<5} {}",
         "PRESET",
         "STATE",
         "MODEL",
@@ -1154,11 +1184,12 @@ fn table(catalog: &[GradedPreset]) -> String {
         "CAL",
         "LOCK",
         "ROUTE",
+        "URG",
         "ENGINE/MODEL LABEL"
     )];
     for p in catalog {
         lines.push(format!(
-            "{:<24} {:<10} {:<7} {:<16} {:>4} {:<5} {:<5} {:<5} {:<5} {}/{}",
+            "{:<24} {:<10} {:<7} {:<16} {:>4} {:<5} {:<5} {:<5} {:<5} {:<5} {}/{}",
             p.preset_id,
             p.state.as_str(),
             p.model_profile.as_str(),
@@ -1168,6 +1199,7 @@ fn table(catalog: &[GradedPreset]) -> String {
             g(p.calibrated_grade),
             g(p.locked_grade),
             g(p.routing_grade()),
+            if p.async_only { "async" } else { "any" },
             p.engine_label,
             p.model_label
         ));
@@ -1285,6 +1317,7 @@ mod tests {
             updated_at_ms: 0,
             last_event: 0,
             cooling_until_ms: None,
+            async_only: false,
         }
     }
 
@@ -1477,6 +1510,34 @@ mod tests {
             )["to_state"],
             json!("active")
         );
+    }
+
+    #[test]
+    fn urgency_flag_record_api_catalog_and_table() {
+        let active = graded_preset(PresetState::Active, Some(SkillGrade::L2));
+        assert_eq!(parse_urgency_flag("any"), Ok(false));
+        assert_eq!(parse_urgency_flag("async-only"), Ok(true));
+        assert!(parse_urgency_flag("interactive").is_err());
+        let ev = urgency_change(&active, true).unwrap();
+        assert_eq!(
+            ev,
+            json!({
+                "type": "preset.urgency_changed",
+                "preset_id": "p",
+                "from_async_only": false,
+                "to_async_only": true,
+            })
+        );
+        assert!(urgency_change(&active, false).is_err());
+
+        let mut async_p = active.clone();
+        async_p.preset_id = "async-p".into();
+        async_p.async_only = true;
+        let catalog_json = api_catalog(&[active.clone(), async_p.clone()], &[], 0, i64::MAX);
+        assert_eq!(catalog_json["presets"][0]["async_only"], json!(false));
+        assert_eq!(catalog_json["presets"][1]["async_only"], json!(true));
+        let rendered = table(&[active, async_p]);
+        assert!(rendered.contains("URG") && rendered.contains("async") && rendered.contains("any"));
     }
 
     #[test]
@@ -1821,6 +1882,116 @@ mod database_tests {
                 again["already_present"].as_array().unwrap().len()
             ),
             (0, 3)
+        );
+    }
+
+    #[test]
+    fn pg_set_urgency_emits_event_serializes_api_and_filters_live_route() {
+        use spawn_core::grading::resource_router::{
+            BudgetConstraint, PaidMode, ResourceRoutingRequest, RoutingPolicy,
+        };
+        use spawn_core::grading::{TaskDifficulty, TaskUrgency};
+
+        let schema = TestSchema::new("cli_grading_urgency");
+        let store = schema.store();
+        preset(&store, "cheap-slow", "default", None, 1, "l2");
+        preset(&store, "fast-std", "default", None, 5, "l2");
+
+        let before = store
+            .grading_catalog()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.preset_id == "cheap-slow")
+            .unwrap();
+        let restrict = super::urgency_change(&before, true).unwrap();
+        assert_eq!(restrict["type"], json!("preset.urgency_changed"));
+        store.grading_record(&restrict).unwrap();
+
+        let catalog = store.grading_catalog().unwrap();
+        let api = super::api_catalog(&catalog, &[], super::now_ms(), i64::MAX);
+        let entry = api["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["preset_id"] == "cheap-slow")
+            .unwrap();
+        assert_eq!(entry["async_only"], json!(true));
+        let other = api["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["preset_id"] == "fast-std")
+            .unwrap();
+        assert_eq!(other["async_only"], json!(false));
+
+        let unbounded = BudgetConstraint {
+            paid_mode: PaidMode::AllowPaidUnbounded {},
+            max_incremental_cash_micro_usd: None,
+        };
+        let interactive = crate::grading::resource_routing::evaluate_live_route(
+            &store,
+            &ResourceRoutingRequest {
+                difficulty: TaskDifficulty::L2,
+                policy: RoutingPolicy::Auto,
+                urgency: TaskUrgency::Interactive,
+                budget: unbounded,
+                ..ResourceRoutingRequest::default()
+            },
+            super::now_ms(),
+        )
+        .unwrap();
+        assert_eq!(
+            interactive.selected.as_ref().unwrap().summary.preset_id,
+            "fast-std"
+        );
+        assert!(
+            interactive
+                .rejected
+                .iter()
+                .any(|r| r.preset_id == "cheap-slow" && r.summary.contains("async-only"))
+        );
+
+        let async_route = crate::grading::resource_routing::evaluate_live_route(
+            &store,
+            &ResourceRoutingRequest {
+                difficulty: TaskDifficulty::L2,
+                policy: RoutingPolicy::Auto,
+                urgency: TaskUrgency::Async,
+                budget: unbounded,
+                ..ResourceRoutingRequest::default()
+            },
+            super::now_ms(),
+        )
+        .unwrap();
+        assert_eq!(
+            async_route.selected.as_ref().unwrap().summary.preset_id,
+            "cheap-slow"
+        );
+
+        // Relax back to any urgency and verify interactive routing selects it again.
+        let after = catalog
+            .into_iter()
+            .find(|p| p.preset_id == "cheap-slow")
+            .unwrap();
+        assert!(super::urgency_change(&after, true).is_err());
+        store
+            .grading_record(&super::urgency_change(&after, false).unwrap())
+            .unwrap();
+        let relaxed = crate::grading::resource_routing::evaluate_live_route(
+            &store,
+            &ResourceRoutingRequest {
+                difficulty: TaskDifficulty::L2,
+                policy: RoutingPolicy::Auto,
+                urgency: TaskUrgency::Interactive,
+                budget: unbounded,
+                ..ResourceRoutingRequest::default()
+            },
+            super::now_ms(),
+        )
+        .unwrap();
+        assert_eq!(
+            relaxed.selected.as_ref().unwrap().summary.preset_id,
+            "cheap-slow"
         );
     }
 }

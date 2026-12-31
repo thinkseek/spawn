@@ -18,6 +18,7 @@ fn sample_preset(id: &str, engine: &str, model: &str, grade: SkillGrade) -> Grad
         created_at_ms: 0,
         updated_at_ms: 0,
         last_event: 1,
+        async_only: false,
     }
 }
 
@@ -1120,5 +1121,88 @@ fn subscription_pool_checks_expected_passes_not_single_pass() {
     assert_eq!(
         selected.summary.estimate.cost.incremental_cash_micro_usd,
         140_000
+    );
+}
+
+#[test]
+fn async_only_preset_skipped_for_interactive_but_eligible_for_async() {
+    let mut slow_cheap = sample_preset("slow-cheap", "claude", "slow-m", SkillGrade::L2);
+    slow_cheap.cost_rank = 1;
+    slow_cheap.async_only = true;
+    let mut fast_backup = sample_preset("fast-backup", "claude", "fast-m", SkillGrade::L2);
+    fast_backup.cost_rank = 20;
+
+    let candidates = vec![
+        sample_candidate(slow_cheap.clone(), "n252", vec!["slow-m"]),
+        sample_candidate(fast_backup, "n252", vec!["fast-m"]),
+    ];
+
+    // Interactive routing skips the cheaper async_only preset and records the reason.
+    let interactive_req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        policy: RoutingPolicy::Auto,
+        urgency: TaskUrgency::Interactive,
+        ..ResourceRoutingRequest::default()
+    };
+    let decision = select_resource(&interactive_req, &candidates, &[], 1_000);
+    assert_eq!(
+        decision.selected.as_ref().unwrap().summary.preset_id,
+        "fast-backup"
+    );
+    assert_eq!(
+        select_resource_winner(&interactive_req, &candidates, &[], 1_000)
+            .unwrap()
+            .preset_id,
+        "fast-backup"
+    );
+    let rej = decision
+        .rejected
+        .iter()
+        .find(|r| r.preset_id == "slow-cheap")
+        .expect("async_only preset must be rejected for interactive");
+    assert!(rej.reasons.contains(&FilterReason::AsyncOnlyRestricted {}));
+    assert!(rej.summary.contains("async-only"));
+
+    // Even an explicit lock cannot route an async_only preset onto an interactive task.
+    let locked_req = ResourceRoutingRequest {
+        lock: Some(ResourceLock::Preset {
+            preset_id: "slow-cheap".into(),
+        }),
+        ..interactive_req.clone()
+    };
+    let locked_decision = select_resource(&locked_req, &candidates, &[], 1_000);
+    assert!(locked_decision.selected.is_none());
+    assert!(
+        locked_decision
+            .zero_candidate_reason
+            .unwrap_or_default()
+            .contains("async-only")
+    );
+
+    // Async routing keeps the async_only preset eligible and picks it as cheaper.
+    let async_req = ResourceRoutingRequest {
+        urgency: TaskUrgency::Async,
+        ..interactive_req
+    };
+    let async_decision = select_resource(&async_req, &candidates, &[], 1_000);
+    assert_eq!(
+        async_decision.selected.as_ref().unwrap().summary.preset_id,
+        "slow-cheap"
+    );
+    assert_eq!(
+        select_resource_winner(&async_req, &candidates, &[], 1_000)
+            .unwrap()
+            .preset_id,
+        "slow-cheap"
+    );
+    assert!(async_decision.rejected.is_empty());
+
+    // Single async_only preset yields zero candidates for interactive.
+    let only_async = vec![sample_candidate(slow_cheap, "n252", vec!["slow-m"])];
+    let none = select_resource(&ResourceRoutingRequest::default(), &only_async, &[], 1_000);
+    assert!(none.selected.is_none());
+    assert_eq!(
+        none.rejected[0].reasons,
+        vec![FilterReason::AsyncOnlyRestricted {}]
     );
 }

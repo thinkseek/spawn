@@ -884,6 +884,8 @@ pub enum FilterReason {
         /// Cooldown expiry timestamp in epoch milliseconds.
         cooling_until_ms: i64,
     },
+    /// Preset is restricted to `async` tasks and skipped for `interactive` routing.
+    AsyncOnlyRestricted {},
     /// Candidate is not authorized by project/account permissions.
     PermissionDenied {
         /// Authorization denial detail.
@@ -949,6 +951,9 @@ impl FilterReason {
             }
             Self::PresetCooling { cooling_until_ms } => {
                 format!("preset cooling until {cooling_until_ms} ms")
+            }
+            Self::AsyncOnlyRestricted {} => {
+                "preset is restricted to async-only tasks (skipped for interactive)".to_string()
             }
             Self::PermissionDenied { reason } => format!("permission denied: {reason}"),
             Self::LockedMismatch { locked_target } => {
@@ -1484,6 +1489,9 @@ fn check_preset_and_policy_filters(
         errors.push(FilterReason::PresetCooling {
             cooling_until_ms: until,
         });
+    }
+    if !candidate.preset.allows_urgency(request.urgency) {
+        errors.push(FilterReason::AsyncOnlyRestricted {});
     }
     if let PermissionState::Denied { reason } = &candidate.permission {
         errors.push(FilterReason::PermissionDenied {

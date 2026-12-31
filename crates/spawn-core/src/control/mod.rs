@@ -198,6 +198,7 @@ pub use follow_up_records::{FollowUpCancelledRecord, FollowUpSetRecord, FollowUp
 pub use grading::{
     GradingRecord, GradingRecordKind, PresetCoolingRecord, PresetGradeLockedRecord,
     PresetOnboardedRecord, PresetRegisteredRecord, PresetRegradedRecord, PresetStateChangedRecord,
+    PresetUrgencyChangedRecord,
 };
 pub use host_records::{
     AdmissionAdmittedRecord, AdmissionWaitingRecord, AlertClearedRecord, AlertFiredRecord,

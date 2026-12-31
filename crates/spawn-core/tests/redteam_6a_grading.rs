@@ -24,6 +24,7 @@ fn calibration_p80_uses_nearest_rank_so_n5_ignores_max_outlier() {
         updated_at_ms: 0,
         last_event: 1,
         cooling_until_ms: None,
+        async_only: false,
     };
     let outcomes: Vec<TaskOutcomeSample> = [10, 20, 30, 100, 400]
         .into_iter()

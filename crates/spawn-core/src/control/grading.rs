@@ -74,8 +74,17 @@ record_struct! {
     }
 }
 
+record_struct! {
+    /// Payload for `preset.urgency_changed`.
+    pub struct PresetUrgencyChangedRecord {
+        preset_id: String,
+        from_async_only: bool,
+        to_async_only: bool,
+    }
+}
+
 tagged_record_enum! {
-    kind: GradingRecordKind (6),
+    kind: GradingRecordKind (7),
     record: GradingRecord,
     variants: {
         PresetRegistered("preset.registered") => PresetRegisteredRecord,
@@ -84,6 +93,7 @@ tagged_record_enum! {
         PresetGradeLocked("preset.grade_locked") => PresetGradeLockedRecord,
         PresetStateChanged("preset.state_changed") => PresetStateChangedRecord,
         PresetCooling("preset.cooling") => PresetCoolingRecord,
+        PresetUrgencyChanged("preset.urgency_changed") => PresetUrgencyChangedRecord,
     }
 }
 
@@ -110,6 +120,7 @@ impl GradingRecord {
             Self::PresetGradeLocked(r) => &r.extra,
             Self::PresetStateChanged(r) => &r.extra,
             Self::PresetCooling(r) => &r.extra,
+            Self::PresetUrgencyChanged(r) => &r.extra,
         };
         reject_extra(record.kind_str(), extra)?;
         Ok(record)

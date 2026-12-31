@@ -29,6 +29,7 @@ fn preset(id: &str, model: &str, grade: SkillGrade, since: i64) -> GradedPreset 
         created_at_ms: 0,
         updated_at_ms: 0,
         last_event: 1,
+        async_only: false,
     }
 }
 

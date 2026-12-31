@@ -1249,3 +1249,77 @@ fn grading_frictions_capture_note_infra_and_omitted_quality_remote_refusal() {
     assert!(buckets(t_human).is_empty(), "human review is AgentQuality");
     assert!(frictions.iter().all(|f| f.recorded_at_ms > 0));
 }
+
+#[test]
+fn urgency_changed_validation_preserves_window_and_cooling_and_refolds() {
+    let (store, schema) = store("grading_urgency_changed");
+    let mut client = admin(&schema);
+    register(&store, "slow", "claude", "m-slow", "default", 1);
+    onboard(&store, "slow", "unexamined", "l2");
+
+    let initial = store.grading_catalog().unwrap().remove(0);
+    assert!(!initial.async_only);
+    let cool_until = 9_999_999_999_999_i64;
+    store
+        .grading_cool("slow", Some(cool_until), "rate-limit")
+        .unwrap();
+
+    // Validation rejects malformed types, stale from_async_only, no-ops, extra keys, and non-owners.
+    for bad in [
+        json!({"type": "preset.urgency_changed", "preset_id": "slow", "from_async_only": "false", "to_async_only": true}),
+        json!({"type": "preset.urgency_changed", "preset_id": "slow", "from_async_only": true, "to_async_only": false}),
+        json!({"type": "preset.urgency_changed", "preset_id": "slow", "from_async_only": false, "to_async_only": false}),
+        json!({"type": "preset.urgency_changed", "preset_id": "slow", "from_async_only": false, "to_async_only": true, "extra": 1}),
+        json!({"type": "preset.urgency_changed", "preset_id": "missing", "from_async_only": false, "to_async_only": true}),
+    ] {
+        assert!(store.grading_record(&bad).is_err(), "{bad}");
+    }
+    let reader = login_store(&schema, "spawn_reader");
+    assert!(
+        reader
+            .grading_record(&json!({
+                "type": "preset.urgency_changed",
+                "preset_id": "slow",
+                "from_async_only": false,
+                "to_async_only": true
+            }))
+            .is_err()
+    );
+
+    // Restrict to async-only: preserves window_start_ms and unexpired cooldown.
+    store
+        .grading_record(&json!({
+            "type": "preset.urgency_changed",
+            "preset_id": "slow",
+            "from_async_only": false,
+            "to_async_only": true
+        }))
+        .unwrap();
+    let restricted = store.grading_catalog().unwrap().remove(0);
+    assert!(restricted.async_only);
+    assert_eq!(restricted.window_start_ms, initial.window_start_ms);
+    assert_eq!(restricted.cooling_until_ms, Some(cool_until));
+
+    // Refold reproduces exact table snapshot.
+    let snap_sql =
+        "select coalesce(jsonb_agg(to_jsonb(g) order by g.preset_id),'[]') from grading_presets g";
+    let snap: Value = client.query_one(snap_sql, &[]).unwrap().get(0);
+    client
+        .batch_execute("delete from grading_presets; select spawn_grading_refold()")
+        .unwrap();
+    assert_eq!(
+        client.query_one(snap_sql, &[]).unwrap().get::<_, Value>(0),
+        snap
+    );
+
+    // Relax back to any urgency.
+    store
+        .grading_record(&json!({
+            "type": "preset.urgency_changed",
+            "preset_id": "slow",
+            "from_async_only": true,
+            "to_async_only": false
+        }))
+        .unwrap();
+    assert!(!store.grading_catalog().unwrap().remove(0).async_only);
+}

@@ -576,6 +576,7 @@ fn extra_quota_merge_keeps_earliest_reset_and_detects_deepseek_presets() {
         updated_at_ms: 0,
         last_event: 0,
         cooling_until_ms: None,
+        async_only: false,
     };
     let fleet = FleetSources {
         extra_quotas: &extras,

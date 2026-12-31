@@ -45,6 +45,7 @@ fn recovery_retry_cap_quota_pool_and_fault_classification_contract() {
         updated_at_ms: 0,
         last_event: 0,
         cooling_until_ms: None,
+        async_only: false,
     };
     assert_eq!(
         recovery::preset_quota_pool(&preset, None),
