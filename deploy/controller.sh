@@ -330,6 +330,34 @@ finalize_gate_slot() {
   staged_gate_slot_verified "$1" "$2" "$3" || die "early gate verification failed for $2; active controller unchanged"
 }
 
+overlay_default_gate_harness() {
+  local name=$1 tmp=$2 harness
+  [ "$name" != spawn ] && [ -d "$tmp/rsi/scenarios" ] &&
+    [ ! -e "$tmp/scripts/rsi/gate.sh" ] && [ ! -L "$tmp/scripts/rsi/gate.sh" ] || return 0
+  if [ -L "$dir/spawn" ] && [ -d "$dir/spawn/scripts/rsi" ]; then
+    harness=$dir/spawn
+  elif [ -d "$tree/scripts/rsi" ]; then
+    harness=$tree
+  else
+    return 0
+  fi
+  [ -f "$harness/scripts/rsi/gate.sh" ] || return 0
+  if [ -L "$tmp/scripts" ] || [ -L "$tmp/scripts/rsi" ]; then
+    die "refusing gate harness overlay through symlinked scripts"
+  fi
+  mkdir -p -- "$tmp/scripts/rsi" || die "cannot create $tmp/scripts/rsi"
+  tar -C "$harness/scripts/rsi" --exclude=./scenarios --exclude=scenarios -cf - . |
+    tar -C "$tmp/scripts/rsi" -xf - || die "failed to overlay default scripts/rsi"
+  chmod -R u+w "$tmp/scripts/rsi" || die "failed to unlock staged scripts/rsi"
+  if [ -d "$harness/deploy/gate" ] && [ ! -e "$tmp/deploy/gate" ] && [ ! -L "$tmp/deploy/gate" ]; then
+    [ ! -L "$tmp/deploy" ] || die "refusing gate harness overlay through symlinked deploy"
+    mkdir -p -- "$tmp/deploy" || die "cannot create $tmp/deploy"
+    tar -C "$harness/deploy" -cf - gate | tar -C "$tmp/deploy" -xf - || die "failed to overlay deploy/gate"
+    chmod -R u+w "$tmp/deploy/gate" || die "failed to unlock staged deploy/gate"
+  fi
+  say "overlaid default gate harness from $harness"
+}
+
 build() {
   local name=$1 git_dir=$2 commit=$3 modules=${4-} gate_bin=${5-} gate_x86=${OPT_GATE_X86_64-} gate_arm=${OPT_GATE_AARCH64-}
   check_gate_src "$gate_bin" "gate binary"; check_gate_src "$gate_x86" "--gate-linux-x86_64"; check_gate_src "$gate_arm" "--gate-linux-aarch64"
@@ -378,6 +406,7 @@ build() {
       [ "$(readlink -f "$tmp/web")" = "$(readlink -f "$tmp")/web" ] || die "$commit invalid web/ for node_modules"
     copy_modules "$modules" "$tmp/web/node_modules" || die "failed to copy node_modules"
   fi
+  overlay_default_gate_harness "$name" "$tmp"
   if [ -n "$gate_bin$gate_x86$gate_arm" ]; then
     mkdir -p -- "$tmp/bin" || die "cannot create $tmp/bin"
     if [ -n "$gate_bin" ]; then
@@ -553,6 +582,14 @@ inherit_gate_slots() {
   return 0
 }
 
+inherit_default_spawn_gate_slots() {
+  local name=$1
+  [ "$name" != spawn ] && [ -z "${BUILD_POS[4]-}$OPT_GATE_X86_64$OPT_GATE_AARCH64" ] || return 0
+  if [ -L "$dir/spawn" ] && adopt_gate_slots_from "$dir/spawn" spawn; then return 0; fi
+  adopt_gate_slots_from "$dir/.gate-slots/spawn" ".gate-slots/spawn" && return 0
+  return 0
+}
+
 [ $# -ge 1 ] || usage
 verb=$1; shift
 case $verb in
@@ -562,6 +599,7 @@ case $verb in
   update)
     parse_build_args "$@"; [ "${#BUILD_POS[@]}" -ge 3 ] && [ "${#BUILD_POS[@]}" -le 5 ] || usage
     inherit_gate_slots "${BUILD_POS[0]}"
+    inherit_default_spawn_gate_slots "${BUILD_POS[0]}"
     sha=$(deps_sha "${BUILD_POS[1]}" "${BUILD_POS[2]}")
     [ -z "$sha" ] || [ -f "$deps/${BUILD_POS[0]}/$sha/.deps" ] || deps "${BUILD_POS[0]}" "${BUILD_POS[1]}" "${BUILD_POS[2]}" >/dev/null
     built=$(build "${BUILD_POS[@]}") || die "update: build failed for ${BUILD_POS[0]}; active controller unchanged"
