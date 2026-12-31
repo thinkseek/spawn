@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Coins, Cpu, HardDrive, MemoryStick, Server, SquareTerminal } from "lucide-react";
 
 import { terminalMachine as parseTerminalMachine } from "../../terminalGeometry";
@@ -13,7 +13,6 @@ import { hashFor } from "../../navigation";
 import { useStorePoll } from "../../storePoll";
 import {
   HARDWARE_WINDOWS,
-  diskSpace,
   fetchHardware,
   peekHardware,
   formatCompactTokens,
@@ -21,26 +20,14 @@ import {
   hardwareScopeMatches,
   hardwareUrl,
   normalizeHardware,
-  physicalDisks,
-  trafficTone,
-  trafficUsedPct,
   usedOfTotalText,
-  type DiskSpace,
   type HardwareNode,
   type HardwareResponse,
   type HardwareWindow,
 } from "../../hardware";
 import { fetchFleet, peekFleet, type Fleet, type FleetHealth } from "../../fleet";
 import { storageBreakdown } from "../../resources";
-import { absoluteTitle, formatPct, relativeTime } from "../../format";
-import {
-  nodeVersionText,
-  powerText,
-  rolloutText,
-  rolloutTone,
-  shortBuildSha,
-  type RolloutTone,
-} from "../../nodes";
+import { formatPct, relativeTime } from "../../format";
 import { stripTerminalMachine, terminalCarrierLabel } from "../agents/agentConsoleHelpers";
 import { useGlobalAgentsPoll } from "../agents/terminalPrimitives";
 import { SegmentedControl } from "../aui/kit";
@@ -48,13 +35,11 @@ import {
   CAPS_LABEL,
   Card,
   CardHeader,
-  EmptyState,
   FOCUS_RING,
   LinkHealthBadge,
   LiveStatus,
   NoticeBanner,
   PageShell,
-  ProgressBar,
   StatTile,
   cx,
   tr,
@@ -64,27 +49,15 @@ import {
   type Locale,
 } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
+import { HardwareTopologyMap } from "./HardwareTopologyMap";
 import { HostPressureAgentsContext, HostPressureBanner } from "./HostPressureBanner";
+import { Meter, NodeFleetSection, SeenAgo, nodeStateLabel, stateTone } from "./NodeFleetSection";
 import { TelemetryChart } from "./TelemetryChart";
+import { isInactiveNode, profileNodes } from "./hardwareProfile";
 
 const POLL_MS = 15_000;
-const MIB = 1024 ** 2;
-const METER_FILL = {
-  cpu: "bg-hw-cpu",
-  mem: "bg-hw-mem",
-  ok: "bg-info",
-  warn: "bg-wait-mark",
-  bad: "bg-fail-mark",
-} as const;
-const DASH = <span className="text-faint-foreground">—</span>;
 const INSET_CHIP =
   "shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro text-muted-foreground shadow-hairline";
-const ROLLOUT_CHIP: Record<RolloutTone, [string, string, boolean]> = {
-  ok: ["bg-ok-tint text-success ring-success/25", "bg-ok-mark", false],
-  info: ["bg-info-tint text-info ring-info/25", "bg-info", true],
-  bad: ["bg-fail-tint text-destructive ring-destructive/25", "bg-fail-mark", false],
-  warn: ["bg-wait-tint text-warning ring-warning/25", "bg-wait-mark", false],
-};
 const ACTIVE_REMOTE_STATES = new Set(["queued", "leased", "result_pending"]);
 
 interface ActiveRemoteJob {
@@ -94,14 +67,6 @@ interface ActiveRemoteJob {
   node: string | null;
   missionId: number | null;
   label: string;
-}
-
-const agoText = (ms: number | null, locale: Locale): string =>
-  ms === null || !Number.isFinite(ms) || ms <= 0 ? tr(locale, "从未上报", "never seen") : relativeTime(ms, locale);
-
-function SeenAgo({ ms, locale }: { ms: number | null; locale: Locale }) {
-  useNow(1_000);
-  return agoText(ms, locale);
 }
 
 function LiveHostPressureBanner(p: {
@@ -133,56 +98,12 @@ const stepWords = (stepMs: number, locale: Locale): string => {
     : tr(locale, `每 ${Math.round(m / 6) / 10} 小时`, `${Math.round(m / 6) / 10}-h buckets`);
 };
 
-function stateTone(state: string): [string, string] {
-  if (state === "live" || state === "active") return ["text-success", "bg-ok-mark"];
-  if (state === "lost" || state === "revoked") return ["text-destructive", "bg-fail-mark"];
-  if (state === "drained" || state === "degraded") return ["text-warning", "bg-wait-mark"];
-  return ["text-muted-foreground", "bg-idle-mark"];
-}
-
-function nodeStateLabel(state: string, locale: Locale): string {
-  switch (state) {
-    case "live":
-    case "active":
-      return tr(locale, "在线", "live");
-    case "degraded":
-      return tr(locale, "降级", "degraded");
-    case "drained":
-      return tr(locale, "已排空", "drained");
-    case "standby":
-      return tr(locale, "冷备", "standby");
-    case "lost":
-      return tr(locale, "失联", "lost");
-    case "revoked":
-      return tr(locale, "已撤销", "revoked");
-    default:
-      return state;
-  }
-}
-
-const Meter = (p: { pct: number | null; tone: keyof typeof METER_FILL; peak?: number | null }) => (
-  <ProgressBar pct={p.pct} fillClass={METER_FILL[p.tone]} trackClass="h-1.5 bg-inset shadow-hairline" peak={p.peak} />
-);
-
 const Pair = ({ label, value }: { label: string; value: string }) => (
   <span className="inline-flex min-w-0 items-baseline gap-1">
     <span className="shrink-0 text-faint-foreground">{label}</span>
     <span className="tnum truncate text-foreground" title={value}>{value}</span>
   </span>
 );
-
-function spaceText(space: DiskSpace, locale: Locale): ReactNode {
-  if (space === null) return DASH;
-  if (space.kind === "total") {
-    return tr(locale, `总计 ${formatMemBytes(space.total_bytes)}`, `total ${formatMemBytes(space.total_bytes)}`);
-  }
-  const of = space.total_bytes !== null ? ` / ${formatMemBytes(space.total_bytes)}` : "";
-  return tr(
-    locale,
-    `${formatMemBytes(space.free_bytes)} 可用${of}`,
-    `${formatMemBytes(space.free_bytes)} free${of}`,
-  );
-}
 
 const terminalMachine = (t: DiscoveredTerminal): string | null =>
   t.machine ?? parseTerminalMachine(t.address);
@@ -225,259 +146,6 @@ const remoteJobStateText = (state: string, locale: Locale): string =>
       : state === "result_pending"
         ? tr(locale, "上报中", "finishing")
         : state;
-
-function NodeCard(p: { node: HardwareNode; selected: boolean; onPick: () => void; onWarm: () => void }) {
-  const { node, selected, onPick, onWarm } = p;
-  const { locale, t } = useLocale();
-  const [toneText, toneDot] = stateTone(node.state);
-  const disk = diskSpace(node.disk_free_bytes, node.disk_total_bytes);
-  const physDisks = physicalDisks(node.disks);
-  const tmpfs = diskSpace(
-    node.tmpfs_free_mb === null ? null : node.tmpfs_free_mb * MIB,
-    node.tmpfs_total_mb === null ? null : node.tmpfs_total_mb * MIB,
-  );
-  const version = nodeVersionText(node);
-  const sha = shortBuildSha(node.build_sha);
-  const power = powerText(node);
-  const archOs = [node.arch, node.os].filter(Boolean).join(" · ");
-  const relay = node.kind === "relay";
-  const trf = node.traffic;
-  const trfPct = trf ? trafficUsedPct(trf) : null;
-  const trfNotes = trf
-    ? [
-        trf.rx_bytes !== null ? `↓ ${formatMemBytes(trf.rx_bytes)}` : null,
-        trf.tier || null,
-        trf.tripped ? (
-          <span key="trip" className="font-medium text-destructive">
-            {t("已熔断", "tripped")}
-          </span>
-        ) : null,
-        trf.cap_kind === "hard"
-          ? t("硬上限", "hard cap")
-          : trf.cap_kind === "free"
-            ? t("免费额度", "free tier")
-            : null,
-      ].filter(Boolean)
-    : [];
-  const specs: Array<{ key: string; label: string; title?: string; value: ReactNode }> = [
-    { key: "arch", label: t("架构", "Arch / OS"), value: archOs || DASH },
-    { key: "cores", label: t("核心", "Cores"), value: node.cores ?? DASH },
-    ...(!(relay && tmpfs === null)
-      ? [
-          {
-            key: "tmpfs",
-            label: t("沙箱内存盘", "Sandbox tmpfs"),
-            title: t(
-              "节点配置的 Tier-0 tmpfs 沙箱配额（用于 bwrap/命名空间工作区，非宿主机总内存或 Docker）",
-              "Configured Tier-0 tmpfs sandbox quota (RAM-backed workspace budget, not host RAM or Docker)",
-            ),
-            value: spaceText(tmpfs, locale),
-          },
-        ]
-      : []),
-    ...(!(relay && node.gpu === null)
-      ? [{ key: "gpu", label: "GPU", title: node.gpu ?? undefined, value: node.gpu ?? DASH }]
-      : []),
-    ...(!(relay && power === null)
-      ? [{ key: "power", label: t("电源", "Power"), value: power ?? DASH }]
-      : []),
-    ...(!(relay && !version && !sha)
-      ? [
-          {
-            key: "build",
-            label: t("版本", "Build"),
-            title:
-              node.kind === "control-plane" && version && sha
-                ? `${version}-${sha}${node.build_sha ? ` (${node.build_sha})` : ""}`
-                : (node.build_sha ?? undefined),
-            value:
-              version || sha ? (
-                <span className="inline-flex min-w-0 items-baseline gap-1.5">
-                  {version && <span className="font-mono text-micro">{version}</span>}
-                  {sha && <span className={cx(INSET_CHIP, "px-1")}>{sha}</span>}
-                </span>
-              ) : (
-                DASH
-              ),
-          },
-        ]
-      : []),
-  ];
-
-  return (
-    <button
-      type="button"
-      aria-pressed={selected}
-      onClick={onPick}
-      onPointerEnter={onWarm}
-      onFocus={onWarm}
-      title={
-        selected
-          ? t("再次点击回到全部节点", "Click again for all nodes")
-          : t(`只看 ${node.name} 的 CPU / 内存曲线`, `Filter the chart to ${node.name}`)
-      }
-      className={cx(
-        "group flex min-w-0 flex-col gap-3 rounded-card bg-surface p-4 text-left text-caption",
-        "shadow-card transition-[box-shadow,background-color] hover:bg-surface-hover",
-        "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-        selected && "ring-2 ring-accent",
-      )}
-    >
-      <div className="flex min-w-0 items-start gap-3">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <span className="truncate text-label font-semibold text-foreground" title={node.name}>
-            {node.name}
-          </span>
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span className={INSET_CHIP}>{node.kind}</span>
-            <span className={cx("inline-flex items-center gap-1 font-medium", toneText)}>
-              <span aria-hidden="true" className={cx("size-1.5 rounded-full", toneDot)} />
-              {nodeStateLabel(node.state, locale)}
-            </span>
-            {!node.always_on && (
-              <span
-                title={t(
-                  "间歇在线（会休眠）：离线不计入集群全局异常",
-                  "Intermittent (sleeps): its loss is no cluster outage",
-                )}
-                className="rounded-chip bg-inset px-1.5 py-px text-micro text-muted-foreground shadow-hairline"
-              >
-                {t("间歇", "intermittent")}
-              </span>
-            )}
-          </div>
-        </div>
-        <div className="flex shrink-0 flex-col items-end">
-          <span className="tnum text-title-sm font-semibold text-foreground">
-            {formatPct(node.cpu_pct)}
-          </span>
-          <span className="text-micro text-faint-foreground">CPU</span>
-        </div>
-      </div>
-
-      <div className="flex flex-col gap-1.5">
-        <div className="flex min-w-0 items-baseline justify-between gap-2">
-          <span className="text-faint-foreground">CPU</span>
-          <span className="tnum truncate text-muted-foreground">
-            {node.load1 !== null ? `load1 ${node.load1.toFixed(2)}` : "—"}
-            {node.cores !== null && ` / ${node.cores} ${t("核", "cores")}`}
-          </span>
-        </div>
-        <Meter pct={node.cpu_pct} tone="cpu" />
-        <div className="mt-1 flex min-w-0 items-baseline justify-between gap-2">
-          <span className="text-faint-foreground">{t("内存", "Memory")}</span>
-          <span className="tnum truncate text-muted-foreground">
-            {node.mem_used_bytes === null && node.mem_total_bytes === null
-              ? t("未上报", "unreported")
-              : usedOfTotalText(node.mem_used_bytes, node.mem_total_bytes)}
-            {node.mem_available_bytes !== null &&
-              t(` · 可用 ${formatMemBytes(node.mem_available_bytes)}`, ` · ${formatMemBytes(node.mem_available_bytes)} avail`)}
-            {node.mem_used_pct !== null && ` · ${formatPct(node.mem_used_pct)}`}
-          </span>
-        </div>
-        <Meter pct={node.mem_used_pct} tone="mem" />
-        {trf !== null && (
-          <>
-            <div className="mt-1 flex min-w-0 items-baseline justify-between gap-2">
-              <span className="text-faint-foreground">
-                {t(`月流量 (${trf.month})`, `Traffic (${trf.month})`)}
-              </span>
-              <span className="tnum truncate text-muted-foreground">
-                {`↑ ${formatMemBytes(trf.tx_bytes)}`}
-                {trf.cap_bytes !== null && ` / ${formatMemBytes(trf.cap_bytes)}`}
-                {trf.est_usd !== null &&
-                  (trf.cap_kind === "hard" || trf.est_usd > 0) &&
-                  ` · $${trf.est_usd.toFixed(2)}`}
-              </span>
-            </div>
-            {trfPct !== null && <Meter pct={trfPct} tone={trafficTone(trf)} />}
-            {trfNotes.length > 0 && (
-              <div className="flex min-w-0 flex-wrap gap-x-1.5 text-micro text-faint-foreground">
-                {trfNotes.map((n, i) => (
-                  <span key={i}>
-                    {i > 0 && "· "}
-                    {n}
-                  </span>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-t border-surface-border pt-3">
-        {specs.slice(0, 2).map((row) => (
-          <div key={row.key} className="contents">
-            <dt className="truncate text-faint-foreground" title={row.title}>{row.label}</dt>
-            <dd className="tnum min-w-0 truncate text-foreground" title={row.title}>{row.value}</dd>
-          </div>
-        ))}
-        <dt className="truncate text-faint-foreground">{t("磁盘", "Disk")}</dt>
-        <dd className="tnum min-w-0 text-foreground">
-          <div className="truncate">{spaceText(disk, locale)}</div>
-          {physDisks.length > 0 && (
-            <ul className="mt-1 flex flex-col gap-0.5 text-micro text-muted-foreground">
-              {physDisks.map((d) => (
-                <li
-                  key={d.mount_point}
-                  className="flex min-w-0 items-baseline justify-between gap-2"
-                  title={`${d.mount_point} (${d.fs_type}, ${d.role}${d.read_only ? ", ro" : ""})`}
-                >
-                  <span className="truncate font-mono text-faint-foreground">{d.mount_point}</span>
-                  <span className="tnum shrink-0">
-                    {formatMemBytes(d.avail_bytes)} / {formatMemBytes(d.total_bytes)} · {d.used_pct}%
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </dd>
-        {specs.slice(2).map((row) => (
-          <div key={row.key} className="contents">
-            <dt className="truncate text-faint-foreground" title={row.title}>{row.label}</dt>
-            <dd className="tnum min-w-0 truncate text-foreground" title={row.title}>{row.value}</dd>
-          </div>
-        ))}
-        {node.rollout && (
-          <>
-            <dt className="truncate text-faint-foreground">{t("升级", "Rollout")}</dt>
-            <dd className="tnum min-w-0 truncate text-foreground">
-              {(() => {
-                const [badge, dot, pulse] = ROLLOUT_CHIP[rolloutTone(node.rollout)];
-                const label = rolloutText(node.rollout);
-                return (
-                  <span
-                    data-rollout-state={node.rollout.state}
-                    title={label}
-                    className={cx(
-                      "inline-flex max-w-full items-center gap-1.5 rounded-chip px-1.5 py-px font-mono text-micro font-medium ring-1 ring-inset",
-                      badge,
-                    )}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={cx("size-1.5 shrink-0 rounded-full", dot, pulse && "animate-spawn-pulse")}
-                    />
-                    <span className="truncate">{label}</span>
-                  </span>
-                );
-              })()}
-            </dd>
-          </>
-        )}
-      </dl>
-
-      <div className="flex min-w-0 items-center justify-between gap-2 text-micro text-faint-foreground">
-        <span className="truncate" title={absoluteTitle(node.last_seen_ms, locale)}>
-          {t("上报", "seen")} <SeenAgo ms={node.last_seen_ms} locale={locale} />
-        </span>
-        <span className="tnum shrink-0">
-          {t(`${node.samples_count} 个采样`, `${node.samples_count} sample${node.samples_count === 1 ? "" : "s"}`)}
-        </span>
-      </div>
-    </button>
-  );
-}
 
 export async function warmHardware(): Promise<void> {
   await fetchHardware(new AbortController().signal);
@@ -738,7 +406,10 @@ export function HardwareView({
     "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 text-caption transition-colors hover:bg-surface-hover",
     FOCUS_RING,
   );
-  const scopeNodes = data ? data.nodes : homeBootstrapNodes;
+  const nodeProfiles = useMemo(() => (data ? profileNodes(data.nodes, locale) : []), [data, locale]);
+  const scopeNodes = data
+    ? nodeProfiles.filter((p) => !p.inactive || p.node.name === selectedNode).map((p) => p.node)
+    : homeBootstrapNodes.filter((n) => !isInactiveNode(n) || n.name === selectedNode);
   const scopeOptions: Array<{ name: string | null; label: string }> =
     scopeNodes.length > 0
       ? [{ name: null, label: t("全部节点", "All nodes") }, ...scopeNodes.map((n) => ({ name: n.name, label: n.name }))]
@@ -951,7 +622,21 @@ export function HardwareView({
             />
           </div>
 
-          <StorageBreakdownCard health={fleetPoll.data?.health ?? null} />
+          <HardwareTopologyMap
+            profiles={nodeProfiles}
+            selectedNode={selectedNode}
+            locale={locale}
+            onPick={pick}
+            onWarm={warmScope}
+          />
+
+          <NodeFleetSection
+            profiles={nodeProfiles}
+            selectedNode={selectedNode}
+            locale={locale}
+            onPick={pick}
+            onWarm={warmScope}
+          />
 
           <Card>
             <CardHeader
@@ -979,6 +664,8 @@ export function HardwareView({
               />
             </div>
           </Card>
+
+          <StorageBreakdownCard health={fleetPoll.data?.health ?? null} />
 
           {!workloadLoading && totalCount === 0 ? (
             <Card className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-caption text-muted-foreground">
@@ -1062,30 +749,6 @@ export function HardwareView({
             )}
           </Card>
           )}
-
-          <section aria-label={t("节点硬件", "Node hardware")} className="flex min-w-0 flex-col gap-2">
-            <div className={cx("flex min-w-0 flex-wrap items-baseline gap-x-2 px-1", CAPS_LABEL)}>
-              {t("节点硬件规格与实时负载", "Node specs & live load")}
-              <span className="normal-case tracking-normal">
-                {t("· 点击卡片筛选曲线", "· click a card to filter the chart")}
-              </span>
-            </div>
-            {data.nodes.length === 0 ? (
-              <EmptyState title={t("尚无节点上报", "No node has reported yet")} />
-            ) : (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 [&>*]:min-w-0">
-                {data.nodes.map((node) => (
-                  <NodeCard
-                    key={node.name}
-                    node={node}
-                    selected={selectedNode === node.name}
-                    onPick={() => pick(node.name)}
-                    onWarm={() => warmScope(node.name)}
-                  />
-                ))}
-              </div>
-            )}
-          </section>
         </div>
       ) : (
         <HardwareBootstrap

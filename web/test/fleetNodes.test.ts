@@ -5,6 +5,7 @@ import "./harness/tsxLoader.ts";
 import * as O from "../src/ordering.ts";
 import * as N from "../src/nodes.ts";
 import * as H from "../src/hardware.ts";
+import * as HPF from "../src/components/hardware/hardwareProfile.ts";
 import * as FD from "../src/fleetDecisions.ts";
 import * as LH from "../src/linkHealth.ts";
 import * as HP from "../src/hostPressureMute.ts";
@@ -82,6 +83,38 @@ test("hardware windows vocabulary and strict validation", () => {
   assert.equal(H.hardwareScopeMatches(all, "24h", "n1"), false);
   assert.equal(H.hardwareScopeMatches({ window: "24h", selected_node: "n1" }, "24h", " n1 "), true);
   assert.equal(H.hardwareScopeMatches({ window: "1h", selected_node: "n1" }, "24h", "n1"), false);
+});
+
+test("hardware topology profiling separates tiers, scales, regions, traffic and offline nodes", () => {
+  const mk = (extra: Record<string, unknown>) =>
+    H.normalizeHardware({ nodes: [{ name: "n", ...extra }], series: [] }).nodes[0]!;
+  const nodes = [
+    mk({ name: "n252", kind: "node-v1", state: "live", os: "linux", arch: "x86_64", cores: 192, mem_total_bytes: 2048 * 1024 ** 3, labels: ["tier:tmpfs-bwrap", "oge:games"] }),
+    mk({ name: "n199", kind: "node-v1", state: "live", os: "linux", arch: "x86_64", cores: 64, mem_total_bytes: 512 * 1024 ** 3 }),
+    mk({ name: "desktop", kind: "node-v1", state: "live", os: "linux", arch: "x86_64", cores: 16, mem_total_bytes: 32 * 1024 ** 3, labels: ["lan", "ipv6"] }),
+    mk({ name: "mac24", kind: "node-v1", state: "live", os: "darwin", arch: "aarch64", cores: 10, mem_total_bytes: 24 * 1024 ** 3, power: { on_ac: true, battery_pct: 79, charging: false, remaining_mins: null } }),
+    mk({ name: "control-plane", kind: "control-plane", state: "live", os: "linux", arch: "x86_64", cores: 2, mem_total_bytes: 8 * 1024 ** 3, traffic: { month: "2026-12", tx_bytes: 267 * 1024 ** 3, cap_bytes: 200 * 1024 ** 3, cap_kind: "free", tier: "STANDARD" } }),
+    mk({ name: "gcp-hk", kind: "relay", state: "live", os: "linux", arch: "x86_64", cores: 2, labels: ["region:asia-east2", "tier:premium"], traffic: { month: "2026-12", tx_bytes: 41 * 1024 ** 3, cap_bytes: 240 * 1024 ** 3, cap_kind: "hard", tier: "PREMIUM", tripped: false } }),
+    mk({ name: "vultr", kind: "relay", state: "live", os: "linux", arch: "x86_64", cores: 1, labels: ["region:us-west", "provider:vultr"], traffic: { month: "2026-12", tx_bytes: 180 * 1024 ** 3, tier: "VPS" } }),
+    mk({ name: "tx", kind: "relay", state: "live", os: "linux", arch: "x86_64", cores: 2, labels: ["region:cn", "provider:tencent"], traffic: { month: "2026-12", tx_bytes: 5 * 1024 ** 3, tier: "CN" } }),
+    mk({ name: "orb", kind: "node-v1", state: "revoked", os: "linux", arch: "aarch64", cores: 9 }),
+  ];
+  const profiles = HPF.profileNodes(nodes, "zh");
+  const byName = new Map(profiles.map((p) => [p.node.name, p]));
+  assert.equal(byName.get("n252")?.scaleClass, "XL");
+  assert.equal(byName.get("n252")?.weightPct, 100);
+  assert.equal(byName.get("n199")?.scaleClass, "L");
+  assert.equal(byName.get("mac24")?.formFactor, "laptop");
+  assert.equal(byName.get("mac24")?.osArch, "macOS · arm64");
+  assert.equal(byName.get("orb")?.inactive, true);
+  assert.equal(HPF.isInactiveNode(byName.get("orb")!.node), true);
+  const topo = HPF.buildTopology(profiles);
+  assert.equal(topo.inactiveCount, 1);
+  assert.equal(topo.hubs.length, 5);
+  assert.ok(topo.arcs.length >= 4);
+  const [bjX, bjY] = HPF.projectGeo(116.4, 39.9);
+  const [laX, laY] = HPF.projectGeo(-118.2, 34.0);
+  assert.ok(bjX < laX && bjX > 10 && laX < 910 && bjY > 10 && laY > 10);
 });
 
 test("fleet decisions and link health tracking", () => {
