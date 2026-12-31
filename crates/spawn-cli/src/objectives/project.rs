@@ -1057,6 +1057,8 @@ mod tests {
             .find(|row| row["objectives"]["resident"] == "pinned_web")
             .expect("pinned_web mission");
         assert_eq!(m["objectives"]["preset"], json!("kimi-k3-flash"));
-        assert_eq!(m["node_labels"], json!(["gpu:lavapipe", "n252"]));
+        let mid = m["id"].as_i64().expect("mission id");
+        let full = read_store.mission_by_id(mid).unwrap().expect("mission row");
+        assert_eq!(full["node_labels"], json!(["gpu:lavapipe", "n252"]));
     }
 }

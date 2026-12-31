@@ -127,7 +127,7 @@ const MORE_USAGE: &str = concat!(
      spawn context intent witness-from-delivery [--report <file|->] [--since <time>] [--until <time>] [--mission N] [--format dsl|json] [--json]\n       \
      spawn handoff check <path> [--contract <sha256>] [--json]\n       \
      spawn objective retire --mission <m> --objective <n> --kind on-main|renumbered|obsolete --by <name> --reason <text>\n       \
-     spawn project up --source <dir> [--gate <dir>] [--placement local|remote] [--root <dir>]\n       \
+     spawn project up --source <dir> [--gate <dir>] [--placement local|remote] [--preset <preset_id>] [--node-labels <l,...>] [--root <dir>]\n       \
      spawn project plan --mission <N> [--dry-run]\n       \
      spawn scratch claim <dir> --agent <name> --objective <mission>/<objective> [--build <path>]... [--lease-hours <h>]\n       \
      spawn scratch renew <dir> [--lease-hours <h>]\n       \
