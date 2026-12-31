@@ -133,6 +133,14 @@ test("typography contract pins self-hosted Inter Variable, metric fallback, Open
   for (const step of ["micro", "caption", "label", "body", "body-lg", "title-sm", "title", "title-lg", "display-sm", "display"]) {
     assert.match(tokensCss, new RegExp(`--text-${step}--letter-spacing:`));
   }
+  // Performance & compositor-only motion contract: never render-block on CJK serif shards,
+  // ship instant zero-JS Graphite pre-hydration shell, and keep ui-seg-in blur-free.
+  assert.doesNotMatch(indexHtml, /<link\s+rel="stylesheet"\s+href="https:\/\/dl\.chenllm\.com\/fonts\/v1\/thinkseek-cjk\.css"\s+crossorigin\s*\/>(?!\s*<\/noscript>)/);
+  assert.match(indexHtml, /class="sp-boot"/);
+  assert.match(tokensCss, /--ease-spring-crisp:/);
+  assert.match(tokensCss, /@supports \(animation-timing-function: linear\(0, 1\)\)/);
+  const segCtrl = readFileSync(new URL("../src/components/ui/segmented-control.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(segCtrl, /@keyframes ui-seg-in[^}]*filter:\s*blur/);
 });
 
 test("Drawer keeps input focus and invokes the latest onClose across parent re-renders", async (t) => {

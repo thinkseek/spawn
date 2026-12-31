@@ -139,16 +139,22 @@
 }
 
 :root {
+    /* Compositor-only motion tokens: crisp critically-damped spring + expo out. */
+    --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-spring-crisp: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur-press: 90ms;
+    --dur-enter: 180ms;
+    --dur-exit: 140ms;
     /* Dialog motion, shared by popup and backdrop. */
-    --dialog-enter-duration: 100ms;
-    --dialog-exit-duration: 100ms;
-    --dialog-enter-easing: ease;
-    --dialog-exit-easing: ease;
+    --dialog-enter-duration: var(--dur-enter);
+    --dialog-exit-duration: var(--dur-exit);
+    --dialog-enter-easing: var(--ease-out-expo);
+    --dialog-exit-easing: var(--ease-out-expo);
     /* Nav panel collapse, shared by the space panel and list columns. The
        first frame also pays for the toggle's render and the page relayout, so
        the curve starts soft instead of jumping. */
-    --nav-panel-duration: 220ms;
-    --nav-panel-easing: ease;
+    --nav-panel-duration: 200ms;
+    --nav-panel-easing: var(--ease-out-expo);
 
     color-scheme: light;
     /* Button geometry. Text and icon-only buttons share the height ladder.
@@ -266,4 +272,15 @@
        both themes. */
     --find-match-active: oklch(0.82 0.17 62);
     --find-match-foreground: oklch(0.22 0.03 92);
+}
+
+/* Critically-damped spring curve for browsers with CSS linear() easing. */
+@supports (animation-timing-function: linear(0, 1)) {
+    :root {
+        --ease-spring-crisp: linear(
+            0, 0.012, 0.047 3.6%, 0.175 7.5%, 0.562 15.8%, 0.728 20.4%,
+            0.848 25.2%, 0.927 30.5%, 0.974 36.8%, 0.996 44.6%, 1.003 54.5%,
+            1.001 70%, 1
+        );
+    }
 }

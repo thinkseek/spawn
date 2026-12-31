@@ -274,7 +274,7 @@ export function FleetView(p: FleetViewProps) {
               </div>
             );
             return (
-              <div className="mx-auto flex max-w-[1440px] flex-col gap-4 p-4 sm:p-5">
+              <div className="mx-auto flex max-w-[1440px] flex-col gap-3 p-3 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:gap-4 sm:p-5">
                 {freshness?.level === "frozen" && (
                   <NoticeBanner role="status" tone="fail">
                     {t(
@@ -304,7 +304,11 @@ export function FleetView(p: FleetViewProps) {
                     {workGrid}
                   </>
                 )}
-                {allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
+                {allNodesWell && (
+                  <div className="cv-auto-card">
+                    <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />
+                  </div>
+                )}
               </div>
             );
           })()

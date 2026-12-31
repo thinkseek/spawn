@@ -13,8 +13,7 @@
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/icon.svg" />
-    <link rel="preconnect" href="https://dl.chenllm.com" crossorigin />
-    <link rel="stylesheet" href="https://dl.chenllm.com/fonts/v1/thinkseek-cjk.css" crossorigin />
+    <link rel="dns-prefetch" href="https://dl.chenllm.com" />
     <link
       rel="preload"
       href="/src/assets/fonts/inter-latin-wght-normal.woff2"
@@ -29,10 +28,23 @@
       type="font/woff2"
       crossorigin="anonymous"
     />
+    <noscript>
+      <link rel="stylesheet" href="https://dl.chenllm.com/fonts/v1/thinkseek-cjk.css" crossorigin />
+    </noscript>
     <title>Spawn · ThinkSeek</title>
+    <style>
+      .sp-boot{--b-bg:#121514;--b-side:#161a18;--b-card:#1c211f;--b-line:#2d3532;--b-ink:#eaece9;--b-mut:#8b9891;--b-pill:#232927;display:flex;height:100dvh;width:100%;overflow:hidden;background:var(--b-bg);color:var(--b-ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,"PingFang SC",sans-serif}
+      [data-theme="light"] .sp-boot{--b-bg:#f6f7f5;--b-side:#eff1ee;--b-card:#fff;--b-line:#dde2de;--b-ink:#151b18;--b-mut:#54615b;--b-pill:#eef1ee}
+      .sp-boot-s{display:none;width:224px;flex:none;border-right:1px solid var(--b-line);background:var(--b-side);padding:12px;flex-direction:column;gap:8px}
+      .sp-boot-m{flex:1;min-width:0;display:flex;flex-direction:column}
+      .sp-boot-h{height:56px;flex:none;display:flex;align-items:center;gap:10px;padding:0 14px;border-bottom:1px solid var(--b-line);background:var(--b-side)}
+      .sp-boot-b{flex:1;padding:14px;display:flex;flex-direction:column;gap:12px;max-width:1440px;width:100%;margin:0 auto;box-sizing:border-box}
+      .sp-boot-c{border-radius:10px;border:1px solid var(--b-line);background:var(--b-card)}
+      .sp-boot-p{border-radius:8px;background:var(--b-pill)}
+      @media(min-width:768px){.sp-boot-s{display:flex}.sp-boot-h{height:48px;background:var(--b-card)}.sp-boot-hb{display:none}.sp-boot-b{padding:20px;gap:16px}.sp-boot-g{display:grid;grid-template-columns:7fr 5fr;gap:16px}}
+    </style>
     <script>
-      /* The theme before the first paint (src/theme.ts keeps it current):
-         the stored choice, or the system's scheme. */
+      /* Theme + non-blocking CJK serif/literary font shard loader (never stalls FCP/LCP or document.fonts.ready). */
       (function () {
         var choice = "system";
         try {
@@ -43,11 +55,57 @@
           (choice !== "light" &&
             !(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches));
         document.documentElement.dataset.theme = dark ? "dark" : "light";
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", dark ? "#121514" : "#f6f7f5");
+        var loadCjk = function () {
+          if (document.getElementById("thinkseek-cjk-fonts")) return;
+          var l = document.createElement("link");
+          l.id = "thinkseek-cjk-fonts";
+          l.rel = "stylesheet";
+          l.href = "https://dl.chenllm.com/fonts/v1/thinkseek-cjk.css";
+          l.crossOrigin = "anonymous";
+          l.media = "print";
+          l.onload = function () { l.media = "all"; };
+          document.head.appendChild(l);
+        };
+        var schedule = function () {
+          if ("requestIdleCallback" in window) window.requestIdleCallback(loadCjk, { timeout: 2500 });
+          else window.setTimeout(loadCjk, 1200);
+        };
+        if (document.readyState === "complete") schedule();
+        else window.addEventListener("load", schedule, { once: true });
       })();
     </script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="sp-boot" aria-busy="true" aria-label="Loading Spawn">
+        <aside class="sp-boot-s">
+          <div style="display:flex;align-items:center;gap:10px;height:36px;padding:0 2px">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#161a18"/><rect x=".75" y=".75" width="30.5" height="30.5" rx="7.25" stroke="#2d3532" stroke-width="1.5"/><rect x="7" y="8" width="4.5" height="16" rx="1.25" fill="#79d29f"/><path d="M14.5 11.5h10.5M14.5 16h7.5M14.5 20.5h4.5" stroke="#eaece9" stroke-width="2.4" stroke-linecap="round"/></svg>
+            <span style="font-size:14px;font-weight:600;letter-spacing:-.01em">ThinkSeek <span style="font-weight:400;color:var(--b-mut)">/ Spawn</span></span>
+          </div>
+          <div class="sp-boot-p" style="height:36px;margin-top:4px"></div>
+          <div class="sp-boot-p" style="height:30px"></div>
+          <div class="sp-boot-p" style="height:30px;opacity:.75"></div>
+          <div class="sp-boot-p" style="height:30px;opacity:.6"></div>
+          <div class="sp-boot-p" style="height:30px;opacity:.45"></div>
+        </aside>
+        <div class="sp-boot-m">
+          <div class="sp-boot-h">
+            <span class="sp-boot-hb" style="font-size:14px;font-weight:600">ThinkSeek / Spawn</span>
+            <div class="sp-boot-p" style="width:96px;height:22px"></div>
+          </div>
+          <div class="sp-boot-b">
+            <div class="sp-boot-c" style="height:96px"></div>
+            <div class="sp-boot-g" style="display:grid;gap:12px">
+              <div class="sp-boot-c" style="height:240px"></div>
+              <div class="sp-boot-c" style="height:240px"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

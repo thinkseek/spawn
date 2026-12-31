@@ -401,7 +401,7 @@ export function Drawer(p: {
       <div
         aria-hidden="true"
         onClick={p.onClose}
-        className="animate-fade-in absolute inset-0 bg-black/55 backdrop-blur-[2px]"
+        className="animate-fade-in sp-backdrop absolute inset-0 bg-black/55"
       />
       <aside
         ref={dialogRef}
@@ -636,18 +636,18 @@ const TONE_BANNER: Record<Tone, string> = {
 };
 
 export const BTN_SUBTLE = cx(
-  "inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 pointer-coarse:h-11",
-  "text-caption font-medium text-muted-foreground shadow-hairline transition-colors",
+  "sp-press inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 pointer-coarse:h-11",
+  "text-caption font-medium text-muted-foreground shadow-hairline",
   "hover:bg-surface-hover hover:text-foreground",
 );
 export const BTN_PRIMARY = cx(
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-3",
-  "text-caption font-semibold text-primary-foreground shadow-btn transition-opacity",
+  "sp-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-3",
+  "text-caption font-semibold text-primary-foreground shadow-btn",
   "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45",
 );
 export const BTN_ICON = cx(
-  "grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground pointer-coarse:size-11",
-  "transition-colors hover:bg-surface-hover hover:text-foreground",
+  "sp-press grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground pointer-coarse:size-11",
+  "hover:bg-surface-hover hover:text-foreground",
 );
 export const BTN_DANGER = cx(
   "inline-flex shrink-0 items-center gap-1 rounded-control bg-fail-tint px-2.5",

@@ -274,10 +274,7 @@ function PresenceStage({ presence, locale }: { presence: AgentPresence; locale: 
         )}
         <p
           title={presence.detail}
-          className={cx(
-            "min-w-0 text-[11px] leading-snug text-muted-foreground",
-            presence.target ? "line-clamp-1" : "line-clamp-2",
-          )}
+          className="line-clamp-2 min-w-0 break-words text-[11px] leading-snug text-muted-foreground [text-wrap:pretty]"
         >
           {presence.detail}
         </p>
@@ -1365,9 +1362,9 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     else p.onSummonGuardian(card.nodeName);
                   }}
                   className={cx(
-                    "presence-card group flex h-full min-w-0 flex-col rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
+                    "cv-auto-card presence-card sp-press group flex h-full min-w-0 flex-col rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
                     quietNode ? "gap-1.5" : "gap-2",
-                    "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/35 disabled:cursor-not-allowed disabled:opacity-65",
+                    "hover:bg-surface-hover/35 disabled:cursor-not-allowed disabled:opacity-65",
                     FOCUS_RING,
                   )}
                 >
@@ -1400,7 +1397,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   {presence.kind === "offline" ? (
                     <p
                       title={presence.detail}
-                      className="truncate px-0.5 text-[11px] leading-snug text-muted-foreground"
+                      className="line-clamp-2 break-words px-0.5 text-[11px] leading-snug text-muted-foreground [text-wrap:pretty]"
                     >
                       {presence.detail}
                     </p>
@@ -1409,7 +1406,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       <AgentPresenceScene kind={presence.kind} size="sm" />
                       <p
                         title={presence.detail}
-                        className="min-w-0 flex-1 line-clamp-2 text-[11px] leading-snug text-muted-foreground"
+                        className="line-clamp-2 min-w-0 flex-1 break-words text-[11px] leading-snug text-muted-foreground [text-wrap:pretty]"
                       >
                         {presence.detail}
                       </p>
@@ -1516,8 +1513,8 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   }}
                   title={rowTitle}
                   className={cx(
-                    "presence-card group flex min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11",
-                    "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/40",
+                    "cv-auto presence-card sp-press group flex min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11",
+                    "hover:bg-surface-hover/40",
                     FOCUS_RING,
                   )}
                 >
@@ -1595,8 +1592,8 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     else if (item.sessionId) p.onOpenAgent(item.sessionId);
                   }}
                   className={cx(
-                    "presence-card group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
-                    "transition-[border-color,box-shadow,background-color] hover:bg-surface-hover/35",
+                    "cv-auto-card presence-card sp-press group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
+                    "hover:bg-surface-hover/35",
                     FOCUS_RING,
                   )}
                 >

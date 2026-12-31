@@ -237,22 +237,24 @@ export function ScorecardView({
         </h1>
       }
       actions={
-        <>
+        <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 sm:w-auto sm:flex-wrap sm:gap-2">
           <div className="inline-flex shrink-0 pointer-coarse:[&_button]:min-h-11 pointer-coarse:[&_button]:min-w-11 pointer-coarse:[&_button]:justify-center">
             <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
           </div>
-          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 max-w-44 sm:max-w-56 pointer-coarse:h-11" />
-          <LiveStatus
-            error={scorecard.error}
-            label={
-              refreshing
-                ? t("更新中…", "Updating…")
-                : loaded
-                  ? `${t("更新于", "Updated")} ${relativeTime(loaded.at_ms, locale)}`
-                  : t("连接中", "Connecting")
-            }
-          />
-        </>
+          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 min-w-0 flex-1 max-w-44 sm:flex-none sm:max-w-56 pointer-coarse:h-11" />
+          <div className={scorecard.error ? "shrink-0" : "hidden shrink-0 sm:inline-flex"}>
+            <LiveStatus
+              error={scorecard.error}
+              label={
+                refreshing
+                  ? t("更新中…", "Updating…")
+                  : loaded
+                    ? `${t("更新于", "Updated")} ${relativeTime(loaded.at_ms, locale)}`
+                    : t("连接中", "Connecting")
+              }
+            />
+          </div>
+        </div>
       }
       bodyClassName={!data ? "grid place-items-center px-6 text-center" : undefined}
     >
@@ -263,7 +265,7 @@ export function ScorecardView({
             : t("正在加载评分卡…", "Loading the scorecard…")}
         </p>
       ) : (
-        <div className="mx-auto flex max-w-[1440px] flex-col gap-5 p-4 pb-[max(2rem,env(safe-area-inset-bottom))] sm:p-5">
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-3.5 p-3 pb-[max(2rem,env(safe-area-inset-bottom))] sm:gap-5 sm:p-5">
             {scorecard.error && (
               <NoticeBanner tone="fail" icon={<OctagonAlert size={14} className="text-destructive" />}>
                 <div className="text-label">
@@ -408,7 +410,7 @@ function QuietScopes(p: { scopes: ScorecardScope[]; window: WindowPreset; titles
           return (
             <li
               key={`${scope.mission ?? "all"}-${index}`}
-              className="flex min-w-0 items-center gap-2 px-4 py-2 text-caption"
+              className="cv-auto flex min-w-0 items-center gap-2 px-4 py-2 text-caption"
             >
               <Target size={13} aria-hidden="true" className="shrink-0 text-faint-foreground" />
               <span className="shrink-0 font-medium text-muted-foreground">
@@ -456,7 +458,7 @@ function MissionBreakdownCard(p: {
           return (
             <li
               key={`${scope.mission ?? "all"}-${index}`}
-              className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 text-caption"
+              className="cv-auto flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 text-caption"
             >
               <div className="flex min-w-0 flex-1 basis-48 items-baseline gap-2">
                 <span className="shrink-0 font-medium text-foreground">{scopeLabel(scope, locale)}</span>
@@ -620,7 +622,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           <span className="shrink-0 text-label font-semibold text-foreground">
             {t("系统交付综合分", "System Delivery Score")}
           </span>
-          <span className="text-micro text-faint-foreground">
+          <span className="hidden text-micro text-faint-foreground sm:inline">
             {t("成活率 · 首通率 · 自治率 · 验真率", "Completion · 1st-pass · Hands-off · Verified")}
           </span>
           <a
@@ -959,7 +961,7 @@ function DaysTable({ days, minN }: { days: ScorecardDay[]; minN: number }) {
           </thead>
           <tbody className="divide-y divide-surface-border">
             {days.map((day, i) => (
-              <tr key={day.day || `index-${i}`} className="hover:bg-surface-hover/50">
+              <tr key={day.day || `index-${i}`} className="cv-auto hover:bg-surface-hover/50">
                 <th
                   scope="row"
                   className={cx(TD_CLS, "text-left font-mono font-normal whitespace-nowrap text-muted-foreground")}
