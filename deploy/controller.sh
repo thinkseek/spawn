@@ -579,10 +579,14 @@ inherit_gate_slots() {
   for entry in "$dir/$name-"*; do
     [ -d "$entry" ] && adopt_gate_slots_from "$entry" "${entry##*/}" && return 0
   done
-  if [ "$name" != spawn ]; then
-    if [ -L "$dir/spawn" ] && adopt_gate_slots_from "$dir/spawn" spawn; then return 0; fi
-    adopt_gate_slots_from "$dir/.gate-slots/spawn" ".gate-slots/spawn" && return 0
-  fi
+  return 0
+}
+
+inherit_default_spawn_gate_slots() {
+  local name=$1
+  [ "$name" != spawn ] && [ -z "${BUILD_POS[4]-}$OPT_GATE_X86_64$OPT_GATE_AARCH64" ] || return 0
+  if [ -L "$dir/spawn" ] && adopt_gate_slots_from "$dir/spawn" spawn; then return 0; fi
+  adopt_gate_slots_from "$dir/.gate-slots/spawn" ".gate-slots/spawn" && return 0
   return 0
 }
 
@@ -595,6 +599,7 @@ case $verb in
   update)
     parse_build_args "$@"; [ "${#BUILD_POS[@]}" -ge 3 ] && [ "${#BUILD_POS[@]}" -le 5 ] || usage
     inherit_gate_slots "${BUILD_POS[0]}"
+    inherit_default_spawn_gate_slots "${BUILD_POS[0]}"
     sha=$(deps_sha "${BUILD_POS[1]}" "${BUILD_POS[2]}")
     [ -z "$sha" ] || [ -f "$deps/${BUILD_POS[0]}/$sha/.deps" ] || deps "${BUILD_POS[0]}" "${BUILD_POS[1]}" "${BUILD_POS[2]}" >/dev/null
     built=$(build "${BUILD_POS[@]}") || die "update: build failed for ${BUILD_POS[0]}; active controller unchanged"
