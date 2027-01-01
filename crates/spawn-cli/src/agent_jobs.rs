@@ -57,8 +57,9 @@ pub(crate) const PROMPT_FOOTER: &str = "When the work is done, commit it in this
 pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context/contract.json` \
      (its sha256 is in `.spawn/context/manifest.json`): its goal, non-goals, leases (the only paths \
      you may change), invariants and acceptance are the task. The records it names are in \
-     `.spawn/context/records/`, your latest delta in `.spawn/context/memory.json` when \
-     present. When the work is done, commit it in this workspace, then write `.spawn/handoff.json` \
+     `.spawn/context/records/`, your latest delta in `.spawn/context/memory.json`, and prior \
+     keep/discard attempts in `.spawn/context/experiment-ledger.json` when present (do not repeat \
+     discarded hypotheses). When the work is done, commit it in this workspace, then write `.spawn/handoff.json` \
      afresh for each delivery: JSON {\"contract\": \"<that sha256>\", \"outcome\": {\"type\": \"done\"} (or \
      {\"type\": \"blocked\", \"on\": [<blocker>, ...]} / {\"type\": \"failed\", \"failure\": \
      {\"type\": \"infeasible\", \"why\": \"...\"}}), \"summary\": \"...\", \"facts\": \
@@ -79,8 +80,9 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      `.spawn/context/`.";
 
 const MEMORY_NOTE: &str = "Your latest handoff delta is in \
-     `.spawn/context/memory.json`, page history with `spawn_read_thread(thread_ref)`; never commit \
-     `.spawn/context/`.";
+     `.spawn/context/memory.json` and prior keep/discard trials in \
+     `.spawn/context/experiment-ledger.json` when present, page history with \
+     `spawn_read_thread(thread_ref)`; never commit `.spawn/context/`.";
 
 const FLAGS: [&str; 7] = [
     "id",

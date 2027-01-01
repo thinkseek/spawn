@@ -17,6 +17,9 @@ use super::reports::{context_store, referenced};
 use super::scoped_memory::{SCOPED_MEMORY, ScopedMemory};
 use crate::coord_store::cas::ContextCas;
 
+static LEDGER_REPLAY_CACHE: spawn_postgres::MemoryReplayCache =
+    spawn_postgres::MemoryReplayCache::new();
+
 pub(crate) const MEMORY_TOKENS: usize = 4096;
 pub(crate) const PACK_VERSION: u32 = 1;
 pub(crate) const MANIFEST: &str = "manifest.json";
@@ -24,6 +27,7 @@ pub(crate) const CONTRACT: &str = "contract.json";
 pub(crate) const BUNDLE: &str = "bundle.json";
 pub(crate) const MEMORY: &str = "memory.json";
 pub(crate) const FEATURE_SLICE: &str = "feature-slice.json";
+pub(crate) const EXPERIMENT_LEDGER: &str = "experiment-ledger.json";
 pub(crate) const RECORDS: &str = "records";
 pub(crate) const BRIEF_FILE: &str = "brief.md";
 
@@ -262,6 +266,7 @@ pub(crate) struct ContextPack {
     memory: Option<Record>,
     scoped_memory: Option<Record>,
     feature_slice: Option<Record>,
+    experiment_ledger: Option<Record>,
     records: BTreeMap<Sha256, Vec<u8>>,
     restored: Vec<Sha256>,
 }
@@ -342,6 +347,7 @@ impl ContextPack {
             memory: None,
             scoped_memory: None,
             feature_slice: None,
+            experiment_ledger: None,
             records,
             restored: from_log,
         })
@@ -370,6 +376,22 @@ impl ContextPack {
             return (self, true);
         }
         self.feature_slice = without;
+        (self, false)
+    }
+
+    pub(crate) fn with_experiment_ledger_if_fits(
+        mut self,
+        ledger: Option<Record>,
+        cap: usize,
+    ) -> (Self, bool) {
+        let Some(ledger) = ledger else {
+            return (self, true);
+        };
+        let without = self.experiment_ledger.replace(ledger);
+        if self.within(cap).is_ok() {
+            return (self, true);
+        }
+        self.experiment_ledger = without;
         (self, false)
     }
 
@@ -429,6 +451,7 @@ impl ContextPack {
             (MEMORY, &self.memory),
             (SCOPED_MEMORY, &self.scoped_memory),
             (FEATURE_SLICE, &self.feature_slice),
+            (EXPERIMENT_LEDGER, &self.experiment_ledger),
         ] {
             if let Some(r) = part {
                 entries.insert(name.to_string(), Cow::Borrowed(&r.bytes));
@@ -767,7 +790,20 @@ pub(crate) fn remote_context(
         None => ScopedMemory::default(),
     };
     let scoped_record = scoped.record()?;
-    if held.is_none() && folded.is_none() && scoped_record.is_none() {
+    let ledger_record = mission.and_then(|mid| {
+        let (episodes, _) = store
+            .replay_episodes_in_memory(Some(mid), false, &LEDGER_REPLAY_CACHE)
+            .ok()?;
+        let focus_obj = episodes
+            .iter()
+            .find(|ep| ep.task_id == task)
+            .and_then(|ep| ep.objective);
+        let ledger = spawn_core::control::ExperimentLedger::from_episodes(
+            mid, focus_obj, task, &episodes, RECORD_CAP,
+        )?;
+        ledger.to_json_bytes().ok().map(Record::of)
+    });
+    if held.is_none() && folded.is_none() && scoped_record.is_none() && ledger_record.is_none() {
         return Ok(RemoteContext {
             pack: None,
             memory_seq,
@@ -786,6 +822,7 @@ pub(crate) fn remote_context(
     }
     .with_memory(folded)
     .with_scoped_memory(scoped_record);
+    let (pack, _) = pack.with_experiment_ledger_if_fits(ledger_record, pack_cap());
     pack.within_pack_cap()?;
     pack.keep_restored(task, cas.as_ref().map_err(String::clone))?;
     match &cas {
@@ -830,5 +867,16 @@ mod tests {
         let mut over = parsed.clone(); over["features"].as_array_mut().unwrap().push(feature(got));
         assert!(start.elapsed() < std::time::Duration::from_secs(2) && record.bytes.len() <= RECORD_CAP);
         assert!(got > 0 && got < 4000 && serde_json::to_string(&over).unwrap().len() > RECORD_CAP);
+    }
+    #[test]
+    fn experiment_ledger_fits_and_unpacks_within_cap() {
+        let rec = Record::of(br#"{"schema":"spawn.experiment-ledger.v1","mission_id":1,"entries":[]}"#.to_vec());
+        let (pack, ok) = ContextPack::default().with_experiment_ledger_if_fits(Some(rec.clone()), pack_cap());
+        assert!(ok);
+        let arch = pack.archive().expect("archive");
+        let files = unpack(&arch).expect("unpack");
+        assert_eq!(files.get(EXPERIMENT_LEDGER).map(Vec::as_slice), Some(rec.bytes.as_slice()));
+        let (_, tight) = ContextPack::default().with_experiment_ledger_if_fits(Some(rec), 128);
+        assert!(!tight);
     }
 }

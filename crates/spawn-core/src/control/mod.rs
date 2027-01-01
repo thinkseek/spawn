@@ -156,6 +156,7 @@ mod episode_parts;
 mod episode_read;
 mod episode_views;
 mod error;
+mod experiment_ledger;
 mod follow_up_records;
 mod grading;
 mod host_records;
@@ -194,6 +195,10 @@ pub use episode_views::{
     EpisodeClosedAt, EpisodeClosure, EpisodeDelivery, EpisodeGate, EpisodeLifecycle, EpisodeReport,
 };
 pub use error::ControlRecordError;
+pub use experiment_ledger::{
+    EXPERIMENT_LEDGER_SCHEMA, ExperimentEntry, ExperimentLedger, ExperimentVerdict,
+    MAX_LEDGER_ENTRIES,
+};
 pub use follow_up_records::{FollowUpCancelledRecord, FollowUpSetRecord, FollowUpToldRecord};
 pub use grading::{
     GradingRecord, GradingRecordKind, PresetCoolingRecord, PresetGradeLockedRecord,
