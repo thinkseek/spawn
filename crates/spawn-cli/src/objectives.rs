@@ -1405,32 +1405,63 @@ pub(crate) fn assign_next(
         );
     }
     gaps::hold(mission, &gaps, &objectives, &landings, &mut held);
-    let (mut assigned, mut first) = (Vec::new(), None);
-    for task in prioritized_mission_candidates(
+    let candidates = prioritized_mission_candidates(
         (mission, root),
         &objectives,
         (&landings, &in_flight, &att, &held),
         &outcomes,
-    ) {
+    );
+    let default_model = config
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(ModelProfile::parse);
+    let lease_prefilter = MissionLeasePrefilter::for_mission(store, root, mission.id, &objectives);
+    assign_mission_candidates(
+        store,
+        root,
+        mission,
+        candidates,
+        &landings,
+        &overs,
+        (free, default_model, lease_prefilter),
+    )
+}
+
+fn assign_mission_candidates(
+    store: &PostgresStore,
+    root: Option<&Path>,
+    mission: &Mission,
+    candidates: Vec<&Task>,
+    landings: &[Landing],
+    overs: &BTreeMap<u32, Overrun>,
+    budget: (usize, Option<ModelProfile>, Option<MissionLeasePrefilter>),
+) -> Result<Vec<i64>, String> {
+    let (free, default_model, mut lease_prefilter) = budget;
+    let (mut assigned, mut first) = (Vec::new(), None);
+    for task in candidates {
         if assigned.len() == free {
             break;
         }
-        let exp_model = task.model.or_else(|| {
-            config
-                .get("model")
-                .and_then(Value::as_str)
-                .and_then(ModelProfile::parse)
-        });
+        let wanted = match lease_prefilter.as_ref().map(|pf| pf.check(task)) {
+            Some(LeasePrecheck::Conflicts) => continue,
+            Some(LeasePrecheck::Clear(leases)) => Some(leases),
+            Some(LeasePrecheck::Unchecked) | None => None,
+        };
         match assign(
             store,
             root,
             mission,
             task,
-            &landings,
+            landings,
             overs.get(&task.id),
-            exp_model,
+            task.model.or(default_model),
         ) {
-            Ok(AssignOutcome::Assigned { task }) => assigned.push(task),
+            Ok(AssignOutcome::Assigned { task }) => {
+                assigned.push(task);
+                if let (Some(pf), Some(leases)) = (lease_prefilter.as_mut(), wanted) {
+                    pf.record_assigned(task, leases);
+                }
+            }
             Ok(AssignOutcome::DeferredLeaseConflict { .. }) => {}
             Err(e) => {
                 eprintln!(
@@ -1670,6 +1701,70 @@ pub(crate) fn conflicting_sibling_lease(
         }
     }
     None
+}
+
+enum LeasePrecheck {
+    Conflicts,
+    Clear(Vec<FileLockLease>),
+    Unchecked,
+}
+
+/// Snapshot of active sibling leases and the mission's feature registry used
+/// to skip lease-conflicted backlog candidates before routing or bundle folds.
+pub(crate) struct MissionLeasePrefilter {
+    registry: FeatureRegistry,
+    label: String,
+    siblings: BTreeSet<Sibling>,
+}
+
+impl MissionLeasePrefilter {
+    fn for_mission(
+        store: &PostgresStore,
+        root: Option<&Path>,
+        mission_id: i64,
+        objectives: &[Task],
+    ) -> Option<Self> {
+        if !objectives.iter().any(|t| t.feature.is_some()) {
+            return None;
+        }
+        let src = store.mission_source(mission_id).ok().flatten()?;
+        let (bytes, label) = load_feature_registry_bytes(&src, root).ok()?;
+        let registry: FeatureRegistry = serde_json::from_slice(&bytes).ok()?;
+        let siblings = store.mission_sibling_leases(mission_id).ok()?;
+        Some(Self {
+            registry,
+            label,
+            siblings,
+        })
+    }
+
+    fn check(&self, task: &Task) -> LeasePrecheck {
+        match self.wanted_leases(task) {
+            Some(leases) if self.conflicts(&leases) => LeasePrecheck::Conflicts,
+            Some(leases) => LeasePrecheck::Clear(leases),
+            None => LeasePrecheck::Unchecked,
+        }
+    }
+
+    pub(crate) fn wanted_leases(&self, task: &Task) -> Option<Vec<FileLockLease>> {
+        let fid = task.feature.as_deref()?;
+        let spec =
+            derive_feature_contract_spec(fid, &self.registry, &self.label, &task.files).ok()?;
+        Some(spec.leases.iter().cloned().collect())
+    }
+
+    pub(crate) fn conflicts(&self, wanted: &[FileLockLease]) -> bool {
+        conflicting_sibling_lease(wanted, &self.siblings).is_some()
+    }
+
+    pub(crate) fn record_assigned(&mut self, task_id: i64, wanted: Vec<FileLockLease>) {
+        for lease in wanted {
+            self.siblings.insert(Sibling {
+                task: task_id,
+                lease,
+            });
+        }
+    }
 }
 
 fn validate_objective_intent(

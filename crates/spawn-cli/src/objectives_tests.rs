@@ -896,6 +896,64 @@ fn conflicting_sibling_lease_overlap_matrix() {
     assert_eq!(super::conflicting_sibling_lease(&want, &held), Some(21));
 }
 
+#[test]
+fn mission_lease_prefilter_skips_held_and_newly_assigned_conflicts() {
+    use spawn_core::coord::{FileLockLease, LeaseMode, LeasePath, RepoPath, Sibling};
+
+    let reg: super::FeatureRegistry = serde_json::from_value(sample_feature_registry()).unwrap();
+    let held_lease = FileLockLease {
+        path: LeasePath::File(RepoPath::new("crates/demo/src/shared.rs").unwrap()),
+        mode: LeaseMode::Exclusive,
+    };
+    let pf = super::MissionLeasePrefilter {
+        registry: reg.clone(),
+        label: "test-registry".into(),
+        siblings: BTreeSet::from([Sibling {
+            task: 100,
+            lease: held_lease,
+        }]),
+    };
+
+    let mut t_defined = objective(1, false);
+    t_defined.feature = Some("cap-defined".into());
+    let mut t_sibling = objective(2, false);
+    t_sibling.feature = Some("cap-sibling".into());
+    let mut t_missing = objective(3, false);
+    t_missing.feature = Some("cap-missing".into());
+
+    // Held exclusive lease on shared.rs blocks both cap-defined and cap-sibling.
+    let leases_defined = pf.wanted_leases(&t_defined).expect("cap-defined leases");
+    assert!(
+        pf.conflicts(&leases_defined),
+        "held exclusive lease on shared.rs must conflict with cap-defined"
+    );
+    let leases_sibling = pf.wanted_leases(&t_sibling).expect("cap-sibling leases");
+    assert!(
+        pf.conflicts(&leases_sibling),
+        "held exclusive lease on shared.rs must conflict with cap-sibling"
+    );
+    assert!(pf.wanted_leases(&t_missing).is_none());
+
+    // With no held leases, assigning cap-defined (exclusive on a.rs, shared on shared.rs)
+    // updates the snapshot so another exclusive candidate on a.rs conflicts immediately,
+    // while cap-sibling (shared on shared.rs, b.rs) remains compatible in the same tick.
+    let mut empty_pf = super::MissionLeasePrefilter {
+        registry: reg,
+        label: "test-registry".into(),
+        siblings: BTreeSet::new(),
+    };
+    assert!(!empty_pf.conflicts(&leases_defined));
+    empty_pf.record_assigned(101, leases_defined.clone());
+    assert!(
+        empty_pf.conflicts(&leases_defined),
+        "second candidate overlapping cap-defined's exclusive lease in same tick must conflict"
+    );
+    assert!(
+        !empty_pf.conflicts(&leases_sibling),
+        "cap-sibling sharing only shared.rs must stay compatible in same tick"
+    );
+}
+
 fn rec(task: i64, reached: GateStage, failed: usize, d: Option<ProgressDelta>) -> GateRecord {
     GateRecord {
         task,
