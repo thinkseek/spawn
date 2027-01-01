@@ -1534,6 +1534,152 @@ fn speculative_train_graft_squashed_base_advances_d6_main_and_rejects_mismatched
     );
 }
 
+#[test]
+fn graft_train_landing_heals_journal_ahead_and_records_task_landed() {
+    let h = ContractedHarness::new();
+    let (_, task) = h.prepare_task(
+        (&h.base_sha, "w-train-heal"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# train-heal\n",
+        false,
+        Outcome::Done {},
+    );
+
+    // Simulate a graft-train commit landed on the source and synced to mirror, while
+    // `refs.journal` is 1 seq ahead of PG `spawn_ref_log` when the integrator next opens
+    // the workspace store during `import_d6` / `finish_landing`.
+    let cas = spawn_host::CasMerkleStore::open(h.root.join(".d6/cas")).expect("open cas");
+    let pg_seq_before = h.store.latest_ref_log_seq().expect("pg seq before");
+    let cand_oid = spawn_cas::GitOid::parse_hex(task.candidate.as_deref().unwrap()).unwrap();
+    let ws = crate::sources::open_workspace_store_readonly(&h.mirror, &h.root, &h.store)
+        .expect("workspace");
+    let d6 = ws.d6_workspace();
+    let cand_snap =
+        super::ensure_landed_snapshot(d6, &h.mirror, &cand_oid, "train", "train").unwrap();
+    let wip_seq = pg_seq_before + 1;
+    cas.cas()
+        .append_ref_journal(&spawn_cas::JournalEntry {
+            seq: wip_seq,
+            project: d6.project_name().to_string(),
+            name: "wip/train-heal".to_string(),
+            kind: "wip".to_string(),
+            old_snapshot: None,
+            new_snapshot: cand_snap.id.clone(),
+            git_oid: cand_oid,
+            at_ms: 1,
+        })
+        .expect("append ahead journal entry");
+
+    // Re-opening workspace store + finish_landing must reconcile PG ref log and land the task
+    // without `GC fence check failed` or leaving the task `reported`.
+    let ws_reopened = crate::sources::open_workspace_store_readonly(&h.mirror, &h.root, &h.store)
+        .expect("reopen workspace store must reconcile journal-ahead-of-PG");
+    let _ = ws_reopened;
+    let landed = super::finish_landing(
+        &h.store,
+        &h.root,
+        &h.mirror,
+        &h.source,
+        &task,
+        (&h.base_sha, task.candidate.as_deref().unwrap()),
+        (true, true),
+    )
+    .expect("finish_landing must succeed");
+    assert_eq!(landed, super::Landing::Landed);
+    assert!(
+        h.store.latest_ref_log_seq().unwrap() >= cas.cas().latest_seq().unwrap(),
+        "PG ref log must be >= refs.journal after landing"
+    );
+    let missions =
+        super::super::parse_gated_missions(h.store.gated_missions().unwrap()).expect("missions");
+    let m = missions.iter().find(|m| m.id == h.mission).unwrap();
+    assert_eq!(m.baseline.as_deref(), task.candidate.as_deref());
+    assert!(
+        m.tasks.iter().all(|t| t.id != task.id),
+        "landed non-ephemeral task should not remain in active gated_missions tasks"
+    );
+    let records = h.store.alert_control(0, 100).unwrap();
+    let has_task_landed = records["records"].as_array().is_some_and(|arr| {
+        arr.iter().any(|e| {
+            e["record"]["type"] == "task.landed" && e["record"]["id"].as_i64() == Some(task.id)
+        })
+    });
+    assert!(has_task_landed, "expected task.landed control record");
+    assert_eq!(h.store.source_owner_landed(&h.source).unwrap(), None);
+}
+
+#[test]
+fn self_landed_main_move_does_not_record_owner_source_moved_or_controller_wait() {
+    let h = ContractedHarness::new();
+    let (_, seed_task) = h.prepare_task(
+        (&h.base_sha, "w-seed-own"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# seed-own\n",
+        false,
+        Outcome::Done {},
+    );
+    assert_eq!(
+        h.land(&seed_task).expect("seed landing"),
+        super::Landing::Landed
+    );
+    let baseline = h.source_main();
+
+    // Stamp a scenarios/.controller pointing at `baseline`.
+    let scenarios = h.dir.0.join("scenarios");
+    std::fs::write(scenarios.join(".controller"), format!("{baseline}\n")).expect("controller");
+
+    // Prepare a second task and simulate its commit already pushed onto `source`'s main
+    // (with `Spawn-Task:` trailer and `record_own_landing`), while `task.landed` bookkeeping
+    // has not yet been recorded.
+    let (_, t2) = h.prepare_task(
+        (&baseline, "w-own-move"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# own-move\n",
+        false,
+        Outcome::Done {},
+    );
+    let cand2 = t2.candidate.as_deref().unwrap();
+    let mirror_s = h.mirror.to_string_lossy().to_string();
+    let msg = super::landing_message(&t2, cand2);
+    let tree = git(&[
+        "--git-dir",
+        &mirror_s,
+        "rev-parse",
+        &format!("{cand2}^{{tree}}"),
+    ])
+    .unwrap();
+    let own_sha = super::commit_landing(&mirror_s, &[&tree, "-p", &baseline, "-m", &msg]).unwrap();
+    git(&[
+        "--git-dir",
+        &mirror_s,
+        "push",
+        "-q",
+        &h.source,
+        &format!("{own_sha}:refs/heads/main"),
+    ])
+    .expect("push own commit to source");
+    super::record_own_landing(&h.source, &own_sha, t2.id);
+
+    // `read_main` must not record `source.moved` for the integrator's own landing, so
+    // `source_owner_landed` stays `None` and `controller_behind` does not park the mission.
+    let missions =
+        super::super::parse_gated_missions(h.store.gated_missions().unwrap()).expect("missions");
+    let mission = missions.iter().find(|m| m.id == h.mission).unwrap();
+    let pending = std::collections::HashMap::new();
+    let reading = super::read_main(&h.store, mission, &h.source, &h.mirror, &pending)
+        .expect("read_main on own landing");
+    assert!(matches!(reading, super::Reading::Nothing));
+    assert_eq!(h.store.source_owner_landed(&h.source).unwrap(), None);
+    let lag = super::super::controller_behind(&h.mirror, &scenarios, &baseline, |c| {
+        super::super::commit_now(&h.store, &h.mirror, c).map_err(|e| e.to_string())
+    })
+    .expect("controller_behind");
+    assert!(matches!(lag, super::super::ControllerLag::No));
+}
+
 fn write_test_trust_anchors(
     path: &std::path::Path,
     verifier: &str,
@@ -1599,9 +1745,10 @@ fn untrusted_verifier_digest_holds_task_in_landing_until_trust_anchors_updated()
         Outcome::Done {},
     );
 
-    let pk_b64u =
-        spawn_node_proto::PublicKey(crate::coord_cli::test_ed25519_public_key(&GATE_SEED))
-            .to_b64u();
+    let pk_b64u = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        crate::coord_cli::test_ed25519_public_key(&GATE_SEED),
+    );
     let expected_digest = Sha256::of(b"gate-script-v1").to_string();
     let stale_digest = Sha256::of(b"stale-gate-script-v0").to_string();
     let anchors_path = h.dir.0.join("trust-anchors.json");

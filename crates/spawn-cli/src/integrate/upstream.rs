@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 use super::landing::{
     LANDING_IDENTITY, Landing, TITLE_CHARS, commit_landing, commit_landing_with_identity, cut,
-    finish_landing, judged_again, landing_message, report_summary, short_commit,
-    strip_handoff_from_git_tree,
+    finish_landing, is_own_landing, judged_again, landing_message, own_landing_task,
+    record_own_landing, report_summary, short_commit, strip_handoff_from_git_tree,
 };
 use super::remote::{
     GRAFT_CONFIG_ENV, GraftRepoMode, graft_change_id, load_graft_config, loopback_get_json,
@@ -397,12 +397,18 @@ fn sync_one(
             main_reanchored.set(true);
         }
         import_d6(store, root, &mirror, "upstream sync")?;
-        let rec = json!({"type": "source.moved", "source": src, "from": from, "to": to, "by": "upstream"});
-        let ev = store.integrator_record(&rec).se()?;
         let (sf, st) = (short_commit(from), short_commit(to));
         let note = archived_diverged
             .as_deref()
             .map_or(String::new(), |r| format!(" (archived {r})"));
+        if is_own_landing(Some(store), src, &mirror, to) {
+            println!(
+                "integrate: upstream {src} {sf} -> {st}{note} (own landing; skipping source.moved)"
+            );
+            return Ok(());
+        }
+        let rec = json!({"type": "source.moved", "source": src, "from": from, "to": to, "by": "upstream"});
+        let ev = store.integrator_record(&rec).se()?;
         println!("integrate: upstream {src} {sf} -> {st}{note}");
         for line in crate::drift::main_moved(store, src, (from, to), ev, None) {
             println!("integrate: {line}");
@@ -871,12 +877,14 @@ pub(super) fn land_upstream(
         }
         Some(UpstreamPrStatus::Merged { sha, url }) => {
             set_pr_cache(key, None);
+            record_own_landing(source, &sha, task.id);
             if let UpstreamSyncOutcome::Failed(e) = sync_bare_repo(source, branch) {
                 return Err(format!("sync merged PR {url} into {source}: {e}"));
             }
             sources::refresh(mirror, source).se()?;
-            import_d6(store, root, mirror, "upstream pr merged")?;
             let (_, landed_tip) = source_head(source)?;
+            record_own_landing(source, &landed_tip, task.id);
+            import_d6(store, root, mirror, "upstream pr merged")?;
             let short = short_commit(&sha);
             println!("integrate: task {} PR {url} merged as {short}", task.id);
             let done = (true, true);
@@ -1653,6 +1661,29 @@ fn land_graft_primary(
     } else if super::train::trees_equal(mirror, &before, base) {
         before.as_str()
     } else {
+        let already_ours = own_landing_task(source, mirror, &before, task.id) || {
+            let _ = sources::refresh(mirror, source);
+            own_landing_task(source, mirror, &before, task.id)
+        };
+        if already_ours {
+            sources::refresh(mirror, source).se()?;
+            import_d6(store, root, mirror, "graft primary landed")?;
+            let short = short_commit(&before);
+            println!(
+                "integrate: task {} completing own graft landing {repo_slug}@{branch} as {short}",
+                task.id
+            );
+            return finish_landing(
+                store,
+                root,
+                mirror,
+                source,
+                task,
+                (base, &before),
+                (true, true),
+            )
+            .map_err(|error| error.to_string());
+        }
         let tid = task.id;
         println!("integrate: task {tid}: {src_br} moved to {before}; judging again");
         return judged_again(store, task, (base, cand), None);
@@ -1669,7 +1700,10 @@ fn land_graft_primary(
     );
     drop(hold);
     let sha = match landed {
-        Ok(oid) => oid,
+        Ok(oid) => {
+            record_own_landing(source, &oid, task.id);
+            oid
+        }
         Err(why) if why.contains("HTTP 409") || why.contains("HTTP 412") => {
             println!(
                 "integrate: task {}: graft base/policy moved ({why}); judging again",

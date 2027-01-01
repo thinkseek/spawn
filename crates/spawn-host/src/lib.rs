@@ -47,7 +47,7 @@ pub use cas_merkle::{
     CasMerkleStore, D6RefKind, D6StoreError, GcFenceStatus, InMemoryRefLedger, LedgerRef,
     LedgerSnapshot, PublishRequest, PublishedSnapshot, ReconcileReport, RefLedger, RefsJournalLock,
     SnapshotRecord, TrackedSetPolicy, VerifiedCasObjects, bind_store_gc_fence, check_gc_fence,
-    format_commit_body, reconcile_refs_journal, run_persistent_gc_for_ledger,
+    check_gc_fence_with, format_commit_body, reconcile_refs_journal, run_persistent_gc_for_ledger,
 };
 pub use checkpoint_policy::{
     CHECKPOINT_BUILD_CACHE_DIRS, CaptureCheckpointRequest, CapturedVerifiableCheckpoint,

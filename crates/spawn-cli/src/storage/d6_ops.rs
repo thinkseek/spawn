@@ -12,11 +12,11 @@ use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
-use spawn_cas::{CAS_MARKER, DEFAULT_PERSISTENT_GC_GRACE, GcFenceBinding};
+use spawn_cas::{CAS_MARKER, CasError, DEFAULT_PERSISTENT_GC_GRACE, GcFenceBinding};
 use spawn_host::{
-    CasMerkleStore, D6RefKind, GcFenceStatus, GitBorderAdapter, LocalOnlyLargeFile, RefLedger,
-    bind_store_gc_fence, check_gc_fence, reconcile_refs_journal, run_persistent_gc_for_ledger,
-    verify_bundle_snapshot_roundtrip,
+    CasMerkleStore, D6RefKind, D6StoreError, GcFenceStatus, GitBorderAdapter, LocalOnlyLargeFile,
+    RefLedger, bind_store_gc_fence, check_gc_fence_with, reconcile_refs_journal,
+    run_persistent_gc_for_ledger, verify_bundle_snapshot_roundtrip,
 };
 use spawn_postgres::PostgresStore;
 
@@ -81,9 +81,28 @@ pub(crate) fn ensure_store_gc_fence_bound(
     store: &CasMerkleStore,
     pg: &PostgresStore,
 ) -> Result<GcFenceStatus, String> {
-    let (live_binding, pg_seq) = live_gc_binding(pg)?;
+    let live_binding = live_gc_identity(pg)?;
     bind_store_gc_fence(store, &live_binding).map_err(|e| format!("bind .gc-fence: {e}"))?;
-    check_gc_fence(store, &live_binding, pg_seq).map_err(|e| format!("GC fence check failed: {e}"))
+    match check_gc_fence_with(store, &live_binding, || pg.latest_ref_log_seq()) {
+        Ok(status) => Ok(status),
+        Err(D6StoreError::Cas(CasError::GcFenceBehindJournal {
+            pg_latest_ref_seq,
+            journal_latest_seq,
+        })) => {
+            let ledger = crate::sources::BorrowedPgRefLedger::new(pg);
+            reconcile_refs_journal(store, &ledger, pg_latest_ref_seq, "auto:reconcile").map_err(
+                |e| {
+                    format!(
+                        "GC fence check failed (PG ref log {pg_latest_ref_seq} trails \
+                         refs.journal {journal_latest_seq}) and auto-reconcile failed: {e}"
+                    )
+                },
+            )?;
+            check_gc_fence_with(store, &live_binding, || pg.latest_ref_log_seq())
+                .map_err(|e| format!("GC fence check failed: {e}"))
+        }
+        Err(e) => Err(format!("GC fence check failed: {e}")),
+    }
 }
 
 fn parse_allowed_flags(args: &[String], allowed: &[&str]) -> Result<Flags, String> {
@@ -447,21 +466,23 @@ fn cas_is_initialized(cas_dir: &Path) -> Result<bool, String> {
     }
 }
 
-fn live_gc_binding(pg: &PostgresStore) -> Result<(GcFenceBinding, u64), String> {
+fn live_gc_identity(pg: &PostgresStore) -> Result<GcFenceBinding, String> {
     let id = pg
         .database_identity()
         .map_err(|e| format!("query PostgreSQL database identity: {e}"))?;
+    Ok(GcFenceBinding {
+        db_system_id: id.db_system_id,
+        db_oid: id.db_oid,
+        schema_name: id.schema_name,
+    })
+}
+
+fn live_gc_binding(pg: &PostgresStore) -> Result<(GcFenceBinding, u64), String> {
+    let binding = live_gc_identity(pg)?;
     let seq = pg
         .latest_ref_log_seq()
         .map_err(|e| format!("query latest spawn_ref_log seq: {e}"))?;
-    Ok((
-        GcFenceBinding {
-            db_system_id: id.db_system_id,
-            db_oid: id.db_oid,
-            schema_name: id.schema_name,
-        },
-        seq,
-    ))
+    Ok((binding, seq))
 }
 
 fn open_bound_cas(
@@ -476,7 +497,7 @@ fn open_bound_cas(
             cas_dir.display()
         ));
     }
-    let (live, pg_seq) = live_gc_binding(pg)?;
+    let live = live_gc_identity(pg)?;
     let store = CasMerkleStore::open(cas_dir)
         .map_err(|e| format!("open CAS store {}: {e}", cas_dir.display()))?;
     let Some(bound) = store
@@ -500,10 +521,14 @@ fn open_bound_cas(
             live.schema_name
         ));
     }
-    if check_seq {
-        check_gc_fence(&store, &live, pg_seq)
-            .map_err(|e| format!("GC fence check failed before {action}: {e}"))?;
-    }
+    let pg_seq = if check_seq {
+        check_gc_fence_with(&store, &live, || pg.latest_ref_log_seq())
+            .map_err(|e| format!("GC fence check failed before {action}: {e}"))?
+            .pg_latest_ref_seq
+    } else {
+        pg.latest_ref_log_seq()
+            .map_err(|e| format!("query latest spawn_ref_log seq: {e}"))?
+    };
     Ok((store, live, pg_seq))
 }
 
@@ -902,6 +927,63 @@ mod tests {
             err.contains("GC fence") || err.contains("mismatch"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn ensure_store_gc_fence_bound_reconciles_journal_ahead_of_pg_and_preserves_fail_closed_gc() {
+        let dir = temp_dir("fence-reconcile");
+        let cas = CasMerkleStore::open(dir.0.join("cas")).unwrap();
+        let schema = spawn_postgres::testing::TestSchema::new("d6_ops_fence_reconcile");
+        let pg = schema.store();
+        ensure_store_gc_fence_bound(&cas, &pg).unwrap();
+
+        // Publish one commit into CAS + an in-memory ledger so `refs.journal` advances to
+        // seq=1 while `pg` is still at seq=0.
+        let (blob, size) = cas.put_bytes_blob(b"hello\n").unwrap();
+        let tree_obj = spawn_cas::Tree {
+            entries: vec![spawn_cas::TreeEntry {
+                name: b"hello.txt".to_vec(),
+                kind: spawn_cas::TreeEntryKind::File,
+                id: blob.as_bytes(),
+                size,
+            }],
+        };
+        let tree = cas.put_tree_cached(&tree_obj).unwrap();
+        let commit_body = spawn_host::format_commit_body(
+            "test <test@example.com> 1 +0000",
+            "test <test@example.com> 1 +0000",
+            "init\n",
+        );
+        cas.publish_snapshot(
+            &spawn_host::InMemoryRefLedger::default(),
+            &spawn_host::PublishRequest {
+                project: "proj",
+                ref_name: "main",
+                kind: D6RefKind::Main,
+                expected_ref: None,
+                tree: &tree,
+                parents: &[],
+                created_at_ms: 1,
+                commit_body: &commit_body,
+                reason: "test",
+                landing_task_id: None,
+            },
+        )
+        .unwrap();
+
+        // Strict GC check must still fail closed before reconciliation.
+        let Err(err) = open_bound_cas(&dir.0.join("cas"), &pg, "gc", true) else {
+            panic!("expected strict GC fence check to fail closed");
+        };
+        assert!(err.contains("trails refs.journal"), "{err}");
+
+        // Workspace open (`ensure_store_gc_fence_bound`) catches up PG ref log first and succeeds.
+        let status = ensure_store_gc_fence_bound(&cas, &pg).unwrap();
+        assert!(status.pg_latest_ref_seq >= 1);
+        assert_eq!(status.journal_latest_seq, 1);
+
+        // Now strict GC check passes as well because PG caught up.
+        assert!(open_bound_cas(&dir.0.join("cas"), &pg, "gc", true).is_ok());
     }
 
     #[cfg(unix)]

@@ -1,9 +1,10 @@
 //! Landing candidate creation, D6 main advancement, hold handling, and handoff stripping.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 use spawn_postgres::PostgresStore;
@@ -15,6 +16,82 @@ use super::{
 use crate::sources::{self, StrErr as _};
 
 pub(super) const SUMMARY_CHARS: usize = 3000;
+
+fn own_landings() -> &'static Mutex<HashMap<(String, String), i64>> {
+    static OWN: OnceLock<Mutex<HashMap<(String, String), i64>>> = OnceLock::new();
+    OWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(super) fn record_own_landing(source: &str, commit: &str, task_id: i64) {
+    let mut guard = own_landings()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= 1024 {
+        guard.clear();
+    }
+    guard.insert((source.to_string(), commit.to_ascii_lowercase()), task_id);
+}
+
+pub(super) fn clear_own_landing(source: &str, commit: &str) {
+    let mut guard = own_landings()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(&(source.to_string(), commit.to_ascii_lowercase()));
+}
+
+fn commit_spawn_task(repo_or_mirror: &Path, commit: &str) -> Option<i64> {
+    let msg = git_in(
+        &repo_or_mirror.to_string_lossy(),
+        &["log", "-1", "--format=%B", commit],
+    )
+    .ok()?;
+    crate::provenance::index::trailers(&msg).task
+}
+
+pub(super) fn own_landing_task(
+    source: &str,
+    repo_or_mirror: &Path,
+    commit: &str,
+    task_id: i64,
+) -> bool {
+    let recorded = own_landings()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(source.to_string(), commit.to_ascii_lowercase()))
+        .copied();
+    recorded == Some(task_id) || commit_spawn_task(repo_or_mirror, commit) == Some(task_id)
+}
+
+pub(super) fn is_own_landing(
+    store: Option<&PostgresStore>,
+    source: &str,
+    repo_or_mirror: &Path,
+    commit: &str,
+) -> bool {
+    if own_landings()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&(source.to_string(), commit.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    let Some(tid) = commit_spawn_task(repo_or_mirror, commit) else {
+        return false;
+    };
+    let Some(pg) = store else {
+        return false;
+    };
+    let Ok(missions) = pg
+        .gated_missions()
+        .se()
+        .and_then(super::parse_gated_missions)
+    else {
+        return false;
+    };
+    missions
+        .iter()
+        .any(|m| m.source.as_deref() == Some(source) && m.tasks.iter().any(|t| t.id == tid))
+}
 pub(super) const TITLE_CHARS: usize = 100;
 pub(super) const LANDING_IDENTITY: (&str, &str) = ("spawn-integrate", "integrate@localhost");
 pub(super) const UNBOUND_ACCEPTANCE: &str = "the accepted verdict is not bound to this mission's \
@@ -852,6 +929,7 @@ pub(super) fn finish_landing(
     if record_provenance {
         crate::provenance::record_land_logged(store, mirror, source, task.id, candidate);
     }
+    clear_own_landing(source, candidate);
     Ok(Landing::Landed)
 }
 
@@ -921,6 +999,9 @@ pub(super) fn land(
         verify_contracted_landing(store, root, mirror, task.id, candidate)?;
         let _hold = sources::hold_safe_mirror(mirror).se()?;
         let ok = push_lease(&mirror_path, source, &branch, base, candidate).is_ok();
+        if ok {
+            record_own_landing(source, candidate, task.id);
+        }
         (ok, true)
     } else {
         (false, false)
@@ -1086,6 +1167,15 @@ pub(super) fn read_main(
     }
     let mirror_str = mirror.to_string_lossy();
     if git_is_ancestor(&mirror_str, baseline, &main) {
+        if is_own_landing(Some(store), source, mirror, &main) {
+            println!(
+                "integrate: mission {}: source main {} is an own landing awaiting task.landed; \
+                 skipping source.moved",
+                mission.id,
+                short_commit(&main)
+            );
+            return Ok(Reading::Nothing);
+        }
         let ev = record_id(
             store,
             &json!({

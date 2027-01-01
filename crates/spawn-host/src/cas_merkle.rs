@@ -2945,7 +2945,25 @@ pub fn check_gc_fence(
     live_binding: &GcFenceBinding,
     pg_latest_ref_seq: u64,
 ) -> Result<GcFenceStatus, D6StoreError> {
+    check_gc_fence_with(store, live_binding, || {
+        Ok::<u64, std::convert::Infallible>(pg_latest_ref_seq)
+    })
+}
+
+/// Verify `<cas_root>/.gc-fence` against `live_binding` while holding `refs.journal.lock`,
+/// querying `pg_latest_ref_seq` after acquiring the lock so concurrent writers cannot
+/// advance `refs.journal` between the PostgreSQL query and the journal read.
+pub fn check_gc_fence_with<F, E>(
+    store: &CasMerkleStore,
+    live_binding: &GcFenceBinding,
+    fetch_pg_seq: F,
+) -> Result<GcFenceStatus, D6StoreError>
+where
+    F: FnOnce() -> Result<u64, E>,
+    E: std::fmt::Display,
+{
     let _journal_lock = store.lock_refs_journal()?;
+    let pg_latest_ref_seq = fetch_pg_seq().map_err(|e| D6StoreError::Ledger(e.to_string()))?;
     let journal_latest_seq = store.cas().latest_seq()?;
     store
         .cas()
