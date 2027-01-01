@@ -138,12 +138,11 @@ export function HardwareTopologyMap(p: {
             const titleText = hub.profiles.length === 1 ? hub.profiles[0]!.node.name : hub.city;
             return (
               <g
-                key={hub.id} role="button" tabIndex={0} aria-label={`${titleText} (${hubMetricText(hub, locale)})`}
+                key={hub.id} aria-hidden="true"
                 onClick={() => pickHub(hub)}
-                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pickHub(hub); } }}
                 onMouseEnter={() => { setHoveredHub(hub.id); if (hub.profiles.length === 1) onWarm(hub.profiles[0]!.node.name); }}
                 onMouseLeave={() => setHoveredHub(null)}
-                className="cursor-pointer outline-none"
+                className="cursor-pointer"
               >
                 {(hub.kind === "cluster" || selected || hovered) && (
                   <circle cx={hub.x} cy={hub.y} r={r + 5.5} fill="none" stroke={selected ? "var(--accent)" : fill} strokeWidth={selected ? 1.6 : 1} opacity={selected ? 0.9 : 0.35} />
