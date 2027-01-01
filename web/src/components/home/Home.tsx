@@ -1,14 +1,11 @@
 import { memo, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity,
-  Archive,
   ArrowRight,
   Bot,
   CheckCircle2,
   CircleAlert,
   Crown,
-  Database,
-  Folders,
   HardDrive,
   MessageSquarePlus,
   MessageSquareText,
@@ -35,9 +32,12 @@ import {
   diagnosticHref,
   doingText,
   gib,
+  groupOpsAlerts,
   homeAgentName,
+  isOpsReason,
   nodeAvailability,
   opsHandlerLabel,
+  opsPreviewText,
   reasonTone,
   reasonWords,
   subjectWords,
@@ -354,15 +354,12 @@ export function SystemStatusHero(p: {
   const linkHealth = useLinkHealth();
   const linkTone = deriveLinkTone(linkHealth);
   const opsHandling = status.ops_handling ?? [];
-  const expandedReasons = useMemo(
+  const opsGroups = useMemo(() => groupOpsAlerts(status.reasons), [status.reasons]);
+  const otherReasons = useMemo(
     () =>
-      status.reasons
-        .filter((reason) => !(bannerShown && reason.kind === "human_action_needed"))
-        .flatMap((reason) =>
-          reason.kind === "ops_alert" || reason.kind === "outage_alert"
-            ? reason.alerts.map((alert) => ({ ...reason, alerts: [alert] }))
-            : [reason],
-        ),
+      status.reasons.filter(
+        (reason) => !isOpsReason(reason) && !(bannerShown && reason.kind === "human_action_needed"),
+      ),
     [status.reasons, bannerShown],
   );
   const toneMeta = SYSTEM_TONE_META[status.tone] ?? SYSTEM_TONE_META.healthy;
@@ -404,6 +401,7 @@ export function SystemStatusHero(p: {
     return (
       <section
         aria-label={t("系统状态总览", "System status overview")}
+        data-testid="home-system-hero"
         className="rounded-card border border-surface-border bg-surface px-3 py-2 shadow-card sm:px-3.5"
       >
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
@@ -455,13 +453,14 @@ export function SystemStatusHero(p: {
   return (
     <section
       aria-label={t("系统状态总览", "System status overview")}
+      data-testid="home-system-hero"
       className="rounded-card border border-surface-border bg-surface p-3.5 shadow-card sm:p-4"
     >
       <div className="flex flex-wrap items-center gap-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <Activity size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           <h2 className="text-title font-semibold tracking-tight text-foreground">{t("系统状态", "System Status")}</h2>
-          {!(bannerShown && status.tone === "attention" && expandedReasons.length === 0) && (
+          {!(bannerShown && status.tone === "attention" && otherReasons.length === 0 && opsGroups.length === 0) && (
             <span
               data-testid="system-tone"
               className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
@@ -485,9 +484,9 @@ export function SystemStatusHero(p: {
         </div>
       </div>
 
-      {expandedReasons.length > 0 && (
+      {otherReasons.length > 0 && (
         <ul aria-label={t("原因", "Reasons")} data-testid="system-reasons" className="mt-2.5 flex flex-wrap gap-1.5">
-          {expandedReasons.map((reason, index) => {
+          {otherReasons.map((reason, index) => {
             const words = reasonWords(reason, locale);
             const pill = cx(
               PILL,
@@ -515,14 +514,42 @@ export function SystemStatusHero(p: {
         </ul>
       )}
 
-      {opsHandling.length > 0 && (
-        <div className="mt-2">
-          {opsToggle(
-            expandedReasons.length > 0
-              ? t(`另有 ${opsHandling.length} 项运维自愈中`, `${opsHandling.length} more auto-handling`)
-              : t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`),
-          )}
-          {opsOpen && <OpsHandlingPanel items={opsHandling} />}
+      {(opsGroups.length > 0 || opsHandling.length > 0) && (
+        <div className="mt-2.5" data-testid="system-ops-alerts">
+          <div
+            className={cx(
+              "flex flex-col gap-2 rounded-control border px-3 py-2 sm:flex-row sm:items-center sm:gap-3",
+              opsGroups.length > 0 ? "border-warning/25 bg-wait-tint/40" : "border-surface-border bg-inset/50",
+            )}
+          >
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1.5 text-caption">
+              {opsGroups.length > 0 && (
+                <>
+                  <span className={cx(PILL, TONE_CHIP.warn, "shrink-0")}>
+                    {t(`${opsGroups.length} 类运维告警`, `${opsGroups.length} ops alert${opsGroups.length === 1 ? "" : "s"}`)}
+                  </span>
+                  <span className="min-w-0 truncate font-medium text-foreground" title={opsPreviewText(opsGroups, locale)}>
+                    {opsPreviewText(opsGroups, locale)}
+                  </span>
+                </>
+              )}
+              {opsHandling.length > 0 &&
+                opsToggle(
+                  opsGroups.length > 0
+                    ? t(`另有 ${opsHandling.length} 项运维自愈中`, `${opsHandling.length} more auto-handling`)
+                    : t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`),
+                )}
+            </div>
+            <a
+              href="#/inbox"
+              data-testid="home-ops-inbox-link"
+              className={cx(BTN_PRIMARY, "h-8 justify-center gap-1 self-start sm:self-auto pointer-coarse:h-11", FOCUS_RING)}
+            >
+              <span>{t("统一查看与处置", "View & handle in Inbox")}</span>
+              <ArrowRight size={12} aria-hidden="true" />
+            </a>
+          </div>
+          {opsOpen && opsHandling.length > 0 && <OpsHandlingPanel items={opsHandling} />}
         </div>
       )}
 
@@ -842,28 +869,80 @@ export function QuickRequestBar(p: {
 export const StoragePulseStrip = memo(function StoragePulseStrip(p: { storage: StorageHealth | null | undefined; backups?: BackupsHealth | null }) {
   const { locale, t } = useLocale();
   const now = useNow(60_000);
-  if (!p.storage) return null;
-  const s = storageBreakdown(p.storage, p.backups);
-  const topTable = s.topTables[0]?.name;
-  const age = (ms: number | null) => (ms !== null ? relativeTime(ms, locale, now) : "—");
-  const fig = (text: string, warn = false) => (
-    <p className={cx("tnum mt-1 text-title-lg font-semibold", warn ? "text-warning" : "text-foreground")}>{text}</p>
-  );
+  const items: Array<{ id: string; label: string; value: string; detail?: string; warn?: boolean }> = [];
+  if (p.storage) {
+    const s = storageBreakdown(p.storage, p.backups);
+    if (s.daysLeft !== null || s.freeBytes !== null) {
+      items.push({
+        id: "runway",
+        label: s.daysLeft !== null ? t("磁盘可用", "Disk runway") : t("磁盘剩余", "Disk free"),
+        value: s.daysLeft !== null ? t(`约 ${Math.round(s.daysLeft)} 天`, `~${Math.round(s.daysLeft)}d`) : formatMemBytes(s.freeBytes),
+        detail: s.daysLeft !== null && s.freeBytes !== null ? t(`剩余 ${formatMemBytes(s.freeBytes)}`, `${formatMemBytes(s.freeBytes)} free`) : undefined,
+        warn: s.daysLeft !== null && s.daysLeft < 14,
+      });
+    }
+    if (s.pgBytes !== null) {
+      const topTable = s.topTables[0]?.name;
+      items.push({
+        id: "pg",
+        label: "PostgreSQL",
+        value: formatMemBytes(s.pgBytes),
+        detail: topTable ? t(`最大表 ${topTable}`, `Top: ${topTable}`) : undefined,
+      });
+    }
+    if (s.workspaces?.totalBytes != null) {
+      items.push({
+        id: "workspaces",
+        label: t("工作区占用", "Workspaces"),
+        value: formatMemBytes(s.workspaces.totalBytes),
+        detail: s.workspaces.count != null ? t(`${s.workspaces.count} 个工作区`, `${s.workspaces.count} workspaces`) : undefined,
+      });
+    }
+    if (s.lastBackupAtMs !== null) {
+      const parts = [
+        s.dumpAtMs !== null ? `Dump ${relativeTime(s.dumpAtMs, locale, now)}` : null,
+        s.bundleAtMs !== null ? `Bundle ${relativeTime(s.bundleAtMs, locale, now)}` : null,
+      ].filter(Boolean).join(" · ");
+      items.push({
+        id: "backups",
+        label: t("最近备份", "Latest backup"),
+        value: relativeTime(s.lastBackupAtMs, locale, now),
+        detail: parts || undefined,
+      });
+    }
+  }
+  if (items.length === 0) return null;
   return (
-    <section aria-label={t("存储概览", "Storage overview")} data-testid="home-storage-pulse" className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-      <StatusTile href="#/hardware" testId="pulse-storage-runway" icon={<HardDrive size={12} aria-hidden="true" />}
-        label={t("磁盘可用天数", "Disk runway")}
-        figure={fig(s.daysLeft !== null ? t(`约 ${Math.round(s.daysLeft)} 天`, `~${Math.round(s.daysLeft)}d`) : "—", s.daysLeft !== null && s.daysLeft < 14)}
-        sub={s.freeBytes !== null ? t(`剩余 ${formatMemBytes(s.freeBytes)}`, `${formatMemBytes(s.freeBytes)} free`) : t("剩余空间未上报", "free space unreported")} />
-      <StatusTile href="#/hardware" testId="pulse-storage-pg" icon={<Database size={12} aria-hidden="true" />}
-        label="PostgreSQL" figure={fig(formatMemBytes(s.pgBytes))} subTitle={topTable}
-        sub={topTable ? t(`最大表 ${topTable}`, `Top: ${topTable}`) : t("暂无表统计", "No table stats")} />
-      <StatusTile href="#/hardware" testId="pulse-storage-workspaces" icon={<Folders size={12} aria-hidden="true" />}
-        label={t("工作区占用", "Workspaces")} figure={fig(formatMemBytes(s.workspaces?.totalBytes))}
-        sub={s.workspaces?.count != null ? t(`${s.workspaces.count} 个工作区`, `${s.workspaces.count} workspaces`) : t("工作区目录总量", "Workspace directory total")} />
-      <StatusTile href="#/hardware" testId="pulse-storage-backups" icon={<Archive size={12} aria-hidden="true" />}
-        label={t("最近备份", "Latest backup")} figure={fig(s.lastBackupAtMs !== null ? age(s.lastBackupAtMs) : t("无记录", "never"), s.lastBackupAtMs === null)}
-        sub={`Dump ${age(s.dumpAtMs)} · Bundle ${age(s.bundleAtMs)}`} />
+    <section
+      aria-label={t("存储与备份", "Storage & backups")}
+      data-testid="home-storage-pulse"
+      className="rounded-card border border-surface-border bg-surface px-3.5 py-2.5 shadow-card"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 text-caption font-semibold text-foreground">
+          <HardDrive size={13} className="text-muted-foreground" aria-hidden="true" />
+          {t("存储与备份", "Storage & backups")}
+        </span>
+        <a href="#/hardware" className={cx("inline-flex items-center gap-1 text-caption font-medium text-muted-foreground hover:text-foreground", FOCUS_RING)}>
+          {t("硬件与存储", "Hardware & storage")}
+          <ArrowRight size={12} aria-hidden="true" />
+        </a>
+      </div>
+      <ul className="mt-2 grid grid-cols-2 gap-1.5 sm:flex sm:flex-wrap sm:items-center sm:gap-x-2.5 sm:gap-y-1.5">
+        {items.map((item) => (
+          <li key={item.id} data-testid={`pulse-storage-${item.id}`} className="min-w-0">
+            <a
+              href="#/hardware"
+              title={item.detail ? `${item.label} · ${item.value} · ${item.detail}` : `${item.label} · ${item.value}`}
+              className={cx("flex flex-wrap items-baseline gap-x-1.5 rounded-control bg-inset px-2.5 py-1.5 text-caption hover:bg-surface-hover sm:py-1", FOCUS_RING)}
+            >
+              <span className="text-muted-foreground">{item.label}</span>
+              <span className={cx("tnum font-semibold", item.warn ? "text-warning" : "text-foreground")}>{item.value}</span>
+              {item.detail && <span className="tnum hidden text-micro text-muted-foreground lg:inline">{item.detail}</span>}
+            </a>
+          </li>
+        ))}
+      </ul>
     </section>
   );
 });
