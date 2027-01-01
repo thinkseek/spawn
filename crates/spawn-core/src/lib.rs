@@ -126,6 +126,7 @@ pub mod driver;
 pub mod driver_codex;
 pub mod driver_gemini;
 pub mod event;
+pub mod evolve;
 pub mod feature_coverage;
 pub mod feature_deps;
 pub mod feature_priority;
