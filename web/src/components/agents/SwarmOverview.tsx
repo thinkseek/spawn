@@ -1,9 +1,11 @@
 import {
   Activity,
   ChevronDown,
+  ChevronRight,
   Cpu,
   DoorOpen,
   History,
+  Layers,
   LayoutGrid,
   Loader2,
   MessageSquare,
@@ -58,6 +60,11 @@ import {
 } from "./agentPresence.ts";
 import { AgentPresenceScene, PRESENCE_ACTIVE_KINDS } from "./AgentPresenceScene";
 import { deriveSwarmLoadSummary, formatRssKib } from "./swarmLoad.ts";
+import {
+  SWARM_COMPACT_ANIMATED_PULSE_CAP, SWARM_GUARDIAN_COMPACT_THRESHOLD, SWARM_NODE_SELECT_THRESHOLD,
+  SWARM_PAGE_SIZE, bucketPulseTone, buildSwarmGroups, deriveDistributionSegments, effectiveSwarmGroupMode,
+  paginateWindow, type SwarmGroup, type SwarmGroupMode, type SwarmRoleFilter,
+} from "./swarmScale.ts";
 
 export type SwarmStatusFilter = "all" | SwarmPulseBucket;
 export type SwarmDensityMode = "auto" | "cards" | "compact";
@@ -969,10 +976,25 @@ export function SwarmOverview(p: SwarmOverviewProps) {
     });
   }, [guardians, p.statusFilter, activeNodeFilter, p.query]);
 
-  const filteredSwarm = useMemo(
-    () => filterSwarmItems(activeSwarm, p.statusFilter, activeNodeFilter, p.query),
-    [activeSwarm, p.statusFilter, activeNodeFilter, p.query],
-  );
+  const [groupMode, setGroupMode] = useState<SwarmGroupMode>("auto");
+  const [roleFilter, setRoleFilter] = useState<SwarmRoleFilter>("all");
+  const [collapsedOverrides, setCollapsedOverrides] = useState<Record<string, boolean>>({});
+  const [windowLimits, setWindowLimits] = useState<Record<string, number>>({});
+  const [guardiansExpanded, setGuardiansExpanded] = useState(false);
+
+  const roleOptions = useMemo(() => {
+    const counts = new Map<SwarmRoleKind, number>();
+    for (const it of activeSwarm) counts.set(it.role, (counts.get(it.role) ?? 0) + 1);
+    return (["supervisor", "resident", "worker"] as const).filter((r) => (counts.get(r) ?? 0) > 0).map((r) => ({
+      role: r, count: counts.get(r) ?? 0,
+      label: r === "supervisor" ? t("调度", "Lead") : r === "resident" ? t("常驻", "Resident") : t("代理", "Worker"),
+    }));
+  }, [activeSwarm, locale]);
+  const activeRoleFilter: SwarmRoleFilter = roleFilter === "all" || roleOptions.some((o) => o.role === roleFilter) ? roleFilter : "all";
+  const filteredSwarm = useMemo(() => {
+    const base = filterSwarmItems(activeSwarm, p.statusFilter, activeNodeFilter, p.query);
+    return activeRoleFilter === "all" ? base : base.filter((it) => it.role === activeRoleFilter);
+  }, [activeSwarm, p.statusFilter, activeNodeFilter, p.query, activeRoleFilter]);
 
   const displayGuardians = useMemo(() => {
     const rank = (card: NodeGuardianCardModel) =>
@@ -1070,9 +1092,16 @@ export function SwarmOverview(p: SwarmOverviewProps) {
     : roster.exitedHidden + exitedTerminals.length;
 
   const density = effectiveSwarmDensity(p.densityMode, filteredSwarm.length);
+  const effectiveGroup = effectiveSwarmGroupMode(groupMode, filteredSwarm.length, p.statusFilter, activeNodeFilter);
+  const swarmGroups = useMemo(() => (effectiveGroup === "flat" ? [] : buildSwarmGroups(filteredSwarm, effectiveGroup, locale)), [filteredSwarm, effectiveGroup, locale]);
+  const distSegments = useMemo(() => deriveDistributionSegments(bucketCounts), [bucketCounts]);
+  const compactGuardians = displayGuardians.length > SWARM_GUARDIAN_COMPACT_THRESHOLD;
   const agentsFailure = roster.agentsRead.kind === "failed" ? roster.agentsRead : null;
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
-  const hasSecondaryActive = activeNodeFilter !== "all" || p.showExternal || p.showExited;
+  const hasSecondaryActive = activeNodeFilter !== "all" || activeRoleFilter !== "all" || groupMode !== "auto" || p.showExternal || p.showExited;
+  const isCollapsed = (g: SwarmGroup) => (Object.hasOwn(collapsedOverrides, g.id) ? collapsedOverrides[g.id] : g.defaultCollapsed);
+  const limitFor = (k: string) => windowLimits[k] ?? SWARM_PAGE_SIZE;
+  const bumpLimit = (k: string, next: number) => setWindowLimits((prev) => ({ ...prev, [k]: next }));
 
   const statusChips: Array<{
     id: SwarmStatusFilter;
@@ -1176,32 +1205,40 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             moreFiltersOpen || hasSecondaryActive ? "flex" : "hidden md:flex",
           )}
         >
-          <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("节点筛选", "Node filter")}>
-            <button
-              type="button"
-              data-node-filter="all"
-              aria-pressed={activeNodeFilter === "all"}
-              onClick={() => p.onNodeFilterChange("all")}
-              className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
-            >
-              {t("全部节点", "All nodes")} ({nodeOptions.length})
-            </button>
-            {nodeOptions.map((n) => (
-              <button
-                key={n.name}
-                type="button"
-                data-node-filter={n.name}
-                aria-pressed={activeNodeFilter === n.name}
-                onClick={() => p.onNodeFilterChange(n.name)}
-                className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
-              >
-                {n.name}
-                {n.count > 0 ? ` (${n.count})` : ""}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("节点筛选", "Node filter")}>
+            {nodeOptions.length > SWARM_NODE_SELECT_THRESHOLD ? (
+              <select data-testid="swarm-node-select" aria-label={t("节点筛选", "Node filter")} value={activeNodeFilter} onChange={(e) => p.onNodeFilterChange(e.target.value)} className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-11", FOCUS_RING_INSET)}>
+                <option value="all">{t(`全部节点 (${nodeOptions.length})`, `All nodes (${nodeOptions.length})`)}</option>
+                {nodeOptions.map((n) => <option key={n.name} value={n.name}>{n.name} ({n.count})</option>)}
+              </select>
+            ) : (
+              <>
+                <button type="button" data-node-filter="all" aria-pressed={activeNodeFilter === "all"} onClick={() => p.onNodeFilterChange("all")} className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}>
+                  {t("全部节点", "All nodes")} ({nodeOptions.length})
+                </button>
+                {nodeOptions.map((n) => (
+                  <button key={n.name} type="button" data-node-filter={n.name} aria-pressed={activeNodeFilter === n.name} onClick={() => p.onNodeFilterChange(n.name)} className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}>
+                    {n.name}{n.count > 0 ? ` (${n.count})` : ""}
+                  </button>
+                ))}
+              </>
+            )}
+            {roleOptions.length > 1 && (
+              <select data-testid="swarm-role-select" aria-label={t("角色筛选", "Role filter")} value={activeRoleFilter} onChange={(e) => setRoleFilter(e.target.value as SwarmRoleFilter)} className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-11", FOCUS_RING_INSET)}>
+                <option value="all">{t("全部角色", "All roles")}</option>
+                {roleOptions.map((r) => <option key={r.role} value={r.role}>{r.label} ({r.count})</option>)}
+              </select>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <div data-testid="swarm-group-switch" data-effective-group={effectiveGroup} role="group" aria-label={t("分组视图", "Group by")} className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-11 max-sm:min-h-11">
+              {([["auto", t("自动分组", "Auto")], ["status", t("按状态", "Status")], ["node", t("按节点", "Node")], ["flat", t("平铺", "Flat")]] as const).map(([mode, label]) => (
+                <button key={mode} type="button" data-group-option={mode} aria-pressed={groupMode === mode} onClick={() => setGroupMode(mode)} className={cx("inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-11 max-sm:min-h-11", groupMode === mode ? "bg-surface-selected text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground", FOCUS_RING_INSET)}>
+                  {mode === "auto" && <Layers size={11} aria-hidden="true" />}<span>{label}</span>
+                </button>
+              ))}
+            </div>
             {/* Adaptive Density Switch */}
             <div
               data-testid="swarm-density-switch"
@@ -1251,18 +1288,19 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 <span>{t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`)}</span>
               </button>
             )}
-            <button
-              type="button"
-              data-toggle-exited=""
-              aria-pressed={p.showExited}
-              onClick={() => p.onShowExitedChange(!p.showExited)}
-              className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
-            >
+            <button type="button" data-toggle-exited="" aria-pressed={p.showExited} onClick={() => p.onShowExitedChange(!p.showExited)} className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}>
               <History size={11} aria-hidden="true" />
               <span>{t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`)}</span>
             </button>
           </div>
         </div>
+        {distSegments.length > 0 && (
+          <div data-testid="swarm-distribution-bar" role="img" aria-label={t(`蜂群状态分布：共 ${bucketCounts.all} 个代理`, `Swarm distribution: ${bucketCounts.all} agents`)} className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted/80">
+            {distSegments.map((seg) => (
+              <div key={seg.bucket} data-dist-bucket={seg.bucket} style={{ width: `${seg.pct}%` }} title={`${swarmBucketLabel(seg.bucket, locale)}: ${seg.count} (${Math.round(seg.pct)}%)`} className={cx("h-full transition-[width] duration-300", seg.bucket === "attention" ? "bg-warning" : seg.bucket === "working" ? "bg-success" : seg.bucket === "queued" ? "bg-info" : seg.bucket === "error" ? "bg-destructive" : "bg-muted-foreground/45")} />
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Compact Agent Utilization + Gate Queue + Node RSS Density bar */}
@@ -1410,9 +1448,16 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           <div className="rounded-card border border-dashed border-surface-border bg-surface/40 px-4 py-4 text-caption text-muted-foreground">
             {t("当前筛选下暂无匹配的节点守护", "No node guardians match this filter")}
           </div>
-        ) : (
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
-            {displayGuardians.map((card) => {
+        ) : (() => {
+          const busyGuardians = displayGuardians.filter((c) => c.status === "attention" || c.status === "recovering" || c.status === "running");
+          const visibleGuardians = compactGuardians && !guardiansExpanded
+            ? (busyGuardians.length > 0 && busyGuardians.length < displayGuardians.length ? busyGuardians : displayGuardians.slice(0, SWARM_GUARDIAN_COMPACT_THRESHOLD))
+            : displayGuardians;
+          const hiddenGuardians = displayGuardians.length - visibleGuardians.length;
+          return (
+          <div data-guardian-density={compactGuardians ? "compact" : "cards"} className="space-y-2">
+          <div className={compactGuardians ? "grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" : "grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"}>
+            {visibleGuardians.map((card) => {
               const summoning = p.summoningNode === card.nodeName;
               const disabled = summoning || (!card.liveAddress && isReadOnly);
               const engineLabel = formatEngineLabel(card.engineHint);
@@ -1488,17 +1533,17 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     </div>
                     <PresenceStatusPill presence={presence} locale={locale} />
                   </div>
-                  {shortModel && (
+                  {!compactGuardians && shortModel && (
                     <div className="truncate px-0.5 font-mono text-[10px] text-faint-foreground">
                       {shortModel}
                     </div>
                   )}
 
-                  {/* Body: condensed inline summary on idle/standby nodes; full semantic stage on active/attention nodes */}
-                  {presence.kind === "offline" ? (
+                  {/* Body: condensed inline summary on compact/idle/standby nodes; full semantic stage on active/attention cards */}
+                  {compactGuardians || presence.kind === "offline" ? (
                     <p
                       title={presence.detail}
-                      className="line-clamp-2 break-words px-0.5 text-[11px] leading-snug text-muted-foreground [text-wrap:pretty]"
+                      className="line-clamp-1 break-words px-0.5 text-[11px] leading-snug text-muted-foreground [text-wrap:pretty]"
                     >
                       {presence.detail}
                     </p>
@@ -1548,7 +1593,17 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               );
             })}
           </div>
-        )}
+          {(hiddenGuardians > 0 || (compactGuardians && guardiansExpanded)) && (
+            <div className="flex items-center justify-between gap-2 px-0.5 text-micro text-muted-foreground">
+              <span className="tnum">{t(`共 ${displayGuardians.length} 个节点守护（活跃/需关注 ${busyGuardians.length}）`, `${displayGuardians.length} guardians (${busyGuardians.length} active)`)}</span>
+              <button type="button" data-testid="guardians-expand-toggle" onClick={() => setGuardiansExpanded((v) => !v)} className={cx("rounded-chip font-medium text-accent-ink hover:underline pointer-coarse:min-h-11", FOCUS_RING)}>
+                {hiddenGuardians > 0 ? t(`展开其余 ${hiddenGuardians} 个待命节点`, `Show ${hiddenGuardians} more guardians`) : t("收起待命节点", "Collapse standby")}
+              </button>
+            </div>
+          )}
+          </div>
+          );
+        })()}
       </section>,
 
       /* Tier 1.5 — Per-Mission Project Residents (Continuous Cross-Node Sessions) */
@@ -1565,7 +1620,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
       />,
 
       /* Tier 2 — Active Agents (Deduplicated Task Workers, Residents & Supervisor) */
-      <section key="active" data-testid="swarm-active-list" data-swarm-density={density} aria-label={t("协作代理", "Active Agents")} className="space-y-2">
+      <section key="active" data-testid="swarm-active-list" data-swarm-density={density} data-effective-group={effectiveGroup} aria-label={t("协作代理", "Active Agents")} className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <h2 className="flex items-center gap-1.5 text-label font-semibold text-foreground">
             <SquareTerminal size={14} aria-hidden="true" className="text-muted-foreground" />
@@ -1573,9 +1628,13 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <span className="tnum font-normal text-faint-foreground">({filteredSwarm.length})</span>
           </h2>
           <span className="text-micro text-faint-foreground">
-            {density === "compact"
-              ? t("紧凑列表 · 需关注优先", "Compact view · attention first")
-              : t("按优先级排序 · 需关注优先", "Sorted by priority · attention first")}
+            {effectiveGroup === "status"
+              ? t("按状态分层 · 需关注与执行中置顶", "Grouped by status · attention & working first")
+              : effectiveGroup === "node"
+                ? t("按节点聚合 · 热点节点优先", "Grouped by node · busiest nodes first")
+                : density === "compact"
+                  ? t("紧凑列表 · 需关注优先", "Compact view · attention first")
+                  : t("按优先级排序 · 需关注优先", "Sorted by priority · attention first")}
           </span>
         </div>
 
@@ -1589,9 +1648,15 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             )}
             className="rounded-card border border-dashed border-surface-border bg-surface/40 py-10"
           />
-        ) : density === "compact" ? (
+        ) : (() => {
+          const renderTiles = (list: readonly SwarmAgentItem[], scopeKey: string) => {
+            const limit = limitFor(scopeKey);
+            const { visible, remaining, total } = paginateWindow(list, limit);
+            return (
+              <div className="space-y-2">
+                {density === "compact" ? (
           <div className="flex flex-col gap-1.5">
-            {filteredSwarm.map((item) => {
+            {visible.map((item, idx) => {
               const engineLabel = formatEngineLabel(item.engineHint);
               const presence = swarmPresence.get(item.key)!;
               const idSuffix = item.fullId && item.fullId !== item.name ? ` [${item.fullId}]` : "";
@@ -1619,7 +1684,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     FOCUS_RING,
                   )}
                 >
-                  <AgentPresenceScene kind={presence.kind} size="sm" />
+                  <PulseDot tone={bucketPulseTone(item.bucket)} animated={item.bucket === "attention" || (item.bucket === "working" && idx < SWARM_COMPACT_ANIMATED_PULSE_CAP)} size="sm" />
                   <span className="min-w-0 max-w-[160px] shrink truncate text-caption font-semibold text-foreground sm:max-w-[200px]">
                     {item.name}
                   </span>
@@ -1636,33 +1701,23 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   </span>
                   <PresenceStatusPill presence={presence} locale={locale} />
                   <SwarmLeaseBadge lease={item.controlLease} locale={locale} />
-                  {presence.target ? (
-                    <span
-                      data-presence-target=""
-                      className="presence-target-chip hidden min-w-0 max-w-[220px] truncate rounded border px-1.5 py-px font-mono text-[10px] md:inline-block"
-                    >
-                      {presence.target}
-                    </span>
-                  ) : (
-                    <span className="hidden min-w-0 flex-1 truncate text-micro text-muted-foreground md:inline">
-                      {presence.detail}
-                    </span>
+                  <span className="hidden min-w-0 flex-1 items-center overflow-hidden md:flex">
+                    {presence.target ? (
+                      <span data-presence-target="" className="presence-target-chip inline-block min-w-0 max-w-[260px] truncate rounded border px-1.5 py-px font-mono text-[10px]">
+                        {presence.target}
+                      </span>
+                    ) : (
+                      <span className="min-w-0 truncate text-micro text-muted-foreground">{presence.detail}</span>
+                    )}
+                  </span>
+                  {item.sinceMs !== null && (
+                    <span className="tnum hidden shrink-0 text-[10px] text-faint-foreground lg:inline">{relativeTime(item.sinceMs, locale)}</span>
                   )}
                   <span className="ml-auto shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                    {item.terminalAddress ? (
-                      !item.interactive || isReadOnly ? (
-                        t("只读查看 ↗", "View only ↗")
-                      ) : item.isT3 ? (
-                        <span className="inline-flex items-center gap-1">
-                          <MessageSquare size={11} aria-hidden="true" />
-                          <span>{t("打开对话 ↗", "Open Chat ↗")}</span>
-                        </span>
-                      ) : (
-                        t("打开终端 ↗", "Open Terminal ↗")
-                      )
-                    ) : (
-                      t("查看 ↗", "Inspect ↗")
-                    )}
+                    <span className="hidden sm:inline">
+                      {item.terminalAddress ? (!item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : item.isT3 ? <span className="inline-flex items-center gap-1"><MessageSquare size={11} aria-hidden="true" /><span>{t("打开对话 ↗", "Open Chat ↗")}</span></span> : t("打开终端 ↗", "Open Terminal ↗")) : t("查看 ↗", "Inspect ↗")}
+                    </span>
+                    <span className="sm:hidden" aria-hidden="true">↗</span>
                   </span>
                 </button>
               );
@@ -1670,7 +1725,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 2xl:grid-cols-3">
-            {filteredSwarm.map((item) => {
+            {visible.map((item) => {
               const engineLabel = formatEngineLabel(item.engineHint);
               const presence = swarmPresence.get(item.key)!;
               const idSuffix = item.fullId && item.fullId !== item.name ? ` [${item.fullId}]` : "";
@@ -1761,6 +1816,48 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             })}
           </div>
         )}
+                {remaining > 0 && (
+                  <div data-testid={`swarm-window-more-${scopeKey}`} className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-dashed border-surface-border bg-surface/50 px-3 py-1.5 text-micro text-muted-foreground">
+                    <span className="tnum">{t(`已展示 ${visible.length} / ${total} 个代理`, `Showing ${visible.length} of ${total}`)}</span>
+                    <div className="flex items-center gap-2">
+                      <button type="button" onClick={() => bumpLimit(scopeKey, limit + SWARM_PAGE_SIZE)} className={cx("rounded-chip font-medium text-foreground hover:underline pointer-coarse:min-h-11", FOCUS_RING)}>
+                        {t(`加载更多 (+${Math.min(SWARM_PAGE_SIZE, remaining)})`, `Load +${Math.min(SWARM_PAGE_SIZE, remaining)}`)}
+                      </button>
+                      {remaining > SWARM_PAGE_SIZE && (
+                        <button type="button" onClick={() => bumpLimit(scopeKey, total)} className={cx("rounded-chip text-faint-foreground hover:text-foreground hover:underline pointer-coarse:min-h-11", FOCUS_RING)}>
+                          {t("全部展开", "Show all")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          };
+          if (effectiveGroup === "flat") return renderTiles(filteredSwarm, "flat");
+          return (
+            <div className="space-y-2.5">
+              {swarmGroups.map((g) => {
+                const collapsed = isCollapsed(g);
+                const summary = effectiveGroup === "node"
+                  ? [g.attentionCount > 0 ? t(`${g.attentionCount} 需关注`, `${g.attentionCount} attention`) : null, g.workingCount > 0 ? t(`${g.workingCount} 执行中`, `${g.workingCount} working`) : null, g.idleCount > 0 ? t(`${g.idleCount} 待命`, `${g.idleCount} standby`) : null].filter(Boolean).join(" · ")
+                  : g.nodeCount > 1 ? t(`分布在 ${g.nodeCount} 个节点`, `across ${g.nodeCount} nodes`) : g.items[0]?.node ?? null;
+                return (
+                  <div key={g.id} data-swarm-group={g.id} data-swarm-group-collapsed={collapsed ? "true" : "false"} className="rounded-card border border-surface-border/85 bg-surface/55 p-2 shadow-hairline">
+                    <button type="button" aria-expanded={!collapsed} onClick={() => setCollapsedOverrides((prev) => ({ ...prev, [g.id]: !collapsed }))} className={cx("flex w-full min-w-0 items-center gap-2 rounded-control px-1.5 py-1 text-left transition-colors hover:bg-surface-hover/50 pointer-coarse:min-h-11", FOCUS_RING)}>
+                      {collapsed ? <ChevronRight size={13} aria-hidden="true" className="shrink-0 text-faint-foreground" /> : <ChevronDown size={13} aria-hidden="true" className="shrink-0 text-faint-foreground" />}
+                      <PulseDot tone={g.tone} animated={g.tone === "amber"} size="sm" />
+                      <span className="truncate text-caption font-semibold text-foreground">{g.title}</span>
+                      <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro font-medium text-muted-foreground">{g.items.length}</span>
+                      {summary && <span className="tnum ml-auto truncate text-micro text-faint-foreground">{summary}</span>}
+                    </button>
+                    {!collapsed && <div className="mt-2">{renderTiles(g.items, g.id)}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
       </section>,
         ];
         return promoteActiveAgents ? [tiers[2], tiers[0], tiers[1]] : tiers;
@@ -1780,7 +1877,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <p className="text-caption text-faint-foreground">{t("暂无其他会话", "No other sessions")}</p>
           ) : (
             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {externalTerminals.map((term) => {
+              {externalTerminals.slice(0, limitFor("external")).map((term) => {
                 const row = terminalSidebarRow(term, locale);
                 return (
                   <button
@@ -1818,7 +1915,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <span className="tnum font-normal text-faint-foreground">({exitedAgents.length + exitedTerminals.length})</span>
           </h2>
           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {exitedAgents.map((entry) => {
+            {exitedAgents.slice(0, limitFor("exited")).map((entry) => {
               const rawId = entry.agent.agent_id || entry.agent.session_id;
               return (
                 <button
@@ -1843,7 +1940,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 </button>
               );
             })}
-            {exitedTerminals.map((term) => {
+            {exitedTerminals.slice(0, Math.max(0, limitFor("exited") - exitedAgents.length)).map((term) => {
               const row = terminalSidebarRow(term, locale);
               return (
                 <button
