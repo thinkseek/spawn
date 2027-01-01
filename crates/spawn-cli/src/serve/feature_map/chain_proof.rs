@@ -571,7 +571,13 @@ fn verify_contiguous_landed_chain(
             })
         }
         Err(TaskChainVerifyError::Transient(err)) => Err(TaskChainVerifyError::Transient(err)),
-        Err(TaskChainVerifyError::Cryptographic(full_reason)) => {
+        Err(
+            TaskChainVerifyError::Cryptographic(full_reason)
+            | TaskChainVerifyError::UntrustedVerifierDigest {
+                reason: full_reason,
+                ..
+            },
+        ) => {
             let (mut lo, mut hi, mut best_prefix, mut break_reason) =
                 (0usize, ordered_ids.len(), None, full_reason);
             while lo + 1 < hi {
@@ -581,7 +587,10 @@ fn verify_contiguous_landed_chain(
                         lo = mid;
                         best_prefix = Some(ok);
                     }
-                    Err(TaskChainVerifyError::Cryptographic(reason)) => {
+                    Err(
+                        TaskChainVerifyError::Cryptographic(reason)
+                        | TaskChainVerifyError::UntrustedVerifierDigest { reason, .. },
+                    ) => {
                         hi = mid;
                         break_reason = reason;
                     }

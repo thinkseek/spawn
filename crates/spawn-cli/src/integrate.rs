@@ -3809,6 +3809,26 @@ impl Integrator {
                     }
                 }
                 Err(LandError::Transient(e)) => return Err(e),
+                Err(LandError::UntrustedVerifierDigest {
+                    verifier,
+                    verifier_digest,
+                    gate_host,
+                    gate_script_sha256,
+                    ..
+                }) => {
+                    self.landing_error_cleared(task.id);
+                    self.wait_once(task.id, Wait::UntrustedVerifierDigest, || {
+                        format_untrusted_verifier_digest_wait(
+                            mission.id,
+                            task.id,
+                            &verifier,
+                            &verifier_digest,
+                            gate_host.as_deref(),
+                            gate_script_sha256.as_deref(),
+                        )
+                    });
+                    return Ok(SourceStep::Done(false));
+                }
                 Err(LandError::Cryptographic(reason)) => {
                     eprintln!(
                         "integrate: mission {}: task {} permanent verify_chain refusal: {reason}; rejecting out of landing",
@@ -6982,6 +7002,34 @@ enum Wait {
     NightlyRed,
     Parked,
     UpstreamPr,
+    UntrustedVerifierDigest,
+}
+
+fn format_untrusted_verifier_digest_wait(
+    mission_id: i64,
+    task_id: i64,
+    verifier: &str,
+    verifier_digest: &str,
+    gate_host: Option<&str>,
+    gate_script_sha256: Option<&str>,
+) -> String {
+    let mut details = Vec::new();
+    if let Some(host) = gate_host {
+        details.push(format!("gate_host={host}"));
+    }
+    if let Some(script) = gate_script_sha256 {
+        details.push(format!("gate_script_sha256={script}"));
+    }
+    let suffix = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    };
+    format!(
+        "integrate: mission {mission_id}: task {task_id} held in landing: untrusted gate \
+         verifier digest {verifier_digest} for verifier {verifier}{suffix}; waiting for \
+         SPAWN_TRUST_ANCHORS_FILE update"
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

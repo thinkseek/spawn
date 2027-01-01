@@ -348,6 +348,10 @@ pub struct TaskChainEvidence {
     pub result_parents: Vec<Sha256>,
     /// Post-report acceptance evidence.
     pub acceptance: TaskAcceptanceEvidence,
+    /// Gate host from `task.gated.env.host` when recorded.
+    pub gate_host: Option<String>,
+    /// Gate script SHA-256 from `task.gated.env.gate_script_sha256` when recorded.
+    pub gate_script_sha256: Option<String>,
 }
 
 /// Persisted contract, handoff, and D6 metadata needed to sign a gate or review attestation.
@@ -911,6 +915,8 @@ struct GateAcceptanceResolved {
     result_commit: CommitId,
     result_snap: SnapshotMeta,
     acceptance: TaskAcceptanceEvidence,
+    gate_host: Option<String>,
+    gate_script_sha256: Option<String>,
 }
 
 fn resolve_gate_acceptance_tx(
@@ -961,6 +967,9 @@ fn resolve_gate_acceptance_tx(
         ),
     )?;
     let evidence_digest = evidence_record_digest("task.gated", record)?;
+    let env = record.get("env");
+    let gate_host = env.and_then(|e| trimmed_field(e, "host"));
+    let gate_script_sha256 = env.and_then(|e| trimmed_field(e, "gate_script_sha256"));
     Ok(Some(GateAcceptanceResolved {
         judged_base: BaseRef {
             commit: judged_base_commit,
@@ -975,6 +984,8 @@ fn resolve_gate_acceptance_tx(
             evidence_digest,
             signature,
         },
+        gate_host,
+        gate_script_sha256,
     }))
 }
 
@@ -1013,49 +1024,60 @@ fn read_task_evidence_tx(
         .map(|row| resolve_review_acceptance(&row.get::<_, Value>(0)))
         .transpose()?;
     let handoff_snapshot = base.handoff_snap.id;
-    let (judged_base, judged_base_tree, result_commit, result_snap, acceptance) =
-        match (gated, reviewed) {
-            (Some(resolved), maybe_review) => {
-                let acc = match (resolved.acceptance, maybe_review) {
-                    (
-                        TaskAcceptanceEvidence::Gate {
-                            verifier,
-                            verifier_digest,
-                            evidence_digest: gate_evidence_digest,
-                            signature: gate_signature,
-                        },
-                        Some(TaskAcceptanceEvidence::Review {
-                            reviewer,
-                            evidence_digest: review_evidence_digest,
-                            signature: review_signature,
-                        }),
-                    ) => TaskAcceptanceEvidence::GateAndReview {
+    let (
+        judged_base,
+        judged_base_tree,
+        result_commit,
+        result_snap,
+        acceptance,
+        gate_host,
+        gate_script_sha256,
+    ) = match (gated, reviewed) {
+        (Some(resolved), maybe_review) => {
+            let acc = match (resolved.acceptance, maybe_review) {
+                (
+                    TaskAcceptanceEvidence::Gate {
                         verifier,
                         verifier_digest,
-                        gate_evidence_digest,
-                        gate_signature,
-                        reviewer,
-                        review_evidence_digest,
-                        review_signature,
+                        evidence_digest: gate_evidence_digest,
+                        signature: gate_signature,
                     },
-                    (gate_acc, _) => gate_acc,
-                };
-                (
-                    resolved.judged_base,
-                    resolved.judged_base_tree,
-                    resolved.result_commit,
-                    resolved.result_snap,
-                    acc,
-                )
-            }
-            (None, maybe_review) => (
-                base.handoff_base,
-                base.handoff_base_tree,
-                base.handoff.commit.clone(),
-                base.handoff_snap,
-                maybe_review.unwrap_or(TaskAcceptanceEvidence::Unverified),
-            ),
-        };
+                    Some(TaskAcceptanceEvidence::Review {
+                        reviewer,
+                        evidence_digest: review_evidence_digest,
+                        signature: review_signature,
+                    }),
+                ) => TaskAcceptanceEvidence::GateAndReview {
+                    verifier,
+                    verifier_digest,
+                    gate_evidence_digest,
+                    gate_signature,
+                    reviewer,
+                    review_evidence_digest,
+                    review_signature,
+                },
+                (gate_acc, _) => gate_acc,
+            };
+            (
+                resolved.judged_base,
+                resolved.judged_base_tree,
+                resolved.result_commit,
+                resolved.result_snap,
+                acc,
+                resolved.gate_host,
+                resolved.gate_script_sha256,
+            )
+        }
+        (None, maybe_review) => (
+            base.handoff_base,
+            base.handoff_base_tree,
+            base.handoff.commit.clone(),
+            base.handoff_snap,
+            maybe_review.unwrap_or(TaskAcceptanceEvidence::Unverified),
+            None,
+            None,
+        ),
+    };
     Ok(Some(TaskChainEvidence {
         held: base.held,
         base_tree: base.base_tree,
@@ -1071,6 +1093,8 @@ fn read_task_evidence_tx(
         result_tree: result_snap.tree,
         result_parents: result_snap.parents,
         acceptance,
+        gate_host,
+        gate_script_sha256,
     }))
 }
 

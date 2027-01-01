@@ -351,13 +351,22 @@ fn format_chain_violations(violations: &[ChainViolation]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskChainVerifyError {
     Cryptographic(String),
+    UntrustedVerifierDigest {
+        verifier: String,
+        verifier_digest: String,
+        gate_host: Option<String>,
+        gate_script_sha256: Option<String>,
+        reason: String,
+    },
     Transient(String),
 }
 
 impl TaskChainVerifyError {
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::Cryptographic(msg) | Self::Transient(msg) => msg,
+            Self::Cryptographic(msg)
+            | Self::UntrustedVerifierDigest { reason: msg, .. }
+            | Self::Transient(msg) => msg,
         }
     }
 }
@@ -366,13 +375,59 @@ fn crypto_refuse(task_id: i64, msg: impl std::fmt::Display) -> TaskChainVerifyEr
     TaskChainVerifyError::Cryptographic(format!("verify_chain refused task #{task_id}: {msg}"))
 }
 
+fn with_gate_metadata(
+    err: TaskChainVerifyError,
+    evidence: &TaskChainEvidence,
+) -> TaskChainVerifyError {
+    match err {
+        TaskChainVerifyError::UntrustedVerifierDigest {
+            verifier,
+            verifier_digest,
+            gate_host,
+            gate_script_sha256,
+            reason,
+        } => TaskChainVerifyError::UntrustedVerifierDigest {
+            verifier,
+            verifier_digest,
+            gate_host: gate_host.or_else(|| evidence.gate_host.clone()),
+            gate_script_sha256: gate_script_sha256.or_else(|| evidence.gate_script_sha256.clone()),
+            reason,
+        },
+        other => other,
+    }
+}
+
 fn verify_bundle_against_trust(
     task_id: i64,
     bundle: &ChainBundle,
     trust: &TrustPolicy,
 ) -> Result<ChainReceipt, TaskChainVerifyError> {
     spawn_core::coord::verify_chain(bundle, trust, crate::coord_store::keys::verify_ed25519_raw)
-        .map_err(|violations| crypto_refuse(task_id, format_chain_violations(&violations)))
+        .map_err(|violations| {
+            let reason = format!(
+                "verify_chain refused task #{task_id}: {}",
+                format_chain_violations(&violations)
+            );
+            if !violations.is_empty()
+                && violations
+                    .iter()
+                    .all(|v| matches!(v, ChainViolation::UntrustedVerifierDigest { .. }))
+                && let Some(ChainViolation::UntrustedVerifierDigest {
+                    verifier,
+                    verifier_digest,
+                    ..
+                }) = violations.first()
+            {
+                return TaskChainVerifyError::UntrustedVerifierDigest {
+                    verifier: verifier.as_str().to_string(),
+                    verifier_digest: verifier_digest.to_string(),
+                    gate_host: None,
+                    gate_script_sha256: None,
+                    reason,
+                };
+            }
+            TaskChainVerifyError::Cryptographic(reason)
+        })
 }
 
 fn cross_bind_link(
@@ -585,7 +640,8 @@ fn verify_persisted_bundle_against_evidence(
             format!("invalid persisted chain_digest {persisted_digest:?}: {e}"),
         )
     })?;
-    let receipt = verify_bundle_against_trust(task_id, &bundle, trust)?;
+    let receipt = verify_bundle_against_trust(task_id, &bundle, trust)
+        .map_err(|e| with_gate_metadata(e, evidence))?;
     if receipt.chain_digest.to_string() != persisted_digest {
         return Err(crypto_refuse(
             task_id,
@@ -695,7 +751,8 @@ fn verify_mission_chain_thin(
         protected_paths: protected_paths_set.into_iter().collect(),
         protected_lists,
     };
-    let receipt = verify_bundle_against_trust(ordered_task_ids[0], &combined, trust)?;
+    let receipt = verify_bundle_against_trust(ordered_task_ids[0], &combined, trust)
+        .map_err(|e| with_gate_metadata(e, &evidences[0]))?;
     Ok((combined, receipt))
 }
 
@@ -752,7 +809,8 @@ fn verify_mission_chain_inner(
     if let Some(dir) = cas_dir.filter(|d| d.join(spawn_cas::CAS_MARKER).is_file()) {
         let bundle = assemble_cas_bundle(dir, ordered_task_ids, &evidences)
             .map_err(TaskChainVerifyError::Transient)?;
-        let receipt = verify_bundle_against_trust(ordered_task_ids[0], &bundle, trust)?;
+        let receipt = verify_bundle_against_trust(ordered_task_ids[0], &bundle, trust)
+            .map_err(|e| with_gate_metadata(e, &evidences[0]))?;
         return Ok((bundle, receipt));
     }
     verify_mission_chain_thin(store, ordered_task_ids, &evidences, trust)
@@ -964,6 +1022,8 @@ mod tests {
             result_tree: Sha256::of(b"tree").to_string(),
             result_parents: vec![bsnap],
             acceptance: TaskAcceptanceEvidence::Unverified,
+            gate_host: None,
+            gate_script_sha256: None,
         }
     }
 
@@ -1623,5 +1683,64 @@ mod tests {
             verify_mission_chain_classified(store, None, &[t1, t2], trust),
             Err(TaskChainVerifyError::Cryptographic(_))
         ));
+    }
+
+    #[test]
+    fn verify_bundle_against_trust_classifies_untrusted_verifier_digest_only_when_sole_violation() {
+        let mut trust = TrustPolicy::default();
+        let gk = SigningKey::from_seed(&[31u8; 32]).expect("gk");
+        let vd = Sha256::of(b"new-gate-script-v2");
+        let stale_vd = Sha256::of(b"old-gate-script-v1");
+        trust.insert_gate_key("gate-runner-mc", gk.public_key().0);
+        trust.insert_gate_verifier_digest("gate-runner-mc", stale_vd);
+
+        let acc = NonEmpty::new(vec![Acceptance::Check {
+            name: Text::new("clippy").expect("c"),
+        }])
+        .expect("a");
+        let (merkle, sources) = added(b"pub fn ok() {}\n");
+        let mut ev = evidence(
+            77,
+            &"a".repeat(40),
+            &"b".repeat(40),
+            Sha256::of(b"bs"),
+            Sha256::of(b"rs"),
+            "agent-77",
+            acc,
+        );
+        attach_gate(&mut ev, &gk, "gate-runner-mc", vd, b"gate-ev", &merkle);
+        let bundle = build_bundle(&[ev], &[merkle], &[sources], BTreeMap::new()).expect("bundle");
+
+        let err = verify_bundle_against_trust(77, &bundle, &trust)
+            .expect_err("untrusted digest must fail closed");
+        assert!(
+            matches!(
+                err,
+                TaskChainVerifyError::UntrustedVerifierDigest {
+                    ref verifier,
+                    ref verifier_digest,
+                    ..
+                } if verifier == "gate-runner-mc" && verifier_digest == &vd.to_string()
+            ),
+            "expected UntrustedVerifierDigest, got {err:?}"
+        );
+
+        let mut tampered_link = bundle.links[0].clone();
+        if let ChainAttestation::Gate {
+            ref mut signature, ..
+        } = tampered_link.attestation
+        {
+            *signature = Text::new("A".repeat(86)).expect("sig");
+        }
+        let tampered = ChainBundle {
+            links: NonEmpty::new(vec![tampered_link]).expect("links"),
+            ..bundle
+        };
+        let mixed_err = verify_bundle_against_trust(77, &tampered, &trust)
+            .expect_err("tampered signature + untrusted digest must fail as Cryptographic");
+        assert!(
+            matches!(mixed_err, TaskChainVerifyError::Cryptographic(_)),
+            "expected Cryptographic when another violation is present, got {mixed_err:?}"
+        );
     }
 }

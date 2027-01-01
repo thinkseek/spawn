@@ -488,6 +488,19 @@ fn verify_contracted_landing(
     )
     .map_err(|e| match e {
         crate::coord_cli::TaskChainVerifyError::Cryptographic(m) => LandError::Cryptographic(m),
+        crate::coord_cli::TaskChainVerifyError::UntrustedVerifierDigest {
+            verifier,
+            verifier_digest,
+            gate_host,
+            gate_script_sha256,
+            reason,
+        } => LandError::UntrustedVerifierDigest {
+            verifier,
+            verifier_digest,
+            gate_host,
+            gate_script_sha256,
+            reason,
+        },
         crate::coord_cli::TaskChainVerifyError::Transient(m) => LandError::Transient(m),
     })?;
     crate::coord_cli::persist_verified_chain_bundle(store, task_id, &bundle, &receipt)?;
@@ -775,16 +788,26 @@ pub(super) enum Landing {
     PendingUpstreamPr { url: String },
 }
 
-/// Permanent chain refusal (reject out of `landing`) vs transient retryable failure.
+/// Permanent chain refusal (reject out of `landing`), trust-configuration wait, or transient retryable failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LandError {
     Cryptographic(String),
+    UntrustedVerifierDigest {
+        verifier: String,
+        verifier_digest: String,
+        gate_host: Option<String>,
+        gate_script_sha256: Option<String>,
+        reason: String,
+    },
     Transient(String),
 }
 impl std::fmt::Display for LandError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (LandError::Cryptographic(m) | LandError::Transient(m)) = self;
-        f.write_str(m)
+        match self {
+            LandError::Cryptographic(m)
+            | LandError::UntrustedVerifierDigest { reason: m, .. }
+            | LandError::Transient(m) => f.write_str(m),
+        }
     }
 }
 impl From<String> for LandError {

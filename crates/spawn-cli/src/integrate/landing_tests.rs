@@ -725,18 +725,7 @@ fn gate_accepted_blocked_report_advances_through_integrator_queue() {
 
     // Drive the real integrator source step (the loop that emitted the repeated
     // `verify_chain refused ... link_not_done` log in the incident).
-    let room = crate::gate::Room::from_env(|_| None).measured_by(
-        |_| Some(u64::MAX),
-        || Some(u64::MAX),
-        |_| Ok(()),
-    );
-    let integrator = super::super::Integrator::new(
-        h.root.clone(),
-        h.dir.0.join("gate.sh"),
-        Vec::new(),
-        room,
-        super::super::DEFAULT_GATES,
-    );
+    let integrator = test_integrator(&h);
     let missions = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
     let mission = missions.iter().find(|m| m.id == h.mission).unwrap().clone();
     let pending = std::collections::HashMap::new();
@@ -836,18 +825,7 @@ fn cryptographic_landing_refusal_rejects_out_of_landing_and_unblocks_queue() {
 
     // Drive the real queue handler: it must record a rejection and return Done so the
     // head-of-line landing task leaves `landing` on this pass.
-    let room = crate::gate::Room::from_env(|_| None).measured_by(
-        |_| Some(u64::MAX),
-        || Some(u64::MAX),
-        |_| Ok(()),
-    );
-    let integrator = super::super::Integrator::new(
-        h.root.clone(),
-        h.dir.0.join("gate.sh"),
-        Vec::new(),
-        room,
-        super::super::DEFAULT_GATES,
-    );
+    let integrator = test_integrator(&h);
     let missions = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
     let mission = missions.iter().find(|m| m.id == h.mission).unwrap().clone();
     let pending = std::collections::HashMap::new();
@@ -1553,5 +1531,156 @@ fn speculative_train_graft_squashed_base_advances_d6_main_and_rejects_mismatched
     assert!(
         err.to_string().contains("does not descend from base"),
         "{err}"
+    );
+}
+
+fn write_test_trust_anchors(
+    path: &std::path::Path,
+    verifier: &str,
+    pk_b64u: &str,
+    digests: &[&str],
+) {
+    std::fs::write(
+        path,
+        serde_json::to_vec(&serde_json::json!({
+            "gate_keys": { verifier: pk_b64u },
+            "gate_verifier_digests": { verifier: digests },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn test_integrator(h: &ContractedHarness) -> super::super::Integrator {
+    let room = crate::gate::Room::from_env(|_| None).measured_by(
+        |_| Some(u64::MAX),
+        || Some(u64::MAX),
+        |_| Ok(()),
+    );
+    super::super::Integrator::new(
+        h.root.clone(),
+        h.dir.0.join("gate.sh"),
+        Vec::new(),
+        room,
+        super::super::DEFAULT_GATES,
+    )
+}
+
+fn assert_held_in_landing(h: &ContractedHarness, task_id: i64) -> Vec<super::super::Mission> {
+    let held_missions =
+        super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    let held_m = held_missions.iter().find(|m| m.id == h.mission).unwrap();
+    let held_task = held_m.tasks.iter().find(|t| t.id == task_id).unwrap();
+    assert_eq!(held_task.state, TaskState::Landing);
+    assert_eq!(held_task.revisions, 0);
+    assert!(held_task.candidate.is_some());
+    assert!(held_m.landing().is_some());
+    assert_eq!(
+        h.store
+            .routed_task(task_id)
+            .unwrap()
+            .unwrap()
+            .quality_rejections,
+        0
+    );
+    assert_eq!(h.source_main(), h.base_sha);
+    held_missions
+}
+
+#[test]
+fn untrusted_verifier_digest_holds_task_in_landing_until_trust_anchors_updated() {
+    let h = ContractedHarness::new();
+    let (cand_sha, task) = h.prepare_task(
+        (&h.base_sha, "w-untrusted-digest"),
+        "rustfmt.toml",
+        "rustfmt.toml",
+        "edition = \"2024\"\n# wait for trust anchor update\n",
+        false,
+        Outcome::Done {},
+    );
+
+    let pk_b64u =
+        spawn_node_proto::PublicKey(crate::coord_cli::test_ed25519_public_key(&GATE_SEED))
+            .to_b64u();
+    let expected_digest = Sha256::of(b"gate-script-v1").to_string();
+    let stale_digest = Sha256::of(b"stale-gate-script-v0").to_string();
+    let anchors_path = h.dir.0.join("trust-anchors.json");
+    let anchors_s = anchors_path.to_string_lossy().to_string();
+    write_test_trust_anchors(&anchors_path, VERIFIER, &pk_b64u, &[&stale_digest]);
+
+    let land_err = crate::coord_cli::with_test_trust_anchors_env(Some(&anchors_s), || {
+        super::land(&h.store, &h.root, &h.mirror, &h.source, &task)
+    })
+    .expect_err("untrusted verifier digest must refuse landing");
+    assert!(
+        matches!(
+            land_err,
+            super::LandError::UntrustedVerifierDigest {
+                ref verifier,
+                ref verifier_digest,
+                ..
+            } if verifier == VERIFIER && verifier_digest == &expected_digest
+        ),
+        "expected UntrustedVerifierDigest, got {land_err:?}"
+    );
+    assert_eq!(h.source_main(), h.base_sha);
+
+    let integrator = test_integrator(&h);
+    let missions = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    let mission = missions.iter().find(|m| m.id == h.mission).unwrap().clone();
+    let pending = std::collections::HashMap::new();
+    let scenarios = h.dir.0.join("scenarios");
+
+    let step1 = crate::coord_cli::with_test_trust_anchors_env(Some(&anchors_s), || {
+        integrator.advance_mission_source(
+            &h.store, &missions, &mission, &h.source, &scenarios, &pending,
+        )
+    })
+    .expect("untrusted verifier digest wait resolves cleanly");
+    assert!(matches!(step1, super::super::SourceStep::Done(false)));
+    assert!(
+        integrator
+            .waiting
+            .borrow()
+            .contains(&(task.id, super::super::Wait::UntrustedVerifierDigest))
+    );
+
+    let held_missions = assert_held_in_landing(&h, task.id);
+    let held_m = held_missions.iter().find(|m| m.id == h.mission).unwrap();
+
+    write_test_trust_anchors(
+        &anchors_path,
+        VERIFIER,
+        &pk_b64u,
+        &[&stale_digest, &expected_digest],
+    );
+    let step2 = crate::coord_cli::with_test_trust_anchors_env(Some(&anchors_s), || {
+        integrator.advance_mission_source(
+            &h.store,
+            &held_missions,
+            held_m,
+            &h.source,
+            &scenarios,
+            &pending,
+        )
+    })
+    .expect("updated trust anchors must allow landing");
+    assert!(matches!(step2, super::super::SourceStep::Done(true)));
+    assert_eq!(h.source_main(), cand_sha);
+    assert!(
+        !integrator
+            .waiting
+            .borrow()
+            .iter()
+            .any(|(id, _)| *id == task.id)
+    );
+    let after_land = super::super::parse_gated_missions(h.store.gated_missions().unwrap()).unwrap();
+    assert!(
+        after_land
+            .iter()
+            .find(|m| m.id == h.mission)
+            .unwrap()
+            .landing()
+            .is_none()
     );
 }
