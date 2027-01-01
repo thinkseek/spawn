@@ -31,6 +31,19 @@ pub(super) const LEFT_OUT: [&str; 7] = [
     "bin/spawn-gate-linux-aarch64",
 ];
 
+/// Paths `deploy/controller.sh` overlays into external mission controllers.
+/// A live-only entry under one of these is the controller harness, not drift;
+/// when the same path is tracked in the commit it is still compared strictly.
+pub(super) const HARNESS_OVERLAY_PATHS: [&str; 7] = [
+    "deploy/gate",
+    "deploy/gate-env.sh",
+    "scripts/rsi",
+    "scripts/disk.sh",
+    "scripts/stage.sh",
+    "scripts/pg-url.sh",
+    "scripts/oge-runtime",
+];
+
 pub(super) const CONTROLLERS: &str = "controllers";
 const TYPE: &str = "backup.drilled.controllers";
 
@@ -582,7 +595,7 @@ fn drill_tree(link: &Path, source: &str, mirror: Result<&Path, &str>, into: &Pat
     let mut tree = match archive(source, &commit, into) {
         Ok(()) => match (entries(&dir), entries(into)) {
             (Ok(live), Ok(archived)) => {
-                Tree::compared(commit, live.len(), compare_trees(&live, &archived))
+                Tree::compared(commit, live.len(), compare_trees(&live, &archived, true))
             }
             (Err(e), _) | (_, Err(e)) => Tree::unread(&commit, CATEGORY_CONTROLLER_UNREADABLE, &e),
         },
@@ -685,7 +698,7 @@ fn held(source: &str, mirror: &Path, commit: &str, into: &Path) -> Result<Held, 
     }
     match (entries(&from_source), entries(&from_mirror)) {
         (Ok(live), Ok(backup)) => {
-            let report = compare_trees(&live, &backup);
+            let report = compare_trees(&live, &backup, false);
             held.files = backup.len();
             held.counts = report.counts;
             held.differing = report.lines;
@@ -778,6 +791,12 @@ fn left_out(path: &str) -> bool {
         .any(|l| path == *l || path.strip_prefix(l).is_some_and(|r| r.starts_with('/')))
 }
 
+fn harness_overlay(path: &str) -> bool {
+    HARNESS_OVERLAY_PATHS
+        .iter()
+        .any(|h| path == *h || path.strip_prefix(h).is_some_and(|r| r.starts_with('/')))
+}
+
 const STRICT_GENERATED: [(&str, bool); 4] = [
     (".controller-slots", false),
     (GATE_SLOTS[0], true),
@@ -847,12 +866,19 @@ fn executable(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn compare_trees(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Entry>) -> DiffReport {
+fn compare_trees(
+    live: &BTreeMap<String, Entry>,
+    archived: &BTreeMap<String, Entry>,
+    ignore_live_harness_overlay: bool,
+) -> DiffReport {
     let paths: BTreeSet<&String> = live.keys().chain(archived.keys()).collect();
     let mut report = DiffReport::default();
     for path in paths {
         let how = match (live.get(path), archived.get(path)) {
             (Some(_), None) => {
+                if ignore_live_harness_overlay && harness_overlay(path) {
+                    continue;
+                }
                 report.counts.live_only += 1;
                 "not in the commit".to_string()
             }
@@ -906,7 +932,7 @@ fn compare_trees(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Ent
 
 #[cfg(test)]
 fn differences(live: &BTreeMap<String, Entry>, archived: &BTreeMap<String, Entry>) -> Vec<String> {
-    compare_trees(live, archived).lines
+    compare_trees(live, archived, false).lines
 }
 
 #[cfg(test)]
@@ -1230,6 +1256,92 @@ mod tests {
                 && why.contains("changed bytes 1")
                 && why.contains("mode/symlink 1")
                 && !why.contains("of 4 live paths differ")
+        );
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn drill_tree_ignores_untracked_harness_overlay_but_compares_tracked_contract() {
+        let base = drill_base("harness-overlay");
+        let (source, mirror, commit) = git_fixture(
+            &base,
+            &[
+                ("README.md", "readme\n", 0o644),
+                ("docs/notes.md", "notes\n", 0o644),
+            ],
+        );
+        let src_s = source.display().to_string();
+
+        // (a) External controller: controller.sh overlays the gate harness into
+        // paths absent from the commit; those live-only entries are not drift.
+        let c_ext = live_ctrl(
+            &base.join("ext"),
+            &commit,
+            &[
+                ("README.md", "readme\n", 0o644),
+                ("docs/notes.md", "notes\n", 0o644),
+                ("deploy/gate-env.sh", "overlaid\n", 0o755),
+                ("deploy/gate/helper.sh", "#!/bin/sh\n", 0o755),
+                ("scripts/rsi/gate.sh", "#!/bin/sh\n", 0o755),
+                ("scripts/rsi/templates/check.sh", "#!/bin/sh\n", 0o755),
+                ("scripts/disk.sh", "DISK=1\n", 0o644),
+                ("scripts/stage.sh", "STAGE=1\n", 0o644),
+                ("scripts/pg-url.sh", "PG=1\n", 0o644),
+                ("scripts/oge-runtime/run.sh", "#!/bin/sh\n", 0o755),
+            ],
+        );
+        let t_ext = super::drill_tree(&c_ext, &src_s, Ok(mirror.as_path()), &base.join("into-ext"));
+        assert!(
+            t_ext.live_ok()
+                && t_ext.category.is_none()
+                && t_ext.counts == super::DiffCounts::default(),
+            "unexpected external diff: {:?}",
+            t_ext.differing
+        );
+        assert!(
+            super::harness_overlay("scripts/rsi")
+                && super::harness_overlay("scripts/rsi/gate.sh")
+                && super::harness_overlay("scripts/oge-runtime")
+                && super::harness_overlay("scripts/oge-runtime/run.sh")
+                && super::harness_overlay("deploy/gate-env.sh")
+                && !super::harness_overlay("scripts/rsi2/gate.sh")
+                && !super::harness_overlay("scripts/disk.sh.bak")
+        );
+
+        // (b) A repo that tracks deploy/gate-env.sh is still compared byte-for-byte.
+        let (source_t, mirror_t, commit_t) = git_fixture(
+            &base.join("tracked"),
+            &[
+                ("README.md", "readme\n", 0o644),
+                ("deploy/gate-env.sh", "tracked-v1\n", 0o644),
+            ],
+        );
+        let c_tracked = live_ctrl(
+            &base.join("tracked-live"),
+            &commit_t,
+            &[
+                ("README.md", "readme\n", 0o644),
+                ("deploy/gate-env.sh", "tracked-v2\n", 0o644),
+                ("scripts/rsi/gate.sh", "#!/bin/sh\n", 0o755),
+            ],
+        );
+        let t_tracked = super::drill_tree(
+            &c_tracked,
+            &source_t.display().to_string(),
+            Ok(mirror_t.as_path()),
+            &base.join("into-tracked"),
+        );
+        assert_eq!(
+            (
+                t_tracked.category,
+                t_tracked.counts.changed_bytes,
+                t_tracked.counts.live_only
+            ),
+            (Some(super::CATEGORY_TREE_MISMATCH), 1, 0)
+        );
+        assert_eq!(
+            t_tracked.differing,
+            [String::from("deploy/gate-env.sh: other bytes")]
         );
         fs::remove_dir_all(&base).unwrap();
     }

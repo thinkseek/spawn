@@ -396,6 +396,34 @@ check "external inherited slot binaries match spawn" bash -c '
   cmp -s "$2/bin/spawn-gate-linux-x86_64" "$1/bin/spawn-gate-linux-x86_64" &&
   cmp -s "$2/bin/spawn-gate-linux-aarch64" "$1/bin/spawn-gate-linux-aarch64"' _ "$ext_gen" "$sp_gen"
 
+# External mission repo with a feature registry: the baseline smoke check must
+# judge the committed tree, not the injected gate harness overlay (which would
+# otherwise show up as wild files and fail every automatic controller refresh).
+ext_miss=$scratch/extmission; git init -q "$ext_miss"
+mkdir -p "$ext_miss/rsi/scenarios" "$ext_miss/docs/feature-map"
+mk_exec "$ext_miss/rsi/scenarios/check-features.sh" '#!/bin/sh
+set -eu
+"$SPAWN_BIN" features check'
+printf '{"scenarios":["001.sh"]}\n' >"$ext_miss/docs/feature-map/registry.json"
+mk_exec "$ext_miss/rsi/scenarios/001.sh" '#!/bin/sh
+echo ext-mission'
+mk_exec "$scratch/fake-spawn-mission" '#!/bin/sh
+[ "$1" = features ] && [ "$2" = check ] || exit 2
+for p in scripts/rsi/gate.sh scripts/disk.sh scripts/stage.sh scripts/pg-url.sh \
+  deploy/gate-env.sh deploy/gate/helper.sh; do
+  [ ! -e "$p" ] || { echo "wild overlay file $p" >&2; exit 1; }
+done
+grep -q 001.sh docs/feature-map/registry.json'
+git -C "$ext_miss" add -A && git -C "$ext_miss" -c user.name=t -c user.email=t@t commit -qm M1
+M1=$(git -C "$ext_miss" rev-parse HEAD)
+rc=0; SPAWN_BIN="$scratch/fake-spawn-mission" ctl update extmission "$ext_miss/.git" "$M1" >/dev/null 2>"$scratch/extmission.err" || rc=$?
+assert_eq "external mission update with registry succeeds" "$rc" "0"
+assert_eq "external mission update switched current" "$(readlink "$dir/extmission")" "extmission-$M1"
+assert_grep "external mission smoke passed before overlay" "baseline smoke passed" "$scratch/extmission.err"
+assert_grep "external mission overlay still applied" "overlaid default gate harness" "$scratch/extmission.err"
+check "external mission overlay files landed after smoke" bash -c '
+  [ -f "$1/scripts/rsi/gate.sh" ] && [ -f "$1/deploy/gate-env.sh" ] && [ -f "$1/deploy/gate/helper.sh" ]' _ "$dir/extmission"
+
 ext_own=$scratch/extown; git init -q "$ext_own"
 mkdir -p "$ext_own/rsi/scenarios" "$ext_own/scripts/rsi"
 echo ok >"$ext_own/rsi/scenarios/001.sh"

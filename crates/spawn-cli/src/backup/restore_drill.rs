@@ -874,6 +874,50 @@ fn parse_heads(value: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// True when the live source repo is gone and no non-dropped mission still
+/// references it: the bundle merely archives a dropped mission.
+fn archived_dropped_source(source: &str, missions: &Value) -> bool {
+    !Path::new(source).exists()
+        && !missions.as_array().into_iter().flatten().any(|mission| {
+            mission["state"].as_str() != Some("dropped")
+                && mission["sources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s.as_str() == Some(source))
+        })
+}
+
+fn skip_archived_dropped(
+    store: &spawn_postgres::PostgresStore,
+    source: &str,
+    mirror: &Path,
+    lines: &mut Vec<String>,
+    mismatches: &mut Vec<String>,
+) -> bool {
+    if Path::new(source).exists()
+        || !store
+            .mission_board(i64::MAX)
+            .is_ok_and(|board| archived_dropped_source(source, &board["missions"]))
+    {
+        return false;
+    }
+    if let Err(e) = run_fsck(mirror) {
+        let e = cap_chars(&e, 2000);
+        lines.push(format!(
+            "restore-drill: missions {source}: archived dropped mission mirror is not fsck-clean: {e}"
+        ));
+        mismatches.push(format!(
+            "{source}: archived dropped mission mirror is not fsck-clean: {e}"
+        ));
+        return true;
+    }
+    lines.push(format!(
+        "restore-drill: missions {source}: archived dropped mission (clean fsck, skipped live ref comparison)"
+    ));
+    true
+}
+
 fn restore_repos(
     store: &spawn_postgres::PostgresStore,
     root: &Path,
@@ -912,6 +956,9 @@ fn restore_repos(
         };
         if let Some(note) = restored {
             lines.push(format!("restore-drill: missions {source}: {note}"));
+        }
+        if skip_archived_dropped(store, source, &mirror, lines, mismatches) {
+            continue;
         }
         let live_read = super::recoverable::prepare_source_for_bundle(store, root, source)
             .and_then(|prepared| {
@@ -2270,10 +2317,11 @@ mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::{
         Chain, ChainKey, DrillDir, GIT_HARDENING, GIT_PACK_MEMORY, GIT_READ_MEMORY, Only, Outcome,
-        chain_key, chain_of, clone_command, compare_refs, compare_transcripts, drill_parent,
-        fetch_command, floor_refusal, fsck_command, fsck_restored_mirror, is_pack_rev_index_error,
-        judge_by_record, memory_diagnostics, missions_members, only_of, outcome, pack_hashes,
-        restore_repo, run_fsck, sha256_prefix, transcripts_bytes, transcripts_members,
+        archived_dropped_source, chain_key, chain_of, clone_command, compare_refs,
+        compare_transcripts, drill_parent, fetch_command, floor_refusal, fsck_command,
+        fsck_restored_mirror, is_pack_rev_index_error, judge_by_record, memory_diagnostics,
+        missions_members, only_of, outcome, pack_hashes, restore_repo, run_fsck, sha256_prefix,
+        transcripts_bytes, transcripts_members,
     };
     use crate::backup::BundleRecord;
     use crate::commit_now::CommitNow;
@@ -2525,6 +2573,41 @@ mod tests {
             let early = compare_transcripts(&r2, &l2, now_ms - 3_600_000, 14 * 86_400_000).unwrap();
             assert_eq!((early.new, early.outside), (3, 0));
         }
+    }
+
+    #[test]
+    fn drill_missions_archived_dropped_source_contract() {
+        let own = Own::new("dropped-source");
+        let missing = own.0.join("game-10001.git").display().to_string();
+        let dropped = json!([
+            {"id": 17, "state": "dropped", "sources": [missing]},
+            {"id": 3, "state": "done", "sources": ["/srv/other.git"]},
+        ]);
+        assert!(archived_dropped_source(&missing, &dropped));
+
+        // No mission references it at all: also archived.
+        assert!(archived_dropped_source(&missing, &json!([])));
+
+        // A live (open/active/paused/done) mission referencing a missing source
+        // keeps the strict live comparison.
+        for state in ["open", "active", "done", "paused"] {
+            let live = json!([{"id": 18, "state": state, "sources": [missing]}]);
+            assert!(
+                !archived_dropped_source(&missing, &live),
+                "state {state} must not be treated as an archived dropped mission"
+            );
+        }
+        let dropped_other =
+            json!([{"id": 19, "state": "dropped", "sources": [missing, "/other.git"]}]);
+        assert!(archived_dropped_source(&missing, &dropped_other));
+
+        // An existing live source path is never archived, even when its only
+        // mission is dropped.
+        let present = own.0.join("game-10002.git");
+        fs::create_dir(&present).unwrap();
+        let present_s = present.display().to_string();
+        let only_dropped = json!([{"id": 20, "state": "dropped", "sources": [present_s]}]);
+        assert!(!archived_dropped_source(&present_s, &only_dropped));
     }
 
     #[test]
