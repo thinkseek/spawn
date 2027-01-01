@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde_json::{Map, Value, json};
 use spawn_core::command::{CommandAction, Submission};
@@ -1504,6 +1505,164 @@ fn step_grading_rsi(
     }
 }
 
+pub(super) const COMPRESS_RSI_COOLDOWN_SECS: i64 = 7 * 24 * 3_600;
+const COMPRESS_RSI_MAX_CANDIDATES: usize = 3;
+
+pub(super) fn plan_compress_rsi_wakes(
+    report: &Value,
+    last_woken_secs: &BTreeMap<String, i64>,
+    now: i64,
+    cooldown_secs: i64,
+) -> Vec<Value> {
+    let coupling = &report["coupling"];
+    if coupling["compress_history_due"].as_bool() != Some(true) {
+        return Vec::new();
+    }
+    coupling["compress_candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            let module = c["module"].as_str().unwrap_or("");
+            !module.is_empty()
+                && last_woken_secs
+                    .get(module)
+                    .is_none_or(|&prev| now.saturating_sub(prev) >= cooldown_secs)
+        })
+        .take(COMPRESS_RSI_MAX_CANDIDATES)
+        .cloned()
+        .collect()
+}
+
+pub(super) fn format_compress_rsi_wake(report: &Value, wakes: &[Value]) -> String {
+    let c = &report["coupling"];
+    let win = c["analyzed_commits"].as_u64().unwrap_or(0);
+    let cross = c["cross_crate_commits"].as_u64().unwrap_or(0);
+    let mut out = format!(
+        "[compress-rsi] {} module(s) exceeded coupling/headroom compression triggers \
+         (window={win} commits, cross_crate={cross}). Dispatch one scoped zero-behavior-change \
+         refactor on Mission #1 (`RSI compress: <module>`) to fold scattered patches into clean \
+         abstractions and lower coupling/file-cap ratchets:\n",
+        wakes.len()
+    );
+    for cand in wakes {
+        let module = cand["module"].as_str().unwrap_or("unknown");
+        let debt = cand["cochange_debt"].as_f64().unwrap_or(0.0);
+        let radius = cand["avg_cochange_radius"].as_f64().unwrap_or(0.0);
+        let fan_in = cand["fan_in"].as_u64().unwrap_or(0);
+        let fan_out = cand["fan_out"].as_u64().unwrap_or(0);
+        let headroom = cand["min_headroom"]
+            .as_i64()
+            .map_or_else(|| "n/a".into(), |h| h.to_string());
+        let reasons: Vec<_> = cand["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let _ = writeln!(
+            out,
+            "- {module}: debt={debt:.1} radius={radius:.2} fan={fan_in}/{fan_out} \
+             headroom={headroom} triggers=[{}]",
+            reasons.join(",")
+        );
+    }
+    out
+}
+
+fn find_compress_health_script(st: &PostgresStore) -> Option<PathBuf> {
+    for key in ["SPAWN_COMPRESS_RSI_REPO", "SPAWN_REPO"] {
+        if let Some(raw) = env_value(key) {
+            let p = PathBuf::from(raw.trim()).join("scripts/check-code-health.py");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(Some(m1)) = st.mission_by_id(RSI_REPAIR_MISSION_ID)
+        && let Some(src) = m1["sources"][0].as_str()
+    {
+        let p = Path::new(src).join("scripts/check-code-health.py");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn step_compress_rsi(
+    st: &PostgresStore,
+    state: &mut Map<String, Value>,
+    now: i64,
+    snap_only: bool,
+) -> String {
+    let iv = env_i64(
+        "COMPRESS_RSI_INTERVAL_SECS",
+        "SPAWN_COMPRESS_RSI_INTERVAL_SECS",
+        86_400,
+    );
+    if iv <= 0 {
+        return "disabled".into();
+    }
+    let last = state
+        .get("compress_rsi_last_scan")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if !snap_only && now.saturating_sub(last) < iv {
+        return "debounced".into();
+    }
+    let Some(script) = find_compress_health_script(st) else {
+        return "no-repo".into();
+    };
+    let Ok(out) = Command::new("python3")
+        .arg(&script)
+        .args(["--coupling", "--json"])
+        .output()
+    else {
+        return "exec failed".into();
+    };
+    if !out.status.success() {
+        return "probe failed".into();
+    }
+    let Ok(report) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return "parse failed".into();
+    };
+    let due = report["coupling"]["compress_history_due"]
+        .as_bool()
+        .unwrap_or(false);
+    let mut woken: BTreeMap<String, i64> = state
+        .get("compress_rsi_last_woken")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let wakes = plan_compress_rsi_wakes(&report, &woken, now, COMPRESS_RSI_COOLDOWN_SECS);
+    if snap_only {
+        return format!("due={due} pending={}", wakes.len());
+    }
+    state.insert("compress_rsi_last_scan".into(), json!(now));
+    if wakes.is_empty() {
+        return format!("clear (due={due})");
+    }
+    let text = format_compress_rsi_wake(&report, &wakes);
+    let target = ("agent_supervisor", "session_supervisor");
+    match submit_patrol_input(st, target, &format!("compress-rsi-{now}"), text) {
+        Ok(id) => {
+            let mods: Vec<_> = wakes
+                .iter()
+                .filter_map(|w| w["module"].as_str())
+                .filter(|s| !s.is_empty())
+                .collect();
+            woken.extend(mods.iter().map(|&s| (s.to_string(), now)));
+            state.insert("compress_rsi_last_woken".into(), json!(woken));
+            format!("woke supervisor #{id} ({})", mods.join(","))
+        }
+        Err(err) => {
+            eprintln!("ops-patrol compress-rsi: {err}");
+            "submit failed".into()
+        }
+    }
+}
+
 pub(super) fn run(args: &[String]) -> Result<i32, String> {
     let snap_only = match args {
         [] => false,
@@ -1560,9 +1719,13 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         Some(st) => step_grading_rsi(st, &mut state, now, snap_only),
         None => "no-db".into(),
     };
+    let compress_rsi_txt = match store.as_ref() {
+        Some(st) => step_compress_rsi(st, &mut state, now, snap_only),
+        None => "no-db".into(),
+    };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== effect_probes ==\n{effect_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n== grading_rsi ==\n{grading_rsi_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== effect_probes ==\n{effect_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n== grading_rsi ==\n{grading_rsi_txt}\n== compress_rsi ==\n{compress_rsi_txt}\n"
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

@@ -220,11 +220,13 @@ when blocked by owner-only credentials/grants/deploy/data/money boundaries, need
 decision, or unable to resolve within bounded attempts (the 4h / cycle-cap backstop also \
 surfaces unresolved alerts automatically if you stall or go down).
 
-External-driven RSI (platform self-repair): when `[friction-rsi]`, `[grading-rsi]`, `[friction-analyst]`, the \
+External-driven RSI (platform self-repair): when `[friction-rsi]`, `[grading-rsi]`, `[compress-rsi]`, `[friction-analyst]`, the \
 `ops` resident, or recurring cross-mission operational alerts surface a reproducible Spawn \
 platform defect while external missions are delivering features (while database, host, and \
 network are healthy), treat it as the third closed-loop self-healing path into Spawn's own \
-mission (`Mission #1`). On `[grading-rsi]`, inspect failing task/gate/timing evidence for root \
+mission (`Mission #1`). On `[compress-rsi]`, deduplicate by module and dispatch one scoped \
+zero-behavior-change refactor task titled \"RSI compress: <module>\" on `Mission #1` to fold \
+accumulated patches into lower-coupling modules and tighten file-cap ratchets. On `[grading-rsi]`, inspect failing task/gate/timing evidence for root \
 cause before acting; use `spawn_grading_cool` or a scoped `Mission #1` repair task for code or \
 routing defects, and escalate owner-only catalog writes (`spawn grade disable`/`unlock`) or \
 billing changes with a \"For the owner:\" line carrying that evidence. Deduplicate against \
@@ -1008,6 +1010,8 @@ mod tests {
             // External-driven RSI platform self-repair loop
             "External-driven RSI (platform self-repair)",
             "`[friction-rsi]`",
+            "`[compress-rsi]`",
+            "RSI compress:",
             "`Mission #1`",
             "RSI repair:",
             "--mission 1 --kind ephemeral",
