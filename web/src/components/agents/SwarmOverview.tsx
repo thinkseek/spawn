@@ -1679,46 +1679,56 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   }}
                   title={rowTitle}
                   className={cx(
-                    "cv-auto presence-card sp-press group flex min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11",
+                    "cv-auto presence-card sp-press group flex min-w-0 flex-col gap-1 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11 sm:flex-row sm:items-center sm:gap-2",
                     "hover:bg-surface-hover/40",
                     FOCUS_RING,
                   )}
                 >
-                  <PulseDot tone={bucketPulseTone(item.bucket)} animated={item.bucket === "attention" || (item.bucket === "working" && idx < SWARM_COMPACT_ANIMATED_PULSE_CAP)} size="sm" />
-                  <span className="min-w-0 max-w-[160px] shrink truncate text-caption font-semibold text-foreground sm:max-w-[200px]">
-                    {item.name}
-                  </span>
-                  <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0">
-                    {item.roleLabel}
-                  </Badge>
-                  {engineLabel && (
-                    <span className="hidden shrink-0 rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border sm:inline">
-                      {engineLabel}
+                  <div className="flex w-full min-w-0 items-center gap-2 sm:contents">
+                    <span className="inline-flex shrink-0 items-center sm:order-1">
+                      <PulseDot tone={bucketPulseTone(item.bucket)} animated={item.bucket === "attention" || (item.bucket === "working" && idx < SWARM_COMPACT_ANIMATED_PULSE_CAP)} size="sm" />
                     </span>
-                  )}
-                  <span className="max-w-20 shrink-0 truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-muted-foreground">
-                    {item.node}
-                  </span>
-                  <PresenceStatusPill presence={presence} locale={locale} />
-                  <SwarmLeaseBadge lease={item.controlLease} locale={locale} />
-                  <span className="hidden min-w-0 flex-1 items-center overflow-hidden md:flex">
-                    {presence.target ? (
-                      <span data-presence-target="" className="presence-target-chip inline-block min-w-0 max-w-[260px] truncate rounded border px-1.5 py-px font-mono text-[10px]">
-                        {presence.target}
+                    <span className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground sm:order-2 sm:max-w-[200px] sm:flex-none">
+                      {item.name}
+                    </span>
+                    <span className="inline-flex shrink-0 items-center sm:order-5">
+                      <PresenceStatusPill presence={presence} locale={locale} />
+                    </span>
+                    <span className="shrink-0 text-[11px] font-medium text-muted-foreground sm:hidden" aria-hidden="true">↗</span>
+                  </div>
+                  <div className="flex w-full min-w-0 items-center gap-1.5 pl-3.5 sm:contents">
+                    <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0 sm:order-3">
+                      {item.roleLabel}
+                    </Badge>
+                    {engineLabel && (
+                      <span className="hidden shrink-0 rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border sm:order-4 sm:inline">
+                        {engineLabel}
                       </span>
-                    ) : (
-                      <span className="min-w-0 truncate text-micro text-muted-foreground">{presence.detail}</span>
                     )}
-                  </span>
-                  {item.sinceMs !== null && (
-                    <span className="tnum hidden shrink-0 text-[10px] text-faint-foreground lg:inline">{relativeTime(item.sinceMs, locale)}</span>
-                  )}
-                  <span className="ml-auto shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                    <span className="hidden sm:inline">
+                    <span className="max-w-24 shrink-0 truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-muted-foreground sm:order-4 sm:max-w-20">
+                      {item.node}
+                    </span>
+                    {item.controlLease && (
+                      <span className="inline-flex shrink-0 items-center sm:order-6">
+                        <SwarmLeaseBadge lease={item.controlLease} locale={locale} />
+                      </span>
+                    )}
+                    <span className="flex min-w-0 flex-1 items-center overflow-hidden sm:order-7 sm:hidden md:flex">
+                      {presence.target ? (
+                        <span data-presence-target="" className="presence-target-chip inline-block min-w-0 max-w-full truncate rounded border px-1.5 py-px font-mono text-[10px] md:max-w-[260px]">
+                          {presence.target}
+                        </span>
+                      ) : (
+                        <span className="min-w-0 truncate text-micro text-muted-foreground">{presence.detail}</span>
+                      )}
+                    </span>
+                    {item.sinceMs !== null && (
+                      <span className="tnum shrink-0 text-[10px] text-faint-foreground sm:order-8 sm:hidden lg:inline">{relativeTime(item.sinceMs, locale)}</span>
+                    )}
+                    <span className="ml-auto hidden shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground sm:order-9 sm:inline">
                       {item.terminalAddress ? (!item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : item.isT3 ? <span className="inline-flex items-center gap-1"><MessageSquare size={11} aria-hidden="true" /><span>{t("打开对话 ↗", "Open Chat ↗")}</span></span> : t("打开终端 ↗", "Open Terminal ↗")) : t("查看 ↗", "Inspect ↗")}
                     </span>
-                    <span className="sm:hidden" aria-hidden="true">↗</span>
-                  </span>
+                  </div>
                 </button>
               );
             })}

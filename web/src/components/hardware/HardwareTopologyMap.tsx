@@ -148,11 +148,13 @@ export function HardwareTopologyMap(p: {
                   <circle cx={hub.x} cy={hub.y} r={r + 5.5} fill="none" stroke={selected ? "var(--accent)" : fill} strokeWidth={selected ? 1.6 : 1} opacity={selected ? 0.9 : 0.35} />
                 )}
                 <circle cx={hub.x} cy={hub.y} r={r} fill={fill} stroke="var(--surface)" strokeWidth="1.8" />
-                <line x1={hub.x} y1={hub.y} x2={lx + (textAnchor === "end" ? 3 : -3)} y2={ly} stroke="var(--line-strong)" strokeWidth="0.75" opacity="0.75" />
-                <text x={lx} y={ly - 1} textAnchor={textAnchor} fill="var(--ink)" style={{ ...HALO, fontSize: "10.5px", fontWeight: 600 }}>{titleText}</text>
-                <text x={lx} y={ly + 11} textAnchor={textAnchor} fill={hub.tone === "warn" ? "var(--wait-ink)" : hub.tone === "bad" ? "var(--fail-ink)" : "var(--ink-2)"} style={{ ...HALO, fontSize: "9.5px", fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}>
-                  {hubMetricText(hub, locale)}
-                </text>
+                <g className="hidden sm:block">
+                  <line x1={hub.x} y1={hub.y} x2={lx + (textAnchor === "end" ? 3 : -3)} y2={ly} stroke="var(--line-strong)" strokeWidth="0.75" opacity="0.75" />
+                  <text x={lx} y={ly - 1} textAnchor={textAnchor} fill="var(--ink)" style={{ ...HALO, fontSize: "10.5px", fontWeight: 600 }}>{titleText}</text>
+                  <text x={lx} y={ly + 11} textAnchor={textAnchor} fill={hub.tone === "warn" ? "var(--wait-ink)" : hub.tone === "bad" ? "var(--fail-ink)" : "var(--ink-2)"} style={{ ...HALO, fontSize: "9.5px", fontFamily: "var(--font-mono)", fontVariantNumeric: "tabular-nums" }}>
+                    {hubMetricText(hub, locale)}
+                  </text>
+                </g>
               </g>
             );
           })}
