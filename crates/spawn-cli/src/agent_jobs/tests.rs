@@ -280,3 +280,650 @@ fn resident_continuity_cross_node_and_cross_engine() {
         );
     }
 }
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "spawn-agent-jobs-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@local")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@local")
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn make_git_fixture(tmp: &Path) -> (PathBuf, String, String, Vec<u8>, String, Vec<u8>) {
+    let source = tmp.join("source.git");
+    let work = tmp.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(
+        tmp,
+        &["init", "--bare", "-b", "main", source.to_str().unwrap()],
+    );
+    run_git(&work, &["init", "-b", "main"]);
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    run_git(&work, &["add", "base.txt"]);
+    run_git(&work, &["commit", "-m", "base commit"]);
+    let base = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(
+        &work,
+        &["remote", "add", "origin", source.to_str().unwrap()],
+    );
+    run_git(&work, &["push", "origin", "main"]);
+
+    // Child commit descending from `base`.
+    std::fs::write(work.join("child.txt"), "child\n").unwrap();
+    run_git(&work, &["add", "child.txt"]);
+    run_git(&work, &["commit", "-m", "child commit"]);
+    let child = run_git(&work, &["rev-parse", "HEAD"]);
+    let child_bundle_path = tmp.join("child.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            child_bundle_path.to_str().unwrap(),
+            &format!("{base}..{child}"),
+            "HEAD",
+        ],
+    );
+    let child_bundle = std::fs::read(&child_bundle_path).unwrap();
+
+    // Unrelated orphan commit (not descended from `base`).
+    run_git(&work, &["checkout", "--orphan", "orphan"]);
+    run_git(&work, &["rm", "-rf", "."]);
+    std::fs::write(work.join("orphan.txt"), "orphan\n").unwrap();
+    run_git(&work, &["add", "orphan.txt"]);
+    run_git(&work, &["commit", "-m", "orphan commit"]);
+    let orphan = run_git(&work, &["rev-parse", "HEAD"]);
+    let orphan_bundle_path = tmp.join("orphan.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            orphan_bundle_path.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let orphan_bundle = std::fs::read(&orphan_bundle_path).unwrap();
+    (source, base, child, child_bundle, orphan, orphan_bundle)
+}
+
+struct ReturnedFixture<'a> {
+    job_id: &'a str,
+    head: &'a str,
+    report: &'a str,
+    bundle: Option<&'a [u8]>,
+    log: &'a [u8],
+}
+
+fn write_result_dir(
+    results_root: &Path,
+    lease_epoch: i64,
+    base: &str,
+    ret: &ReturnedFixture<'_>,
+) -> (Value, String, String, i64) {
+    let dir = results_root.join(format!("{}.{lease_epoch}", ret.job_id));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (bundle_bytes, bundle_sha256) = match ret.bundle {
+        Some(bytes) => {
+            std::fs::write(dir.join(BUNDLE), bytes).unwrap();
+            (bytes.len() as u64, sha256_hex(bytes))
+        }
+        None => (0, EMPTY_SHA256.to_string()),
+    };
+    let log_sha256 = sha256_hex(ret.log);
+    let meta = ResultMeta {
+        v: 1,
+        job_id: ret.job_id.to_string(),
+        lease_epoch: u64::try_from(lease_epoch).unwrap(),
+        exit_code: Some(0),
+        signal: None,
+        termination: Termination::Ran,
+        seconds: 300,
+        verdict_raw: None,
+        stdout_bytes: ret.log.len() as u64,
+        log_bytes: ret.log.len() as u64,
+        log_sha256: log_sha256.clone(),
+        truncated: None,
+        inputs: None,
+        env: None,
+        wrapper_error: None,
+        agent_return: Some(AgentReturn {
+            base: base.to_string(),
+            head: ret.head.to_string(),
+            bundle_bytes,
+            bundle_sha256,
+            report: ret.report.to_string(),
+        }),
+        tmpfs_peak_mb: None,
+    };
+    let bytes = meta.to_bytes();
+    let result_sha256 = sha256_hex(&bytes);
+    std::fs::write(dir.join("meta.json"), &bytes).unwrap();
+    std::fs::write(dir.join("log"), ret.log).unwrap();
+    (
+        serde_json::to_value(&meta).unwrap(),
+        result_sha256,
+        log_sha256,
+        i64::try_from(ret.log.len()).unwrap(),
+    )
+}
+
+struct ReturnHarness {
+    schema: spawn_postgres::testing::TestSchema,
+    store: PostgresStore,
+    root: PathBuf,
+    artifacts: PathBuf,
+    results_dir: PathBuf,
+    results: AgentResults,
+    source: PathBuf,
+    mission: i64,
+    base: String,
+    child: String,
+    child_bundle: Vec<u8>,
+    orphan: String,
+    orphan_bundle: Vec<u8>,
+    nodes: [String; 2],
+    cmd_seq: i64,
+}
+
+impl ReturnHarness {
+    fn new(label: &str, tmp: &Path) -> Self {
+        let (source, base, child, child_bundle, orphan, orphan_bundle) = make_git_fixture(tmp);
+        let root = tmp.join("root");
+        let artifacts = tmp.join("artifacts");
+        let results_dir = tmp.join("results");
+        for dir in [&root, &artifacts, &results_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join(".spawn-workspace-backend"), "d6\n").unwrap();
+        std::fs::write(results_dir.join(".spool.lock"), "").unwrap();
+        let schema = spawn_postgres::testing::TestSchema::new(label);
+        let store = schema.store();
+        let mut nodes = [String::new(), String::new()];
+        for (idx, name) in ["n252", "n199"].into_iter().enumerate() {
+            let spec = json!({
+                "v": 1,
+                "name": name,
+                "capacities_total": {"agent_claude": 2},
+                "versions": {"spawn-hc": "94e5bc16", "agent-runtime": "2", "agent-jail": "1"},
+                "labels": ["sandbox:namespace"],
+            });
+            let seed = u8::try_from(idx + 1).unwrap();
+            let (token, pubkey) = ([seed; 32], [seed.wrapping_add(100); 32]);
+            let spec_sha = sha256_hex(&serde_json::to_vec(&spec).unwrap());
+            store
+                .node_enroll_token(name, None, &token, 600_000)
+                .unwrap();
+            let enrolled = store
+                .node_gw_enroll(
+                    &spawn_postgres::NodeEnroll {
+                        token_sha256: &token,
+                        pubkey: &pubkey,
+                        boot_id: "00000000000000018796a5b4c3d2e1f0",
+                        spec_sha256: &spec_sha,
+                        spec: &spec,
+                    },
+                    |ans| ans["ok"] == true,
+                )
+                .unwrap();
+            assert!(enrolled.committed, "{}", enrolled.answer);
+            nodes[idx] = enrolled.answer["node_id"].as_str().unwrap().to_string();
+        }
+        let mission = store
+            .mission_add("m-return-test", &json!([source.to_str().unwrap()]), "owner")
+            .unwrap();
+        let art_str = artifacts.to_string_lossy().to_string();
+        let res_str = results_dir.to_string_lossy().to_string();
+        let results = AgentResults::configured(&root, &|k| match k {
+            "SPAWN_NODE_ARTIFACTS" => Some(art_str.clone()),
+            "SPAWN_NODE_RESULTS" => Some(res_str.clone()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        Self {
+            schema,
+            store,
+            root,
+            artifacts,
+            results_dir,
+            results,
+            source,
+            mission,
+            base,
+            child,
+            child_bundle,
+            orphan,
+            orphan_bundle,
+            nodes,
+            cmd_seq: 1,
+        }
+    }
+
+    fn admin(&self) -> postgres::Client {
+        let mut client =
+            postgres::Client::connect(self.schema.url(), postgres::NoTls).expect("admin client");
+        client
+            .batch_execute(&format!("set search_path to {}", self.schema.name()))
+            .expect("select test schema");
+        client
+    }
+
+    fn assign_task(&self, brief: &str) -> (i64, String) {
+        let task = self
+            .store
+            .task_assign(self.mission, "ephemeral", "w", brief, "default")
+            .unwrap();
+        let facts = TaskFacts::read(&self.store, task).unwrap();
+        (task, facts.agent_id)
+    }
+
+    fn stage_completed(&mut self, task: i64, node_idx: usize, ret: &ReturnedFixture<'_>) {
+        let (result, result_sha256, log_sha256, log_bytes) =
+            write_result_dir(&self.results_dir, 1, &self.base, ret);
+        self.cmd_seq += 1;
+        let mut db = self.admin();
+        let spec = json!({"timeout_s": 14_400, "inputs": {"engine": "claude"}});
+        db.execute(
+            "insert into spawn_remote_jobs \
+             (job_id, kind, state, mission_id, task_id, node_id, base_commit, lease_epoch, attempts, max_attempts, spec, enqueued_at_ms, finished_at_ms, exit_code, result, result_sha256, log_sha256, log_bytes) \
+             values ($1, 'agent', 'completed', $2, $3, $4, $5, 1, 1, 3, $6, 1000, 2000, 0, $7, $8, $9, $10)",
+            &[
+                &ret.job_id,
+                &self.mission,
+                &task,
+                &self.nodes[node_idx],
+                &self.base,
+                &spec,
+                &result,
+                &result_sha256,
+                &log_sha256,
+                &log_bytes,
+            ],
+        )
+        .unwrap();
+        db.query_one(
+            "select spawn_control_record($1)",
+            &[&json!({"type": "task.delivered", "id": task, "command_id": self.cmd_seq, "remote_job": ret.job_id})],
+        )
+        .unwrap();
+    }
+
+    fn collect_all(&self) -> Vec<(String, Collected)> {
+        let art_str = self.artifacts.to_string_lossy().to_string();
+        let res_str = self.results_dir.to_string_lossy().to_string();
+        collect(&self.store, &self.root, &self.results, &|k| match k {
+            "SPAWN_NODE_ARTIFACTS" => Some(art_str.clone()),
+            "SPAWN_NODE_RESULTS" => Some(res_str.clone()),
+            _ => None,
+        })
+    }
+
+    fn task_row(&self, task: i64) -> (String, i32, i32, Option<String>) {
+        let row = self
+            .admin()
+            .query_one(
+                "select state, revisions, quality_rejections, review_note from mission_tasks where id = $1",
+                &[&task],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2), row.get(3))
+    }
+
+    fn host_fault_count(&self) -> i64 {
+        self.admin()
+            .query_one(
+                "select count(*) from spawn_events where event_name = 'remote_job.host_fault'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    }
+
+    fn node_strikes(&self, name: &str) -> (i32, bool) {
+        let row = self
+            .admin()
+            .query_one(
+                "select host_fault_strikes, degraded from spawn_node_state where name = $1",
+                &[&name],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    fn job_state(&self, job_id: &str) -> String {
+        self.admin()
+            .query_one(
+                "select state from spawn_remote_jobs where job_id = $1",
+                &[&job_id],
+            )
+            .unwrap()
+            .get(0)
+    }
+
+    fn source_has_branch(&self, agent: &str) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args([
+                "--git-dir",
+                self.source.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/spawn/{agent}"),
+            ])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+#[test]
+fn return_classification_helpers_cover_empty_unrelated_and_classifier_trip() {
+    assert!(is_empty_report(""));
+    assert!(is_empty_report("  \n\t "));
+    assert!(is_empty_report(NO_REPORT_PLACEHOLDER));
+    assert!(!is_empty_report("done: fixed bug"));
+
+    assert_eq!(
+        classify_unrelated_head(""),
+        RefusalKind::EmptyReportUnrelatedHead
+    );
+    assert_eq!(
+        classify_unrelated_head("  "),
+        RefusalKind::EmptyReportUnrelatedHead
+    );
+    assert_eq!(
+        classify_unrelated_head("summary"),
+        RefusalKind::UnrelatedHead
+    );
+
+    let mut meta = sample_meta(JOB, None);
+    let mut same_base = meta.agent_return.clone().unwrap();
+    same_base.head = same_base.base.clone();
+    same_base.bundle_bytes = 0;
+    same_base.bundle_sha256 = EMPTY_SHA256.to_string();
+    same_base.report = String::new();
+    assert_eq!(
+        classify_empty_same_base(&meta, &same_base, Some(EmptyExitCause::NoProgress {})),
+        Some(RefusalKind::EmptyReport)
+    );
+    assert_eq!(
+        classify_empty_same_base(
+            &meta,
+            &same_base,
+            Some(EmptyExitCause::ClassifierTrip {
+                matched_rule: "cannot_help_with_that"
+            })
+        ),
+        Some(RefusalKind::ClassifierTrip {
+            matched_rule: "cannot_help_with_that"
+        })
+    );
+    meta.exit_code = Some(1);
+    assert_eq!(classify_empty_same_base(&meta, &same_base, None), None);
+    meta.exit_code = Some(0);
+    same_base.report = "already solved on base".to_string();
+    assert_eq!(classify_empty_same_base(&meta, &same_base, None), None);
+}
+
+#[test]
+fn unrelated_head_and_empty_report_bounce_without_poison_or_landing() {
+    let tmp = TempDir::new("unrelated_bounce");
+    let mut h = ReturnHarness::new("unrelated_bounce", &tmp.0);
+    let (task, agent) = h.assign_task("fix empty report unrelated head");
+
+    let (orphan, orphan_bundle, base) = (h.orphan.clone(), h.orphan_bundle.clone(), h.base.clone());
+    let ret = |job_id, head, report, bundle| ReturnedFixture {
+        job_id,
+        head,
+        report,
+        bundle,
+        log: b"log\n",
+    };
+
+    // 1. Two consecutive empty-report + unrelated-head returns across n252 then n199
+    //    (the exact live incident shape): must NOT strike, poison, dead_letter, or land.
+    let (j1, j2) = ("agent-9a32992206ff-2fdtus6p", "agent-df5d01476282-npglspbc");
+    h.stage_completed(task, 0, &ret(j1, &orphan, "", Some(&orphan_bundle)));
+    let out1 = h.collect_all();
+    match &out1[0].1 {
+        Collected::Unclaimed(why) => {
+            for needle in [
+                j1,
+                &format!("task={task}"),
+                &base,
+                &orphan,
+                "report_len=0",
+                "classification=empty_report_unrelated_head",
+            ] {
+                assert!(why.contains(needle), "missing {needle:?} in {why}");
+            }
+        }
+        other => panic!("expected Unclaimed bounce, got {other:?}"),
+    }
+    h.stage_completed(task, 1, &ret(j2, &orphan, "   ", Some(&orphan_bundle)));
+    assert!(matches!(&h.collect_all()[0].1, Collected::Unclaimed(_)));
+
+    // 2. Exit 0 with non-empty report but unrelated head: classified distinctly, never landed.
+    let (j3, rep3) = ("agent-9b4d10cc3e45-9rulqund", "did work on orphan branch");
+    h.stage_completed(task, 0, &ret(j3, &orphan, rep3, Some(&orphan_bundle)));
+    match &h.collect_all()[0].1 {
+        Collected::Unclaimed(why) => {
+            assert!(why.contains("classification=unrelated_head"), "{why}");
+            assert!(why.contains(&format!("report_len={}", rep3.len())), "{why}");
+        }
+        other => panic!("expected Unclaimed bounce, got {other:?}"),
+    }
+
+    // 3. Exit 0 with head == base and whitespace-only report: classified as empty_report.
+    let j4 = "agent-9b4d10cc3e45-empty001";
+    h.stage_completed(task, 1, &ret(j4, &base, "  \n ", None));
+    match &h.collect_all()[0].1 {
+        Collected::Unclaimed(why) => assert!(why.contains("classification=empty_report"), "{why}"),
+        other => panic!("expected Unclaimed bounce, got {other:?}"),
+    }
+
+    assert_eq!(
+        (
+            h.task_row(task).0.as_str(),
+            h.task_row(task).1,
+            h.task_row(task).2
+        ),
+        ("revise", 4, 0)
+    );
+    assert_eq!(h.host_fault_count(), 0);
+    assert_eq!(h.node_strikes("n252"), (0, false));
+    assert_eq!(h.node_strikes("n199"), (0, false));
+    for jid in [j1, j2, j3, j4] {
+        assert_eq!(h.job_state(jid), "completed", "{jid} must not dead_letter");
+    }
+    assert_eq!(h.source_has_branch(&agent), None);
+    assert_eq!(
+        h.store.task_remote_facts(task).unwrap().unwrap()["draft_only"],
+        json!(false)
+    );
+    assert!(
+        h.store
+            .remote_agent_revisions_waiting()
+            .unwrap()
+            .iter()
+            .any(|r| r.task_id == task)
+    );
+    let mirror = crate::sources::ensure_mirror_within(
+        &h.root,
+        Some(h.source.to_str().unwrap()),
+        crate::push::REMOTE_RETURN_PROBE_TIMEOUT,
+    )
+    .unwrap();
+    for jid in [j1, j2, j3] {
+        assert!(!mirror_holds(&mirror.to_string_lossy(), &format!("{RETURNS_REF}/{jid}")).unwrap());
+    }
+}
+
+#[test]
+fn unrelated_head_retry_budget_caps_without_dead_letter() {
+    let tmp = TempDir::new("unrelated_cap");
+    let mut h = ReturnHarness::new("unrelated_cap", &tmp.0);
+    let (task, agent) = h.assign_task("cap empty report unrelated head");
+    h.admin()
+        .execute(
+            "update mission_tasks set revisions = $1 where id = $2",
+            &[&MAX_AUTO_REMOTE_REVISIONS, &task],
+        )
+        .unwrap();
+    let j5 = "agent-9b4d10cc3e45-cap00001";
+    let (orphan, orphan_bundle) = (h.orphan.clone(), h.orphan_bundle.clone());
+    h.stage_completed(
+        task,
+        0,
+        &ReturnedFixture {
+            job_id: j5,
+            head: &orphan,
+            report: "",
+            bundle: Some(&orphan_bundle),
+            log: b"log\n",
+        },
+    );
+    assert!(matches!(&h.collect_all()[0].1, Collected::Unclaimed(_)));
+    assert_eq!(h.job_state(j5), "completed");
+    assert_eq!(h.host_fault_count(), 0);
+    assert_eq!(h.source_has_branch(&agent), None);
+    let dead_alerts: i64 = h
+        .admin()
+        .query_one(
+            "select count(*) from spawn_alerts where kind = 'remote_agent_dead_letter'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(dead_alerts, 0);
+    let alert = h
+        .admin()
+        .query_one(
+            "select kind, evidence from spawn_alerts where key = $1",
+            &[&format!("remote_agent_unreported:{j5}")],
+        )
+        .unwrap();
+    let ev: Value = alert.get(1);
+    assert_eq!(alert.get::<_, String>(0), "remote_agent_unreported");
+    assert_eq!(ev["classification"], json!("empty_report_unrelated_head"));
+    assert_eq!(ev["head"], json!(orphan));
+    assert_eq!(ev["report_len"], json!(0));
+}
+
+#[test]
+fn normal_success_and_valid_empty_report_succeed_and_ambiguous_head_fails_closed() {
+    let tmp = TempDir::new("normal_and_ambiguous");
+    let mut h = ReturnHarness::new("normal_and_ambiguous", &tmp.0);
+
+    // 1. Normal success: child commit + non-empty report.
+    let (t_ok, agent_ok) = h.assign_task("normal child commit");
+    let j_ok = "agent-111111111111-normal01";
+    let (child, child_bundle) = (h.child.clone(), h.child_bundle.clone());
+    h.stage_completed(
+        t_ok,
+        0,
+        &ReturnedFixture {
+            job_id: j_ok,
+            head: &child,
+            report: "fixed cleanly",
+            bundle: Some(&child_bundle),
+            log: b"ok\n",
+        },
+    );
+    let out_ok = h.collect_all();
+    assert_eq!(
+        out_ok,
+        vec![(
+            j_ok.to_string(),
+            Collected::Reported {
+                task: t_ok,
+                head: h.child.clone(),
+            }
+        )]
+    );
+    assert_eq!(h.task_row(t_ok).0, "reported");
+    assert_eq!(h.source_has_branch(&agent_ok), Some(h.child.clone()));
+
+    // 2. Valid descendant commit with empty report still succeeds (preserves contracted handoff flow).
+    let (t_empty_ok, agent_empty_ok) = h.assign_task("valid child commit empty report");
+    let j_empty_ok = "agent-222222222222-emptyok1";
+    h.stage_completed(
+        t_empty_ok,
+        1,
+        &ReturnedFixture {
+            job_id: j_empty_ok,
+            head: &child,
+            report: "",
+            bundle: Some(&child_bundle),
+            log: b"ok\n",
+        },
+    );
+    let out_empty_ok = h.collect_all();
+    assert_eq!(
+        out_empty_ok,
+        vec![(
+            j_empty_ok.to_string(),
+            Collected::Reported {
+                task: t_empty_ok,
+                head: h.child.clone(),
+            }
+        )]
+    );
+    let recorded_report: String = h
+        .admin()
+        .query_one(
+            "select report from mission_tasks where id = $1",
+            &[&t_empty_ok],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(recorded_report, NO_REPORT_PLACEHOLDER);
+    assert_eq!(h.source_has_branch(&agent_empty_ok), Some(h.child.clone()));
+
+    // 3. Ambiguous / unverifiable head fails closed (`Stop::Later`, never advances).
+    let mirror = crate::sources::ensure_mirror_within(
+        &h.root,
+        Some(h.source.to_str().unwrap()),
+        crate::push::REMOTE_RETURN_PROBE_TIMEOUT,
+    )
+    .unwrap();
+    let missing_head = "9".repeat(40);
+    let res = check_head(&mirror.to_string_lossy(), &h.base, &missing_head, "");
+    assert!(matches!(res, Err(Stop::Later(_))), "got {res:?}");
+}

@@ -1204,13 +1204,70 @@ fn assert_remote_report_refused_quality(store: &PostgresStore, client: &mut Clie
         .unwrap();
     let (eps2, _, ok2, drifts2) = store.episode_parity_report(Some(m), false).unwrap();
     assert!(ok2, "drifts2: {drifts2:?}");
-    let qr2 = |id| {
+    let eps_qr = |id| {
         eps2.iter()
             .find(|e| e.task_id == id)
             .unwrap()
             .quality_rejections
     };
-    assert_eq!((qr2(t_quality), qr2(t_non_quality)), (1, 0));
+    assert_eq!((eps_qr(t_quality), eps_qr(t_non_quality)), (1, 0));
+    assert_non_poisoning_refusal_kinds(store, client, m, &assign);
+}
+
+fn assert_non_poisoning_refusal_kinds(
+    store: &PostgresStore,
+    client: &mut Client,
+    m: i64,
+    assign: &dyn Fn(&str) -> i64,
+) {
+    for (idx, kind) in [
+        "empty_report",
+        "unrelated_head",
+        "empty_report_unrelated_head",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tid = assign(kind);
+        let jid = format!("agent-rr-{idx:02}");
+        client
+            .execute(
+                "insert into spawn_remote_jobs (job_id, kind, state, mission_id, task_id, spec, enqueued_at_ms) \
+                 values ($1, 'agent', 'completed', $2, $3, '{}'::jsonb, 1000)",
+                &[&jid, &m, &tid],
+            )
+            .unwrap();
+        client
+            .query_one(
+                "select spawn_control_record($1)",
+                &[&json!({"type": "task.delivered", "id": tid, "command_id": 30 + idx, "remote_job": jid})],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .task_remote_report_refused(tid, &jid, kind, 3, false, kind)
+                .unwrap(),
+            spawn_postgres::RemoteReportRefusedOutcome::Bounced { revisions: 1 }
+        );
+        let qr: i32 = client
+            .query_one(
+                "select quality_rejections from mission_tasks where id = $1",
+                &[&tid],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(qr, 0, "{kind} must not increment quality_rejections");
+        let facts = store.task_remote_facts(tid).unwrap().unwrap();
+        assert_eq!(
+            facts["draft_only"],
+            json!(false),
+            "{kind} must not be treated as draft_only"
+        );
+        let err = store
+            .task_remote_report_refused(tid, &jid, "bad", 3, false, "bogus_kind")
+            .expect_err("unknown refusal_kind must be rejected");
+        assert!(err.to_string().contains("22023"), "{err}");
+    }
 }
 
 #[test]

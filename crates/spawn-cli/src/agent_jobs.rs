@@ -94,6 +94,7 @@ const FLAGS: [&str; 7] = [
     "root",
 ];
 const BUNDLE: &str = "bundle";
+const NO_REPORT_PLACEHOLDER: &str = "(the remote agent wrote no report)";
 const RETURNS_REF: &str = "refs/spawn/node-returns";
 const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget ...]\n";
 const EMPTY_EXIT_TAIL: u64 = 8 * 1024;
@@ -1298,9 +1299,107 @@ pub(crate) enum Collected {
     Later(String),
 }
 
+fn is_empty_report(report: &str) -> bool {
+    let trimmed = report.trim();
+    trimmed.is_empty() || trimmed == NO_REPORT_PLACEHOLDER
+}
+
+fn classify_unrelated_head(report: &str) -> RefusalKind {
+    if is_empty_report(report) {
+        RefusalKind::EmptyReportUnrelatedHead
+    } else {
+        RefusalKind::UnrelatedHead
+    }
+}
+
+fn classify_empty_same_base(
+    meta: &ResultMeta,
+    returned: &AgentReturn,
+    empty_exit: Option<EmptyExitCause>,
+) -> Option<RefusalKind> {
+    if meta.exit_code != Some(0)
+        || meta.termination == Termination::TimedOut
+        || meta.signal.is_some()
+        || returned.head != returned.base
+        || !is_empty_report(&returned.report)
+    {
+        return None;
+    }
+    Some(match empty_exit {
+        Some(EmptyExitCause::ClassifierTrip { matched_rule }) => {
+            RefusalKind::ClassifierTrip { matched_rule }
+        }
+        _ => RefusalKind::EmptyReport,
+    })
+}
+
+fn format_return_evidence(
+    job_id: &str,
+    task: i64,
+    base: &str,
+    head: &str,
+    report_len: usize,
+    classification: &str,
+) -> String {
+    format!(
+        "job_id={job_id} task={task} base={base} head={head} report_len={report_len} \
+         classification={classification}"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReturnRejection {
+    kind: RefusalKind,
+    base: String,
+    head: String,
+    report_len: usize,
+}
+
+impl ReturnRejection {
+    fn describe(&self, job_id: &str, task: i64) -> (String, String) {
+        let classification = self.kind.as_str();
+        let evidence = format_return_evidence(
+            job_id,
+            task,
+            &self.base,
+            &self.head,
+            self.report_len,
+            classification,
+        );
+        let base = &self.base;
+        let head = &self.head;
+        let why = match self.kind {
+            RefusalKind::EmptyReportUnrelatedHead => format!(
+                "remote return rejected ({evidence}): exit returned an empty report and head \
+                 {head} is not descended from base {base}; the unrelated head was not pushed or \
+                 landed. Start from base {base}, commit directly on top of it (do not rebase or \
+                 switch to an unrelated history), and write `.spawn/report.md` before finishing."
+            ),
+            RefusalKind::UnrelatedHead => format!(
+                "remote return rejected ({evidence}): head {head} is not descended from base \
+                 {base}; the unrelated head was not pushed or landed. Start from base {base} and \
+                 commit directly on top of it (do not rebase or switch to an unrelated history)."
+            ),
+            RefusalKind::EmptyReport => format!(
+                "remote return rejected ({evidence}): exit 0 produced no commits (head == base \
+                 {base}) and an empty report; commit your work on top of {base} and write \
+                 `.spawn/report.md` before finishing."
+            ),
+            RefusalKind::ClassifierTrip { matched_rule } => format!(
+                "remote return rejected ({evidence}): exit 0 produced no commits (head == base \
+                 {base}) and an empty report; a safety classifier stopped it before it committed \
+                 ({matched_rule})."
+            ),
+            RefusalKind::DraftOnly => format!("remote return rejected ({evidence})"),
+        };
+        (evidence, why)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Stop {
     Fault(Failure),
+    RejectedReturn(ReturnRejection),
     Later(String),
 }
 
@@ -1390,6 +1489,12 @@ fn collect_one(
         Ok(m) => m,
         Err(Stop::Later(why)) => return Collected::Later(why),
         Err(Stop::Fault(f)) => return unread(store, root, results, job, f),
+        Err(Stop::RejectedReturn(r)) => {
+            return Collected::Later(format!(
+                "unexpected return rejection reading meta: {:?}",
+                r.kind
+            ));
+        }
     };
     let checked = ending(&meta).map_err(Stop::Fault).and_then(|returned| {
         let bundle = check_bundle(dir, returned)?;
@@ -1404,6 +1509,12 @@ fn collect_one(
         Err(Stop::Later(why)) => return Collected::Later(why),
         Err(Stop::Fault(failure)) => {
             return handle_collect_fault(store, root, results, job, &meta, failure, lookup);
+        }
+        Err(Stop::RejectedReturn(r)) => {
+            return Collected::Later(format!(
+                "unexpected return rejection checking bundle: {:?}",
+                r.kind
+            ));
         }
     };
     let staged = match bundle
@@ -1454,17 +1565,66 @@ fn collect_one(
             Collected::Unclaimed(format!("task {task}'s mission has no source")),
         );
     };
+    collect_delivered(
+        CollectEnv {
+            store,
+            root,
+            results,
+            lookup,
+        },
+        job,
+        &facts,
+        source,
+        (&meta, &returned, empty_exit, staged.as_ref()),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct CollectEnv<'a> {
+    store: &'a PostgresStore,
+    root: &'a Path,
+    results: &'a AgentResults,
+    lookup: &'a dyn Fn(&str) -> Option<String>,
+}
+
+fn collect_delivered(
+    CollectEnv {
+        store,
+        root,
+        results,
+        lookup,
+    }: CollectEnv<'_>,
+    job: &RemoteAgentCompleted,
+    facts: &TaskFacts,
+    source: &str,
+    (meta, returned, empty_exit, staged): (
+        &ResultMeta,
+        &AgentReturn,
+        Option<EmptyExitCause>,
+        Option<&StagedBundle>,
+    ),
+) -> Collected {
+    let task = facts.id;
+    if let Some(kind) = classify_empty_same_base(meta, returned, empty_exit) {
+        let rejection = ReturnRejection {
+            kind,
+            base: returned.base.clone(),
+            head: returned.head.clone(),
+            report_len: returned.report.len(),
+        };
+        return reject_return(store, results, job, task, &rejection);
+    }
     match deliver_work(
         store,
         root,
         job,
-        &facts,
+        facts,
         source,
-        (&returned, empty_exit),
-        staged.as_ref().map(|s| s.0.as_path()),
+        (returned, empty_exit),
+        staged.map(|s| s.0.as_path()),
     ) {
         Ok(Some((head, reported))) => {
-            mirror_to_graft(lookup, source, job, &facts, &returned, staged.as_ref());
+            mirror_to_graft(lookup, source, job, facts, returned, staged);
             report(store, results, job, task, head, reported)
         }
         Ok(None) => valid(
@@ -1477,6 +1637,9 @@ fn collect_one(
                 job.job_id, job.job_id
             )),
         ),
+        Err(Stop::RejectedReturn(rejection)) => {
+            reject_return(store, results, job, task, &rejection)
+        }
         Err(Stop::Fault(f)) => fault(store, results, job, f),
         Err(Stop::Later(why)) => Collected::Later(why),
     }
@@ -1515,6 +1678,9 @@ struct Reported {
 enum RefusalKind {
     DraftOnly,
     ClassifierTrip { matched_rule: &'static str },
+    EmptyReport,
+    UnrelatedHead,
+    EmptyReportUnrelatedHead,
 }
 
 impl RefusalKind {
@@ -1522,6 +1688,9 @@ impl RefusalKind {
         match self {
             Self::DraftOnly => "draft_only",
             Self::ClassifierTrip { .. } => "classifier_trip",
+            Self::EmptyReport => "empty_report",
+            Self::UnrelatedHead => "unrelated_head",
+            Self::EmptyReportUnrelatedHead => "empty_report_unrelated_head",
         }
     }
 }
@@ -1641,6 +1810,9 @@ fn settle_reserved(
                 Err(Stop::Later(why) | Stop::Fault(Failure { reason: why, .. })) => {
                     Some(Collected::Later(why))
                 }
+                Err(Stop::RejectedReturn(rejection)) => {
+                    Some(Collected::Later(rejection.describe(&job.job_id, task).1))
+                }
             }
         }
         Ok(false) => release(state),
@@ -1708,7 +1880,6 @@ fn report(
             let mut why = format!(
                 "task {task} refused the report ({error}); the work is on the agent's branch at {head}"
             );
-            let max_revisions = max_auto_remote_revisions();
             let refusal = reported.refusal;
             if let Some(RefusalKind::ClassifierTrip { matched_rule }) = refusal {
                 let _ = write!(
@@ -1716,68 +1887,154 @@ fn report(
                     "; a safety classifier stopped it before it committed ({matched_rule})"
                 );
             }
-            match store.task_remote_report_refused(
-                task,
-                &job.job_id,
-                &why,
-                max_revisions,
-                refusal.is_none(),
-                refusal.unwrap_or(RefusalKind::DraftOnly).as_str(),
-            ) {
-                Ok(RemoteReportRefusedOutcome::Bounced { revisions }) => {
-                    println!(
-                        "spawn: task #{task}: remote agent job {} report refused ({error}); \
-                         auto-bounced to revise (revision {revisions}/{max_revisions}{})",
-                        job.job_id,
-                        match refusal {
-                            None => "",
-                            Some(RefusalKind::DraftOnly) => ", its handoff draft alone",
-                            Some(RefusalKind::ClassifierTrip { .. }) =>
-                                ", a safety classifier stopped the run before it committed",
-                        }
-                    );
-                    valid(store, results, job, Collected::Unclaimed(why))
+            let suffix = match refusal {
+                None => "",
+                Some(RefusalKind::DraftOnly) => ", its handoff draft alone",
+                Some(RefusalKind::ClassifierTrip { .. }) => {
+                    ", a safety classifier stopped the run before it committed"
                 }
-                Ok(
-                    RemoteReportRefusedOutcome::Terminal { .. }
-                    | RemoteReportRefusedOutcome::NotCurrent { .. },
-                ) => valid(store, results, job, Collected::Unclaimed(why)),
-                Ok(
-                    RemoteReportRefusedOutcome::Attended { .. }
-                    | RemoteReportRefusedOutcome::CapExhausted { .. }
-                    | RemoteReportRefusedOutcome::CannotRevise { .. },
-                ) => {
-                    let key = format!("remote_agent_unreported:{}", job.job_id);
-                    let rec = json!({
-                        "type": "alert.fired", "key": key, "kind": "remote_agent_unreported",
-                        "subject": format!("task #{task}"),
-                        "evidence": {
-                            "job_id": job.job_id, "task": task, "reason": why,
-                            "command": format!("spawn task restart --id {task} --reason 'remote report refused'"),
-                        },
-                        "text": format!(
-                            "task #{task}: its remote agent job {} returned work the task did not take ({why}): a person decides what the task gets next",
-                            job.job_id
-                        ),
-                        "notice": false,
-                    });
-                    match fire_alert_once(
-                        store,
-                        &rec,
-                        &key,
-                        &format!(
-                            "spawn: task #{task}: remote agent job {} unreported: {why}",
-                            job.job_id
-                        ),
-                    ) {
-                        Ok(()) => valid(store, results, job, Collected::Unclaimed(why)),
-                        Err(alert) => Collected::Later(format!("{why}; its alert: {alert}")),
-                    }
-                }
-                Err(e) => Collected::Later(format!("{why}; auto-revise transition failed: {e}")),
-            }
+                Some(
+                    RefusalKind::EmptyReport
+                    | RefusalKind::UnrelatedHead
+                    | RefusalKind::EmptyReportUnrelatedHead,
+                ) => ", non-poisoning return rejection",
+            };
+            bounce_refused_report(
+                store,
+                results,
+                job,
+                RefusalBounce {
+                    task,
+                    why,
+                    quality: refusal.is_none(),
+                    refusal_kind: refusal.unwrap_or(RefusalKind::DraftOnly),
+                    bounced_prefix: format!(
+                        "spawn: task #{task}: remote agent job {} report refused ({error})",
+                        job.job_id
+                    ),
+                    bounced_suffix: suffix,
+                    alert_evidence: None,
+                    unreported_line: format!(
+                        "spawn: task #{task}: remote agent job {} unreported",
+                        job.job_id
+                    ),
+                },
+            )
         }
         Err(error) => Collected::Later(format!("report task {task}: {error}")),
+    }
+}
+
+struct RefusalBounce {
+    task: i64,
+    why: String,
+    quality: bool,
+    refusal_kind: RefusalKind,
+    bounced_prefix: String,
+    bounced_suffix: &'static str,
+    alert_evidence: Option<Value>,
+    unreported_line: String,
+}
+
+fn reject_return(
+    store: &PostgresStore,
+    results: &AgentResults,
+    job: &RemoteAgentCompleted,
+    task: i64,
+    rejection: &ReturnRejection,
+) -> Collected {
+    let (evidence_line, why) = rejection.describe(&job.job_id, task);
+    let classification = rejection.kind.as_str();
+    let alert_evidence = json!({
+        "job_id": job.job_id,
+        "task": task,
+        "base": rejection.base,
+        "head": rejection.head,
+        "report_len": rejection.report_len,
+        "classification": classification,
+        "reason": why,
+        "command": format!("spawn task restart --id {task} --reason '{classification}'"),
+    });
+    bounce_refused_report(
+        store,
+        results,
+        job,
+        RefusalBounce {
+            task,
+            why,
+            quality: false,
+            refusal_kind: rejection.kind,
+            bounced_prefix: format!(
+                "spawn: task #{task}: remote return rejected ({evidence_line})"
+            ),
+            bounced_suffix: "",
+            alert_evidence: Some(alert_evidence),
+            unreported_line: format!(
+                "spawn: task #{task}: remote return rejected and unreported ({evidence_line})"
+            ),
+        },
+    )
+}
+
+fn bounce_refused_report(
+    store: &PostgresStore,
+    results: &AgentResults,
+    job: &RemoteAgentCompleted,
+    bounce: RefusalBounce,
+) -> Collected {
+    let task = bounce.task;
+    let max_revisions = max_auto_remote_revisions();
+    match store.task_remote_report_refused(
+        task,
+        &job.job_id,
+        &bounce.why,
+        max_revisions,
+        bounce.quality,
+        bounce.refusal_kind.as_str(),
+    ) {
+        Ok(RemoteReportRefusedOutcome::Bounced { revisions }) => {
+            println!(
+                "{}; auto-bounced to revise (revision {revisions}/{max_revisions}{})",
+                bounce.bounced_prefix, bounce.bounced_suffix
+            );
+            valid(store, results, job, Collected::Unclaimed(bounce.why))
+        }
+        Ok(
+            RemoteReportRefusedOutcome::Terminal { .. }
+            | RemoteReportRefusedOutcome::NotCurrent { .. },
+        ) => valid(store, results, job, Collected::Unclaimed(bounce.why)),
+        Ok(
+            RemoteReportRefusedOutcome::Attended { .. }
+            | RemoteReportRefusedOutcome::CapExhausted { .. }
+            | RemoteReportRefusedOutcome::CannotRevise { .. },
+        ) => {
+            let key = format!("remote_agent_unreported:{}", job.job_id);
+            let evidence = bounce.alert_evidence.unwrap_or_else(|| {
+                json!({
+                    "job_id": job.job_id, "task": task, "reason": bounce.why,
+                    "command": format!("spawn task restart --id {task} --reason 'remote report refused'"),
+                })
+            });
+            let rec = json!({
+                "type": "alert.fired", "key": key, "kind": "remote_agent_unreported",
+                "subject": format!("task #{task}"),
+                "evidence": evidence,
+                "text": format!(
+                    "task #{task}: its remote agent job {} returned work the task did not take ({}): a person decides what the task gets next",
+                    job.job_id, bounce.why
+                ),
+                "notice": false,
+            });
+            let ok_line = format!("{}: {}", bounce.unreported_line, bounce.why);
+            match fire_alert_once(store, &rec, &key, &ok_line) {
+                Ok(()) => valid(store, results, job, Collected::Unclaimed(bounce.why)),
+                Err(alert) => Collected::Later(format!("{}; its alert: {alert}", bounce.why)),
+            }
+        }
+        Err(e) => Collected::Later(format!(
+            "{}; auto-revise transition failed: {e}",
+            bounce.why
+        )),
     }
 }
 
@@ -1910,7 +2167,7 @@ fn deliver_work(
             )
         })
         .transpose()?;
-    if let Err(stop) = check_head(&path, &returned.base, &returned.head) {
+    if let Err(stop) = check_head(&path, &returned.base, &returned.head, &returned.report) {
         if let Some(scratch) = &scratch {
             delete_scratch_ref(&mirror, scratch);
         }
@@ -2143,8 +2400,8 @@ fn record(
         branch: BranchName::new(agent).map_err(|e| Stop::Later(e.to_string()))?,
         commit: CommitId::new(head).map_err(|e| Stop::Later(e.to_string()))?,
     };
-    let text = if report.trim().is_empty() {
-        "(the remote agent wrote no report)"
+    let text = if is_empty_report(report) {
+        NO_REPORT_PLACEHOLDER
     } else {
         report
     };
@@ -2167,33 +2424,61 @@ fn record(
             "another collector is publishing task {}'s return: settled once its hold ends",
             facts.id
         ))),
-        Publication::Recorded(taken) => Ok(Some(match (taken, unsealed) {
-            (Err(error), Some(refusal)) if refused_for_good(&error) => {
-                let kind = if base == Some(head)
-                    && let Some(EmptyExitCause::ClassifierTrip { matched_rule }) = empty_exit
-                {
-                    Some(RefusalKind::ClassifierTrip { matched_rule })
-                } else {
-                    matches!(refusal, RemoteRefusal::DraftOnly { .. })
-                        .then_some(RefusalKind::DraftOnly)
-                };
-                Reported {
-                    taken: Err(StoreError::Rejected(format!(
-                        "its handoff was not sealed: {}",
-                        refusal.detail()
-                    ))),
-                    refusal: kind,
-                }
+        Publication::Recorded(taken) => {
+            if matches!(&taken, Ok(true)) {
+                log_empty_report_valid_head(&job.job_id, facts.id, base, head, report);
             }
-            (taken, _) => Reported {
-                taken,
-                refusal: None,
-            },
-        })),
+            Ok(Some(match (taken, unsealed) {
+                (Err(error), Some(refusal)) if refused_for_good(&error) => {
+                    let kind = if base == Some(head)
+                        && let Some(EmptyExitCause::ClassifierTrip { matched_rule }) = empty_exit
+                    {
+                        Some(RefusalKind::ClassifierTrip { matched_rule })
+                    } else {
+                        matches!(refusal, RemoteRefusal::DraftOnly { .. })
+                            .then_some(RefusalKind::DraftOnly)
+                    };
+                    Reported {
+                        taken: Err(StoreError::Rejected(format!(
+                            "its handoff was not sealed: {}",
+                            refusal.detail()
+                        ))),
+                        refusal: kind,
+                    }
+                }
+                (taken, _) => Reported {
+                    taken,
+                    refusal: None,
+                },
+            }))
+        }
     }
 }
 
-fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Stop> {
+fn log_empty_report_valid_head(
+    job_id: &str,
+    task: i64,
+    base: Option<&str>,
+    head: &str,
+    report: &str,
+) {
+    if let Some(b) = base
+        && b != head
+        && is_empty_report(report)
+    {
+        let evidence = format_return_evidence(
+            job_id,
+            task,
+            b,
+            head,
+            report.len(),
+            "empty_report_valid_head",
+        );
+        println!("spawn: task #{task}: remote return accepted with empty report ({evidence})");
+    }
+}
+
+fn check_head(mirror: &str, base: &str, head: &str, report: &str) -> Result<(), Stop> {
     let _hold = crate::sources::hold_safe_mirror_within(Path::new(mirror), probe_deadline())
         .map_err(|e| Stop::Later(e.to_string()))?;
     let kind = git(&["--git-dir", mirror, "cat-file", "-t", head])
@@ -2208,10 +2493,12 @@ fn check_head(mirror: &str, base: &str, head: &str) -> Result<(), Stop> {
         )));
     }
     if !is_ancestor(mirror, base, head).map_err(Stop::Later)? {
-        return Err(Stop::Fault(Failure::node(
-            "unrelated_head",
-            format!("the returned head {head} is not work on its base {base}"),
-        )));
+        return Err(Stop::RejectedReturn(ReturnRejection {
+            kind: classify_unrelated_head(report),
+            base: base.to_string(),
+            head: head.to_string(),
+            report_len: report.len(),
+        }));
     }
     Ok(())
 }

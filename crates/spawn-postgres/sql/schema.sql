@@ -4150,8 +4150,8 @@ begin
     if spawn_mission_caller() is distinct from 'owner' then
         raise exception '% may not record remote report refusals', session_user using errcode = '42501';
     end if;
-    if p_refusal_kind not in ('draft_only', 'classifier_trip') then
-        raise exception 'refusal kind % is not draft_only or classifier_trip', p_refusal_kind using errcode = '22023';
+    if p_refusal_kind not in ('draft_only', 'classifier_trip', 'empty_report', 'unrelated_head', 'empty_report_unrelated_head') then
+        raise exception 'refusal kind % is not supported', p_refusal_kind using errcode = '22023';
     end if;
     select * into v_task from mission_tasks where id = p_task;
     if v_task.id is null then
