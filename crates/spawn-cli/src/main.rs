@@ -26,6 +26,7 @@ mod disk;
 mod dispatch;
 mod drift;
 mod envelope;
+mod evolve;
 mod feature_closure;
 mod feature_inventory;
 mod feature_landings;
@@ -156,6 +157,7 @@ const MORE_USAGE: &str = concat!(
      spawn follow-up list [--session <session_id>] [--all] [--json]\n       \
      spawn follow-up cancel --id <id> [--json]\n       \
      spawn automation list|create|pause|resume|cancel|revoke-auth|event|tick|deliver|timeline ...\n       \
+     spawn evolve verify-cairn|run ...\n       \
      spawn ops maintenance|patrol|credential-health|relay|upgrade|watchdog|controller ...\n",
     agent_cmd::agent_usage_body!("       "),
 );
@@ -268,6 +270,7 @@ const COMMANDS: &[Command] = &[
         &[automations_cli::USAGE],
         automations_cli::command,
     ),
+    cmd("evolve", &[evolve::USAGE], evolve::command),
     cmd("commit-map", &[commit_map::USAGE], commit_map::command),
     cmd(
         "features",
@@ -769,7 +772,7 @@ mod tests {
         let n = all_words.len();
         all_words.sort_unstable();
         all_words.dedup();
-        assert_eq!((all_words.len(), COMMANDS.len()), (n, 49));
+        assert_eq!((all_words.len(), COMMANDS.len()), (n, 50));
 
         for command in COMMANDS {
             assert!(!own_entries(command).is_empty(), "{}", command.name);
