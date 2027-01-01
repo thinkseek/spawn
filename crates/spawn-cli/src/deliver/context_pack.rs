@@ -17,6 +17,9 @@ use super::reports::{context_store, referenced};
 use super::scoped_memory::{SCOPED_MEMORY, ScopedMemory};
 use crate::coord_store::cas::ContextCas;
 
+static LEDGER_REPLAY_CACHE: spawn_postgres::MemoryReplayCache =
+    spawn_postgres::MemoryReplayCache::new();
+
 pub(crate) const MEMORY_TOKENS: usize = 4096;
 pub(crate) const PACK_VERSION: u32 = 1;
 pub(crate) const MANIFEST: &str = "manifest.json";
@@ -789,7 +792,7 @@ pub(crate) fn remote_context(
     let scoped_record = scoped.record()?;
     let ledger_record = mission.and_then(|mid| {
         let (episodes, _) = store
-            .replay_episodes_in_memory(Some(mid), false, &crate::grading::GRADING_REPLAY_CACHE)
+            .replay_episodes_in_memory(Some(mid), false, &LEDGER_REPLAY_CACHE)
             .ok()?;
         let focus_obj = episodes
             .iter()
