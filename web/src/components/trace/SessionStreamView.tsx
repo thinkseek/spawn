@@ -627,9 +627,12 @@ export function SessionStreamView(p: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1.5 border-b border-surface-border px-3 py-1 sm:min-h-11 sm:gap-2 sm:px-5 sm:py-1.5">
+      <div
+        data-allow-x-scroll=""
+        className="flex min-h-10 shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-surface-border px-3 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:min-h-11 sm:flex-wrap sm:gap-2 sm:overflow-visible sm:px-5 sm:py-1.5"
+      >
         {header}
-        <div role="group" aria-label={t("步骤筛选", "Step filter")} className="ml-auto flex items-center gap-1">
+        <div role="group" aria-label={t("步骤筛选", "Step filter")} className="flex shrink-0 items-center gap-1 sm:ml-auto">
           {(
             [
               ["all", "全部步骤", "All"],

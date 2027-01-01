@@ -62,39 +62,45 @@ export function localizeShowAgentLabel(agent: Pick<StageAgent, "role" | "label">
 }
 
 const SUPERVISOR: Point = { x: 208, y: 300 };
-const RESIDENT_ROW = { x: 570, y: 305, step: 220 };
 const WORKERS = { x: 454, y: 452, columns: 6, step: 82, rowStep: 88 };
+export const SHOW_COMPACT_WORKER_THRESHOLD = 18;
+export const SHOW_MAX_VISIBLE_WORKERS = 47;
 
-export function workerPoint(slot: number): Point {
-  const column = slot % WORKERS.columns;
-  const row = Math.floor(slot / WORKERS.columns) % 3;
-  const shift = row % 2 === 1 ? WORKERS.step / 2 : 0;
-  return { x: WORKERS.x + column * WORKERS.step + shift, y: WORKERS.y + row * WORKERS.rowStep };
+export function residentPoint(index: number, total: number): Point {
+  if (total <= 1) return { x: 680, y: 305 };
+  if (total === 2) return { x: 570 + index * 220, y: 305 };
+  const perRow = Math.min(5, Math.max(2, Math.ceil(total / Math.ceil(total / 5))));
+  const row = Math.floor(index / perRow), col = index % perRow, rowCount = Math.min(perRow, total - row * perRow);
+  const x = rowCount === 1 ? 680 : 454 + (col * 452) / (rowCount - 1);
+  return { x, y: 292 + row * 56 };
+}
+
+export function workerPoint(slot: number, totalWorkers = SHOW_COMPACT_WORKER_THRESHOLD): Point {
+  if (totalWorkers <= SHOW_COMPACT_WORKER_THRESHOLD) {
+    const column = slot % WORKERS.columns, row = Math.floor(slot / WORKERS.columns) % 3;
+    return { x: WORKERS.x + column * WORKERS.step + (row % 2 === 1 ? WORKERS.step / 2 : 0), y: WORKERS.y + row * WORKERS.rowStep };
+  }
+  const clamped = Math.min(Math.max(0, slot), SHOW_MAX_VISIBLE_WORKERS), row = Math.floor(clamped / 8);
+  return { x: 436 + (clamped % 8) * 64 + (row % 2 === 1 ? 21 : 0), y: 418 + row * 52 };
 }
 
 const residentRank = (id: string) => (id.endsWith("_rsi") ? 0 : id.endsWith("_supply") ? 1 : 2);
-
-export function residentOrder(stage: Stage): string[] {
-  return Object.values(stage.agents)
-    .filter((a) => a.role === "resident")
-    .map((a) => a.agentId)
-    .sort((a, b) => residentRank(a) - residentRank(b) || a.localeCompare(b));
-}
+export const residentOrder = (stage: Stage): string[] =>
+  Object.values(stage.agents).filter((a) => a.role === "resident").map((a) => a.agentId).sort((a, b) => residentRank(a) - residentRank(b) || a.localeCompare(b));
+export const orderedWorkers = (stage: Stage): StageAgent[] =>
+  Object.values(stage.agents).filter((a) => a.role === "worker").sort((a, b) => Number(b.running) - Number(a.running) || a.slot - b.slot || a.agentId.localeCompare(b.agentId));
 
 export function pointOf(key: NodeKey, stage: Stage): Point | null {
   if (key === "supervisor") return SUPERVISOR;
-  if (!key.startsWith("agent:")) {
-    const place = PLACE_SPECS[key as Exclude<Place, "supervisor">];
-    return place ? { x: place.x, y: place.y } : null;
-  }
-  const agentId = key.slice("agent:".length);
-  const agent = stage.agents[agentId];
+  if (!key.startsWith("agent:")) { const place = PLACE_SPECS[key as Exclude<Place, "supervisor">]; return place ? { x: place.x, y: place.y } : null; }
+  const agentId = key.slice("agent:".length), agent = stage.agents[agentId];
   if (!agent) return null;
   if (agent.role === "supervisor") return SUPERVISOR;
-  if (agent.role === "resident") {
-    return { x: RESIDENT_ROW.x + residentOrder(stage).indexOf(agentId) * RESIDENT_ROW.step, y: RESIDENT_ROW.y };
-  }
-  return workerPoint(agent.slot);
+  if (agent.role === "resident") { const order = residentOrder(stage); return residentPoint(Math.max(0, order.indexOf(agentId)), order.length); }
+  const workers = orderedWorkers(stage);
+  if (workers.length <= SHOW_COMPACT_WORKER_THRESHOLD) return workerPoint(agent.slot, workers.length);
+  const idx = workers.findIndex((w) => w.agentId === agentId);
+  return workerPoint(idx < 0 ? SHOW_MAX_VISIBLE_WORKERS : Math.min(idx, SHOW_MAX_VISIBLE_WORKERS), workers.length);
 }
 
 const curve = line<Point>()

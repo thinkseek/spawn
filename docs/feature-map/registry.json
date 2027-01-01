@@ -4099,6 +4099,7 @@
         "web/src/components/agents/agentConsoleHelpers.ts",
         "web/src/components/agents/agentPresence.ts",
         "web/src/components/agents/swarmLoad.ts",
+        "web/src/components/agents/swarmScale.ts",
         "web/src/components/agents/terminalFit.ts",
         "web/src/components/agents/terminalPrimitives.tsx",
         "web/src/components/agents/xtermTheme.ts",

@@ -56,17 +56,24 @@ export function ShowView({ fleet, present }: { fleet: PollResult<Fleet>; present
 
 function MobileTopology({ stage }: { stage: Stage }) {
   const { locale, t } = useLocale();
+  const [showAllCompute, setShowAllCompute] = useState(false);
   const agents = Object.values(stage.agents);
   const supervisor = agents.find((a) => a.role === "supervisor") ?? null;
   const computeAgents = agents
     .filter((a) => a.role !== "supervisor")
     .sort((a, b) => Number(b.running) - Number(a.running) || a.label.localeCompare(b.label));
+  const runningCompute = computeAgents.filter((a) => a.running).length;
+  const visibleCompute = showAllCompute ? computeAgents : computeAgents.slice(0, 16);
+  const hiddenCompute = computeAgents.length - visibleCompute.length;
   const controlPlaces = Object.values(PLACE_SPECS).filter((p) => p.shape === "control");
   const storagePlaces = Object.values(PLACE_SPECS).filter((p) => p.shape === "storage");
   const groups = [
     {
       key: COLUMNS[0].label,
       title: t(COLUMNS[0].labelZh, COLUMNS[0].label),
+      total: (supervisor ? 1 : 0) + controlPlaces.length,
+      summary: null as string | null,
+      hidden: 0,
       items: [
         ...(supervisor
           ? [{ id: supervisor.agentId, label: localizeShowAgentLabel(supervisor, locale), running: supervisor.running }]
@@ -77,11 +84,17 @@ function MobileTopology({ stage }: { stage: Stage }) {
     {
       key: COLUMNS[1].label,
       title: t(COLUMNS[1].labelZh, COLUMNS[1].label),
-      items: computeAgents.map((a) => ({ id: a.agentId, label: localizeShowAgentLabel(a, locale), running: a.running })),
+      total: computeAgents.length,
+      summary: computeAgents.length > 0 ? t(`${runningCompute} 运行 / ${computeAgents.length} 总`, `${runningCompute} live / ${computeAgents.length}`) : null,
+      hidden: hiddenCompute,
+      items: visibleCompute.map((a) => ({ id: a.agentId, label: localizeShowAgentLabel(a, locale), running: a.running })),
     },
     {
       key: COLUMNS[2].label,
       title: t(COLUMNS[2].labelZh, COLUMNS[2].label),
+      total: storagePlaces.length,
+      summary: null as string | null,
+      hidden: 0,
       items: storagePlaces.map((p) => ({ id: p.label, label: t(p.labelZh, p.label), running: null as boolean | null })),
     },
   ];
@@ -95,9 +108,9 @@ function MobileTopology({ stage }: { stage: Stage }) {
         <div key={g.key} className="rounded-card border border-surface-border bg-surface p-3 shadow-hairline">
           <div className="mb-2 flex items-center justify-between gap-2">
             <h2 className="text-caption font-semibold text-foreground">{g.title}</h2>
-            <span className="tnum text-micro text-faint-foreground">{g.items.length}</span>
+            <span className="tnum text-micro text-faint-foreground">{g.summary ?? g.total}</span>
           </div>
-          <div className={idx === 1 ? "h-44 overflow-y-auto" : undefined}>
+          <div className={idx === 1 && g.items.length > 0 ? "max-h-44 overflow-y-auto" : undefined}>
             {g.items.length === 0 ? (
               <p className="text-caption text-faint-foreground">{t("暂无活跃节点", "No active nodes")}</p>
             ) : (
@@ -126,6 +139,13 @@ function MobileTopology({ stage }: { stage: Stage }) {
                     )}
                   </li>
                 ))}
+                {g.hidden > 0 && (
+                  <li>
+                    <button type="button" onClick={() => setShowAllCompute(true)} className="inline-flex min-h-8 items-center rounded-chip border border-surface-border bg-surface px-2.5 py-1 text-micro font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11">
+                      {t(`+${g.hidden} 更多`, `+${g.hidden} more`)}
+                    </button>
+                  </li>
+                )}
               </ul>
             )}
           </div>

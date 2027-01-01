@@ -11,13 +11,17 @@ import {
   GITHUB_RADIUS,
   HEIGHT,
   PLACE_SPECS,
+  SHOW_COMPACT_WORKER_THRESHOLD,
+  SHOW_MAX_VISIBLE_WORKERS,
   SOURCES,
   TONE_COLOR,
   VERDICT_COLOR,
   WIDTH,
   localizeShowAgentLabel,
+  orderedWorkers,
   pointOf,
   routePath,
+  workerPoint,
   type PlaceSpec,
 } from "./layout";
 import type { SceneMark } from "./useShowFeed";
@@ -44,6 +48,11 @@ export function Scene(p: {
 }) {
   const { stage, marks, reduced, onMarkDone } = p;
   const { t } = useLocale();
+  const { visibleAgents, denseWorkers, overflowWorkers } = useMemo(() => {
+    const nonWorkers = Object.values(stage.agents).filter((a) => a.role !== "worker"), workers = orderedWorkers(stage);
+    return { visibleAgents: [...nonWorkers, ...workers.slice(0, SHOW_MAX_VISIBLE_WORKERS)], denseWorkers: workers.length > SHOW_COMPACT_WORKER_THRESHOLD, overflowWorkers: Math.max(0, workers.length - SHOW_MAX_VISIBLE_WORKERS) };
+  }, [stage]);
+  const overflowPos = overflowWorkers > 0 ? workerPoint(SHOW_MAX_VISIBLE_WORKERS, SHOW_MAX_VISIBLE_WORKERS + 1) : null;
   return (
     <svg
       viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
@@ -121,10 +130,16 @@ export function Scene(p: {
           key === "github" ? null : <PlaceNode key={key} place={place} />,
         )}
         <AnimatePresence>
-          {Object.values(stage.agents).map((agent) => (
-            <AgentNode key={agent.agentId} agent={agent} stage={stage} reduced={reduced} />
+          {visibleAgents.map((agent) => (
+            <AgentNode key={agent.agentId} agent={agent} stage={stage} reduced={reduced} denseWorkers={denseWorkers} />
           ))}
         </AnimatePresence>
+        {overflowWorkers > 0 && overflowPos && (
+          <g data-testid="show-worker-overflow">
+            <rect x={overflowPos.x - 24} y={overflowPos.y - 11} width={48} height={22} rx={11} fill="var(--inset)" stroke="var(--line-strong)" strokeWidth={1.25} />
+            <text x={overflowPos.x} y={overflowPos.y + 4} textAnchor="middle" fill={INK} fontSize={11} fontWeight={600}>+{overflowWorkers}</text>
+          </g>
+        )}
         {marks.map((mark) => (
           <Mark key={mark.id} mark={mark} reduced={reduced} onDone={onMarkDone} />
         ))}
@@ -171,51 +186,23 @@ function PlaceNode({ place }: { place: PlaceSpec }) {
   );
 }
 
-function AgentNode({ agent, stage, reduced }: { agent: StageAgent; stage: Stage; reduced: boolean }) {
+function AgentNode({ agent, stage, reduced, denseWorkers }: { agent: StageAgent; stage: Stage; reduced: boolean; denseWorkers: boolean }) {
   const { locale } = useLocale();
   const at = pointOf(agent.key, stage);
   if (!at) return null;
-  const radius = agent.role === "worker" ? 8 : 13;
-  const breathing = agent.running && !reduced;
+  const isWorker = agent.role === "worker", radius = isWorker ? (denseWorkers ? 5.5 : 8) : 13;
+  const breathing = agent.running && !reduced && !(isWorker && denseWorkers), label = localizeShowAgentLabel(agent, locale);
+  const showLabel = !isWorker || !denseWorkers || agent.running;
   return (
-    <motion.g
-      initial={{ opacity: 0 }}
-      animate={{ opacity: agent.running || agent.role !== "worker" ? 1 : 0.4 }}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.9, ease: "easeOut" }}
-    >
-      <motion.circle
-        cx={at.x}
-        cy={at.y}
-        fill={INK}
-        initial={false}
-        animate={
-          breathing
-            ? { r: [radius + 4, radius + 11, radius + 4], opacity: [0.05, 0.13, 0.05] }
-            : { r: radius + 4, opacity: agent.running ? 0.08 : 0 }
-        }
-        transition={breathing ? { duration: 3.6, repeat: Infinity, ease: "easeInOut" } : { duration: 0.8 }}
-      />
-      <motion.circle
-        cx={at.x}
-        cy={at.y}
-        r={radius}
-        style={{ fill: agent.running ? "var(--ink-2)" : "var(--idle-mark)", transition: "fill 0.8s" }}
-      />
-      <text
-        x={at.x}
-        y={at.y + radius + 18}
-        textAnchor="middle"
-        fill={agent.running ? INK : FAINT}
-        fontSize={agent.role === "worker" ? 11.5 : 13}
-        fontWeight={agent.running ? 500 : 400}
-        paintOrder="stroke"
-        stroke="var(--surface)"
-        strokeWidth={6}
-        strokeLinejoin="round"
-      >
-        {localizeShowAgentLabel(agent, locale)}
-      </text>
+    <motion.g initial={{ opacity: 0 }} animate={{ opacity: agent.running || agent.role !== "worker" ? 1 : 0.4 }} exit={{ opacity: 0 }} transition={{ duration: 0.9, ease: "easeOut" }}>
+      <title>{label}</title>
+      <motion.circle cx={at.x} cy={at.y} fill={INK} initial={false} animate={breathing ? { r: [radius + 4, radius + 11, radius + 4], opacity: [0.05, 0.13, 0.05] } : { r: radius + (denseWorkers && isWorker ? 2.5 : 4), opacity: agent.running ? 0.08 : 0 }} transition={breathing ? { duration: 3.6, repeat: Infinity, ease: "easeInOut" } : { duration: 0.8 }} />
+      <motion.circle cx={at.x} cy={at.y} r={radius} style={{ fill: agent.running ? "var(--ink-2)" : "var(--idle-mark)", transition: "fill 0.8s" }} />
+      {showLabel && (
+        <text x={at.x} y={at.y + radius + (denseWorkers && isWorker ? 13 : 18)} textAnchor="middle" fill={agent.running ? INK : FAINT} fontSize={isWorker ? (denseWorkers ? 9.5 : 11.5) : 13} fontWeight={agent.running ? 500 : 400} paintOrder="stroke" stroke="var(--surface)" strokeWidth={denseWorkers && isWorker ? 4 : 6} strokeLinejoin="round">
+          {label}
+        </text>
+      )}
     </motion.g>
   );
 }

@@ -312,14 +312,24 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                           : `${t("可发布", "publish")}:${item.outbound_auth.channel}`}
                       </Badge>
                     </div>
-                    <div className="tnum text-caption text-muted-foreground">
-                      #{item.id} · {t(`项目 #${item.mission_id}`, `mission #${item.mission_id}`)} ·{" "}
-                      {describeTrigger(item.trigger_spec, locale)} · {t("轮次", "rounds")}{" "}
-                      {item.rounds_completed} · {formatUsdMicros(item.spent_usd_micros)}
+                    <div className="tnum flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-muted-foreground">
+                      <span>#{item.id}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{t(`项目 #${item.mission_id}`, `mission #${item.mission_id}`)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span className="whitespace-nowrap font-mono text-micro">
+                        {describeTrigger(item.trigger_spec, locale)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="whitespace-nowrap">
+                        {t("轮次", "rounds")} {item.rounds_completed}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="whitespace-nowrap">{formatUsdMicros(item.spent_usd_micros)}</span>
                     </div>
                   </div>
                   {canMutate && (
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="flex w-full flex-wrap gap-1.5 sm:w-auto">
                       {actions.map(([op, label, variant]) => (
                         <Button
                           key={op}

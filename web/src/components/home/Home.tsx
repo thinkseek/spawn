@@ -1385,17 +1385,20 @@ const remoteNodeLine = (agent: AgentsSummary["items"][number]): string | null =>
     ? [agent.remote.node, [agent.remote.engine, agent.remote.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") || null
     : null;
 
+const HOME_AGENTS_PREVIEW = 8;
+const HOME_FOLDED_PREVIEW = 6;
+
 export const AgentsNowCard = memo(function AgentsNowCard(p: {
   model: AgentsSummary;
   excludeSessionId?: string | null;
   onOpenAgent: (session: string) => void;
+  onShowAgents?: () => void;
 }) {
-  const { model, excludeSessionId = null, onOpenAgent } = p;
+  const { model, excludeSessionId = null, onOpenAgent, onShowAgents } = p;
   const { locale, t } = useLocale();
+  const [expanded, setExpanded] = useState({ active: false, idle: false, unreach: false });
   const { total, rows, idle, unreachable } = useMemo(() => {
-    const active: AgentsSummary["items"][number][] = [];
-    const idleList: AgentsSummary["items"][number][] = [];
-    const unreach: AgentsSummary["items"][number][] = [];
+    const active: AgentsSummary["items"][number][] = [], idleList: AgentsSummary["items"][number][] = [], unreach: AgentsSummary["items"][number][] = [];
     let count = 0;
     for (const a of model.items) {
       if (excludeSessionId && a.session_id === excludeSessionId) continue;
@@ -1404,41 +1407,57 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
       else if (a.bucket === "unreachable") unreach.push(a);
       else active.push(a);
     }
+    const rank = (b: AgentsSummary["items"][number]["bucket"]) => (b === "waiting_human" ? 0 : b === "running" ? 1 : 2);
+    active.sort((a, b) => rank(a.bucket) - rank(b.bucket));
     return { total: count, rows: active, idle: idleList, unreachable: unreach };
   }, [model.items, excludeSessionId]);
   if (total === 0) return null;
-  const foldedLine = (agents: typeof idle, label: string, tone: string, title?: string) =>
-    agents.length > 0 && (
-      <p
-        className={cx("flex flex-wrap items-center gap-x-1 text-caption", tone, (rows.length > 0 || tone === "text-warning") && "border-t border-surface-border pt-2")}
-        title={title}
-      >
-        {label}
-        {agents.map((a, i) => (
+  const visibleRows = expanded.active ? rows : rows.slice(0, HOME_AGENTS_PREVIEW);
+  const hiddenActive = rows.length - visibleRows.length;
+  const foldedLine = (agents: typeof idle, label: string, tone: string, key: "idle" | "unreach", title?: string) => {
+    if (agents.length === 0) return null;
+    const isExp = expanded[key];
+    const shown = isExp ? agents : agents.slice(0, HOME_FOLDED_PREVIEW);
+    const hidden = agents.length - shown.length;
+    return (
+      <p className={cx("flex flex-wrap items-center gap-x-1 text-caption", tone, (rows.length > 0 || tone === "text-warning") && "border-t border-surface-border pt-2")} title={title}>
+        <span>{label}</span>
+        {shown.map((a, i) => (
           <span key={a.session_id} className="inline-flex items-center">
             {i > 0 && t("、", ", ")}
-            <button
-              type="button"
-              onClick={() => onOpenAgent(a.session_id)}
-              className={cx("inline-flex items-center rounded-chip hover:text-foreground hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}
-            >
+            <button type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("inline-flex items-center rounded-chip hover:text-foreground hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}>
               {homeAgentName(a, locale)}
             </button>
             {a.since_ms !== null && ` ${sinceText(a.since_ms, locale)}`}
           </span>
         ))}
+        {(hidden > 0 || (isExp && agents.length > HOME_FOLDED_PREVIEW)) && (
+          <button type="button" onClick={() => setExpanded((s) => ({ ...s, [key]: !s[key] }))} className={cx("ml-1 inline-flex items-center rounded-chip bg-inset px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2", FOCUS_RING)}>
+            {hidden > 0 ? t(`+${hidden} 个`, `+${hidden} more`) : t("收起", "Less")}
+          </button>
+        )}
       </p>
     );
+  };
 
   return (
     <HomeCard
       icon={<Bot size={14} />}
       title={t("运行中的 Agents", "Working now")}
-      meta={<Badge tone="neutral" count={model.running} />}
+      meta={
+        <div className="flex items-center gap-1.5">
+          <Badge tone="neutral" count={model.running} />
+          {onShowAgents && total > HOME_AGENTS_PREVIEW && (
+            <Button variant="ghost" size="sm" onClick={onShowAgents} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
+              {t(`全部 ${total}`, `All ${total}`)}
+            </Button>
+          )}
+        </div>
+      }
     >
-      {rows.length > 0 && (
+      {visibleRows.length > 0 && (
         <ul className="divide-y divide-surface-border">
-          {rows.map((agent) => {
+          {visibleRows.map((agent) => {
             const nodeLine = remoteNodeLine(agent);
             const name = homeAgentName(agent, locale);
             const title = agent.task?.title ?? agent.label ?? t("未绑定任务", "No task");
@@ -1488,16 +1507,20 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
           })}
         </ul>
       )}
-      {foldedLine(idle, t("空闲：", "Idle: "), "text-faint-foreground")}
-      {foldedLine(
-        unreachable,
-        t("失联：", "Unreachable: "),
-        "text-warning",
-        t(
-          "没有 Bridge 在看它们：工厂循环停了，或主机断了。它们的引擎是否还在运行无从得知。",
-          "No Bridge watches them: the factory loop is down or their host is cut off. Nothing can tell whether their engines still run.",
-        ),
+      {(hiddenActive > 0 || (expanded.active && rows.length > HOME_AGENTS_PREVIEW)) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-surface-border pt-2 text-micro">
+          <button type="button" onClick={() => setExpanded((s) => ({ ...s, active: !s.active }))} className={cx("font-medium text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}>
+            {hiddenActive > 0 ? t(`展开其余 ${hiddenActive} 个运行中代理`, `Show ${hiddenActive} more active`) : t("收起列表", "Collapse list")}
+          </button>
+          {onShowAgents && (
+            <button type="button" onClick={onShowAgents} className={cx("inline-flex items-center gap-1 font-medium text-accent-ink hover:underline", FOCUS_RING)}>
+              {t("前往蜂群视图", "Open Swarm")}<ArrowRight size={11} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       )}
+      {foldedLine(idle, t("空闲：", "Idle: "), "text-faint-foreground", "idle")}
+      {foldedLine(unreachable, t("失联：", "Unreachable: "), "text-warning", "unreach", t("没有 Bridge 在看它们：工厂循环停了，或主机断了。它们的引擎是否还在运行无从得知。", "No Bridge watches them: the factory loop is down or their host is cut off. Nothing can tell whether their engines still run."))}
     </HomeCard>
   );
 });

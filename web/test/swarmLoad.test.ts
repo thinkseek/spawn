@@ -152,3 +152,65 @@ test("SwarmOverview renders the compact utilization + gate queue + RSS density b
     setLocale("en");
   }
 });
+
+test("large-scale swarm renders bounded DOM, node select, compact guardians, collapsed idle group, and non-overlapping show layout", async () => {
+  const { buildSwarmGroups, effectiveSwarmGroupMode, deriveDistributionSegments, SWARM_PAGE_SIZE } = await import("../src/components/agents/swarmScale.ts");
+  const { COLUMNS, SHOW_MAX_VISIBLE_WORKERS, residentPoint, workerPoint } = await import("../src/components/show/layout.ts");
+  assert.equal(effectiveSwarmGroupMode("auto", 10, "all", "all"), "flat");
+  assert.equal(effectiveSwarmGroupMode("auto", 24, "all", "all"), "status");
+  assert.equal(effectiveSwarmGroupMode("auto", 60, "working", "all"), "node");
+
+  const nodes = Array.from({ length: 10 }, (_, i) => ({
+    name: `node-${String(i + 1).padStart(2, "0")}`, state: "live", cores: 32, sampled_ms: Date.now(),
+    guardian: { state: i < 2 ? "working" : "idle", live: true, terminal: `node-${String(i + 1).padStart(2, "0")}/g`, activity: "ok", restarts: 0, fallback: false },
+  })) as unknown as import("../src/nodes.ts").NodeRow[];
+  const mkLarge = (i: number, node: string, agent_status: "working" | "idle" | "blocked"): DiscoveredTerminal => ({
+    address: `${node}/w-${i}`, machine: node, name: `worker-${i}`, title: `Worker ${i}`, argv: ["claude"], agent: "claude",
+    current_activity: `Step ${i}`, labels: { spawn_agent_id: `agent_worker_${i}` },
+    origin: { kind: "spawn_managed", owner_session: `session_worker_${i}` }, state: { state: "live" }, agent_status,
+  }) as unknown as DiscoveredTerminal;
+  const terminals = [
+    ...Array.from({ length: 5 }, (_, i) => mkLarge(i, `node-0${(i % 4) + 1}`, "blocked")),
+    ...Array.from({ length: 55 }, (_, i) => mkLarge(10 + i, `node-${String((i % 10) + 1).padStart(2, "0")}`, "working")),
+    ...Array.from({ length: 60 }, (_, i) => mkLarge(100 + i, `node-${String((i % 10) + 1).padStart(2, "0")}`, "idle")),
+  ];
+  try {
+    setLocale("zh");
+    const html = renderToStaticMarkup(React.createElement(SwarmOverview, {
+      locale: "zh", isReadOnly: false, nodes,
+      roster: { agents: null, agentsRead: { kind: "ready" }, exitedHidden: 0, terminals },
+      rawAgents: terminals, terminalsRead: { kind: "ready" }, statusFilter: "all", onStatusFilterChange() {},
+      nodeFilter: "all", onNodeFilterChange() {}, densityMode: "auto", onDensityModeChange() {}, query: "", onQueryChange() {},
+      showExternal: false, onShowExternalChange() {}, showExited: false, onShowExitedChange() {},
+      summoningNode: null, summonError: null, onDismissSummonError() {}, onSummonGuardian() {}, onSelectTerminal() {}, onOpenAgent() {},
+    }));
+    assert.ok(html.includes('data-testid="swarm-distribution-bar"'));
+    assert.ok(html.includes('data-testid="swarm-node-select"'));
+    assert.ok(html.includes('data-guardian-density="compact"'));
+    assert.ok(html.includes('data-effective-group="status"'));
+    assert.ok(html.includes('data-swarm-group="status:idle" data-swarm-group-collapsed="true"'));
+    assert.ok(html.includes('data-testid="swarm-window-more-status:working"'));
+    assert.equal((html.match(/data-swarm-tile="compact"/g) ?? []).length, 5 + SWARM_PAGE_SIZE);
+  } finally {
+    setLocale("en");
+  }
+  const byNode = buildSwarmGroups(
+    terminals.slice(0, 20).map((t, i) => ({
+      key: t.address, name: t.name, fullId: t.address, role: "worker" as const, roleLabel: "W",
+      bucket: i < 5 ? ("attention" as const) : ("working" as const), statusLabel: "", node: t.machine!,
+      engineHint: "claude", activity: "", screenPreview: null, sinceMs: null, terminalAddress: t.address,
+      sessionId: null, interactive: true, searchHaystack: "",
+    })),
+    "node", "en",
+  );
+  assert.ok(byNode[0].attentionCount > 0);
+  assert.equal(deriveDistributionSegments({ all: 10, attention: 2, working: 3, queued: 0, idle: 5, unknown: 0, error: 0 }).length, 3);
+  const zone = COLUMNS[1].zone;
+  const seen = new Set<string>();
+  for (let i = 0; i < 7; i++) { const p = residentPoint(i, 7); assert.ok(p.x > zone.x && p.x < zone.x + zone.width); }
+  for (let s = 0; s < SHOW_MAX_VISIBLE_WORKERS; s++) {
+    const p = workerPoint(s, 60);
+    const k = `${Math.round(p.x)},${Math.round(p.y)}`;
+    assert.ok(!seen.has(k)); seen.add(k);
+  }
+});

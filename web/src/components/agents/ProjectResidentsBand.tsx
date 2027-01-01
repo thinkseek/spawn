@@ -1,11 +1,12 @@
 import { Cpu, Layers, Repeat } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type { Home } from "../../homeModel.ts";
 import type { Locale } from "../../i18n.ts";
 import type { Mission, Resident } from "../../missions.ts";
 import type { NodeRow } from "../../nodes.ts";
 import { missionName } from "../../ordering.ts";
 import { FOCUS_RING, ToneChip, type Tone, cx, tr } from "../ui";
+import { SWARM_RESIDENT_PREVIEW_CAP } from "./swarmScale.ts";
 
 export type LiveResidentSummary = Home["always_on"]["residents"][number];
 
@@ -99,7 +100,10 @@ export function ProjectResidentsBand(p: {
   );
   const q = p.query.trim().toLowerCase();
   const filtered = q ? cards.filter((c) => `${c.name} ${c.sessionId} ${c.missionTitle ?? ""}`.toLowerCase().includes(q)) : cards;
+  const [expanded, setExpanded] = useState(false);
   if (cards.length === 0) return null;
+  const visible = expanded || q.length > 0 ? filtered : filtered.slice(0, SWARM_RESIDENT_PREVIEW_CAP);
+  const hiddenCount = filtered.length - visible.length;
 
   return (
     <section data-testid="swarm-project-residents" aria-label={t("项目常驻代理", "Project Residents")} className="space-y-2">
@@ -114,7 +118,7 @@ export function ProjectResidentsBand(p: {
         </span>
       </div>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-        {filtered.map((card) => (
+        {visible.map((card) => (
           <div key={card.name} data-project-resident={card.name} data-resident-session={card.sessionId} className="flex min-w-0 flex-col justify-between gap-2 rounded-card border border-surface-border bg-surface p-3 shadow-hairline hover:border-foreground/20">
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-1.5">
@@ -172,6 +176,13 @@ export function ProjectResidentsBand(p: {
           </div>
         ))}
       </div>
+      {(hiddenCount > 0 || (expanded && filtered.length > SWARM_RESIDENT_PREVIEW_CAP)) && (
+        <div className="flex justify-center pt-0.5">
+          <button type="button" data-testid="residents-expand-toggle" onClick={() => setExpanded((v) => !v)} className={cx("inline-flex h-7 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-3 text-micro font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11", FOCUS_RING)}>
+            {hiddenCount > 0 ? t(`展开其余 ${hiddenCount} 个项目常驻`, `Show ${hiddenCount} more project residents`) : t("收起项目常驻", "Collapse project residents")}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

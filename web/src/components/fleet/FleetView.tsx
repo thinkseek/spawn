@@ -262,6 +262,7 @@ export function FleetView(p: FleetViewProps) {
                       model={data.agents}
                       excludeSessionId={supSessionId}
                       onOpenAgent={openAgent}
+                      onShowAgents={onShowAgents}
                     />
                   </div>
                 )}
