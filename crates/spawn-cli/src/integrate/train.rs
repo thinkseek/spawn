@@ -246,6 +246,28 @@ impl TrainSource<'_> {
     }
 }
 
+fn resolve_pushed_branch(
+    ctx: &TrainSource<'_>,
+    task: &Task,
+    existing: Option<String>,
+) -> Option<String> {
+    if existing.is_some() {
+        return existing;
+    }
+    let sha = sources::fetch_pushed_into(
+        &ctx.mirror,
+        ctx.source,
+        &task.agent_id,
+        &integrator_ref(&task.agent_id),
+    )
+    .ok()??;
+    match super::validate_pushed_freshness(ctx.store, &ctx.mirror, task, Some(&sha)).ok()? {
+        super::Freshness::Fresh(validated) => Some(validated),
+        super::Freshness::Nothing => Some(sha),
+        super::Freshness::Stale(_) => None,
+    }
+}
+
 /// Push Slot 0 (plus up to `gate_train_depth() - 1` disjoint speculative
 /// follow-on slots when `!shares_server` and tasks hold disjoint contracts).
 pub(super) fn collect_ready_train(
@@ -295,18 +317,21 @@ pub(super) fn collect_ready_train(
     let Some((t0, p0, b0)) = eligible.first().cloned() else {
         return Ok(());
     };
-    let c0_and_leases = if depth > 1 && p0.is_none() && eligible.len() >= 2 {
-        match (ctx.store.task_contract_held(t0.id).se()?, b0.as_deref()) {
-            (Some(h), Some(br)) => build_speculative_candidate(ctx, &ctx.main, t0, br)
+    let c0_bundle = if depth > 1 && p0.is_none() && eligible.len() >= 2 {
+        match (
+            ctx.store.task_contract_held(t0.id).se()?,
+            resolve_pushed_branch(ctx, t0, b0.clone()),
+        ) {
+            (Some(h), Some(br)) => build_speculative_candidate(ctx, &ctx.main, t0, &br)
                 .ok()
                 .flatten()
-                .map(|c0| (c0, h.contract.leases.into_iter().collect::<Vec<_>>())),
+                .map(|c0| (c0, br, h.contract.leases.into_iter().collect::<Vec<_>>())),
             _ => None,
         }
     } else {
         None
     };
-    let Some((tip, acc_leases)) = c0_and_leases else {
+    let Some((tip, b0_resolved, acc_leases)) = c0_bundle else {
         ready.push(ctx.make_ready(&bands, ctx.main.clone(), t0, p0, b0, None));
         return Ok(());
     };
@@ -317,7 +342,7 @@ pub(super) fn collect_ready_train(
         ctx.main.clone(),
         t0,
         None,
-        b0,
+        Some(b0_resolved),
         Some(TrainSlot::Head {
             candidate: tip.clone(),
         }),
@@ -344,9 +369,9 @@ fn append_speculative_slots<'a>(
         if slot >= depth {
             break;
         }
-        let (None, Some(branch)) = (probe, pushed.as_deref()) else {
+        if probe.is_some() {
             continue;
-        };
+        }
         let Ok(Some(held)) = ctx.store.task_contract_held(task.id) else {
             continue;
         };
@@ -354,7 +379,10 @@ fn append_speculative_slots<'a>(
         if !leases_disjoint(&acc_leases, &wanted) {
             continue;
         }
-        let Ok(Some(next_cand)) = build_speculative_candidate(ctx, &tip, task, branch) else {
+        let Some(branch) = resolve_pushed_branch(ctx, task, pushed) else {
+            continue;
+        };
+        let Ok(Some(next_cand)) = build_speculative_candidate(ctx, &tip, task, &branch) else {
             continue;
         };
         pin_train_ref(&ctx.mirror, ctx.mission.id, task.id, &next_cand);
@@ -364,7 +392,7 @@ fn append_speculative_slots<'a>(
             tip,
             task,
             None,
-            pushed,
+            Some(branch),
             Some(TrainSlot::Speculative {
                 slot,
                 candidate: next_cand.clone(),
