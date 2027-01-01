@@ -1353,3 +1353,205 @@ fn retained_dirs_and_logs_refuse_symlinks() {
     assert!(super::super::retained::keep_gate(&root, "0001", &gate, 10, u64::MAX).is_err());
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n");
 }
+
+fn seed_speculative_slot1(
+    h: &ContractedHarness,
+    c1: &str,
+    d6: &spawn_host::D6Workspace<spawn_host::DynRefLedger>,
+) -> (String, super::Task) {
+    let mirror_s = h.mirror.to_string_lossy().to_string();
+    let b2 = h.push_candidate(
+        "w-train-2",
+        "rustfmt.toml",
+        "edition = \"2024\"\n# slot 1\n",
+    );
+    super::Judge::import_bare_d6(d6, &h.mirror, "b2").unwrap();
+    let c2 = super::Judge::d6_landing_candidate(d6, c1, &b2, "spec c2")
+        .unwrap()
+        .expect("clean merge c2");
+    super::materialize_candidate(&h.store, &h.root, &h.mirror, &c2).unwrap();
+    git(&[
+        "--git-dir",
+        &mirror_s,
+        "update-ref",
+        "refs/spawn-train/test/2",
+        &c2,
+    ])
+    .unwrap();
+    let m0_snap = h.store.get_snapshot_by_oid(&h.base_sha).unwrap().unwrap();
+    let c1_snap = h.store.get_snapshot_by_oid(c1).unwrap().unwrap();
+    let c2_snap = h.store.get_snapshot_by_oid(&c2).unwrap().unwrap();
+    let cas = crate::coord_store::cas::ContextCas::open(&h.root.join(".d6/cas")).unwrap();
+    let assignment =
+        spawn_postgres::Assignment::new(h.mission, "ephemeral", "w-train-2", "slot 1", "default");
+    let contracted = h
+        .store
+        .task_assign_contracted(&assignment, |tid| {
+            Ok(TaskContract {
+                task: tid,
+                revision: 1,
+                mission: h.mission,
+                source: Text::new(&h.source).unwrap(),
+                base: BaseRef {
+                    commit: CommitId::new(&h.base_sha).unwrap(),
+                    snapshot: m0_snap.id.parse().unwrap(),
+                },
+                goal: Text::new("Update rustfmt.toml").unwrap(),
+                non_goals: Vec::new(),
+                leases: BTreeSet::from([FileLockLease {
+                    path: LeasePath::File(RepoPath::new("rustfmt.toml").unwrap()),
+                    mode: LeaseMode::Exclusive,
+                }]),
+                invariants: BTreeSet::from([Invariant::LeasesRespected {}]),
+                acceptance: NonEmpty::new(vec![Acceptance::Check {
+                    name: Text::new("clippy").unwrap(),
+                }])
+                .unwrap(),
+                context: ContextRef {
+                    bundle: cas.put_bytes(b"bundle-2").unwrap(),
+                    through_event: 1,
+                },
+                split_from: None,
+                intent: None,
+            })
+        })
+        .unwrap();
+    let (t2_id, c2_digest) = (contracted.task, contracted.contract.digest().unwrap());
+    h.store.task_delivered(t2_id, 1).unwrap();
+    let handoff2 = HandoffPacket {
+        task: t2_id,
+        contract: c2_digest,
+        commit: CommitId::new(&b2).unwrap(),
+        outcome: Outcome::Done {},
+        summary: Text::new("slot 1").unwrap(),
+        facts: Vec::new(),
+        artifacts: Vec::new(),
+        touched: BTreeSet::from([RepoPath::new("rustfmt.toml").unwrap()]),
+        open: Vec::new(),
+    };
+    let h2_digest = handoff2.digest().unwrap();
+    assert!(h.store.task_reported_handoff(&handoff2).unwrap());
+    let producer2 = h
+        .store
+        .task_chain_evidences(&[t2_id])
+        .unwrap()
+        .into_iter()
+        .next()
+        .flatten()
+        .unwrap()
+        .producer;
+    h.sign_and_record_gate(
+        c1,
+        d6,
+        (t2_id, &producer2, false),
+        (&c2, &c1_snap.tree, &c2_snap),
+        (c2_digest, h2_digest, contracted.contract.acceptance),
+    );
+    (
+        c2.clone(),
+        ContractedHarness::landing_task(t2_id, "w-train-2", producer2, c1, c2),
+    )
+}
+
+#[test]
+fn speculative_train_graft_squashed_base_advances_d6_main_and_rejects_mismatched_tree() {
+    let h = ContractedHarness::new();
+    let mirror_s = h.mirror.to_string_lossy().to_string();
+    let (c1, t1) = h.prepare_task(
+        (&h.base_sha, "w-train-1"),
+        "clippy.toml",
+        "clippy.toml",
+        "msrv = \"1.95\"\n# slot 0\n",
+        false,
+        Outcome::Done {},
+    );
+    let tree1 = git(&[
+        "--git-dir",
+        &mirror_s,
+        "rev-parse",
+        &format!("{c1}^{{tree}}"),
+    ])
+    .unwrap();
+    let l1 =
+        super::commit_landing(&mirror_s, &[&tree1, "-p", &h.base_sha, "-m", "squash l1"]).unwrap();
+    assert_ne!(c1, l1);
+    assert!(super::super::train::trees_equal(&h.mirror, &l1, &c1));
+    git(&[
+        "--git-dir",
+        &h.source,
+        "fetch",
+        "-q",
+        &mirror_s,
+        &format!("{l1}:refs/heads/main"),
+    ])
+    .unwrap();
+    crate::sources::refresh(&h.mirror, &h.source).unwrap();
+    super::land_d6_main(&h.store, &h.root, &h.mirror, &t1, &l1).expect("L1 lands D6 main");
+    assert_eq!(h.d6_main_oid(), l1);
+
+    let ws = crate::sources::open_workspace_store_readonly(&h.mirror, &h.root, &h.store).unwrap();
+    let d6 = ws.d6_workspace();
+    let (c2, t2) = seed_speculative_slot1(&h, &c1, d6);
+    assert_eq!(
+        super::d6_blocks(&h.store, &h.root, &h.mirror, &h.source, &t2, (&c1, &c2)).unwrap(),
+        None
+    );
+
+    let tree2 = git(&[
+        "--git-dir",
+        &mirror_s,
+        "rev-parse",
+        &format!("{c2}^{{tree}}"),
+    ])
+    .unwrap();
+    let l2 = super::commit_landing(&mirror_s, &[&tree2, "-p", &l1, "-m", "squash l2"]).unwrap();
+    git(&[
+        "--git-dir",
+        &h.source,
+        "fetch",
+        "-q",
+        &mirror_s,
+        &format!("{l2}:refs/heads/main"),
+    ])
+    .unwrap();
+    crate::sources::refresh(&h.mirror, &h.source).unwrap();
+    super::land_d6_main(&h.store, &h.root, &h.mirror, &t2, &l2)
+        .expect("tree-equivalent squashed L2 advances D6 main via d6:upstream");
+    assert_eq!(h.d6_main_oid(), l2);
+
+    let bad_tree = git(&[
+        "--git-dir",
+        &mirror_s,
+        "rev-parse",
+        &format!("{}^{{tree}}", h.base_sha),
+    ])
+    .unwrap();
+    let bad_l3 =
+        super::commit_landing(&mirror_s, &[&bad_tree, "-p", &l2, "-m", "tampered tree"]).unwrap();
+    git(&[
+        "--git-dir",
+        &mirror_s,
+        "update-ref",
+        "refs/heads/bad",
+        &bad_l3,
+    ])
+    .unwrap();
+    let bad_oid = spawn_cas::GitOid::parse_hex(&bad_l3).unwrap();
+    let bad_snap = super::ensure_landed_snapshot(d6, &h.mirror, &bad_oid, "bad", "bad").unwrap();
+    let l2_snap = h.store.get_snapshot_by_oid(&l2).unwrap().unwrap();
+    let err = d6
+        .ledger()
+        .land_main_ref(
+            d6.project_name(),
+            "main",
+            Some(&l2_snap.id.parse().unwrap()),
+            &bad_snap.id,
+            Some(t2.id),
+            "d6:upstream",
+        )
+        .expect_err("spawn_ref_land_main must refuse mismatched tree (L2^{tree} != C1^{tree})");
+    assert!(
+        err.to_string().contains("does not descend from base"),
+        "{err}"
+    );
+}
