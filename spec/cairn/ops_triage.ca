@@ -1,0 +1,158 @@
+// Formally verified deterministic operational alert triage kernel for
+// `crates/spawn-cli/src/ops/triage.rs` & `ops/patrol.rs`.
+//
+// Proves both per-operation totality (`--require-total-rules`) and unbounded
+// multi-step state-machine safety (`protocol OpsTriageProtocol`, `inductive=true`):
+//   - Closed Sum/Product state (`TriagePhase` + bounded `repair_cycles: 0..=3`):
+//     impossible phase combinations (e.g. Quarantined + Escalated) are unrepresentable.
+//   - Owner boundaries and an active `Escalated` phase always take highest precedence
+//     and can never be silently cleared by a subsequent recovery tick.
+//   - Transient DB/host unhealthiness yields `WaitRecovery` instead of waking an LLM.
+//   - Node host faults quarantine the node; repairable alerts escalate after 3 cycles.
+
+unit spawn.ops_triage v1
+
+type OpsAlertKind =
+    DbUnavailable
+  | HostFaultStreak
+  | NodeGateHostFault
+  | GateDegradation
+  | GraftUnhealthy
+  | TaskParked
+  | SourceMainRed
+  | CodeBloat
+  | AdmissionWait
+  | OwnerBoundary
+
+type OpsTriageAction =
+    NoOp
+  | WaitRecovery
+  | QuarantineNode
+  | DispatchRepair
+  | EscalateOwner
+
+type TriagePhase =
+    Healthy
+  | WaitingRecovery
+  | Repairing
+  | Quarantined
+  | Escalated
+
+type TriageState = {
+    phase: TriagePhase,
+    repair_cycles: i32
+}
+
+op init_state() -> TriageState
+  budget auto
+  trace forbid io
+  rule when true => out.phase == TriagePhase.Healthy && out.repair_cycles == 0
+{
+    return TriageState {
+        phase: TriagePhase.Healthy,
+        repair_cycles: 0
+    };
+}
+
+op decide_action(
+    s: TriageState,
+    kind: OpsAlertKind,
+    db_healthy: bool,
+    host_healthy: bool,
+    owner_boundary: bool
+) -> OpsTriageAction
+  budget auto
+  trace forbid io
+  rule when owner_boundary || kind == OpsAlertKind.OwnerBoundary || s.phase == TriagePhase.Escalated => out == OpsTriageAction.EscalateOwner
+  rule when !owner_boundary && kind != OpsAlertKind.OwnerBoundary && s.phase != TriagePhase.Escalated && kind == OpsAlertKind.AdmissionWait => out == OpsTriageAction.NoOp
+  rule when !owner_boundary && kind != OpsAlertKind.OwnerBoundary && s.phase != TriagePhase.Escalated && kind != OpsAlertKind.AdmissionWait && (!db_healthy || !host_healthy || kind == OpsAlertKind.DbUnavailable) => out == OpsTriageAction.WaitRecovery
+  rule when !owner_boundary && kind != OpsAlertKind.OwnerBoundary && s.phase != TriagePhase.Escalated && db_healthy && host_healthy && (kind == OpsAlertKind.NodeGateHostFault || kind == OpsAlertKind.HostFaultStreak) => out == OpsTriageAction.QuarantineNode
+  rule when !owner_boundary && kind != OpsAlertKind.OwnerBoundary && s.phase != TriagePhase.Escalated && db_healthy && host_healthy && kind != OpsAlertKind.AdmissionWait && kind != OpsAlertKind.DbUnavailable && kind != OpsAlertKind.NodeGateHostFault && kind != OpsAlertKind.HostFaultStreak && s.repair_cycles >= 3 => out == OpsTriageAction.EscalateOwner
+  rule when !owner_boundary && kind != OpsAlertKind.OwnerBoundary && s.phase != TriagePhase.Escalated && db_healthy && host_healthy && kind != OpsAlertKind.AdmissionWait && kind != OpsAlertKind.DbUnavailable && kind != OpsAlertKind.NodeGateHostFault && kind != OpsAlertKind.HostFaultStreak && s.repair_cycles < 3 => out == OpsTriageAction.DispatchRepair
+{
+    if owner_boundary || kind == OpsAlertKind.OwnerBoundary || s.phase == TriagePhase.Escalated {
+        return OpsTriageAction.EscalateOwner;
+    }
+    if kind == OpsAlertKind.AdmissionWait {
+        return OpsTriageAction.NoOp;
+    }
+    if !db_healthy || !host_healthy || kind == OpsAlertKind.DbUnavailable {
+        return OpsTriageAction.WaitRecovery;
+    }
+    if kind == OpsAlertKind.NodeGateHostFault || kind == OpsAlertKind.HostFaultStreak {
+        return OpsTriageAction.QuarantineNode;
+    }
+    if s.repair_cycles >= 3 {
+        return OpsTriageAction.EscalateOwner;
+    }
+    return OpsTriageAction.DispatchRepair;
+}
+
+op apply_alert(
+    s: TriageState,
+    kind: OpsAlertKind,
+    db_healthy: bool,
+    host_healthy: bool,
+    owner_boundary: bool
+) -> TriageState
+  budget auto
+  trace forbid io
+  rule when s.phase == TriagePhase.Escalated => out.phase == TriagePhase.Escalated && out.repair_cycles == s.repair_cycles
+  rule when s.phase != TriagePhase.Escalated && (owner_boundary || kind == OpsAlertKind.OwnerBoundary) => out.phase == TriagePhase.Escalated && out.repair_cycles == s.repair_cycles
+  rule when s.phase != TriagePhase.Escalated && !owner_boundary && kind == OpsAlertKind.AdmissionWait => out.phase == s.phase && out.repair_cycles == s.repair_cycles
+  rule when s.phase != TriagePhase.Escalated && !owner_boundary && kind != OpsAlertKind.OwnerBoundary && kind != OpsAlertKind.AdmissionWait && (!db_healthy || !host_healthy || kind == OpsAlertKind.DbUnavailable) => out.phase == TriagePhase.WaitingRecovery && out.repair_cycles == s.repair_cycles
+  rule when s.phase != TriagePhase.Escalated && !owner_boundary && db_healthy && host_healthy && (kind == OpsAlertKind.NodeGateHostFault || kind == OpsAlertKind.HostFaultStreak) => out.phase == TriagePhase.Quarantined && out.repair_cycles == s.repair_cycles
+  rule when s.phase != TriagePhase.Escalated && !owner_boundary && db_healthy && host_healthy && kind != OpsAlertKind.OwnerBoundary && kind != OpsAlertKind.AdmissionWait && kind != OpsAlertKind.DbUnavailable && kind != OpsAlertKind.NodeGateHostFault && kind != OpsAlertKind.HostFaultStreak && s.repair_cycles >= 3 => out.phase == TriagePhase.Escalated && out.repair_cycles == 3
+  rule when s.phase != TriagePhase.Escalated && !owner_boundary && db_healthy && host_healthy && kind != OpsAlertKind.OwnerBoundary && kind != OpsAlertKind.AdmissionWait && kind != OpsAlertKind.DbUnavailable && kind != OpsAlertKind.NodeGateHostFault && kind != OpsAlertKind.HostFaultStreak && s.repair_cycles < 0 => out.phase == TriagePhase.Repairing && out.repair_cycles == 1
+  rule when s.phase != TriagePhase.Escalated && !owner_boundary && db_healthy && host_healthy && kind != OpsAlertKind.OwnerBoundary && kind != OpsAlertKind.AdmissionWait && kind != OpsAlertKind.DbUnavailable && kind != OpsAlertKind.NodeGateHostFault && kind != OpsAlertKind.HostFaultStreak && s.repair_cycles >= 0 && s.repair_cycles < 3 => out.phase == TriagePhase.Repairing && out.repair_cycles == s.repair_cycles + 1
+{
+    if s.phase == TriagePhase.Escalated {
+        return s;
+    }
+    if owner_boundary || kind == OpsAlertKind.OwnerBoundary {
+        return TriageState { phase: TriagePhase.Escalated, ..s };
+    }
+    if kind == OpsAlertKind.AdmissionWait {
+        return s;
+    }
+    if !db_healthy || !host_healthy || kind == OpsAlertKind.DbUnavailable {
+        return TriageState { phase: TriagePhase.WaitingRecovery, ..s };
+    }
+    if kind == OpsAlertKind.NodeGateHostFault || kind == OpsAlertKind.HostFaultStreak {
+        return TriageState { phase: TriagePhase.Quarantined, ..s };
+    }
+    if s.repair_cycles >= 3 {
+        return TriageState { phase: TriagePhase.Escalated, repair_cycles: 3 };
+    }
+    if s.repair_cycles < 0 {
+        return TriageState { phase: TriagePhase.Repairing, repair_cycles: 1 };
+    }
+    return TriageState { phase: TriagePhase.Repairing, repair_cycles: s.repair_cycles + 1 };
+}
+
+op record_recovery(s: TriageState, db_healthy: bool, host_healthy: bool) -> TriageState
+  budget auto
+  trace forbid io
+  rule when s.phase == TriagePhase.Escalated => out.phase == TriagePhase.Escalated && out.repair_cycles == s.repair_cycles
+  rule when s.phase != TriagePhase.Escalated && (!db_healthy || !host_healthy) => out.phase == s.phase && out.repair_cycles == s.repair_cycles
+  rule when s.phase != TriagePhase.Escalated && db_healthy && host_healthy => out.phase == TriagePhase.Healthy && out.repair_cycles == 0
+{
+    if s.phase == TriagePhase.Escalated {
+        return s;
+    }
+    if !db_healthy || !host_healthy {
+        return s;
+    }
+    return TriageState { phase: TriagePhase.Healthy, repair_cycles: 0 };
+}
+
+protocol OpsTriageProtocol {
+    state: TriageState
+    init: init_state
+    bound: 6
+    step: apply_alert
+    step: record_recovery
+    invariant triage_safety:
+        state.repair_cycles >= 0
+        && state.repair_cycles <= 3
+}

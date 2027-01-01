@@ -1707,7 +1707,13 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
         Some(st) => db_summary(st, &ops_s, now.saturating_mul(1_000)),
         None => (String::new(), vec![], ResidentState::Offline),
     };
+    let host_ok = !units.contains("failed");
+    let triage =
+        super::triage::step_ops_triage(&mut state, &open_k, store.is_some(), host_ok, snap_only);
     let (wake_txt, failed) = match (!snap_only, store.as_ref()) {
+        (true, Some(_)) if triage.suppress_ops_wake && !open_k.is_empty() => {
+            (format!("suppressed({})", triage.summary), false)
+        }
         (true, Some(st)) => step_wake(st, &mut state, &open_k, res, &sn, now),
         _ => ("skipped".into(), false),
     };
@@ -1725,7 +1731,8 @@ pub(super) fn run(args: &[String]) -> Result<i32, String> {
     };
     let ts = time_text(now.saturating_mul(1_000));
     let body = format!(
-        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== effect_probes ==\n{effect_txt}\n== jobs ==\n{db_txt}== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n== grading_rsi ==\n{grading_rsi_txt}\n== compress_rsi ==\n{compress_rsi_txt}\n"
+        "utc: {ts}\n== load ==\n{load}\n== units ==\n{units}\n== disk ==\n{disk}== graft ==\n{graft_txt}\n== gate_degradation ==\n{gate_deg_txt}\n== effect_probes ==\n{effect_txt}\n== jobs ==\n{db_txt}== ops_triage ==\n{}\n== wake ==\n{wake_txt}\n== friction ==\n{friction_txt}\n== grading_rsi ==\n{grading_rsi_txt}\n== compress_rsi ==\n{compress_rsi_txt}\n",
+        triage.summary
     );
     atomic_write(&sn, &body)?;
     if !snap_only {

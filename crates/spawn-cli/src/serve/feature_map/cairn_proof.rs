@@ -82,7 +82,7 @@ macro_rules! spec_kernel {
     };
 }
 
-const SPEC_KERNELS: [SpecKernel; 16] = [
+const SPEC_KERNELS: [SpecKernel; 17] = [
     spec_kernel!(
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs"
@@ -130,6 +130,10 @@ const SPEC_KERNELS: [SpecKernel; 16] = [
     spec_kernel!(
         "mission_halt_fence",
         "crates/spawn-core/src/verified/mission_halt_fence.rs"
+    ),
+    spec_kernel!(
+        "ops_triage",
+        "crates/spawn-cli/src/ops/ops_triage_verified.rs"
     ),
     spec_kernel!(
         "result_outcome",

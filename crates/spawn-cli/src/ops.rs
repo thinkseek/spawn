@@ -26,11 +26,14 @@ use crate::config::{env_value, home_dir};
 pub(crate) mod controller;
 mod credential_health;
 mod maintenance;
+#[rustfmt::skip]
+pub mod ops_triage_verified;
 mod patrol;
 mod relay;
 #[cfg(test)]
 mod runtime_tests;
 pub(crate) mod systemd;
+mod triage;
 pub(crate) mod upgrade;
 pub(crate) mod upgrade_state;
 #[cfg(test)]
