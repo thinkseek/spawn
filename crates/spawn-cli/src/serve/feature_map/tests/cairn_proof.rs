@@ -19,7 +19,7 @@ const INTENT_KERNELS: [&str; 4] = [
     "task_lifecycle",
 ];
 
-const SPEC_KERNELS: [(&str, &str); 16] = [
+const SPEC_KERNELS: [(&str, &str); 17] = [
     (
         "agent_control_lease",
         "crates/spawn-cli/src/serve/agent_lease_verified.rs",
@@ -67,6 +67,10 @@ const SPEC_KERNELS: [(&str, &str); 16] = [
     (
         "mission_halt_fence",
         "crates/spawn-core/src/verified/mission_halt_fence.rs",
+    ),
+    (
+        "ops_triage",
+        "crates/spawn-cli/src/ops/ops_triage_verified.rs",
     ),
     (
         "result_outcome",
