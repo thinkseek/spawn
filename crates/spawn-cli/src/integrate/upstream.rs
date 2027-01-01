@@ -1648,19 +1648,23 @@ fn land_graft_primary(
     (graft_url, repo_slug, branch): (&str, &str, &str),
 ) -> Result<Landing, String> {
     let (src_br, before) = source_head(source)?;
-    if before != base {
+    let effective_base = if before == base {
+        base
+    } else if super::train::trees_equal(mirror, &before, base) {
+        before.as_str()
+    } else {
         let tid = task.id;
         println!("integrate: task {tid}: {src_br} moved to {before}; judging again");
         return judged_again(store, task, (base, cand), None);
-    }
+    };
     let token = load_graft_token()?;
     let msg = landing_message(task, cand);
     let hold = sources::hold_safe_mirror(mirror).se()?;
-    let (push_oid, title) = squash_graft_candidate(mirror, base, cand, &msg)?;
+    let (push_oid, title) = squash_graft_candidate(mirror, effective_base, cand, &msg)?;
     let landed = push_attest_and_land_graft(
         mirror,
         (graft_url, repo_slug, branch),
-        (task.id, &title, base, &push_oid),
+        (task.id, &title, effective_base, &push_oid),
         token.as_deref().map(String::as_str),
     );
     drop(hold);
@@ -1701,7 +1705,7 @@ fn land_graft_primary(
         mirror,
         source,
         task,
-        (base, &sha),
+        (effective_base, &sha),
         (true, true),
     )
     .map_err(|error| error.to_string())

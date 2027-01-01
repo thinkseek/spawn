@@ -45,6 +45,7 @@ mod pregate;
 mod reads;
 pub(crate) mod remote;
 mod retained;
+mod train;
 mod upstream;
 mod verdicts;
 mod warm;
@@ -2259,6 +2260,7 @@ struct Ready {
     priority_band: spawn_core::feature_priority::PriorityBand,
     probe: Option<String>,
     candidate: Option<String>,
+    train: Option<train::TrainSlot>,
 }
 
 fn remote_gate_priority(mission: &Mission, task: &Task, root: &Path) -> i32 {
@@ -3395,11 +3397,12 @@ impl Integrator {
         store: &Arc<PostgresStore>,
         task_args: (Mission, Task, PathBuf, String, String, u32, Option<usize>),
         shares_server: bool,
-        pinned_candidate: Option<String>,
+        candidate_pins: (Option<String>, Option<train::TrainSlot>),
         adopted: Option<Adopted>,
         judging_ctx: (judging::Judging, Option<PathBuf>),
     ) -> Result<String, String> {
         let (mission, task, mirror, source, main, count, jobs) = task_args;
+        let (pinned_candidate, train_slot) = candidate_pins;
         let (task_id, mission_id) = (task.id, mission.id);
         let mut judge = self.judge.clone();
         let stop = Arc::new(Stop::default());
@@ -3437,6 +3440,7 @@ impl Integrator {
                         count,
                         task: &task,
                         jobs,
+                        train: train_slot.as_ref(),
                     },
                     pinned_candidate.as_deref(),
                 )
@@ -3487,7 +3491,7 @@ impl Integrator {
             store,
             (mission, task, mirror, source, main, count, jobs),
             shares_server,
-            None,
+            (None, None),
             Some(adopted),
             (left.judging, Some(gate)),
         )?;
@@ -3776,7 +3780,7 @@ impl Integrator {
         }
         let mirror = sources::ensure_mirror(&self.judge.root, Some(source)).se()?;
         let mut held = false;
-        if let Some(task) = mission.landing() {
+        if let Some(task) = train::select_next_landing(&mission.tasks, &mirror, source) {
             match land(store, &self.judge.root, &mirror, source, task) {
                 Ok(landed) => {
                     self.landing_error_cleared(task.id);
@@ -3917,42 +3921,23 @@ impl Integrator {
             return Ok(false);
         };
         self.parked(store, mission, source, &mirror)?;
-        let task_bands = mission_task_bands(mission, Some(self.judge.root.as_path()));
-        for task in mission.ready_in_fairness_order_with_priorities(&task_bands) {
-            if self.backs_off(mission, task).is_some() {
-                continue;
-            }
-            let Ok((probe, pushed_candidate)) =
-                self.red_probe_decision(store, mission, source, &main, task, &mirror)
-            else {
-                continue;
-            };
-            if self.controller_behind(store, mission, task, source, &mirror, &scenarios)?
-                || self.nightly_holds(mission, task, source)
-            {
-                return Ok(false);
-            }
-            let mut gated = mission.clone();
-            gated.gate = scenarios.to_string_lossy().into_owned();
-            gated.scenarios_now = Some(names);
-            let priority_band = task_bands
-                .get(&task.id)
-                .copied()
-                .unwrap_or(spawn_core::feature_priority::PriorityBand::P2);
-            ready.push(Ready {
-                mission: mission.id,
-                source: source.to_string(),
+        let shares_server = self.shares_server_here(&scenarios);
+        train::collect_ready_train(
+            self,
+            &train::TrainSource {
+                store,
+                root: self.judge.root.as_path(),
+                mission,
+                source,
                 mirror,
                 main,
-                gated,
+                scenarios: &scenarios,
+                names,
                 count,
-                task: task.clone(),
-                priority_band,
-                probe,
-                candidate: pushed_candidate,
-            });
-            break;
-        }
+                shares_server,
+            },
+            ready,
+        )?;
         Ok(false)
     }
 
@@ -3971,13 +3956,18 @@ impl Integrator {
         } else {
             0
         };
-        let base_matches_main = match main_moved(&candidate.source, &candidate.main) {
+        let check_base = candidate
+            .train
+            .as_ref()
+            .and_then(train::TrainSlot::root_main)
+            .unwrap_or(&candidate.main);
+        let base_matches_main = match main_moved(&candidate.source, check_base) {
             Ok(Some(moved_to)) => {
                 println!(
                     "integrate: mission {}: task {} waits: base {} is stale (main moved to {})",
                     candidate.mission,
                     candidate.task.id,
-                    short_commit(&candidate.main),
+                    short_commit(check_base),
                     short_commit(&moved_to)
                 );
                 false
@@ -4025,6 +4015,7 @@ impl Integrator {
                 .now_ms
                 .map_or(0, |now| now.saturating_sub(since(c)).max(0));
             (
+                c.train.as_ref().map_or(0, train::TrainSlot::slot),
                 repair,
                 c.priority_band.aged(wait_ms).queue_rank(),
                 since(c),
@@ -4045,12 +4036,23 @@ impl Integrator {
         } else {
             None
         };
+        let mut started_bases: HashSet<String> = HashSet::new();
         for candidate in ready {
-            if self
-                .running
-                .borrow()
-                .iter()
-                .any(|g| g.mission == candidate.mission || g.source == candidate.source)
+            if !candidate
+                .train
+                .as_ref()
+                .is_some_and(train::TrainSlot::is_speculative)
+            {
+                if self
+                    .running
+                    .borrow()
+                    .iter()
+                    .any(|g| g.mission == candidate.mission || g.source == candidate.source)
+                {
+                    continue;
+                }
+            } else if !started_bases.contains(&candidate.main)
+                || self.running.borrow().len() >= self.gates
             {
                 continue;
             }
@@ -4073,8 +4075,14 @@ impl Integrator {
             };
             self.wait_over(candidate.task.id);
             let mission = candidate.mission;
-            if let Err(e) = self.start_judging(store, candidate, running, shares_server, jobs) {
-                eprintln!("integrate: mission {mission}: {e}");
+            let next_base = candidate.train.as_ref().map(|t| t.candidate().to_string());
+            match self.start_judging(store, candidate, running, shares_server, jobs) {
+                Ok(()) => {
+                    if let Some(b) = next_base {
+                        started_bases.insert(b);
+                    }
+                }
+                Err(e) => eprintln!("integrate: mission {mission}: {e}"),
             }
         }
     }
@@ -4098,7 +4106,13 @@ impl Integrator {
             priority_band: _,
             probe,
             candidate: pinned_candidate,
+            train,
         } = candidate;
+        let slot_tag = train
+            .as_ref()
+            .filter(|t| t.is_speculative())
+            .map(|t| format!(" [train slot {}]", t.slot()))
+            .unwrap_or_default();
         if let Some(red) = probe.as_deref() {
             if let Err(e) = store.integrator_record(&json!({
                 "type": "source.main_probe", "source": source, "main": main,
@@ -4132,7 +4146,7 @@ impl Integrator {
             store,
             (gated, task, mirror, source, main, count, jobs),
             shares_server,
-            pinned_candidate,
+            (pinned_candidate, train),
             None,
             (judging, None),
         )?;
@@ -4145,7 +4159,7 @@ impl Integrator {
         } else {
             println!(
                 "integrate: mission {mission_id}: judging task {task_id} (not on the shared \
-                 test server: beside the {running} of {} gates)",
+                 test server: beside the {running} of {} gates){slot_tag}",
                 self.gates
             );
         }
@@ -4272,6 +4286,7 @@ struct JudgeTask<'a> {
     count: u32,
     task: &'a Task,
     jobs: Option<usize>,
+    train: Option<&'a train::TrainSlot>,
 }
 
 struct GateRunSpec<'a> {
@@ -5591,13 +5606,16 @@ impl Judge {
             sink.gated("conflict", json!({ "note": note, "merge": "pending" }))?;
             return Ok(None);
         }
-        let Some(candidate) = landing(
-            mirror_path,
-            req.main,
-            branch,
-            &landing_message(req.task, branch),
-        )?
-        else {
+        let Some(candidate) = (if let Some(pre) = req.train.map(train::TrainSlot::candidate) {
+            Some(pre.to_string())
+        } else {
+            landing(
+                mirror_path,
+                req.main,
+                branch,
+                &landing_message(req.task, branch),
+            )?
+        }) else {
             let merge = main_merge::merge_main(
                 req.store,
                 &self.root,
@@ -5973,6 +5991,53 @@ impl Judge {
         sink.gated(said, extra)
     }
 
+    fn finish_accepted(
+        &self,
+        sink: &VerdictSink<'_>,
+        verdict: &gate::Verdict,
+        mirror_path: &str,
+        candidate: &str,
+        head_spec: &GateRunSpec<'_>,
+    ) -> Result<(), String> {
+        let req = sink.req;
+        if Self::store_tree_id(sink.repo, mirror_path, candidate)?
+            == Self::store_tree_id(sink.repo, mirror_path, req.main)?
+        {
+            return landing::reject_or_solve_empty(
+                &self.root,
+                sink,
+                head_spec.scenario,
+                &verdict.output,
+            );
+        }
+        let mut accepted_extra = json!({"candidate": candidate, "log": verdict.output, "metric": verdict.metric,
+                   "stage_progress": verdict.stage_progress});
+        if !verdict.ab_benchmarks.is_empty() {
+            accepted_extra["ab_benchmarks"] = json!(verdict.ab_benchmarks);
+        }
+        sink.gated("accepted", accepted_extra)?;
+        if req.train.is_some_and(train::TrainSlot::is_speculative) {
+            return Ok(());
+        }
+        let landing = Task {
+            state: TaskState::Landing,
+            base: Some(req.main.to_string()),
+            candidate: Some(candidate.to_string()),
+            ..req.task.clone()
+        };
+        if let Landing::Landed = land(req.store, &self.root, req.mirror, req.source, &landing)
+            .map_err(|error| error.to_string())?
+            && let Ok(mut landed) = self.landed.lock()
+        {
+            landed.push(warm::Want {
+                source: req.source.to_string(),
+                commit: candidate.to_string(),
+                scenarios: pinned(head_spec.scenarios),
+            });
+        }
+        Ok(())
+    }
+
     fn finish_judging(
         &self,
         sink: &VerdictSink<'_>,
@@ -5987,40 +6052,13 @@ impl Judge {
         let (req, test_database) = (sink.req, head_spec.test_database);
         match judged {
             Ok(verdict) if verdict.accepted => {
-                if Self::store_tree_id(sink.repo, mirror_path, candidate)?
-                    == Self::store_tree_id(sink.repo, mirror_path, req.main)?
-                {
-                    return landing::reject_or_solve_empty(
-                        &self.root,
-                        sink,
-                        head_spec.scenario,
-                        &verdict.output,
-                    );
-                }
-                let mut accepted_extra = json!({"candidate": candidate, "log": verdict.output, "metric": verdict.metric,
-                           "stage_progress": verdict.stage_progress});
-                if !verdict.ab_benchmarks.is_empty() {
-                    accepted_extra["ab_benchmarks"] = json!(verdict.ab_benchmarks);
-                }
-                sink.gated("accepted", accepted_extra)?;
-                let landing = Task {
-                    state: TaskState::Landing,
-                    base: Some(req.main.to_string()),
-                    candidate: Some(candidate.to_string()),
-                    ..req.task.clone()
-                };
-                if let Landing::Landed =
-                    land(req.store, &self.root, req.mirror, req.source, &landing)
-                        .map_err(|error| error.to_string())?
-                    && let Ok(mut landed) = self.landed.lock()
-                {
-                    landed.push(warm::Want {
-                        source: req.source.to_string(),
-                        commit: candidate.to_string(),
-                        scenarios: pinned(head_spec.scenarios),
-                    });
-                }
-                Ok(())
+                self.finish_accepted(sink, &verdict, mirror_path, candidate, head_spec)
+            }
+            Ok(verdict)
+                if req.train.is_some_and(train::TrainSlot::is_speculative)
+                    && !train::base_matches_live_main(req.mirror, req.source, req.main) =>
+            {
+                sink.gated("rejected", json!({"reason": verdict.reason}))
             }
             Ok(verdict)
                 if verdict.reason.trim() == SOLVED_ON_BASE
