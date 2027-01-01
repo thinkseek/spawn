@@ -381,7 +381,7 @@ function MissionBar(p: {
         </h2>
         <div
           data-allow-x-scroll=""
-          className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&_a]:shrink-0 [&_a]:whitespace-nowrap [&_button]:shrink-0 [&_button]:whitespace-nowrap sm:w-auto sm:flex-wrap sm:overflow-visible"
+          className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [&>*]:shrink-0 [&_a]:shrink-0 [&_a]:whitespace-nowrap [&_button]:shrink-0 [&_button]:whitespace-nowrap sm:w-auto sm:flex-wrap sm:overflow-visible"
         >
           <MissionQuickActions mission={mission} readOnly={readOnly} />
           <a

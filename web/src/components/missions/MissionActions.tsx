@@ -56,7 +56,7 @@ function MissionOpButton(p: {
     ).finally(() => p.onBusy?.(false));
   };
   return (
-    <span className="inline-flex min-w-0 items-center gap-1.5">
+    <span className="inline-flex max-w-full shrink-0 items-center gap-1.5">
       {op.state === "refused" && (
         <span className="max-w-64 truncate text-micro text-destructive" title={op.why}>
           {op.why}
