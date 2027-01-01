@@ -819,6 +819,95 @@ pub(crate) fn choose_prioritized<'a>(
     choose_prioritized_a3(backlog, landings, in_flight, attempts, held, &ctx, free)
 }
 
+fn dag_depth_of(
+    id: u32,
+    succs: &BTreeMap<u32, Vec<u32>>,
+    memo: &mut BTreeMap<u32, u32>,
+    visiting: &mut BTreeSet<u32>,
+) -> u32 {
+    if let Some(&d) = memo.get(&id) {
+        return d;
+    }
+    if !visiting.insert(id) {
+        return 1;
+    }
+    let child_max = succs
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .map(|&k| dag_depth_of(k, succs, memo, visiting))
+        .max()
+        .unwrap_or(0);
+    visiting.remove(&id);
+    let d = child_max.saturating_add(1);
+    memo.insert(id, d);
+    d
+}
+
+fn dag_critical_depths(backlog: &[Task], landings: &[Landing]) -> BTreeMap<u32, u32> {
+    let unlanded: BTreeSet<u32> = backlog
+        .iter()
+        .filter(|t| is_open(t, landings))
+        .map(|t| t.id)
+        .collect();
+    let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for t in backlog {
+        if !unlanded.contains(&t.id) {
+            continue;
+        }
+        for &dep in &t.after {
+            if unlanded.contains(&dep) {
+                succs.entry(dep).or_default().push(t.id);
+            }
+        }
+    }
+    let mut memo = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
+    for &id in &unlanded {
+        dag_depth_of(id, &succs, &mut memo, &mut visiting);
+    }
+    memo
+}
+
+fn task_lease_keys(task: &Task) -> impl Iterator<Item = &str> {
+    task.files
+        .iter()
+        .map(String::as_str)
+        .chain(task.feature.as_deref())
+}
+
+fn lease_contention_map(
+    backlog: &[Task],
+    open: &[&Task],
+    in_flight: &BTreeSet<u32>,
+) -> BTreeMap<u32, usize> {
+    let mut busy: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in backlog {
+        if in_flight.contains(&t.id) {
+            for k in task_lease_keys(t) {
+                *busy.entry(k).or_default() += 1;
+            }
+        }
+    }
+    let mut peer: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in open {
+        for k in task_lease_keys(t) {
+            *peer.entry(k).or_default() += 1;
+        }
+    }
+    open.iter()
+        .map(|t| {
+            let score = task_lease_keys(t)
+                .map(|k| {
+                    busy.get(k).copied().unwrap_or(0)
+                        + peer.get(k).copied().unwrap_or(0).saturating_sub(1)
+                })
+                .sum();
+            (t.id, score)
+        })
+        .collect()
+}
+
 pub(crate) fn choose_prioritized_a3<'a>(
     backlog: &'a [Task],
     landings: &[Landing],
@@ -837,6 +926,11 @@ pub(crate) fn choose_prioritized_a3<'a>(
                 && ordered(t, backlog, landings)
         })
         .collect();
+    // Evolved zero-oracle DAG + lease-contention tie-breaking: preserves fairness
+    // `(yields, failures)` and aged priority bands, then unlocks deeper downstream
+    // chains first and prefers lower lease contention on ties.
+    let depths = dag_critical_depths(backlog, landings);
+    let contention = lease_contention_map(backlog, &open, in_flight);
     open.sort_by_key(|t| {
         let a = attempts.get(&t.id);
         let score = t
@@ -851,11 +945,15 @@ pub(crate) fn choose_prioritized_a3<'a>(
             .unwrap_or(1);
         let (aged_rank, inv_wsjf) =
             spawn_core::feature_priority::wsjf_priority_key(score, wait_ms, effort);
+        let depth = depths.get(&t.id).copied().unwrap_or(1);
+        let lease_pressure = contention.get(&t.id).copied().unwrap_or(0);
         (
             a.map_or(0, |x| x.yields),
             a.map_or(0, |x| x.failures.len()),
             aged_rank,
+            std::cmp::Reverse(depth),
             inv_wsjf,
+            lease_pressure,
             t.id,
         )
     });
