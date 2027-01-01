@@ -118,7 +118,12 @@ function ProfileCard(p: {
 
       {!muted && (
         <div className="flex items-center gap-2 text-micro">
-          <span className="tnum shrink-0 font-mono font-medium text-muted-foreground">{profile.scaleClass}</span>
+          <span
+            className="tnum shrink-0 rounded bg-inset px-1.5 py-px font-mono text-[10px] font-medium text-muted-foreground"
+            title={t(`算力规格档位 ${profile.scaleClass}`, `Capacity tier ${profile.scaleClass}`)}
+          >
+            {t(`${profile.scaleClass} 级`, `Tier ${profile.scaleClass}`)}
+          </span>
           <div className="h-1 flex-1 overflow-hidden rounded-full bg-inset">
             <div className="h-full rounded-full bg-ink-2/65" style={{ width: `${profile.weightPct}%` }} />
           </div>
