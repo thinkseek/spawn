@@ -15,13 +15,14 @@ use super::maintenance::{
     chmod_u_rwx_no_symlinks, dir_in_use_in_proc, prune_dumps, safe_remove_workspace_dir,
 };
 use super::patrol::{
-    GRADING_RSI_COOLDOWN_SECS, GRADING_RSI_UNRESOLVED_COOLDOWN_SECS, GraftAlertAction, GraftHealth,
-    PendingWakeOutcome, ResidentState, WakeCtx, WakeDecision, build_graft_peer_alert,
-    classify_gate_degradation, decide_wake, enrich_graft_peer_alert_with_log,
-    evaluate_graft_alert_transition, evaluate_graft_responses, evaluate_pending_wake,
-    format_friction_rsi_wake, format_grading_rsi_wake, grading_rsi_cooldown_secs,
-    has_open_rsi_repair_task, is_patrol_wake_alert, is_rsi_repair_brief,
-    parse_peer_reconcile_errors, plan_grading_rsi_wakes, read_graft_log_tail, read_host_load,
+    COMPRESS_RSI_COOLDOWN_SECS, GRADING_RSI_COOLDOWN_SECS, GRADING_RSI_UNRESOLVED_COOLDOWN_SECS,
+    GraftAlertAction, GraftHealth, PendingWakeOutcome, ResidentState, WakeCtx, WakeDecision,
+    build_graft_peer_alert, classify_gate_degradation, decide_wake,
+    enrich_graft_peer_alert_with_log, evaluate_graft_alert_transition, evaluate_graft_responses,
+    evaluate_pending_wake, format_compress_rsi_wake, format_friction_rsi_wake,
+    format_grading_rsi_wake, grading_rsi_cooldown_secs, has_open_rsi_repair_task,
+    is_patrol_wake_alert, is_rsi_repair_brief, parse_peer_reconcile_errors,
+    plan_compress_rsi_wakes, plan_grading_rsi_wakes, read_graft_log_tail, read_host_load,
     resolve_graft_log_path, step_wake_with, sync_graft_alerts, sync_graft_alerts_with_log,
     unhealthy_peer_names,
 };
@@ -500,6 +501,72 @@ fn patrol_grading_rsi_plans_filters_cools_down_and_formats_boundary() {
     assert!(pmsg.contains(
         "pillars: mode=floor_raising weakest=resource perf=70/100 stab=85/100 res=50/100"
     ));
+}
+
+#[test]
+fn patrol_compress_rsi_plans_cools_down_and_formats_live_schema() {
+    use serde_json::json;
+
+    let mut woken = BTreeMap::new();
+    let clear = json!({
+        "coupling": {
+            "analyzed_commits": 80,
+            "cross_crate_commits": 12,
+            "compress_history_due": false,
+            "compress_candidates": [
+                {"module": "spawn-cli::serve", "cochange_debt": 90.0}
+            ]
+        }
+    });
+    assert!(
+        plan_compress_rsi_wakes(&clear, &woken, 100_000, COMPRESS_RSI_COOLDOWN_SECS).is_empty()
+    );
+
+    let due = json!({
+        "coupling": {
+            "analyzed_commits": 100,
+            "cross_crate_commits": 24,
+            "compress_history_due": true,
+            "compress_candidates": [
+                {"module": "spawn-cli::serve", "cochange_debt": 95.0, "avg_cochange_radius": 3.52, "fan_in": 14, "fan_out": 68, "min_headroom": 391, "reasons": ["high_cochange_debt", "high_static_coupling"]},
+                {"module": "spawn-cli::integrate", "cochange_debt": 35.0, "avg_cochange_radius": 2.33, "fan_in": 11, "fan_out": 44, "min_headroom": 98, "reasons": ["headroom_critical"]},
+                {"module": "spawn-postgres::lib", "cochange_debt": 41.0, "avg_cochange_radius": 5.86, "fan_in": 1, "fan_out": 4, "min_headroom": 22, "reasons": ["headroom_critical", "high_blast_radius"]},
+                {"module": "spawn-cli::missions", "cochange_debt": 50.0, "avg_cochange_radius": 6.25, "fan_in": 5, "fan_out": 20, "min_headroom": 210, "reasons": ["high_blast_radius"]}
+            ]
+        }
+    });
+    let wakes = plan_compress_rsi_wakes(&due, &woken, 1_000_000, COMPRESS_RSI_COOLDOWN_SECS);
+    let mods: Vec<_> = wakes.iter().filter_map(|w| w["module"].as_str()).collect();
+    assert_eq!(
+        mods,
+        vec![
+            "spawn-cli::serve",
+            "spawn-cli::integrate",
+            "spawn-postgres::lib"
+        ]
+    );
+    let msg = format_compress_rsi_wake(&due, &wakes);
+    assert!(
+        msg.starts_with(
+            "[compress-rsi] 3 module(s) exceeded coupling/headroom compression triggers"
+        )
+    );
+    assert!(msg.contains("window=100 commits, cross_crate=24"));
+    assert!(msg.contains("spawn-cli::integrate: debt=35.0 radius=2.33 fan=11/44 headroom=98 triggers=[headroom_critical]"));
+    assert!(msg.contains("RSI compress: <module>"));
+
+    woken.insert("spawn-cli::serve".into(), 900_000);
+    woken.insert("spawn-cli::integrate".into(), 100_000);
+    let cooled = plan_compress_rsi_wakes(&due, &woken, 1_000_000, COMPRESS_RSI_COOLDOWN_SECS);
+    let cooled_mods: Vec<_> = cooled.iter().filter_map(|w| w["module"].as_str()).collect();
+    assert_eq!(
+        cooled_mods,
+        vec![
+            "spawn-cli::integrate",
+            "spawn-postgres::lib",
+            "spawn-cli::missions"
+        ]
+    );
 }
 
 #[test]
