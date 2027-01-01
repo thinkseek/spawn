@@ -682,11 +682,17 @@ fn assert_storepoll_stability(root: &Path) {
 }
 #[rustfmt::skip]
 fn assert_isolated_clocks(root: &Path) {
+    let rel = "web/src/components/hardware/NodeFleetSection.tsx";
+    assert_contains_packed(
+        &read_normalized(root, rel),
+        rel,
+        "export function SeenAgo({ ms, locale }: { ms: number | null; locale: Locale }) { useNow(1_000); return ms === null || !Number.isFinite(ms) || ms <= 0 ? tr(locale, \"从未上报\", \"never seen\") : relativeTime(ms, locale); }\u{1f}{t(\"上报\", \"seen\")} <SeenAgo ms={node.last_seen_ms} locale={locale} />",
+    );
     let rel = "web/src/components/hardware/HardwareView.tsx";
     assert_contains_packed(
         &read_normalized(root, rel),
         rel,
-        "function SeenAgo({ ms, locale }: { ms: number | null; locale: Locale }) { useNow(1_000); return agoText(ms, locale); }\u{1f}function LiveHostPressureBanner(p: { nodes: readonly HardwareNode[]; locale: Locale; canMutate: boolean; }) { const now = useNow(1_000); return <HostPressureBanner nodes={p.nodes} now={now} locale={p.locale} canMutate={p.canMutate} />; }\u{1f}<LiveHostPressureBanner nodes={data.nodes} locale={locale} canMutate={!readOnly} />\u{1f}{t(\"上报\", \"seen\")} <SeenAgo ms={node.last_seen_ms} locale={locale} />\u{1f}{t(\"心跳\", \"seen\")} <SeenAgo ms={node.last_seen_ms} locale={locale} />",
+        "function LiveHostPressureBanner(p: { nodes: readonly HardwareNode[]; locale: Locale; canMutate: boolean; }) { const now = useNow(1_000); return <HostPressureBanner nodes={p.nodes} now={now} locale={p.locale} canMutate={p.canMutate} />; }\u{1f}<LiveHostPressureBanner nodes={data.nodes} locale={locale} canMutate={!readOnly} />\u{1f}{t(\"心跳\", \"seen\")} <SeenAgo ms={node.last_seen_ms} locale={locale} />",
     );
     let rel = "web/src/components/home/Home.tsx";
     assert_contains_packed(
