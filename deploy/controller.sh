@@ -17,7 +17,7 @@ SLOT_REL_AARCH64=bin/spawn-gate-linux-aarch64
 SLOT_RELS=("$SLOT_REL_LEGACY" "$SLOT_REL_X86_64" "$SLOT_REL_AARCH64")
 
 usage() {
-  die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] [--gate-linux-x86_64 <path>] [--gate-linux-aarch64 <path>] | activate <name> <dir> | switch <name> <commit> | list|verify|gc|deps-prune|path <name> | deps <name> <git-dir> <commit>"
+  die "usage: deploy/controller.sh build|update <name> <git-dir> <commit> [<web-node-modules>] [<gate-bin>] [--gate-linux-x86_64 <path>] [--gate-linux-aarch64 <path>] | activate <name> <dir> [rollback|checked] | switch <name> <commit> | list|verify|gc|deps-prune|path <name> | deps <name> <git-dir> <commit>"
 }
 
 parse_build_args() {
@@ -370,6 +370,16 @@ overlay_default_gate_harness() {
   say "overlaid default gate harness from $harness"
 }
 
+smoke_archive() {
+  local name=$1 git_dir=$2 commit=$3 tmp
+  tmp=$(mktemp -d "$dir/.$name-$commit.tmp.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "remove_tree '$tmp'" EXIT
+  git --git-dir="$git_dir" archive "$commit" | tar -x -C "$tmp" || die "git archive | tar failed for $commit"
+  baseline_smoke_check "$tmp"
+  trap - EXIT; remove_tree "$tmp"
+}
+
 build() {
   local name=$1 git_dir=$2 commit=$3 modules=${4-} gate_bin=${5-} gate_x86=${OPT_GATE_X86_64-} gate_arm=${OPT_GATE_AARCH64-}
   check_gate_src "$gate_bin" "gate binary"; check_gate_src "$gate_x86" "--gate-linux-x86_64"; check_gate_src "$gate_arm" "--gate-linux-aarch64"
@@ -379,6 +389,7 @@ build() {
   lock "$name"
   reused=$(find_surviving_generation "$name" "$commit" "$gate_bin" "$gate_x86" "$gate_arm")
   if [ -n "$reused" ]; then
+    smoke_archive "$name" "$git_dir" "$commit"
     say "$reused is already built"
     write_pin "$dir/$reused" || die "failed to write build pin for $reused"
     printf '%s\n' "$dir/$reused"; return
@@ -387,6 +398,7 @@ build() {
     [ -n "$gate_bin$gate_x86$gate_arm" ] || die "$final has .controller but is not a reusable read-only root"
     target=$(generation_target "$name" "$commit" "$gate_bin" "$gate_x86" "$gate_arm")
     if [ -f "$target/.controller" ] && generation_gate_ok "$target" "$gate_bin" "$gate_x86" "$gate_arm" && generation_readonly "$target"; then
+      smoke_archive "$name" "$git_dir" "$commit"
       say "$(basename "$target") is already built"; write_pin "$target" || die "failed to write build pin"; printf '%s\n' "$target"; return
     fi
     say "publishing fresh generation $(basename "$target") while keeping $name-$commit intact"
@@ -418,6 +430,7 @@ build() {
       [ "$(readlink -f "$tmp/web")" = "$(readlink -f "$tmp")/web" ] || die "$commit invalid web/ for node_modules"
     copy_modules "$modules" "$tmp/web/node_modules" || die "failed to copy node_modules"
   fi
+  baseline_smoke_check "$tmp"
   overlay_default_gate_harness "$name" "$tmp"
   if [ -n "$gate_bin$gate_x86$gate_arm" ]; then
     mkdir -p -- "$tmp/bin" || die "cannot create $tmp/bin"
@@ -438,7 +451,6 @@ build() {
   [ -z "$sha" ] || printf '%s\n' "$sha" >"$tmp/.deps" || die "failed to write .deps"
   write_slot_manifest "$tmp" "$commit" "$gate_bin" "$gate_x86" "$gate_arm" || die "failed to write .controller-slots"
   set_mode "$tmp" a-w || die "failed to lock staging tree read-only"
-  baseline_smoke_check "$tmp"
   mv -T -- "$tmp" "$target" || die "failed to publish $target; active controller unchanged"
   cache_gate_slots "$name" "$target"
   trap - EXIT; write_pin "$target" || die "failed to write build pin for $target"
@@ -456,7 +468,7 @@ activate() {
   if [ "$current" = "$target" ]; then
     say "$name is already $target"
   else
-    [ "${3-}" = rollback ] || baseline_smoke_check "$dir/$target"
+    case "${3-}" in rollback|checked) ;; *) baseline_smoke_check "$dir/$target" ;; esac
     [ -z "$current" ] || { ln -sfn "$current" "$dir/.$name.prev.new"; mv -T "$dir/.$name.prev.new" "$dir/$name.prev"; }
     ln -sfn "$target" "$dir/.$name.new"; mv -T "$dir/.$name.new" "$dir/$name"
     say "$name -> $target${current:+ (was $current)}"
@@ -616,7 +628,7 @@ case $verb in
     [ -z "$sha" ] || [ -f "$deps/${BUILD_POS[0]}/$sha/.deps" ] || deps "${BUILD_POS[0]}" "${BUILD_POS[1]}" "${BUILD_POS[2]}" >/dev/null
     built=$(build "${BUILD_POS[@]}") || die "update: build failed for ${BUILD_POS[0]}; active controller unchanged"
     [ -n "$built" ] || die "update: build printed no generation path"
-    activate "${BUILD_POS[0]}" "$built" ;;
+    activate "${BUILD_POS[0]}" "$built" checked ;;
   list) [ $# -eq 1 ] || usage; list_generations "$1" ;;
   verify) [ $# -eq 1 ] || usage; verify "$1" ;;
   gc) [ $# -eq 1 ] || usage; valid_name "$1"; lock "$1"; cleanup "$1" ;;
