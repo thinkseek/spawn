@@ -3,7 +3,7 @@ use spawn_core::event::ModelProfile;
 use spawn_core::grading::{PresetState, SkillGrade};
 use spawn_postgres::{NodeBeatCheck, NodeOutage};
 
-fn test_node(name: &str, engine: &str, models: &Value) -> NodeV1 {
+pub(super) fn test_node(name: &str, engine: &str, models: &Value) -> NodeV1 {
     let caps = json!({ format!("agent_{engine}"): 8 });
     NodeV1 {
         name: name.into(),
@@ -48,7 +48,7 @@ fn test_node(name: &str, engine: &str, models: &Value) -> NodeV1 {
     }
 }
 
-fn test_preset(id: &str, engine: &str, model: &str, grade: SkillGrade) -> GradedPreset {
+pub(super) fn test_preset(id: &str, engine: &str, model: &str, grade: SkillGrade) -> GradedPreset {
     GradedPreset {
         preset_id: id.into(),
         engine_label: engine.into(),
@@ -1717,7 +1717,7 @@ fn evaluator_sla_handles_none_and_empirical_same_tier_peer() {
     assert!(l2_finding.contains("over l2 peers"));
 }
 
-fn test_ep(id: i64, preset: &str, diff: TaskDifficulty, ts: i64) -> TaskEpisode {
+pub(super) fn test_ep(id: i64, preset: &str, diff: TaskDifficulty, ts: i64) -> TaskEpisode {
     serde_json::from_value(json!({
         "task_id": id, "mission_id": 1, "kind": "ephemeral", "agent_id": "a1",
         "session_id": format!("s{id}"), "brief": "task", "model": "default",

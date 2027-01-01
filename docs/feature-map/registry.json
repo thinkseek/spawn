@@ -2639,6 +2639,7 @@
         "crates/spawn-cli/src/grading/observability_tests.rs",
         "crates/spawn-cli/src/grading/pillars.rs",
         "crates/spawn-cli/src/grading/resource_routing.rs",
+        "crates/spawn-cli/src/grading/resource_routing_balanced_tests.rs",
         "crates/spawn-cli/src/grading/resource_routing_tests.rs",
         "crates/spawn-cli/src/grading/semantic_classifier.rs",
         "crates/spawn-cli/src/grading/telemetry.rs",
