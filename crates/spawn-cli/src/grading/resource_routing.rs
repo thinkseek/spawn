@@ -207,9 +207,11 @@ pub(crate) fn route_for_assignment(
     Ok((decision, selection))
 }
 
-/// Select via `EffectFirstRouter`, spilling to lower saturation buckets
-/// (`in_flight / soft_cap`) whenever `soft_cap > 0` and no explicit lock is
-/// set, so high-concurrency waves spread across all eligible presets/providers.
+/// Select via `EffectFirstRouter`, preferring candidates with live free engine
+/// slots (`free_slots > 0`) and spilling to lower saturation buckets
+/// (`in_flight / soft_cap`) whenever no explicit lock is set, so high-concurrency
+/// waves spread across all eligible presets/providers instead of queueing on a
+/// saturated engine pool while peer pools sit idle.
 pub(crate) fn select_resource_balanced(
     request: &ResourceRoutingRequest,
     candidates: &[ResourceCandidate],
@@ -218,8 +220,33 @@ pub(crate) fn select_resource_balanced(
     soft_cap: usize,
     now_ms: i64,
 ) -> ResourceSelectionDecision {
+    if request.lock.is_some() {
+        return select_resource(request, candidates, pools, now_ms);
+    }
+    let open: Vec<ResourceCandidate> = candidates
+        .iter()
+        .filter(|c| c.node.free_slots > 0)
+        .cloned()
+        .collect();
+    if !open.is_empty() {
+        let picked = select_in_bucket_order(request, &open, pools, in_flight, soft_cap, now_ms);
+        if picked.selected.is_some() {
+            return picked;
+        }
+    }
+    select_in_bucket_order(request, candidates, pools, in_flight, soft_cap, now_ms)
+}
+
+fn select_in_bucket_order(
+    request: &ResourceRoutingRequest,
+    candidates: &[ResourceCandidate],
+    pools: &[SharedQuotaPool],
+    in_flight: &BTreeMap<String, usize>,
+    soft_cap: usize,
+    now_ms: i64,
+) -> ResourceSelectionDecision {
     let base = select_resource(request, candidates, pools, now_ms);
-    if soft_cap == 0 || request.lock.is_some() {
+    if soft_cap == 0 {
         return base;
     }
     let Some(sel) = base.selected.as_ref() else {

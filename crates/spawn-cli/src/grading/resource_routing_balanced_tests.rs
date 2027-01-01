@@ -130,3 +130,50 @@ fn select_resource_balanced_spills_by_soft_cap_and_respects_locks_and_eligibilit
     let fallback = select_resource_balanced(&req, &candidates, &pools, &all_busy, 3, now);
     assert_eq!(fallback.selected.unwrap().summary.preset_id, primary);
 }
+
+#[test]
+fn select_resource_balanced_prefers_free_slot_nodes_before_full_pools() {
+    let now = 40 * 86_400_000i64;
+    let (mut candidates, pools) = balanced_fixture(now);
+    // Simulate n252 agent_agy completely saturated (0/8 free) while n199 agent_claude is open.
+    for c in &mut candidates {
+        if c.node.node_name == "n252" {
+            c.node.free_slots = 0;
+        }
+    }
+    let empty_in_flight = BTreeMap::new();
+    let l2_req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L2,
+        urgency: TaskUrgency::Async,
+        policy: RoutingPolicy::Auto,
+        ..ResourceRoutingRequest::default()
+    };
+    let picked = select_resource_balanced(&l2_req, &candidates, &pools, &empty_in_flight, 3, now);
+    let sel = picked.selected.expect("should pick open claude peer");
+    assert_eq!(sel.summary.node_name, "n199");
+    assert!(
+        sel.summary.preset_id == "kimi-l2" || sel.summary.preset_id == "ds-l2",
+        "expected open claude preset on n199, got {}",
+        sel.summary.preset_id
+    );
+
+    // L3 task must NOT downgrade to L2 when only L2 nodes have free slots; falls back to agy-l3.
+    let l3_req = ResourceRoutingRequest {
+        difficulty: TaskDifficulty::L3,
+        ..l2_req.clone()
+    };
+    let l3_picked =
+        select_resource_balanced(&l3_req, &candidates, &pools, &empty_in_flight, 3, now);
+    assert_eq!(l3_picked.selected.unwrap().summary.preset_id, "agy-l3");
+
+    // Explicit lock still honors locked preset even when its node has free_slots == 0.
+    let locked_req = ResourceRoutingRequest {
+        lock: Some(ResourceLock::Preset {
+            preset_id: "agy-l3".into(),
+        }),
+        ..l2_req
+    };
+    let locked =
+        select_resource_balanced(&locked_req, &candidates, &pools, &empty_in_flight, 3, now);
+    assert_eq!(locked.selected.unwrap().summary.preset_id, "agy-l3");
+}
