@@ -188,7 +188,15 @@ pub(crate) fn route_for_assignment(
         difficulty,
         now_ms,
     );
-    let selection = select_resource(&request, &candidates, &pools, now_ms);
+    let in_flight = store.grading_in_flight().unwrap_or_default();
+    let selection = select_resource_balanced(
+        &request,
+        &candidates,
+        &pools,
+        &in_flight,
+        super::preset_soft_cap(),
+        now_ms,
+    );
     let decision = selection_to_routing_decision(
         difficulty,
         explicit_preset,
@@ -197,6 +205,44 @@ pub(crate) fn route_for_assignment(
         policy,
     )?;
     Ok((decision, selection))
+}
+
+/// Select via `EffectFirstRouter`, spilling to lower saturation buckets
+/// (`in_flight / soft_cap`) whenever `soft_cap > 0` and no explicit lock is
+/// set, so high-concurrency waves spread across all eligible presets/providers.
+pub(crate) fn select_resource_balanced(
+    request: &ResourceRoutingRequest,
+    candidates: &[ResourceCandidate],
+    pools: &[SharedQuotaPool],
+    in_flight: &BTreeMap<String, usize>,
+    soft_cap: usize,
+    now_ms: i64,
+) -> ResourceSelectionDecision {
+    let base = select_resource(request, candidates, pools, now_ms);
+    if soft_cap == 0 || request.lock.is_some() {
+        return base;
+    }
+    let Some(sel) = base.selected.as_ref() else {
+        return base;
+    };
+    let sel_bucket = in_flight.get(&sel.summary.preset_id).copied().unwrap_or(0) / soft_cap;
+    for bucket in 0..sel_bucket {
+        let filtered: Vec<ResourceCandidate> = candidates
+            .iter()
+            .filter(|c| {
+                in_flight.get(&c.preset.preset_id).copied().unwrap_or(0) / soft_cap <= bucket
+            })
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            continue;
+        }
+        let balanced = select_resource(request, &filtered, pools, now_ms);
+        if balanced.selected.is_some() {
+            return balanced;
+        }
+    }
+    base
 }
 
 fn selection_to_routing_decision(
@@ -576,7 +622,15 @@ pub(crate) fn route_auto_with_canary(
         target,
         now_ms,
     );
-    let selection = select_resource(&request, &candidates, &pools, now_ms);
+    let in_flight = store.grading_in_flight().unwrap_or_default();
+    let selection = select_resource_balanced(
+        &request,
+        &candidates,
+        &pools,
+        &in_flight,
+        super::preset_soft_cap(),
+        now_ms,
+    );
     let decision = selection_to_routing_decision(
         target,
         None,
@@ -1588,3 +1642,7 @@ fn format_replay_text(report: &ReplayEvaluationReport) -> String {
 #[cfg(test)]
 #[path = "resource_routing_tests.rs"]
 mod engine_model_routing_tests;
+
+#[cfg(test)]
+#[path = "resource_routing_balanced_tests.rs"]
+mod balanced_tests;
