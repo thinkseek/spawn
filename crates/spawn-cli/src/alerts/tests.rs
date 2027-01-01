@@ -295,6 +295,71 @@ fn backup_drilled_controllers_routes_fires_and_clears_contract() {
 }
 
 #[test]
+fn drill_failed_supersedes_prior_open_alert_within_scope_contract() {
+    let mut m = monitor();
+    let failed = |mon: &mut Monitor, event_id: i64, at_ms: i64, record: Value| {
+        let raw = feed(mon, event_id, at_ms, record);
+        let events = decided(mon, raw);
+        commit(mon, &events);
+        events
+    };
+    let first = failed(
+        &mut m,
+        301,
+        1_000,
+        json!({"type": "backup.drilled.controllers", "ok": false, "controller": "spawn",
+               "failure_category": "missing_commit", "reason": "commit absent", "run": 1}),
+    );
+    assert_eq!(fires(&first), ["drill_failed:301"]);
+
+    let second = failed(
+        &mut m,
+        302,
+        2_000,
+        json!({"type": "backup.drilled.controllers", "ok": false, "controller": "spawn",
+               "failure_category": "missing_commit", "reason": "still absent", "run": 2}),
+    );
+    assert_eq!(fires(&second), ["drill_failed:302"]);
+    assert!(
+        second
+            .iter()
+            .any(|e| matches!(e, Event::Clear { key, evidence }
+        if key == "drill_failed:301" && evidence["superseded_by"] == 302))
+    );
+    let open_drills = |m: &Monitor| {
+        m.known
+            .values()
+            .filter(|row| row.kind == "drill_failed" && row.open())
+            .count()
+    };
+    assert_eq!(open_drills(&m), 1);
+
+    // Different DrillScope (another controller, another drill) stays independent.
+    let other_controller = failed(
+        &mut m,
+        303,
+        3_000,
+        json!({"type": "backup.drilled.controllers", "ok": false, "controller": "other",
+               "failure_category": "missing_commit", "reason": "absent", "run": 1}),
+    );
+    assert_eq!(fires(&other_controller), ["drill_failed:303"]);
+    assert!(
+        other_controller
+            .iter()
+            .all(|e| !matches!(e, Event::Clear { .. }))
+    );
+    let flat = failed(
+        &mut m,
+        304,
+        4_000,
+        json!({"type": "backup.drilled.missions", "ok": false, "reason": "mismatch", "run": 1}),
+    );
+    assert_eq!(fires(&flat), ["drill_failed:304"]);
+    assert!(flat.iter().all(|e| !matches!(e, Event::Clear { .. })));
+    assert_eq!(open_drills(&m), 3);
+}
+
+#[test]
 fn backup_budget_reports_post_upload_total_and_clears_contract() {
     let mut m = monitor();
     let fired = feed(

@@ -627,6 +627,33 @@ fn ordinary_ops_alerts_recover_quietly_never_green_and_escalate_on_boundaries() 
 }
 
 #[test]
+fn duplicate_open_ops_alerts_for_same_kind_and_subject_collapse_to_newest() {
+    let mut input = inputs(super::test_fixtures::healthy_supervisor());
+    let old = NOW - super::actions::SUPERVISOR_ESCALATION_WINDOW_MS - 60_000;
+    input.alerts = Ok(json!([
+        {"kind":"drill_failed","state":"open","key":"drill_failed:1","subject":"missions","fired_at_ms":old,"text":"old"},
+        {"kind":"drill_failed","state":"open","key":"drill_failed:2","subject":"missions","fired_at_ms":old - 10_000,"text":"older"},
+        {"kind":"drill_failed","state":"open","key":"drill_failed:3","subject":"missions","fired_at_ms":old + 10_000,"text":"newest"},
+        {"kind":"drill_failed","state":"open","key":"drill_failed:4","subject":"archive","fired_at_ms":old,"text":"other"}
+    ]));
+    let home = build(input);
+    let ops = home
+        .system_status
+        .reasons
+        .iter()
+        .find_map(|reason| match reason {
+            HealthReason::OpsAlert { alerts } => Some(alerts),
+            _ => None,
+        })
+        .expect("ops alert reason");
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].key, "drill_failed:3");
+    assert_eq!(ops[0].subject, "missions");
+    assert_eq!(ops[1].key, "drill_failed:4");
+    assert_eq!(ops[1].subject, "archive");
+}
+
+#[test]
 fn terminal_mission_only_residents_are_not_flagged_missing() {
     // `media` belongs only to a closed (done) mission; `live` to an active one; `ops` is standalone.
     let board = json!({

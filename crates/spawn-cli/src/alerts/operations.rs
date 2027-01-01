@@ -299,6 +299,8 @@ impl Monitor {
                     .is_some_and(|&passed| passed > r)
             });
             if !stale {
+                let superseded = json!({"superseded_by": event_id, "run": record["run"]});
+                Self::clear_keys(self.open_drill_keys(&scope), &superseded, out);
                 let text = Self::drill_alert_text(resource, &subject, record);
                 out.push(Event::fire(
                     format!("drill_failed:{event_id}"),
