@@ -17,7 +17,8 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { postApprovalAct, postTaskMove } from "../../api";
+import { postApprovalAct, postMaster, postTaskMove } from "../../api";
+import { masterBody, masterVerdict } from "../../master";
 import { useSessionContextPoll } from "../../sessionContext";
 import { actVerdict, kindText, probeWritable, textActBody, type ApprovalKind } from "../../approvals";
 import { matchAgentTerminal } from "../../agentRoster";
@@ -29,10 +30,13 @@ import { commandSummary } from "../../commands";
 import * as fleetApi from "../../fleet";
 import type { Fleet, FleetAgent } from "../../fleet";
 import { relativeTime } from "../../format";
-import { requestReplyFocus, taskLabelText } from "../../home";
+import { alertTitle, requestReplyFocus, taskLabelText } from "../../home";
 import {
   actionDestination,
+  groupOpsAlerts,
+  groupOpsHandling,
   homeAgentName,
+  opsHandlerLabel,
   subjectWords,
   type ChoiceOption,
   type Home,
@@ -667,6 +671,112 @@ function SessionLiveContext(p: {
   );
 }
 
+function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boolean }) {
+  const { locale, t } = useLocale();
+  const reasons = home?.system_status.reasons;
+  const handling = home?.system_status.ops_handling;
+  const alerts = useMemo(() => groupOpsAlerts(reasons ?? []), [reasons]);
+  const healing = useMemo(() => groupOpsHandling(handling ?? []), [handling]);
+  const [dispatch, setDispatch] = useState<Map<string, Outcome>>(() => new Map());
+  if (alerts.length === 0 && healing.length === 0) return null;
+
+  const askSupervisor = async (key: string, label: string, count: number, href: string) => {
+    if (readOnly || dispatch.get(key)?.state === "sending") return;
+    setDispatch((m) => new Map(m).set(key, { state: "sending" }));
+    const text = t(
+      `请排查并处置运维告警「${label}」（共 ${count} 条，诊断入口 ${href}）：核实影响面与根因，推进自愈闭环；如需人类拍板，请在主控会话中给出明确选项。`,
+      `Please investigate and resolve ops alert "${label}" (${count} occurrence(s), diagnostics: ${href}): verify impact and root cause, drive self-healing, and escalate with clear options in the supervisor session only if human judgment is needed.`,
+    );
+    try {
+      const res = await postMaster(masterBody(text, "auto", newKey()));
+      const verdict = masterVerdict(res.status, res.body);
+      setDispatch((m) =>
+        new Map(m).set(
+          key,
+          verdict.state === "sent" ? { state: "done", text: t("已交主控排查", "Handed to supervisor") } : { state: "failed", error: verdict.error },
+        ),
+      );
+      if (verdict.state === "sent") refreshHome();
+    } catch (cause) {
+      setDispatch((m) => new Map(m).set(key, { state: "failed", error: cause instanceof Error ? cause.message : String(cause) }));
+    }
+  };
+
+  return (
+    <section
+      aria-label={t("运维告警与自愈（统一处置）", "Ops alerts & self-healing (unified handling)")}
+      data-testid="inbox-ops-section"
+      className="mb-3 rounded-card border border-surface-border bg-inset/40 p-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <h2 className="flex items-center gap-1.5 text-caption font-semibold text-foreground">
+          <Wrench size={13} className="text-warning" aria-hidden="true" />
+          {t("运维告警与自愈（统一处置）", "Ops alerts & self-healing")}
+        </h2>
+        <a href="#/fleet/session_supervisor" className={cx("text-micro font-medium text-info hover:underline", FOCUS_RING)}>
+          {t("主控会话 →", "Supervisor session →")}
+        </a>
+      </div>
+      <p className="mt-1 text-micro leading-relaxed text-muted-foreground">
+        {t(
+          "这些属于后台运维异常，无需逐个手修，可一键交主控排查或按分类直达诊断。",
+          "Background ops exceptions — no manual fixing one by one. Hand to the supervisor in one click or jump to diagnostics.",
+        )}
+      </p>
+      {alerts.length > 0 && (
+        <ul data-testid="inbox-ops-alerts" className="mt-2 space-y-1.5">
+          {alerts.map((g) => {
+            const label = alertTitle(g, null, locale);
+            const out = dispatch.get(g.id);
+            return (
+              <li key={g.id} data-ops-key={g.id} className="rounded-control border border-surface-border/70 bg-surface px-2.5 py-2">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-caption font-medium text-foreground" title={label}>{label}</span>
+                  {g.count > 1 && (
+                    <span className="tnum shrink-0 rounded-chip bg-wait-tint px-1.5 py-px text-micro font-semibold text-warning">×{g.count}</span>
+                  )}
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <a href={g.href} className={cx(BTN_SUBTLE, "bg-inset text-foreground", FOCUS_RING)}>
+                    {t("查看详情", "Details")} →
+                  </a>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      disabled={out?.state === "sending"}
+                      onClick={() => void askSupervisor(g.id, label, g.count, g.href)}
+                      className={cx(BTN_SUBTLE, "bg-inset text-foreground disabled:opacity-50", FOCUS_RING)}
+                    >
+                      {t("交主控排查", "Hand to supervisor")}
+                    </button>
+                  )}
+                </div>
+                <OutcomeLine outcome={out} />
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {healing.length > 0 && (
+        <div className="mt-2.5 border-t border-surface-border/70 pt-2">
+          <p className="text-micro font-medium text-muted-foreground">{t(`运维自愈中（${healing.length} 类）`, `Self-healing (${healing.length})`)}</p>
+          <ul data-testid="inbox-ops-healing" className="mt-1.5 space-y-1.5">
+            {healing.map((g) => (
+              <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption">
+                <a href={g.href} className={cx("min-w-0 flex-1 truncate font-medium text-foreground hover:underline", FOCUS_RING)} title={alertTitle(g, null, locale)}>
+                  {alertTitle(g, null, locale)}
+                </a>
+                {g.count > 1 && <span className="tnum text-micro text-muted-foreground">×{g.count}</span>}
+                <span className={cx("rounded-chip px-1.5 py-px text-micro", TONE_CHIP.info)}>{opsHandlerLabel(g.handler, locale)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export interface InboxViewProps {
   items: readonly HomeActionItem[];
   agents?: readonly HomeAgentSummary[];
@@ -932,6 +1042,8 @@ export function InboxView(p: InboxViewProps) {
                 {t(`待处理列表未更新：${error}`, `Not updated: ${error}`)}
               </p>
             )}
+
+            <OpsAlertCenter home={home} readOnly={readOnly} />
 
             {sent.length > 0 && (
               <ul className="mb-3 space-y-1.5">

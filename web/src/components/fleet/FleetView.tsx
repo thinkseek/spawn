@@ -246,7 +246,7 @@ export function FleetView(p: FleetViewProps) {
               data.supervisor.state.kind !== "not_started" ? data.supervisor.state.session_id : null;
             const hasActiveAgentsCard = data.agents.items.some((a) => a.session_id !== supSessionId);
             const workGrid = (
-              <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
+              <div data-testid="home-work-grid" className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
                 <div className={`flex min-w-0 flex-col [&>*]:flex-1 ${hasActiveAgentsCard ? "lg:col-span-5" : "lg:col-span-8"}`}>
                   <MissionCompletionCard
                     model={data.missions}
@@ -287,33 +287,28 @@ export function FleetView(p: FleetViewProps) {
                   </NoticeBanner>
                 )}
                 <UpgradeNotices home={data} />
-                {urgent ? (
-                  <>
-                    <AttentionEntryBanner
-                      items={data.action_required.items}
-                      actCount={data.action_required.act_count}
-                      supervisor={data.supervisor}
-                      onOpenInbox={onOpenInbox}
-                    />
-                    {statusHero}
-                    {storagePulse}
-                    {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
-                    {quickRequest}
-                    {workGrid}
-                  </>
-                ) : (
-                  <>
-                    {statusHero}
-                    {storagePulse}
-                    {quickRequest}
-                    {workGrid}
-                  </>
+                {data.action_required.act_count > 0 && (
+                  <AttentionEntryBanner
+                    items={data.action_required.items}
+                    actCount={data.action_required.act_count}
+                    supervisor={data.supervisor}
+                    onOpenInbox={onOpenInbox}
+                  />
                 )}
-                {allNodesWell && (
-                  <div className="cv-auto-card">
-                    <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />
+                {statusHero}
+                {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
+                {workGrid}
+                {allNodesWell ? (
+                  <div data-testid="home-infra-layer" className="flex flex-col gap-3 sm:gap-4">
+                    <div className="cv-auto-card">
+                      <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />
+                    </div>
+                    {storagePulse}
                   </div>
+                ) : (
+                  storagePulse
                 )}
+                {quickRequest}
               </div>
             );
           })()

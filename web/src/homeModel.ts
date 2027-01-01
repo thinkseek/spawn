@@ -661,6 +661,59 @@ for (const [href, kinds] of [
 export const diagnosticHref = (kind: string): string =>
   Object.hasOwn(DIAGNOSTIC_ROUTES, kind) ? DIAGNOSTIC_ROUTES[kind] : "#/fleet";
 
+interface OpsAlertGroup {
+  id: string;
+  kind: string;
+  subject: string;
+  count: number;
+  href: string;
+}
+
+interface OpsHandlingGroup {
+  id: string;
+  kind: string;
+  subject: string;
+  count: number;
+  handler: OpsHandler;
+  href: string;
+}
+
+export const isOpsReason = (
+  reason: HealthReason,
+): reason is Extract<HealthReason, { kind: "ops_alert" | "outage_alert" }> =>
+  reason.kind === "ops_alert" || reason.kind === "outage_alert";
+
+export function groupOpsAlerts(reasons: readonly HealthReason[]): OpsAlertGroup[] {
+  const byId = new Map<string, OpsAlertGroup>();
+  for (const reason of reasons) {
+    if (!isOpsReason(reason)) continue;
+    for (const a of reason.alerts) {
+      const id = `${a.kind}\n${a.subject}`;
+      const prev = byId.get(id);
+      if (prev) prev.count += 1;
+      else byId.set(id, { id, kind: a.kind, subject: a.subject, count: 1, href: diagnosticHref(a.kind) });
+    }
+  }
+  return [...byId.values()];
+}
+
+export function groupOpsHandling(items: readonly AutoHandledAlert[]): OpsHandlingGroup[] {
+  const byId = new Map<string, OpsHandlingGroup>();
+  for (const item of items) {
+    const id = `${item.kind}\n${item.subject}`;
+    const prev = byId.get(id);
+    if (prev) prev.count += 1;
+    else byId.set(id, { id, kind: item.kind, subject: item.subject, count: 1, handler: item.handler, href: diagnosticHref(item.kind) });
+  }
+  return [...byId.values()];
+}
+
+export function opsPreviewText(groups: readonly OpsAlertGroup[], locale: Locale): string {
+  const names = groups.slice(0, 2).map((g) => alertTitle(g, null, locale));
+  const head = names.join(locale === "zh" ? "、" : ", ");
+  return groups.length > 2 ? tr(locale, `${head} 等 ${groups.length} 类`, `${head} +${groups.length - 2} more`) : head;
+}
+
 export function opsHandlerLabel(handler: OpsHandler, locale: Locale): string {
   return handler === "ops_resident"
     ? tr(locale, "运维常驻自愈", "Ops resident")

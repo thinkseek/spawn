@@ -196,16 +196,16 @@ test("CausalStatusBadge renders every disposition token with bilingual words", (
   }
 });
 
-test("Fleet shows every diagnostic link in a mixed ops group", () => {
+test("Fleet converges mixed ops alerts into one unified inbox bar instead of scattered chips", () => {
   const home = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
   const alerts = ["credential_health", "archive_failed", "source_main_red", "server_error"]
     .map((kind) => ({ key: kind, kind, subject: "host" }));
   const status = { ...home.system_status, tone: "attention", reasons: [{ kind: "ops_alert", alerts }], ops_handling: [] };
   const props = { ...home, status, alwaysOn: home.always_on, onShowAgents: noop, onShowMissions: noop };
   const zh = renderAt("zh", SystemStatusHero, props);
-  hasAll(zh, ["凭据健康异常", "会话归档失败", "已记录服务器错误", 'href="#/missions"', 'href="#/settings/subscriptions"', 'href="#/hardware"', 'href="#/fleet"']);
-  lacksAll(zh, ['href="#/inbox"']);
-  hasAll(renderAt("en", SystemStatusHero, props), ["Credential health check failed", "Transcript archive failed"]);
+  hasAll(zh, ['data-testid="system-ops-alerts"', 'data-testid="home-ops-inbox-link"', 'href="#/inbox"', "4 类运维告警", "统一查看与处置"]);
+  lacksAll(zh, ['href="#/settings/subscriptions"', 'href="#/missions"', 'data-testid="system-reasons"', "运维告警 · "]);
+  hasAll(renderAt("en", SystemStatusHero, props), ["4 ops alerts", "View &amp; handle in Inbox", "Credential health check failed"]);
 });
 
 test("SystemStatusHero renders calm compact recovering bar with inspectable ops toggle and never reports green", () => {
