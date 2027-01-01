@@ -541,44 +541,47 @@ fn d6_blocks(
         return Ok(None);
     }
     if !git_is_ancestor(&mirror_path, &main, candidate) {
-        // The source's main was rewritten non-fast-forward after D6's last landing.
-        // A gate accepted on the new line is the human-reviewed authorization to
-        // re-anchor D6's main to that line; do it once instead of looping forever.
+        let descends_base = git_is_ancestor(&mirror_path, base, candidate);
         drop(hold);
-        match resync_d6_main(store, mirror, source, d6, &main, candidate)? {
-            MainResync::Resynced { to, .. } => {
-                println!(
-                    "integrate: task {}: D6 project {} main re-synced to {} onto the source's \
-                     current main line so the landing can advance",
-                    task.id,
-                    d6.project_name(),
-                    short_commit(&to)
-                );
-            }
-            MainResync::NotOnSourceLine { now } => {
-                return Ok(Some(format!(
-                    "task {}: D6 project {}'s main {main} is on a rewritten line and the \
-                     candidate {candidate} does not descend from the source's current main \
-                     {now}; the accepted verdict is not on the newest source line, so it is \
-                     judged again",
-                    task.id,
-                    d6.project_name()
-                )));
-            }
-            MainResync::LocalOnlyCommit { now } => {
-                return Err(format!(
-                    "task {}: D6 project {}'s main {main} is an ancestor of neither the base \
-                     {base} nor the candidate {candidate}, and that commit is absent from the \
-                     source mirror (the source's main is now {now}): D6's main may hold \
-                     unlanded local commits. Land or push that line to {source} first; then the \
-                     integrator re-syncs D6's main automatically (reason {}). To force the \
-                     re-sync yourself, run `spawn mission resync-d6 --id <mission-id> \
-                     --root <workspace-root>` (add `--source {source}` if needed); it archives \
-                     the stranded line under refs/spawn-archive and re-imports D6's main",
-                    task.id,
-                    d6.project_name(),
-                    MAIN_RESYNC_REASON
-                ));
+        if !(descends_base && super::train::trees_equal(mirror, &main, base)) {
+            // The source's main was rewritten non-fast-forward after D6's last landing.
+            // A gate accepted on the new line is the human-reviewed authorization to
+            // re-anchor D6's main to that line; do it once instead of looping forever.
+            match resync_d6_main(store, mirror, source, d6, &main, candidate)? {
+                MainResync::Resynced { to, .. } => {
+                    println!(
+                        "integrate: task {}: D6 project {} main re-synced to {} onto the source's \
+                         current main line so the landing can advance",
+                        task.id,
+                        d6.project_name(),
+                        short_commit(&to)
+                    );
+                }
+                MainResync::NotOnSourceLine { now } => {
+                    return Ok(Some(format!(
+                        "task {}: D6 project {}'s main {main} is on a rewritten line and the \
+                         candidate {candidate} does not descend from the source's current main \
+                         {now}; the accepted verdict is not on the newest source line, so it is \
+                         judged again",
+                        task.id,
+                        d6.project_name()
+                    )));
+                }
+                MainResync::LocalOnlyCommit { now } => {
+                    return Err(format!(
+                        "task {}: D6 project {}'s main {main} is an ancestor of neither the base \
+                         {base} nor the candidate {candidate}, and that commit is absent from the \
+                         source mirror (the source's main is now {now}): D6's main may hold \
+                         unlanded local commits. Land or push that line to {source} first; then the \
+                         integrator re-syncs D6's main automatically (reason {}). To force the \
+                         re-sync yourself, run `spawn mission resync-d6 --id <mission-id> \
+                         --root <workspace-root>` (add `--source {source}` if needed); it archives \
+                         the stranded line under refs/spawn-archive and re-imports D6's main",
+                        task.id,
+                        d6.project_name(),
+                        MAIN_RESYNC_REASON
+                    ));
+                }
             }
         }
     }

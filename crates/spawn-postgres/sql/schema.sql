@@ -13199,9 +13199,13 @@ begin
         if not found then
             raise exception 'task % base % has no snapshot row', p_task_id, v_task.base using errcode = '42501';
         end if;
-        -- The new main descends from both the ref's current snapshot and the task's base.
+        -- The new main descends from both the ref's current snapshot and the task's base
+        -- (or, for an upstream squashed speculative train landing, the current main has the
+        -- cryptographically identical Merkle tree as the gate's verified speculative base).
         v_reaches := ((p_new_snapshot = v_base_snap.id or v_base_snap.id = any(v_new_snap.parents))
-            and (p_new_snapshot = v_task_base_snap.id or v_task_base_snap.id = any(v_new_snap.parents)));
+            and (p_new_snapshot = v_task_base_snap.id
+                 or v_task_base_snap.id = any(v_new_snap.parents)
+                 or (p_reason = 'd6:upstream' and v_base_snap.tree = v_task_base_snap.tree)));
         if not v_reaches then
             with recursive ancestors(id) as (
                 select p_new_snapshot
@@ -13210,7 +13214,9 @@ begin
                   from ancestors a
                   join spawn_snapshots s on s.id = a.id
                  cross join lateral unnest(s.parents) as parent)
-            select coalesce(bool_or(id = v_base_snap.id), false) and coalesce(bool_or(id = v_task_base_snap.id), false)
+            select coalesce(bool_or(id = v_base_snap.id), false)
+                   and (coalesce(bool_or(id = v_task_base_snap.id), false)
+                        or (p_reason = 'd6:upstream' and v_base_snap.tree = v_task_base_snap.tree))
               into v_reaches
               from ancestors;
         end if;
