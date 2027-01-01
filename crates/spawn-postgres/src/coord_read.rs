@@ -1,6 +1,6 @@
 //! Coordination records, context bundles, and verified task chain evidence reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -144,6 +144,15 @@ select jsonb_build_object(
 
 const CONTRACT_OR_DECISION: &str = "select 'contract', c.contract from coord_contracts c where c.digest = $1 \
     union all select 'decision', d.decision from coord_decisions d where d.digest = $1 limit 1";
+
+const DECISIONS_BY_DIGEST: &str =
+    "select d.digest, d.decision from coord_decisions d where d.digest = any($1)";
+
+const MISSION_SIBLINGS: &str = concat!(
+    "select l.task, l.kind, l.path, l.mode",
+    siblings_of!(),
+    " order by l.task, l.kind = 'dir', l.path collate \"C\""
+);
 
 const HANDOFF: &str = concat!(
     "select e.kind -> 'detail' -> 'record' -> 'handoff' from spawn_events e where ",
@@ -460,6 +469,45 @@ impl PostgresStore {
             )));
         }
         Ok(Some(record))
+    }
+
+    /// Batch-fetch and digest-verify decisions by `digests` in a single query.
+    pub fn decision_records(
+        &self,
+        digests: &BTreeSet<Sha256>,
+    ) -> Result<BTreeMap<Sha256, DecisionRecord>, StoreError> {
+        if digests.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let keys: Vec<String> = digests.iter().map(ToString::to_string).collect();
+        let rows = self.query(DECISIONS_BY_DIGEST, &[&keys])?;
+        let mut decisions = BTreeMap::new();
+        for row in rows {
+            let text: String = row.get(0);
+            let digest: Sha256 = text
+                .parse()
+                .map_err(|error| StoreError::Backend(format!("a decision digest: {error}")))?;
+            let decision: DecisionRecord = parse("decision", row.get(1))?;
+            let bytes = decision
+                .encode()
+                .map_err(|error| StoreError::Backend(format!("decision.recorded: {error}")))?;
+            if Sha256::of(&bytes) != digest {
+                return Err(StoreError::Backend(format!(
+                    "the decision.recorded recorded as {digest} rebuilds as {}",
+                    Sha256::of(&bytes)
+                )));
+            }
+            decisions.insert(digest, decision);
+        }
+        Ok(decisions)
+    }
+
+    /// All active sibling leases held by open tasks in `mission`.
+    pub fn mission_sibling_leases(&self, mission: i64) -> Result<BTreeSet<Sibling>, StoreError> {
+        self.query(MISSION_SIBLINGS, &[&mission, &0i64])?
+            .iter()
+            .map(sibling_from_row)
+            .collect()
     }
 
     /// Latest `limit` verified sealed handoffs for `agent` and their newest control sequence.
@@ -1073,12 +1121,7 @@ impl BundleSource<'_, '_> {
             .query(SIBLING_PAGE, &[&self.mission, &self.task, &offset, &limit])
             .map_err(|error| crate::backend(&error))?
             .iter()
-            .map(|row| {
-                let task = row.get(0);
-                lease_of(row.get(1), row.get(2), row.get(3))
-                    .map(|lease| Sibling { task, lease })
-                    .map_err(|error| StoreError::Backend(format!("task {task}'s lease: {error}")))
-            })
+            .map(sibling_from_row)
             .collect()
     }
 
@@ -1103,6 +1146,13 @@ fn bounds(offset: usize, limit: usize) -> Result<(i64, i64), StoreError> {
         i64::try_from(n).map_err(|error| StoreError::Backend(format!("a page bound: {error}")))
     };
     Ok((sql(offset)?, sql(limit)?))
+}
+
+fn sibling_from_row(row: &postgres::Row) -> Result<Sibling, StoreError> {
+    let task = row.get(0);
+    lease_of(row.get(1), row.get(2), row.get(3))
+        .map(|lease| Sibling { task, lease })
+        .map_err(|error| StoreError::Backend(format!("task {task}'s lease: {error}")))
 }
 
 fn lease_of(kind: &str, root: &str, mode: &str) -> Result<FileLockLease, String> {

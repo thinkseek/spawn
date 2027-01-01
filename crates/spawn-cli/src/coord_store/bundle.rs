@@ -8,7 +8,7 @@ use spawn_core::coord::{
     fact_digests,
 };
 use spawn_core::port::StoreError;
-use spawn_postgres::{ContextRecord, PostgresStore};
+use spawn_postgres::PostgresStore;
 
 use super::cas::ContextCas;
 
@@ -96,16 +96,13 @@ fn decisions_of(
     store: &PostgresStore,
     digests: &BTreeSet<Sha256>,
 ) -> Result<BTreeMap<Sha256, DecisionRecord>, String> {
-    let mut decisions = BTreeMap::new();
+    let decisions = store
+        .decision_records(digests)
+        .map_err(|e| format!("read the decisions: {e}"))?;
     for digest in digests {
-        let record = store
-            .context_record(digest)
-            .map_err(|e| format!("read the decision {digest}: {e}"))?
-            .ok_or_else(|| format!("the log holds no decision {digest}"))?;
-        let ContextRecord::Decision(decision) = record else {
-            return Err(format!("{digest} is no decision"));
-        };
-        decisions.insert(*digest, decision);
+        if !decisions.contains_key(digest) {
+            return Err(format!("the log holds no decision {digest}"));
+        }
     }
     Ok(decisions)
 }
