@@ -469,13 +469,13 @@ fn collect_system_status(
 ) -> HomeSystemStatus {
     let mut reasons = Vec::new();
     let escalated_ids = actions::escalated_ops_event_ids(sources);
-    let mut outages = Vec::new();
-    let mut ops_visible = Vec::new();
+    let mut outage_rows = Vec::new();
+    let mut ops_visible_rows = Vec::new();
     let mut ops_handling = Vec::new();
     for alert in actions::live_alerts(sources) {
         match actions::classify_alert(alert, sources, &escalated_ids) {
             actions::AlertDisposition::Ignore {} => {}
-            actions::AlertDisposition::Outage {} => outages.push(alert_ref(alert)),
+            actions::AlertDisposition::Outage {} => outage_rows.push(alert),
             actions::AlertDisposition::AutoHandling { handler } => {
                 ops_handling.push(AutoHandledAlert {
                     key: str_or(alert, "key"),
@@ -486,9 +486,11 @@ fn collect_system_status(
                     fired_at_ms: int(alert, "fired_at_ms"),
                 });
             }
-            actions::AlertDisposition::EscalateToHealth {} => ops_visible.push(alert_ref(alert)),
+            actions::AlertDisposition::EscalateToHealth {} => ops_visible_rows.push(alert),
         }
     }
+    let outages = dedup_alerts(outage_rows);
+    let ops_visible = dedup_alerts(ops_visible_rows);
     if !outages.is_empty() {
         reasons.push(HealthReason::OutageAlert { alerts: outages });
     }
@@ -540,6 +542,27 @@ fn collect_system_status(
 pub(super) fn can_decide_halt(mission: &Value) -> bool {
     matches!(text(mission, "state"), Some("open" | "active"))
         && mission["paused"]["event_id"].is_null()
+}
+
+fn dedup_alerts(alerts: Vec<&Value>) -> Vec<AlertRef> {
+    let mut kept: Vec<(String, String, Option<i64>, AlertRef)> = Vec::new();
+    for alert in alerts {
+        let (kind, subject) = (str_or(alert, "kind"), str_or(alert, "subject"));
+        let fired = int(alert, "fired_at_ms");
+        match kept
+            .iter_mut()
+            .find(|(k, s, _, _)| *k == kind && *s == subject)
+        {
+            Some(existing) => {
+                if fired.is_some_and(|at| existing.2.is_none_or(|cur| at >= cur)) {
+                    existing.2 = fired;
+                    existing.3 = alert_ref(alert);
+                }
+            }
+            None => kept.push((kind, subject, fired, alert_ref(alert))),
+        }
+    }
+    kept.into_iter().map(|(_, _, _, alert)| alert).collect()
 }
 
 fn alert_ref(alert: &Value) -> AlertRef {

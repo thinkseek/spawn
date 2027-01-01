@@ -446,7 +446,7 @@ pub(crate) fn with_free(mut sizes: Value, free: Option<u64>) -> Value {
 }
 
 fn attach_host_info(sizes: Value, root: Option<&Path>) -> Value {
-    let free = root.and_then(|r| crate::disk::free_bytes(r).ok());
+    let free = crate::disk::free_bytes(root.unwrap_or(Path::new("/"))).ok();
     let mut storage = with_free(sizes, free);
     let mut tiers = crate::disk::Tiers::read(root).json();
     for key in ["ram", "disks", "placement"] {
@@ -742,6 +742,15 @@ mod tests {
     use crate::storage::tests::{file, scratch};
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[test]
+    fn attach_host_info_reports_free_bytes_without_root() {
+        let out = super::attach_host_info(json!({"persistent_growth_bytes_per_day": 1024}), None);
+        let free = out["free_bytes"]
+            .as_u64()
+            .expect("free_bytes falls back to / when root is None");
+        assert_eq!(out["days_left"].as_u64(), Some(free / 1024));
+    }
 
     #[test]
     fn storage_cache_growth_days_left_and_tmpfs_targets_matrix() {
