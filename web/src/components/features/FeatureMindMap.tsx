@@ -898,9 +898,13 @@ export function FeatureMindMap({
                 type="text"
                 value={searchQuery}
                 onChange={(event) => setSearchQuery(event.target.value)}
-                placeholder={t("搜索能力、文件…", "Filter features, files…")}
+                placeholder={portrait ? t("搜索能力…", "Filter…") : t("搜索能力、文件…", "Filter features, files…")}
                 aria-label={t("筛选思维导图", "Filter mind map")}
-                className={cx("h-full w-full rounded-card bg-transparent pl-7 pr-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:pr-9", FOCUS_RING)}
+                className={cx(
+                  "h-full w-full rounded-card bg-transparent pl-7 text-caption text-foreground placeholder:text-faint-foreground",
+                  searchQuery ? "pr-7 pointer-coarse:pr-9" : "pr-2.5",
+                  FOCUS_RING,
+                )}
               />
               {searchQuery && (
                 <button
@@ -996,7 +1000,8 @@ export function FeatureMindMap({
               className={cx(hudButton, "shrink-0", FOCUS_RING)}
             >
               {fullyExpanded ? <ChevronsDownUp size={13} aria-hidden="true" /> : <ChevronsUpDown size={13} aria-hidden="true" />}
-              <span className="max-md:sr-only">{fullyExpanded ? t("收起分支", "Collapse") : t("全部展开", "Expand all")}</span>
+              <span className="hidden md:inline">{fullyExpanded ? t("收起分支", "Collapse") : t("全部展开", "Expand all")}</span>
+              <span className="md:hidden">{fullyExpanded ? t("收起", "Fold") : t("展开", "Open")}</span>
             </button>
 
             {presentRelationKinds.length > 0 && (
@@ -1011,7 +1016,7 @@ export function FeatureMindMap({
                   className={cx(hudButton, "shrink-0", activeLinkKinds < presentRelationKinds.length && "text-info", FOCUS_RING)}
                 >
                   <Link2 size={13} aria-hidden="true" />
-                  <span className="tnum max-sm:sr-only">{t(`连线 (${activeLinkKinds})`, `Links (${activeLinkKinds})`)}</span>
+                  <span className="tnum">{t(`连线 (${activeLinkKinds})`, `Links (${activeLinkKinds})`)}</span>
                   <ChevronDown size={11} aria-hidden="true" className={cx("transition-transform", linksOpen && "rotate-180")} />
                 </button>
                 <button
@@ -1027,13 +1032,19 @@ export function FeatureMindMap({
                   className={cx(hudButton, "shrink-0", showAllRelations && "bg-info-tint text-info hover:text-info", FOCUS_RING)}
                 >
                   <Network size={13} aria-hidden="true" />
-                  <span className="max-md:sr-only">{showAllRelations ? t("仅看所选", "Selected") : t("全部依赖", "All links")}</span>
+                  <span className="hidden md:inline">{showAllRelations ? t("仅看所选", "Selected") : t("全部依赖", "All links")}</span>
+                  <span className="md:hidden">{showAllRelations ? t("所选", "Sel") : t("依赖", "Deps")}</span>
                 </button>
               </>
             )}
           </div>
         </div>
 
+        {/* Soft bottom feather above the docked compact zoom bar on tablet/mobile */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] h-8 bg-gradient-to-t from-page-canvas via-page-canvas/75 to-transparent lg:hidden"
+        />
       </div>
       {linksOpen && presentRelationKinds.length > 0 && (
         <div
@@ -1552,7 +1563,7 @@ const MindMapNodeCard = memo(function MindMapNodeCard({
                 data-single-truth={feature.single_truth.kind}
                 title={featureTruthDetail(feature.single_truth, locale)}
                 className={cx(
-                  "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-micro font-medium ring-1 ring-inset",
+                  "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-px text-caption font-medium ring-1 ring-inset",
                   TRUTH_INFO[feature.single_truth.kind].badge,
                 )}
               >
@@ -1634,8 +1645,8 @@ const MindMapNodeCard = memo(function MindMapNodeCard({
                 className={cx(
                   "font-semibold text-foreground",
                   positioned.compact && positioned.height < 80
-                    ? "truncate text-label leading-snug"
-                    : "line-clamp-2 text-label leading-snug",
+                    ? "truncate text-[14px] leading-snug"
+                    : "line-clamp-2 text-[14.5px] leading-snug",
                 )}
                 title={hoverTitle}
               >
@@ -1644,7 +1655,7 @@ const MindMapNodeCard = memo(function MindMapNodeCard({
               {!positioned.compact && subtitle && (
                 <div
                   className={cx(
-                    "mt-0.5 text-caption leading-[1.35] text-muted-foreground",
+                    "mt-0.5 text-[13px] leading-[1.35] text-muted-foreground",
                     displayTitle.length > 26 ? "line-clamp-1" : "line-clamp-2",
                   )}
                   title={subtitle}
@@ -1654,7 +1665,7 @@ const MindMapNodeCard = memo(function MindMapNodeCard({
               )}
             </div>
 
-            <div className="flex min-w-0 items-center gap-2 text-micro text-faint-foreground">
+            <div className="flex min-w-0 items-center gap-2 text-caption text-muted-foreground">
               {positioned.hasChildren ? (
                 <span className="flex min-w-0 flex-1 items-center gap-1.5">
                   <TruthMiniBar
