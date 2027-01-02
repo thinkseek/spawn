@@ -802,7 +802,7 @@ pub(crate) fn build_live_candidates(
     )
 }
 
-fn local_quota_family(engine: &str, model: &str) -> Option<&'static str> {
+pub(crate) fn local_quota_family(engine: &str, model: &str) -> Option<&'static str> {
     let lower = model.to_ascii_lowercase();
     match engine {
         "agy" if lower.contains("gemini") => Some("gemini"),

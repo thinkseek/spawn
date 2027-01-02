@@ -189,8 +189,52 @@ impl Monitor {
             }
             "source.push_requested" => self.owner_request(event_id, at_ms, record),
             "source.push_refused" => self.owner_request_ended(event_id, record, out),
+            "alert.fired" => self.external_alert_fired(event_id, at_ms, record),
+            "alert.cleared" => self.external_alert_cleared(event_id, at_ms, record),
+            "alert.updated" => self.external_alert_updated(record),
             "alert.judged" => self.judged_record(record),
             _ => {}
+        }
+    }
+
+    fn external_alert_fired(&mut self, event_id: i64, at_ms: i64, record: &Value) {
+        let Some(key) = record["key"].as_str().filter(|k| !k.is_empty()) else {
+            return;
+        };
+        self.known
+            .entry(key.to_string())
+            .or_insert_with(|| super::record::row_from_fired(record, event_id, at_ms));
+    }
+
+    fn external_alert_cleared(&mut self, event_id: i64, at_ms: i64, record: &Value) {
+        let Some(key) = record["key"].as_str().filter(|k| !k.is_empty()) else {
+            return;
+        };
+        if let Some(row) = self.known.get_mut(key) {
+            row.state = "cleared".to_string();
+        } else {
+            self.known.insert(
+                key.to_string(),
+                super::state::Row {
+                    kind: record["kind"].as_str().unwrap_or_default().to_string(),
+                    subject: record["subject"].as_str().unwrap_or_default().to_string(),
+                    state: "cleared".to_string(),
+                    evidence: record["evidence"].clone(),
+                    fired_event_id: event_id,
+                    fired_at_ms: at_ms,
+                },
+            );
+        }
+    }
+
+    fn external_alert_updated(&mut self, record: &Value) {
+        let Some(key) = record["key"].as_str().filter(|k| !k.is_empty()) else {
+            return;
+        };
+        if let Some(row) = self.known.get_mut(key)
+            && row.open()
+        {
+            row.evidence = record["evidence"].clone();
         }
     }
 

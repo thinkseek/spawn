@@ -255,8 +255,8 @@ judge <key>... right|false|stale|duplicate`: `right` keeps alert open; others cl
 - `backup.bundled`: encrypted tar of `manifest.json`, incremental/full git bundles of mission sources, and `SPAWN_BACKUP_TRANSCRIPT_DAYS` (`14` d) transcript
   deltas.
 - `backup.verified`: restore drill into `SPAWN_BACKUP_DRILL_DATABASE_URL` verifying event counts/watermark + bundle integrity (exit 0 pass / 1 fail / 2 error).
-- **R2 budget**: hard cap `SPAWN_BACKUP_R2_LIMIT_MB` (`10 GB`, exit 4 if hourly skipped) under `<root>/.backup.lock`; alert threshold `SPAWN_BACKUP_R2_ALERT_MB`
-  (`8 GB` → `backup_budget`). Credentials (`SPAWN_BACKUP_KEY_FILE`, `SPAWN_R2_ENV_FILE`) are `0600` files never passed on argv/logs.
+- **R2 budget**: hard cap `SPAWN_BACKUP_R2_LIMIT_MB` (`10 GB`, exit 4 if hourly skipped) and alert threshold `SPAWN_BACKUP_R2_ALERT_MB`
+  (`8 GB` → `backup_budget`), counted across backup prefixes (`postgres/`, `bundles/` under `SPAWN_BACKUP_PREFIX`) under `<root>/.backup.lock` so shared-bucket node artifacts (`artifacts/`) and raw session archives (`raw-sessions/`) cannot starve database backups. Credentials (`SPAWN_BACKUP_KEY_FILE`, `SPAWN_R2_ENV_FILE`) are `0600` files never passed on argv/logs.
 
 ## Where the one store runs
 

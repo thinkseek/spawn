@@ -16,7 +16,9 @@ use spawn_core::task_recovery::{
     SideEffectState, TaskRecoveryEvent, TaskRecoveryState, bounded_retry_delay_ms,
     classify_remote_fault, cooldown_until_ms, select_failover_candidate,
 };
-use spawn_postgres::{FaultNext, PostgresStore, RemoteAgentCompleted, RoutedTask};
+use spawn_postgres::{
+    FaultNext, NodeStatus, NodeV1, PostgresStore, RemoteAgentCompleted, RoutedTask,
+};
 
 use super::{
     Collected, Dest, DispatchMode, Failure, Remote, alert_dead_letter, dispatch, fault_quiet,
@@ -424,23 +426,96 @@ fn handle_auth_failure(
     Collected::Faulted { failure, next }
 }
 
-fn handle_quota_or_rate_limit(
+/// Returns `true` when `candidate` belongs to the same quota pool and, for
+/// local-quota engines (`agy`/`codex`), the same model family as `failed`.
+/// Prevents a `claude_gpt` exhaustion from cooling a `gemini` preset that
+/// shares `pool:agy:default`.
+pub(crate) fn preset_matches_cool_scope(
+    failed: Option<&GradedPreset>,
+    candidate: &GradedPreset,
+    failed_pool: &str,
+    candidate_pool: &str,
+) -> bool {
+    if candidate_pool != failed_pool {
+        return false;
+    }
+    let Some(failed) = failed else {
+        return true;
+    };
+    match (
+        crate::grading::resource_routing::local_quota_family(
+            &failed.engine_label,
+            &failed.model_label,
+        ),
+        crate::grading::resource_routing::local_quota_family(
+            &candidate.engine_label,
+            &candidate.model_label,
+        ),
+    ) {
+        (Some(f1), Some(f2)) => f1 == f2,
+        _ => true,
+    }
+}
+
+/// Returns `true` when active, non-drained, non-degraded nodes still advertise
+/// at least one healthy sibling local-quota account for `failed`'s
+/// `(engine, family)` — so a single depleted account must not freeze the whole
+/// multi-account preset pool for hours.
+pub(crate) fn has_healthy_local_quota_peer(
+    nodes: &[NodeV1],
+    failed: &GradedPreset,
+    failed_profile: Option<&str>,
+) -> bool {
+    let Some(family) = crate::grading::resource_routing::local_quota_family(
+        &failed.engine_label,
+        &failed.model_label,
+    ) else {
+        return false;
+    };
+    let failed_profile = failed_profile.map(str::trim).filter(|s| !s.is_empty());
+    let mut matched_failed = false;
+    let mut other_healthy = 0usize;
+    let mut total_healthy = 0usize;
+    let mut total_depleted = 0usize;
+    for node in nodes {
+        if node.status != NodeStatus::Active || node.drained || node.degraded {
+            continue;
+        }
+        for q in &node.local_quotas {
+            if q.engine != failed.engine_label || q.family != family {
+                continue;
+            }
+            let is_healthy = !q.disabled && q.remaining_pct.is_some_and(|pct| pct > 0);
+            let is_depleted = q.disabled || q.remaining_pct == Some(0);
+            let is_failed = failed_profile
+                .is_some_and(|fp| q.profile == fp || q.account_label.as_deref() == Some(fp));
+            if is_failed {
+                matched_failed = true;
+            } else if is_healthy {
+                other_healthy += 1;
+            }
+            if is_healthy {
+                total_healthy += 1;
+            } else if is_depleted {
+                total_depleted += 1;
+            }
+        }
+    }
+    if matched_failed {
+        other_healthy >= 1
+    } else {
+        total_healthy >= 2 || (total_depleted >= 1 && total_healthy >= 1)
+    }
+}
+
+fn apply_quota_pool_cooldown(
     ctx: &FaultCtx<'_>,
-    failure: Failure,
-    fault_kind: RemoteFaultKind,
+    inp: &PoolInputs,
+    failed_preset: Option<&GradedPreset>,
     pool_hint: Option<&str>,
-    max_retries: u32,
-) -> Collected {
-    let inp = match load_pool_inputs(ctx, pool_hint) {
-        Ok(i) => i,
-        Err(c) => return c,
-    };
-    let cool_until = cooldown_until_ms(&fault_kind, ctx.now_ms)
-        .unwrap_or_else(|| ctx.now_ms.saturating_add(30_000));
-    let (evidence, outcome_kind) = match &fault_kind {
-        RemoteFaultKind::RateLimited { .. } => (RATE_LIMITED, AttemptOutcome::RateLimited {}),
-        _ => (QUOTA_EXHAUSTED, AttemptOutcome::QuotaExhausted {}),
-    };
+    cool_until: i64,
+    evidence: &str,
+) {
     let pool_key = format!(
         "quota-pool:cool:{}:{}:{}",
         inp.pool_id, ctx.job.job_id, ctx.job.lease_epoch
@@ -460,11 +535,42 @@ fn handle_quota_or_rate_limit(
                 .then_some(pool_hint)
                 .flatten(),
         );
-        if p_pool == inp.pool_id {
+        if preset_matches_cool_scope(failed_preset, preset, &inp.pool_id, &p_pool) {
             let _ = ctx
                 .store
                 .grading_cool(&preset.preset_id, Some(cool_until), evidence);
         }
+    }
+}
+
+fn handle_quota_or_rate_limit(
+    ctx: &FaultCtx<'_>,
+    failure: Failure,
+    fault_kind: RemoteFaultKind,
+    pool_hint: Option<&str>,
+    max_retries: u32,
+) -> Collected {
+    let inp = match load_pool_inputs(ctx, pool_hint) {
+        Ok(i) => i,
+        Err(c) => return c,
+    };
+    let cool_until = cooldown_until_ms(&fault_kind, ctx.now_ms)
+        .unwrap_or_else(|| ctx.now_ms.saturating_add(30_000));
+    let (evidence, outcome_kind) = match &fault_kind {
+        RemoteFaultKind::RateLimited { .. } => (RATE_LIMITED, AttemptOutcome::RateLimited {}),
+        _ => (QUOTA_EXHAUSTED, AttemptOutcome::QuotaExhausted {}),
+    };
+    let failed_preset = inp
+        .current_preset
+        .as_deref()
+        .and_then(|id| inp.catalog.iter().find(|p| p.preset_id == id));
+    let healthy_local_peer = failed_preset.is_some_and(|preset| {
+        ctx.store
+            .nodes_v1()
+            .is_ok_and(|nodes| has_healthy_local_quota_peer(&nodes, preset, pool_hint))
+    });
+    if !healthy_local_peer {
+        apply_quota_pool_cooldown(ctx, &inp, failed_preset, pool_hint, cool_until, evidence);
     }
     let next = match dead_letter_unstruck(ctx, evidence) {
         Ok(n) => n,
@@ -475,24 +581,31 @@ fn handle_quota_or_rate_limit(
     if matches!(state.phase, RecoveryPhase::StoppedByControl { .. }) {
         return Collected::Faulted { failure, next };
     }
-    if let Some(c) = maybe_peer_failover(
-        ctx,
-        &inp,
-        &tracker,
-        &state,
-        outcome_kind,
-        Some(cool_until),
-        &failure,
-    ) {
+    if !healthy_local_peer
+        && let Some(c) = maybe_peer_failover(
+            ctx,
+            &inp,
+            &tracker,
+            &state,
+            outcome_kind,
+            Some(cool_until),
+            &failure,
+        )
+    {
         return c;
     }
+    let recheck_at_ms = if healthy_local_peer {
+        Some(ctx.now_ms.saturating_add(15_000))
+    } else {
+        Some(cool_until)
+    };
     let req = ScheduleReq {
         preset_id: inp.current_preset.as_deref(),
         quota_pool: Some(&inp.pool_id),
         outcome: outcome_kind,
         fault_kind,
         reason: &failure.reason,
-        recheck_at_ms: Some(cool_until),
+        recheck_at_ms,
         max_retries,
     };
     let escalated = schedule_or_escalate(
@@ -509,13 +622,21 @@ fn handle_quota_or_rate_limit(
             "{}; automatic retry cap ({max_retries}) reached — escalating to human",
             failure.reason
         )
+    } else if healthy_local_peer {
+        format!(
+            "{}; healthy sibling local-quota accounts remain — scheduled automatic retry at {}",
+            failure.reason,
+            recheck_at_ms.unwrap_or(ctx.now_ms)
+        )
     } else {
         format!(
             "{}; all candidates exhausted — scheduled automatic recheck at {cool_until}",
             failure.reason
         )
     };
-    if escalated || matches!(outcome_kind, AttemptOutcome::QuotaExhausted {}) {
+    if escalated
+        || (!healthy_local_peer && matches!(outcome_kind, AttemptOutcome::QuotaExhausted {}))
+    {
         alert_dead_letter(ctx.store, &ctx.job.job_id, Some(ctx.task), &alert_reason);
     }
     Collected::Faulted {
