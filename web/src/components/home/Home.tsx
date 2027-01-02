@@ -27,8 +27,11 @@ import { storageBreakdown, type BackupsHealth, type StorageHealth } from "../../
 import { CRITIC_BRIEF_PATH, alertActionHint, alertTitle, conflictText, localizeHaltReason, taskLabelText } from "../../home";
 import { handlerDisplay, recoveryToneClass, type HandlerKind } from "../../taskRecovery";
 import {
+  CELL_TONE_CLASS,
   MISSION_BADGE,
+  adaptiveCellTier,
   bucketWords,
+  buildSlotBlocks,
   clusterSlotTotals,
   clusterWords,
   diagnosticHref,
@@ -43,13 +46,14 @@ import {
   opsPreviewText,
   reasonTone,
   reasonWords,
+  slotSaturationTone,
   subjectWords,
-  summarizeActiveAgents,
   supervisorBadge,
   supervisorLine,
   type AgentsSummary,
   type AlwaysOnSummary,
   type AutoHandledAlert,
+  type CellStatusTone,
   type ClusterNodesSummary,
   type HomeActionItem,
   type HomeFreshness,
@@ -127,16 +131,6 @@ function StatusTile(p: {
     </button>
   );
 }
-
-const MetricBar = (p: { label: string; value: string; pct: number | null; fill: string }) => (
-  <>
-    <div className="flex items-center justify-between gap-2">
-      <span className="text-faint-foreground">{p.label}</span>
-      <span className="text-foreground">{p.value}</span>
-    </div>
-    <ProgressBar pct={p.pct} fillClass={p.fill} />
-  </>
-);
 
 const TASK_ROW_BTN = cx(
   "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
@@ -958,11 +952,35 @@ export const StoragePulseStrip = memo(function StoragePulseStrip(p: { storage: S
   );
 });
 
+function SlotBlocksRow({ label, used, total, maxBlocks, baseFill }: { label: string; used: number; total: number; maxBlocks: number; baseFill: string }) {
+  const { totalBlocks, filledBlocks } = buildSlotBlocks(used, total, maxBlocks);
+  const sat = slotSaturationTone(used, total);
+  const fill = sat === "bad" ? "bg-fail-mark" : sat === "warn" ? "bg-wait-mark" : baseFill;
+  return (
+    <div className="flex items-center gap-2 text-micro">
+      <span className="w-10 shrink-0 text-faint-foreground">{label}</span>
+      <div className="flex min-w-0 flex-1 items-center gap-0.5" aria-hidden="true">
+        {Array.from({ length: totalBlocks }, (_, idx) => (
+          <span key={idx} className={cx("h-2 flex-1 rounded-[2px]", idx < filledBlocks ? fill : "bg-muted/80")} />
+        ))}
+      </div>
+      <span className="tnum w-11 shrink-0 text-right font-mono text-foreground">{used}/{total}</span>
+    </div>
+  );
+}
+
+const agentCellTone = (b: AgentsSummary["items"][number]["bucket"]): CellStatusTone =>
+  b === "waiting_human" ? "attention" : b === "unreachable" ? "error" : b === "running" ? "working" : b === "queued" ? "queued" : "idle";
+
+const taskCellTone = (tk: MissionsSummary["items"][number]["in_flight"][number]): CellStatusTone =>
+  REVIEW_STATE_LABELS.has(tk.state_label) ? "working" : tk.conflicts > 0 || tk.handler ? "attention" : tk.state_label === "gating" || tk.state_label === "landing" ? "queued" : "idle";
+
 export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
   cluster: ClusterNodesSummary;
+  agents?: AgentsSummary;
   onShowHardware: (nodeName?: string) => void;
 }) {
-  const { cluster, onShowHardware } = p;
+  const { cluster, agents, onShowHardware } = p;
   const { locale, t } = useLocale();
   const [cachedHardware, setCachedHardware] = useState<HardwareResponse | null>(null);
   useEffect(() => {
@@ -975,108 +993,94 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
       active = false;
     };
   }, [cluster.nodes.length]);
-  const hwByName = useMemo(
-    () => new Map<string, HardwareNode>((cachedHardware?.nodes ?? []).map((e) => [e.name, e])),
-    [cachedHardware],
-  );
-  const { liveCount, allWell, fleetSlotsText } = useMemo(() => {
+  const hwByName = useMemo(() => new Map<string, HardwareNode>((cachedHardware?.nodes ?? []).map((e) => [e.name, e])), [cachedHardware]);
+  const agentsByNode = useMemo(() => {
+    const map = new Map<string, { running: number; queued: number; attention: number; error: number }>();
+    for (const a of agents?.items ?? []) {
+      const nodeKey = a.remote?.node ?? (a.role.kind === "supervisor" ? "control" : "local");
+      const entry = map.get(nodeKey) ?? { running: 0, queued: 0, attention: 0, error: 0 };
+      if (a.bucket === "running") entry.running += 1;
+      else if (a.bucket === "queued") entry.queued += 1;
+      else if (a.bucket === "waiting_human") entry.attention += 1;
+      else if (a.bucket === "unreachable") entry.error += 1;
+      map.set(nodeKey, entry);
+    }
+    return map;
+  }, [agents?.items]);
+  const { liveCount, allWell, fleetSlots, fleetSlotsText, sortedNodes } = useMemo(() => {
     let live = 0;
     let well = true;
     for (const n of cluster.nodes) {
       if (n.state === "live") live += 1;
       else if (!(n.state === "lost" && nodeAvailability(n).kind === "intermittent")) well = false;
     }
-    return { liveCount: live, allWell: well, fleetSlotsText: formatNodeSlots(clusterSlotTotals(cluster.nodes)) };
+    const totals = clusterSlotTotals(cluster.nodes);
+    const rank = (n: HomeNodeSummary) => (n.state === "lost" ? 0 : n.state === "degraded" ? 1 : n.kind === "worker" ? 2 : 3);
+    const cap = (n: HomeNodeSummary) => (n.slots ? n.slots.agent_total + n.slots.gate_total : 0);
+    const sorted = [...cluster.nodes].sort((a, b) => rank(a) - rank(b) || cap(b) - cap(a) || a.name.localeCompare(b.name));
+    return { liveCount: live, allWell: well, fleetSlots: totals, fleetSlotsText: formatNodeSlots(totals), sortedNodes: sorted };
   }, [cluster.nodes]);
   if (cluster.nodes.length === 0) return null;
+  const fleetSat = fleetSlots ? slotSaturationTone(fleetSlots.agent_used + fleetSlots.gate_used, fleetSlots.agent_total + fleetSlots.gate_total) : "ok";
+  const gridCls = sortedNodes.length > 8 ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4";
 
   return (
     <HomeCard
       icon={<Server size={14} />}
       title={t("节点实时矩阵", "Cluster Nodes")}
       meta={
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge tone={allWell ? "success" : "warning"}>
-            {t(`${liveCount}/${cluster.nodes.length} 在线`, `${liveCount}/${cluster.nodes.length} live`)}
-          </Badge>
-          {fleetSlotsText && <Badge tone="neutral"><span className="tnum font-mono" data-testid="cluster-slots-total">{fleetSlotsText}</span></Badge>}
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => onShowHardware()}
-            iconRight={<ArrowRight size={12} aria-hidden="true" />}
-          >
+        <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+          <Badge tone={allWell ? "success" : "warning"}>{t(`${liveCount}/${sortedNodes.length} 在线`, `${liveCount}/${sortedNodes.length} live`)}</Badge>
+          <Button variant="ghost" size="sm" onClick={() => onShowHardware()} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
             {t("硬件监控", "Hardware")}
           </Button>
         </div>
       }
     >
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {cluster.nodes.map((node) => {
+      {fleetSlotsText && (
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-micro">
+          <span className="text-muted-foreground">{t("全网槽位", "Fleet slots")}</span>
+          <Badge tone={fleetSat === "bad" ? "danger" : fleetSat === "warn" ? "warning" : "neutral"}>
+            <span className="tnum font-mono" data-testid="cluster-slots-total">{fleetSlotsText}</span>
+          </Badge>
+        </div>
+      )}
+      <div className={cx("grid gap-2.5", gridCls)}>
+        {sortedNodes.map((node) => {
           const tone = nodeStateTone(node);
           const hw = hwByName.get(node.name) ?? null;
           const slotLine = formatNodeSlots(node.slots);
+          const dist = agentsByNode.get(node.name);
+          const hwParts = hw ? [`CPU ${formatPct(hw.cpu_pct)}`, `${t("内存", "Mem")} ${formatPct(hw.mem_used_pct)}`, hw.cores !== null ? `${hw.cores}c` : null].filter(Boolean) : [];
           return (
-            <button
-              key={node.name}
-              type="button"
-              onClick={() => onShowHardware(node.name)}
-              className={cx(
-                "cv-auto sp-sheen group flex min-w-0 flex-col gap-2 rounded-control",
-                "bg-inset/70 px-3 py-2.5 text-left hover:bg-surface-hover",
-                FOCUS_RING_INSET,
-              )}
-            >
-              <div className="flex min-w-0 items-center gap-2">
+            <button key={node.name} type="button" onClick={() => onShowHardware(node.name)} className={cx("cv-auto sp-sheen group flex min-h-11 min-w-0 flex-col gap-2 rounded-control bg-inset/70 px-3 py-2.5 text-left hover:bg-surface-hover", FOCUS_RING_INSET)}>
+              <div className="flex min-w-0 items-center gap-1.5">
                 <span className="relative flex size-2 shrink-0" aria-hidden="true">
-                  {node.state === "live" && (
-                    <span className="absolute inline-flex size-full animate-spawn-pulse rounded-full bg-ok-mark/50" />
-                  )}
+                  {node.state === "live" && <span className="absolute inline-flex size-full animate-spawn-pulse rounded-full bg-ok-mark/50" />}
                   <span className={cx("relative inline-flex size-2 rounded-full", tone.dot)} />
                 </span>
-                <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground">
-                  {node.name}
-                </span>
-                <span className="shrink-0 text-micro text-faint-foreground">
-                  {node.kind === "control_plane"
-                    ? t("控制面", "Control")
-                    : nodeAvailability(node).kind === "intermittent"
-                      ? t("间歇节点", "Intermittent")
-                      : t("节点", "Worker")}
-                </span>
-                <ArrowRight
-                  size={11}
-                  className="shrink-0 text-faint-foreground/70 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-                  aria-hidden="true"
-                />
+                <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground">{node.name}</span>
+                <span className="tnum shrink-0 text-micro text-faint-foreground"><HeartbeatAge ms={node.last_seen_ms} locale={locale} /></span>
               </div>
-              <div className="tnum flex items-center justify-between gap-2 text-micro">
-                <span className={cx("font-medium", tone.text)}>{t(tone.zh, tone.en)}</span>
-                <span className="text-faint-foreground">
-                  {t("心跳 ", "seen ")}
-                  <HeartbeatAge ms={node.last_seen_ms} locale={locale} />
-                </span>
-              </div>
-              {slotLine && (
-                <div data-testid="node-slots" className="tnum flex items-center justify-between gap-2 border-t border-surface-border/60 pt-1.5 text-micro">
-                  <span className="text-faint-foreground">{t("槽位", "Slots")}</span>
-                  <span className="truncate font-mono text-foreground" title={slotLine}>{slotLine}</span>
+              {node.slots && slotLine && (
+                <div data-testid="node-slots" className="space-y-1 border-t border-surface-border/60 pt-1.5" title={slotLine}>
+                  <span className="sr-only">{slotLine}</span>
+                  {node.slots.agent_total > 0 && <SlotBlocksRow label="Agent" used={node.slots.agent_used} total={node.slots.agent_total} maxBlocks={20} baseFill="bg-ok-mark" />}
+                  {node.slots.gate_total > 0 && <SlotBlocksRow label="Gate" used={node.slots.gate_used} total={node.slots.gate_total} maxBlocks={12} baseFill="bg-info" />}
                 </div>
               )}
-              {hw && (
-                <div className="tnum space-y-1 border-t border-surface-border/60 pt-1.5 text-micro">
-                  <MetricBar
-                    label="CPU"
-                    value={`${formatPct(hw.cpu_pct)}${hw.load1 !== null ? ` · load ${hw.load1.toFixed(2)}` : ""}`}
-                    pct={hw.cpu_pct}
-                    fill="bg-hw-cpu"
-                  />
-                  <MetricBar
-                    label={t("内存", "Mem")}
-                    value={`${formatPct(hw.mem_used_pct)}${hw.cores !== null ? ` · ${hw.cores}c` : ""}`}
-                    pct={hw.mem_used_pct}
-                    fill="bg-hw-mem"
-                  />
+              {dist && (dist.running + dist.queued + dist.attention + dist.error > 0) && (
+                <div className="tnum flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-muted-foreground">
+                  {dist.running > 0 && <span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full bg-ok-mark" aria-hidden="true" />{dist.running} {t("运行", "run")}</span>}
+                  {dist.queued > 0 && <span className="inline-flex items-center gap-1"><span className="size-1.5 rounded-full bg-info" aria-hidden="true" />{dist.queued} {t("排队", "q")}</span>}
+                  {dist.attention > 0 && <span className="inline-flex items-center gap-1 text-warning"><span className="size-1.5 rounded-full bg-wait-mark" aria-hidden="true" />{dist.attention} {t("关注", "attn")}</span>}
+                  {dist.error > 0 && <span className="inline-flex items-center gap-1 text-destructive"><span className="size-1.5 rounded-full bg-fail-mark" aria-hidden="true" />{dist.error} {t("异常", "err")}</span>}
+                </div>
+              )}
+              {(hwParts.length > 0 || !node.slots) && (
+                <div className="tnum mt-auto flex items-center justify-between gap-2 border-t border-surface-border/60 pt-1 text-micro text-faint-foreground">
+                  <span className={cx(!hwParts.length && tone.text)}>{hwParts.length ? hwParts.join(" · ") : t(tone.zh, tone.en)}</span>
+                  <span className="shrink-0">{node.kind === "control_plane" ? t("控制面", "Control") : nodeAvailability(node).kind === "intermittent" ? t("间歇", "Interm.") : t("节点", "Worker")}</span>
                 </div>
               )}
             </button>
@@ -1226,12 +1230,13 @@ function groupInFlight(inFlight: MissionsSummary["items"][number]["in_flight"]) 
     }
   }
   const shown = grouped.slice(0, 5);
-  let hiddenCount = 0;
+  const overflowTasks: MissionsSummary["items"][number]["in_flight"][number][] = [];
   for (let i = 5; i < grouped.length; i += 1) {
     const e = grouped[i];
-    hiddenCount += e.kind === "single" ? 1 : e.tasks.length;
+    if (e.kind === "single") overflowTasks.push(e.task);
+    else overflowTasks.push(...e.tasks);
   }
-  return { shown, hiddenCount };
+  return { shown, overflowTasks };
 }
 
 export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
@@ -1244,7 +1249,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
   const { model, onShowMissions, onOpenMission, onOpenTask, onOpenNewTask } = p;
   const { locale, t } = useLocale();
   const { visibleRows, quiet, readyTasks } = useMemo(() => {
-    const vis: Array<{ row: MissionsSummary["items"][number]; shown: MissionTaskEntry[]; hiddenCount: number }> = [];
+    const vis: Array<{ row: MissionsSummary["items"][number]; shown: MissionTaskEntry[]; overflowTasks: MissionsSummary["items"][number]["in_flight"][number][] }> = [];
     const qt: MissionsSummary["items"][number][] = [];
     const ready: Array<{
       missionId: number | null;
@@ -1253,8 +1258,8 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
     }> = [];
     for (const r of model.items) {
       if (r.status.kind === "active" || r.status.kind === "halted" || r.total_tasks > 0) {
-        const { shown, hiddenCount } = groupInFlight(r.in_flight);
-        vis.push({ row: r, shown, hiddenCount });
+        const { shown, overflowTasks } = groupInFlight(r.in_flight);
+        vis.push({ row: r, shown, overflowTasks });
         for (const tk of r.in_flight) {
           if (REVIEW_STATE_LABELS.has(tk.state_label)) {
             ready.push({ missionId: r.id, missionName: r.name, task: tk });
@@ -1330,7 +1335,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
         </div>
       ) : (
         <ul className="divide-y divide-surface-border">
-          {visibleRows.map(({ row, shown, hiddenCount }) => {
+          {visibleRows.map(({ row, shown, overflowTasks }) => {
             const pct = row.completion_pct ?? 0;
             const meta = MISSION_BADGE[row.status.kind];
             const openProject = () =>
@@ -1460,9 +1465,29 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                         </li>
                       );
                     })}
-                    {hiddenCount > 0 && (
-                      <li className="tnum px-1 pt-0.5 text-micro text-faint-foreground">
-                        {t(`还有 ${hiddenCount} 项进行中任务…`, `+${hiddenCount} more in flight…`)}
+                    {overflowTasks.length > 0 && (
+                      <li data-testid="mission-overflow-cells" className="pt-1">
+                        <div className="hidden flex-wrap items-center gap-1 px-1 sm:flex">
+                          {overflowTasks.map((tk, idx) => {
+                            const tone = taskCellTone(tk);
+                            const label = `${tk.task_id !== null ? `T${tk.task_id}` : "T?"} ${tk.title ?? t("未命名任务", "untitled")} · ${taskLabelText(tk.state_label, locale)}`;
+                            const openOverflow = () => (row.id !== null && tk.task_id !== null && onOpenTask ? onOpenTask(row.id, tk.task_id) : openProject());
+                            return overflowTasks.length <= 16 ? (
+                              <button key={`${tk.task_id ?? idx}`} type="button" onClick={openOverflow} title={label} aria-label={label} className={cx("inline-flex h-5 items-center gap-1 rounded-[4px] border border-surface-border bg-inset px-1.5 font-mono text-[10px] text-foreground hover:bg-surface-hover", FOCUS_RING)}>
+                                <span className={cx("size-1.5 rounded-[2px]", CELL_TONE_CLASS[tone])} aria-hidden="true" />
+                                {tk.task_id !== null ? `T${tk.task_id}` : "T?"}
+                              </button>
+                            ) : (
+                              <button key={`${tk.task_id ?? idx}`} type="button" onClick={openOverflow} title={label} aria-label={label} className={cx("size-3.5 shrink-0 rounded-[3px] transition-transform hover:scale-125", CELL_TONE_CLASS[tone], FOCUS_RING)} />
+                            );
+                          })}
+                        </div>
+                        <button type="button" onClick={openProject} aria-label={t(`查看其余 ${overflowTasks.length} 项任务`, `Open ${overflowTasks.length} more tasks`)} className={cx("flex min-h-11 w-full flex-wrap items-center gap-1 rounded-control bg-inset/60 px-2 py-1.5 text-left sm:hidden", FOCUS_RING)}>
+                          {overflowTasks.map((tk, idx) => (
+                            <span key={`${tk.task_id ?? idx}`} aria-hidden="true" className={cx("size-3 shrink-0 rounded-[2px]", CELL_TONE_CLASS[taskCellTone(tk)])} />
+                          ))}
+                          <span className="tnum ml-1 font-mono text-micro text-muted-foreground">+{overflowTasks.length}</span>
+                        </button>
                       </li>
                     )}
                   </ul>
@@ -1488,9 +1513,6 @@ const remoteNodeLine = (agent: AgentsSummary["items"][number]): string | null =>
     ? [agent.remote.node, [agent.remote.engine, agent.remote.model].filter(Boolean).join("/")].filter(Boolean).join(" · ") || null
     : null;
 
-const HOME_AGENTS_PREVIEW = 8;
-const HOME_FOLDED_PREVIEW = 6;
-
 export const AgentsNowCard = memo(function AgentsNowCard(p: {
   model: AgentsSummary;
   excludeSessionId?: string | null;
@@ -1499,51 +1521,48 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
 }) {
   const { model, excludeSessionId = null, onOpenAgent, onShowAgents } = p;
   const { locale, t } = useLocale();
-  const [expanded, setExpanded] = useState({ active: false, idle: false, unreach: false });
-  const { total, rows, idle, unreachable } = useMemo(() => {
+  const [hovered, setHovered] = useState<AgentsSummary["items"][number] | null>(null);
+  const { total, rows, idle, unreachable, counts, nodeGroups } = useMemo(() => {
     const active: AgentsSummary["items"][number][] = [], idleList: AgentsSummary["items"][number][] = [], unreach: AgentsSummary["items"][number][] = [];
+    const cnt = { running: 0, queued: 0, attention: 0, error: 0, idle: 0 };
+    const byNode = new Map<string, AgentsSummary["items"][number][]>();
     let count = 0;
     for (const a of model.items) {
       if (excludeSessionId && a.session_id === excludeSessionId) continue;
       count += 1;
-      if (a.bucket === "idle") idleList.push(a);
-      else if (a.bucket === "unreachable") unreach.push(a);
-      else active.push(a);
+      const nk = a.remote?.node ?? "control";
+      (byNode.get(nk) ?? byNode.set(nk, []).get(nk)!).push(a);
+      if (a.bucket === "idle") { idleList.push(a); cnt.idle += 1; }
+      else if (a.bucket === "unreachable") { unreach.push(a); cnt.error += 1; }
+      else { active.push(a); if (a.bucket === "waiting_human") cnt.attention += 1; else if (a.bucket === "running") cnt.running += 1; else cnt.queued += 1; }
     }
-    const rank = (b: AgentsSummary["items"][number]["bucket"]) => (b === "waiting_human" ? 0 : b === "running" ? 1 : 2);
+    const rank = (b: AgentsSummary["items"][number]["bucket"]) => (b === "waiting_human" ? 0 : b === "unreachable" ? 1 : b === "running" ? 2 : b === "queued" ? 3 : 4);
     active.sort((a, b) => rank(a.bucket) - rank(b.bucket));
-    return { total: count, rows: active, idle: idleList, unreachable: unreach };
+    const groups = Array.from(byNode.entries()).map(([node, list]) => {
+      list.sort((a, b) => rank(a.bucket) - rank(b.bucket));
+      const exc = list.filter((a) => a.bucket === "waiting_human" || a.bucket === "unreachable").length;
+      const run = list.filter((a) => a.bucket === "running" || a.bucket === "queued").length;
+      return { node, list, exc, run };
+    }).sort((a, b) => b.exc - a.exc || b.run - a.run || b.list.length - a.list.length || a.node.localeCompare(b.node));
+    return { total: count, rows: active, idle: idleList, unreachable: unreach, counts: cnt, nodeGroups: groups };
   }, [model.items, excludeSessionId]);
   if (total === 0) return null;
-  const visibleRows = expanded.active ? rows : rows.slice(0, HOME_AGENTS_PREVIEW);
-  const hiddenActive = rows.length - visibleRows.length;
-  const breakdown = rows.length > HOME_AGENTS_PREVIEW ? summarizeActiveAgents(rows) : null;
-  const hasBreakdown = breakdown !== null && (breakdown.nodes.length > 0 || breakdown.engines.length > 0);
-  const foldedLine = (agents: typeof idle, label: string, tone: string, key: "idle" | "unreach", title?: string) => {
-    if (agents.length === 0) return null;
-    const isExp = expanded[key];
-    const shown = isExp ? agents : agents.slice(0, HOME_FOLDED_PREVIEW);
-    const hidden = agents.length - shown.length;
-    return (
-      <p className={cx("flex flex-wrap items-center gap-x-1 text-caption", tone, (rows.length > 0 || tone === "text-warning") && "border-t border-surface-border pt-2")} title={title}>
-        <span>{label}</span>
-        {shown.map((a, i) => (
-          <span key={a.session_id} className="inline-flex items-center">
-            {i > 0 && t("、", ", ")}
-            <button type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("inline-flex items-center rounded-chip hover:text-foreground hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}>
-              {homeAgentName(a, locale)}
-            </button>
-            {a.since_ms !== null && ` ${sinceText(a.since_ms, locale)}`}
-          </span>
-        ))}
-        {(hidden > 0 || (isExp && agents.length > HOME_FOLDED_PREVIEW)) && (
-          <button type="button" onClick={() => setExpanded((s) => ({ ...s, [key]: !s[key] }))} className={cx("ml-1 inline-flex items-center rounded-chip bg-inset px-1.5 py-0.5 text-micro font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2", FOCUS_RING)}>
-            {hidden > 0 ? t(`+${hidden} 个`, `+${hidden} more`) : t("收起", "Less")}
+  const tier = adaptiveCellTier(total);
+  const exceptions = rows.filter((a) => a.bucket === "waiting_human").concat(unreachable);
+  const inlineStrip = (agents: typeof idle, label: string, tone: string, title?: string) => agents.length === 0 ? null : (
+    <p className={cx("flex flex-wrap items-center gap-x-1 text-caption", tone, "border-t border-surface-border pt-2")} title={title}>
+      <span>{label}</span>
+      {agents.map((a, i) => (
+        <span key={a.session_id} className="inline-flex items-center">
+          {i > 0 && t("、", ", ")}
+          <button type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("inline-flex items-center rounded-chip hover:text-foreground hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}>
+            {homeAgentName(a, locale)}
           </button>
-        )}
-      </p>
-    );
-  };
+          {a.since_ms !== null && ` ${sinceText(a.since_ms, locale)}`}
+        </span>
+      ))}
+    </p>
+  );
 
   return (
     <HomeCard
@@ -1552,7 +1571,9 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
       meta={
         <div className="flex items-center gap-1.5">
           <Badge tone="neutral" count={model.running} />
-          {onShowAgents && total > HOME_AGENTS_PREVIEW && (
+          {counts.attention > 0 && <Badge tone="warning" count={counts.attention} />}
+          {counts.error > 0 && <Badge tone="danger" count={counts.error} />}
+          {onShowAgents && (
             <Button variant="ghost" size="sm" onClick={onShowAgents} iconRight={<ArrowRight size={12} aria-hidden="true" />}>
               {t(`全部 ${total}`, `All ${total}`)}
             </Button>
@@ -1560,80 +1581,106 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
         </div>
       }
     >
-      {hasBreakdown && (
-        <div data-testid="agents-node-breakdown" className="tnum mb-2 flex flex-wrap items-center gap-1.5 border-b border-surface-border pb-2 text-micro">
-          {breakdown.nodes.slice(0, 6).map((item) => <span key={`n:${item.label}`} className="rounded-chip bg-inset px-2 py-0.5 font-mono font-medium text-foreground">{item.label} ×{item.count}</span>)}
-          {breakdown.nodes.length > 6 && <span className="rounded-chip bg-inset px-1.5 py-0.5 text-muted-foreground">+{breakdown.nodes.length - 6}</span>}
-          {breakdown.nodes.length > 0 && breakdown.engines.length > 0 && <span className="text-surface-border" aria-hidden="true">·</span>}
-          {breakdown.engines.slice(0, 4).map((item) => <span key={`e:${item.label}`} className="rounded-chip bg-inset/70 px-1.5 py-0.5 font-mono text-muted-foreground">{item.label} ×{item.count}</span>)}
-        </div>
-      )}
-      {visibleRows.length > 0 && (
-        <ul className="divide-y divide-surface-border">
-          {visibleRows.map((agent) => {
-            const nodeLine = remoteNodeLine(agent);
-            const name = homeAgentName(agent, locale);
-            const title = agent.task?.title ?? agent.label ?? t("未绑定任务", "No task");
-            const loaderTone = agent.bucket === "running" ? "success" : agent.bucket === "queued" ? "accent" : "warning";
-            return (
-              <li key={agent.session_id} className="cv-auto">
-                <button
-                  type="button"
-                  onClick={() => onOpenAgent(agent.session_id)}
-                  className={cx(
-                    "sp-press flex w-full flex-col gap-1.5 rounded-control",
-                    "px-2 py-2 text-left hover:bg-surface-hover pointer-coarse:min-h-11",
-                    FOCUS_RING_INSET,
-                  )}
-                >
-                  <span className="flex min-w-0 items-center justify-between gap-2">
-                    <span className="inline-flex min-w-0 items-center gap-2">
-                      <PixelGridLoader tone={loaderTone} size="xs" />
-                      <span className="truncate text-label font-medium text-foreground" title={name}>{name}</span>
-                    </span>
-                    {agent.since_ms !== null && (
-                      <span className="tnum shrink-0 text-micro text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>
-                    )}
-                  </span>
-                  <span className="flex min-w-0 flex-col gap-1 pl-5">
-                    <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                      <ToolChip
-                        label={agent.bucket === "waiting_human" ? bucketWords(agent.bucket, locale) : doingText(agent, locale)}
-                        tone="active"
-                      />
-                      {nodeLine && (
-                        <span className="min-w-0 truncate font-mono text-micro text-faint-foreground" title={nodeLine}>
-                          {nodeLine}
+      {tier === "rich" ? (
+        <>
+          {rows.length > 0 && (
+            <ul className="divide-y divide-surface-border">
+              {rows.map((agent) => {
+                const nodeLine = remoteNodeLine(agent);
+                const name = homeAgentName(agent, locale);
+                const title = agent.task?.title ?? agent.label ?? t("未绑定任务", "No task");
+                const loaderTone = agent.bucket === "running" ? "success" : agent.bucket === "queued" ? "accent" : "warning";
+                return (
+                  <li key={agent.session_id} className="cv-auto">
+                    <button type="button" onClick={() => onOpenAgent(agent.session_id)} className={cx("sp-press flex w-full flex-col gap-1.5 rounded-control px-2 py-2 text-left hover:bg-surface-hover pointer-coarse:min-h-11", FOCUS_RING_INSET)}>
+                      <span className="flex min-w-0 items-center justify-between gap-2">
+                        <span className="inline-flex min-w-0 items-center gap-2">
+                          <PixelGridLoader tone={loaderTone} size="xs" />
+                          <span className="truncate text-label font-medium text-foreground" title={name}>{name}</span>
                         </span>
-                      )}
-                    </span>
-                    <span
-                      className="line-clamp-2 min-w-0 break-words text-caption leading-snug text-muted-foreground [text-wrap:pretty]"
-                      title={title}
-                    >
-                      {title}
-                    </span>
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {(hiddenActive > 0 || (expanded.active && rows.length > HOME_AGENTS_PREVIEW)) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-surface-border pt-2 text-micro">
-          <button type="button" onClick={() => setExpanded((s) => ({ ...s, active: !s.active }))} className={cx("font-medium text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}>
-            {hiddenActive > 0 ? t(`展开其余 ${hiddenActive} 个运行中代理`, `Show ${hiddenActive} more active`) : t("收起列表", "Collapse list")}
-          </button>
-          {onShowAgents && (
-            <button type="button" onClick={onShowAgents} className={cx("inline-flex items-center gap-1 font-medium text-accent-ink hover:underline", FOCUS_RING)}>
-              {t("前往蜂群视图", "Open Swarm")}<ArrowRight size={11} aria-hidden="true" />
-            </button>
+                        {agent.since_ms !== null && <span className="tnum shrink-0 text-micro text-faint-foreground">{sinceText(agent.since_ms, locale)}</span>}
+                      </span>
+                      <span className="flex min-w-0 flex-col gap-1 pl-5">
+                        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                          <ToolChip label={agent.bucket === "waiting_human" ? bucketWords(agent.bucket, locale) : doingText(agent, locale)} tone="active" />
+                          {nodeLine && <span className="min-w-0 truncate font-mono text-micro text-faint-foreground" title={nodeLine}>{nodeLine}</span>}
+                        </span>
+                        <span className="line-clamp-2 min-w-0 break-words text-caption leading-snug text-muted-foreground [text-wrap:pretty]" title={title}>{title}</span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
+          {inlineStrip(idle, t("空闲：", "Idle: "), "text-faint-foreground")}
+          {inlineStrip(unreachable, t("失联：", "Unreachable: "), "text-warning", t("没有 Bridge 在看它们：工厂循环停了，或主机断了。它们的引擎是否还在运行无从得知。", "No Bridge watches them: the factory loop is down or their host is cut off. Nothing can tell whether their engines still run."))}
+        </>
+      ) : (
+        <div data-testid="agents-cell-matrix" data-cell-tier={tier} className="space-y-2.5">
+          {exceptions.length > 0 && (
+            <div className="space-y-1 rounded-control border border-warning/30 bg-wait-tint/40 p-2">
+              {exceptions.map((a) => (
+                <button key={`exc:${a.session_id}`} type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("flex min-h-11 w-full min-w-0 items-center gap-2 rounded-control bg-surface px-2 py-1 text-left text-micro hover:bg-surface-hover sm:min-h-8", FOCUS_RING)}>
+                  <span className={cx("size-2 shrink-0 rounded-full", CELL_TONE_CLASS[agentCellTone(a.bucket)])} aria-hidden="true" />
+                  <span className="truncate font-medium text-foreground">{homeAgentName(a, locale)}</span>
+                  <span className={cx("ml-auto shrink-0 font-medium", a.bucket === "unreachable" ? "text-destructive" : "text-warning")}>{bucketWords(a.bucket, locale)}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="space-y-2">
+            {nodeGroups.map(({ node, list, run }) => {
+              const sqCls = tier === "micro" ? "size-3.5 rounded-[3px]" : "size-5 rounded-[4px]";
+              const mobSqCls = tier === "micro" ? "size-2.5 rounded-[2px]" : "size-3.5 rounded-[3px]";
+              const pickTarget = list[0];
+              return (
+                <div key={node} className="space-y-1">
+                  <div className="tnum flex items-center justify-between gap-2 text-micro">
+                    <span className="font-mono font-semibold text-foreground">{node}</span>
+                    <span className="text-faint-foreground">{t(`${run} 活跃 / ${list.length}`, `${run} active / ${list.length}`)}</span>
+                  </div>
+                  <div className={cx("hidden flex-wrap sm:flex", tier === "medium" ? "gap-1.5" : "gap-1")}>
+                    {list.map((a) => {
+                      const tone = agentCellTone(a.bucket);
+                      const label = `${homeAgentName(a, locale)} · ${node} · ${a.bucket === "waiting_human" ? bucketWords(a.bucket, locale) : doingText(a, locale)}`;
+                      return tier === "medium" ? (
+                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx("inline-flex h-7 max-w-44 items-center gap-1.5 rounded-control border border-surface-border bg-inset/70 px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
+                          <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[tone])} aria-hidden="true" />
+                          <span className="truncate text-foreground">{homeAgentName(a, locale)}</span>
+                        </button>
+                      ) : (
+                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx(sqCls, CELL_TONE_CLASS[tone], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
+                      );
+                    })}
+                  </div>
+                  <button type="button" onClick={() => (onShowAgents ? onShowAgents() : pickTarget && onOpenAgent(pickTarget.session_id))} aria-label={t(`查看 ${node} 上 ${list.length} 个代理`, `Inspect ${list.length} agents on ${node}`)} className={cx("flex min-h-11 w-full flex-wrap items-center gap-1 rounded-control bg-inset/60 p-2 text-left sm:hidden", FOCUS_RING)}>
+                    {list.map((a) => <span key={a.session_id} aria-hidden="true" className={cx(mobSqCls, CELL_TONE_CLASS[agentCellTone(a.bucket)], "shrink-0")} />)}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex min-h-6 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-surface-border pt-2 text-micro text-muted-foreground">
+            {hovered ? (
+              <span className="flex min-w-0 items-center gap-1.5 truncate text-foreground">
+                <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[agentCellTone(hovered.bucket)])} aria-hidden="true" />
+                <span className="font-mono font-semibold">{hovered.remote?.node ?? "control"}</span>
+                <span>·</span><span className="truncate font-medium">{homeAgentName(hovered, locale)}</span>
+                <span>·</span><span className="truncate text-muted-foreground">{doingText(hovered, locale)}</span>
+              </span>
+            ) : (
+              ([["working", t("运行", "Run"), counts.running], ["queued", t("排队", "Q"), counts.queued], ["attention", t("关注", "Attn"), counts.attention], ["error", t("异常", "Err"), counts.error], ["idle", t("空闲", "Idle"), counts.idle]] as const).map(([tone, lbl, n]) => (
+                <span key={tone} className="tnum inline-flex items-center gap-1">
+                  <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[tone])} aria-hidden="true" />
+                  <span>{lbl}</span>
+                  <span className="font-mono text-foreground">{n}</span>
+                </span>
+              ))
+            )}
+          </div>
         </div>
       )}
-      {foldedLine(idle, t("空闲：", "Idle: "), "text-faint-foreground", "idle")}
-      {foldedLine(unreachable, t("失联：", "Unreachable: "), "text-warning", "unreach", t("没有 Bridge 在看它们：工厂循环停了，或主机断了。它们的引擎是否还在运行无从得知。", "No Bridge watches them: the factory loop is down or their host is cut off. Nothing can tell whether their engines still run."))}
     </HomeCard>
   );
 });

@@ -153,12 +153,17 @@ test("SwarmOverview renders the compact utilization + gate queue + RSS density b
   }
 });
 
-test("large-scale swarm renders bounded DOM, node select, compact guardians, collapsed idle group, and non-overlapping show layout", async () => {
-  const { buildSwarmGroups, effectiveSwarmGroupMode, deriveDistributionSegments, SWARM_PAGE_SIZE } = await import("../src/components/agents/swarmScale.ts");
+test("large-scale swarm renders uncollapsed adaptive color-cell matrix and non-overlapping show layout", async () => {
+  const { adaptiveCellTier, buildSlotBlocks, buildSwarmGroups, deriveDistributionSegments, effectiveSwarmGroupMode, slotSaturationTone } = await import("../src/components/agents/swarmScale.ts");
   const { COLUMNS, SHOW_MAX_VISIBLE_WORKERS, residentPoint, workerPoint } = await import("../src/components/show/layout.ts");
   assert.equal(effectiveSwarmGroupMode("auto", 10, "all", "all"), "flat");
-  assert.equal(effectiveSwarmGroupMode("auto", 24, "all", "all"), "status");
+  assert.equal(effectiveSwarmGroupMode("auto", 24, "all", "all"), "node");
   assert.equal(effectiveSwarmGroupMode("auto", 60, "working", "all"), "node");
+  assert.deepEqual([adaptiveCellTier(8), adaptiveCellTier(9), adaptiveCellTier(24), adaptiveCellTier(64), adaptiveCellTier(65)], ["rich", "medium", "medium", "small", "micro"]);
+  assert.deepEqual(buildSlotBlocks(0, 80, 20), { totalBlocks: 20, filledBlocks: 0 });
+  assert.deepEqual(buildSlotBlocks(2, 80, 20), { totalBlocks: 20, filledBlocks: 1 });
+  assert.deepEqual(buildSlotBlocks(40, 80, 20), { totalBlocks: 20, filledBlocks: 10 });
+  assert.deepEqual([slotSaturationTone(10, 80), slotSaturationTone(64, 80), slotSaturationTone(76, 80)], ["ok", "warn", "bad"]);
 
   const nodes = Array.from({ length: 10 }, (_, i) => ({
     name: `node-${String(i + 1).padStart(2, "0")}`, state: "live", cores: 32, sampled_ms: Date.now(),
@@ -187,10 +192,14 @@ test("large-scale swarm renders bounded DOM, node select, compact guardians, col
     assert.ok(html.includes('data-testid="swarm-distribution-bar"'));
     assert.ok(html.includes('data-testid="swarm-node-select"'));
     assert.ok(html.includes('data-guardian-density="compact"'));
-    assert.ok(html.includes('data-effective-group="status"'));
-    assert.ok(html.includes('data-swarm-group="status:idle" data-swarm-group-collapsed="true"'));
-    assert.ok(html.includes('data-testid="swarm-window-more-status:working"'));
-    assert.equal((html.match(/data-swarm-tile="compact"/g) ?? []).length, 5 + SWARM_PAGE_SIZE);
+    assert.ok(!html.includes('data-testid="guardians-expand-toggle"'));
+    assert.equal((html.match(/data-guardian-card=/g) ?? []).length, 10);
+    assert.ok(html.includes('data-effective-group="node"'));
+    assert.ok(html.includes('data-swarm-density="matrix"'));
+    assert.ok(html.includes('data-cell-tier="micro"'));
+    assert.ok(!html.includes('data-swarm-group-collapsed="true"'));
+    assert.ok(!html.includes('swarm-window-more-'));
+    assert.equal((html.match(/data-swarm-tile="matrix"/g) ?? []).length, 120);
   } finally {
     setLocale("en");
   }
@@ -203,7 +212,7 @@ test("large-scale swarm renders bounded DOM, node select, compact guardians, col
     })),
     "node", "en",
   );
-  assert.ok(byNode[0].attentionCount > 0);
+  assert.ok(byNode[0].attentionCount > 0 && byNode.every((g) => !g.defaultCollapsed));
   assert.equal(deriveDistributionSegments({ all: 10, attention: 2, working: 3, queued: 0, idle: 5, unknown: 0, error: 0 }).length, 3);
   const zone = COLUMNS[1].zone;
   const seen = new Set<string>();

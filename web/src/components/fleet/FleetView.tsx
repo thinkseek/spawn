@@ -296,12 +296,12 @@ export function FleetView(p: FleetViewProps) {
                   />
                 )}
                 {statusHero}
-                {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />}
+                {!allNodesWell && <ClusterNodesStrip cluster={data.cluster} agents={unifiedAgents ?? data.agents} onShowHardware={openHardware} />}
                 {workGrid}
                 {allNodesWell ? (
                   <div data-testid="home-infra-layer" className="flex flex-col gap-3 sm:gap-4">
                     <div className="cv-auto-card">
-                      <ClusterNodesStrip cluster={data.cluster} onShowHardware={openHardware} />
+                      <ClusterNodesStrip cluster={data.cluster} agents={unifiedAgents ?? data.agents} onShowHardware={openHardware} />
                     </div>
                     {storagePulse}
                   </div>
