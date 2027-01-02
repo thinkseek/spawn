@@ -152,7 +152,7 @@ const MORE_USAGE: &str = concat!(
      spawn trace --task <id> [--json]\n       spawn trace --summary [--since <90s|30m|2h|1d|ms>] [--json]\n       \
      spawn dataset export --out <dir>   (private redacted SWE trajectory JSONL + summary; spawn dataset export --help for flags)\n       \
      spawn say <agent> <message> [--session <sid>] [--key <idempotency-key>] [--json]\n       \
-     spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]\n       \
+     spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>] [--telemetry-events-retention-days <N>]\n       \
      spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]\n       \
      spawn follow-up set --session <session_id> --key <key> (--in <ms> | --at <epoch_ms>) --note <note> [--json]\n       \
      spawn follow-up list [--session <session_id>] [--all] [--json]\n       \

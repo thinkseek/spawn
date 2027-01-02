@@ -33,7 +33,7 @@ pub(crate) use self::releases::{
 use crate::config::{Flags, env_value, open_store};
 
 pub(crate) const USAGE: &str = "\
-usage: spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>]
+usage: spawn gc [--dry-run | --apply] [--json] [--db-only | --disk-only] [--rsi-dir <dir>] [--keep-releases <N>] [--queue-retention-days <N>] [--jobs-retention-days <N>] [--artifact-retention-days <N>] [--telemetry-events-retention-days <N>]
        spawn gc (--host | --all) [--dry-run | --apply] [--json] [--ram-root <dir>] [--ram-ttl-minutes <N>] [--tmp-root <dir>] [--tmp-ttl-hours <N>] [--worktree-root <dir>] [--target-ttl-days <N>]
        (systemic auto-GC for stale shards, expired queue leases, bounded DB tables, immutable releases & node artifacts; dry-run by default;
         --host: the host's own scratch instead, RAM first (spawn-* on /dev/shm), then disk (spawn-* and *-pg* clusters in tmp, worktree target/);
@@ -55,6 +55,7 @@ const ALLOWED_VALUE_FLAGS: &[&str] = &[
     "queue-retention-days",
     "jobs-retention-days",
     "artifact-retention-days",
+    "telemetry-events-retention-days",
 ];
 const HOST_VALUE_FLAGS: &[&str] = &[
     "ram-root",
@@ -85,6 +86,7 @@ pub(in crate::gc) struct GcOptions {
     pub(super) queue_retention_days: u64,
     pub(super) jobs_retention_days: u64,
     pub(super) artifact_retention_days: u64,
+    pub(super) telemetry_events_retention_days: u64,
 }
 
 impl GcOptions {
@@ -99,6 +101,11 @@ impl GcOptions {
             queue_retention_ms: to_ms(self.queue_retention_days),
             jobs_retention_ms: to_ms(self.jobs_retention_days),
             max_row_deletes: MAX_MAX_ROW_DELETES.min(10_000),
+            telemetry_event_retention_ms: if self.telemetry_events_retention_days == 0 {
+                0
+            } else {
+                to_ms(self.telemetry_events_retention_days)
+            },
             ..GcPolicy::default()
         }
     }
@@ -263,6 +270,13 @@ pub(in crate::gc) fn parse_args(rest: &[String]) -> Result<GcOptions, String> {
             7,
             1,
             3_650,
+        )?,
+        telemetry_events_retention_days: parse_u64_in_range(
+            &flags,
+            "telemetry-events-retention-days",
+            14,
+            0,
+            365,
         )?,
     })
 }
@@ -430,13 +444,14 @@ fn print_human_report(report: &GcReport) {
     );
     if let Some(db) = &report.db {
         println!(
-            "  db: active_bridges={} stale_shards={} expired_queue_leases={} deleted_queue_rows={} deleted_remote_jobs={} deleted_notice_rows={} audit_event_id={}",
+            "  db: active_bridges={} stale_shards={} expired_queue_leases={} deleted_queue_rows={} deleted_remote_jobs={} deleted_notice_rows={} deleted_telemetry_event_rows={} audit_event_id={}",
             db.active_bridges,
             db.stale_shards,
             db.expired_queue_leases,
             db.deleted_queue_rows,
             db.deleted_remote_jobs,
             db.deleted_notice_rows,
+            db.deleted_telemetry_event_rows,
             db.audit_event_id
                 .map_or_else(|| "none".to_string(), |id| id.to_string()),
         );

@@ -250,6 +250,15 @@ fn words(s: &str) -> Vec<String> {
 fn gc_options_and_release_fail_closed_contract() {
     let ok = parse_args(&words("--apply --json --rsi-dir /tmp/r --keep-releases 2")).unwrap();
     assert!(ok.apply && ok.json && ok.keep_releases == 2);
+    assert_eq!(ok.telemetry_events_retention_days, 14);
+    assert_eq!(
+        parse_args(&words(
+            "--telemetry-events-retention-days 0 --rsi-dir /tmp/r"
+        ))
+        .unwrap()
+        .telemetry_events_retention_days,
+        0
+    );
     let host_opt = parse_args(&words("--host --rsi-dir /tmp/r")).unwrap();
     assert!(matches!(host_opt.scope, GcScope::Host(f) if f.ttl == TEST_TTLS && !host_opt.apply));
     let all_opt = parse_args(&words(

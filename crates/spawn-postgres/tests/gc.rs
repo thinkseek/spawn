@@ -273,6 +273,105 @@ fn prune_alert_notices_respects_bounds_anchors_and_preserves_open_and_cleared() 
     );
 }
 
+fn seed_event_row(
+    db: &mut postgres::Client,
+    session: &str,
+    seq: i64,
+    event: &str,
+    at_ms: i64,
+) -> i64 {
+    db.query_one(
+        "insert into spawn_events (agent_id, session_id, source, kind, session_seq, recorded_at_ms) \
+         values ('agent_gc_tel', $1, 'bridge', jsonb_build_object('name', $2::text, 'detail', '{}'::jsonb), $3, $4) \
+         returning id",
+        &[&session, &event, &seq, &at_ms],
+    )
+    .unwrap()
+    .get(0)
+}
+
+#[test]
+fn gc_sweep_prunes_only_old_allowlisted_non_control_telemetry_events() {
+    let (store, schema) = store("gc_telemetry_events");
+    let mut db = admin(&schema);
+    let now_ms: i64 = db.query_one("select spawn_now_ms()", &[]).unwrap().get(0);
+    let day = 86_400_000_i64;
+    let old_ms = now_ms - 30 * day;
+    let recent_ms = now_ms - day;
+    let allowlist = [
+        "agent.observed",
+        "observation.recorded",
+        "screen.observed",
+        "tool.started",
+        "tool.completed",
+    ];
+    let mut doomed = Vec::new();
+    for (seq, event) in (1_i64..).zip(allowlist) {
+        doomed.push(seed_event_row(&mut db, "sess_tel_gc", seq, event, old_ms));
+    }
+    let preserved = [
+        seed_event_row(&mut db, "session_control", 1, "agent.observed", old_ms),
+        seed_event_row(&mut db, "session_control", 2, "control.recorded", old_ms),
+        seed_event_row(&mut db, "sess_tel_gc", 10, "model.usage", old_ms),
+        seed_event_row(&mut db, "sess_tel_gc", 11, "artifact.committed", old_ms),
+        seed_event_row(&mut db, "sess_tel_gc", 12, "tool.failed", old_ms),
+        seed_event_row(&mut db, "sess_tel_gc", 13, "agent.observed", recent_ms),
+    ];
+    let remaining = |db: &mut postgres::Client, ids: &[i64]| -> i64 {
+        db.query_one(
+            "select count(*) from spawn_events where id = any($1)",
+            &[&ids],
+        )
+        .unwrap()
+        .get(0)
+    };
+
+    let disabled = store
+        .gc_sweep(&GcPolicy {
+            apply: true,
+            telemetry_event_retention_ms: 0,
+            ..GcPolicy::default()
+        })
+        .unwrap();
+    assert_eq!(disabled.deleted_telemetry_event_rows, 0);
+    assert_eq!(remaining(&mut db, &doomed), 5);
+
+    let dry = store
+        .gc_sweep(&GcPolicy {
+            apply: false,
+            telemetry_event_retention_ms: 14 * day,
+            ..GcPolicy::default()
+        })
+        .unwrap();
+    assert!(dry.dry_run && dry.deleted_telemetry_event_rows == 5);
+    assert_eq!(remaining(&mut db, &doomed), 5);
+
+    let bounded = store
+        .gc_sweep(&GcPolicy {
+            apply: true,
+            telemetry_event_retention_ms: 14 * day,
+            max_row_deletes: 2,
+            ..GcPolicy::default()
+        })
+        .unwrap();
+    assert_eq!(bounded.deleted_telemetry_event_rows, 2);
+    assert_eq!(remaining(&mut db, &doomed), 3);
+
+    let applied = store
+        .gc_sweep(&GcPolicy {
+            apply: true,
+            telemetry_event_retention_ms: 14 * day,
+            ..GcPolicy::default()
+        })
+        .unwrap();
+    assert_eq!(applied.deleted_telemetry_event_rows, 3);
+    assert_eq!(remaining(&mut db, &doomed), 0);
+    assert_eq!(
+        remaining(&mut db, &preserved),
+        i64::try_from(preserved.len()).unwrap()
+    );
+}
+
 #[test]
 fn backup_records_schema_validation_drill_reads_and_owner_rbac() {
     let (store, schema) = store("backup_matrix");

@@ -141,6 +141,7 @@ declare
     v_notice_retention_ms    bigint  := 1209600000;
     v_max_notice_rows        integer := 10000;
     v_max_row_deletes        integer := 10000;
+    v_telemetry_retention_ms bigint  := 1209600000;
     v_key                    text;
     v_num                    numeric;
     v_now                    bigint;
@@ -151,6 +152,7 @@ declare
     v_deleted_queue_rows     integer := 0;
     v_deleted_remote_jobs    integer := 0;
     v_deleted_notice_rows    integer := 0;
+    v_deleted_telemetry_rows integer := 0;
     v_step_rows              integer := 0;
     v_node_sweep             jsonb   := null;
     v_notice_sweep           jsonb   := null;
@@ -167,7 +169,7 @@ begin
         raise exception 'gc policy must be a JSON object' using errcode = '22023';
     end if;
     for v_key in select k from jsonb_object_keys(p_policy) k loop
-        if v_key not in ('apply', 'queue_retention_ms', 'jobs_retention_ms', 'notice_retention_ms', 'max_notice_rows', 'max_row_deletes') then
+        if v_key not in ('apply', 'queue_retention_ms', 'jobs_retention_ms', 'notice_retention_ms', 'max_notice_rows', 'max_row_deletes', 'telemetry_event_retention_ms') then
             raise exception 'unknown gc policy key %', quote_literal(v_key) using errcode = '22023';
         end if;
     end loop;
@@ -231,6 +233,17 @@ begin
             raise exception 'max_row_deletes out of bounds (1..=100000)' using errcode = '22023';
         end if;
         v_max_row_deletes := v_num::integer;
+    end if;
+    if p_policy ? 'telemetry_event_retention_ms' then
+        if jsonb_typeof(p_policy -> 'telemetry_event_retention_ms') is distinct from 'number'
+           or coalesce(p_policy ->> 'telemetry_event_retention_ms', '') !~ '^[0-9]+$' then
+            raise exception 'telemetry_event_retention_ms must be 0 or an integer between 3600000 and 31536000000' using errcode = '22023';
+        end if;
+        v_num := (p_policy ->> 'telemetry_event_retention_ms')::numeric;
+        if v_num <> 0 and (v_num < 3600000 or v_num > 31536000000) then
+            raise exception 'telemetry_event_retention_ms out of bounds (0 or 3600000..=31536000000)' using errcode = '22023';
+        end if;
+        v_telemetry_retention_ms := v_num::bigint;
     end if;
     v_now := spawn_now_ms();
     v_db_oid := (select oid from pg_database where datname = current_database());
@@ -298,11 +311,26 @@ begin
         select count(*)::integer into v_deleted_remote_jobs from deleted_j;
         v_notice_sweep := spawn_prune_alert_notices(true, v_notice_retention_ms, v_max_notice_rows, v_max_row_deletes);
         v_deleted_notice_rows := coalesce((v_notice_sweep ->> 'pruned_notices')::integer, 0);
+        -- Step F: bounded pruning of old ephemeral non-control telemetry events only.
+        if v_telemetry_retention_ms > 0 then
+            with doomed_e as (
+                select e.id
+                  from spawn_events e
+                 where e.session_id <> 'session_control'
+                   and e.event_name in ('agent.observed', 'observation.recorded', 'screen.observed', 'tool.started', 'tool.completed')
+                   and e.recorded_at_ms < v_now - v_telemetry_retention_ms
+                 order by e.id
+                 limit least(v_max_row_deletes, 5000))
+            delete from spawn_events e using doomed_e d
+             where e.id = d.id and e.session_id <> 'session_control';
+            get diagnostics v_deleted_telemetry_rows = row_count;
+        end if;
         -- Single audit record in control log.
         v_audit_event_id := spawn_host_record(jsonb_build_object('type', 'host.gc', 'dry_run', false,
             'active_bridges', v_active_bridges, 'stale_shards', v_stale_shards, 'expired_queue_leases', v_expired_queue_leases,
             'deleted_queue_rows', v_deleted_queue_rows, 'deleted_remote_jobs', v_deleted_remote_jobs,
-            'deleted_notice_rows', v_deleted_notice_rows, 'node_sweep', v_node_sweep
+            'deleted_notice_rows', v_deleted_notice_rows, 'deleted_telemetry_event_rows', v_deleted_telemetry_rows,
+            'node_sweep', v_node_sweep
         ));
     else
         select count(*)::integer into v_stale_shards
@@ -345,10 +373,22 @@ begin
                order by coalesce(j.finished_at_ms, j.enqueued_at_ms), j.job_id limit v_max_row_deletes) cand;
         v_notice_sweep := spawn_prune_alert_notices(false, v_notice_retention_ms, v_max_notice_rows, v_max_row_deletes);
         v_deleted_notice_rows := coalesce((v_notice_sweep ->> 'pruned_notices')::integer, 0);
+        if v_telemetry_retention_ms > 0 then
+            select count(*)::integer into v_deleted_telemetry_rows
+              from (
+                  select 1
+                    from spawn_events e
+                   where e.session_id <> 'session_control'
+                     and e.event_name in ('agent.observed', 'observation.recorded', 'screen.observed', 'tool.started', 'tool.completed')
+                     and e.recorded_at_ms < v_now - v_telemetry_retention_ms
+                   order by e.id
+                   limit least(v_max_row_deletes, 5000)) cand;
+        end if;
     end if;
     return jsonb_build_object('dry_run', not v_apply, 'active_bridges', v_active_bridges, 'stale_shards', v_stale_shards,
         'expired_queue_leases', v_expired_queue_leases, 'deleted_queue_rows', v_deleted_queue_rows,
         'deleted_remote_jobs', v_deleted_remote_jobs, 'deleted_notice_rows', v_deleted_notice_rows,
+        'deleted_telemetry_event_rows', v_deleted_telemetry_rows,
         'node_sweep', v_node_sweep, 'audit_event_id', v_audit_event_id);
 end
 $$;
