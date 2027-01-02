@@ -440,8 +440,12 @@ fn a_login_password_never_appears_in_statement_text() {
         role_url_with_passfile(&database.url(), "spawn_supervisor", None).expect("the login's URL");
     let login = format!("spawn_supervisor_{}", database.name);
 
-    // Hold the role's catalog row in an open transaction.
+    // Hold the role's catalog row in an open transaction, and invalidate the
+    // schema fingerprint so the second migration runs the slow-path `alter role`.
     let mut holder = Client::connect(&database.url(), NoTls).expect("holder");
+    holder
+        .batch_execute("delete from spawn_schema_state")
+        .expect("invalidate schema fingerprint");
     let mut transaction = holder.transaction().expect("begin");
     transaction
         .batch_execute(&format!("alter role {login} valid until 'infinity'"))
@@ -981,7 +985,8 @@ fn grant_as_an_earlier_device_section_did(client: &mut Client, human: &str, othe
             "grant execute on function spawn_verify_device_token(text)
                 to {human}, {others}, public;
              grant execute on function spawn_human_device_tokens(text, jsonb)
-                to {others}, public"
+                to {others}, public;
+             delete from spawn_schema_state"
         ))
         .expect("the grants of an earlier shape");
     assert!(
