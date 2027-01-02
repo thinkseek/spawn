@@ -34,7 +34,7 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const i18n = await import("../src/i18n.ts");
 const { groupOpsAlerts, normalizeHome } = await import("../src/homeModel.ts");
 const { normalizeStorage, normalizeBackups } = await import("../src/resources.ts");
-const { SystemStatusHero, StoragePulseStrip } = await import("../src/components/home/Home.tsx");
+const { SystemStatusHero, StoragePulseStrip, ClusterNodesStrip, AgentsNowCard, taskCellTone } = await import("../src/components/home/Home.tsx");
 const { FleetView } = await import("../src/components/fleet/FleetView.tsx");
 const { InboxView } = await import("../src/components/inbox/InboxView.tsx");
 const { Sidebar } = await import("../src/components/Sidebar.tsx");
@@ -153,4 +153,41 @@ test("Sidebar demotes Message Master button weight while Inbox attention count o
   assert.equal((navHtml.match(/bg-surface-selected/g) ?? []).length, 1);
   assert.equal((navHtml.match(/aria-current="page"/g) ?? []).length, 1);
   assert.ok(navHtml.includes("sp-touch-hit"));
+});
+
+test("taskCellTone prioritizes conflicts/handlers/errors, ClusterNodesStrip balances 3-node grids, and AgentsNowCard omits zero legend buckets", () => {
+  const mkTask = (state_label: string, extra: Record<string, unknown> = {}) =>
+    ({ task_id: 1, title: "t", state_label, since_ms: null, conflicts: 0, earlier_conflicts: 0, handler: null, ...extra }) as never;
+  assert.equal(taskCellTone(mkTask("aborted at budget")), "error");
+  assert.equal(taskCellTone(mkTask("gating", { conflicts: 2 })), "attention");
+  assert.equal(taskCellTone(mkTask("in review", { handler: { kind: "auto_retry", next_retry_at_ms: 1 } })), "attention");
+  assert.equal(taskCellTone(mkTask("stuck")), "attention");
+  assert.equal(taskCellTone(mkTask("waiting for its worker")), "queued");
+  assert.equal(taskCellTone(mkTask("gating")), "queued");
+  assert.equal(taskCellTone(mkTask("landing")), "queued");
+  assert.equal(taskCellTone(mkTask("in work")), "working");
+  assert.equal(taskCellTone(mkTask("in_progress")), "working");
+  assert.equal(taskCellTone(mkTask("delivered")), "working");
+  assert.equal(taskCellTone(mkTask("in review")), "working");
+  assert.equal(taskCellTone(mkTask("idle")), "idle");
+
+  const home = normalizeHome(baseHomeJson);
+  const threeNodes = Array.from({ length: 3 }, (_, i) => ({
+    name: `n${i}`, kind: "worker" as const, state: "live" as const, last_seen_ms: Date.now(), always_on: true,
+  }));
+  const stripHtml = renderAt("zh", ClusterNodesStrip, {
+    cluster: { ...home.cluster, nodes: threeNodes }, onShowHardware: noop,
+  });
+  assert.ok(stripHtml.includes("lg:grid-cols-3") && !stripHtml.includes("lg:grid-cols-4"));
+
+  const tenRunning = Array.from({ length: 10 }, (_, i) => ({
+    session_id: `s${i}`, agent_id: `a${i}`, role: { kind: "worker" as const }, bucket: "running" as const,
+    since_ms: null, task: null, doing: { kind: "status" as const }, label: `W${i}`, remote: { node: "n252", state: "leased" },
+  }));
+  const matrixHtml = renderAt("zh", AgentsNowCard, {
+    model: { running: 10, queued: 0, waiting_human: 0, unreachable: 0, idle: 0, total: 10, items: tenRunning },
+    onOpenAgent: noop,
+  });
+  assert.ok(matrixHtml.includes("运行") && !matrixHtml.includes(">排队<") && !matrixHtml.includes(">异常<") && !matrixHtml.includes(">空闲<"));
+  i18n.setLocale("en");
 });

@@ -114,7 +114,7 @@ export function AutomationView(p: {
             href="#/scorecard"
             onClick={(e) => handleHashLinkClick(e, "#/scorecard", onNavigateHash)}
             className={cx(
-              "inline-flex h-7 items-center justify-center gap-1 rounded-control px-2 text-caption font-medium pointer-coarse:min-h-11 pointer-coarse:min-w-11",
+              "sp-touch-hit inline-flex h-7 items-center justify-center gap-1 rounded-control px-2 text-caption font-medium pointer-coarse:h-8",
               "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               FOCUS_RING,
             )}
@@ -240,7 +240,9 @@ export function AutomationView(p: {
                             {badge.label}
                           </ToneChip>
                           <span className="tnum text-micro text-faint-foreground">
-                            {t(`${done}/${activeTasks.length} 项已完成`, `${done}/${activeTasks.length} settled`)}
+                            {done > 0
+                              ? t(`${done}/${activeTasks.length} 项已完成`, `${done}/${activeTasks.length} settled`)
+                              : t(`${activeTasks.length} 项进行中`, `${activeTasks.length} active`)}
                           </span>
                         </div>
                         {m.halted && (
@@ -257,12 +259,15 @@ export function AutomationView(p: {
                           </p>
                         )}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1">
                         <MissionQuickActions mission={m} readOnly={readOnly} />
                         <a
                           href={projectHash}
                           onClick={(e) => handleHashLinkClick(e, projectHash, onNavigateHash)}
-                          className={cx(BTN_SUBTLE, "bg-inset text-foreground", FOCUS_RING)}
+                          className={cx(
+                            "sp-touch-hit inline-flex h-7 items-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-8",
+                            FOCUS_RING,
+                          )}
                         >
                           {t("查看项目", "Open project")}
                           <ArrowRight size={12} aria-hidden="true" />

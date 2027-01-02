@@ -1063,8 +1063,6 @@ test("SwarmOverview renders productized headings, engine labels, and hides raw p
   for (const expected of [
     "节点守护",
     "协作代理",
-    "其他会话 (0)",
-    "历史记录 (0)",
     "Claude",
     "Antigravity",
     "16 核",
@@ -1078,6 +1076,7 @@ test("SwarmOverview renders productized headings, engine labels, and hides raw p
   ]) {
     assert.ok(zhVisibleText.includes(expected), `ZH visible text missing: ${expected}`);
   }
+  assert.ok(!zhVisibleText.includes("其他会话 (0)") && !zhVisibleText.includes("历史记录 (0)"), "zero-count toggles should stay hidden");
   for (const forbidden of [
     "NODE GUARDIANS",
     "ACTIVE SWARM",
@@ -1107,8 +1106,6 @@ test("SwarmOverview renders productized headings, engine labels, and hides raw p
   for (const expected of [
     "Node Guardians",
     "Active Agents",
-    "Other (0)",
-    "History (0)",
     "16 cores",
     "9 cores",
     "64 cores",
@@ -1119,6 +1116,7 @@ test("SwarmOverview renders productized headings, engine labels, and hides raw p
   ]) {
     assert.ok(enVisibleText.includes(expected), `EN visible text missing: ${expected}`);
   }
+  assert.ok(!enVisibleText.includes("Other (0)") && !enVisibleText.includes("History (0)"), "zero-count toggles should stay hidden in EN");
 });
 
 test("fetchAgentsWithFetch sends Cache-Control: max-age=1 on reads for server coalescing", async () => {

@@ -144,10 +144,28 @@ test("SwarmOverview renders the compact utilization + gate queue + RSS density b
     assert.ok(html.includes("节点 RSS 密度") && html.includes(formatRssKib(2 * 1024 * 1024)));
     assert.ok(html.includes("orb 100%"));
 
-    // Backwards-compatible without health prop.
-    const withoutHealth = renderToStaticMarkup(React.createElement(SwarmOverview, { ...base, rawAgents: [] }));
-    assert.ok(withoutHealth.includes('data-testid="swarm-load-bar"'));
-    assert.ok(withoutHealth.includes("暂无遥测"));
+    // Partial telemetry omits empty RSS / gate placeholder columns (zero empty-metric clutter).
+    const partial = renderToStaticMarkup(
+      React.createElement(SwarmOverview, {
+        ...base,
+        health: { agent_hours_24h: 12.0, gate_room: [] },
+        rawAgents: [
+          mkTerm("orb/w1", { machine: "orb", working: true }),
+          mkTerm("orb/w2", { machine: "orb", working: false }),
+        ],
+      }),
+    );
+    assert.ok(partial.includes('data-testid="swarm-load-bar"'));
+    assert.ok(partial.includes("12.0h") && partial.includes("执行 1/2"));
+    assert.ok(!partial.includes("暂无遥测"));
+    assert.ok(!partial.includes('data-testid="swarm-load-rss"'));
+    assert.ok(!partial.includes('data-testid="swarm-load-gate"'));
+
+    // Completely empty telemetry + agents omits the load bar cleanly.
+    const emptyBar = renderToStaticMarkup(
+      React.createElement(SwarmOverview, { ...base, rawAgents: [] }),
+    );
+    assert.ok(!emptyBar.includes('data-testid="swarm-load-bar"'));
   } finally {
     setLocale("en");
   }
@@ -200,6 +218,13 @@ test("large-scale swarm renders uncollapsed adaptive color-cell matrix and non-o
     assert.ok(!html.includes('data-swarm-group-collapsed="true"'));
     assert.ok(!html.includes('swarm-window-more-'));
     assert.equal((html.match(/data-swarm-tile="matrix"/g) ?? []).length, 120);
+    // Matrix legend strictly reflects rendered filteredSwarm (5 attention, 55 working, 60 standby — NOT +10 guardians) and omits zero buckets.
+    const legendHtml = html.match(/data-testid="swarm-matrix-legend"[\s\S]*?<\/div>/)?.[0] ?? "";
+    assert.ok(legendHtml.includes("需关注") && legendHtml.includes(">5<"));
+    assert.ok(legendHtml.includes("执行中") && legendHtml.includes(">55<"));
+    assert.ok(legendHtml.includes("待命") && legendHtml.includes(">60<"));
+    assert.ok(!legendHtml.includes("异常") && !legendHtml.includes("排队"));
+    assert.ok(html.includes('aria-label="查看 node-01 的') && !html.includes('aria-label="查看 node:node-01'));
   } finally {
     setLocale("en");
   }

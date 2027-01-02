@@ -3,16 +3,11 @@ import {
   ChevronDown,
   Cpu,
   DoorOpen,
-  Grid3X3,
   History,
-  Layers,
-  LayoutGrid,
   Loader2,
   MessageSquare,
-  Rows3,
   Search,
   Server,
-  Sparkles,
   SquareTerminal,
   Terminal,
 } from "lucide-react";
@@ -1138,7 +1133,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             role="group"
             aria-label={t("状态筛选", "Status filter")}
           >
-            {statusChips.filter((c) => c.count || c.id === p.statusFilter || (c.id !== "queued" && c.id !== "unknown")).map((item) => {
+            {statusChips.filter((c) => c.count > 0 || c.id === p.statusFilter || c.id === "all").map((item) => {
               const active = p.statusFilter === item.id;
               return (
                 <button
@@ -1237,52 +1232,33 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <div data-testid="swarm-group-switch" data-effective-group={effectiveGroup} role="group" aria-label={t("分组视图", "Group by")} className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-8">
-              {([["auto", t("自动分组", "Auto")], ["status", t("按状态", "Status")], ["node", t("按节点", "Node")], ["flat", t("平铺", "Flat")]] as const).map(([mode, label]) => (
-                <button key={mode} type="button" data-group-option={mode} aria-pressed={groupMode === mode} onClick={() => setGroupMode(mode)} className={cx("sp-touch-hit inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-7", groupMode === mode ? "bg-surface-selected text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground", FOCUS_RING_INSET)}>
-                  {mode === "auto" && <Layers size={11} aria-hidden="true" />}<span>{label}</span>
-                </button>
-              ))}
-            </div>
-            {/* Adaptive Density Switch */}
-            <div
+            <select
+              data-testid="swarm-group-switch"
+              data-effective-group={effectiveGroup}
+              aria-label={t("分组视图", "Group by")}
+              value={groupMode}
+              onChange={(e) => setGroupMode(e.target.value as SwarmGroupMode)}
+              className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-8", FOCUS_RING_INSET)}
+            >
+              <option value="auto">{t("分组：自动", "Group: Auto")}</option>
+              <option value="status">{t("分组：按状态", "Group: Status")}</option>
+              <option value="node">{t("分组：按节点", "Group: Node")}</option>
+              <option value="flat">{t("分组：平铺", "Group: Flat")}</option>
+            </select>
+            <select
               data-testid="swarm-density-switch"
               data-effective-density={density}
-              role="group"
-              aria-label={t("密度切换", "Density switch")}
-              className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-8"
+              aria-label={t("密度切换", "View density")}
+              value={p.densityMode}
+              onChange={(e) => p.onDensityModeChange(e.target.value as SwarmDensityMode)}
+              className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-8", FOCUS_RING_INSET)}
             >
-              {(
-                [
-                  ["auto", t("自动", "Auto"), Sparkles],
-                  ["cards", t("卡片", "Cards"), LayoutGrid],
-                  ["compact", t("紧凑", "Dense"), Rows3],
-                  ["matrix", t("矩阵", "Matrix"), Grid3X3],
-                ] as const
-              ).map(([mode, label, Icon]) => {
-                const active = p.densityMode === mode;
-                return (
-                  <button
-                    key={mode}
-                    type="button"
-                    data-density-option={mode}
-                    aria-pressed={active}
-                    onClick={() => p.onDensityModeChange(mode)}
-                    className={cx(
-                      "sp-touch-hit inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-7",
-                      active
-                        ? "bg-surface-selected text-foreground shadow-hairline"
-                        : "text-muted-foreground hover:text-foreground",
-                      FOCUS_RING_INSET,
-                    )}
-                  >
-                    <Icon size={11} aria-hidden="true" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
-            {!isReadOnly && (
+              <option value="auto">{t("视图：自动", "View: Auto")}</option>
+              <option value="cards">{t("视图：卡片", "View: Cards")}</option>
+              <option value="compact">{t("视图：紧凑", "View: Dense")}</option>
+              <option value="matrix">{t("视图：矩阵", "View: Matrix")}</option>
+            </select>
+            {!isReadOnly && (totalExternalCount > 0 || p.showExternal) && (
               <button
                 type="button"
                 data-toggle-external=""
@@ -1291,120 +1267,154 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}
               >
                 <Terminal size={11} aria-hidden="true" />
-                <span>{t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`)}</span>
+                <span>{totalExternalCount > 0 ? t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`) : t("其他会话", "Other")}</span>
               </button>
             )}
-            <button type="button" data-toggle-exited="" aria-pressed={p.showExited} onClick={() => p.onShowExitedChange(!p.showExited)} className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}>
-              <History size={11} aria-hidden="true" />
-              <span>{t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`)}</span>
-            </button>
+            {(totalExitedCount > 0 || p.showExited) && (
+              <button type="button" data-toggle-exited="" aria-pressed={p.showExited} onClick={() => p.onShowExitedChange(!p.showExited)} className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}>
+                <History size={11} aria-hidden="true" />
+                <span>{totalExitedCount > 0 ? t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`) : t("历史记录", "History")}</span>
+              </button>
+            )}
           </div>
         </div>
-        {distSegments.length > 0 && (
-          <div data-testid="swarm-distribution-bar" role="img" aria-label={t(`蜂群状态分布：共 ${bucketCounts.all} 个代理`, `Swarm distribution: ${bucketCounts.all} agents`)} className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted/80">
-            {distSegments.map((seg) => (
-              <div key={seg.bucket} data-dist-bucket={seg.bucket} style={{ width: `${seg.pct}%` }} title={`${swarmBucketLabel(seg.bucket, locale)}: ${seg.count} (${Math.round(seg.pct)}%)`} className={cx("h-full transition-[width] duration-300", seg.bucket === "attention" ? "bg-warning" : seg.bucket === "working" ? "bg-success" : seg.bucket === "queued" ? "bg-info" : seg.bucket === "error" ? "bg-destructive" : "bg-muted-foreground/45")} />
-            ))}
+        {distSegments.length > 0 && bucketCounts.all >= 8 && (
+          <div className="flex items-center gap-2 pt-0.5">
+            <span className="shrink-0 text-[10px] font-medium text-faint-foreground">{t("状态分布", "Mix")}</span>
+            <div data-testid="swarm-distribution-bar" role="img" aria-label={t(`蜂群状态分布：共 ${bucketCounts.all} 个代理`, `Swarm distribution: ${bucketCounts.all} agents`)} className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted/80">
+              {distSegments.map((seg) => (
+                <div key={seg.bucket} data-dist-bucket={seg.bucket} style={{ width: `${seg.pct}%` }} title={`${swarmBucketLabel(seg.bucket, locale)}: ${seg.count} (${Math.round(seg.pct)}%)`} className={cx("h-full transition-[width] duration-300", seg.bucket === "attention" ? "bg-warning" : seg.bucket === "working" ? "bg-success" : seg.bucket === "queued" ? "bg-info" : seg.bucket === "error" ? "bg-destructive" : "bg-muted-foreground/45")} />
+              ))}
+            </div>
           </div>
         )}
       </section>
 
-      {/* Compact Agent Utilization + Gate Queue + Node RSS Density bar */}
-      <section
-        data-testid="swarm-load-bar"
-        aria-label={t("负载、门禁队列与节点内存概览", "Utilization, gate queue and node RSS")}
-        className="grid min-w-0 grid-cols-1 gap-2.5 rounded-card border border-surface-border bg-surface/80 px-3 py-2 shadow-hairline sm:grid-cols-3 sm:gap-4"
-      >
-        <div data-testid="swarm-load-util" className="flex min-w-0 flex-col gap-1">
-          <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
-            <span className="inline-flex items-center gap-1 font-medium text-foreground">
-              <Activity size={11} aria-hidden="true" className="text-faint-foreground" />
-              <span>{t("代理利用率", "Agent utilization")}</span>
-            </span>
-            <span
-              className="tnum font-mono text-caption font-semibold text-foreground"
-              title={t("近 24h 代理执行总时长（agent_hours_24h）", "Total agent execution hours in last 24h (agent_hours_24h)")}
-            >
-              {load.agent_hours_24h !== null ? `${load.agent_hours_24h.toFixed(1)}h` : "—"}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-              <div
-                className="h-full bg-success"
-                style={{ width: `${load.live_agents > 0 ? Math.min(100, (load.working_agents / load.live_agents) * 100) : 0}%` }}
-              />
-            </div>
-            <span className="tnum shrink-0 text-[10px] text-muted-foreground">
-              {t(
-                `均载 ${load.avg_concurrency_24h !== null ? load.avg_concurrency_24h.toFixed(1) : "—"} · 执行 ${load.working_agents}/${load.live_agents}`,
-                `avg ${load.avg_concurrency_24h !== null ? load.avg_concurrency_24h.toFixed(1) : "—"} · working ${load.working_agents}/${load.live_agents}`,
-              )}
-            </span>
-          </div>
-        </div>
-
-        <div data-testid="swarm-load-gate" className="flex min-w-0 flex-col gap-1">
-          <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
-            <span className="inline-flex items-center gap-1 font-medium text-foreground">
-              <DoorOpen size={11} aria-hidden="true" className="text-faint-foreground" />
-              <span>{t("门禁队列", "Gate queue")}</span>
-            </span>
-            <span className="tnum font-mono text-caption font-semibold text-foreground" title={t("门禁占用任务数 / 开放门禁房间数", "Active gate-room tasks / open gate rooms")}>
-              {load.gate_active_tasks}/{load.gate_rooms}
-            </span>
-          </div>
-          <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
-            <span className="tnum truncate">{t(`累计等待 ${load.gate_waits} 次`, `${load.gate_waits} waits`)}</span>
-            <span
-              className={cx(
-                "tnum shrink-0 rounded px-1 py-px font-medium",
-                load.gate_escalated > 0 ? "bg-wait-tint text-warning" : "text-faint-foreground",
-              )}
-            >
-              {t(`${load.gate_escalated} 升级`, `${load.gate_escalated} escalated`)}
-            </span>
-          </div>
-        </div>
-
-        <div data-testid="swarm-load-rss" className="flex min-w-0 flex-col gap-1">
-          <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
-            <span className="inline-flex items-center gap-1 font-medium text-foreground">
-              <Cpu size={11} aria-hidden="true" className="text-faint-foreground" />
-              <span>{t("节点 RSS 密度", "Node RSS density")}</span>
-            </span>
-            <span className="tnum font-mono text-caption font-semibold text-foreground">
-              {load.rss_nodes.length > 0 ? formatRssKib(load.rss_total_kib) : "—"}
-            </span>
-          </div>
-          <div className="flex min-w-0 items-center gap-2">
-            {load.rss_nodes.length > 0 && (
-              <div className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                {load.rss_nodes.map((n, idx) => {
-                  const tones = ["bg-info", "bg-success", "bg-warning", "bg-destructive/70", "bg-muted-foreground/60"] as const;
-                  const pct = Math.round(n.share * 100);
-                  return (
+      {/* Compact Agent Utilization + Gate Queue + Node RSS Density bar (non-empty metrics only) */}
+      {(() => {
+        const effectiveLive = load.live_agents > 0 ? load.live_agents : activeSwarm.length;
+        const effectiveWorking =
+          load.live_agents > 0
+            ? load.working_agents
+            : activeSwarm.filter((it) => it.bucket === "working").length;
+        const showUtil = load.agent_hours_24h !== null || effectiveLive > 0;
+        const showGate =
+          load.gate_rooms > 0 ||
+          load.gate_active_tasks > 0 ||
+          load.gate_waits > 0 ||
+          load.gate_escalated > 0;
+        const showRss = load.rss_nodes.length > 0;
+        const visibleCount = Number(showUtil) + Number(showGate) + Number(showRss);
+        if (visibleCount === 0) return null;
+        const gridCols =
+          visibleCount === 3 ? "sm:grid-cols-3" : visibleCount === 2 ? "sm:grid-cols-2" : "sm:grid-cols-1";
+        return (
+          <section
+            data-testid="swarm-load-bar"
+            aria-label={t("负载、门禁队列与节点内存概览", "Utilization, gate queue and node RSS")}
+            className={cx(
+              "grid min-w-0 grid-cols-1 gap-2.5 rounded-card border border-surface-border bg-surface/80 px-3 py-2 shadow-hairline sm:gap-4",
+              gridCols,
+            )}
+          >
+            {showUtil && (
+              <div data-testid="swarm-load-util" className="flex min-w-0 flex-col gap-1">
+                <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
+                  <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                    <Activity size={11} aria-hidden="true" className="text-faint-foreground" />
+                    <span>{t("代理利用率", "Agent utilization")}</span>
+                  </span>
+                  <span
+                    className="tnum font-mono text-caption font-semibold text-foreground"
+                    title={t("近 24h 代理执行总时长（agent_hours_24h）", "Total agent execution hours in last 24h (agent_hours_24h)")}
+                  >
+                    {load.agent_hours_24h !== null
+                      ? `${load.agent_hours_24h.toFixed(1)}h`
+                      : `${effectiveWorking}/${effectiveLive}`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
                     <div
-                      key={n.node}
-                      className={cx("h-full", tones[idx % tones.length])}
-                      style={{ width: `${n.share * 100}%` }}
-                      title={`${n.node}: ${formatRssKib(n.rss_kib)} (${pct}%)`}
+                      className="h-full bg-success"
+                      style={{ width: `${effectiveLive > 0 ? Math.min(100, (effectiveWorking / effectiveLive) * 100) : 0}%` }}
                     />
-                  );
-                })}
+                  </div>
+                  <span className="tnum shrink-0 text-[10px] text-muted-foreground">
+                    {load.avg_concurrency_24h !== null
+                      ? t(
+                          `均载 ${load.avg_concurrency_24h.toFixed(1)} · 执行 ${effectiveWorking}/${effectiveLive}`,
+                          `avg ${load.avg_concurrency_24h.toFixed(1)} · working ${effectiveWorking}/${effectiveLive}`,
+                        )
+                      : t(`执行 ${effectiveWorking}/${effectiveLive}`, `working ${effectiveWorking}/${effectiveLive}`)}
+                  </span>
+                </div>
               </div>
             )}
-            <span className="tnum shrink-0 truncate text-[10px] text-muted-foreground">
-              {load.rss_nodes.length > 0
-                ? t(
-                    `${load.rss_nodes[0].node} ${Math.round(load.rss_nodes[0].share * 100)}% · ${load.rss_nodes.length} 节点`,
-                    `${load.rss_nodes[0].node} ${Math.round(load.rss_nodes[0].share * 100)}% · ${load.rss_nodes.length} nodes`,
-                  )
-                : t("暂无遥测", "No telemetry")}
-            </span>
-          </div>
-        </div>
-      </section>
+
+            {showGate && (
+              <div data-testid="swarm-load-gate" className="flex min-w-0 flex-col gap-1">
+                <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
+                  <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                    <DoorOpen size={11} aria-hidden="true" className="text-faint-foreground" />
+                    <span>{t("门禁队列", "Gate queue")}</span>
+                  </span>
+                  <span className="tnum font-mono text-caption font-semibold text-foreground" title={t("门禁占用任务数 / 开放门禁房间数", "Active gate-room tasks / open gate rooms")}>
+                    {load.gate_active_tasks}/{load.gate_rooms}
+                  </span>
+                </div>
+                <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                  <span className="tnum truncate">{t(`累计等待 ${load.gate_waits} 次`, `${load.gate_waits} waits`)}</span>
+                  <span
+                    className={cx(
+                      "tnum shrink-0 rounded px-1 py-px font-medium",
+                      load.gate_escalated > 0 ? "bg-wait-tint text-warning" : "text-faint-foreground",
+                    )}
+                  >
+                    {t(`${load.gate_escalated} 升级`, `${load.gate_escalated} escalated`)}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {showRss && (
+              <div data-testid="swarm-load-rss" className="flex min-w-0 flex-col gap-1">
+                <div className="flex items-center justify-between gap-2 text-micro text-muted-foreground">
+                  <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                    <Cpu size={11} aria-hidden="true" className="text-faint-foreground" />
+                    <span>{t("节点 RSS 密度", "Node RSS density")}</span>
+                  </span>
+                  <span className="tnum font-mono text-caption font-semibold text-foreground">
+                    {formatRssKib(load.rss_total_kib)}
+                  </span>
+                </div>
+                <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                    {load.rss_nodes.map((n, idx) => {
+                      const tones = ["bg-info", "bg-success", "bg-warning", "bg-destructive/70", "bg-muted-foreground/60"] as const;
+                      const pct = Math.round(n.share * 100);
+                      return (
+                        <div
+                          key={n.node}
+                          className={cx("h-full", tones[idx % tones.length])}
+                          style={{ width: `${n.share * 100}%` }}
+                          title={`${n.node}: ${formatRssKib(n.rss_kib)} (${pct}%)`}
+                        />
+                      );
+                    })}
+                  </div>
+                  <span className="tnum shrink-0 truncate text-[10px] text-muted-foreground">
+                    {t(
+                      `${load.rss_nodes[0].node} ${Math.round(load.rss_nodes[0].share * 100)}% · ${load.rss_nodes.length} 节点`,
+                      `${load.rss_nodes[0].node} ${Math.round(load.rss_nodes[0].share * 100)}% · ${load.rss_nodes.length} nodes`,
+                    )}
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {agentsFailure && (
         <NoticeBanner tone="fail" role="alert">
@@ -1536,6 +1546,9 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <span className="tnum font-normal text-faint-foreground">({filteredSwarm.length})</span>
           </h2>
           <span className="text-micro text-faint-foreground">
+            {displayGuardians.length > 0
+              ? t(`另含 ${displayGuardians.length} 节点守护 · `, `+${displayGuardians.length} node guardians · `)
+              : null}
             {effectiveGroup === "status"
               ? t("按状态分层 · 需关注与执行中置顶", "Grouped by status · attention & working first")
               : effectiveGroup === "node"
@@ -1560,30 +1573,30 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           const openItem = (it: SwarmAgentItem) => (it.terminalAddress ? p.onSelectTerminal(it.terminalAddress) : it.sessionId ? p.onOpenAgent(it.sessionId) : undefined);
           const cellTierRaw = adaptiveCellTier(filteredSwarm.length);
           const cellTier = cellTierRaw === "rich" ? "medium" : cellTierRaw;
-          const renderMatrixGroup = (items: readonly SwarmAgentItem[], groupKey: string) => {
+          const renderMatrixGroup = (items: readonly SwarmAgentItem[], scopeLabel: string) => {
             const sqCls = cellTier === "micro" ? "size-4 rounded-[3px]" : "size-6 rounded-[4px]";
             const mobSqCls = cellTier === "micro" ? "size-2.5 rounded-[2px]" : "size-3.5 rounded-[3px]";
             const pickTarget = items.find((i) => i.bucket === "attention" || i.bucket === "error") ?? items[0];
             return (
               <>
-                <div className={cx("hidden sm:flex flex-wrap", cellTier === "medium" ? "gap-1.5" : "gap-1")}>
+                <div onMouseLeave={() => setHoveredItem(null)} className={cx("hidden sm:flex flex-wrap", cellTier === "medium" ? "gap-1.5" : "gap-1")}>
                   {items.map((item) => {
                     const presence = swarmPresence.get(item.key)!;
                     const title = `${item.name} · ${item.node} · ${item.statusLabel}${presence.detail ? ` — ${presence.detail}` : ""}`;
                     if (cellTier === "medium") {
                       return (
-                        <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onClick={() => openItem(item)} className={cx("inline-flex h-7 max-w-48 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
+                        <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onBlur={() => setHoveredItem(null)} onClick={() => openItem(item)} className={cx("inline-flex h-7 max-w-48 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
                           <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[item.bucket])} aria-hidden="true" />
                           <span className="truncate font-medium text-foreground">{item.name}</span>
                         </button>
                       );
                     }
                     return (
-                      <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onClick={() => openItem(item)} className={cx(sqCls, CELL_TONE_CLASS[item.bucket], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
+                      <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onBlur={() => setHoveredItem(null)} onClick={() => openItem(item)} className={cx(sqCls, CELL_TONE_CLASS[item.bucket], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
                     );
                   })}
                 </div>
-                <button type="button" onClick={() => pickTarget && openItem(pickTarget)} aria-label={t(`查看 ${groupKey} 节点 ${items.length} 个代理`, `Inspect ${items.length} agents in ${groupKey}`)} className={cx("flex min-h-11 w-full flex-wrap items-center gap-1 rounded-control bg-inset/60 p-2 text-left sm:hidden", FOCUS_RING)}>
+                <button type="button" onClick={() => pickTarget && openItem(pickTarget)} aria-label={t(`查看 ${scopeLabel} 的 ${items.length} 个代理`, `Inspect ${items.length} agents in ${scopeLabel}`)} className={cx("flex min-h-11 w-full flex-wrap items-center gap-1 rounded-control bg-inset/60 p-2 text-left sm:hidden", FOCUS_RING)}>
                   {items.map((item) => <span key={item.key} aria-hidden="true" className={cx(mobSqCls, CELL_TONE_CLASS[item.bucket], "shrink-0")} />)}
                 </button>
               </>
@@ -1661,7 +1674,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         );
           };
           const pinned = density === "matrix" ? filteredSwarm.filter((it) => it.bucket === "attention" || it.bucket === "error") : [];
-          const body = effectiveGroup === "flat" ? renderTiles(filteredSwarm, "flat") : (
+          const body = effectiveGroup === "flat" ? renderTiles(filteredSwarm, t("协作代理", "Active Agents")) : (
             <div className="space-y-2">
               {swarmGroups.map((g) => {
                 const summary = effectiveGroup === "node"
@@ -1675,13 +1688,16 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro font-medium text-muted-foreground">{g.items.length}</span>
                       {summary && <span className="tnum ml-auto truncate text-micro text-faint-foreground">{summary}</span>}
                     </div>
-                    {renderTiles(g.items, g.id)}
+                    {renderTiles(g.items, g.title)}
                   </div>
                 );
               })}
             </div>
           );
           if (density !== "matrix") return body;
+          const matrixCounts: Record<SwarmPulseBucket, number> = { attention: 0, error: 0, working: 0, queued: 0, idle: 0, unknown: 0 };
+          for (const it of filteredSwarm) matrixCounts[it.bucket] += 1;
+          const activeHoveredItem = hoveredItem ? filteredSwarm.find((it) => it.key === hoveredItem.key) ?? null : null;
           return (
             <div data-testid="swarm-cell-matrix" data-cell-tier={cellTier} className="space-y-2">
               {pinned.length > 0 && (
@@ -1696,23 +1712,25 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   ))}
                 </div>
               )}
-              <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 rounded-control bg-inset/70 px-2.5 py-1 text-micro text-muted-foreground">
-                {hoveredItem ? (
+              <div data-testid="swarm-matrix-legend" className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 rounded-control bg-inset/70 px-2.5 py-1 text-micro text-muted-foreground">
+                {activeHoveredItem ? (
                   <span className="flex min-w-0 items-center gap-1.5 truncate text-foreground">
-                    <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[hoveredItem.bucket])} aria-hidden="true" />
-                    <span className="font-mono font-semibold">{hoveredItem.node}</span>
-                    <span>·</span><span className="truncate font-medium">{hoveredItem.name}</span>
-                    <span>·</span><span>{hoveredItem.statusLabel}</span>
-                    {hoveredItem.activity && <span className="hidden truncate text-muted-foreground sm:inline">· {hoveredItem.activity}</span>}
+                    <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[activeHoveredItem.bucket])} aria-hidden="true" />
+                    <span className="font-mono font-semibold">{activeHoveredItem.node}</span>
+                    <span>·</span><span className="truncate font-medium">{activeHoveredItem.name}</span>
+                    <span>·</span><span>{activeHoveredItem.statusLabel}</span>
+                    {activeHoveredItem.activity && <span className="hidden truncate text-muted-foreground sm:inline">· {activeHoveredItem.activity}</span>}
                   </span>
                 ) : (
-                  ([["attention", t("需关注", "Attention")], ["error", t("异常", "Error")], ["working", t("执行中", "Working")], ["queued", t("排队", "Queued")], ["idle", t("待命", "Standby")], ...(bucketCounts.unknown > 0 ? [["unknown", t("未知", "Unknown")] as const] : [])] as const).map(([k, lbl]) => (
-                    <span key={k} className="tnum inline-flex items-center gap-1">
-                      <span className={cx("size-2.5 shrink-0 rounded-[2px]", CELL_TONE_CLASS[k])} aria-hidden="true" />
-                      <span>{lbl}</span>
-                      <span className="font-mono text-foreground">{bucketCounts[k]}</span>
-                    </span>
-                  ))
+                  ([["attention", t("需关注", "Attention")], ["error", t("异常", "Error")], ["working", t("执行中", "Working")], ["queued", t("排队", "Queued")], ["idle", t("待命", "Standby")], ["unknown", t("未知", "Unknown")]] as const)
+                    .filter(([k]) => matrixCounts[k] > 0)
+                    .map(([k, lbl]) => (
+                      <span key={k} className="tnum inline-flex items-center gap-1">
+                        <span className={cx("size-2.5 shrink-0 rounded-[2px]", CELL_TONE_CLASS[k])} aria-hidden="true" />
+                        <span>{lbl}</span>
+                        <span className="font-mono text-foreground">{matrixCounts[k]}</span>
+                      </span>
+                    ))
                 )}
               </div>
               {body}
