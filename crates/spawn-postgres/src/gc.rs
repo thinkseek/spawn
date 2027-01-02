@@ -28,6 +28,16 @@ pub const DEFAULT_MAX_ROW_DELETES: i32 = 10_000;
 pub(crate) const MIN_MAX_ROW_DELETES: i32 = 1;
 /// Maximum allowed `max_row_deletes` bound.
 pub const MAX_MAX_ROW_DELETES: i32 = 100_000;
+/// Default retention window (14 days) for ephemeral non-control telemetry events.
+pub const DEFAULT_TELEMETRY_EVENT_RETENTION_MS: i64 = 1_209_600_000;
+/// Minimum nonzero telemetry event retention window (1 hour); `0` disables pruning.
+pub(crate) const MIN_TELEMETRY_EVENT_RETENTION_MS: i64 = 3_600_000;
+/// Maximum telemetry event retention window (1 year).
+pub const MAX_TELEMETRY_EVENT_RETENTION_MS: i64 = 31_536_000_000;
+
+fn default_telemetry_event_retention_ms() -> i64 {
+    DEFAULT_TELEMETRY_EVENT_RETENTION_MS
+}
 
 fn default_notice_retention_ms() -> i64 {
     DEFAULT_NOTICE_RETENTION_MS
@@ -54,6 +64,9 @@ pub struct GcPolicy {
     pub max_notice_rows: i32,
     /// Maximum expired/terminal operational rows handled per table per sweep.
     pub max_row_deletes: i32,
+    /// Retention window (ms) for ephemeral non-control telemetry events; `0` disables.
+    #[serde(default = "default_telemetry_event_retention_ms")]
+    pub telemetry_event_retention_ms: i64,
 }
 
 impl Default for GcPolicy {
@@ -65,6 +78,7 @@ impl Default for GcPolicy {
             notice_retention_ms: DEFAULT_NOTICE_RETENTION_MS,
             max_notice_rows: DEFAULT_MAX_NOTICE_ROWS,
             max_row_deletes: DEFAULT_MAX_ROW_DELETES,
+            telemetry_event_retention_ms: DEFAULT_TELEMETRY_EVENT_RETENTION_MS,
         }
     }
 }
@@ -107,6 +121,15 @@ impl GcPolicy {
             if !(min..=max).contains(&val) {
                 return Err(format!("{name} {val} out of range ({min}..={max})"));
             }
+        }
+        if self.telemetry_event_retention_ms != 0
+            && !(MIN_TELEMETRY_EVENT_RETENTION_MS..=MAX_TELEMETRY_EVENT_RETENTION_MS)
+                .contains(&self.telemetry_event_retention_ms)
+        {
+            return Err(format!(
+                "telemetry_event_retention_ms {} out of range (0 or {MIN_TELEMETRY_EVENT_RETENTION_MS}..={MAX_TELEMETRY_EVENT_RETENTION_MS})",
+                self.telemetry_event_retention_ms
+            ));
         }
         Ok(())
     }
@@ -163,6 +186,9 @@ pub struct GcSweepOutcome {
     /// Historical `spawn_alerts` notice rows counted or deleted.
     #[serde(default)]
     pub deleted_notice_rows: i64,
+    /// Old ephemeral non-control telemetry event rows counted or deleted.
+    #[serde(default)]
+    pub deleted_telemetry_event_rows: i64,
     /// Result of `spawn_node_sweep()` when applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_sweep: Option<GcNodeSweep>,
@@ -376,6 +402,22 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+        assert!(
+            GcPolicy {
+                telemetry_event_retention_ms: MIN_TELEMETRY_EVENT_RETENTION_MS - 1,
+                ..def
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            GcPolicy {
+                telemetry_event_retention_ms: 0,
+                ..def
+            }
+            .validate()
+            .is_ok()
         );
     }
 
