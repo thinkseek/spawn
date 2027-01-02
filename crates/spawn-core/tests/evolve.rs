@@ -1,10 +1,13 @@
-//! Deterministic offline tests for `spawn_core::evolve`.
+//! Deterministic offline tests for `spawn_core::evolve` (v1 + v2 multi-island & multi-adversarial).
 
 use spawn_core::control::{EXPERIMENT_LEDGER_SCHEMA, ExperimentLedger, ExperimentVerdict};
 use spawn_core::evolve::{
-    ArchiveInsert, EvolveCandidate, EvolveOperator, ParetoArchive, Ucb1Bandit, analyze_source,
-    check_compress_gate, evolve_ledger_entry, extract_fenced_code, extract_hypothesis,
-    format_experiment_ledger,
+    ArchiveInsert, BootstrapVerdict, CaseVerdict, ConsensusVerdict, EvolveCandidate,
+    EvolveOperator, JudgeVote, MetamorphicCheck, ParetoArchive, Ucb1Bandit, analyze_source,
+    check_compress_gate, diff_case_verdicts, evolve_ledger_entry, extract_fenced_code,
+    extract_hypothesis, format_case_diff, format_experiment_ledger, generate_code_mutants,
+    normalize_case_key, paired_bootstrap_gate, resolve_consensus, score_metamorphic_invariance,
+    summarize_mutation_audit,
 };
 
 fn mk_cand(
@@ -115,4 +118,145 @@ fn extracts_fenced_code_and_hypothesis() {
     let raw = "Hypothesis: fold passes into single scan\n```rust\nfn f(x: i32) -> i32 { x }\n```\n";
     assert_eq!(extract_hypothesis(raw), "fold passes into single scan");
     assert_eq!(extract_fenced_code(raw), "fn f(x: i32) -> i32 { x }");
+}
+
+#[test]
+fn counterfactual_diff_and_four_layer_adversarial_primitives() {
+    let parent = vec![
+        CaseVerdict {
+            id: "C1".into(),
+            score: 0.0,
+            detail: "miss".into(),
+        },
+        CaseVerdict {
+            id: "C2".into(),
+            score: 1.0,
+            detail: String::new(),
+        },
+        CaseVerdict {
+            id: "C3".into(),
+            score: 0.0,
+            detail: "miss".into(),
+        },
+    ];
+    let cand = vec![
+        CaseVerdict {
+            id: "C1".into(),
+            score: 1.0,
+            detail: String::new(),
+        },
+        CaseVerdict {
+            id: "C2".into(),
+            score: 0.0,
+            detail: "reg".into(),
+        },
+        CaseVerdict {
+            id: "C3".into(),
+            score: 0.0,
+            detail: "miss".into(),
+        },
+    ];
+    let diff = diff_case_verdicts(&parent, &cand);
+    assert_eq!(diff.fixed, vec!["C1"]);
+    assert_eq!(diff.regressed, vec!["C2"]);
+    assert_eq!(diff.still_failing, vec!["C3"]);
+    assert!(format_case_diff(&diff, 4).contains("fixed(1): C1"));
+
+    // Cross-family anti-poisoning consensus deduplicates same family.
+    let same_fam = vec![
+        JudgeVote {
+            family: "deepseek".into(),
+            label: "l3|interactive".into(),
+        },
+        JudgeVote {
+            family: "DeepSeek".into(),
+            label: "l3|interactive".into(),
+        },
+    ];
+    assert_eq!(
+        resolve_consensus(&same_fam, 2),
+        ConsensusVerdict::RejectedInsufficientFamilies { count: 1 }
+    );
+    let split = vec![
+        JudgeVote {
+            family: "deepseek".into(),
+            label: "l3|interactive".into(),
+        },
+        JudgeVote {
+            family: "kimi".into(),
+            label: "l2|interactive".into(),
+        },
+    ];
+    assert!(matches!(
+        resolve_consensus(&split, 2),
+        ConsensusVerdict::RejectedDisagreement { .. }
+    ));
+    let agree = vec![
+        JudgeVote {
+            family: "deepseek".into(),
+            label: "L3|Interactive".into(),
+        },
+        JudgeVote {
+            family: "kimi".into(),
+            label: "l3|interactive".into(),
+        },
+    ];
+    assert_eq!(
+        resolve_consensus(&agree, 2),
+        ConsensusVerdict::Admitted {
+            label: "l3|interactive".into(),
+            families: vec!["deepseek".into(), "kimi".into()],
+        }
+    );
+    assert_eq!(normalize_case_key("Fix #auth-flw!!"), "fixauthflw");
+}
+
+#[test]
+fn metamorphic_mutation_and_paired_bootstrap_gates() {
+    // Zero-label metamorphic invariance.
+    let meta = score_metamorphic_invariance(&[
+        MetamorphicCheck {
+            base_id: "C1".into(),
+            variant_id: "C1m".into(),
+            base_out: "l1|async".into(),
+            variant_out: "l1|async".into(),
+        },
+        MetamorphicCheck {
+            base_id: "C2".into(),
+            variant_id: "C2m".into(),
+            base_out: "l3|interactive".into(),
+            variant_out: "l2|interactive".into(),
+        },
+    ]);
+    assert_eq!(meta.invariant_pairs, 1);
+    assert!((meta.stability_pct - 50.0).abs() < 1e-6);
+    assert_eq!(meta.flipped_ids, vec!["C2!=C2m"]);
+
+    // Mutation-testing verifier audit.
+    let src = "fn check(a: i32, b: i32) -> bool {\n    if a >= 4 && b <= 10 {\n        return a == b + 1;\n    }\n    false\n}\n";
+    let mutants = generate_code_mutants(src, 4);
+    assert!(mutants.len() >= 2);
+    assert_ne!(mutants[0].code, src);
+    let mut_rep = summarize_mutation_audit(&[
+        ("m01".into(), true),
+        ("m02".into(), true),
+        ("m03".into(), false),
+    ]);
+    assert_eq!(mut_rep.killed, 2);
+    assert_eq!(mut_rep.survived, vec!["m03"]);
+    assert!((mut_rep.kill_rate_pct - 66.67).abs() < 0.02);
+
+    // Paired bootstrap holdout gate (deterministic 1-bit verdict).
+    let base_scores = vec![0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let better = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0];
+    let promoted = paired_bootstrap_gate(&base_scores, &better, 1000, 42);
+    assert_eq!(promoted.verdict, BootstrapVerdict::Promoted {});
+    assert!(promoted.ci_low > 0.0);
+
+    let noisy = vec![0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let rejected = paired_bootstrap_gate(&base_scores, &noisy, 1000, 42);
+    assert!(matches!(
+        rejected.verdict,
+        BootstrapVerdict::Rejected { .. }
+    ));
 }
