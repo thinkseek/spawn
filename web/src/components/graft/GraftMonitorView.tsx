@@ -204,43 +204,47 @@ export function GraftMonitorView() {
       title={t("Graft 长效监控", "Graft Monitor")}
       bodyClassName="p-4 sm:p-5"
       actions={
-        <>
-          {sum && (
-            <>
-              <Badge tone={statusTone(sum.status)}>
-                {sum.status === "healthy"
-                  ? primaryReconciling
-                    ? t("采集正常", "Collector healthy")
-                    : t("全链健康", "Healthy")
-                  : sum.status === "attention"
-                    ? t("需关注", "Attention")
-                    : t("告警降级", "Degraded")}
-              </Badge>
-              {sum.status === "healthy" && primaryReconciling && (
-                <Badge tone="info">
-                  {t(`对账 ${syncedRepos}/${lp!.repos.length}`, `Reconcile ${syncedRepos}/${lp!.repos.length}`)}
+        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
+          <div className="flex w-full items-center gap-1.5 sm:contents">
+            {sum && (
+              <>
+                <Badge tone={statusTone(sum.status)}>
+                  {sum.status === "healthy"
+                    ? primaryReconciling
+                      ? t("采集正常", "Collector healthy")
+                      : t("全链健康", "Healthy")
+                    : sum.status === "attention"
+                      ? t("需关注", "Attention")
+                      : t("告警降级", "Degraded")}
                 </Badge>
-              )}
-            </>
-          )}
-          <div className="inline-flex shrink-0 pointer-coarse:[&_[role=radio]]:min-w-11! pointer-coarse:[&_[role=radio]]:min-h-11! [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
-            <SegmentedControl
-              size="sm"
-              aria-label={t("时间窗口", "Window")}
-              value={win}
-              onChange={setWin}
-              options={GRAFT_MONITOR_WINDOWS.map((w) => ({ value: w, label: w, ariaLabel: w }))}
-            />
+                {sum.status === "healthy" && primaryReconciling && (
+                  <Badge tone="info">
+                    {t(`对账 ${syncedRepos}/${lp!.repos.length}`, `Reconcile ${syncedRepos}/${lp!.repos.length}`)}
+                  </Badge>
+                )}
+              </>
+            )}
+            <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "ml-auto h-8 gap-1.5 no-underline pointer-coarse:h-11 sm:order-last sm:ml-0", FOCUS_RING)}>
+              <span>Graft Console</span>
+              <ExternalLink size={12} aria-hidden="true" />
+            </a>
           </div>
-          <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-11", FOCUS_RING)}>
-            <RefreshCw size={13} aria-hidden="true" />
-            {t("刷新", "Refresh")}
-          </button>
-          <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "h-8 gap-1.5 no-underline pointer-coarse:h-11", FOCUS_RING)}>
-            <span>Graft Console</span>
-            <ExternalLink size={12} aria-hidden="true" />
-          </a>
-        </>
+          <div className="flex w-full items-center justify-between gap-2 sm:contents">
+            <div className="inline-flex shrink-0 pointer-coarse:[&_[role=radio]]:min-w-11! pointer-coarse:[&_[role=radio]]:min-h-11! [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
+              <SegmentedControl
+                size="sm"
+                aria-label={t("时间窗口", "Window")}
+                value={win}
+                onChange={setWin}
+                options={GRAFT_MONITOR_WINDOWS.map((w) => ({ value: w, label: w, ariaLabel: w }))}
+              />
+            </div>
+            <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-11", FOCUS_RING)}>
+              <RefreshCw size={13} aria-hidden="true" />
+              {t("刷新", "Refresh")}
+            </button>
+          </div>
+        </div>
       }
     >
       <div className="mx-auto flex w-full max-w-[1440px] min-w-0 flex-col gap-4">

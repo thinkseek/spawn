@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Bot,
   CheckCircle2,
+  ChevronDown,
   CircleAlert,
   Crown,
   HardDrive,
@@ -392,9 +393,10 @@ export function SystemStatusHero(p: {
       data-testid="ops-handling-toggle"
       aria-expanded={opsOpen}
       onClick={() => setOpsOpen((v) => !v)}
-      className={cx(PILL, TONE_CHIP.info, "cursor-pointer hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2.5", FOCUS_RING)}
+      className={cx(PILL, TONE_CHIP.info, "cursor-pointer gap-1 hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2.5", FOCUS_RING)}
     >
-      {label}
+      <span>{label}</span>
+      <ChevronDown size={12} aria-hidden="true" className={cx("shrink-0 transition-transform", opsOpen && "rotate-180")} />
     </button>
   );
 

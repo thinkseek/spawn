@@ -160,7 +160,14 @@ export function PageHeader(p: {
         )}
       </div>
       {p.leading}
-      <div className={cx("flex min-w-0 items-center gap-2", p.singleRowMobile ? "shrink-0 flex-nowrap md:ml-auto md:flex-wrap" : cx("flex-wrap", p.leading ? "md:ml-auto" : "ml-auto"))}>
+      <div
+        className={cx(
+          "flex min-w-0 items-center gap-2",
+          p.singleRowMobile
+            ? "shrink-0 flex-nowrap md:ml-auto md:flex-wrap"
+            : cx("flex-wrap", p.leading ? "md:ml-auto" : p.repeatsNav ? "flex-1 justify-end md:flex-initial md:ml-auto" : "ml-auto"),
+        )}
+      >
         {p.children}
       </div>
     </header>
