@@ -1243,10 +1243,10 @@ fn assert_ui_eval_vetos_source(root: &Path) {
             r#"const interEls = [...document.querySelectorAll("a, button, input, select, [role=button]")].filter((el) => vis(el) && !el.closest(".sr-only, [aria-hidden='true']")).map((el) => ({ el, r: clippedRect(el) })).filter((x) => x.r && x.r.right - x.r.left > 4 && x.r.bottom - x.r.top > 4).sort((a, b) => a.r.top - b.r.top);"#,
             r"const a = interEls[i], b = interEls[j]; if (b.r.top >= a.r.bottom - 6) break; const ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left), iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);",
             r"if (!a.el.contains(b.el) && !b.el.contains(a.el) && ix > 6 && iy > 6) interOverlap.push(",
-            r#"const touchVeto = [], touchWarn = []; if (isMobile) { for (const el of document.querySelectorAll("button, a, [role=button]")) { if (!vis(el) || el.closest(".sr-only")) continue;"#,
-            r#"const r = el.getBoundingClientRect(), lbl = (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 18); if (r.height <= 0 || !lbl || !el.matches("button, [role=button], nav a, header a, .btn, [class*='btn']")) continue;"#,
-            r#"const inZoomNode = Boolean(el.closest("[data-mindmap-node]")); const warnH = inZoomNode ? el.offsetHeight : r.height; if (r.height < 28 || r.width < 28) touchVeto.push("#,
-            r"else if (warnH < 44) touchWarn.push(",
+            r#"const touchVeto = [], touchWarn = [], bloatedControl = [], rowHeightSkew = [], competingPrimary = [];"#,
+            r#"const { r, hitW, hitH } = effectiveHit(el);"#,
+            r#"if (isMobile && isCtrl) { const inZoomNode = Boolean(el.closest("[data-mindmap-node]")); const checkH = inZoomNode ? Math.max(el.offsetHeight, hitH) : hitH; const checkW = inZoomNode ? Math.max(el.offsetWidth, hitW) : hitW; if (checkH < 28 || checkW < 28 || (!inZoomNode && r.height < 18)) touchVeto.push("#,
+            r"else if (checkH < 44) touchWarn.push(",
             r#"["veto", "interactive_overlap", (d.interOverlap?.length ?? 0) > 0, (d.interOverlap ?? []).join(", ")]"#,
             r#"["veto", "touch_target_below_28", d.touchVeto.length > 0, d.touchVeto.join(", ")]"#,
             r#"["warn", "touch_target_below_44", d.touchWarn.length > 0, d.touchWarn.join(", ")]"#,
@@ -1297,11 +1297,11 @@ fn assert_ui_eval_vetos_behavior(root: &Path) {
     let p_rect = overlap.find("const ix = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left), iy = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);").expect("overlap rect");
     let p_push = overlap.find("if (!a.el.contains(b.el) && !b.el.contains(a.el) && ix > 6 && iy > 6) interOverlap.push(").expect("overlap push");
     assert!(p_break < p_rect && p_rect < p_push, "overlap sweep breaks then computes intersection and pushes");
-    let touch = ui.split("const touchVeto = [], touchWarn = [];").nth(1).expect("touch").split("let cls = Number(window.__uiEvalCls || 0);").next().expect("touch end");
-    let p_mobile = touch.find("if (isMobile) {").expect("mobile only");
-    let p_zoom = touch.find("const inZoomNode = Boolean(el.closest(\"[data-mindmap-node]\")); const warnH = inZoomNode ? el.offsetHeight : r.height;").expect("mindmap zoom precedence");
-    let p_veto = touch.find("if (r.height < 28 || r.width < 28) touchVeto.push(").expect("touch veto 28");
-    let p_warn = touch.find("else if (warnH < 44) touchWarn.push(").expect("touch warn 44");
+    let touch = ui.split("const touchVeto = [], touchWarn = [], bloatedControl = [], rowHeightSkew = [], competingPrimary = [];").nth(1).expect("touch").split("let cls = Number(window.__uiEvalCls || 0);").next().expect("touch end");
+    let p_mobile = touch.find("if (isMobile && isCtrl) {").expect("mobile only");
+    let p_zoom = touch.find("const inZoomNode = Boolean(el.closest(\"[data-mindmap-node]\")); const checkH = inZoomNode ? Math.max(el.offsetHeight, hitH) : hitH;").expect("mindmap zoom precedence");
+    let p_veto = touch.find("if (checkH < 28 || checkW < 28 || (!inZoomNode && r.height < 18)) touchVeto.push(").expect("touch veto 28");
+    let p_warn = touch.find("else if (checkH < 44) touchWarn.push(").expect("touch warn 44");
     assert!(p_mobile < p_zoom && p_zoom < p_veto && p_veto < p_warn, "touch target veto precedence");
     assert!(ui.contains("[\"veto\", \"interactive_overlap\", (d.interOverlap?.length ?? 0) > 0, (d.interOverlap ?? []).join(\", \")]"), "interactive overlap veto rule");
     assert!(ui.contains("[\"veto\", \"touch_target_below_28\", d.touchVeto.length > 0, d.touchVeto.join(\", \")]"), "touch veto rule");
