@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 69] = [
+const BUILT_IN: [(&str, [f64; 4]); 82] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-6", [4.0, 20.0, 5.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
@@ -18,6 +18,7 @@ const BUILT_IN: [(&str, [f64; 4]); 69] = [
     ("claude-opus-4-8", [5.0, 25.0, 6.25, 0.5]),
     ("claude-opus-4-7", [5.0, 25.0, 6.25, 0.5]),
     ("claude-opus-4-6", [5.0, 25.0, 6.25, 0.5]),
+    ("claude-opus-4-6-thinking", [5.0, 25.0, 6.25, 0.5]),
     ("claude-sonnet-4-6", [3.0, 15.0, 3.75, 0.3]),
     ("claude-sonnet-4-5", [3.0, 15.0, 3.75, 0.3]),
     ("claude-haiku-4-5", [1.0, 5.0, 1.25, 0.1]),
@@ -25,7 +26,9 @@ const BUILT_IN: [(&str, [f64; 4]); 69] = [
     // DeepSeek / Fireworks / Volcengine official list prices (models.dev).
     ("deepseek-ai/deepseek-v4.1-flash", [0.15, 0.60, 0.15, 0.003]),
     ("deepseek-v4.1-flash", [0.15, 0.60, 0.15, 0.003]),
+    ("deepseek-v4.1-flash-1214", [0.15, 0.60, 0.15, 0.003]),
     ("deepseek-v4-1-flash", [0.15, 0.60, 0.15, 0.003]),
+    ("opensource/deepseek_v4_1_flash", [0.15, 0.60, 0.15, 0.003]),
     (
         "deepseek-v4-1-flash-economy",
         [0.1194, 0.4775, 0.1194, 0.0024],
@@ -41,6 +44,8 @@ const BUILT_IN: [(&str, [f64; 4]); 69] = [
     ("deepseek-v4-pro-ga", [1.3359, 4.0077, 1.3359, 0.0445]),
     // Google Gemini official API list prices (models.dev).
     ("gemini-4-neon", [3.0, 15.0, 3.0, 0.15]),
+    ("gemini-4-neon-s", [3.0, 15.0, 3.0, 0.15]),
+    ("gemini-neon", [3.0, 15.0, 3.0, 0.15]),
     ("gemini-4-carbon", [4.0, 20.0, 4.0, 0.20]),
     ("gemini-4-argon", [4.0, 20.0, 4.0, 0.20]),
     ("gemini-pro-orchestrator-neon", [3.0, 15.0, 3.0, 0.15]),
@@ -48,11 +53,14 @@ const BUILT_IN: [(&str, [f64; 4]); 69] = [
     ("gemini-pro-orchestrator-argon", [4.0, 20.0, 4.0, 0.20]),
     ("gemini-4-hydrogen", [1.50, 7.50, 1.50, 0.075]),
     ("gemini-4-hydrogen-tiered", [1.50, 7.50, 1.50, 0.075]),
+    ("gemini-4-hydrogen-orchestrator", [1.50, 7.50, 1.50, 0.075]),
     ("gemini-3.8-flash", [1.50, 7.50, 1.50, 0.15]),
     ("gemini-3.7-flash", [1.50, 7.50, 1.50, 0.15]),
     ("gemini-3.6-flash", [1.50, 7.50, 1.50, 0.15]),
     ("gemini-3.1-pro", [2.0, 12.0, 2.0, 0.20]),
     ("gemini-helium", [1.50, 7.50, 1.50, 0.075]),
+    ("gemini-4-helium", [1.50, 7.50, 1.50, 0.075]),
+    ("gemini-helium-orchestrator", [1.50, 7.50, 1.50, 0.075]),
     ("gemini-flash-worker-agy", [1.50, 7.50, 1.50, 0.075]),
     // xAI official API list prices (models.dev).
     ("grok-4.7-build", [2.0, 6.0, 2.0, 0.50]),
@@ -80,6 +88,12 @@ const BUILT_IN: [(&str, [f64; 4]); 69] = [
     ("coze-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
     ("coze-2.2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
     ("doubao-seed-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
+    ("doubao-seed-evolving", [0.4469, 2.2345, 0.4469, 0.0223]),
+    ("ark/seed-evolving", [0.4469, 2.2345, 0.4469, 0.0223]),
+    // Moonshot / Volcengine Ark Kimi K3.2 Flash (CNY 2.00 in / 8.00 out / 0.04 cache read per 1M).
+    ("kimi-k3-2-flash", [0.30, 1.20, 0.30, 0.006]),
+    ("kimi-k3.2-flash", [0.30, 1.20, 0.30, 0.006]),
+    ("ark/kimi-k3.2-flash", [0.30, 1.20, 0.30, 0.006]),
     ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.20]),
     ("ark/kimi-k3.1-pro", [1.95, 10.18, 1.95, 0.195]),
     ("kimi-k3", [3.0, 15.0, 3.0, 0.30]),

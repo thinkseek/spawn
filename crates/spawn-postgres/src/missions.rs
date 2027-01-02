@@ -537,9 +537,16 @@ macro_rules! active_holds {
 
 macro_rules! mission_tasks_ctes {
     ($missions_cte:expr) => {
-        mission_tasks_ctes!($missions_cte, "'review_note', k.review_note, 'report', k.report,")
+        mission_tasks_ctes!(
+            $missions_cte,
+            "'review_note', k.review_note, 'report', k.report,",
+            " || s.binding"
+        )
     };
     ($missions_cte:expr, $texts:literal) => {
+        mission_tasks_ctes!($missions_cte, $texts, "")
+    };
+    ($missions_cte:expr, $texts:literal, $stage_binding:literal) => {
         concat!(
             "with board_missions as materialized (",
             $missions_cte,
@@ -550,8 +557,9 @@ macro_rules! mission_tasks_ctes {
   select s.task_id,
          coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
            'stage', substr(s.event_type, 6), 'verdict', s.verdict, 'at_ms', s.recorded_at_ms,
-           'took_ms', s.recorded_at_ms - s.previous_ms))
-           || s.binding order by s.session_seq), '[]'::jsonb) as stages
+           'took_ms', s.recorded_at_ms - s.previous_ms))"#,
+            $stage_binding,
+            r#" order by s.session_seq), '[]'::jsonb) as stages
     from (select task_id, event_type, verdict, binding, recorded_at_ms, session_seq,
                  lag(recorded_at_ms) over (partition by task_id order by session_seq) as previous_ms
             from mission_task_stage_facts

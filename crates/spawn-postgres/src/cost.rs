@@ -59,6 +59,7 @@ macro_rules! effective_node_usage_cte {
                    select bucket_ms, model, total as tok \
                      from raw_buckets \
                     where source in ('claude', 'codex', 'agy', 't3') \
+                      and exists (select 1 from raw_buckets where source = 'astergate') \
                    union all \
                    select (c.at_ms - (c.at_ms % 3600000)) as bucket_ms, ",
             canonical_model_sql!("c.model"),
@@ -68,7 +69,8 @@ macro_rules! effective_node_usage_cte {
                      from spawn_cost_messages c \
                     where ",
             $gate,
-            " and c.at_ms >= ($1::bigint - ($1::bigint % 3600000)) \
+            " and exists (select 1 from raw_buckets where source = 'astergate') \
+                      and c.at_ms >= ($1::bigint - ($1::bigint % 3600000)) \
                       and c.at_ms < $2::bigint \
                  ) fc \
                 group by bucket_ms, model \
@@ -277,6 +279,67 @@ const SUMMARY: &str = concat!(
     ", ",
     landed_fields_sql!(),
     ")"
+);
+
+const SCORECARD_BATCH: &str = concat!(
+    "with m as materialized ( \
+       select c.mission_id, (c.at_ms >= $2) as is_cur, \
+              coalesce(sum(c.usd), 0) as usd, \
+              coalesce(sum(c.input_tokens + c.output_tokens + c.cache_write_tokens + c.cache_read_tokens), 0)::bigint as pg_tokens, \
+              coalesce(sum(",
+    total_tokens_sql!(),
+    ") filter (where c.usd is null), 0) as unpriced_tokens \
+         from spawn_cost_messages c \
+        where c.at_ms >= $1 and c.at_ms < $3 \
+          and ($4::bigint is null or c.mission_id = $4::bigint) \
+        group by c.mission_id, (c.at_ms >= $2) \
+     ), l as materialized ( \
+       select s.mission_id, (s.closed_at_ms >= $2) as is_cur, \
+              count(distinct s.task_id) as landed \
+         from spawn_task_spans s \
+        where s.outcome in ('landed', 'accepted') \
+          and s.closed_at_ms >= $1 and s.closed_at_ms < $3 \
+          and ($4::bigint is null or s.mission_id = $4::bigint) \
+        group by s.mission_id, (s.closed_at_ms >= $2) \
+     ), fleet_m as ( \
+       select coalesce(sum(usd) filter (where is_cur), 0) as cur_usd, \
+              coalesce(sum(usd) filter (where not is_cur), 0) as prev_usd, \
+              coalesce(sum(pg_tokens) filter (where is_cur), 0)::bigint as pg_tokens, \
+              coalesce(sum(unpriced_tokens) filter (where is_cur), 0) as unpriced_tokens \
+         from m \
+     ), fleet_l as ( \
+       select sum(landed) filter (where is_cur) as cur_landed, \
+              sum(landed) filter (where not is_cur) as prev_landed \
+         from l \
+     ), mids as ( \
+       select mission_id from m where mission_id is not null \
+       union \
+       select mission_id from l where mission_id is not null \
+     ), per_m as ( \
+       select id.mission_id, \
+              coalesce(cm.usd, 0) as cur_usd, \
+              coalesce(cm.pg_tokens, 0)::bigint as pg_tokens, \
+              coalesce(cm.unpriced_tokens, 0) as unpriced_tokens, \
+              coalesce(cm.usd, 0) / nullif(cl.landed, 0) as usd_per_landing, \
+              coalesce(pm.usd, 0) / nullif(pl.landed, 0) as prev_usd_per_landing \
+         from mids id \
+         left join m cm on cm.mission_id = id.mission_id and cm.is_cur \
+         left join m pm on pm.mission_id = id.mission_id and not pm.is_cur \
+         left join l cl on cl.mission_id = id.mission_id and cl.is_cur \
+         left join l pl on pl.mission_id = id.mission_id and not pl.is_cur \
+     ) \
+     select jsonb_build_object( \
+       'fleet', (select jsonb_build_object( \
+                   'usd_total', fm.cur_usd, 'pg_tokens', fm.pg_tokens, \
+                   'unpriced_tokens', fm.unpriced_tokens, \
+                   'usd_per_landing', fm.cur_usd / nullif(fl.cur_landed, 0), \
+                   'prev_usd_per_landing', fm.prev_usd / nullif(fl.prev_landed, 0)) \
+                 from fleet_m fm, fleet_l fl), \
+       'missions', coalesce((select jsonb_object_agg(mission_id::text, jsonb_build_object( \
+                     'usd_total', cur_usd, 'pg_tokens', pg_tokens, \
+                     'unpriced_tokens', unpriced_tokens, \
+                     'usd_per_landing', usd_per_landing, \
+                     'prev_usd_per_landing', prev_usd_per_landing)) from per_m), '{}'::jsonb))"
 );
 
 const COVERAGE: &str = concat!(
@@ -816,6 +879,10 @@ impl PostgresStore {
         /// Cost summary for `[since_ms, until_ms)` optionally filtered to `mission_id`.
         pub fn cost_summary_for_mission(&self, since_ms: i64, until_ms: i64, mission_id: Option<i64>) -> Result<Value, StoreError> {
             query_json(SUMMARY, &since_ms, &until_ms, &mission_id)
+        }
+        /// Batched current+previous scorecard cost summaries across fleet and all missions.
+        pub fn cost_scorecard_batch(&self, prev_since_ms: i64, since_ms: i64, until_ms: i64, mission_id: Option<i64>) -> Result<Value, StoreError> {
+            query_json(SCORECARD_BATCH, &prev_since_ms, &since_ms, &until_ms, &mission_id)
         }
         /// Per-execution usage coverage for `[since_ms, until_ms)` optionally filtered to `mission_id`.
         pub fn cost_coverage_for_mission(&self, since_ms: i64, until_ms: i64, mission_id: Option<i64>) -> Result<Value, StoreError> {
