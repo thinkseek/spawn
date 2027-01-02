@@ -34,9 +34,9 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const i18n = await import("../src/i18n.ts");
 const { groupOpsAlerts, normalizeHome } = await import("../src/homeModel.ts");
 const { normalizeStorage, normalizeBackups } = await import("../src/resources.ts");
-const { SystemStatusHero, StoragePulseStrip, ClusterNodesStrip, AgentsNowCard, taskCellTone } = await import("../src/components/home/Home.tsx");
+const { SystemStatusHero, StoragePulseStrip, ClusterNodesStrip, AgentsNowCard, MissionCompletionCard, taskCellTone } = await import("../src/components/home/Home.tsx");
 const { FleetView } = await import("../src/components/fleet/FleetView.tsx");
-const { InboxView } = await import("../src/components/inbox/InboxView.tsx");
+const { InboxView, collapseRecentToolRows } = await import("../src/components/inbox/InboxView.tsx");
 const { Sidebar } = await import("../src/components/Sidebar.tsx");
 
 const GiB = 1024 ** 3;
@@ -193,5 +193,38 @@ test("taskCellTone prioritizes conflicts/handlers/errors, ClusterNodesStrip bala
     onOpenAgent: noop,
   });
   assert.ok(matrixHtml.includes("运行") && !matrixHtml.includes(">排队<") && !matrixHtml.includes(">异常<") && !matrixHtml.includes(">空闲<"));
+
+  const untitledHtml = renderAt("zh", MissionCompletionCard, {
+    model: {
+      ...home.missions,
+      items: [{
+        id: 4, name: "Spawn self-iteration", status: { kind: "active" as const },
+        total_tasks: 1, completed_tasks: 0, in_flight_tasks: 1, completion_pct: 0, landed_today: 0,
+        in_flight: [{ task_id: 812, title: null, state_label: "in_progress", since_ms: Date.now() - 60_000, conflicts: 0, earlier_conflicts: 0, handler: null }],
+      }],
+    },
+    agents: {
+      running: 1, queued: 0, waiting_human: 0, unreachable: 0, idle: 0, total: 1,
+      items: [{
+        session_id: "s812", agent_id: "a812", role: { kind: "worker" as const }, bucket: "running" as const,
+        since_ms: Date.now() - 60_000, doing: { kind: "status" as const },
+        label: "Worker on n252 · task #812 · Hardware sampler keeps memory exact",
+        task: { mission_id: 4, mission_name: "Spawn self-iteration", task_id: 812, title: null, state_label: "in_progress" },
+      }],
+    },
+    onShowMissions: noop,
+  });
+  assert.ok(untitledHtml.includes("Hardware sampler keeps memory exact"));
+  assert.ok(!untitledHtml.includes("未命名任务"));
+
+  const collapsed = collapseRecentToolRows([
+    { span: { id: "1", kind: "tool", label: "Bash", summary: "Bash", failed: false, state: "open", start: 3000 } },
+    { span: { id: "2", kind: "tool", label: "Bash", summary: null, failed: false, state: "open", start: 2000 } },
+    { span: { id: "3", kind: "tool", label: "Bash", summary: "cargo test", failed: false, state: "done", start: 1000 } },
+  ]);
+  assert.equal(collapsed.length, 2);
+  assert.equal(collapsed[0]?.count, 2);
+  assert.equal(collapsed[0]?.detail, null);
+  assert.equal(collapsed[1]?.detail, "cargo test");
   i18n.setLocale("en");
 });

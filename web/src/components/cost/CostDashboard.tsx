@@ -33,11 +33,22 @@ function Tiles({ view }: { view: Dashboard }) {
   );
 }
 
+function halfUsdLabel(peakLabel: string | null): string | null {
+  if (!peakLabel) return null;
+  const m = /^\$([0-9]+(?:\.[0-9]+)?)$/.exec(peakLabel.trim());
+  if (!m) return null;
+  const half = Number(m[1]) / 2;
+  if (!Number.isFinite(half) || half <= 0) return null;
+  const decimals = m[1].includes(".") ? m[1].split(".")[1]!.length : 0;
+  return `$${half.toFixed(decimals)}`;
+}
+
 function Trend(p: { bars: TrendBar[]; peakLabel: string | null; note: string; unpriced: number }) {
   const { bars, peakLabel, note, unpriced } = p;
   const { t } = useLocale();
   const allZero = bars.every((bar) => bar.height === 0);
   const activeBuckets = bars.filter((bar) => bar.height > 0).length;
+  const midLabel = halfUsdLabel(peakLabel);
   return (
     <Card as="section" className="h-full min-w-0">
       <CardHeader titleAs="h2" title={t("支出趋势", "Spend over the window")} description={note} />
@@ -74,6 +85,7 @@ function Trend(p: { bars: TrendBar[]; peakLabel: string | null; note: string; un
                   className="tnum flex shrink-0 flex-col justify-between text-right text-micro leading-none text-faint-foreground"
                 >
                   <span>{peakLabel}</span>
+                  {midLabel && <span>{midLabel}</span>}
                   <span>$0</span>
                 </div>
               )}

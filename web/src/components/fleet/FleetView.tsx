@@ -250,6 +250,7 @@ export function FleetView(p: FleetViewProps) {
                 <div className={`flex min-w-0 flex-col [&>*]:flex-1 ${hasActiveAgentsCard ? "lg:col-span-5" : "lg:col-span-8"}`}>
                   <MissionCompletionCard
                     model={data.missions}
+                    agents={unifiedAgents ?? data.agents}
                     onShowMissions={onShowMissions}
                     onOpenMission={onOpenMission}
                     onOpenTask={onOpenTask}
