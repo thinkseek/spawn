@@ -8,16 +8,134 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use spawn_core::grading::TaskDualLedger;
 
 use super::history::{Command, Facts, History, Record, stall_of};
 use super::measure::{
-    Better, Counts, MIN_N, Number, Scope, Window, counts, dimensions, nearest_rank, ratio_milli,
-    system_friction, trend, union_ms,
+    Better, Counts, MIN_N, Number, Scope, Window, dimensions, nearest_rank, ratio_milli,
+    system_friction, tally_verifications, trend, union_ms,
 };
 use super::time::{DAY_MS, HOUR_MS, day_of, days, format_rfc3339, parse_rfc3339, parse_span};
 use super::transcripts::{Message, Parsed, Reach, read_archive, read_archive_parsed};
 use super::{Failure, When, card, reach_tokens, text, window};
 use crate::deliver::delivery_of;
+
+fn scope_holds(scope: Scope, mission: Option<i64>) -> bool {
+    match scope {
+        Scope::Fleet => true,
+        Scope::Mission(id) => mission == Some(id),
+    }
+}
+
+fn scope_holds_any(scope: Scope, missions: &[i64]) -> bool {
+    match scope {
+        Scope::Fleet => true,
+        Scope::Mission(id) => missions.contains(&id),
+    }
+}
+
+fn scope_mission(scope: Scope) -> Option<i64> {
+    match scope {
+        Scope::Fleet => None,
+        Scope::Mission(id) => Some(id),
+    }
+}
+
+fn dual_ledger(history: &History, scope: Scope, window: Window) -> Vec<TaskDualLedger> {
+    let mut ledger: Vec<TaskDualLedger> = history
+        .tasks
+        .values()
+        .filter(|t| {
+            scope_holds(scope, Some(t.mission)) && t.closed_at.is_some_and(|c| window.holds(c))
+        })
+        .map(|t| {
+            TaskDualLedger::classify(
+                t.id,
+                t.quality_rejections,
+                t.frictions.clone(),
+                t.landed || t.quality_rejections > 0,
+            )
+        })
+        .collect();
+    ledger.sort_unstable_by_key(|l| l.task_id);
+    ledger
+}
+
+fn counts(history: &History, scope: Scope, window: Window) -> Counts {
+    let mut c = Counts {
+        open_ms: union_ms(&history.open_intervals(scope_mission(scope)), window),
+        live_measured_from: history.live_from.map(|f| f.max(window.since)),
+        live_covered: history.live_from.is_some_and(|f| f <= window.since),
+        queue: history.queue,
+        ledger: dual_ledger(history, scope, window),
+        ..Counts::default()
+    };
+    let seen = |at: i64| history.live_from.is_some_and(|f| f <= at);
+    for l in &history.landings {
+        if scope_holds(scope, Some(l.mission)) && window.holds(l.at) {
+            c.landed += 1;
+            c.lead_ms.push(l.lead_ms);
+            c.first_pass += usize::from(l.quality.is_first_pass());
+            c.clean_first_pass += usize::from(l.quality.is_clean_first_pass());
+            match (l.report_to_live_ms, l.reported_at) {
+                _ if !seen(l.at) => {}
+                (Some(ms), _) => {
+                    c.report_to_live_ms.push(ms);
+                    c.live_at_landing += usize::from(l.live_when_landed);
+                }
+                (None, Some(_)) => c.not_live += 1,
+                (None, None) => {}
+            }
+        }
+    }
+    for t in history.tasks.values() {
+        if !t.landed
+            && scope_holds(scope, Some(t.mission))
+            && t.cancelled_at.is_some_and(|at| window.holds(at))
+        {
+            c.unlanded_closed += 1;
+        }
+    }
+    if matches!(scope, Scope::Fleet) {
+        c.verifications = tally_verifications(history, window);
+    }
+    c.lead_ms.sort_unstable();
+    c.report_to_live_ms.sort_unstable();
+    for m in &history.marks {
+        if scope_holds(scope, m.mission) && window.holds(m.at) {
+            *c.marks.entry(m.kind).or_insert(0) += 1;
+        }
+    }
+    for t in &history.tokens {
+        if scope_holds_any(scope, &t.missions) && window.holds(t.at) {
+            c.tokens = c.tokens.saturating_add(t.count);
+            let e = c.by_model.entry(t.model.clone()).or_insert(0);
+            *e = e.saturating_add(t.count);
+        }
+    }
+    for r in &history.gate_runs {
+        if scope_holds(scope, r.mission) && window.holds(r.at) {
+            c.gate_runs.push(r.ms);
+            c.owner_gate_runs += usize::from(r.owner);
+            if r.undecided {
+                c.undecided_gate_runs += 1;
+                c.undecided_gate_ms = c.undecided_gate_ms.saturating_add(r.ms);
+            }
+        }
+    }
+    for (at, mission, gain) in &history.ab_gains {
+        if scope_holds(scope, *mission) && window.holds(*at) {
+            c.ab_gains.push(gain.clone());
+        }
+    }
+    for exp in &history.ab_experiments {
+        if scope_holds(scope, exp.mission_id) && window.holds(exp.at_ms) {
+            c.ab_experiments.push(exp.clone());
+        }
+    }
+    c.gate_runs.sort_unstable();
+    c
+}
 
 fn t0() -> i64 {
     parse_rfc3339("2026-10-02T00:00:00Z").expect("time")
@@ -1490,4 +1608,56 @@ fn scorecard_clamps_negative_durations_and_saturates_arithmetic() {
             .iter()
             .all(|item| item.amdahl_e2e_speedup.is_some_and(f64::is_finite))
     );
+}
+
+#[test]
+fn collect_scope_buckets_matches_counts_across_scopes_prev_and_days() {
+    let mut s = Story::default();
+    s.mission(1, true);
+    s.mission(2, false);
+    // Previous window (hours -48..0) and current 2-day window (hours 0..48)
+    s.assign(at(-20), 1, 1, None, "spawn_supervisor");
+    s.task(1, "task.landed", at(-10));
+    s.assign(at(2), 2, 1, None, "spawn_supervisor");
+    s.gated(at(4), 2, "rejected", Some(12_000));
+    s.task(2, "task.landed", at(6));
+    s.assign(at(26), 3, 2, None, "spawn_supervisor");
+    s.rec(at(28), json!({"type": "task.reported", "id": 3}));
+    s.task(3, "task.landed", at(30));
+    s.assign(at(32), 4, 2, None, "spawn_supervisor");
+    s.task(4, "task.cancelled", at(36));
+
+    let history = s.history_with(Some(at(0)), Some(&[2, 3]));
+    let current = win(0, 48);
+    let prev = Window {
+        since: current.since - (current.until - current.since),
+        until: current.since,
+    };
+    let day_windows = vec![("d0".into(), at(0), at(24)), ("d1".into(), at(24), at(48))];
+    let scopes = vec![Scope::Fleet, Scope::Mission(1), Scope::Mission(2)];
+    let buckets =
+        super::measure::collect_scope_buckets(&history, &scopes, current, prev, &day_windows);
+    assert_eq!(buckets.len(), scopes.len());
+
+    for (b, &scope) in buckets.iter().zip(&scopes) {
+        assert_eq!(b.scope, scope);
+        let ref_now = counts(&history, scope, current);
+        let ref_prev = counts(&history, scope, prev);
+        assert_eq!(
+            dimensions(&b.now, Some(&b.before)),
+            dimensions(&ref_now, Some(&ref_prev))
+        );
+        assert_eq!(b.now.ledger, ref_now.ledger);
+        for (dc, &(_, ds, du)) in b.days.iter().zip(&day_windows) {
+            let ref_day = counts(
+                &history,
+                scope,
+                Window {
+                    since: ds,
+                    until: du,
+                },
+            );
+            assert_eq!(dimensions(dc, None), dimensions(&ref_day, None));
+        }
+    }
 }

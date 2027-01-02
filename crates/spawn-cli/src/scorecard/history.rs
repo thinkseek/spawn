@@ -830,6 +830,7 @@ impl History {
             .retain(|_, t| t.assigned_at < until && t.closed_at.is_none_or(|c| c > since));
     }
 
+    #[cfg(test)]
     pub(crate) fn open_intervals(&self, mission: Option<i64>) -> Vec<(i64, Option<i64>)> {
         self.tasks
             .values()
