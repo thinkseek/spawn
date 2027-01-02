@@ -178,7 +178,7 @@ test("taskCellTone prioritizes conflicts/handlers/errors, ClusterNodesStrip bala
   const stripHtml = renderAt("zh", ClusterNodesStrip, {
     cluster: { ...home.cluster, nodes: threeNodes }, onShowHardware: noop,
   });
-  assert.ok(stripHtml.includes("sm:grid-cols-3") && !stripHtml.includes("lg:grid-cols-4"));
+  assert.ok(stripHtml.includes("lg:grid-cols-3") && !stripHtml.includes("lg:grid-cols-4"));
 
   const tenRunning = Array.from({ length: 10 }, (_, i) => ({
     session_id: `s${i}`, agent_id: `a${i}`, role: { kind: "worker" as const }, bucket: "running" as const,

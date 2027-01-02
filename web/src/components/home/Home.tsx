@@ -1047,7 +1047,7 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
       : sortedNodes.length === 2
         ? "grid-cols-1 sm:grid-cols-2"
         : sortedNodes.length === 3
-          ? "grid-cols-1 sm:grid-cols-3"
+          ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3"
           : sortedNodes.length <= 8
             ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4"
             : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6";
@@ -1087,7 +1087,7 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
                   {node.state === "live" && <span className="absolute inline-flex size-full animate-spawn-pulse rounded-full bg-ok-mark/50" />}
                   <span className={cx("relative inline-flex size-2 rounded-full", tone.dot)} />
                 </span>
-                <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground">{node.name}</span>
+                <span className="min-w-0 flex-1 truncate font-mono text-label font-semibold text-foreground" title={node.name}>{node.name}</span>
                 <span className="tnum shrink-0 text-micro text-faint-foreground"><HeartbeatAge ms={node.last_seen_ms} locale={locale} /></span>
               </div>
               {node.slots && slotLine && (
