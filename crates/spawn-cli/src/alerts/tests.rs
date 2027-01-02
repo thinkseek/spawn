@@ -1760,3 +1760,71 @@ fn monitor_sweep_notices_prunes_old_notices_and_keeps_open_and_known_consistent(
         assert_eq!(keys, vec!["memory_low:1"]);
     });
 }
+
+#[test]
+fn external_alert_cleared_and_p0001_sync_known_state_contract() {
+    let mut m = monitor();
+    m.known.insert(
+        "mission_idle:1:294778".to_string(),
+        super::state::Row {
+            kind: "mission_idle".to_string(),
+            subject: "mission #1".to_string(),
+            state: "open".to_string(),
+            evidence: json!({"mission": 1, "event_id": 294_778}),
+            fired_event_id: 294_779,
+            fired_at_ms: 1_000,
+        },
+    );
+    let mut out = Vec::new();
+    m.feed(
+        375_904,
+        2_000,
+        &json!({
+            "type": "alert.cleared",
+            "key": "mission_idle:1:294778",
+            "kind": "mission_idle",
+            "subject": "mission #1",
+            "evidence": {"source": "alert_resolve"},
+        }),
+        &mut out,
+    );
+    assert!(out.is_empty());
+    assert!(!m.is_open("mission_idle:1:294778"));
+    assert!(m.open_keys("mission_idle", "mission #1").is_empty());
+
+    // Defense in depth: if a concurrent external clear races with flush and
+    // Postgres returns P0001 as StoreError::Backend, mark known cleared so
+    // the monitor stops retrying on subsequent ticks.
+    m.known.insert(
+        "backup_budget:500".to_string(),
+        super::state::Row {
+            kind: "backup_budget".to_string(),
+            subject: "r2".to_string(),
+            state: "open".to_string(),
+            evidence: json!({"event_id": 500}),
+            fired_event_id: 501,
+            fired_at_ms: 1_000,
+        },
+    );
+    let mut lines = Vec::new();
+    let clear_ev = vec![Event::clear(
+        "backup_budget:500".to_string(),
+        json!({"event_id": 502}),
+    )];
+    let mut writes = 0usize;
+    m.flush_with(3_000, &clear_ev, &mut lines, |_| {
+        writes += 1;
+        Err(spawn_core::port::StoreError::Backend(
+            "alert backup_budget:500 is not open: nothing to clear (P0001)".to_string(),
+        ))
+    });
+    assert_eq!(writes, 1);
+    assert!(!m.is_open("backup_budget:500"));
+
+    // Second flush with the same clear event must now be a no-op (zero writes).
+    m.flush_with(4_000, &clear_ev, &mut lines, |_| {
+        writes += 1;
+        Ok(999)
+    });
+    assert_eq!(writes, 1);
+}

@@ -298,3 +298,148 @@ fn log_quota_and_rate_limit_detection_and_untruncated_revise_brief() {
     assert!(inline_prompt.contains(".spawn/context/brief.md"));
     assert!(ext.contains(&long_note));
 }
+
+fn test_preset(id: &str, engine: &str, model: &str) -> GradedPreset {
+    GradedPreset {
+        preset_id: id.into(),
+        engine_label: engine.into(),
+        model_label: model.into(),
+        model_profile: ModelProfile::Default,
+        execution_profile: None,
+        cost_rank: 1,
+        state: PresetState::Active,
+        onboarded_grade: None,
+        calibrated_grade: None,
+        locked_grade: None,
+        window_start_ms: 0,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        last_event: 0,
+        cooling_until_ms: None,
+        async_only: false,
+    }
+}
+
+fn test_active_node(quotas: Vec<spawn_postgres::NodeLocalQuota>) -> spawn_postgres::NodeV1 {
+    spawn_postgres::NodeV1 {
+        name: "n252".into(),
+        node_id: Some("id1".into()),
+        cell_id: "default".into(),
+        status: spawn_postgres::NodeStatus::Active,
+        drained: false,
+        degraded: false,
+        outage: spawn_postgres::NodeOutage::Clear,
+        host_fault_strikes: 0,
+        boot_id: None,
+        beat_seq: 1,
+        last_beat_ms: Some(1_000),
+        spec_sha256: None,
+        spec: None,
+        warm_bases: Vec::new(),
+        power: None,
+        build_sha: None,
+        node_version: None,
+        load1_milli: None,
+        cpu_pct_tenths: None,
+        mem_available_mb: None,
+        mem_total_bytes: None,
+        mem_avail_bytes: None,
+        tmpfs_free_mb: None,
+        tmpfs_total_mb: None,
+        capacities: None,
+        beat_check: spawn_postgres::NodeBeatCheck::default(),
+        beat_state: None,
+        unready_reasons: Vec::new(),
+        scratch_free_mb: None,
+        scratch_total_mb: None,
+        ephemeral_ram_budget_bytes: None,
+        disks: Vec::new(),
+        upgrade: None,
+        guardian: None,
+        gate_toolchain: None,
+        local_quotas: quotas,
+    }
+}
+
+#[test]
+fn multi_account_local_quota_peer_and_family_cool_scope_contract() {
+    use spawn_postgres::NodeLocalQuota;
+
+    let agy_opus = test_preset("agy-claude-opus-5-5", "agy", "claude-opus-5-5");
+    let agy_sonnet = test_preset("agy-claude-sonnet-5-5", "agy", "claude-sonnet-5-5");
+    let agy_neon = test_preset("agy-neon-high", "agy", "gemini-4-neon-high");
+    let ark_ds = test_preset("volc-ds-1214", "claude", "deepseek-v4.1-flash-1214");
+
+    assert!(recovery::preset_matches_cool_scope(
+        Some(&agy_opus),
+        &agy_sonnet,
+        "pool:agy:default",
+        "pool:agy:default"
+    ));
+    assert!(!recovery::preset_matches_cool_scope(
+        Some(&agy_opus),
+        &agy_neon,
+        "pool:agy:default",
+        "pool:agy:default"
+    ));
+    assert!(!recovery::preset_matches_cool_scope(
+        Some(&agy_opus),
+        &agy_sonnet,
+        "pool:agy:default",
+        "pool:agy:neon-top"
+    ));
+
+    let mk_quota = |profile: &str, family: &str, rem: Option<u8>, disabled: bool| NodeLocalQuota {
+        engine: "agy".into(),
+        profile: profile.into(),
+        family: family.into(),
+        remaining_pct: rem,
+        five_hour_pct: rem,
+        weekly_pct: rem,
+        disabled,
+        reset_at_ms: None,
+        five_hour_reset_at_ms: None,
+        weekly_reset_at_ms: None,
+        probed_at_ms: 1_000,
+        account_fp: None,
+        account_label: None,
+    };
+
+    let multi = vec![test_active_node(vec![
+        mk_quota("default", "claude_gpt", Some(0), true),
+        mk_quota("t3-an", "claude_gpt", Some(55), false),
+        mk_quota("t3-q1", "claude_gpt", Some(93), false),
+    ])];
+    assert!(recovery::has_healthy_local_quota_peer(
+        &multi, &agy_opus, None
+    ));
+    assert!(recovery::has_healthy_local_quota_peer(
+        &multi,
+        &agy_opus,
+        Some("default")
+    ));
+    assert!(!recovery::has_healthy_local_quota_peer(
+        &multi, &ark_ds, None
+    ));
+
+    let single_stale = vec![test_active_node(vec![mk_quota(
+        "default",
+        "claude_gpt",
+        Some(5),
+        false,
+    )])];
+    assert!(!recovery::has_healthy_local_quota_peer(
+        &single_stale,
+        &agy_opus,
+        None
+    ));
+
+    let all_zero = vec![test_active_node(vec![
+        mk_quota("default", "claude_gpt", Some(0), true),
+        mk_quota("t3-an", "claude_gpt", Some(0), true),
+        mk_quota("t3-q1", "claude_gpt", Some(0), false),
+    ])];
+    assert!(!recovery::has_healthy_local_quota_peer(
+        &all_zero, &agy_opus, None
+    ));
+}

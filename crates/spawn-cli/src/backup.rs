@@ -1242,7 +1242,7 @@ fn dump(flags: &Flags) -> Result<i32, String> {
         &sha256,
         "the encrypted copy does not decrypt to the dump",
     )?;
-    let held = list_bucket(&settings)?.0;
+    let held = held_backup_bytes(&settings)?;
     let upload_started = Instant::now();
     let dropped = suspect(events, bytes, newest_good);
     let accepted = dropped.is_some() && env_or("SPAWN_BACKUP_ACCEPT_DROP", "0") == "1";
@@ -1706,15 +1706,24 @@ fn list_objects(
     Err("ListObjectsV2 did not end".to_string())
 }
 
-fn list_bucket(settings: &Settings) -> Result<(u64, Vec<(String, u64)>), String> {
-    let entries = list_objects(settings, None, 10_000)?;
-    let total = entries
+const BACKUP_BUDGET_SUBPREFIXES: [&str; 2] = ["postgres/", "bundles/"];
+
+fn backup_budget_prefixes(settings: &Settings) -> Vec<String> {
+    BACKUP_BUDGET_SUBPREFIXES
         .iter()
-        .fold(0u64, |acc, l| acc.saturating_add(l.size));
-    Ok((
-        total,
-        entries.into_iter().map(|l| (l.key, l.size)).collect(),
-    ))
+        .map(|sub| settings.stored(sub))
+        .collect()
+}
+
+fn held_backup_bytes(settings: &Settings) -> Result<u64, String> {
+    let mut total = 0u64;
+    for prefix in backup_budget_prefixes(settings) {
+        let entries = list_objects(settings, Some(&prefix), 10_000)?;
+        for entry in entries {
+            total = total.saturating_add(entry.size);
+        }
+    }
+    Ok(total)
 }
 
 fn list_prefix(settings: &Settings, prefix: &str) -> Result<Vec<store::Listed>, String> {
@@ -2307,7 +2316,7 @@ fn upload_bundle(
     now_ms: i64,
     (encrypted, extension, sha256, stored_bytes): (&Path, &str, &str, u64),
 ) -> Result<(u64, Vec<String>, Vec<Value>, u64), String> {
-    let held = list_bucket(settings)?.0;
+    let held = held_backup_bytes(settings)?;
     let key = settings.stored(&bundle_name(tier, now_ms, extension, &random_hex(4)?));
     let (mut keys, mut skipped, mut written) = (Vec::new(), Vec::new(), 0u64);
     if within_limit(held, written, stored_bytes, settings.limit_bytes) {
@@ -3644,7 +3653,7 @@ mod tests {
             .collect()
     }
 
-    fn made_up_r2_settings(seal: Option<&str>) -> Settings {
+    pub(super) fn made_up_r2_settings(seal: Option<&str>) -> Settings {
         Settings {
             root: "/made-up".into(),
             key_file: "/made-up/backup.key.k1".into(),

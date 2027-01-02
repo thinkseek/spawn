@@ -26,7 +26,7 @@ pub(super) fn after(row: &Row, evidence: &Value, now: i64) -> bool {
     read >= fired
 }
 
-fn row_from_fired(record: &Value, fired_event_id: i64, fired_at_ms: i64) -> Row {
+pub(super) fn row_from_fired(record: &Value, fired_event_id: i64, fired_at_ms: i64) -> Row {
     Row {
         kind: record["kind"].as_str().unwrap_or_default().to_string(),
         subject: record["subject"].as_str().unwrap_or_default().to_string(),
@@ -140,7 +140,13 @@ impl Monitor {
                                 .entry(key.clone())
                                 .or_insert_with(|| row_from_fired(&record, 0, 0));
                         }
-                        "alert.updated" => {}
+                        "alert.updated" => {
+                            if why.contains("is not open")
+                                && let Some(row) = self.known.get_mut(&key)
+                            {
+                                row.state = "cleared".to_string();
+                            }
+                        }
                         _ => {
                             if let Some(row) = self.known.get_mut(&key) {
                                 row.state = "cleared".to_string();
@@ -150,6 +156,12 @@ impl Monitor {
                     lines.push(format!("alerts: {key}: {why}"));
                 }
                 Err(error) => {
+                    if matches!(kind, "alert.cleared" | "alert.updated")
+                        && error.to_string().contains("is not open")
+                        && let Some(row) = self.known.get_mut(&key)
+                    {
+                        row.state = "cleared".to_string();
+                    }
                     if kind == "alert.cleared" && key.starts_with("message_not_taken:") {
                         self.messages_since = self.messages_previous_since;
                         self.messages_due = Some(now);

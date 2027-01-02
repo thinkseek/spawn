@@ -189,7 +189,38 @@ impl Monitor {
             }
             "source.push_requested" => self.owner_request(event_id, at_ms, record),
             "source.push_refused" => self.owner_request_ended(event_id, record, out),
+            "alert.fired" | "alert.cleared" | "alert.updated" => {
+                self.sync_external_alert(kind, event_id, at_ms, record);
+            }
             "alert.judged" => self.judged_record(record),
+            _ => {}
+        }
+    }
+
+    fn sync_external_alert(&mut self, kind: &str, event_id: i64, at_ms: i64, record: &Value) {
+        let Some(key) = record["key"].as_str().filter(|k| !k.is_empty()) else {
+            return;
+        };
+        match kind {
+            "alert.fired" => {
+                self.known
+                    .entry(key.to_string())
+                    .or_insert_with(|| super::record::row_from_fired(record, event_id, at_ms));
+            }
+            "alert.cleared" => {
+                let row = self
+                    .known
+                    .entry(key.to_string())
+                    .or_insert_with(|| super::record::row_from_fired(record, event_id, at_ms));
+                row.state = "cleared".to_string();
+            }
+            "alert.updated" => {
+                if let Some(row) = self.known.get_mut(key)
+                    && row.open()
+                {
+                    row.evidence = record["evidence"].clone();
+                }
+            }
             _ => {}
         }
     }
