@@ -128,7 +128,8 @@ pub(crate) fn load_live_routing_inputs(
     store: &PostgresStore,
     strict_episodes: bool,
 ) -> Result<LiveRoutingInputs, String> {
-    let catalog = store.grading_catalog().map_err(|e| e.to_string())?;
+    let catalog = super::active_model_policy()
+        .filter_presets(store.grading_catalog().map_err(|e| e.to_string())?);
     let nodes = store.nodes_v1().unwrap_or_default();
     let episodes = match store.replay_episodes_in_memory(None, false, &super::GRADING_REPLAY_CACHE)
     {
@@ -170,6 +171,12 @@ pub(crate) fn route_for_assignment(
     explicit_preset: Option<&str>,
     now_ms: i64,
 ) -> Result<(RoutingDecision, ResourceSelectionDecision), String> {
+    if let Some(id) = explicit_preset {
+        let raw = store.grading_catalog().map_err(|e| e.to_string())?;
+        if let Some(p) = raw.iter().find(|p| p.preset_id == id) {
+            super::enforce_preset(p, &super::active_model_policy())?;
+        }
+    }
     let live = load_live_routing_inputs(store, false)?;
     let request = ResourceRoutingRequest {
         difficulty,
@@ -1318,6 +1325,7 @@ pub(crate) fn filter_catalog_by_live_nodes(
     nodes: &[NodeV1],
     now_ms: i64,
 ) -> Vec<GradedPreset> {
+    let catalog = super::active_model_policy().filter_presets(catalog);
     if nodes.is_empty() {
         return catalog;
     }

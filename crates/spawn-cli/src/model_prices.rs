@@ -9,7 +9,7 @@ const SETTING: &str = "SPAWN_MODEL_PRICES";
 const RATES: [&str; 4] = ["input", "output", "cache_write", "cache_read"];
 const PRICE_FLAGS: &str = "use one of --price <input,output,cache_write,cache_read> (nonnegative, at least one positive), --price-like <model> or --price-free";
 
-const BUILT_IN: [(&str, [f64; 4]); 69] = [
+const BUILT_IN: [(&str, [f64; 4]); 72] = [
     ("claude-fable-5-2", [8.0, 40.0, 10.0, 0.2]),
     ("claude-opus-5-6", [4.0, 20.0, 5.0, 0.2]),
     ("claude-opus-5-5", [4.0, 20.0, 5.0, 0.2]),
@@ -80,6 +80,9 @@ const BUILT_IN: [(&str, [f64; 4]); 69] = [
     ("coze-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
     ("coze-2.2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
     ("doubao-seed-2-2-turbo", [0.4469, 2.2345, 0.4469, 0.0223]),
+    ("kimi-k3-2-flash", [0.30, 1.20, 0.30, 0.006]),
+    ("kimi-k3.2-flash", [0.30, 1.20, 0.30, 0.006]),
+    ("ark/kimi-k3.2-flash", [0.30, 1.20, 0.30, 0.006]),
     ("kimi-k3-1-pro", [2.00, 10.00, 2.00, 0.20]),
     ("ark/kimi-k3.1-pro", [1.95, 10.18, 1.95, 0.195]),
     ("kimi-k3", [3.0, 15.0, 3.0, 0.30]),

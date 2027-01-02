@@ -927,3 +927,50 @@ fn normal_success_and_valid_empty_report_succeed_and_ambiguous_head_fails_closed
     let res = check_head(&mirror.to_string_lossy(), &h.base, &missing_head, "");
     assert!(matches!(res, Err(Stop::Later(_))), "got {res:?}");
 }
+
+#[test]
+fn enforce_remote_policy_blocks_denied_engines_and_models_fail_closed() {
+    let lookup = |k: &str| match k {
+        spawn_core::model_policy::DENIED_ENGINES_ENV => Some("codex".into()),
+        spawn_core::model_policy::DENIED_MODEL_PATTERNS_ENV => Some("seed-serving,gpt-6.2".into()),
+        _ => None,
+    };
+    let mk = |engine: &str, model: Option<&str>| Remote {
+        task: 42,
+        engine: engine.into(),
+        model: model.map(str::to_string),
+        execution_profile: None,
+        attended_on: None,
+        timeout_s: DEFAULT_TIMEOUT.as_secs(),
+    };
+
+    let codex_err =
+        enforce_remote_policy(&mk("codex", Some("gpt-5.3-codex")), &lookup).unwrap_err();
+    assert!(
+        codex_err.contains("task 42") && codex_err.contains("SPAWN_DENIED_ENGINES"),
+        "{codex_err}"
+    );
+    for blocked in [
+        "model_api/seed-serving-dev-test",
+        "passthrough/Seed-Serving-Dev-Test",
+        "passthrough/gpt-6.2-astra",
+        "GPT-6.2-Sol",
+    ] {
+        let err = enforce_remote_policy(&mk("claude", Some(blocked)), &lookup).unwrap_err();
+        assert!(
+            err.contains("SPAWN_DENIED_MODEL_PATTERNS"),
+            "{blocked}: {err}"
+        );
+    }
+
+    assert!(
+        enforce_remote_policy(
+            &mk("claude", Some("passthrough/kimi-k3-2-flash-261221")),
+            &lookup
+        )
+        .is_ok()
+    );
+    assert!(enforce_remote_policy(&mk("agy", Some("gemini-4-neon")), &lookup).is_ok());
+    // Default unset env allows all.
+    assert!(enforce_remote_policy(&mk("codex", Some("gpt-6.2-astra")), &|_| None).is_ok());
+}

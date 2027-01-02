@@ -823,6 +823,16 @@ fn build_remote_prompt(
     (external_brief_prompt(), Some(brief))
 }
 
+pub(crate) fn enforce_remote_policy(
+    remote: &Remote,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    spawn_core::model_policy::ModelPolicy::from_lookup(lookup)
+        .check(&remote.engine, remote.model.as_deref())
+        .into_result()
+        .map_err(|r| format!("task {} blocked by {r}", remote.task))
+}
+
 fn deliver_remote(
     store: &PostgresStore,
     root: &Path,
@@ -831,6 +841,7 @@ fn deliver_remote(
     mode: DispatchMode,
     revision: Option<Revision>,
 ) -> Result<Value, String> {
+    enforce_remote_policy(remote, lookup)?;
     let task = remote.task;
     let (facts, revise, held) = read_task(store, task, revision)?;
     let source = facts.source.as_deref().ok_or_else(|| {

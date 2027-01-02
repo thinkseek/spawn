@@ -145,6 +145,7 @@ pub mod mask;
 pub mod memory;
 pub mod message;
 pub mod mission;
+pub mod model_policy;
 pub mod node_proto;
 pub mod observation;
 pub mod observe;

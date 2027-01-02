@@ -13,6 +13,7 @@ use spawn_core::grading::{
     is_preset_id, is_quality_rejection, registered_profile, reprobe_plan, tier_role,
     topdown_default_stack,
 };
+use spawn_core::model_policy::ModelPolicy;
 use spawn_postgres::{ModelPrice, PostgresStore};
 
 use crate::model_prices::{Prices, declaration};
@@ -21,6 +22,9 @@ use crate::{Flags, open_store};
 #[cfg(test)]
 #[path = "grading/canary_routing_tests.rs"]
 mod canary_routing_tests;
+#[cfg(test)]
+#[path = "grading/model_policy_tests.rs"]
+mod model_policy_tests;
 #[rustfmt::skip]
 pub mod canary_routing_verified;
 pub(crate) mod drift_matrix;
@@ -247,6 +251,9 @@ fn record_command(verb: &str, rest: &[String]) -> Result<(), String> {
             .iter()
             .find(|p| p.preset_id == *preset_id)
             .ok_or_else(|| format!("preset {preset_id} is not in the grading catalog"))?;
+        if matches!(verb, "onboard" | "lock-grade" | "enable") {
+            enforce_preset(preset, &active_model_policy())?;
+        }
         match verb {
             "onboard" => {
                 only(&flags, &["results"])?;
@@ -464,11 +471,15 @@ pub(crate) fn init_topdown(
         lookup(&l1.model_label, None)?;
     }
     let (mut created, mut already_present) = (Vec::new(), Vec::new());
+    let policy = active_model_policy();
     for spec in specs {
         if present(spec.preset_id) {
             already_present.push(json!({"preset_id": spec.preset_id, "tier": spec.tier.as_str()}));
             continue;
         }
+        policy
+            .check(spec.engine_label, Some(&spec.model_label))
+            .into_result()?;
         let reg = json!({
             "type": "preset.registered", "preset_id": spec.preset_id,
             "engine_label": spec.engine_label, "model_label": spec.model_label,
@@ -551,7 +562,26 @@ fn warn_if_default_uncovered(store: &PostgresStore) {
     }
 }
 
+pub(crate) fn active_model_policy() -> ModelPolicy {
+    ModelPolicy::from_lookup(&crate::config::env_value)
+}
+
+pub(crate) fn enforce_preset(p: &GradedPreset, policy: &ModelPolicy) -> Result<(), String> {
+    policy
+        .check_preset(p)
+        .into_result()
+        .map_err(|r| format!("preset {} blocked by {r}", p.preset_id))
+}
+
 fn registered(preset_id: &str, flags: &Flags) -> Result<Value, String> {
+    registered_with_policy(preset_id, flags, &active_model_policy())
+}
+
+fn registered_with_policy(
+    preset_id: &str,
+    flags: &Flags,
+    policy: &ModelPolicy,
+) -> Result<Value, String> {
     only(
         flags,
         &[
@@ -569,6 +599,10 @@ fn registered(preset_id: &str, flags: &Flags) -> Result<Value, String> {
         flags.required("model-label")?,
     );
     check_model_label("--model-label", &model_label)?;
+    policy
+        .check(&engine_label, Some(&model_label))
+        .into_result()
+        .map_err(|r| format!("preset {preset_id} blocked by {r}"))?;
     let rank_text = flags.required("cost-rank")?;
     let cost_rank: u32 = rank_text
         .parse()
