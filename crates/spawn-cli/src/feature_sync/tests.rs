@@ -574,3 +574,78 @@ fn invalid_relations_and_orphans_are_not_clean_and_refused_on_land() {
         "must not land registry with invalid relations"
     );
 }
+
+#[test]
+fn feature_map_sync_stuck_auto_clears_when_main_becomes_clean() {
+    let schema = TestSchema::new("feature_sync_alert_clear");
+    let store = schema.store();
+    let repo = Repo::new("alert-clear");
+    let first = repo.commit(&[("src/lib.rs", "pub fn a() {}\n")], "main");
+    let id = store
+        .mission_add("demo", &json!([repo.bare]), "human")
+        .unwrap();
+    let other = store
+        .mission_add("other", &json!([repo.bare]), "human")
+        .unwrap();
+    let other_key = format!("feature_map_sync:{other}:{first}");
+    store
+        .alert_record(&json!({
+            "type": "alert.fired",
+            "kind": "feature_map_sync_stuck",
+            "key": other_key,
+            "subject": format!("mission #{other}"),
+            "text": "other mission stuck",
+        }))
+        .unwrap();
+
+    // Trigger feature_map_sync_stuck for `id` on a new dirty head after 3 attempts.
+    let _second = repo.commit(&[("src/b.rs", "pub fn b() {}\n")], "main");
+    let m = mission(&store, id);
+    let stuck = json!({"head_commit": first, "sync_commit": first, "sync_attempts": 3});
+    sync(&store, &repo, &m, &stuck, false);
+    let key = format!("feature_map_sync:{id}:{first}");
+    let rows = store.alert_rows_of(&["feature_map_sync_stuck"]).unwrap();
+    assert!(rows.iter().any(|r| r["key"] == key && r["state"] == "open"));
+
+    // Advance main to a clean registry -> `id`'s stuck alert clears, `other`'s stays open.
+    let clean = repo.commit(
+        &[(REGISTRY, &registry(&["src/lib.rs", "src/b.rs", REGISTRY]))],
+        "main",
+    );
+    sync(&store, &repo, &m, &row(&store, id), false);
+    let rows = store.alert_rows_of(&["feature_map_sync_stuck"]).unwrap();
+    let mine = rows.iter().find(|r| r["key"] == key).expect("my alert");
+    assert_eq!(mine["state"], "cleared");
+    assert_eq!(
+        mine["cleared_evidence"],
+        json!({"head": clean, "reason": "registry clean"})
+    );
+    let theirs = rows
+        .iter()
+        .find(|r| r["key"] == other_key)
+        .expect("other alert");
+    assert_eq!(theirs["state"], "open");
+
+    // Pre-existing stuck alert on an already-clean steady head also auto-clears on next tick.
+    let legacy_key = format!("feature_map_sync:{id}:legacy123");
+    store
+        .alert_record(&json!({
+            "type": "alert.fired",
+            "kind": "feature_map_sync_stuck",
+            "key": legacy_key,
+            "subject": format!("mission #{id}"),
+            "text": "legacy stuck alert",
+        }))
+        .unwrap();
+    sync(&store, &repo, &m, &row(&store, id), false);
+    let rows = store.alert_rows_of(&["feature_map_sync_stuck"]).unwrap();
+    let legacy = rows
+        .iter()
+        .find(|r| r["key"] == legacy_key)
+        .expect("legacy alert");
+    assert_eq!(legacy["state"], "cleared");
+    assert_eq!(
+        legacy["cleared_evidence"],
+        json!({"head": clean, "reason": "registry clean"})
+    );
+}

@@ -16,6 +16,7 @@ use crate::feature_inventory::DEFAULT_REGISTRY_REL as REGISTRY;
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
 const MAX_ATTEMPTS: i32 = 3;
+const STUCK_ALERT_KIND: &str = "feature_map_sync_stuck";
 
 pub(crate) fn sync(store: &PostgresStore) {
     if let Err(error) = sync_all(store) {
@@ -123,6 +124,12 @@ fn sync_source(
         })
         .collect();
     if due.is_empty() {
+        for m in members
+            .iter()
+            .filter(|m| m.row["sync_attempts"].as_i64() == Some(0))
+        {
+            clear_stuck_alerts(store, m.id, &head)?;
+        }
         return Ok(());
     }
     let found = crate::sources::main_blob(Path::new(source), REGISTRY)?;
@@ -144,6 +151,9 @@ fn sync_source(
             clean,
             backlog: backlog.as_ref(),
         })?;
+        if clean {
+            clear_stuck_alerts(store, m.id, &head)?;
+        }
     }
     let in_flight = members.iter().any(|m| m.pending.is_in_flight());
     let synced_head = members
@@ -224,6 +234,30 @@ fn backlog_snapshot(source: &str, dir: &str) -> Fallible<Value> {
     Ok(json!({"path": dir, "files": files}))
 }
 
+fn clear_stuck_alerts(store: &PostgresStore, mission: i64, head: &str) -> Fallible<()> {
+    let prefix = format!("feature_map_sync:{mission}:");
+    for row in store.open_alert_rows_of(&[STUCK_ALERT_KIND])? {
+        let key = row["key"].as_str().unwrap_or_default();
+        if !key.starts_with(&prefix) {
+            continue;
+        }
+        let subject = row["subject"].as_str().unwrap_or_default();
+        let rec = json!({
+            "type": "alert.cleared",
+            "key": key,
+            "kind": STUCK_ALERT_KIND,
+            "subject": subject,
+            "evidence": {"head": head, "reason": "registry clean"},
+        });
+        match store.alert_record(&rec) {
+            Ok(_) => println!("integrate: feature sync: cleared {key} (registry clean)"),
+            Err(e) if e.to_string().contains("is not open") => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 fn dispatch(
     store: &PostgresStore,
     owner: &Member,
@@ -234,7 +268,7 @@ fn dispatch(
     let attempts = attempts(owner.row)?;
     let synced = owner.row["sync_commit"].as_str();
     if attempts >= MAX_ATTEMPTS {
-        let alert = json!({"type": "alert.fired", "kind": "feature_map_sync_stuck",
+        let alert = json!({"type": "alert.fired", "kind": STUCK_ALERT_KIND,
             "key": format!("feature_map_sync:{id}:{}", synced.unwrap_or(head)),
             "subject": format!("mission #{id}"), "text": format!("mission {id}: {REGISTRY} is \
                 still not clean at {head} after {attempts} sync tasks; none is dispatched")});
