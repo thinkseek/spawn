@@ -21,6 +21,13 @@ use crate::{Flags, open_store};
 #[cfg(test)]
 #[path = "grading/canary_routing_tests.rs"]
 mod canary_routing_tests;
+#[allow(
+    dead_code,
+    clippy::manual_range_contains,
+    clippy::absurd_extreme_comparisons,
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools
+)]
 #[rustfmt::skip]
 pub(crate) mod canary_routing_verified;
 pub(crate) mod drift_matrix;
@@ -32,6 +39,7 @@ pub(crate) mod pillars;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
 pub(crate) mod telemetry;
+#[allow(dead_code)]
 #[rustfmt::skip]
 pub(crate) mod three_pillar_score_verified;
 

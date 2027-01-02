@@ -2522,7 +2522,7 @@ mod tests {
 
         let grades = [VGrade::L1, VGrade::L2, VGrade::L3];
         let onboarded_cases = [
-            (OGrade::None, None),
+            (OGrade::NoneCairn, None),
             (OGrade::OnboardedL1, Some(0)),
             (OGrade::OnboardedL2, Some(1)),
             (OGrade::OnboardedL3, Some(2)),

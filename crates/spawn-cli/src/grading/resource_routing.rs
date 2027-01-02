@@ -426,24 +426,16 @@ fn select_canary_preset(
                 .get(&(p.preset_id.clone(), target))
                 .is_some_and(PeerTaskStats::is_sufficient);
             let elapsed_ms = now_ms.saturating_sub(last_for(p));
-            let preset_readiness = if !p.state.is_routable() {
-                super::canary_routing_verified::CanaryPresetReadiness::NotRoutable
-            } else if p.is_cooling_at(now_ms) {
-                super::canary_routing_verified::CanaryPresetReadiness::Cooling
-            } else {
-                super::canary_routing_verified::CanaryPresetReadiness::Ready
-            };
             super::canary_routing_verified::spawn_canary_routing_decide_canary_admissibility(
-                super::canary_routing_verified::CanaryAdmissibilityInput {
-                    target_grade: i32::from(required.rank()),
-                    preset_grade,
-                    urgency_async: true,
-                    reprobe_interval_ms,
-                    elapsed_ms,
-                    in_flight,
-                    peer_evidence_sufficient: peer_sufficient,
-                    preset_readiness,
-                },
+                i32::from(required.rank()),
+                preset_grade,
+                true,
+                reprobe_interval_ms,
+                elapsed_ms,
+                in_flight,
+                peer_sufficient,
+                p.state.is_routable(),
+                p.is_cooling_at(now_ms),
             ) == super::canary_routing_verified::SpawnCanaryRoutingCanaryVerdict::CanaryAllowed
         })
         .collect();

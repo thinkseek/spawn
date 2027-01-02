@@ -337,24 +337,16 @@ fn is_canary_due(p: &GradedPreset, tier_suff: bool, ctx: &LiveEvalContext<'_>) -
         .unwrap_or(i64::MAX)
         .saturating_mul(1_000);
     let grade = i32::from(g.rank());
-    let preset_readiness = if !p.state.is_routable() {
-        super::canary_routing_verified::CanaryPresetReadiness::NotRoutable
-    } else if p.is_cooling_at(ctx.now_ms) {
-        super::canary_routing_verified::CanaryPresetReadiness::Cooling
-    } else {
-        super::canary_routing_verified::CanaryPresetReadiness::Ready
-    };
     super::canary_routing_verified::spawn_canary_routing_decide_canary_admissibility(
-        super::canary_routing_verified::CanaryAdmissibilityInput {
-            target_grade: grade,
-            preset_grade: grade,
-            urgency_async: true,
-            reprobe_interval_ms: interval_ms,
-            elapsed_ms: ctx.now_ms.saturating_sub(last),
-            in_flight: 0,
-            peer_evidence_sufficient: tier_suff,
-            preset_readiness,
-        },
+        grade,
+        grade,
+        true,
+        interval_ms,
+        ctx.now_ms.saturating_sub(last),
+        0,
+        tier_suff,
+        p.state.is_routable(),
+        p.is_cooling_at(ctx.now_ms),
     ) == super::canary_routing_verified::SpawnCanaryRoutingCanaryVerdict::CanaryAllowed
 }
 
