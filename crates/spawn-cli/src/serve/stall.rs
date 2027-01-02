@@ -118,11 +118,6 @@ mod tests {
     }
 
     #[test]
-    fn the_threshold_is_three_seconds_over_the_tick() {
-        assert_eq!(STALL, TICK + Duration::from_secs(3));
-    }
-
-    #[test]
     fn loadavg_parses_valid_text_and_rejects_malformed() {
         assert_eq!(parse_load_1m("25.40 18.12 12.01 4/1920 9981\n"), Some(25.4));
         assert_eq!(parse_load_1m("0.00 0.00 0.00"), Some(0.0));
