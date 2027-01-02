@@ -32,7 +32,7 @@ use crate::config::{env_value, home_dir, read_token_file};
 pub(crate) const USAGE: &str = "usage: spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]\n       \
     spawn evolve audit-verifier --code <file> --eval-cmd <cmd> [--max-mutants <N>] [--min-kill-pct <P>] [--concurrency <K>] [--workspace <repo> --target <rel>] [--json]\n       \
     spawn evolve red-team --code <file> --spec <md> --vault <json> [--red-team-model <m>] [--judge-models <csv>] [--count <N>] [--exclude-cases <csv>] [--api-url <url>] [--json]\n       \
-    spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--workspace <repo> --target <rel>] [--state <json>] [--api-url <url>] [--out <json>]";
+    spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--red-team-models <csv>] [--judge-models <csv>] [--adversarial-vault <json>] [--red-team-every <R>] [--exclude-cases <csv>] [--workspace <repo> --target <rel>] [--state <json>] [--api-url <url>] [--out <json>]";
 
 pub(super) const DEFAULT_API_URL: &str =
     "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
@@ -93,7 +93,7 @@ pub(super) fn read_flag_file(args: &[String], name: &str) -> Result<String, Stri
     fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))
 }
 
-fn run_cmd_stdin(cmd: &mut Command, input: &[u8]) -> std::io::Result<Output> {
+pub(super) fn run_cmd_stdin(cmd: &mut Command, input: &[u8]) -> std::io::Result<Output> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -386,7 +386,8 @@ fn plan_island_task(
         (
             EvolveOperator::CompressHistory {},
             format!(
-                "COMPRESS HISTORY (island={island_id} niche={} loc <= {}, simplicity >= {:.1})",
+                "COMPRESS HISTORY (island={} niche={} loc <= {}, simplicity >= {:.1})",
+                island_id,
                 niche.label(),
                 parent.loc,
                 parent.simplicity
@@ -400,7 +401,8 @@ fn plan_island_task(
         (
             EvolveOperator::Crossover {},
             format!(
-                "CROSSOVER (island={island_id} niche={}: synthesize two diverse MAP-Elites parents)",
+                "CROSSOVER (island={} niche={}: synthesize two diverse MAP-Elites parents)",
+                island_id,
                 niche.label()
             ),
             format!(
@@ -414,7 +416,8 @@ fn plan_island_task(
         (
             EvolveOperator::ReflectMutate {},
             format!(
-                "COUNTEREXAMPLE-GUIDED MUTATION (island={island_id} niche={})",
+                "COUNTEREXAMPLE-GUIDED MUTATION (island={} niche={})",
+                island_id,
                 niche.label()
             ),
             format!("{p_str}\n\nDiagnostics:\n{}", parent.diag_summary),
@@ -487,8 +490,8 @@ fn mk_cand(
 
 struct RunConfig {
     spec: String,
-    target: EvalTarget,
     api_url: String,
+    target: EvalTarget,
     budget: u32,
     islands: usize,
     concurrency: usize,
@@ -496,6 +499,11 @@ struct RunConfig {
     compress_every: u32,
     thinking: ThinkingMode,
     state_path: Option<PathBuf>,
+    red_team_models: Vec<String>,
+    judge_models: Vec<String>,
+    red_team_every: u32,
+    red_team_count: usize,
+    exclude_csv: Option<String>,
 }
 
 struct RunState {
@@ -513,6 +521,18 @@ struct EvolveCheckpoint {
     next_cid: u32,
     islands: Vec<(usize, Vec<CandidateSnapshot>)>,
     entries: Vec<ExperimentEntry>,
+}
+
+fn save_checkpoint(path: &Path, st: &RunState) {
+    let ck = EvolveCheckpoint {
+        wave: st.wave,
+        next_cid: st.next_cid,
+        islands: st.topology.snapshot(),
+        entries: st.entries.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&ck) {
+        let _ = fs::write(path, bytes);
+    }
 }
 
 enum TaskOutcome {
@@ -585,7 +605,9 @@ fn integrate_outcome(task: PlannedTask, out: TaskOutcome, st: &mut RunState) {
             reason,
             hyp,
             reward,
-        } => push_discard(st, &task.model, reward, task.cid, hyp, reason),
+        } => {
+            push_discard(st, &task.model, reward, task.cid, hyp, reason);
+        }
         TaskOutcome::Evaluated { code, hyp, ev } => {
             if st
                 .topology
@@ -652,15 +674,42 @@ fn parse_run_config(args: &[String]) -> Result<(RunConfig, String, Vec<String>),
     );
     let eval_cmd = flag(args, "--eval-cmd").ok_or("missing --eval-cmd <cmd>")?;
     let parse_u = |k: &str, d: u32| flag(args, k).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let raw_m = flag(args, "--models").unwrap_or_else(|| "deepseek-v4-1-flash-261214".into());
-    let models: Vec<String> = raw_m
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+    let islands = (parse_u("--islands", 3) as usize).max(1);
+    let concurrency = (parse_u("--concurrency", 3) as usize).clamp(1, 8);
+    let csv = |k: &str| -> Vec<String> {
+        flag(args, k)
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let models = {
+        let v = csv("--models");
+        if v.is_empty() {
+            vec!["deepseek-v4-1-flash-261214".into()]
+        } else {
+            v
+        }
+    };
+    let red_team_models = csv("--red-team-models");
+    let judge_models = {
+        let v = csv("--judge-models");
+        if v.is_empty() {
+            vec![
+                "deepseek-v4-1-flash-261214".into(),
+                "kimi-k3-2-flash-261221".into(),
+            ]
+        } else {
+            v
+        }
+    };
     let cfg = RunConfig {
         spec,
+        api_url: flag(args, "--api-url").unwrap_or_else(|| DEFAULT_API_URL.into()),
         target: EvalTarget {
             eval_cmd,
             workspace: flag(args, "--workspace").map(PathBuf::from),
@@ -671,14 +720,18 @@ fn parse_run_config(args: &[String]) -> Result<(RunConfig, String, Vec<String>),
             ),
             vault_path: flag(args, "--adversarial-vault").map(PathBuf::from),
         },
-        api_url: flag(args, "--api-url").unwrap_or_else(|| DEFAULT_API_URL.into()),
         budget: parse_u("--budget", 6),
-        islands: (parse_u("--islands", 3) as usize).max(1),
-        concurrency: (parse_u("--concurrency", 3) as usize).clamp(1, 8),
+        islands,
+        concurrency,
         migrate_every: parse_u("--migrate-every", 2),
         compress_every: parse_u("--compress-every", 3),
         thinking: ThinkingMode::parse(flag(args, "--think").as_deref()),
         state_path: flag(args, "--state").map(PathBuf::from),
+        red_team_models,
+        judge_models,
+        red_team_every: parse_u("--red-team-every", 2),
+        red_team_count: (parse_u("--red-team-count", 4) as usize).clamp(1, 12),
+        exclude_csv: flag(args, "--exclude-cases"),
     };
     Ok((cfg, seed, models))
 }
@@ -726,9 +779,100 @@ fn init_run_state(cfg: &RunConfig, seed: String, models: Vec<String>) -> Result<
     })
 }
 
+fn pick_cross_family_red_team<'a>(rt_models: &'a [String], champ_model: &str) -> Option<&'a str> {
+    let champ_fam = adversary::infer_family(champ_model);
+    rt_models
+        .iter()
+        .find(|m| adversary::infer_family(m) != champ_fam)
+        .or_else(|| rt_models.first())
+        .map(String::as_str)
+}
+
+fn rescore_topology_on_vault(cfg: &RunConfig, st: &mut RunState) {
+    let snaps = st.topology.snapshot();
+    let mut unique: std::collections::BTreeMap<u32, CandidateSnapshot> =
+        std::collections::BTreeMap::new();
+    for (_, items) in &snaps {
+        for s in items {
+            unique.entry(s.candidate.cid).or_insert_with(|| s.clone());
+        }
+    }
+    let items: Vec<CandidateSnapshot> = unique.into_values().collect();
+    let rescored: std::collections::BTreeMap<u32, (EvalOutput, String)> = std::thread::scope(|s| {
+        let hs: Vec<_> = items
+            .iter()
+            .map(|snap| {
+                s.spawn(|| {
+                    let ev = run_eval(&cfg.target, &snap.code, "dev");
+                    let diag = enrich_diag(&ev, &snap.case_verdicts);
+                    (snap.candidate.cid, ev, diag)
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .filter_map(|h| h.join().ok())
+            .filter(|(_, ev, _)| ev.ok)
+            .map(|(cid, ev, diag)| (cid, (ev, diag)))
+            .collect()
+    });
+    let mut fresh = IslandTopology::new(cfg.islands, 8);
+    for (isl_id, list) in snaps {
+        for snap in list {
+            let (mut cand, mut verdicts) = snap.into_candidate();
+            if let Some((ev, diag)) = rescored.get(&cand.cid) {
+                cand.primary = ev.primary;
+                cand.tail = ev.tail;
+                cand.diag_summary.clone_from(diag);
+                verdicts.clone_from(&ev.case_verdicts);
+            }
+            fresh.insert(isl_id, cand, verdicts);
+        }
+    }
+    st.topology = fresh;
+}
+
+fn maybe_run_red_team(
+    cfg: &RunConfig,
+    st: &mut RunState,
+    rt_log: &mut Vec<adversary::RedTeamSummary>,
+) {
+    if cfg.red_team_models.is_empty()
+        || cfg.red_team_every == 0
+        || st.next_cid > cfg.budget
+        || !st.wave.is_multiple_of(cfg.red_team_every)
+    {
+        return;
+    }
+    let Some(ref vp) = cfg.target.vault_path else {
+        return;
+    };
+    let Some(champ) = st.topology.global_champion().cloned() else {
+        return;
+    };
+    let Some(rt_model) = pick_cross_family_red_team(&cfg.red_team_models, &champ.model) else {
+        return;
+    };
+    let rt_cfg = adversary::RedTeamCfg {
+        api_url: &cfg.api_url,
+        red_team_model: rt_model,
+        judge_models: &cfg.judge_models,
+        rubric: &cfg.spec,
+        vault_path: vp,
+        exclude_csv: cfg.exclude_csv.as_deref(),
+        count: cfg.red_team_count,
+    };
+    if let Ok(sum) = adversary::run_red_team_round(&champ.code, &rt_cfg) {
+        if sum.admitted > 0 {
+            rescore_topology_on_vault(cfg, st);
+        }
+        rt_log.push(sum);
+    }
+}
+
 fn run_evolve_cmd(args: &[String]) -> Result<i32, String> {
     let (cfg, seed, models) = parse_run_config(args)?;
     let mut st = init_run_state(&cfg, seed, models)?;
+    let mut rt_log: Vec<adversary::RedTeamSummary> = Vec::new();
     while st.next_cid <= cfg.budget {
         st.wave += 1;
         let rem = (cfg.budget - st.next_cid + 1) as usize;
@@ -742,11 +886,12 @@ fn run_evolve_cmd(args: &[String]) -> Result<i32, String> {
             }
         }
         let outcomes: Vec<TaskOutcome> = std::thread::scope(|s| {
-            let hs: Vec<_> = tasks
+            let handles: Vec<_> = tasks
                 .iter()
                 .map(|t| s.spawn(|| execute_planned(t, &cfg)))
                 .collect();
-            hs.into_iter()
+            handles
+                .into_iter()
                 .map(|h| h.join().unwrap_or(TaskOutcome::LlmFailed {}))
                 .collect()
         });
@@ -756,16 +901,9 @@ fn run_evolve_cmd(args: &[String]) -> Result<i32, String> {
         if cfg.migrate_every > 0 && st.wave.is_multiple_of(cfg.migrate_every) {
             let _ = st.topology.migrate_ring();
         }
+        maybe_run_red_team(&cfg, &mut st, &mut rt_log);
         if let Some(ref sp) = cfg.state_path {
-            let ck = EvolveCheckpoint {
-                wave: st.wave,
-                next_cid: st.next_cid,
-                islands: st.topology.snapshot(),
-                entries: st.entries.clone(),
-            };
-            if let Ok(bytes) = serde_json::to_vec_pretty(&ck) {
-                let _ = fs::write(sp, bytes);
-            }
+            save_checkpoint(sp, &st);
         }
     }
     let champ = st
@@ -804,7 +942,7 @@ fn run_evolve_cmd(args: &[String]) -> Result<i32, String> {
         "schema": EVOLVE_REPORT_SCHEMA, "champion": champ, "champion_code": champ.code,
         "holdout": holdout, "holdout_bootstrap": bootstrap, "pareto_frontier": frontier,
         "islands": cfg.islands, "occupied_cells": st.topology.occupied_cells(),
-        "migrations": st.topology.migrations(), "bandit": st.bandit.stats(),
+        "migrations": st.topology.migrations(), "red_team_rounds": rt_log, "bandit": st.bandit.stats(),
         "experiment_ledger": ExperimentLedger { schema: EXPERIMENT_LEDGER_SCHEMA.into(), mission_id: 0, focus_objective: None, entries: st.entries },
     }))
     .map_err(|e| e.to_string())?;
