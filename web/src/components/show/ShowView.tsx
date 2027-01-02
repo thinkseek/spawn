@@ -166,7 +166,12 @@ function Numbers({ numbers }: { numbers: ShowNumbers }) {
     items.push([`${Math.round(numbers.passRate * 100)}%`, t("门禁通过率", "gate pass rate")]);
   }
   return (
-    <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 pt-4 sm:pointer-events-none sm:absolute sm:top-6 sm:left-8 sm:flex sm:flex-wrap sm:gap-x-14 sm:gap-y-4 sm:p-0">
+    <dl
+      className={cx(
+        "grid gap-y-3 px-4 pt-4 sm:pointer-events-none sm:absolute sm:top-6 sm:left-8 sm:flex sm:flex-wrap sm:gap-x-14 sm:gap-y-4 sm:p-0",
+        items.length === 3 ? "grid-cols-3 gap-x-3" : "grid-cols-2 gap-x-6",
+      )}
+    >
       {items.map(([value, label]) => (
         <div key={label} className="flex flex-col-reverse">
           <dt className="mt-1 text-caption text-muted-foreground">{label}</dt>
