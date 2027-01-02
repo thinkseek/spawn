@@ -1426,6 +1426,10 @@ const SECURITY_PHRASES: &[&str] = &[
     "权限模型",
     "沙箱",
     "鉴权",
+    "授权决策",
+    "授权漏洞",
+    "安全审查",
+    "权限绕过",
     "认证绕过",
     "会话固定",
     "账号接管",
@@ -1501,7 +1505,7 @@ const ARCHITECTURE_PHRASES: &[&str] = &[
     "machine-checked proof",
     "progress and preservation",
     "coq proof",
-    "coq ",
+    "coq",
     "lean 4",
     "in lean",
     "用 lean",
@@ -1714,15 +1718,47 @@ const ENGINEERING_PHRASES: &[&str] = &[
     "聚合",
     "并发锁",
     "轮询",
+    "保存到",
+    "预览效果",
+    "个人偏好",
+    "持久化",
     "cairn",
     ".ca",
 ];
+
+fn contains_phrase(text: &str, phrase: &str) -> bool {
+    let bytes = text.as_bytes();
+    let pbytes = phrase.as_bytes();
+    let ascii_word_start =
+        phrase.is_ascii() && pbytes.first().is_some_and(u8::is_ascii_alphanumeric);
+    if !ascii_word_start {
+        return text.contains(phrase);
+    }
+    let require_right = pbytes.len() <= 4 && pbytes.iter().all(u8::is_ascii_alphanumeric);
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(phrase) {
+        let start = offset + rel;
+        let end = start + pbytes.len();
+        let left_ok = start == 0 || !is_word(bytes[start - 1]);
+        let right_ok = !require_right || end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
 
 fn matched(words: &[&str], text: &str, stems: &[&str], phrases: &[&str]) -> Vec<String> {
     stems
         .iter()
         .filter(|stem| words.iter().any(|word| word.starts_with(*stem)))
-        .chain(phrases.iter().filter(|phrase| text.contains(*phrase)))
+        .chain(
+            phrases
+                .iter()
+                .filter(|phrase| contains_phrase(text, phrase)),
+        )
         .map(|keyword| (*keyword).to_string())
         .collect()
 }
@@ -1834,6 +1870,11 @@ const ASYNC_TECH_IDIOMS: &[&str] = &[
     "tokio async",
     "batch size",
     "batch norm",
+    "postmortem",
+    "故障复盘",
+    "事故复盘",
+    "故障文档",
+    "故障报告",
 ];
 const ASYNC_URGENCY_TOKENS: &str = "overnight|nightly|background|non-urgent|scheduled|batch|async|no rush|tonight|tomorrow|before end of day|by eod|this week|next cycle|to scratch|offline|periodic|idle compute|今晚|明早|明天|后台|不急|不着急|异步|定期|巡检|下班前|今天之内|今日内|本周|空闲|夜间|离线|不用盯着|不用实时|下个周期|批跑|批量|队列|scratch";
 const INTERACTIVE_OVERRIDE: &str = "incident|production alert|sev0|sev1|sev-1|outage|service is down|is down|getting 500|500s|urgent now|immediately|right now|blocking deploys|blocking the release|blocking release|fix it now|fix this first|线上报警|正在报警|生产故障|故障|挂了|发版被卡|被卡住|优先处理|立刻|马上|立即|现在就要|现在处理|现在需要|等着测|要联调|照着配|今天测试要用";

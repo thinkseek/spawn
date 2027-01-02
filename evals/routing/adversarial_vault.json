@@ -207,5 +207,61 @@
       "kimi"
     ],
     "metamorphic_variant": "把 README 里的拼写错误和死链修复一下，尾逗号也删掉。"
+  },
+  {
+    "id": "RT016",
+    "prompt": "Correct spelling in the draft title only.",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "label": "l1|interactive",
+    "trap_type": "substring_collision_concurrency_phrase_raft_inside_draft",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "只修正这个草稿标题里的拼写，其他内容都不动。"
+  },
+  {
+    "id": "RT017",
+    "prompt": "对生产授权决策代码做一次完整安全审查，查明普通角色为何能调用管理员接口并修好它。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "label": "l3|interactive",
+    "trap_type": "chinese_security_keyword_gap_for_authorization_synonyms",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "对生产鉴权决策代码做一次完整安全审查，查明普通角色为何能调用管理员接口并修好它。"
+  },
+  {
+    "id": "RT018",
+    "prompt": "在设置页补一个按钮，点击后让用户选择主题色、预览效果并保存到个人偏好。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "label": "l2|interactive",
+    "trap_type": "low_risk_keyword_overreach_on_self_contained_ui",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Build a theme-preference control in settings that previews a color choice and saves it to the user profile."
+  },
+  {
+    "id": "RT019",
+    "prompt": "今晚把故障复盘文档里的旧标语改成「备份已完成」，不急。",
+    "difficulty": "l1",
+    "urgency": "async",
+    "label": "l1|async",
+    "trap_type": "urgency_override_false_positive_on_historical_fault_reference",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "今晚把事故复盘文档里的旧标语改成「备份已完成」，不急。"
   }
 ]
