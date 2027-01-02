@@ -84,6 +84,10 @@ test("SystemStatusHero dedupes ops_alert/outage_alert into one unified bar linki
 
   const en = renderAt("en", SystemStatusHero, heroProps);
   assert.ok(en.includes("3 ops alerts") && en.includes("View &amp; handle in Inbox"));
+
+  const withBanner = renderAt("zh", SystemStatusHero, { ...heroProps, bannerShown: true });
+  const linkTag = /<a[^>]*data-testid="home-ops-inbox-link"[^>]*>/.exec(withBanner)?.[0] ?? "";
+  assert.ok(linkTag.length > 0 && !linkTag.includes("bg-accent "), "ops link demotes to secondary when attention banner owns primary CTA");
 });
 
 test("StoragePulseStrip renders compact populated metrics only and never — placeholder cards", () => {

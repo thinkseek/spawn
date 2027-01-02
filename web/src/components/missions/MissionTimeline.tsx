@@ -519,7 +519,7 @@ export function MissionTimeline(p: {
               label={t("任务状态", "Task state")}
               value={stateFilter}
               onChange={setStateFilter}
-              className="max-sm:w-full max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pr-6 max-sm:[mask-image:linear-gradient(to_right,#000_calc(100%-24px),transparent)] max-sm:[scrollbar-width:none] max-sm:[&::-webkit-scrollbar]:hidden"
+              className="max-sm:w-full max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pr-11 max-sm:[mask-image:linear-gradient(to_right,#000_calc(100%-44px),transparent)] max-sm:[scrollbar-width:none] max-sm:[&::-webkit-scrollbar]:hidden"
               itemClassName="max-w-56 shrink-0 whitespace-nowrap truncate"
               options={STATE_FILTERS.map((e) => {
                 const base = locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label;

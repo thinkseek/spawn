@@ -268,6 +268,17 @@ test("DeliveryConservationBody renders 10 phases, 4 domains, and explicit cost/d
     assert.ok(zh.includes(formatUsd(0.75)));
     assert.ok(zh.includes("代理质量域") && zh.includes("漂移与停滞"));
     assert.ok(zh.includes("低于目标"));
+    assert.ok(zh.includes("未归因时长") && zh.includes("未分类") && zh.includes("偏差 0ms"));
+    assert.ok(!zh.includes(">unaccounted_ms<") && !zh.includes(">unclassified<") && !zh.includes("wall_gap=0ms"));
+
+    const noActSpend = normalizeDeliveryScorecard(rawReport({
+      activity_window: {
+        events: { domains: {}, classified_events: 0, unclassified: {}, unclassified_events: 0, total_events: 0, law_ok: true },
+        cost: { total_usd: null },
+      },
+    }));
+    const noSpendHtml = renderToStaticMarkup(React.createElement(DeliveryConservationBody, { report: noActSpend }));
+    assert.ok(!noSpendHtml.includes("活动窗花费"), "omits empty activity spend placeholder when total_usd is null");
 
     setLocale("en");
     const en = renderToStaticMarkup(React.createElement(DeliveryConservationBody, { report }));
