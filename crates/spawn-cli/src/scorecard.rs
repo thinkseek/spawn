@@ -24,7 +24,10 @@ use spawn_postgres::PostgresStore;
 pub(crate) use ab::extract_feature_from_goal;
 use ab::fold_ab_trail;
 use history::{Facts, History};
-use measure::{MIN_N, Scope, Window, active, counts, dimensions, system_friction, trust};
+use measure::{
+    MIN_N, Scope, Window, active_missions, collect_scope_buckets, dimensions, system_friction,
+    trust,
+};
 use time::{DAY_MS, format_rfc3339, parse_rfc3339, parse_span};
 
 const DEFAULT_SPAN_MS: i64 = 7 * DAY_MS;
@@ -341,44 +344,47 @@ fn card(history: &History, win: Window, mission: Option<i64>) -> Result<Value, F
                 format_rfc3339(win.until)
             )));
         }
-        None => std::iter::once(Scope::Fleet)
-            .chain(
-                history
-                    .missions
-                    .iter()
-                    .map(|&id| Scope::Mission(id))
-                    .filter(|&s| active(history, s, both)),
-            )
-            .collect(),
+        None => {
+            let active_ids = active_missions(history, both);
+            std::iter::once(Scope::Fleet)
+                .chain(
+                    history
+                        .missions
+                        .iter()
+                        .copied()
+                        .filter(|id| active_ids.contains(id))
+                        .map(Scope::Mission),
+                )
+                .collect()
+        }
     };
-    let scopes: Vec<Value> = scopes
+    let day_windows = time::days(win.since, win.until);
+    let scopes: Vec<Value> = collect_scope_buckets(history, &scopes, win, prev, &day_windows)
         .into_iter()
-        .map(|scope| {
-            let days: Vec<Value> = time::days(win.since, win.until)
-                .into_iter()
-                .map(|(day, since, until)| {
-                    let dc = counts(history, scope, Window { since, until });
+        .map(|bucket| {
+            let days: Vec<Value> = day_windows
+                .iter()
+                .zip(&bucket.days)
+                .map(|((day, _, _), dc)| {
                     json!({
                         "day": day,
-                        "trust": trust(&dc, None),
-                        "dimensions": dimensions(&dc, None),
+                        "trust": trust(dc, None),
+                        "dimensions": dimensions(dc, None),
                     })
                 })
                 .collect();
-            let (kind, id) = match scope {
+            let (kind, id) = match bucket.scope {
                 Scope::Fleet => ("fleet", None),
                 Scope::Mission(id) => ("mission", Some(id)),
             };
-            let now = counts(history, scope, win);
-            let before = counts(history, scope, prev);
             json!({
                 "scope": kind,
                 "mission": id,
-                "trust": trust(&now, Some(&before)),
-                "dimensions": dimensions(&now, Some(&before)),
-                "system_friction": system_friction(&now),
-                "ab_gains": summarize_ab_gains(&now.ab_gains),
-                "ab_experiments": fold_ab_trail(&now.ab_experiments),
+                "trust": trust(&bucket.now, Some(&bucket.before)),
+                "dimensions": dimensions(&bucket.now, Some(&bucket.before)),
+                "system_friction": system_friction(&bucket.now),
+                "ab_gains": summarize_ab_gains(&bucket.now.ab_gains),
+                "ab_experiments": fold_ab_trail(&bucket.now.ab_experiments),
                 "days": days,
             })
         })

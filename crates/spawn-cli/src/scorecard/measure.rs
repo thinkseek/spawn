@@ -1,6 +1,6 @@
 //! Scorecard dimensions over a [`History`] and [`Window`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Map, Value, json};
 use spawn_core::grading::{FRICTION_TOP_N, FrictionSummary, TaskDualLedger};
@@ -18,29 +18,6 @@ pub(crate) enum Scope {
     Mission(i64),
 }
 
-impl Scope {
-    fn holds(self, mission: Option<i64>) -> bool {
-        match self {
-            Self::Fleet => true,
-            Self::Mission(id) => mission == Some(id),
-        }
-    }
-
-    fn holds_any(self, missions: &[i64]) -> bool {
-        match self {
-            Self::Fleet => true,
-            Self::Mission(id) => missions.contains(&id),
-        }
-    }
-
-    fn mission(self) -> Option<i64> {
-        match self {
-            Self::Fleet => None,
-            Self::Mission(id) => Some(id),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Window {
     pub(crate) since: i64,
@@ -48,7 +25,7 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    fn holds(self, at: i64) -> bool {
+    pub(super) fn holds(self, at: i64) -> bool {
         self.since <= at && at < self.until
     }
 }
@@ -120,7 +97,7 @@ pub(crate) fn union_ms(intervals: &[(i64, Option<i64>)], window: Window) -> i64 
     total.saturating_add(cur.map_or(0, |(o, c)| c.saturating_sub(o)))
 }
 
-fn tally_verifications(history: &History, window: Window) -> VerificationTally {
+pub(super) fn tally_verifications(history: &History, window: Window) -> VerificationTally {
     let tally = |w: Window| {
         history
             .verifications
@@ -155,100 +132,6 @@ fn tally_verifications(history: &History, window: Window) -> VerificationTally {
     }
 }
 
-pub(crate) fn counts(history: &History, scope: Scope, window: Window) -> Counts {
-    let mut c = Counts {
-        open_ms: union_ms(&history.open_intervals(scope.mission()), window),
-        live_measured_from: history.live_from.map(|f| f.max(window.since)),
-        live_covered: history.live_from.is_some_and(|f| f <= window.since),
-        queue: history.queue,
-        ledger: dual_ledger(history, scope, window),
-        ..Counts::default()
-    };
-    let seen = |at: i64| history.live_from.is_some_and(|f| f <= at);
-    for l in &history.landings {
-        if scope.holds(Some(l.mission)) && window.holds(l.at) {
-            c.landed += 1;
-            c.lead_ms.push(l.lead_ms);
-            c.first_pass += usize::from(l.quality.is_first_pass());
-            c.clean_first_pass += usize::from(l.quality.is_clean_first_pass());
-            match (l.report_to_live_ms, l.reported_at) {
-                _ if !seen(l.at) => {}
-                (Some(ms), _) => {
-                    c.report_to_live_ms.push(ms);
-                    c.live_at_landing += usize::from(l.live_when_landed);
-                }
-                (None, Some(_)) => c.not_live += 1,
-                (None, None) => {}
-            }
-        }
-    }
-    for t in history.tasks.values() {
-        if !t.landed
-            && scope.holds(Some(t.mission))
-            && t.cancelled_at.is_some_and(|at| window.holds(at))
-        {
-            c.unlanded_closed += 1;
-        }
-    }
-    if matches!(scope, Scope::Fleet) {
-        c.verifications = tally_verifications(history, window);
-    }
-    c.lead_ms.sort_unstable();
-    c.report_to_live_ms.sort_unstable();
-    for m in &history.marks {
-        if scope.holds(m.mission) && window.holds(m.at) {
-            *c.marks.entry(m.kind).or_insert(0) += 1;
-        }
-    }
-    for t in &history.tokens {
-        if scope.holds_any(&t.missions) && window.holds(t.at) {
-            c.tokens = c.tokens.saturating_add(t.count);
-            let e = c.by_model.entry(t.model.clone()).or_insert(0);
-            *e = e.saturating_add(t.count);
-        }
-    }
-    for r in &history.gate_runs {
-        if scope.holds(r.mission) && window.holds(r.at) {
-            c.gate_runs.push(r.ms);
-            c.owner_gate_runs += usize::from(r.owner);
-            if r.undecided {
-                c.undecided_gate_runs += 1;
-                c.undecided_gate_ms = c.undecided_gate_ms.saturating_add(r.ms);
-            }
-        }
-    }
-    for (at, mission, gain) in &history.ab_gains {
-        if scope.holds(*mission) && window.holds(*at) {
-            c.ab_gains.push(gain.clone());
-        }
-    }
-    for exp in &history.ab_experiments {
-        if scope.holds(exp.mission_id) && window.holds(exp.at_ms) {
-            c.ab_experiments.push(exp.clone());
-        }
-    }
-    c.gate_runs.sort_unstable();
-    c
-}
-
-pub(crate) fn dual_ledger(history: &History, scope: Scope, window: Window) -> Vec<TaskDualLedger> {
-    let mut ledger: Vec<TaskDualLedger> = history
-        .tasks
-        .values()
-        .filter(|t| scope.holds(Some(t.mission)) && t.closed_at.is_some_and(|c| window.holds(c)))
-        .map(|t| {
-            TaskDualLedger::classify(
-                t.id,
-                t.quality_rejections,
-                t.frictions.clone(),
-                t.landed || t.quality_rejections > 0,
-            )
-        })
-        .collect();
-    ledger.sort_unstable_by_key(|l| l.task_id);
-    ledger
-}
-
 pub(crate) fn system_friction(counts: &Counts) -> Value {
     let s = FrictionSummary::from_ledgers(&counts.ledger, FRICTION_TOP_N);
     let top: Vec<Value> = s
@@ -274,18 +157,321 @@ pub(crate) fn system_friction(counts: &Counts) -> Value {
     })
 }
 
-pub(crate) fn active(history: &History, scope: Scope, window: Window) -> bool {
-    let c = counts(history, scope, window);
-    c.open_ms > 0
-        || c.landed > 0
-        || !c.marks.is_empty()
-        || c.tokens > 0
-        || !c.gate_runs.is_empty()
-        || history.tasks.values().any(|t| {
-            scope.holds(Some(t.mission))
-                && t.assigned_at < window.until
-                && t.closed_at.is_none_or(|cl| cl > window.since)
+pub(crate) fn active_missions(history: &History, window: Window) -> BTreeSet<i64> {
+    let mut out = BTreeSet::new();
+    for t in history.tasks.values() {
+        if t.assigned_at < window.until && t.closed_at.is_none_or(|cl| cl > window.since) {
+            out.insert(t.mission);
+        }
+    }
+    for l in &history.landings {
+        if window.holds(l.at) {
+            out.insert(l.mission);
+        }
+    }
+    for (mid, at) in history
+        .marks
+        .iter()
+        .map(|m| (m.mission, m.at))
+        .chain(history.gate_runs.iter().map(|r| (r.mission, r.at)))
+    {
+        if let Some(id) = mid
+            && window.holds(at)
+        {
+            out.insert(id);
+        }
+    }
+    let mut tok_sum: HashMap<i64, i64> = HashMap::new();
+    for t in history.tokens.iter().filter(|t| window.holds(t.at)) {
+        for &mid in &t.missions {
+            let e = tok_sum.entry(mid).or_insert(0);
+            *e = e.saturating_add(t.count);
+        }
+    }
+    out.extend(
+        tok_sum
+            .into_iter()
+            .filter_map(|(id, s)| (s > 0).then_some(id)),
+    );
+    out
+}
+
+fn merge_intervals(intervals: &[(i64, Option<i64>)], bound: Window) -> Vec<(i64, i64)> {
+    let mut clipped: Vec<(i64, i64)> = intervals
+        .iter()
+        .map(|&(s, e)| (s.max(bound.since), e.unwrap_or(i64::MAX).min(bound.until)))
+        .filter(|(s, e)| s < e)
+        .collect();
+    clipped.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(clipped.len());
+    for (s, e) in clipped {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+fn merged_union_ms(merged: &[(i64, i64)], window: Window) -> i64 {
+    let start = merged.partition_point(|&(_, e)| e <= window.since);
+    let mut total = 0_i64;
+    for &(s, e) in &merged[start..] {
+        if s >= window.until {
+            break;
+        }
+        let (lo, hi) = (s.max(window.since), e.min(window.until));
+        if lo < hi {
+            total = total.saturating_add(hi.saturating_sub(lo));
+        }
+    }
+    total
+}
+
+pub(crate) struct ScopeBuckets {
+    pub(crate) scope: Scope,
+    pub(crate) now: Counts,
+    pub(crate) before: Counts,
+    pub(crate) days: Vec<Counts>,
+}
+
+fn init_counts(history: &History, open_ms: i64, w: Window) -> Counts {
+    Counts {
+        open_ms,
+        live_measured_from: history.live_from.map(|f| f.max(w.since)),
+        live_covered: history.live_from.is_some_and(|f| f <= w.since),
+        queue: history.queue,
+        ..Counts::default()
+    }
+}
+
+struct BucketRouter<'a> {
+    buckets: &'a mut [ScopeBuckets],
+    fleet_idx: Option<usize>,
+    by_mission: &'a HashMap<i64, usize>,
+    win: Window,
+    prev: Window,
+    day_windows: &'a [(String, i64, i64)],
+}
+
+impl BucketRouter<'_> {
+    fn apply_many<F: FnMut(&mut Counts)>(&mut self, missions: &[i64], at: i64, mut f: F) {
+        let in_win = self.win.holds(at);
+        if !in_win && !self.prev.holds(at) {
+            return;
+        }
+        let d_idx = in_win
+            .then(|| {
+                let i = self.day_windows.partition_point(|&(_, _, u)| u <= at);
+                self.day_windows
+                    .get(i)
+                    .filter(|&&(_, s, u)| s <= at && at < u)
+                    .map(|_| i)
+            })
+            .flatten();
+        let idxs = self.fleet_idx.into_iter().chain(
+            missions
+                .iter()
+                .filter_map(|m| self.by_mission.get(m).copied()),
+        );
+        for idx in idxs {
+            let b = &mut self.buckets[idx];
+            if in_win {
+                f(&mut b.now);
+                if let Some(di) = d_idx {
+                    f(&mut b.days[di]);
+                }
+            } else {
+                f(&mut b.before);
+            }
+        }
+    }
+
+    fn apply_now<F: FnMut(&mut Counts)>(&mut self, mission: Option<i64>, at: i64, mut f: F) {
+        if !self.win.holds(at) {
+            return;
+        }
+        for idx in self
+            .fleet_idx
+            .into_iter()
+            .chain(mission.and_then(|m| self.by_mission.get(&m).copied()))
+        {
+            f(&mut self.buckets[idx].now);
+        }
+    }
+}
+
+fn init_scope_buckets(
+    history: &History,
+    scopes: &[Scope],
+    fleet_idx: Option<usize>,
+    by_mission: &HashMap<i64, usize>,
+    win: Window,
+    prev: Window,
+    day_windows: &[(String, i64, i64)],
+) -> Vec<ScopeBuckets> {
+    let both = Window {
+        since: prev.since,
+        until: win.until,
+    };
+    let mut intervals: Vec<Vec<(i64, Option<i64>)>> = vec![Vec::new(); scopes.len()];
+    for t in history.tasks.values() {
+        let iv = (t.assigned_at, t.closed_at);
+        if let Some(fi) = fleet_idx {
+            intervals[fi].push(iv);
+        }
+        if let Some(&mi) = by_mission.get(&t.mission) {
+            intervals[mi].push(iv);
+        }
+    }
+    scopes
+        .iter()
+        .enumerate()
+        .map(|(i, &scope)| {
+            let merged = merge_intervals(&intervals[i], both);
+            let mk = |w: Window| {
+                let mut c = init_counts(history, merged_union_ms(&merged, w), w);
+                if matches!(scope, Scope::Fleet) {
+                    c.verifications = tally_verifications(history, w);
+                }
+                c
+            };
+            ScopeBuckets {
+                scope,
+                now: mk(win),
+                before: mk(prev),
+                days: day_windows
+                    .iter()
+                    .map(|&(_, since, until)| mk(Window { since, until }))
+                    .collect(),
+            }
         })
+        .collect()
+}
+
+fn fold_history(history: &History, r: &mut BucketRouter<'_>) {
+    for l in &history.landings {
+        let seen = history.live_from.is_some_and(|f| f <= l.at);
+        r.apply_many(&[l.mission], l.at, |c| {
+            c.landed += 1;
+            c.lead_ms.push(l.lead_ms);
+            c.first_pass += usize::from(l.quality.is_first_pass());
+            c.clean_first_pass += usize::from(l.quality.is_clean_first_pass());
+            match (l.report_to_live_ms, l.reported_at) {
+                _ if !seen => {}
+                (Some(ms), _) => {
+                    c.report_to_live_ms.push(ms);
+                    c.live_at_landing += usize::from(l.live_when_landed);
+                }
+                (None, Some(_)) => c.not_live += 1,
+                (None, None) => {}
+            }
+        });
+    }
+    for t in history.tasks.values() {
+        if !t.landed
+            && let Some(at) = t.cancelled_at
+        {
+            r.apply_many(&[t.mission], at, |c| c.unlanded_closed += 1);
+        }
+        if let Some(at) = t.closed_at {
+            r.apply_now(Some(t.mission), at, |c| {
+                c.ledger.push(TaskDualLedger::classify(
+                    t.id,
+                    t.quality_rejections,
+                    t.frictions.clone(),
+                    t.landed || t.quality_rejections > 0,
+                ));
+            });
+        }
+    }
+    for m in &history.marks {
+        r.apply_many(m.mission.as_slice(), m.at, |c| {
+            *c.marks.entry(m.kind).or_insert(0) += 1;
+        });
+    }
+    for t in &history.tokens {
+        r.apply_many(&t.missions, t.at, |c| {
+            c.tokens = c.tokens.saturating_add(t.count);
+            *c.by_model.entry(t.model.clone()).or_insert(0) = c
+                .by_model
+                .get(&t.model)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(t.count);
+        });
+    }
+    for g in &history.gate_runs {
+        r.apply_many(g.mission.as_slice(), g.at, |c| {
+            c.gate_runs.push(g.ms);
+            c.owner_gate_runs += usize::from(g.owner);
+            if g.undecided {
+                c.undecided_gate_runs += 1;
+                c.undecided_gate_ms = c.undecided_gate_ms.saturating_add(g.ms);
+            }
+        });
+    }
+    for (at, mission, gain) in &history.ab_gains {
+        r.apply_now(*mission, *at, |c| c.ab_gains.push(gain.clone()));
+    }
+    for exp in &history.ab_experiments {
+        r.apply_now(exp.mission_id, exp.at_ms, |c| {
+            c.ab_experiments.push(exp.clone());
+        });
+    }
+}
+
+/// Single-pass O(N) aggregation of `now`, `before`, and daily `Counts` across all `scopes`.
+pub(crate) fn collect_scope_buckets(
+    history: &History,
+    scopes: &[Scope],
+    win: Window,
+    prev: Window,
+    day_windows: &[(String, i64, i64)],
+) -> Vec<ScopeBuckets> {
+    let mut fleet_idx = None;
+    let mut by_mission = HashMap::with_capacity(scopes.len());
+    for (i, &s) in scopes.iter().enumerate() {
+        match s {
+            Scope::Fleet => fleet_idx = Some(i),
+            Scope::Mission(id) => {
+                by_mission.insert(id, i);
+            }
+        }
+    }
+    let mut buckets = init_scope_buckets(
+        history,
+        scopes,
+        fleet_idx,
+        &by_mission,
+        win,
+        prev,
+        day_windows,
+    );
+    let mut router = BucketRouter {
+        buckets: &mut buckets,
+        fleet_idx,
+        by_mission: &by_mission,
+        win,
+        prev,
+        day_windows,
+    };
+    fold_history(history, &mut router);
+    for b in &mut buckets {
+        b.now.ledger.sort_unstable_by_key(|l| l.task_id);
+        for c in std::iter::once(&mut b.now)
+            .chain(std::iter::once(&mut b.before))
+            .chain(b.days.iter_mut())
+        {
+            c.lead_ms.sort_unstable();
+            c.report_to_live_ms.sort_unstable();
+            c.gate_runs.sort_unstable();
+        }
+    }
+    buckets
 }
 
 pub(crate) fn ratio_milli(numerator: i128, denominator: i128) -> Option<i64> {
