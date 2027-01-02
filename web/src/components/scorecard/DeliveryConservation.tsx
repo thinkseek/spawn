@@ -221,8 +221,11 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
                   ok={ov.wall_law_ok}
                   label={ov.wall_law_ok ? t("相位守恒", "Wall conserved") : t("相位不守恒", "Wall gap")}
                 />
-                <span className={cx("tnum font-mono text-micro", ov.wall_gap_ms === 0 ? "text-muted-foreground" : "text-destructive")}>
-                  wall_gap={ov.wall_gap_ms}ms
+                <span
+                  title="wall_gap_ms"
+                  className={cx("tnum font-mono text-micro", ov.wall_gap_ms === 0 ? "text-muted-foreground" : "text-destructive")}
+                >
+                  {t(`偏差 ${ov.wall_gap_ms}ms`, `wall_gap=${ov.wall_gap_ms}ms`)}
                 </span>
               </>
             }
@@ -269,13 +272,13 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
                 </li>
               ))}
               <li className="flex items-baseline justify-between gap-2 py-1 text-caption">
-                <span className="text-muted-foreground" title="unaccounted_ms">unaccounted_ms</span>
+                <span className="text-muted-foreground" title="unaccounted_ms">{t("未归因时长", "Unaccounted")}</span>
                 <span className="tnum font-mono text-foreground">{formatSpan(ov.wall_clock_ms.unaccounted_ms)}</span>
               </li>
             </ul>
             <p className="tnum border-t border-surface-border pt-2 text-micro text-faint-foreground">
               {t(
-                `Σ10相位 ${formatSpan(ov.wall_clock_ms.accounted_ms)} + unaccounted ${formatSpan(ov.wall_clock_ms.unaccounted_ms)} = ${formatSpan(ov.wall_clock_ms.total_ms)}`,
+                `Σ10 相位 ${formatSpan(ov.wall_clock_ms.accounted_ms)} + 未归因 ${formatSpan(ov.wall_clock_ms.unaccounted_ms)} = ${formatSpan(ov.wall_clock_ms.total_ms)}`,
                 `Σ10 phases ${formatSpan(ov.wall_clock_ms.accounted_ms)} + unaccounted ${formatSpan(ov.wall_clock_ms.unaccounted_ms)} = ${formatSpan(ov.wall_clock_ms.total_ms)}`,
               )}
             </p>
@@ -292,7 +295,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
                   ok={ev.law_ok && ev.unclassified_count === 0}
                   label={ev.law_ok && ev.unclassified_count === 0 ? t("分类完备", "Fully classified") : ev.law_ok ? t("含未分类", "Has unclassified") : t("计数不平", "Count mismatch")}
                 />
-                <span className="tnum text-micro text-muted-foreground">total={ev.total}</span>
+                <span className="tnum text-micro text-muted-foreground">{t(`共 ${ev.total} 条`, `total=${ev.total}`)}</span>
               </>
             }
           />
@@ -315,14 +318,14 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
               ))}
             </ul>
             <div className="flex items-center justify-between gap-2 rounded-md bg-inset/60 px-2.5 py-2 text-caption">
-              <span className="text-muted-foreground" title="unclassified">unclassified</span>
+              <span className="text-muted-foreground" title="unclassified">{t("未分类", "Unclassified")}</span>
               <span data-testid="delivery-unclassified-count" className={cx("tnum font-mono font-semibold", ev.unclassified_count > 0 ? "text-destructive" : "text-success")}>
                 {ev.unclassified_count}
               </span>
             </div>
             <p className="tnum border-t border-surface-border pt-2 text-micro text-faint-foreground">
               {t(
-                `Σ4责任域 ${ev.classified_count} + unclassified ${ev.unclassified_count} = total ${ev.total}`,
+                `Σ4 责任域 ${ev.classified_count} + 未分类 ${ev.unclassified_count} = 共 ${ev.total}`,
                 `Σ4 domains ${ev.classified_count} + unclassified ${ev.unclassified_count} = total ${ev.total}`,
               )}
             </p>
@@ -334,7 +337,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
       <Card className="px-3 py-2.5 text-caption text-muted-foreground sm:px-4" data-testid="delivery-secondary-axes">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
           <span className="tnum">
-            {t("队列", "Queue")} · agent {formatSpan(ov.queue_ms.agent_queue_ms)} / gate {formatSpan(ov.queue_ms.gate_queue_ms)}
+            {t("排队", "Queue")} · {t("代理", "agent")} {formatSpan(ov.queue_ms.agent_queue_ms)} / {t("门禁", "gate")} {formatSpan(ov.queue_ms.gate_queue_ms)}
           </span>
           <span className="tnum">
             {t("人工/系统/歧义介入", "Actors human/system/ambiguous")} · {ov.actors.human}/{ov.actors.system}/{ov.actors.ambiguous}
@@ -343,9 +346,11 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
             {t("活动窗事件", "Activity events")} {actEv.total} · {t("活动窗未分类", "activity unclassified")}{" "}
             <span className={actEv.unclassified_count > 0 ? "font-medium text-destructive" : "text-foreground"}>{actEv.unclassified_count}</span>
           </span>
-          <span className="tnum">
-            {t("活动窗花费", "Activity spend")} {formatUsd(report.activity_window.cost.total_usd)}
-          </span>
+          {report.activity_window.cost.total_usd != null && (
+            <span className="tnum">
+              {t("活动窗花费", "Activity spend")} {formatUsd(report.activity_window.cost.total_usd)}
+            </span>
+          )}
         </div>
       </Card>
 
@@ -363,7 +368,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
                   <th className="px-3 py-2 text-right font-medium">{t("租约空转", "Dangle")}</th>
                   <th className="px-3 py-2 text-right font-medium">{t("沉没成本", "Sunk $")}</th>
                   <th className="px-3 py-2 text-right font-medium">{t("返工成本", "Rework $")}</th>
-                  <th className="px-4 py-2 text-right font-medium">unclassified</th>
+                  <th className="px-4 py-2 text-right font-medium" title="unclassified">{t("未分类", "Unclassified")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-surface-border">

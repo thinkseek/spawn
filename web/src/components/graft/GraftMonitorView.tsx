@@ -334,7 +334,7 @@ export function GraftMonitorView() {
             <Card className="min-w-0">
               <CardHeader
                 title={t("Live Primary 仓库对账", "Live Primary Peer Sync")}
-                meta={`${syncedRepos}/${lp.repos.length} ${t("已对账一致", "reconciled")}${readyRepos > syncedRepos ? ` · ${readyRepos}/${lp.repos.length} ${t("已就绪", "ready")}` : ""} · lands ${lp.totals.lands_ok} · train ${lp.totals.train_executes} · queued ${lp.totals.changes_queued}`}
+                meta={`${syncedRepos}/${lp.repos.length} ${t("已对账一致", "reconciled")}${readyRepos > syncedRepos ? ` · ${readyRepos}/${lp.repos.length} ${t("已就绪", "ready")}` : ""} · ${t(`落地 ${lp.totals.lands_ok} · 列车 ${lp.totals.train_executes} · 排队 ${lp.totals.changes_queued}`, `lands ${lp.totals.lands_ok} · train ${lp.totals.train_executes} · queued ${lp.totals.changes_queued}`)}`}
               />
               {lp.error && <div className="p-3"><NoticeBanner tone="fail">{lp.error}</NoticeBanner></div>}
               <div data-allow-x-scroll="true" className="overflow-x-auto">

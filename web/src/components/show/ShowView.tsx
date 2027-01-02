@@ -157,13 +157,14 @@ function MobileTopology({ stage }: { stage: Stage }) {
 
 function Numbers({ numbers }: { numbers: ShowNumbers }) {
   const { t } = useLocale();
-  const rate = numbers.passRate === null ? "—" : `${Math.round(numbers.passRate * 100)}%`;
   const items: [string, string][] = [
     [String(numbers.running), t("运行中 Agent", "agents running")],
     [String(numbers.perMinute), t("事件 / 分钟", "events / min")],
     [String(numbers.landed), t("今日落地", "landed today")],
-    [rate, t("门禁通过率", "gate pass rate")],
   ];
+  if (numbers.passRate !== null) {
+    items.push([`${Math.round(numbers.passRate * 100)}%`, t("门禁通过率", "gate pass rate")]);
+  }
   return (
     <dl className="grid grid-cols-2 gap-x-6 gap-y-3 px-4 pt-4 sm:pointer-events-none sm:absolute sm:top-6 sm:left-8 sm:flex sm:flex-wrap sm:gap-x-14 sm:gap-y-4 sm:p-0">
       {items.map(([value, label]) => (

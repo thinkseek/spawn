@@ -556,7 +556,7 @@ export function SystemStatusHero(p: {
               <a
                 href="#/inbox"
                 data-testid="home-ops-inbox-link"
-                className={cx(BTN_PRIMARY, "ml-auto justify-center gap-1 sm:ml-0", FOCUS_RING)}
+                className={cx(bannerShown ? BTN_SUBTLE : BTN_PRIMARY, "ml-auto justify-center gap-1 sm:ml-0", FOCUS_RING)}
               >
                 <span>{t("统一查看与处置", "View & handle in Inbox")}</span>
                 <ArrowRight size={12} aria-hidden="true" />
