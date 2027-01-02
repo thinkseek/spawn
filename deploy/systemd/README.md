@@ -28,6 +28,7 @@ the deployed controller tree.
 | `spawn-upgrade-watchdog` (`.timer`) | `spawn ops watchdog`: post-upgrade rollback watchdog flipping `current -> previous` after `--failure-threshold` (default `3`) failed probes | Oneshot, every 30s |
 | `spawn-maintenance` (`.timer`) | Hourly `spawn ops maintenance`: dead gate scratch, dump pruning (>5), test catalog `VACUUM (ANALYZE)`, stale workspace/worker cleanup ([docs/storage.md](../../docs/storage.md#disk-room)) | Oneshot, hourly |
 | `spawn-ops-patrol` (`.timer`) | Every 5m `spawn ops patrol`: host snapshot (`~/.local/state/spawn/ops-health-snapshot.txt`) and debounced wake of `agent_resident_ops` (takeover to `agent_supervisor` past 900s) | Oneshot, every 5m |
+| `spawn-evolve-patrol` (`.timer`) | Every 6h `spawn evolve patrol`: parallel Cairn fleet SMT/proof check, `eval-router` holdout/vault gates, coupling scan, and 12h cross-family white-box red-team probe into `~/.local/state/spawn/evolve-patrol/` | Oneshot, every 6h (+15m jitter) |
 | `spawn-gc` (`.timer`) | Every 15m `spawn gc --apply --json`: 3-layer DB/artifact/release GC (`Nice=19`, `IOSchedulingClass=idle`, `MemoryMax=128M`; [docs/storage.md](../../docs/storage.md#systemic-auto-gc)) | Oneshot, `*:0/15` + 60s jitter |
 | `spawn-session-backup*` (`.timer`) | Root **system** units (`deploy/systemd/system/`) running `deploy/session-backup.sh` (`thin --dry-run`) and daily drill | Oneshot, every 15m / drill `05:30` |
 

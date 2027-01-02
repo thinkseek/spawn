@@ -117,3 +117,31 @@ fn disposable_worktree_applies_patch_and_cleans_up_on_drop() {
     assert!(!wt_path.exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn patrol_helpers_slice_rules_and_bound_history_jsonl() {
+    use super::patrol::{append_bounded_jsonl, slice_classifier_rules};
+
+    let sample = "preamble\nconst SECURITY_STEMS: &[&str] = &[\"auth\"];\nfn classify() {}\npub const REPROBE_INTERVAL_MS: i64 = 1;\ntail\n";
+    let sliced = slice_classifier_rules(sample);
+    assert!(sliced.starts_with("const SECURITY_STEMS"));
+    assert!(sliced.contains("fn classify()"));
+    assert!(!sliced.contains("REPROBE_INTERVAL_MS"));
+
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-evolve-patrol-test-{}-{}",
+        std::process::id(),
+        spawn_core::server_error::now_ms()
+    ));
+    let hist = dir.join("history.jsonl");
+    for i in 1..=5 {
+        append_bounded_jsonl(&hist, &format!("{{\"n\":{i}}}"), 3).unwrap();
+    }
+    let lines: Vec<String> = fs::read_to_string(&hist)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["{\"n\":3}", "{\"n\":4}", "{\"n\":5}"]);
+    let _ = fs::remove_dir_all(&dir);
+}
