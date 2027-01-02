@@ -4731,7 +4731,10 @@ impl<'a> VerdictSink<'a> {
             }
             failure @ (GateFailure::HostFault { .. }
             | GateFailure::MemoryLimit { .. }
-            | GateFailure::ValidatorDefect { .. }) => {
+            | GateFailure::ValidatorDefect { .. }
+            | GateFailure::Aborted { .. })
+                if matches!(kind, SettlementKind::HostFault) =>
+            {
                 attach(self.judge.gate_host_fault(mission, task.id, &failure), true)
             }
             GateFailure::CannotJudge {
@@ -4778,7 +4781,7 @@ pub(crate) fn settlement_kind_for_failure(failure: &GateFailure) -> SettlementKi
         | GateFailure::MemoryLimit { .. }
         | GateFailure::ValidatorDefect { .. }
         | GateFailure::CannotJudge { .. } => SettlementKind::HostFault,
-        GateFailure::Aborted { reason, .. } if reason.contains(remote::REMOTE_REQUIRED) => {
+        GateFailure::Aborted { reason, .. } if verdicts::is_remote_required_reason(reason) => {
             SettlementKind::HostFault
         }
         GateFailure::Timeout
@@ -4791,14 +4794,7 @@ pub(crate) fn settlement_kind_for_failure(failure: &GateFailure) -> SettlementKi
 
 pub(crate) fn settlement_kind_for_record(verdict: &str, fields: &Value) -> SettlementKind {
     match verdict {
-        "aborted"
-            if fields
-                .get("reason")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.contains(remote::REMOTE_REQUIRED)) =>
-        {
-            SettlementKind::HostFault
-        }
+        "aborted" if verdicts::is_remote_required_fields(fields) => SettlementKind::HostFault,
         "aborted" => SettlementKind::CandidateAborted,
         "no_room" => SettlementKind::NoRoom,
         "stale" => SettlementKind::Stale,
