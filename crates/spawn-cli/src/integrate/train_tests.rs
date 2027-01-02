@@ -239,8 +239,7 @@ fn resolve_active_train_supports_midflight_head_chain_and_tree_equivalent_rollov
     assert_eq!(rolled.depth_used, 1);
 }
 
-#[test]
-fn midflight_train_rejects_shares_server_broken_chain_depth_cap_gates_and_duplicates() {
+fn sample_running_pair() -> (RunningSlot, RunningSlot) {
     let lease = |p: &str| FileLockLease {
         path: LeasePath::File(RepoPath::new(p).unwrap()),
         mode: LeaseMode::Exclusive,
@@ -263,8 +262,12 @@ fn midflight_train_rejects_shares_server_broken_chain_depth_cap_gates_and_duplic
         },
         leases: vec![lease("src/b.rs")],
     };
+    (head, spec1)
+}
 
-    // Fail-closed resolve_active_train rejections:
+#[test]
+fn midflight_train_rejects_shares_server_broken_chain_and_depth_cap() {
+    let (head, spec1) = sample_running_pair();
     assert!(
         resolve_active_train("m0", (4, true), std::slice::from_ref(&head), |a, b| a == b).is_none(),
         "shares_server must reject attachment"
@@ -298,8 +301,11 @@ fn midflight_train_rejects_shares_server_broken_chain_depth_cap_gates_and_duplic
         resolve_active_train("m0", (4, false), &[], |a, b| a == b).is_none(),
         "empty running slots must return None"
     );
+}
 
-    // Fail-closed speculative_admissible checks in start_ready:
+#[test]
+fn speculative_admissible_rejects_gates_cap_duplicates_and_unseeded_base() {
+    let (head, spec1) = sample_running_pair();
     let bases = HashSet::from(["c1".to_string()]);
     assert!(speculative_admissible(
         (102, "c1"),
