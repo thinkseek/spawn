@@ -24,14 +24,16 @@ import { masterBody, masterVerdict } from "../../master";
 import { formatPct, relativeTime } from "../../format";
 import { formatMemBytes, type HardwareNode, type HardwareResponse } from "../../hardware";
 import { storageBreakdown, type BackupsHealth, type StorageHealth } from "../../resources";
-import { alertTitle, conflictText, localizeHaltReason, taskLabelText } from "../../home";
+import { CRITIC_BRIEF_PATH, alertActionHint, alertTitle, conflictText, localizeHaltReason, taskLabelText } from "../../home";
 import { handlerDisplay, recoveryToneClass, type HandlerKind } from "../../taskRecovery";
 import {
   MISSION_BADGE,
   bucketWords,
+  clusterSlotTotals,
   clusterWords,
   diagnosticHref,
   doingText,
+  formatNodeSlots,
   gib,
   groupOpsAlerts,
   homeAgentName,
@@ -42,6 +44,7 @@ import {
   reasonTone,
   reasonWords,
   subjectWords,
+  summarizeActiveAgents,
   supervisorBadge,
   supervisorLine,
   type AgentsSummary,
@@ -290,25 +293,20 @@ function OpsHandlingPanel({ items }: { items: readonly AutoHandledAlert[] }) {
         </button>
       </div>
       <ul className="mt-2 divide-y divide-surface-border/70">
-        {items.map((item) => (
-          <li key={item.key} className="flex flex-wrap items-baseline gap-2 py-1.5 first:pt-0 last:pb-0">
-            <a
-              href={diagnosticHref(item.kind)}
-              className={cx("font-medium text-foreground hover:underline", FOCUS_RING)}
-            >
-              {alertTitle(item, null, locale)}
-            </a>
-            <span className={cx(PILL, TONE_CHIP.info)}>{opsHandlerLabel(item.handler, locale)}</span>
-            {item.fired_at_ms !== null && (
-              <span className="tnum text-micro text-faint-foreground">{sinceText(item.fired_at_ms, locale)}</span>
-            )}
-            {item.text && (
-              <span className="min-w-0 flex-1 truncate text-micro text-muted-foreground" title={item.text}>
-                {item.text}
-              </span>
-            )}
-          </li>
-        ))}
+        {items.map((item) => {
+          const hint = alertActionHint(item, locale);
+          const detail = hint && !item.text.includes(CRITIC_BRIEF_PATH) ? (item.text ? `${item.text} · ${hint}` : hint) : item.text;
+          return (
+            <li key={item.key} className="flex flex-wrap items-baseline gap-2 py-1.5 first:pt-0 last:pb-0">
+              <a href={diagnosticHref(item.kind)} className={cx("font-medium text-foreground hover:underline", FOCUS_RING)}>
+                {alertTitle(item, null, locale)}
+              </a>
+              <span className={cx(PILL, TONE_CHIP.info)}>{opsHandlerLabel(item.handler, locale)}</span>
+              {item.fired_at_ms !== null && <span className="tnum text-micro text-faint-foreground">{sinceText(item.fired_at_ms, locale)}</span>}
+              {detail && <span className="min-w-0 flex-1 truncate text-micro text-muted-foreground" title={detail}>{detail}</span>}
+            </li>
+          );
+        })}
       </ul>
       {historyOpen && (
         <div className="mt-2.5 border-t border-surface-border pt-2">
@@ -367,6 +365,7 @@ export function SystemStatusHero(p: {
   );
   const toneMeta = SYSTEM_TONE_META[status.tone] ?? SYSTEM_TONE_META.healthy;
   const nodes = clusterWords(cluster.topology, locale);
+  const fleetSlots = useMemo(() => clusterSlotTotals(cluster.nodes), [cluster.nodes]);
   const { memory, disk } = status.host_resources;
   const alwaysOnDown = alwaysOn.missing.length > 0;
   const incomplete = freshness?.incomplete ?? [];
@@ -430,7 +429,10 @@ export function SystemStatusHero(p: {
           </button>
           <span className="text-surface-border" aria-hidden="true">·</span>
           <button type="button" onClick={onShowAgents} data-testid="tile-agents" className={statBtn}>
-            <span className="font-semibold text-foreground">{agents.running}</span>
+            <span className="font-semibold text-foreground">
+              {agents.running}
+              {fleetSlots && fleetSlots.agent_total > 0 && <span className="font-normal text-faint-foreground">/{fleetSlots.agent_total}</span>}
+            </span>
             <span>{t("运行中", "working")}</span>
           </button>
           <span className="text-surface-border" aria-hidden="true">·</span>
@@ -653,10 +655,11 @@ export function SystemStatusHero(p: {
           testId="tile-agents"
           icon={<Bot size={12} aria-hidden="true" />}
           label={t("活跃 Agents", "Active Agents")}
-          figure={agents.running}
+          figure={fleetSlots && fleetSlots.agent_total > 0 ? `${agents.running}/${fleetSlots.agent_total}` : agents.running}
           sub={
             <>
               {t(`运行中 · 共 ${agents.total} · 空闲 ${agents.idle}`, `working · ${agents.total} total · ${agents.idle} idle`)}
+              {fleetSlots && fleetSlots.gate_total > 0 && <span className="ml-1 text-faint-foreground">· Gate {fleetSlots.gate_used}/{fleetSlots.gate_total}</span>}
               {!bannerShown && agents.waiting_human > 0 && (
                 <span className="ml-1 font-medium text-warning">
                   · {t(`等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`)}
@@ -976,14 +979,14 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
     () => new Map<string, HardwareNode>((cachedHardware?.nodes ?? []).map((e) => [e.name, e])),
     [cachedHardware],
   );
-  const { liveCount, allWell } = useMemo(() => {
+  const { liveCount, allWell, fleetSlotsText } = useMemo(() => {
     let live = 0;
     let well = true;
     for (const n of cluster.nodes) {
       if (n.state === "live") live += 1;
       else if (!(n.state === "lost" && nodeAvailability(n).kind === "intermittent")) well = false;
     }
-    return { liveCount: live, allWell: well };
+    return { liveCount: live, allWell: well, fleetSlotsText: formatNodeSlots(clusterSlotTotals(cluster.nodes)) };
   }, [cluster.nodes]);
   if (cluster.nodes.length === 0) return null;
 
@@ -992,10 +995,11 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
       icon={<Server size={14} />}
       title={t("节点实时矩阵", "Cluster Nodes")}
       meta={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge tone={allWell ? "success" : "warning"}>
             {t(`${liveCount}/${cluster.nodes.length} 在线`, `${liveCount}/${cluster.nodes.length} live`)}
           </Badge>
+          {fleetSlotsText && <Badge tone="neutral"><span className="tnum font-mono" data-testid="cluster-slots-total">{fleetSlotsText}</span></Badge>}
           <Button
             variant="ghost"
             size="sm"
@@ -1011,6 +1015,7 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
         {cluster.nodes.map((node) => {
           const tone = nodeStateTone(node);
           const hw = hwByName.get(node.name) ?? null;
+          const slotLine = formatNodeSlots(node.slots);
           return (
             <button
               key={node.name}
@@ -1052,6 +1057,12 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
                   <HeartbeatAge ms={node.last_seen_ms} locale={locale} />
                 </span>
               </div>
+              {slotLine && (
+                <div data-testid="node-slots" className="tnum flex items-center justify-between gap-2 border-t border-surface-border/60 pt-1.5 text-micro">
+                  <span className="text-faint-foreground">{t("槽位", "Slots")}</span>
+                  <span className="truncate font-mono text-foreground" title={slotLine}>{slotLine}</span>
+                </div>
+              )}
               {hw && (
                 <div className="tnum space-y-1 border-t border-surface-border/60 pt-1.5 text-micro">
                   <MetricBar
@@ -1304,6 +1315,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                 <span className="shrink-0 font-semibold text-success">{t("验交付", "Verify")} →</span>
               </button>
             ))}
+            {readyTasks.length > 6 && <span className="tnum inline-flex items-center rounded-chip bg-surface/80 px-2 py-1 text-micro font-medium text-muted-foreground">+{readyTasks.length - 6}</span>}
           </div>
         </div>
       )}
@@ -1383,7 +1395,11 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                           (acc, tk) => (tk.since_ms !== null && (acc === null || tk.since_ms < acc) ? tk.since_ms : acc),
                           null,
                         );
-                        const ids = entry.tasks.map((tk) => (tk.task_id !== null ? `T${tk.task_id}` : "T?")).join("·");
+                        const allIds = entry.tasks.map((tk) => (tk.task_id !== null ? `T${tk.task_id}` : "T?"));
+                        const ids =
+                          allIds.length > 4
+                            ? `${allIds.slice(0, 4).join("·")} +${allIds.length - 4}`
+                            : allIds.join("·");
                         return (
                           <li key={`grp:${entry.title}:${ids}`}>
                             <button type="button" onClick={openProject} className={TASK_ROW_BTN}>
@@ -1501,6 +1517,8 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
   if (total === 0) return null;
   const visibleRows = expanded.active ? rows : rows.slice(0, HOME_AGENTS_PREVIEW);
   const hiddenActive = rows.length - visibleRows.length;
+  const breakdown = rows.length > HOME_AGENTS_PREVIEW ? summarizeActiveAgents(rows) : null;
+  const hasBreakdown = breakdown !== null && (breakdown.nodes.length > 0 || breakdown.engines.length > 0);
   const foldedLine = (agents: typeof idle, label: string, tone: string, key: "idle" | "unreach", title?: string) => {
     if (agents.length === 0) return null;
     const isExp = expanded[key];
@@ -1542,6 +1560,14 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
         </div>
       }
     >
+      {hasBreakdown && (
+        <div data-testid="agents-node-breakdown" className="tnum mb-2 flex flex-wrap items-center gap-1.5 border-b border-surface-border pb-2 text-micro">
+          {breakdown.nodes.slice(0, 6).map((item) => <span key={`n:${item.label}`} className="rounded-chip bg-inset px-2 py-0.5 font-mono font-medium text-foreground">{item.label} ×{item.count}</span>)}
+          {breakdown.nodes.length > 6 && <span className="rounded-chip bg-inset px-1.5 py-0.5 text-muted-foreground">+{breakdown.nodes.length - 6}</span>}
+          {breakdown.nodes.length > 0 && breakdown.engines.length > 0 && <span className="text-surface-border" aria-hidden="true">·</span>}
+          {breakdown.engines.slice(0, 4).map((item) => <span key={`e:${item.label}`} className="rounded-chip bg-inset/70 px-1.5 py-0.5 font-mono text-muted-foreground">{item.label} ×{item.count}</span>)}
+        </div>
+      )}
       {visibleRows.length > 0 && (
         <ul className="divide-y divide-surface-border">
           {visibleRows.map((agent) => {

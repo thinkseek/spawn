@@ -8,11 +8,14 @@ import type {
   UpgradeLifecycle,
 } from "./versionSkew.ts";
 import {
+  CRITIC_BRIEF_PATH,
   ageText,
+  alertActionHint,
   alertTitle,
   escalationTitle,
   haltWords,
   humanizeEscalationLine,
+  isCriticNeededAlert,
   localizeEscalationLabel,
   oneLine,
   taskLabelText,
@@ -173,17 +176,16 @@ const readTopology = (v: unknown, p: string) => {
 
 const readNodeKind = S.oneOf(NODE_KINDS);
 const readNodeState = S.oneOf(NODE_STATES);
+const readNodeSlots = S.obj({ agent_used: "n", agent_total: "n", gate_used: "n", gate_total: "n" });
+export type NodeSlotUsage = ReturnType<typeof readNodeSlots>;
 
 const readHomeNode = (v: unknown, p: string) => {
   const n = R(v, p);
+  const slots = n.opt("slots", readNodeSlots) ?? undefined;
   return {
-    ...n.fields({
-      name: "s",
-      kind: readNodeKind,
-      state: readNodeState,
-      last_seen_ms: "n?",
-    }),
+    ...n.fields({ name: "s", kind: readNodeKind, state: readNodeState, last_seen_ms: "n?" }),
     always_on: n.o.always_on === undefined ? true : n.bool("always_on"),
+    slots,
   };
 };
 
@@ -612,6 +614,37 @@ export const nodeAvailability = (
   node: Pick<HomeNodeSummary, "always_on">,
 ): NodeAvailabilityClass => (node.always_on ? { kind: "always_on" } : { kind: "intermittent" });
 
+export function formatNodeSlots(slots: NodeSlotUsage | null | undefined): string | null {
+  if (!slots) return null;
+  const parts = [
+    slots.agent_total > 0 ? `Agent ${slots.agent_used}/${slots.agent_total}` : null,
+    slots.gate_total > 0 ? `Gate ${slots.gate_used}/${slots.gate_total}` : null,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+export function clusterSlotTotals(nodes: readonly Pick<HomeNodeSummary, "state" | "slots">[]): NodeSlotUsage | null {
+  let agent_used = 0, agent_total = 0, gate_used = 0, gate_total = 0;
+  for (const n of nodes) {
+    if (n.state === "lost" || !n.slots) continue;
+    agent_used += n.slots.agent_used; agent_total += n.slots.agent_total;
+    gate_used += n.slots.gate_used; gate_total += n.slots.gate_total;
+  }
+  return agent_total > 0 || gate_total > 0 ? { agent_used, agent_total, gate_used, gate_total } : null;
+}
+
+export function summarizeActiveAgents(agents: readonly Pick<HomeAgentSummary, "remote">[]) {
+  const byNode = new Map<string, number>(), byEngine = new Map<string, number>();
+  for (const a of agents) {
+    const node = a.remote?.node?.trim(), engine = a.remote?.engine?.trim();
+    if (node) byNode.set(node, (byNode.get(node) ?? 0) + 1);
+    if (engine) byEngine.set(engine, (byEngine.get(engine) ?? 0) + 1);
+  }
+  const sort = (m: Map<string, number>) =>
+    [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([label, count]) => ({ label, count }));
+  return { nodes: sort(byNode), engines: sort(byEngine) };
+}
+
 export const normalizeHome = (value: unknown): Home => readHome(value, "home");
 
 const GIB = 1024 ** 3;
@@ -663,6 +696,7 @@ export const diagnosticHref = (kind: string): string =>
 
 interface OpsAlertGroup {
   id: string;
+  key: string;
   kind: string;
   subject: string;
   count: number;
@@ -671,6 +705,7 @@ interface OpsAlertGroup {
 
 interface OpsHandlingGroup {
   id: string;
+  key: string;
   kind: string;
   subject: string;
   count: number;
@@ -683,15 +718,18 @@ export const isOpsReason = (
 ): reason is Extract<HealthReason, { kind: "ops_alert" | "outage_alert" }> =>
   reason.kind === "ops_alert" || reason.kind === "outage_alert";
 
+const opsAlertGroupId = (a: { key: string; kind: string; subject: string }) =>
+  `${a.kind}${isCriticNeededAlert(a) ? ":critic_needed" : ""}\n${a.subject}`;
+
 export function groupOpsAlerts(reasons: readonly HealthReason[]): OpsAlertGroup[] {
   const byId = new Map<string, OpsAlertGroup>();
   for (const reason of reasons) {
     if (!isOpsReason(reason)) continue;
     for (const a of reason.alerts) {
-      const id = `${a.kind}\n${a.subject}`;
+      const id = opsAlertGroupId(a);
       const prev = byId.get(id);
       if (prev) prev.count += 1;
-      else byId.set(id, { id, kind: a.kind, subject: a.subject, count: 1, href: diagnosticHref(a.kind) });
+      else byId.set(id, { id, key: a.key, kind: a.kind, subject: a.subject, count: 1, href: diagnosticHref(a.kind) });
     }
   }
   return [...byId.values()];
@@ -700,10 +738,10 @@ export function groupOpsAlerts(reasons: readonly HealthReason[]): OpsAlertGroup[
 export function groupOpsHandling(items: readonly AutoHandledAlert[]): OpsHandlingGroup[] {
   const byId = new Map<string, OpsHandlingGroup>();
   for (const item of items) {
-    const id = `${item.kind}\n${item.subject}`;
+    const id = opsAlertGroupId(item);
     const prev = byId.get(id);
     if (prev) prev.count += 1;
-    else byId.set(id, { id, kind: item.kind, subject: item.subject, count: 1, handler: item.handler, href: diagnosticHref(item.kind) });
+    else byId.set(id, { id, key: item.key, kind: item.kind, subject: item.subject, count: 1, handler: item.handler, href: diagnosticHref(item.kind) });
   }
   return [...byId.values()];
 }
@@ -996,12 +1034,12 @@ export function subjectWords(
         full: null,
       };
     }
-    case "alert":
-      return {
-        title: alertTitle({ kind: s.alert_kind, subject: s.subject }, null, locale),
-        detail: s.text,
-        full: null,
-      };
+    case "alert": {
+      const ref = { key: s.alert_key, kind: s.alert_kind, subject: s.subject };
+      const hint = alertActionHint(ref, locale);
+      const detail = hint && !s.text.includes(CRITIC_BRIEF_PATH) ? (s.text ? `${s.text} · ${hint}` : hint) : s.text;
+      return { title: alertTitle(ref, null, locale), detail, full: null };
+    }
     case "task_stall":
       return {
         title:
