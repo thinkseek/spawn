@@ -1,21 +1,18 @@
 {
   "schema": "cairn.proof.v1",
-  "backend": null,
-  "compiler": null,
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
   "sources": [
-    {
-      "path": "canary_routing.ca",
-      "sha256": "07a7cc4ee40cb45e72b09a700d86e7ed3ffa51260a757d691a1b7f11779b5670"
-    }
+    {"path": "canary_routing.ca", "sha256": "07a7cc4ee40cb45e72b09a700d86e7ed3ffa51260a757d691a1b7f11779b5670"}
   ],
-  "canonical_ir_sha256": null,
-  "verify_llvm_ir_sha256": null,
-  "release_llvm_ir_sha256": null,
-  "header_sha256": null,
+  "canonical_ir_sha256": "293702af5dcc2d678e0f7b5540f68029c27767b7e102254d520ab909fb581ae4",
+  "verify_llvm_ir_sha256": "139e8bcb7bdc780cffa11022d5044753314939c35fd6bb12f3288ac3d165c7a4",
+  "release_llvm_ir_sha256": "ef0707a0b2311a0b9d5b9a1870db995b19c55e1731113228a80cf4ba476e6bd0",
+  "header_sha256": "84a181415da8a72c9695d709edd4d13dd82a61f16cafd9686d0832bedf3da708",
   "emitted_targets": ["rust"],
-  "rust_sha256": "f8ab3e9219779ba017cb64c63c92198e77cb21c5f1bfd185bb2d6f7f66487aff",
-  "native_archive_sha256": null,
-  "verified_cases": null,
+  "rust_sha256": "17bf154a4f4ca0840b784e1b06b92a45677b15a787cf323359f6cceb2d9ca4f5",
+  "native_archive_sha256": "9b293e8ec0edb593765f8997a46e2d40bd6326aa464348d9cfadddc61a68059c",
+  "verified_cases": 197652,
   "extern_policy": "require_real",
   "extern_stubbed": [],
   "extern_inputs": [],

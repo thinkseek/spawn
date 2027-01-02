@@ -73,7 +73,7 @@ op classify_wrapper_disposition(wrapper: WrapperKind, has_exit_code: bool, exit_
   rule   when wrapper == WrapperKind.QuotaExhausted || wrapper == WrapperKind.RateLimited || wrapper == WrapperKind.AuthFailure || wrapper == WrapperKind.AuthRevoked => out == WrapperDisposition.Dead
   rule   when wrapper == WrapperKind.SandboxFailed && has_exit_code && (exit_code == 0i64 || (exit_code == 125i64 && seconds >= 60i64)) => out == WrapperDisposition.HandbackRequeue
   rule   when wrapper == WrapperKind.SandboxFailed && (!has_exit_code || (exit_code != 0i64 && !(exit_code == 125i64 && seconds >= 60i64))) => out == WrapperDisposition.NodeFault
-  rule   when wrapper == WrapperKind.ScratchBudgetExceeded || wrapper == WrapperKind.PaneKilled || wrapper == WrapperKind.Unknown => out == WrapperDisposition.NodeFault
+  rule   when wrapper == WrapperKind.ScratchBudgetExceeded || wrapper == WrapperKind.PaneKilled || wrapper == WrapperKind.FetchFailed || wrapper == WrapperKind.DigestMismatch || wrapper == WrapperKind.InputsMissing || wrapper == WrapperKind.ScenariosMismatch || wrapper == WrapperKind.RequiresNotHeld || wrapper == WrapperKind.FloorOverCap || wrapper == WrapperKind.MountFailed || wrapper == WrapperKind.ForbiddenPathReadable || wrapper == WrapperKind.CapDropFailed || wrapper == WrapperKind.PopulateFailed || wrapper == WrapperKind.UnsupportedKind || wrapper == WrapperKind.Unknown => out == WrapperDisposition.NodeFault
 {
   match wrapper {
     WrapperKind.TmpfsBudgetExceeded | WrapperKind.AgentDrained => { return WrapperDisposition.Requeue; }

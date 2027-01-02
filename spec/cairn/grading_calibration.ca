@@ -126,6 +126,7 @@ op below_demote_percent(clean_pass: i64, total: i64) -> bool
   rule   when total == 8i64 => out == (clean_pass < 5i64)
   rule   when total == 9i64 => out == (clean_pass < 6i64)
   rule   when total == 10i64 => out == (clean_pass < 6i64)
+  rule   when total > 0i64 && clean_pass > 0i64 && clean_pass < total => out == (clean_pass < (total / 5i64) * 3i64 + (total % 5i64 * 3i64 + 4i64) / 5i64)
 {
   if total <= 0i64 {
     return false;
@@ -164,6 +165,7 @@ op at_restore_percent(clean_pass: i64, total: i64) -> bool
   rule   when total == 8i64 => out == (clean_pass >= 8i64)
   rule   when total == 9i64 => out == (clean_pass >= 9i64)
   rule   when total == 10i64 => out == (clean_pass >= 9i64)
+  rule   when total > 0i64 && clean_pass > 0i64 && clean_pass < total => out == (clean_pass >= total - total / 10i64)
 {
   if total <= 0i64 {
     return false;
@@ -207,6 +209,7 @@ op below_onboarded(calibrated: SkillGrade, onboarded: OnboardedGrade) -> bool
   rule   when calibrated == SkillGrade.L3 => out == false
   rule   when calibrated == SkillGrade.L1 && (onboarded == OnboardedGrade.OnboardedL2 || onboarded == OnboardedGrade.OnboardedL3) => out == true
   rule   when calibrated == SkillGrade.L2 && onboarded == OnboardedGrade.OnboardedL3 => out == true
+  rule   when calibrated == SkillGrade.L2 && onboarded == OnboardedGrade.OnboardedL2 => out == false
 {
   match onboarded {
     OnboardedGrade.None => { return false; }
@@ -237,6 +240,7 @@ op decide_calibration(
   rule   when out == CalibrationAction.Demote => eligibility == PresetEligibility.Eligible && total >= 5i64 && calibrated != SkillGrade.L1 && (below_demote_percent(clean_pass, total) || tail_breach)
   rule   when out == CalibrationAction.Disable => eligibility == PresetEligibility.Eligible && total >= 5i64 && calibrated == SkillGrade.L1 && (below_demote_percent(clean_pass, total) || tail_breach)
   rule   when out == CalibrationAction.Restore => eligibility == PresetEligibility.Eligible && below_onboarded(calibrated, onboarded) && total >= 8i64 && timeout_count == 0i64 && !tail_breach && at_restore_percent(clean_pass, total)
+  rule   when eligibility == PresetEligibility.Eligible && total >= 8i64 && !tail_breach && !below_demote_percent(clean_pass, total) && at_restore_percent(clean_pass, total) && !(below_onboarded(calibrated, onboarded) && timeout_count == 0i64) => out == CalibrationAction.HoldWithinBand
 {
   match eligibility {
     PresetEligibility.Locked => { return CalibrationAction.HoldLocked; }

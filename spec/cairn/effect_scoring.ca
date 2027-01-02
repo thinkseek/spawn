@@ -70,6 +70,7 @@ op is_zero_cash(
   rule   when !billing_priced => out == false
   rule   when billing_priced && incremental_cash_micro_usd == 0i64 && subscription_opportunity_micro_usd == 0i64 => out == true
   rule   when out == true => billing_priced && incremental_cash_micro_usd == 0i64 && subscription_opportunity_micro_usd == 0i64
+  rule   when billing_priced && (incremental_cash_micro_usd != 0i64 || subscription_opportunity_micro_usd != 0i64) => out == false
 {
   return billing_priced && incremental_cash_micro_usd == 0i64 && subscription_opportunity_micro_usd == 0i64;
 }

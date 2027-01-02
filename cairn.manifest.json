@@ -1,0 +1,151 @@
+{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "agent_control_lease",
+      "proof": "spec/cairn/agent_control_lease.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cli/src/serve/agent_lease_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "baseline_ttl_fence",
+      "proof": "spec/cairn/baseline_ttl_fence.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cli/src/serve/feature_map/baseline_ttl_fence_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "canary_routing",
+      "proof": "spec/cairn/canary_routing.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cli/src/grading/canary_routing_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "cas_gc_fence",
+      "proof": "spec/cairn/cas_gc_fence.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cas/src/cas_gc_fence_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "effect_scoring",
+      "proof": "spec/cairn/effect_scoring.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/grading/resource_router/effect_scoring_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "feature_priority",
+      "proof": "spec/cairn/feature_priority.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/feature_priority_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "feature_truth_rollup",
+      "proof": "spec/cairn/feature_truth_rollup.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cli/src/serve/feature_map/feature_truth_rollup_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "gate_pregate_scheduler",
+      "proof": "spec/cairn/gate_pregate_scheduler.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cli/src/integrate/gate_pregate_scheduler_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "grading_calibration",
+      "proof": "spec/cairn/grading_calibration.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/grading/calibration_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "l0_budget",
+      "proof": "spec/cairn/l0_budget.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/l0_budget/cairn_verified.rs",
+      "strict_targets": false,
+      "require_real_externs": true
+    },
+    {
+      "name": "lease_fence",
+      "proof": "spec/cairn/lease_fence.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/node_proto/lease_fence_verified.rs",
+      "strict_targets": false,
+      "require_real_externs": true
+    },
+    {
+      "name": "mission_halt_fence",
+      "proof": "spec/cairn/mission_halt_fence.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/verified/mission_halt_fence.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "ops_triage",
+      "proof": "spec/cairn/ops_triage.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cli/src/ops/ops_triage_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "result_outcome",
+      "proof": "spec/cairn/result_outcome.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/node_proto/result_outcome_verified.rs",
+      "strict_targets": false,
+      "require_real_externs": true
+    },
+    {
+      "name": "task_recovery_aimd",
+      "proof": "spec/cairn/task_recovery_aimd.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/task_recovery_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "three_pillar_score",
+      "proof": "spec/cairn/three_pillar_score.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-cli/src/grading/three_pillar_score_verified.rs",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "tier_watermarks",
+      "proof": "spec/cairn/tier_watermarks.proof.json",
+      "source_root": "spec/cairn",
+      "rust": "crates/spawn-core/src/node_proto/tier_watermarks_verified.rs",
+      "strict_targets": false,
+      "require_real_externs": true
+    },
+    {
+      "name": "intent",
+      "proof": "spec/intent/cairn.proof.json",
+      "source_root": "spec/intent",
+      "rust": "crates/spawn-core/src/verified/cairn_verified.rs",
+      "header": "spec/intent/cairn.h",
+      "release_ll": "spec/intent/cairn.release.ll",
+      "strict_targets": true,
+      "require_real_externs": true
+    }
+  ]
+}

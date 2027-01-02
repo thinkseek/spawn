@@ -313,32 +313,33 @@ def has_real_call(body: str, module: str, fn_name: str, aliases: dict[str, set[s
 def run_optional_cairnc_lint(ca_files: list[Path], errors: list[str]) -> str:
     cairnc = shutil.which("cairnc")
     if cairnc is None:
-        print("check-cairn-wiring: SKIP: cairnc not found in PATH; skipping cairnc lint check")
+        print("check-cairn-wiring: SKIP: cairnc not found in PATH; skipping cairnc lint/proof check")
         return "skipped"
 
+    manifest = ROOT / "cairn.manifest.json"
+    if not manifest.is_file():
+        errors.append("missing cairn.manifest.json at repo root")
+        return f"0/{len(ca_files)}"
+    try:
+        proc = subprocess.run(
+            [cairnc, "lint", "--manifest", str(manifest), "--require-total-rules", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        errors.append(f"cairnc lint --manifest: failed to execute cairnc: {exc}")
+        return f"0/{len(ca_files)}"
+
     checked = 0
-    for ca_path in ca_files:
-        rel = ca_path.relative_to(ROOT)
-        try:
-            proc = subprocess.run(
-                [cairnc, "lint", str(ca_path), "--json"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            errors.append(f"cairnc lint {rel}: failed to execute cairnc: {exc}")
-            continue
-
-        checked += 1
-        try:
-            payload = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-            errors.append(f"cairnc lint {rel}: invalid JSON output ({detail})")
-            continue
-
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        errors.append(f"cairnc lint --manifest: invalid JSON output ({detail})")
+        payload = None
+    if isinstance(payload, dict):
         warnings = payload.get("warnings")
         if isinstance(warnings, list) and warnings:
             for warn in warnings:
@@ -346,12 +347,35 @@ def run_optional_cairnc_lint(ca_files: list[Path], errors: list[str]) -> str:
                     code = warn.get("code", "unknown")
                     op = warn.get("op", "?")
                     msg = warn.get("message", "")
-                    errors.append(f"cairnc lint {rel}: {code} in {op}: {msg}")
+                    errors.append(f"cairnc lint --manifest: {code} in {op}: {msg}")
                 else:
-                    errors.append(f"cairnc lint {rel}: {warn}")
+                    errors.append(f"cairnc lint --manifest: {warn}")
         elif proc.returncode != 0 or payload.get("ok") is not True or not isinstance(warnings, list):
             detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-            errors.append(f"cairnc lint {rel}: lint failed ({detail})")
+            errors.append(f"cairnc lint --manifest: lint failed ({detail})")
+        else:
+            checked = len(ca_files)
+
+    try:
+        pv = subprocess.run(
+            [cairnc, "proof", "verify", "--manifest", str(manifest), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        errors.append(f"cairnc proof verify --manifest: failed to execute cairnc: {exc}")
+    else:
+        try:
+            proof_payload = json.loads(pv.stdout)
+        except json.JSONDecodeError:
+            detail = (pv.stderr or pv.stdout).strip() or f"exit {pv.returncode}"
+            errors.append(f"cairnc proof verify --manifest: invalid JSON output ({detail})")
+        else:
+            if pv.returncode != 0 or proof_payload.get("ok") is not True:
+                detail = proof_payload.get("message") or (pv.stderr or pv.stdout).strip() or f"exit {pv.returncode}"
+                errors.append(f"cairnc proof verify --manifest failed: {detail}")
     return f"{checked}/{len(ca_files)}"
 
 

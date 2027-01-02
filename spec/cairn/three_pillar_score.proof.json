@@ -1,21 +1,18 @@
 {
   "schema": "cairn.proof.v1",
-  "backend": null,
-  "compiler": null,
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
   "sources": [
-    {
-      "path": "three_pillar_score.ca",
-      "sha256": "04e74ec91a8bbb577f35ab82cb533730f3f5add8f8faea8e419a516db61bfabd"
-    }
+    {"path": "three_pillar_score.ca", "sha256": "04e74ec91a8bbb577f35ab82cb533730f3f5add8f8faea8e419a516db61bfabd"}
   ],
-  "canonical_ir_sha256": null,
-  "verify_llvm_ir_sha256": null,
-  "release_llvm_ir_sha256": null,
-  "header_sha256": null,
+  "canonical_ir_sha256": "8aedf377f6c0d6aea1d167611f05e95b3fc4e6564d5dfc28000280ccceafffa8",
+  "verify_llvm_ir_sha256": "e28976c7fb6b9cb07b80fb3cf0cfc1b19483b80a3341a6057652b9e69295dce1",
+  "release_llvm_ir_sha256": "54e42aa590fe6f97bac520a9da1b47d8ee74c8d00fa9801dc74756ba931054ca",
+  "header_sha256": "3e056cd8dcef91a92297b81257cfb90ca24586e74e3c572737703750ecaf6648",
   "emitted_targets": ["rust"],
-  "rust_sha256": "ec0c1d77560e1bef3d5842bd09db35cbf62914ec24b122abb8513f527940b62d",
-  "native_archive_sha256": null,
-  "verified_cases": null,
+  "rust_sha256": "d78178e1cad54867243a85db10cc2953f3d7e49d5570ef51fcf0167a5801aea8",
+  "native_archive_sha256": "01a72371678e3c2c2176de554ef59ad851ba3c9a2b4e64a2dd59d2d3e697f4ae",
+  "verified_cases": 27348,
   "extern_policy": "require_real",
   "extern_stubbed": [],
   "extern_inputs": [],

@@ -65,6 +65,7 @@ op is_pre_oom(total_bytes: i64, avail_bytes: i64) -> bool
   trace  forbid io
   rule   when avail_bytes < 2147483648i64 => out == true
   rule   when total_bytes > 0i64 && avail_bytes < total_bytes / 32i64 => out == true
+  rule   when avail_bytes >= 2147483648i64 && (total_bytes <= 0i64 || avail_bytes >= total_bytes / 32i64) => out == false
 {
   return avail_bytes < pre_oom_floor_bytes(total_bytes);
 }
@@ -74,6 +75,7 @@ op is_l1_kill(avail_bytes: i64, floor_l1_bytes: i64) -> bool
   budget mem <= 0B, steps <= 10
   trace  forbid io
   rule   when floor_l1_bytes <= 0i64 && avail_bytes >= 0i64 => out == false
+  rule   when floor_l1_bytes <= 0i64 && avail_bytes < 0i64 => out == true
   rule   when floor_l1_bytes > 0i64 => out == (avail_bytes < floor_l1_bytes / 2i64)
 {
   if floor_l1_bytes <= 0i64 { return avail_bytes < 0i64; }
@@ -87,6 +89,8 @@ op next_hysteresis_low(was_low: bool, avail_bytes: i64, floor_bytes: i64, clear_
   rule   when !was_low && avail_bytes < floor_bytes => out == true
   rule   when was_low && avail_bytes >= clear_bytes => out == false
   rule   when avail_bytes >= floor_bytes && avail_bytes < clear_bytes => out == was_low
+  rule   when was_low && avail_bytes < floor_bytes && avail_bytes < clear_bytes => out == true
+  rule   when !was_low && avail_bytes >= floor_bytes && avail_bytes >= clear_bytes => out == false
 {
   if !was_low && avail_bytes < floor_bytes { return true; }
   if was_low && avail_bytes >= clear_bytes { return false; }
@@ -101,6 +105,9 @@ op clamp_tier_free_mb(cap_mb: i64, held_mb: i64, room_mb: i64) -> i64
   rule   when cap_mb > 0i64 && held_mb >= 0i64 && cap_mb <= held_mb => out == 0i64
   rule   when room_mb > 0i64 && held_mb >= 0i64 && room_mb <= held_mb => out == 0i64
   rule   when cap_mb >= 0i64 && held_mb >= 0i64 && room_mb >= 0i64 => out >= 0i64 && out <= cap_mb && out <= room_mb && out <= 9007199254740991i64
+  rule   when held_mb < 0i64 && cap_mb > 0i64 && room_mb > 0i64 && cap_mb <= room_mb && cap_mb <= 9007199254740991i64 => out == cap_mb
+  rule   when held_mb < 0i64 && cap_mb > 0i64 && room_mb > 0i64 && room_mb < cap_mb && room_mb <= 9007199254740991i64 => out == room_mb
+  rule   when held_mb < 0i64 && cap_mb > 9007199254740991i64 && room_mb > 9007199254740991i64 => out == 9007199254740991i64
 {
   if cap_mb <= 0i64 || room_mb <= 0i64 { return 0i64; }
   let held: i64 = held_mb;

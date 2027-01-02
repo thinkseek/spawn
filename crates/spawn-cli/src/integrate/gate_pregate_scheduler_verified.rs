@@ -13,14 +13,14 @@ pub enum SpawnGatePregateSchedulerPregateVerdict {
 }
 
 impl SpawnGatePregateSchedulerPregateVerdict {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Admit),
-            1 => Some(Self::RejectInvalidBounds),
-            2 => Some(Self::RejectBaseStale),
-            3 => Some(Self::RejectMaxInflight),
-            4 => Some(Self::RejectNoIdleNode),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Admit),
+            1 => ::core::option::Option::Some(Self::RejectInvalidBounds),
+            2 => ::core::option::Option::Some(Self::RejectBaseStale),
+            3 => ::core::option::Option::Some(Self::RejectMaxInflight),
+            4 => ::core::option::Option::Some(Self::RejectNoIdleNode),
+            _ => ::core::option::Option::None,
         }
     }
 

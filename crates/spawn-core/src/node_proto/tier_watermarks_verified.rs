@@ -16,12 +16,12 @@ pub enum SpawnTierWatermarksMemoryFieldsState {
 }
 
 impl SpawnTierWatermarksMemoryFieldsState {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::AllAbsent),
-            1 => Some(Self::AllPresent),
-            2 => Some(Self::Partial),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::AllAbsent),
+            1 => ::core::option::Option::Some(Self::AllPresent),
+            2 => ::core::option::Option::Some(Self::Partial),
+            _ => ::core::option::Option::None,
         }
     }
 
