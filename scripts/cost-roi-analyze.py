@@ -26,6 +26,7 @@ ARCH_LABELS = {
 }
 LOCAL_REPOS = {
     "oge": ("/data01/t3-repos/oge", None, "oge"),
+    "oge-games": ("/home/tiger/projects/oge-games", "thinkseek/oge-games", "oge"),
     "spawn": ("/home/tiger/projects/spawn", "thinkseek/spawn", "spawn_platform"),
     "spawn-node": ("/home/tiger/projects/spawn-node", "thinkseek/spawn-node", "spawn_platform"),
     "spawn-gate": ("/data01/t3-repos/spawn-gate", "thinkseek/spawn-gate", "spawn_platform"),
@@ -47,10 +48,15 @@ def canonical_model(src: str, model: str) -> tuple[str, str, str, int, bool]:
         return ("GPT-6.2 Astra (28.6×)", "Ark Agent Plan", "HighMult", 286, False)
     if "gpt-6.2-sol" in m:
         return ("GPT-6.2 Sol (7.5×)", "Ark Agent Plan", "HighMult", 75, False)
-    if "deepseek-v4" in m and "ark" in s:
-        return ("Ark DS Flash (0.6×)", "Ark Agent Plan", "CheapPlan", 6, True)
+    if "kimi-k3-2-flash" in m or "kimi-k3.2-flash" in m:
+        return ("Kimi K3.2 Flash (免费直连)", "Ark 直连", "Free", 0, True)
+    if any(k in m for k in ("deepseek-v4", "deepseek_v4", "deepseek-flash", "deepseek-v4p1")):
+        ch = "Ark Agent Plan" if "ark" in s else "Ark / 直连"
+        return ("Ark DS Flash (0.6×)", ch, "CheapPlan", 6, True)
     if "seed-serving" in m or ("ccr" in s and "seed" in m):
         return ("Seed Dev (内网 $0)", "CCR 内网", "Free", 0, True)
+    if "seed-evolving" in m:
+        return ("Doubao Seed (低倍)", "Ark 通道", "CheapPlan", 6, True)
     if "kuka-t" in m:
         return ("Kuka-T (内网 $0)", "CCR 内网", "Free", 0, True)
     if any(k in m for k in ("helium", "3.8-flash", "flash-worker")):
@@ -346,15 +352,22 @@ def accumulate_usage(t3_dir: pathlib.Path, native: dict, start_7d: int, start_24
             st["by_model"][mk] += tot
             st["by_model_calls"][mk] += 1
 
-    scan_p = t3_dir / "usage-scan-cache-v18.json"
+    scan_cands = sorted(
+        t3_dir.glob("usage-scan-cache-v*.json"),
+        key=lambda p: int(m.group(1)) if (m := re.search(r"-v(\d+)\.json$", p.name)) else 0,
+    )
+    scan_p = scan_cands[-1] if scan_cands else (t3_dir / "usage-scan-cache-v18.json")
     if scan_p.is_file():
-        sources.append("usage-scan-v18")
+        ver_tag = re.search(r"v\d+", scan_p.name)
+        sources.append(f"usage-scan-{ver_tag.group(0) if ver_tag else 'cache'}")
         scan = json.loads(scan_p.read_text("utf-8"))
         mlist, slist = scan.get("models") or [], scan.get("sessions") or []
         for fp, info in (scan.get("files") or {}).items():
-            src = "arkPlan" if "ark-claude" in fp else "ccr" if "ccr-claude" in fp else "claudeAgent" if "astergate" in fp else "cli"
+            src = "arkDirect" if "ark-direct" in fp else "arkPlan" if "ark-claude" in fp else "ccr" if "ccr-claude" in fp else "claudeAgent" if "astergate" in fp else "cli"
             base = os.path.splitext(os.path.basename(fp))[0]
             for r in info.get("r") or []:
+                if not r or not isinstance(r[0], int):
+                    continue
                 ts = r[0]
                 if ts < start_7d or ts > end_ms:
                     continue
@@ -551,7 +564,7 @@ def build_window(
         if d in ("ops_patrol", "eval_misc"):
             tier = "Overhead"
         elif d == "security_audit":
-            tier = "Low" if v["b2"] * 100 >= v["tot"] * 30 else "Medium"
+            tier = "Low" if v["b2"] * 100 >= v["tot"] * 30 else "Overhead"
         elif prs > 0 and tpp <= 35_000_000 and fp >= 45 and (v["arkw"] < arkw_tot * 0.40 or arkw_tot == 0):
             tier = "High"
         elif prs > 0 and tpp <= 120_000_000:
@@ -579,7 +592,18 @@ def build_window(
     )
     health = {"kind": "Alert", "alerts": w_alerts} if w_alerts >= 2 else {"kind": "Watch", "alerts": w_alerts} if w_alerts == 1 else {"kind": "Healthy"}
     g62_ark_share = int(round(g62_arkw * 100 / max(1, arkw_tot))) if arkw_tot > 0 else 0
-    summary = f"近 {label_zh} 归集 {matched/1e9:.2f}B（低倍/免费 {fp_all}% · 产出 {tot_prs} PR/提交）；GPT-6.2 占 Ark 加权 {g62_ark_share}%（常规误用 {p2}%），超长会话 {len(marathon_rows)} 项，刷屏热点 {len(bloat_rows)} 项"
+    g62_part = (
+        f"；GPT-6.2 占 Ark 套餐 {g62_ark_share}%（常规误用 {p2}%）"
+        if g62_raw > 0
+        else ""
+    )
+    hot_bits = []
+    if marathon_rows:
+        hot_bits.append(f"超长会话 {len(marathon_rows)} 项")
+    if bloat_rows:
+        hot_bits.append(f"工具刷屏 {len(bloat_rows)} 项")
+    hot_part = f"；{'、'.join(hot_bits)}" if hot_bits else "；无异常热点"
+    summary = f"近 {label_zh} 研发线程消耗 {matched/1e9:.2f}B token，产出 {tot_prs} 次 PR/提交，免费/低倍算力占 {fp_all}%{g62_part}{hot_part}"
     actions = []
     if p2 >= 20 and g62_raw >= 10_000_000:
         actions.append(f"GPT-6.2 常规误用占比 {p2}%（{g62_raw/1e6:.1f}M 原始 = {g62_arkw/1e9:.2f}B Ark 加权），常规功能/小修改走 Ark DS Flash 0.6×")
