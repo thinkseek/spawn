@@ -166,7 +166,7 @@ function SideTabList(p: {
       <div className="space-y-0.5">
         {FIVE_ENTRIES.map((entry) => {
           const isHome = entry.id === "home";
-          const active = activeEntry === entry.id;
+          const active = activeEntry === entry.id && !onAutomation;
           const label = p.compact && isHome ? compactHomeLabel(p.attention, locale) : navLabel(entry.id, locale);
           return (
             <button
@@ -174,7 +174,7 @@ function SideTabList(p: {
               type="button"
               onClick={() => p.onNavigate(entry.defaultView)}
               {...intentProps(entry.defaultView)}
-              aria-current={active && !onAutomation ? "page" : undefined}
+              aria-current={active ? "page" : undefined}
               title={p.compact ? label : undefined}
               aria-label={p.compact ? label : undefined}
               className={cx(
@@ -213,7 +213,7 @@ function SideTabList(p: {
           title={p.compact ? automationLabel : undefined}
           aria-label={p.compact ? automationLabel : undefined}
           className={cx(
-            "relative flex h-7 w-full items-center rounded-control text-left text-caption transition-colors pointer-coarse:h-10",
+            "relative flex h-7 w-full items-center rounded-control text-left text-caption transition-colors pointer-coarse:h-11",
             p.compact ? "justify-center px-0" : "gap-2 pl-8 pr-2.5",
             FOCUS_RING_INSET,
             onAutomation
