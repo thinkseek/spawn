@@ -323,6 +323,45 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
                 {ev.unclassified_count}
               </span>
             </div>
+            {/* Axes 2/3/5/6 compact ledger embedded to balance Axis-1 card density */}
+            <dl
+              data-testid="delivery-secondary-axes"
+              className="grid grid-cols-1 gap-2 border-t border-surface-border/70 pt-3 text-caption sm:grid-cols-2"
+            >
+              <div className="rounded-md bg-inset/45 px-2.5 py-2">
+                <dt className="text-micro text-faint-foreground">{t("排队时长", "Queue wait")}</dt>
+                <dd className="tnum mt-0.5 font-mono text-foreground">
+                  {t("代理", "agent")} {formatSpan(ov.queue_ms.agent_queue_ms)} · {t("门禁", "gate")} {formatSpan(ov.queue_ms.gate_queue_ms)}
+                </dd>
+              </div>
+              <div className="rounded-md bg-inset/45 px-2.5 py-2">
+                <dt className="text-micro text-faint-foreground">{t("人工 / 系统 / 歧义介入", "Human / system / ambiguous")}</dt>
+                <dd className="tnum mt-0.5 font-mono text-foreground">
+                  {ov.actors.human} / {ov.actors.system} / {ov.actors.ambiguous}
+                </dd>
+              </div>
+              <div
+                className={cx(
+                  "rounded-md bg-inset/45 px-2.5 py-2",
+                  report.activity_window.cost.total_usd == null && "sm:col-span-2",
+                )}
+                title={t("窗口内独立活动事件视图（不受 cohort 过滤）", "Independent window-wide activity view (not cohort-filtered)")}
+              >
+                <dt className="text-micro text-faint-foreground">{t("活动窗事件", "Activity window events")}</dt>
+                <dd className="tnum mt-0.5 font-mono text-foreground">
+                  {actEv.total} · {t("未分类", "unclassified")}{" "}
+                  <span className={actEv.unclassified_count > 0 ? "font-semibold text-destructive" : "text-success"}>
+                    {actEv.unclassified_count}
+                  </span>
+                </dd>
+              </div>
+              {report.activity_window.cost.total_usd != null && (
+                <div className="rounded-md bg-inset/45 px-2.5 py-2">
+                  <dt className="text-micro text-faint-foreground">{t("活动窗花费", "Activity window spend")}</dt>
+                  <dd className="tnum mt-0.5 font-mono text-foreground">{formatUsd(report.activity_window.cost.total_usd)}</dd>
+                </div>
+              )}
+            </dl>
             <p className="tnum mt-auto border-t border-surface-border pt-2 text-micro text-faint-foreground">
               {t(
                 `Σ4 责任域 ${ev.classified_count} + 未分类 ${ev.unclassified_count} = 共 ${ev.total}`,
@@ -332,27 +371,6 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
           </div>
         </Card>
       </div>
-
-      {/* Axes 2/3/5/6 compact ledger */}
-      <Card className="px-3 py-2.5 text-caption text-muted-foreground sm:px-4" data-testid="delivery-secondary-axes">
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
-          <span className="tnum">
-            {t("排队", "Queue")} · {t("代理", "agent")} {formatSpan(ov.queue_ms.agent_queue_ms)} / {t("门禁", "gate")} {formatSpan(ov.queue_ms.gate_queue_ms)}
-          </span>
-          <span className="tnum">
-            {t("人工/系统/歧义介入", "Actors human/system/ambiguous")} · {ov.actors.human}/{ov.actors.system}/{ov.actors.ambiguous}
-          </span>
-          <span className="tnum" title={t("窗口内独立活动事件视图（不受 cohort 过滤）", "Independent window-wide activity view (not cohort-filtered)")}>
-            {t("活动窗事件", "Activity events")} {actEv.total} · {t("活动窗未分类", "activity unclassified")}{" "}
-            <span className={actEv.unclassified_count > 0 ? "font-medium text-destructive" : "text-foreground"}>{actEv.unclassified_count}</span>
-          </span>
-          {report.activity_window.cost.total_usd != null && (
-            <span className="tnum">
-              {t("活动窗花费", "Activity spend")} {formatUsd(report.activity_window.cost.total_usd)}
-            </span>
-          )}
-        </div>
-      </Card>
 
       {report.by_task_type.length > 0 && (
         <Card className="min-w-0">

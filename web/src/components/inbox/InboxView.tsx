@@ -59,6 +59,7 @@ import { useTaskTexts } from "../missions/TaskTexts";
 import { TriageFolds, TriageChip, UndoToast, useAttentionTriage } from "../home/AttentionTriage";
 import { ContextDetails, InboxKeyHint, useInboxNav } from "../home/TriagePanel";
 import {
+  BTN_INLINE,
   BTN_PRIMARY,
   BTN_SUBTLE,
   FOCUS_RING,
@@ -816,7 +817,7 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
                         onClick={() => void resolveGroup(g.id, g.keys)}
                         className={cx(BTN_SUBTLE, "border border-success/35 bg-ok-tint/50 text-success hover:bg-ok-tint disabled:opacity-50", FOCUS_RING)}
                       >
-                        {t("已处理 / 消警", "Mark resolved")}
+                        {t("标记已处理", "Mark resolved")}
                       </button>
                     </>
                   )}
@@ -834,23 +835,26 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
             {healing.map((g) => {
               const out = dispatch.get(`heal:${g.id}`);
               return (
-                <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption">
-                  <a href={g.href} className={cx("sp-touch-hit inline-flex min-h-6 min-w-0 flex-1 items-center truncate font-medium text-foreground hover:underline pointer-coarse:min-h-7", FOCUS_RING)} title={alertTitle(g, null, locale)}>
-                    {alertTitle(g, null, locale)}
-                  </a>
-                  {g.count > 1 && <span className="tnum text-micro text-muted-foreground">×{g.count}</span>}
-                  <span className={cx("rounded-chip px-1.5 py-px text-micro", TONE_CHIP.info)}>{opsHandlerLabel(g.handler, locale)}</span>
-                  {!readOnly && (
-                    <button
-                      type="button"
-                      data-ops-resolve={`heal:${g.id}`}
-                      disabled={out?.state === "sending"}
-                      onClick={() => void resolveGroup(`heal:${g.id}`, g.keys)}
-                      className={cx(BTN_SUBTLE, "h-6 border border-surface-border bg-inset px-2 text-micro text-muted-foreground hover:text-foreground disabled:opacity-50", FOCUS_RING)}
-                    >
-                      {t("已处理", "Resolve")}
-                    </button>
-                  )}
+                <li key={g.id} className="rounded-control bg-surface px-2.5 py-1.5 text-caption">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <a href={g.href} className={cx("sp-touch-hit inline-flex min-h-6 min-w-0 flex-1 items-center truncate font-medium text-foreground hover:underline pointer-coarse:min-h-7", FOCUS_RING)} title={alertTitle(g, null, locale)}>
+                      {alertTitle(g, null, locale)}
+                    </a>
+                    {g.count > 1 && <span className="tnum text-micro text-muted-foreground">×{g.count}</span>}
+                    <span className={cx("rounded-chip px-1.5 py-px text-micro", TONE_CHIP.info)}>{opsHandlerLabel(g.handler, locale)}</span>
+                    {!readOnly && (
+                      <button
+                        type="button"
+                        data-ops-resolve={`heal:${g.id}`}
+                        disabled={out?.state === "sending"}
+                        onClick={() => void resolveGroup(`heal:${g.id}`, g.keys)}
+                        className={cx(BTN_INLINE, "border border-surface-border bg-inset disabled:opacity-50", FOCUS_RING)}
+                      >
+                        {t("已处理", "Resolve")}
+                      </button>
+                    )}
+                  </div>
+                  <OutcomeLine outcome={out} />
                 </li>
               );
             })}

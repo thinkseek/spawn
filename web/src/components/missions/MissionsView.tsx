@@ -362,8 +362,8 @@ function MissionBar(p: {
       aria-label={t(`项目 ${titleText}`, `Project ${titleText}`)}
       className="rounded-card bg-surface shadow-card"
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2">
-        <h2 className="flex min-w-0 flex-1 basis-56 flex-wrap items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2 sm:gap-x-3 sm:gap-y-2">
+        <h2 className="order-1 flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5 sm:basis-56">
           <span
             className="min-w-0 truncate text-label font-semibold text-foreground"
             title={mission.text ?? undefined}
@@ -386,7 +386,7 @@ function MissionBar(p: {
           )}
         </h2>
         <div
-          className="flex w-full min-w-0 flex-wrap items-center gap-1.5 max-sm:gap-1 max-sm:[&_a]:px-1.5 max-sm:[&_button]:px-1.5 [&>*]:shrink-0 [&_a]:shrink-0 [&_a]:whitespace-nowrap [&_button]:shrink-0 [&_button]:whitespace-nowrap sm:w-auto"
+          className="order-3 flex w-full min-w-0 flex-wrap items-center gap-1.5 max-sm:gap-1 max-sm:[&_a]:px-1.5 max-sm:[&_button]:px-1.5 [&>*]:shrink-0 [&_a]:shrink-0 [&_a]:whitespace-nowrap [&_button]:shrink-0 [&_button]:whitespace-nowrap sm:order-2 sm:w-auto"
         >
           <MissionQuickActions mission={mission} readOnly={readOnly} />
           <a
@@ -405,6 +405,8 @@ function MissionBar(p: {
             <FlaskConical size={12} aria-hidden="true" />
             {t("A/B 实验", "A/B Trials")}
           </a>
+        </div>
+        <div className="order-2 flex shrink-0 items-center gap-1 max-sm:[&_button]:px-1.5 [&_button]:shrink-0 [&_button]:whitespace-nowrap sm:order-3">
           {hold && toggleBtn("hold", <Lock size={12} />, t("源已锁定", "Source held"))}
           {toggleBtn("info", <Info size={12} />, t("信息", "Info"))}
         </div>
