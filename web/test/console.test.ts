@@ -1604,8 +1604,8 @@ test("T3 timeline ordering, synthetic system events, live work split, optimistic
   assert.ok(html.indexOf("Interim reply") < html.indexOf("Running e2e"));
   const { readFileSync } = await import("node:fs");
   const panelSrc = readFileSync(new URL("../src/components/agents/T3ThreadPanel.tsx", import.meta.url), "utf8");
-  assert.ok(panelSrc.includes("max-sm:min-h-[44px] max-sm:px-2"), "FoldableMarkdown button needs >=44px mobile touch height");
-  assert.ok(panelSrc.includes("text-left text-caption max-sm:min-h-[44px]"), "WorkItemRow button needs >=44px mobile touch height");
+  assert.ok(panelSrc.includes("sp-touch-hit mt-1.5 inline-flex h-6"), "FoldableMarkdown button needs 44px touch hit-slop");
+  assert.ok(panelSrc.includes("sp-touch-hit flex min-h-7 w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-caption"), "WorkItemRow button needs 44px touch hit-slop");
 });
 
 test("sanitizeAgentsListForCache preserves only T3 carrier/source labels and isT3CodeTerminal detects them", async () => {

@@ -713,7 +713,7 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
           <Wrench size={13} className="text-warning" aria-hidden="true" />
           {t("运维告警与自愈（统一处置）", "Ops alerts & self-healing")}
         </h2>
-        <a href="#/fleet/session_supervisor" className={cx("inline-flex items-center rounded-chip text-micro font-medium text-info hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}>
+        <a href="#/fleet/session_supervisor" className={cx("sp-touch-hit inline-flex h-6 items-center rounded-control text-micro font-medium text-info hover:underline pointer-coarse:h-7 pointer-coarse:px-1.5", FOCUS_RING)}>
           {t("主控会话 →", "Supervisor session →")}
         </a>
       </div>
@@ -764,8 +764,8 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
           <p className="text-micro font-medium text-muted-foreground">{t(`运维自愈中（${healing.length} 类）`, `Self-healing (${healing.length})`)}</p>
           <ul data-testid="inbox-ops-healing" className="mt-1.5 space-y-1.5">
             {healing.map((g) => (
-              <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption pointer-coarse:py-0.5">
-                <a href={g.href} className={cx("inline-flex min-w-0 flex-1 items-center truncate font-medium text-foreground hover:underline pointer-coarse:min-h-11", FOCUS_RING)} title={alertTitle(g, null, locale)}>
+              <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption">
+                <a href={g.href} className={cx("sp-touch-hit inline-flex min-h-6 min-w-0 flex-1 items-center truncate font-medium text-foreground hover:underline pointer-coarse:min-h-7", FOCUS_RING)} title={alertTitle(g, null, locale)}>
                   {alertTitle(g, null, locale)}
                 </a>
                 {g.count > 1 && <span className="tnum text-micro text-muted-foreground">×{g.count}</span>}
@@ -1019,7 +1019,7 @@ export function InboxView(p: InboxViewProps) {
                   onSelectKey?.(null);
                 }}
                 className={cx(
-                  "inline-flex h-7 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
+                  "sp-touch-hit inline-flex h-7 items-center gap-1.5 rounded-control px-2.5 text-caption font-medium transition-colors pointer-coarse:h-8",
                   tab === id
                     ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -1116,7 +1116,7 @@ export function InboxView(p: InboxViewProps) {
               </div>
             )}
 
-            <div className="mt-3 pointer-coarse:[&_[data-triage-fold]>button]:min-h-11">
+            <div className="mt-3 pointer-coarse:[&_[data-triage-fold]>button]:min-h-9">
               <TriageFolds readOnly={readOnly} triage={attention} title={(item) => subjectWords(item, locale, now).title} />
             </div>
           </div>
@@ -1143,7 +1143,7 @@ export function InboxView(p: InboxViewProps) {
                 <button
                   type="button"
                   onClick={() => { setLocalSelectedKey(null); onSelectKey?.(null); }}
-                  className={cx(BTN_SUBTLE, "h-8 bg-inset text-foreground pointer-coarse:h-11", FOCUS_RING)}
+                  className={cx(BTN_SUBTLE, "bg-inset text-foreground", FOCUS_RING)}
                 >
                   <ArrowLeft size={12} aria-hidden="true" />
                   {t(`返回队列 (${visibleList.length})`, `Back to queue (${visibleList.length})`)}
@@ -1279,7 +1279,7 @@ export function InboxView(p: InboxViewProps) {
                             aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
                             disabled={selectedProbe.state !== "yes" || selectedBusy}
                             onClick={() => void answer(selectedItem, cap.session_id, cap.approval_id, choice)}
-                            className={cx("inline-flex min-h-9 items-center gap-2 rounded-control px-3 text-label font-medium pointer-coarse:min-h-11 disabled:opacity-50", FOCUS_RING,
+                            className={cx("sp-touch-hit inline-flex min-h-9 items-center gap-2 rounded-control px-3 text-label font-medium disabled:opacity-50", FOCUS_RING,
                               choice.danger || choice.action === "deny" ? "bg-fail-tint text-destructive" : "bg-primary text-primary-foreground hover:opacity-90")}>
                             <kbd className="rounded border border-current/30 px-1.5 text-micro">{index + 1}</kbd>
                             {choice.label}
@@ -1347,7 +1347,7 @@ export function InboxView(p: InboxViewProps) {
                 <button
                   type="button"
                   onClick={onBackToHome}
-                  className={cx(BTN_SUBTLE, "mt-4 h-8 bg-surface text-foreground shadow-card pointer-coarse:h-11", FOCUS_RING)}
+                  className={cx(BTN_SUBTLE, "mt-4 bg-surface text-foreground shadow-card", FOCUS_RING)}
                 >
                   <ArrowLeft size={12} aria-hidden="true" />
                   {t("回到首页总览", "Back to Overview")}

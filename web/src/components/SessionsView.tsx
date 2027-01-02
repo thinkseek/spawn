@@ -72,7 +72,7 @@ export function SessionsView(p: SessionsViewProps) {
                   aria-pressed={!archiveMode}
                   onClick={() => setMode(false)}
                   className={cx(
-                    "rounded-chip px-2 py-1 font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:px-2.5",
+                    "sp-touch-hit inline-flex h-6 items-center rounded-control px-2 font-medium transition-colors pointer-coarse:h-7 pointer-coarse:px-2.5",
                     !archiveMode ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
                     FOCUS_RING,
                   )}
@@ -84,7 +84,7 @@ export function SessionsView(p: SessionsViewProps) {
                   aria-pressed={archiveMode}
                   onClick={() => setMode(true)}
                   className={cx(
-                    "inline-flex items-center gap-1 rounded-chip px-2 py-1 font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:px-2.5",
+                    "sp-touch-hit inline-flex h-6 items-center gap-1 rounded-control px-2 font-medium transition-colors pointer-coarse:h-7 pointer-coarse:px-2.5",
                     archiveMode ? "bg-surface text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground",
                     FOCUS_RING,
                   )}
@@ -94,7 +94,7 @@ export function SessionsView(p: SessionsViewProps) {
                 </button>
               </div>
               {!archiveMode && (
-                <div className="min-w-0 pointer-coarse:[&_h1>button]:min-h-11 pointer-coarse:[&_h1>button]:min-w-11 pointer-coarse:[&_h1>button]:h-auto">
+                <div className="min-w-0">
                   <SessionPicker
                     sessions={sessions}
                     selectedId={selectedId}

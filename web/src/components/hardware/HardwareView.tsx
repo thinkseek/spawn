@@ -480,7 +480,7 @@ export function HardwareView({
                     onPointerEnter={() => warmScope(opt.name)}
                     onFocus={() => warmScope(opt.name)}
                     className={cx(
-                      "inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium pointer-coarse:h-11",
+                      "sp-touch-hit inline-flex h-7 min-w-0 max-w-[12rem] items-center rounded-full px-2.5 text-caption font-medium pointer-coarse:h-8",
                       "transition-[color,background-color,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                       on
                         ? "bg-surface text-foreground shadow-btn"
@@ -493,7 +493,7 @@ export function HardwareView({
               })}
             </div>
           )}
-          <div className="inline-flex shrink-0 pointer-coarse:[&_[role=radio]]:min-w-11! pointer-coarse:[&_[role=radio]]:min-h-11! [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
+          <div className="inline-flex shrink-0 [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
             <SegmentedControl
               size="sm"
               aria-label={t("时间窗", "Time window")}

@@ -142,6 +142,19 @@ test("aggregateProject enforces ratchet caps, strict overlay types, and Rust sch
   assert.equal(warned.ceiling_cap, 69);
   assert.deepEqual(warned.l1_verdict, { kind: "Warn", count: 1 });
 
+  // Visual consistency standards: bloated touch control, row height skew, competing primary CTA.
+  const bloatedView = evaluateViewL1("fleet:foldable", "foldable", { ...cleanMetrics(), bloatedControl: ["+ 下需求(44px/11px)"] }, [], []);
+  assert.ok(bloatedView.warns.some((w) => w.code === "bloated_control_box"));
+  const bloatedAgg = aggregateProject("spawn", "https://spawn.chenllm.com", [views[0], bloatedView], null, { commit: "1234567890ab" });
+  assert.equal(bloatedAgg.axes.rhythm_optical, 2);
+  assert.equal(bloatedAgg.ceiling_cap, 69);
+
+  const skewView = evaluateViewL1("fleet:foldable", "foldable", { ...cleanMetrics(), rowHeightSkew: ["系统总览(44px)<>在线(24px)"], competingPrimary: ["主控(44px)", "统一查看与处置(44px)"] }, [], []);
+  assert.ok(skewView.warns.some((w) => w.code === "row_control_height_skew"));
+  assert.ok(skewView.warns.some((w) => w.code === "competing_primary_cta"));
+  const skewAgg = aggregateProject("spawn", "https://spawn.chenllm.com", [views[0], skewView], null, { commit: "1234567890ab" });
+  assert.equal(skewAgg.axes.hierarchy_signal, 2);
+
   // Exact UiEvalSnapshot nested keys for ui_eval.rs #[serde(deny_unknown_fields)].
   assert.deepEqual(Object.keys(l4).sort(), ["axes", "ceiling_cap", "ceiling_reason", "evaluated_commit", "grade", "l1_counts", "l1_verdict", "next_upgrade", "project", "score", "target_url", "top_bottleneck", "views_checked"]);
   assert.deepEqual(Object.keys(l4.l1_counts).sort(), ["pass", "veto", "warn"]);

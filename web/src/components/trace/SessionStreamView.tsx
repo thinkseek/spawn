@@ -135,7 +135,7 @@ function StepRow(p: { step: StreamStep; expanded: boolean; onToggle: () => void 
         onClick={onToggle}
         aria-expanded={expanded}
         className={cx(
-          "flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-hover pointer-coarse:min-h-11 sm:px-4",
+          "sp-touch-hit flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface-hover pointer-coarse:min-h-9 sm:px-4",
           FOCUS_RING_INSET,
         )}
       >
@@ -401,7 +401,7 @@ function TurnCardSlot(p: {
                       data-testid="noise-fold"
                       onClick={() => p.onReveal(row.ids)}
                       className={cx(
-                        "w-full px-3 py-1 text-left text-micro text-faint-foreground hover:bg-surface-hover pointer-coarse:min-h-11 sm:px-4",
+                        "sp-touch-hit w-full px-3 py-1.5 text-left text-micro text-faint-foreground hover:bg-surface-hover pointer-coarse:min-h-8 sm:px-4",
                         FOCUS_RING_INSET,
                       )}
                     >
@@ -421,7 +421,7 @@ function TurnCardSlot(p: {
                   onClick={() => p.onToggleShowAll(turn.id)}
                   aria-expanded={showAllSteps}
                   className={cx(
-                    "inline-flex items-center gap-1 rounded-chip px-2 py-1 text-micro font-medium text-info transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
+                    "sp-touch-hit inline-flex h-6 items-center gap-1 rounded-control px-2 text-micro font-medium text-info transition-colors hover:bg-surface-hover pointer-coarse:h-7",
                     FOCUS_RING_INSET,
                   )}
                 >
@@ -610,7 +610,7 @@ export function SessionStreamView(p: {
 
   const chipBtn = (active: boolean) =>
     cx(
-      "inline-flex items-center justify-center rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5",
+      "sp-touch-hit inline-flex h-6 items-center justify-center rounded-control px-2 text-micro font-medium transition-colors pointer-coarse:h-7 pointer-coarse:px-2.5",
       FOCUS_RING_INSET,
       active
         ? "bg-surface-selected text-foreground shadow-hairline"
@@ -680,7 +680,7 @@ export function SessionStreamView(p: {
             </button>
           ))}
         </div>
-        <label className="flex h-6 items-center gap-1 rounded border border-surface-border px-1.5 text-muted-foreground pointer-coarse:h-11 pointer-coarse:px-2.5">
+        <label className="flex h-6 items-center gap-1 rounded border border-surface-border px-1.5 text-muted-foreground pointer-coarse:h-8 pointer-coarse:px-2">
           <Search size={12} aria-hidden="true" />
           <input
             type="search"
@@ -702,7 +702,7 @@ export function SessionStreamView(p: {
             aria-pressed={sideChat.kind !== "discarded"}
             title={t("选中文字后点击即可就选中内容提问", "Select text first to ask about it")}
             className={cx(
-              "inline-flex items-center justify-center gap-1 rounded-chip px-2 py-0.5 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5",
+              "sp-touch-hit inline-flex h-6 items-center justify-center gap-1 rounded-control px-2 text-micro font-medium text-info hover:bg-surface-hover pointer-coarse:h-7 pointer-coarse:px-2.5",
               FOCUS_RING_INSET,
             )}
           >

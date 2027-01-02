@@ -158,7 +158,7 @@ function Fold(p: { name: keyof typeof FOLD_COPY; count: number; children: React.
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className={cx(
-          "inline-flex items-center gap-1 rounded-chip text-caption text-faint-foreground hover:text-foreground pointer-coarse:min-h-10",
+          "sp-touch-hit inline-flex h-6 items-center gap-1 rounded-control text-caption text-faint-foreground hover:text-foreground pointer-coarse:h-7",
           FOCUS_RING,
         )}
       >

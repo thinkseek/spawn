@@ -242,7 +242,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                 onClick={clearMissionFilter}
                 aria-label={t("清除项目筛选", "Clear project filter")}
                 className={cx(
-                  "inline-flex size-4 items-center justify-center rounded-full hover:bg-info/15 pointer-coarse:-mr-1 pointer-coarse:size-9",
+                  "sp-touch-hit inline-flex size-4 items-center justify-center rounded-full hover:bg-info/15 pointer-coarse:size-6",
                   FOCUS_RING,
                 )}
               >
@@ -427,7 +427,7 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
                             aria-pressed={activeTier === id}
                             onClick={() => setTierFilter(id)}
                             className={cx(
-                              "tnum inline-flex min-h-7 items-center rounded-chip border px-2 py-0.5 text-micro transition-colors pointer-coarse:min-h-11 pointer-coarse:px-3",
+                              "sp-touch-hit tnum inline-flex h-6 items-center rounded-control border px-2 text-micro transition-colors pointer-coarse:h-7 pointer-coarse:px-2.5",
                               FOCUS_RING,
                               activeTier === id
                                 ? "border-info/40 bg-info-tint font-medium text-info"

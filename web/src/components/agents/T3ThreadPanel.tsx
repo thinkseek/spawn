@@ -98,7 +98,7 @@ const INSET_CARD = "min-w-0 border border-surface-border bg-inset/60 text-captio
 const META_CHIP = "rounded-md border border-surface-border bg-inset px-2 py-0.5 text-[11px]";
 const PRE_BOX = "rounded border border-surface-border bg-inset px-2.5 py-1.5 font-mono text-micro";
 const FIELD_BOX = "w-full rounded-lg border border-surface-border px-2.5 text-caption text-foreground placeholder:text-faint-foreground";
-const TOUCH_BTN = "inline-flex min-h-9 items-center gap-1.5 rounded-lg text-caption font-medium transition-colors disabled:opacity-40 max-sm:min-h-[44px] max-sm:min-w-[44px] pointer-coarse:min-h-[44px]";
+const TOUCH_BTN = "sp-touch-hit inline-flex min-h-8 items-center gap-1.5 rounded-control text-caption font-medium transition-colors disabled:opacity-40 pointer-coarse:min-h-9";
 
 const T3_MODE_LABELS: Record<string, [string, string]> = {
   "full-access": ["完全权限", "Full access"], "approval-required": ["需审批", "Ask"], ask: ["需审批", "Ask"],
@@ -126,7 +126,7 @@ const mapLabel = (table: Record<string, [string, string]>, v: string | undefined
 export const localizeT3Mode = (mode: string | undefined, locale: Locale) => mapLabel(T3_MODE_LABELS, mode, locale);
 export const localizeT3Status = (status: string | undefined, locale: Locale) => mapLabel(T3_STATUS_LABELS, status, locale);
 const normalizeMatchText = (s: string): string => s.replace(/\s+/g, " ").trim();
-const COPY_TOUCH = "inline-flex max-sm:[&_button]:min-h-[44px] max-sm:[&_button]:min-w-[44px] max-sm:[&_button]:justify-center";
+const COPY_TOUCH = "inline-flex";
 function extractDelegatedTitle(src: string): string | null {
   const m = /delegated-task:\S+\s*\(/i.exec(src);
   if (!m) return null;
@@ -196,7 +196,7 @@ function FoldableMarkdown({ source, foldable, maxHeightClass, expandLabel, colla
         {foldable && !expanded && <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-surface via-surface/85 to-transparent" />}
       </div>
       {foldable && (
-        <button type="button" onClick={() => setExpanded((v) => !v)} className={cx("mt-1.5 inline-flex items-center text-caption font-medium text-info hover:underline max-sm:min-h-[44px] max-sm:px-2", FOCUS_RING)}>
+        <button type="button" onClick={() => setExpanded((v) => !v)} className={cx("sp-touch-hit mt-1.5 inline-flex h-6 items-center text-caption font-medium text-info hover:underline pointer-coarse:h-7", FOCUS_RING)}>
           {expanded ? collapseLabel : expandLabel}
         </button>
       )}
@@ -213,7 +213,7 @@ function WorkItemRow({ item, locale }: { item: T3WorkItem; locale: Locale }) {
   return (
     <div className="min-w-0 rounded-md border border-transparent hover:border-surface-border hover:bg-surface/60">
       <button type="button" disabled={!hasDetail} aria-expanded={hasDetail ? expanded : undefined} onClick={() => hasDetail && setExpanded((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-caption max-sm:min-h-[44px]", hasDetail ? "cursor-pointer" : "cursor-default", FOCUS_RING)}>
+        className={cx("sp-touch-hit flex min-h-7 w-full min-w-0 items-center gap-2 px-2 py-1 text-left text-caption pointer-coarse:min-h-8", hasDetail ? "cursor-pointer" : "cursor-default", FOCUS_RING)}>
         {hasDetail ? <Chevron open={expanded} size={11} /> : <span className="inline-block w-[11px] shrink-0" aria-hidden="true" />}
         <Icon size={12} aria-hidden="true" className={cx("shrink-0", isError ? "text-destructive" : isRunning ? "text-info" : "text-muted-foreground")} />
         <span className={cx("min-w-0 flex-1 truncate", isError ? "text-destructive" : "text-foreground")}>{workSummary(item)}</span>
@@ -252,7 +252,7 @@ function WorkLogGroup({ items, active, liveActivity, startedAt, locale }: {
   return (
     <div data-testid="t3-work-log" className={cx(INSET_CARD, "rounded-xl")}>
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left transition-colors hover:bg-surface-hover/60 max-sm:min-h-[44px] pointer-coarse:min-h-[44px]", FOCUS_RING)}>
+        className={cx("sp-touch-hit flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left transition-colors hover:bg-surface-hover/60 pointer-coarse:min-h-9", FOCUS_RING)}>
         <Chevron open={open} size={13} className="text-muted-foreground" />
         {active ? (
           <>
@@ -338,7 +338,7 @@ function TurnDiffSummary({ diff, locale }: { diff: T3TurnDiff; locale: Locale })
   return (
     <div data-testid="t3-turn-diff" className={cx(INSET_CARD, "rounded-lg")}>
       <button type="button" disabled={!hasFiles} aria-expanded={hasFiles ? open : undefined} onClick={() => hasFiles && setOpen((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-1.5 text-left max-sm:min-h-[44px] pointer-coarse:min-h-[44px]", hasFiles ? "cursor-pointer hover:bg-surface-hover/60" : "cursor-default", FOCUS_RING)}>
+        className={cx("sp-touch-hit flex w-full min-w-0 items-center gap-2 rounded-lg px-3 py-1.5 text-left pointer-coarse:min-h-9", hasFiles ? "cursor-pointer hover:bg-surface-hover/60" : "cursor-default", FOCUS_RING)}>
         <FileDiff size={13} className="shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="min-w-0 flex-1 truncate text-muted-foreground">{tr(locale, `本轮变更 ${diff.files_count} 个文件`, `${diff.files_count} files changed`)}</span>
         <DiffCounts add={diff.additions} del={diff.deletions} className="gap-1.5 font-medium" />
@@ -368,7 +368,7 @@ function SystemEventRow({ message, locale }: { message: T3ProjectionMessage; loc
   return (
     <article data-t3-role="system" data-t3-kind={message.kind ?? "system"} className={cx(INSET_CARD, "rounded-xl")}>
       <button type="button" disabled={!hasMore} aria-expanded={hasMore ? open : undefined} onClick={() => hasMore && setOpen((v) => !v)}
-        className={cx("flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left max-sm:min-h-[44px] pointer-coarse:min-h-[44px]", hasMore ? "cursor-pointer hover:bg-surface-hover/60" : "cursor-default", FOCUS_RING)}>
+        className={cx("sp-touch-hit flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2 text-left pointer-coarse:min-h-9", hasMore ? "cursor-pointer hover:bg-surface-hover/60" : "cursor-default", FOCUS_RING)}>
         {hasMore ? <Chevron open={open} size={12} /> : <span className="inline-block w-[12px] shrink-0" aria-hidden="true" />}
         <Badge tone="neutral" size="sm" className="shrink-0">{tr(locale, labelPair[0], labelPair[1])}</Badge>
         <span className="min-w-0 flex-1 truncate text-muted-foreground">{firstLine}</span>
@@ -580,7 +580,7 @@ function QuestionBlock({ question, draft, onChange, locale }: {
             const v = opt.value || opt.label, active = selectedSet.has(v);
             return (
               <button key={`${question.id}-${idx}`} type="button" aria-pressed={active} onClick={() => onChange(toggleQuestionOption(draft, v, multi))} title={opt.description}
-                className={cx("min-h-9 rounded-lg border px-2.5 py-1.5 text-left text-caption transition-colors pointer-coarse:min-h-11",
+                className={cx("sp-touch-hit min-h-9 rounded-lg border px-2.5 py-1.5 text-left text-caption transition-colors",
                   active ? "border-info bg-info-tint text-foreground" : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING)}>
                 <span className="font-medium">{opt.label}</span>
                 {opt.description && <span className="ml-1.5 text-[11px] opacity-75">{opt.description}</span>}

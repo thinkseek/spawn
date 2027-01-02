@@ -520,7 +520,7 @@ export function MissionTimeline(p: {
               value={stateFilter}
               onChange={setStateFilter}
               className="max-sm:w-full max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pr-6 max-sm:[mask-image:linear-gradient(to_right,#000_calc(100%-24px),transparent)] max-sm:[scrollbar-width:none] max-sm:[&::-webkit-scrollbar]:hidden"
-              itemClassName="max-w-56 shrink-0 whitespace-nowrap truncate pointer-coarse:min-h-11 max-sm:min-h-11"
+              itemClassName="max-w-56 shrink-0 whitespace-nowrap truncate"
               options={STATE_FILTERS.map((e) => {
                 const base = locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label;
                 if (e.id !== "review") return { id: e.id, label: base };
@@ -553,7 +553,7 @@ export function MissionTimeline(p: {
                       : t("线性时间轴；点击折叠空闲时段", "Linear axis; click to fold idle stretches")
                   }
                   className={cx(
-                    "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-11",
+                    "sp-touch-hit inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-8",
                     folding === "on" ? "text-foreground" : "text-muted-foreground",
                     FOCUS_RING,
                   )}

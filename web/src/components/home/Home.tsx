@@ -69,7 +69,9 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { PixelGridLoader, ToolChip } from "../BeautifulPrimitives";
 import {
+  BTN_INLINE,
   BTN_PRIMARY,
+  BTN_SUBTLE,
   FOCUS_RING,
   FOCUS_RING_INSET,
   LINK_MUTED,
@@ -133,7 +135,7 @@ function StatusTile(p: {
 }
 
 const TASK_ROW_BTN = cx(
-  "flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
+  "sp-touch-hit flex w-full min-w-0 items-center gap-2 rounded-control px-2 py-1.5 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-9",
   FOCUS_RING_INSET,
 );
 
@@ -207,7 +209,7 @@ export function AttentionEntryBanner(p: {
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1.5 sm:flex-nowrap">
         <span
           className={cx(
-            "inline-flex shrink-0 items-center gap-1.5 rounded-chip px-2 py-0.5 text-caption font-semibold ring-1 ring-inset ring-warning/25",
+            "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-chip px-2 text-caption font-semibold ring-1 ring-inset ring-warning/25",
             TONE_CHIP.warn,
           )}
         >
@@ -231,7 +233,7 @@ export function AttentionEntryBanner(p: {
         onClick={() => onOpenInbox(lead?.key ?? null)}
         className={cx(
           BTN_PRIMARY,
-          "h-8 w-full shrink-0 gap-1.5 px-3 pointer-coarse:h-11 sm:ml-auto sm:w-auto",
+          "w-full shrink-0 sm:ml-auto sm:w-auto",
           FOCUS_RING,
         )}
       >
@@ -281,7 +283,7 @@ function OpsHandlingPanel({ items }: { items: readonly AutoHandledAlert[] }) {
         <button
           type="button"
           onClick={() => setHistoryOpen((v) => !v)}
-          className={cx("text-micro font-medium text-info hover:underline", FOCUS_RING)}
+          className={cx("sp-touch-hit inline-flex h-6 items-center text-micro font-medium text-info hover:underline pointer-coarse:h-7", FOCUS_RING)}
         >
           {historyOpen ? t("收起近 24h 历史", "Hide 24h history") : t("查看近 24h 告警历史", "View 24h alert history")}
         </button>
@@ -386,7 +388,10 @@ export function SystemStatusHero(p: {
       data-testid="ops-handling-toggle"
       aria-expanded={opsOpen}
       onClick={() => setOpsOpen((v) => !v)}
-      className={cx(PILL, TONE_CHIP.info, "cursor-pointer gap-1 hover:underline pointer-coarse:min-h-11 pointer-coarse:px-2.5", FOCUS_RING)}
+      className={cx(
+        "sp-press sp-touch-hit inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-control border border-info/30 bg-info-tint/60 px-2.5 text-caption font-medium text-info transition-colors hover:bg-info-tint pointer-coarse:h-8",
+        FOCUS_RING,
+      )}
     >
       <span>{label}</span>
       <ChevronDown size={12} aria-hidden="true" className={cx("shrink-0 transition-transform", opsOpen && "rotate-180")} />
@@ -394,7 +399,7 @@ export function SystemStatusHero(p: {
   );
 
   if (compact && !hasDiagIssue && status.reasons.length === 0) {
-    const statBtn = cx("tnum inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2", FOCUS_RING);
+    const statBtn = cx("sp-touch-hit tnum inline-flex h-6 items-center gap-1 rounded-control px-1.5 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-7 pointer-coarse:px-2", FOCUS_RING);
     return (
       <section
         aria-label={t("系统状态总览", "System status overview")}
@@ -465,7 +470,7 @@ export function SystemStatusHero(p: {
           {showToneBadge && (
             <span
               data-testid="system-tone"
-              className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
+              className={cx("inline-flex h-6 items-center gap-1 rounded-chip px-2 text-caption font-semibold", toneMeta.pill)}
             >
               {toneMeta.icon}
               {t(toneMeta.zh, toneMeta.en)}
@@ -477,13 +482,14 @@ export function SystemStatusHero(p: {
             href="#/hardware"
             title={t("查看硬件与资源", "Open Hardware")}
             className={cx(
-              "tnum inline-flex max-w-full items-center gap-1 rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2.5",
+              BTN_INLINE,
+              "tnum max-w-full",
               showToneBadge ? "w-full justify-between sm:ml-auto sm:w-auto sm:justify-start" : "ml-auto",
               FOCUS_RING,
             )}
           >
             <span className="truncate">{hostSummary}</span>
-            <ArrowRight size={10} className="shrink-0 opacity-60" aria-hidden="true" />
+            <ArrowRight size={11} className="shrink-0 opacity-65" aria-hidden="true" />
           </a>
         )}
       </div>
@@ -499,7 +505,7 @@ export function SystemStatusHero(p: {
                 : reasonTone(reason) === "degraded"
                   ? TONE_CHIP.fail
                   : TONE_CHIP.warn,
-              "pointer-coarse:min-h-11 pointer-coarse:px-2.5",
+              words.href && "sp-touch-hit h-6 pointer-coarse:h-7 pointer-coarse:px-2.5",
             );
             return (
               <li key={`${reason.kind}:${index}`} className="min-w-0 max-w-full">
@@ -529,7 +535,7 @@ export function SystemStatusHero(p: {
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-caption">
               {opsGroups.length > 0 && (
                 <>
-                  <span className={cx(PILL, TONE_CHIP.warn, "shrink-0")}>
+                  <span className={cx(PILL, TONE_CHIP.warn, "h-6 shrink-0")}>
                     {t(`${opsGroups.length} 类运维告警`, `${opsGroups.length} ops alert${opsGroups.length === 1 ? "" : "s"}`)}
                   </span>
                   <span className="min-w-0 break-words font-medium text-foreground line-clamp-2 sm:line-clamp-none sm:truncate" title={opsPreviewText(opsGroups, locale)}>
@@ -546,7 +552,7 @@ export function SystemStatusHero(p: {
               <a
                 href="#/inbox"
                 data-testid="home-ops-inbox-link"
-                className={cx(BTN_PRIMARY, "ml-auto h-8 justify-center gap-1 pointer-coarse:h-11 sm:ml-0", FOCUS_RING)}
+                className={cx(BTN_PRIMARY, "ml-auto justify-center gap-1 sm:ml-0", FOCUS_RING)}
               >
                 <span>{t("统一查看与处置", "View & handle in Inbox")}</span>
                 <ArrowRight size={12} aria-hidden="true" />
@@ -805,7 +811,7 @@ export function QuickRequestBar(p: {
                 setSent(null);
               }}
               className={cx(
-                "h-8 min-w-0 max-w-40 truncate rounded-control border border-surface-border bg-inset px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong pointer-coarse:h-11",
+                "h-8 min-w-0 max-w-40 truncate rounded-control border border-surface-border bg-inset px-2 text-caption font-medium text-foreground transition-colors hover:border-border-strong pointer-coarse:h-9",
                 FOCUS_RING,
               )}
             >
@@ -824,7 +830,8 @@ export function QuickRequestBar(p: {
               title={t("打开完整需求表单与项目策略", "Open full request drawer & policy")}
               aria-label={t("策略与详单", "Options")}
               className={cx(
-                "inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-control px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:min-w-11",
+                BTN_SUBTLE,
+                "h-8 px-2 pointer-coarse:h-9",
                 FOCUS_RING,
               )}
             >
@@ -835,7 +842,7 @@ export function QuickRequestBar(p: {
           <button
             type="submit"
             disabled={busy || prompt.trim() === ""}
-            className={cx(BTN_PRIMARY, "ml-auto h-8 shrink-0 px-3 pointer-coarse:h-11 md:ml-0", FOCUS_RING)}
+            className={cx(BTN_PRIMARY, "ml-auto shrink-0 md:ml-0", FOCUS_RING)}
           >
             <SendHorizontal size={12} aria-hidden="true" />
             {busy ? t("派发中…", "Sending…") : t("派发", "Dispatch")}
@@ -1309,7 +1316,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                       : onShowMissions()
                 }
                 className={cx(
-                  "inline-flex max-w-full items-center gap-1.5 rounded-chip border border-success/25 bg-surface px-2 py-1 text-micro font-medium text-foreground transition-colors hover:bg-surface-hover",
+                  "sp-touch-hit inline-flex h-6 max-w-full items-center gap-1.5 rounded-control border border-success/25 bg-surface px-2 text-micro font-medium text-foreground transition-colors hover:bg-surface-hover pointer-coarse:h-7",
                   FOCUS_RING,
                 )}
               >
@@ -1348,7 +1355,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                     onClick={openProject}
                     title={t("在项目中查看", "Open in Projects")}
                     className={cx(
-                      "inline-flex min-w-0 items-center truncate rounded-chip text-left text-label font-semibold text-foreground hover:underline pointer-coarse:min-h-11",
+                      "sp-touch-hit inline-flex min-h-6 min-w-0 items-center truncate rounded-control text-left text-label font-semibold text-foreground hover:underline pointer-coarse:min-h-7",
                       FOCUS_RING,
                     )}
                   >
@@ -1371,10 +1378,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                       <button
                         type="button"
                         onClick={() => onOpenNewTask(row.id)}
-                        className={cx(
-                          "inline-flex h-6 items-center gap-1 rounded-chip bg-inset px-2 text-micro font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:px-3",
-                          FOCUS_RING,
-                        )}
+                        className={cx(BTN_INLINE, FOCUS_RING)}
                       >
                         + {t("下需求", "Add")}
                       </button>
@@ -1555,7 +1559,7 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
       {agents.map((a, i) => (
         <span key={a.session_id} className="inline-flex items-center">
           {i > 0 && t("、", ", ")}
-          <button type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("inline-flex items-center rounded-chip hover:text-foreground hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}>
+          <button type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("sp-touch-hit inline-flex h-6 items-center rounded-control hover:text-foreground hover:underline pointer-coarse:h-7 pointer-coarse:px-1", FOCUS_RING)}>
             {homeAgentName(a, locale)}
           </button>
           {a.since_ms !== null && ` ${sinceText(a.since_ms, locale)}`}
@@ -1592,7 +1596,7 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
                 const loaderTone = agent.bucket === "running" ? "success" : agent.bucket === "queued" ? "accent" : "warning";
                 return (
                   <li key={agent.session_id} className="cv-auto">
-                    <button type="button" onClick={() => onOpenAgent(agent.session_id)} className={cx("sp-press flex w-full flex-col gap-1.5 rounded-control px-2 py-2 text-left hover:bg-surface-hover pointer-coarse:min-h-11", FOCUS_RING_INSET)}>
+                    <button type="button" onClick={() => onOpenAgent(agent.session_id)} className={cx("sp-press sp-touch-hit flex w-full flex-col gap-1.5 rounded-control px-2 py-2 text-left hover:bg-surface-hover pointer-coarse:min-h-9", FOCUS_RING_INSET)}>
                       <span className="flex min-w-0 items-center justify-between gap-2">
                         <span className="inline-flex min-w-0 items-center gap-2">
                           <PixelGridLoader tone={loaderTone} size="xs" />
@@ -1621,7 +1625,7 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
           {exceptions.length > 0 && (
             <div className="space-y-1 rounded-control border border-warning/30 bg-wait-tint/40 p-2">
               {exceptions.map((a) => (
-                <button key={`exc:${a.session_id}`} type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("flex min-h-11 w-full min-w-0 items-center gap-2 rounded-control bg-surface px-2 py-1 text-left text-micro hover:bg-surface-hover sm:min-h-8", FOCUS_RING)}>
+                <button key={`exc:${a.session_id}`} type="button" onClick={() => onOpenAgent(a.session_id)} className={cx("sp-touch-hit flex min-h-8 w-full min-w-0 items-center gap-2 rounded-control bg-surface px-2 py-1 text-left text-micro hover:bg-surface-hover pointer-coarse:min-h-9", FOCUS_RING)}>
                   <span className={cx("size-2 shrink-0 rounded-full", CELL_TONE_CLASS[agentCellTone(a.bucket)])} aria-hidden="true" />
                   <span className="truncate font-medium text-foreground">{homeAgentName(a, locale)}</span>
                   <span className={cx("ml-auto shrink-0 font-medium", a.bucket === "unreachable" ? "text-destructive" : "text-warning")}>{bucketWords(a.bucket, locale)}</span>
@@ -1645,7 +1649,7 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
                       const tone = agentCellTone(a.bucket);
                       const label = `${homeAgentName(a, locale)} · ${node} · ${a.bucket === "waiting_human" ? bucketWords(a.bucket, locale) : doingText(a, locale)}`;
                       return tier === "medium" ? (
-                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx("inline-flex h-7 max-w-44 items-center gap-1.5 rounded-control border border-surface-border bg-inset/70 px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
+                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx("sp-touch-hit inline-flex h-7 max-w-44 items-center gap-1.5 rounded-control border border-surface-border bg-inset/70 px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
                           <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[tone])} aria-hidden="true" />
                           <span className="truncate text-foreground">{homeAgentName(a, locale)}</span>
                         </button>

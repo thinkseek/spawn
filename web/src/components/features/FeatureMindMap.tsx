@@ -816,7 +816,7 @@ export function FeatureMindMap({
 
   const matchCount = layout.matchedIds.size;
   const hudButton =
-    "inline-flex h-7 items-center justify-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:min-w-11";
+    "sp-touch-hit inline-flex h-7 items-center justify-center gap-1 rounded-control px-2 text-caption text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:h-8";
   const glassPill =
     "border border-surface-border bg-surface/92 shadow-card backdrop-blur-sm";
 
@@ -893,7 +893,7 @@ export function FeatureMindMap({
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
             <div
               data-mindmap-hud="true"
-              className={cx("pointer-events-auto relative flex h-8 min-w-0 flex-1 basis-36 max-w-[15rem] items-center rounded-card pointer-coarse:h-11 sm:max-w-xs", glassPill)}
+              className={cx("pointer-events-auto relative flex h-8 min-w-0 flex-1 basis-36 max-w-[15rem] items-center rounded-card pointer-coarse:h-9 sm:max-w-xs", glassPill)}
             >
               <Search size={13} className="pointer-events-none absolute left-2.5 text-faint-foreground" />
               <input
@@ -902,14 +902,14 @@ export function FeatureMindMap({
                 onChange={(event) => setSearchQuery(event.target.value)}
                 placeholder={t("搜索能力、文件…", "Filter features, files…")}
                 aria-label={t("筛选思维导图", "Filter mind map")}
-                className={cx("h-full w-full rounded-card bg-transparent pl-7 pr-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:pr-11", FOCUS_RING)}
+                className={cx("h-full w-full rounded-card bg-transparent pl-7 pr-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:pr-9", FOCUS_RING)}
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery("")}
                   aria-label={t("清除搜索", "Clear search")}
-                  className="absolute right-1.5 grid size-5 place-items-center rounded text-faint-foreground hover:text-foreground pointer-coarse:right-0 pointer-coarse:size-11"
+                  className="sp-touch-hit absolute right-1.5 grid size-5 place-items-center rounded text-faint-foreground hover:text-foreground pointer-coarse:size-7"
                 >
                   <X size={12} />
                 </button>
@@ -926,7 +926,7 @@ export function FeatureMindMap({
               <div
                 data-mindmap-hud="true"
                 data-mindmap-intent-chip="true"
-                className="pointer-events-auto inline-flex h-8 max-w-full items-center gap-1.5 rounded-card border border-info/30 bg-info-tint/95 px-2.5 text-caption text-info shadow-card backdrop-blur-sm pointer-coarse:h-11 pointer-coarse:pr-0 sm:max-w-[22rem]"
+                className="pointer-events-auto inline-flex h-8 max-w-full items-center gap-1.5 rounded-card border border-info/30 bg-info-tint/95 px-2.5 text-caption text-info shadow-card backdrop-blur-sm pointer-coarse:h-9 sm:max-w-[22rem]"
               >
                 <Crosshair size={12} className="shrink-0" aria-hidden="true" />
                 <span className="min-w-0 truncate font-medium" title={intentClause.statement}>{intentClause.statement}</span>
@@ -936,7 +936,7 @@ export function FeatureMindMap({
                   onClick={onClearIntentFilter}
                   aria-label={t("清除根意图筛选", "Clear root intent filter")}
                   title={t("清除根意图筛选", "Clear root intent filter")}
-                  className={cx("grid size-5 shrink-0 place-items-center rounded-chip hover:bg-info/15 pointer-coarse:size-11", FOCUS_RING)}
+                  className={cx("sp-touch-hit grid size-5 shrink-0 place-items-center rounded-chip hover:bg-info/15 pointer-coarse:size-7", FOCUS_RING)}
                 >
                   <X size={12} aria-hidden="true" />
                 </button>
@@ -982,7 +982,7 @@ export function FeatureMindMap({
                     type="button"
                     onClick={() => onGroupingModeChange(mode)}
                     aria-pressed={groupingMode === mode}
-                    className={cx(chip(groupingMode === mode), "h-7 px-2 pointer-coarse:min-w-11", FOCUS_RING)}
+                    className={cx(chip(groupingMode === mode), "h-7 px-2 pointer-coarse:h-8", FOCUS_RING)}
                   >
                     {label}
                   </button>
@@ -1058,7 +1058,7 @@ export function FeatureMindMap({
                 onClick={() => toggleRelationKind(kind)}
                 aria-pressed={on}
                 className={cx(
-                  "flex h-7 items-center gap-2 rounded-control px-2 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:min-h-11",
+                  "sp-touch-hit flex h-7 items-center gap-2 rounded-control px-2 text-left text-caption transition-colors hover:bg-surface-hover pointer-coarse:h-8",
                   on ? "text-foreground" : "text-faint-foreground",
                   FOCUS_RING,
                 )}
@@ -1106,7 +1106,7 @@ export function FeatureMindMap({
             onClick={() => zoomBy(1 / 1.2)}
             title={t("缩小", "Zoom out")}
             aria-label={t("缩小", "Zoom out")}
-            className={cx("grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11", FOCUS_RING)}
+            className={cx("sp-touch-hit grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-8", FOCUS_RING)}
           >
             <Minus size={13} />
           </button>
@@ -1118,7 +1118,7 @@ export function FeatureMindMap({
             onClick={() => zoomBy(1.2)}
             title={t("放大", "Zoom in")}
             aria-label={t("放大", "Zoom in")}
-            className={cx("grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11", FOCUS_RING)}
+            className={cx("sp-touch-hit grid size-7 place-items-center rounded-control text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-8", FOCUS_RING)}
           >
             <Plus size={13} />
           </button>
@@ -1175,7 +1175,7 @@ export function FeatureMindMap({
                 onClick={() => setTruthHighlight((prev) => (prev === kind ? null : kind))}
                 title={t(`仅高亮「${label}」节点`, `Highlight ${label} nodes`)}
                 className={cx(
-                  "tnum inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-chip px-1.5 py-px text-micro transition-colors pointer-coarse:min-h-11",
+                  "sp-touch-hit tnum inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-control px-2 text-micro transition-colors pointer-coarse:h-7",
                   active
                     ? "bg-surface-selected font-semibold text-foreground ring-1 ring-info"
                     : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",

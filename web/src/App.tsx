@@ -46,7 +46,7 @@ import { MobileNav, Sidebar } from "./components/Sidebar";
 import { AuthGateShell } from "./components/AuthGateShell";
 import { isPaletteShortcut } from "./commandPalette";
 import { useAttentionAlerts } from "./attentionAlerts";
-import { actionDestination, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
+import { actionDestination, isOpsReason, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
 import { HOME_URL } from "./homeApi";
 import {
   AUTH_SESSION_SLOW_RETRY_MS, AUTH_SESSION_TIMEOUT_MS, authSessionRetryDelayMs, createSignOutCoordinator,
@@ -832,7 +832,7 @@ function DashboardShell(p: {
         {auth.authSessionPending ? (
           <main data-terminal-auth-pending="" data-theme="dark" className="flex h-dvh w-full flex-col overflow-hidden bg-terminal text-terminal-foreground">
             <header className="flex min-h-11 shrink-0 items-center gap-2 border-b border-white/10 bg-black/25 px-3 sm:px-4">
-              <button type="button" data-back-to-swarm="" data-mobile-back="" onClick={backToSwarmOverview} className={cx("inline-flex h-7 items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.05] px-2 text-caption leading-none whitespace-nowrap text-foreground hover:bg-white/[0.1] max-sm:h-11 max-sm:min-w-[44px] max-sm:justify-center pointer-coarse:h-11", FOCUS_RING)}>← {t("返回", "Back")}</button>
+              <button type="button" data-back-to-swarm="" data-mobile-back="" onClick={backToSwarmOverview} className={cx("sp-touch-hit inline-flex h-7 items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.05] px-2 text-caption leading-none whitespace-nowrap text-foreground hover:bg-white/[0.1] pointer-coarse:h-8", FOCUS_RING)}>← {t("返回", "Back")}</button>
               <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground">{t("独立终端", "Terminal")}</span>
               {auth.authSessionError && (
                 <span role="status" data-auth-session-degraded="" className="max-w-[45%] truncate text-micro text-warning">
@@ -1206,10 +1206,17 @@ function DashboardShellBody(p: {
     );
   }
 
+  const homeHasOpsCta =
+    view === "fleet" &&
+    Boolean(
+      home.data?.system_status.reasons.some(isOpsReason) ||
+      (home.data?.system_status.ops_handling?.length ?? 0) > 0,
+    );
   const navProps = {
     view,
     transport,
     attention: humanCount,
+    demoteMasterPrimary: homeHasOpsCta,
     onNavigate: setView,
     onOpenMaster: isReadOnly ? undefined : openMaster,
     onOpenDevices: openDevices,
@@ -1242,7 +1249,7 @@ function DashboardShellBody(p: {
         type="button"
         data-testid={testId}
         onClick={() => openNewChat(missionId)}
-        className={cx(cls, "h-8 pointer-coarse:h-11", FOCUS_RING)}
+        className={cx(cls, "sp-touch-hit h-8 pointer-coarse:h-9", FOCUS_RING)}
       >
         <MessageSquarePlus size={13} aria-hidden="true" />
         {t(zh, en)}

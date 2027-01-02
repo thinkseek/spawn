@@ -80,7 +80,7 @@ export function SessionPicker(p: {
           onClick={() => setOpen((v) => !v)}
           title={t("切换会话", "Switch session")}
           className={cx(
-            "flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-control px-1.5 text-left hover:bg-surface-hover",
+            "sp-touch-hit flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-control px-1.5 text-left hover:bg-surface-hover",
             open && "bg-surface-hover",
             FOCUS_RING,
           )}

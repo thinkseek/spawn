@@ -67,7 +67,7 @@ interface MissionsViewProps {
 }
 
 const GHOST_BAR_BTN = cx(
-  "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium pointer-coarse:h-11",
+  "sp-touch-hit inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control px-2 text-caption font-medium pointer-coarse:h-8",
   "text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
   FOCUS_RING,
 );
@@ -226,7 +226,7 @@ function MissionsBody(
                 type="button"
                 data-testid="create-first-task"
                 onClick={() => p.onOpenNewTask?.(null)}
-                className={cx(BTN_PRIMARY, "h-9 px-4 pointer-coarse:h-11", FOCUS_RING)}
+                className={cx(BTN_PRIMARY, "px-4", FOCUS_RING)}
               >
                 <MessageSquarePlus size={14} aria-hidden="true" />
                 {t("创建首个任务", "Create first task")}
@@ -235,7 +235,7 @@ function MissionsBody(
             <a
               href="#/settings"
               onClick={(e) => handleHashLinkClick(e, "#/settings", p.onNavigateHash)}
-              className={cx(BTN_SUBTLE, "h-9 bg-inset px-3.5 text-foreground pointer-coarse:h-11", FOCUS_RING)}
+              className={cx(BTN_SUBTLE, "bg-inset px-3.5 text-foreground", FOCUS_RING)}
             >
               {t("检查订阅与策略", "Check subscriptions & policies")}
             </a>

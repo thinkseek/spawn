@@ -251,10 +251,10 @@ export function ScorecardView({
       }
       actions={
         <div className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 sm:w-auto sm:flex-wrap sm:gap-2">
-          <div className="inline-flex shrink-0 pointer-coarse:[&_button]:min-h-11 pointer-coarse:[&_button]:min-w-11 pointer-coarse:[&_button]:justify-center">
+          <div className="inline-flex shrink-0">
             <ViewToggle label={t("时间窗", "Window")} options={WINDOW_OPTIONS} value={since} onChange={chooseSince} />
           </div>
-          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 min-w-0 flex-1 max-w-44 sm:flex-none sm:max-w-56 pointer-coarse:h-11" />
+          <ScopeSelect value={mission} onChange={setMission} choices={choices} titles={titles} className="h-7 min-w-0 flex-1 max-w-44 sm:flex-none sm:max-w-56 pointer-coarse:h-8" />
           <div className={scorecard.error ? "shrink-0" : "hidden shrink-0 sm:inline-flex"}>
             <LiveStatus
               error={scorecard.error}
@@ -290,7 +290,7 @@ export function ScorecardView({
                 aria-controls={`scorecard-panel-${id}`}
                 onClick={() => setTab(id)}
                 className={cx(
-                  "inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-caption font-medium transition-colors pointer-coarse:h-11",
+                  "sp-touch-hit inline-flex h-9 shrink-0 items-center gap-1.5 border-b-2 px-3 text-caption font-medium transition-colors",
                   FOCUS_RING,
                   active
                     ? "border-accent-ink text-foreground"
@@ -562,7 +562,7 @@ function MissionBreakdownCard(p: {
                   <button
                     type="button"
                     onClick={() => p.onSelectMission(scope.mission)}
-                    className={cx(BTN_SUBTLE, "h-7 bg-inset text-foreground pointer-coarse:min-h-11", FOCUS_RING)}
+                    className={cx(BTN_SUBTLE, "bg-inset text-foreground", FOCUS_RING)}
                   >
                     <span>{t("查看详情", "Inspect")}</span>
                     <ArrowUpRight size={12} aria-hidden="true" />
@@ -702,7 +702,7 @@ function TrustHero({ trust, minN }: { trust: TrustScore; minN: number }) {
           </span>
           <a
             href="#/grading"
-            className={cx("inline-flex items-center gap-0.5 text-micro text-accent-ink hover:underline pointer-coarse:min-h-11", FOCUS_RING)}
+            className={cx("sp-touch-hit inline-flex h-6 items-center gap-0.5 text-micro text-accent-ink hover:underline pointer-coarse:h-7", FOCUS_RING)}
           >
             <span>{t("查看模型评估与路由", "Model evaluation & routing")}</span>
             <ArrowUpRight size={11} />

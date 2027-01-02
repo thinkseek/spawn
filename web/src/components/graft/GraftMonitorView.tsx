@@ -62,7 +62,7 @@ const guardianBadgeTone = (state: string): BadgeTone => {
   return "warn";
 };
 const Badge = ({ tone, children }: { tone: BadgeTone; children: string }) => (
-  <span className={cx("inline-flex items-center rounded-chip px-1.5 py-px font-mono text-micro font-medium", BADGE_CLS[tone])}>
+  <span className={cx("inline-flex h-6 items-center rounded-chip px-2 font-mono text-micro font-medium", BADGE_CLS[tone])}>
     {children}
   </span>
 );
@@ -224,13 +224,13 @@ export function GraftMonitorView() {
                 )}
               </>
             )}
-            <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "ml-auto h-8 gap-1.5 no-underline pointer-coarse:h-11 sm:order-last sm:ml-0", FOCUS_RING)}>
+            <a href={sum?.console_url ?? "/graft/"} target="_blank" rel="noreferrer" className={cx(BTN_SUBTLE, "ml-auto gap-1.5 no-underline sm:order-last sm:ml-0", FOCUS_RING)}>
               <span>Graft Console</span>
               <ExternalLink size={12} aria-hidden="true" />
             </a>
           </div>
           <div className="flex w-full items-center justify-between gap-2 sm:contents">
-            <div className="inline-flex shrink-0 pointer-coarse:[&_[role=radio]]:min-w-11! pointer-coarse:[&_[role=radio]]:min-h-11! [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
+            <div className="inline-flex shrink-0 [&_[role=radio]_[aria-hidden='true']]:invisible! [&_[role=radio][data-active]_span]:opacity-100! [&_[role=radio][data-active]_span]:font-semibold!">
               <SegmentedControl
                 size="sm"
                 aria-label={t("时间窗口", "Window")}
@@ -239,7 +239,7 @@ export function GraftMonitorView() {
                 options={GRAFT_MONITOR_WINDOWS.map((w) => ({ value: w, label: w, ariaLabel: w }))}
               />
             </div>
-            <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "h-8 gap-1.5 pointer-coarse:h-11", FOCUS_RING)}>
+            <button type="button" onClick={() => setRefreshSeq((n) => n + 1)} className={cx(BTN_SUBTLE, "gap-1.5", FOCUS_RING)}>
               <RefreshCw size={13} aria-hidden="true" />
               {t("刷新", "Refresh")}
             </button>

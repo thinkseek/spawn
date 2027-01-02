@@ -22,7 +22,7 @@ const SRCS: ReadonlyArray<{ id: AbSourceKind | "all"; zh: string; en: string }> 
 const VERDICTS: ReadonlyArray<{ id: AbFilter["verdict"]; zh: string; en: string }> = [
   { id: "all", zh: "全部结论", en: "All" }, { id: "accepted", zh: "通过", en: "Accepted" }, { id: "rejected", zh: "拒绝", en: "Rejected" },
 ];
-const pill = (on: boolean) => cx("inline-flex items-center justify-center rounded-chip px-2 py-0.5 text-micro font-medium transition-colors pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5", on ? "bg-primary text-primary-foreground" : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
+const pill = (on: boolean) => cx("sp-touch-hit inline-flex h-6 items-center justify-center rounded-control px-2 text-micro font-medium transition-colors pointer-coarse:h-7 pointer-coarse:px-2.5", on ? "bg-primary text-primary-foreground" : "bg-inset text-muted-foreground hover:bg-surface-hover hover:text-foreground", FOCUS_RING);
 const vTone = (e: AbExperiment): "ok" | "fail" | "idle" =>
   e.gate_verdict !== "accepted" || e.bench_verdict === "regressed" ? "fail" : e.bench_verdict === "improved" || (e.speedup !== null && e.speedup > 1.05) ? "ok" : "idle";
 
@@ -97,13 +97,13 @@ export function AbAutomationWorkbench(p: {
           <span className="hidden h-3.5 w-px bg-surface-border sm:block" aria-hidden="true" />
           <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("结论筛选", "Filter by verdict")}>{VERDICTS.map((o) => <button key={o.id} type="button" aria-pressed={verdict === o.id} onClick={() => setVerdict(o.id)} className={pill(verdict === o.id)}>{t(o.zh, o.en)}</button>)}</div>
           {activeFeature && (
-            <button type="button" onClick={() => { setFeatureFilter(null); p.onClearFeatureParam?.(); }} className={cx("inline-flex items-center gap-1 rounded-chip bg-info-tint px-2 py-0.5 font-mono text-micro text-info pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)}>
+            <button type="button" onClick={() => { setFeatureFilter(null); p.onClearFeatureParam?.(); }} className={cx("sp-touch-hit inline-flex h-6 items-center gap-1 rounded-control bg-info-tint px-2 font-mono text-micro text-info pointer-coarse:h-7", FOCUS_RING)}>
               <Network size={11} />{activeFeature}<X size={11} />
             </button>
           )}
           <label className="relative ml-auto min-w-[160px] flex-1 sm:max-w-[230px]">
             <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-faint-foreground" aria-hidden="true" />
-            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("筛选阶段、提交或能力", "Filter stage, commit, or feature")} placeholder={t("筛选阶段 / 提交 / 能力…", "Filter stage / SHA / feature…")} className={cx("h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:h-11", FOCUS_RING)} />
+            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} aria-label={t("筛选阶段、提交或能力", "Filter stage, commit, or feature")} placeholder={t("筛选阶段 / 提交 / 能力…", "Filter stage / SHA / feature…")} className={cx("h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 text-caption text-foreground placeholder:text-faint-foreground pointer-coarse:h-9", FOCUS_RING)} />
           </label>
         </div>
         {filtered.length === 0 ? (
@@ -146,7 +146,7 @@ export function AbAutomationWorkbench(p: {
                               setSelectedSeq(exp.seq);
                             }}
                             aria-pressed={selected?.seq === exp.seq}
-                            className={cx("flex w-full min-w-0 items-center rounded-sm text-left font-medium text-foreground pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)}
+                            className={cx("sp-touch-hit flex min-h-6 w-full min-w-0 items-center rounded-sm text-left font-medium text-foreground pointer-coarse:min-h-7", FOCUS_RING)}
                             title={expTitle}
                           >
                             <span className="truncate" title={expTitle}>{expLabel}</span>
@@ -165,10 +165,10 @@ export function AbAutomationWorkbench(p: {
                         <td className={TD_CLS} onClick={(e) => e.stopPropagation()}>
                           {fid ? (
                             <div className="inline-flex items-center gap-1">
-                              <button type="button" onClick={() => setFeatureFilter(fid)} className={cx("inline-flex max-w-[130px] items-center gap-1 truncate rounded-chip bg-inset px-1.5 py-0.5 font-mono text-micro text-foreground hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-2.5", FOCUS_RING)} title={fidTitle}>
+                              <button type="button" onClick={() => setFeatureFilter(fid)} className={cx("sp-touch-hit inline-flex h-6 max-w-[130px] items-center gap-1 truncate rounded-control bg-inset px-1.5 font-mono text-micro text-foreground hover:bg-surface-hover pointer-coarse:h-7 pointer-coarse:px-2", FOCUS_RING)} title={fidTitle}>
                                 <Network size={10} className="shrink-0 text-info" /><span className="truncate" title={fidTitle}>{fid}</span>
                               </button>
-                              <a href={fHref} onClick={(e) => handleHashLinkClick(e, fHref, p.onNavigateHash)} className={cx("inline-flex items-center justify-center rounded text-faint-foreground hover:text-info pointer-coarse:size-11", FOCUS_RING)} aria-label={t("前往能力地图", "Open Feature Map")}><ArrowUpRight size={12} /></a>
+                              <a href={fHref} onClick={(e) => handleHashLinkClick(e, fHref, p.onNavigateHash)} className={cx("sp-touch-hit inline-flex size-6 items-center justify-center rounded text-faint-foreground hover:text-info pointer-coarse:size-7", FOCUS_RING)} aria-label={t("前往能力地图", "Open Feature Map")}><ArrowUpRight size={12} /></a>
                             </div>
                           ) : <span className="text-micro text-faint-foreground">—</span>}
                         </td>
@@ -237,12 +237,12 @@ function ExperimentDetail(p: { exp: AbExperiment; featureId: string | null; feat
       </dl>
       <div className="mt-auto flex flex-wrap gap-2 border-t border-surface-border pt-2">
         {p.featureId && (
-          <a href={featureHref} onClick={(e) => handleHashLinkClick(e, featureHref, p.onNavigateHash)} className={cx("inline-flex max-w-full items-center gap-1 truncate rounded-control bg-info-tint px-2 py-1 text-micro font-medium text-info hover:underline pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)} title={p.featureTitle ?? p.featureId}>
+          <a href={featureHref} onClick={(e) => handleHashLinkClick(e, featureHref, p.onNavigateHash)} className={cx("sp-touch-hit inline-flex h-6 max-w-full items-center gap-1 truncate rounded-control bg-info-tint px-2 text-micro font-medium text-info hover:underline pointer-coarse:h-7", FOCUS_RING)} title={p.featureTitle ?? p.featureId}>
             <Network size={11} className="shrink-0" /><span className="truncate" title={p.featureTitle ?? p.featureId}>{p.featureId}</span><ArrowUpRight size={11} className="shrink-0" />
           </a>
         )}
         {taskHref && (
-          <a href={taskHref} onClick={(e) => handleHashLinkClick(e, taskHref, p.onNavigateHash)} className={cx("inline-flex items-center gap-1 rounded-control bg-inset px-2 py-1 text-micro font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:min-w-11", FOCUS_RING)}>
+          <a href={taskHref} onClick={(e) => handleHashLinkClick(e, taskHref, p.onNavigateHash)} className={cx("sp-touch-hit inline-flex h-6 items-center gap-1 rounded-control bg-inset px-2 text-micro font-medium text-foreground hover:bg-surface-hover pointer-coarse:h-7", FOCUS_RING)}>
             {t(`任务 #${exp.task_id}`, `Task #${exp.task_id}`)}<ArrowUpRight size={11} />
           </a>
         )}

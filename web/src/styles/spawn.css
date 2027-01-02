@@ -649,11 +649,44 @@ kbd {
 }
 .agent-observe-notice-retry:hover { background: rgba(255, 255, 255, 0.16); }
 
+/* Visual height stays proportional on touch (28 / 32 / 36px) while an invisible
+   centered ::after expands the interactive hit area to >= 44x44px (ui-craft §14). */
+.sp-touch-hit:not(.absolute):not(.fixed) {
+  position: relative;
+}
+
 @media (pointer: coarse) {
-  body .ui-buttonc[data-size="sm"] { --h: 44px; }
-  body .ui-buttonc[data-size="md"] { --h: 44px; }
-  body .ui-buttonc[data-size="lg"] { --h: 44px; }
-  body .ui-seg[data-size] { --ui-seg-h: 44px; }
+  .sp-touch-hit::after,
+  body .ui-buttonc::after,
+  body .ui-seg__opt::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    min-width: 44px;
+    min-height: 44px;
+    width: 100%;
+    height: 100%;
+  }
+
+  body .ui-buttonc[data-size="sm"] { --h: 28px; }
+  body .ui-buttonc[data-size="md"] { --h: 32px; }
+  body .ui-buttonc[data-size="lg"] { --h: 36px; }
+  body .ui-buttonc { overflow: visible; }
+
+  body .ui-seg[data-size="sm"] { --ui-seg-h: 28px; }
+  body .ui-seg[data-size="md"] { --ui-seg-h: 30px; }
+  body .ui-seg[data-size="lg"] { --ui-seg-h: 34px; }
+  body .ui-seg { background: transparent; }
+  body .ui-seg__scroller { padding: 6px 0; margin: -6px 0; }
+  body .ui-seg__track {
+    padding: var(--ui-seg-pad);
+    border-radius: var(--ui-seg-r);
+    background: var(--ui-seg-tray);
+  }
+  body .ui-seg__opt { overflow: visible; min-width: 40px; }
+  body .ui-seg__pill { top: var(--ui-seg-pad); bottom: var(--ui-seg-pad); }
 }
 
 /* Keep disabled primary buttons crisp and readable (>= 5:1) instead of low-opacity wash. */
