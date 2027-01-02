@@ -155,6 +155,17 @@ test("aggregateProject enforces ratchet caps, strict overlay types, and Rust sch
   const skewAgg = aggregateProject("spawn", "https://spawn.chenllm.com", [views[0], skewView], null, { commit: "1234567890ab" });
   assert.equal(skewAgg.axes.hierarchy_signal, 2);
 
+  // Crushed tabbar / view switcher must hard-veto (ceiling_cap 49) so narrow flex siblings cannot hide primary tabs.
+  const crushedView = evaluateViewL1("features:foldable", "foldable", { ...cleanMetrics(), crushedTabbar: ["能力地图视图模式(56/276px,4/4cut)"] }, [], []);
+  assert.ok(crushedView.vetos.some((v) => v.code === "crushed_nav_or_tabbar"));
+  const crushedAgg = aggregateProject("spawn", "https://spawn.chenllm.com", [views[0], crushedView], fullL15, { commit: "1234567890ab" });
+  assert.equal(crushedAgg.ceiling_cap, 49);
+  assert.equal(crushedAgg.l1_verdict.kind, "Veto");
+  assert.equal(crushedAgg.l1_verdict.redline, "crushed_nav_or_tabbar");
+  const crushedL1 = aggregateProject("spawn", "https://spawn.chenllm.com", [views[0], crushedView], null, { commit: "1234567890ab" });
+  assert.equal(crushedL1.axes.mobile_resilience, 2);
+  assert.equal(crushedL1.axes.rhythm_optical, 2);
+
   // Exact UiEvalSnapshot nested keys for ui_eval.rs #[serde(deny_unknown_fields)].
   assert.deepEqual(Object.keys(l4).sort(), ["axes", "ceiling_cap", "ceiling_reason", "evaluated_commit", "grade", "l1_counts", "l1_verdict", "next_upgrade", "project", "score", "target_url", "top_bottleneck", "views_checked"]);
   assert.deepEqual(Object.keys(l4.l1_counts).sort(), ["pass", "veto", "warn"]);

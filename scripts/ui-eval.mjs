@@ -13,8 +13,8 @@ const ALL_PROJECTS = ["spawn", "pa", "creator", "graft", "chenllm.com"];
 const VIEWPORTS = [
   { name: "desktop", width: 1440, height: 900, mobile: false, scale: 1 },
   { name: "mobile", width: 390, height: 844, mobile: true, scale: 2 },
-  { name: "foldable", width: 712, height: 1024, mobile: true, scale: 2, routesOnly: ["fleet", "inbox", "graft"] },
-  { name: "tablet", width: 768, height: 1024, mobile: true, scale: 2, routesOnly: ["fleet"] },
+  { name: "foldable", width: 712, height: 1024, mobile: true, scale: 2, routesOnly: ["fleet", "inbox", "graft", "features", "missions", "agents", "hardware", "cost", "grading", "scorecard", "sessions", "automation", "settings", "show"] },
+  { name: "tablet", width: 768, height: 1024, mobile: true, scale: 2, routesOnly: ["fleet", "features"] },
 ];
 const CHROME_ARGS = [
   "--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
@@ -321,7 +321,7 @@ function domProbeFn(isMobile) {
   const gp = (s, k) => (s.getPropertyValue(k) || s[k] || "").trim();
   const ds = document.documentElement ? getComputedStyle(document.documentElement) : null;
   const bs = document.body ? getComputedStyle(document.body) : null;
-  const clipped = [], escaped = [], codeOverflow = [], codeTaBad = [], truncNoTitle = [], occluded = [], narrowFlex = [], interOverlap = [], codeHyphenWrap = [];
+  const clipped = [], escaped = [], codeOverflow = [], codeTaBad = [], truncNoTitle = [], occluded = [], narrowFlex = [], interOverlap = [], codeHyphenWrap = [], crushedTabbar = [];
   const clippedRect = (el) => {
     const r = el.getBoundingClientRect(); let l = r.left, t = r.top, ri = r.right, b = r.bottom;
     for (let c = el.parentElement; c && c.nodeType === 1; c = c.parentElement) {
@@ -330,6 +330,27 @@ function domProbeFn(isMobile) {
     }
     return { left: l, top: t, right: ri, bottom: b };
   };
+  for (const el of document.querySelectorAll("nav, [role=tablist], [role=radiogroup], header [role=group]")) {
+    if (!vis(el) || el.closest(".sr-only, svg, aside, [data-mindmap-root]")) continue;
+    const ctrls = [...el.querySelectorAll("button, a, [role=tab], [role=radio]")].filter((c) => vis(c) && !c.closest(".sr-only"));
+    if (ctrls.length < 2) continue;
+    const er = el.getBoundingClientRect();
+    if (er.height > 72 || el.scrollWidth <= el.clientWidth + 6) continue;
+    let clippedCount = 0, firstClipped = false;
+    for (let idx = 0; idx < ctrls.length; idx += 1) {
+      const cr = ctrls[idx].getBoundingClientRect();
+      const visW = Math.max(0, Math.min(cr.right, er.right) - Math.max(cr.left, er.left));
+      if (visW < cr.width - 3) clippedCount += 1;
+      const isPrimary = idx === 0 || ctrls[idx].matches("[aria-pressed='true'], [aria-current='page'], [aria-selected='true'], [aria-checked='true']");
+      if (isPrimary && cr.width > 8 && visW < cr.width * 0.75) firstClipped = true;
+    }
+    const narrowSqueeze = el.clientWidth < Math.min(window.innerWidth * 0.45, 220);
+    const halfGone = clippedCount / ctrls.length >= 0.5 && el.clientWidth < window.innerWidth * 0.75;
+    if (firstClipped || narrowSqueeze || halfGone) {
+      const name = (el.getAttribute("aria-label") || ctrls.map((c) => (c.innerText || "").trim()).filter(Boolean).slice(0, 3).join("/")).slice(0, 24);
+      crushedTabbar.push(`${name}(${Math.round(el.clientWidth)}/${Math.round(el.scrollWidth)}px,${clippedCount}/${ctrls.length}cut)`);
+    }
+  }
   for (const el of document.querySelectorAll("main, section, article, [role=region], div")) {
     if (!vis(el) || el.closest("svg, canvas, .overflow-x-auto, [data-mindmap-root], [data-spine-scroll-shell], [data-allow-x-scroll], .tabs, .xterm")) continue;
     const s = getComputedStyle(el);
@@ -510,7 +531,7 @@ function domProbeFn(isMobile) {
   const leaks = [/```pa-card/, /pa-card\s*\{/, /\bHTTP\s+404\b/i, /API endpoint not found/i, /Invalid .* response/, /Something went wrong/i, /\bNaN\b/, /AbortError/, /MiniMonitor/].filter((re) => re.test(txt)).map(String);
   return {
     rootOverflow: (document.documentElement?.scrollWidth ?? 0) > window.innerWidth + 1 || (document.body?.scrollWidth ?? 0) > window.innerWidth + 1,
-    clipped: clipped.slice(0, 5), escaped: escaped.slice(0, 5), occluded: occluded.slice(0, 5),
+    clipped: clipped.slice(0, 5), crushedTabbar: crushedTabbar.slice(0, 5), escaped: escaped.slice(0, 5), occluded: occluded.slice(0, 5),
     interOverlap: interOverlap.slice(0, 5), narrowFlex: narrowFlex.slice(0, 5), codeHyphenWrap: codeHyphenWrap.slice(0, 5),
     codeOverflow: codeOverflow.slice(0, 5), truncNoTitle: truncNoTitle.slice(0, 5), mobileNavDrop: isMobile && hiddenNav > 0 && !hasMenu,
     autospaceDoc: ds ? gp(ds, "text-autospace") : "", autospaceBody: bs ? gp(bs, "text-autospace") : "", fontSynthWeight: ds ? gp(ds, "font-synthesis-weight") : "",
@@ -575,7 +596,7 @@ export function evaluateViewL1(view, vpName, d, errors, httpErrors) {
   let pass = 0;
   const rules = [
     ["veto", "root_overflow", d.rootOverflow, "scrollWidth > innerWidth"], ["veto", "card_escape", d.escaped.length > 0, d.escaped.join(", ")],
-    ["veto", "clipped_container", d.clipped.length > 0, d.clipped.join(", ")], ["veto", "code_overflow", d.codeOverflow.length > 0, d.codeOverflow.join(", ")],
+    ["veto", "clipped_container", d.clipped.length > 0, d.clipped.join(", ")], ["veto", "crushed_nav_or_tabbar", (d.crushedTabbar?.length ?? 0) > 0, (d.crushedTabbar ?? []).join(", ")], ["veto", "code_overflow", d.codeOverflow.length > 0, d.codeOverflow.join(", ")],
     ["veto", "overlay_occlusion", d.occluded.length > 0, d.occluded.join(", ")], ["veto", "interactive_overlap", (d.interOverlap?.length ?? 0) > 0, (d.interOverlap ?? []).join(", ")], ["veto", "mobile_nav_drop", d.mobileNavDrop, "nav links hidden at 390px without menu trigger"],
     ["veto", "text_autospace_doc", d.autospaceDoc !== "normal" || (d.autospaceBody && d.autospaceBody !== "normal"), `html=${d.autospaceDoc || "unset"}`],
     ["veto", "code_autospace_bad", d.codeTaBad.length > 0, d.codeTaBad.join(", ")], ["veto", "font_synthesis_weight", d.fontSynthWeight !== "none", `weight=${d.fontSynthWeight || "unset"}`],
@@ -649,10 +670,10 @@ export function aggregateProject(project, targetUrl, views, l15, opts = {}) {
   const l1_verdict = l1_counts.veto > 0 ? { kind: "Veto", redline: allV[0].code, view: allV[0].view } : l1_counts.warn > 0 ? { kind: "Warn", count: l1_counts.warn } : { kind: "Pass" };
   const axes = {
     hierarchy_signal: (views.every((v) => v.metrics.textLen > 40) && !has(allV, "console_or_page_error") && !has(allV, "http_error") ? 1 : 0) + (!has(allV, "raw_jargon_or_protocol_leak") && !has(allV, "overlay_occlusion") && !has(allV, "interactive_overlap") ? 1 : 0) + (!has(allW, "heading_wrap_conflict") && !has(allW, "truncated_no_title") && !has(allW, "row_control_height_skew") && !has(allW, "competing_primary_cta") ? 1 : 0),
-    rhythm_optical: (!has(allV, "root_overflow") ? 1 : 0) + (!has(allV, "card_escape") && !has(allV, "clipped_container") && !has(allV, "code_overflow") ? 1 : 0) + (!has(allW, "wide_prose") && !has(allW, "cls_high") && !has(allW, "narrow_text_collapse") && !has(allW, "bloated_control_box") ? 1 : 0),
+    rhythm_optical: (!has(allV, "root_overflow") ? 1 : 0) + (!has(allV, "card_escape") && !has(allV, "clipped_container") && !has(allV, "crushed_nav_or_tabbar") && !has(allV, "code_overflow") ? 1 : 0) + (!has(allW, "wide_prose") && !has(allW, "cls_high") && !has(allW, "narrow_text_collapse") && !has(allW, "bloated_control_box") ? 1 : 0),
     feel_ergonomics: (!has(allV, "touch_target_below_28") ? 1 : 0) + (!has(allW, "touch_target_below_44") ? 1 : 0) + (!has(allV, "mobile_nav_drop") && !has(allV, "broken_image") ? 1 : 0),
     type_surface: (!has(allV, "text_autospace_doc") && !has(allV, "code_autospace_bad") && !has(allV, "font_synthesis_weight") ? 1 : 0) + (!has(allV, "contrast_below_3") ? 1 : 0) + (!has(allW, "contrast_below_4_5") && !has(allW, "code_flag_wrap") ? 1 : 0),
-    mobile_resilience: (mob.length > 0 && !has(mobV, "root_overflow") && !has(mobV, "mobile_nav_drop") ? 1 : 0) + (mob.length > 0 && !has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "touch_target_below_28") ? 1 : 0) + (mob.length > 0 && !has(mobV, "console_or_page_error") && !has(mobV, "http_error") && !has(mobW, "touch_target_below_44") ? 1 : 0),
+    mobile_resilience: (mob.length > 0 && !has(mobV, "root_overflow") && !has(mobV, "mobile_nav_drop") ? 1 : 0) + (mob.length > 0 && !has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "crushed_nav_or_tabbar") && !has(mobV, "touch_target_below_28") ? 1 : 0) + (mob.length > 0 && !has(mobV, "console_or_page_error") && !has(mobV, "http_error") && !has(mobW, "touch_target_below_44") ? 1 : 0),
     benchmark_fit: 0,
   };
   if (l15Active?.axes && typeof l15Active.axes === "object") {

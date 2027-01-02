@@ -277,6 +277,10 @@ function featureMap(now, state) {
   const deploy = { event: 90_300, at_ms: now - 2 * 24 * HOUR, ok: true, head: "e595b459", by: "deploy", reason: null };
   return {
     generated_at_ms: now, deploy, live_anchor: deploy,
+    cairn_proof: {
+      verified_ok: true, units: 21, ops_count: 140, unit_names: ["l0_budget", "lease_fence"],
+      kernels_ok: 21, kernels_total: 21, kernels: [],
+    },
     i18n: { zh_cached: 6, zh_total: features.length, zh_pending: 0, translator_configured: false },
     missions: [{
       id: 4, text: "Spawn self-iteration: every landing makes the next one cheaper", text_zh: "Spawn 自迭代：每次落地都让下一次更便宜",
@@ -302,6 +306,17 @@ function featureMap(now, state) {
       features,
       intent: state.denseMap ? Array.from({ length: 6 }, (_, i) => ({ id: `intent-${i}`, statement: `Long product outcome statement for the capability map ${i}` })) : [],
       unmapped: state.denseMap ? Array.from({ length: 187 }, (_, i) => ({ id: i + 1 })) : [],
+    }, {
+      id: 7, text: "Oge Ashen Bell: gothic action-RPG showcase factory", text_zh: "Oge Ashen Bell · 灰烬钟楼",
+      state: "open", halted: null, baseline: "e595b459", sources: ["thinkseek/oge-games"], gate: "scripts/check.sh", accept: "gate",
+      resident: null, backlog: null, backlog_mode: "local", backlog_configured_path: null, backlog_error: null, source: null,
+      mapping: { kind: "none", path: null, error: null }, blocker: null,
+      counts: { features: 0, planned: 0, implemented: 0, verified: 0, live: 0, blocked: 0, unowned: 0, complete: 0 },
+      graph: {
+        relations_total: 0, files_indexed: 0, shared_files: {}, hierarchy_roots: [], single_truth_root_proof_hash: null,
+        single_truth_counts: { undefined: 0, unproven: 0, verified: 0, live: 0, unverified_live_drift: 0 },
+      },
+      features: [], intent: [], unmapped: [],
     }],
   };
 }
