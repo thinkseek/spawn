@@ -22,6 +22,8 @@ struct EvalCase {
     urgency: TaskUrgency,
     #[serde(default)]
     trap_type: String,
+    #[serde(default)]
+    metamorphic_variant: Option<String>,
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &str) -> Result<T, String> {
@@ -112,6 +114,7 @@ pub(super) fn eval_classifier_json(cases_json: &str, force_llm: bool) -> Result<
 fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
     let (mut d_ok, mut u_ok, mut j_ok, mut fatal) = (0u64, 0u64, 0u64, 0u64);
     let (mut llm_cases, mut rule_cases, mut miss) = (0u64, 0u64, Vec::new());
+    let mut meta_checks = Vec::new();
     for c in cases {
         let out = classify_task_axes(&c.prompt, force_llm);
         if matches!(out.source, ClassifierSource::LlmTwoAxis { .. }) {
@@ -129,6 +132,15 @@ fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
         if (!dm || !um) && miss.len() < 10 {
             miss.push(json!({"id":c.id,"expected":[c.difficulty,c.urgency],"got":[out.difficulty,out.urgency],"trap_type":c.trap_type}));
         }
+        if let Some(ref mv) = c.metamorphic_variant {
+            let m_out = classify_task_axes(mv, force_llm);
+            meta_checks.push(spawn_core::evolve::MetamorphicCheck {
+                base_id: c.id.clone(),
+                variant_id: format!("{}m", c.id),
+                base_out: format!("{}|{}", out.difficulty, out.urgency),
+                variant_out: format!("{}|{}", m_out.difficulty, m_out.urgency),
+            });
+        }
     }
     let method = if llm_cases > 0 {
         "llm-two-axis"
@@ -136,7 +148,8 @@ fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
         "rule-two-axis"
     };
     let n = (cases.len() as u64).max(1);
-    json!({"total":cases.len(),"method":method,"requested_llm":force_llm,"llm_cases":llm_cases,"rule_fallback_cases":rule_cases,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"mismatches":miss})
+    let meta = spawn_core::evolve::score_metamorphic_invariance(&meta_checks);
+    json!({"total":cases.len(),"method":method,"requested_llm":force_llm,"llm_cases":llm_cases,"rule_fallback_cases":rule_cases,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"metamorphic_pairs":meta.total_pairs,"metamorphic_stability_pct":meta.stability_pct,"metamorphic_flips":meta.flipped_ids,"mismatches":miss})
 }
 
 pub(super) fn build_gate_report(
@@ -252,5 +265,84 @@ mod tests {
                 "{label}: {cls}"
             );
         }
+    }
+
+    #[test]
+    fn compiled_rule_classifier_passes_cross_family_adversarial_and_metamorphic_vault() {
+        let dev: Vec<EvalCase> = serde_json::from_str(include_str!(
+            "../../../../evals/routing/adversarial_60.json"
+        ))
+        .unwrap();
+        let holdout: Vec<EvalCase> =
+            serde_json::from_str(include_str!("../../../../evals/routing/holdout_60.json"))
+                .unwrap();
+        let vault: Vec<EvalCase> = serde_json::from_str(include_str!(
+            "../../../../evals/routing/adversarial_vault.json"
+        ))
+        .unwrap();
+        assert!(vault.len() >= 15);
+        let prior: std::collections::BTreeSet<String> = dev
+            .iter()
+            .chain(&holdout)
+            .map(|c| norm_prompt(&c.prompt))
+            .collect();
+        for c in &vault {
+            assert!(
+                !prior.contains(&norm_prompt(&c.prompt)),
+                "vault prompt leaked from dev/holdout: {}",
+                c.id
+            );
+        }
+        let meta_cases: Vec<EvalCase> = vault
+            .iter()
+            .filter_map(|c| {
+                c.metamorphic_variant.as_ref().map(|mv| EvalCase {
+                    id: format!("{}m", c.id),
+                    prompt: mv.clone(),
+                    difficulty: c.difficulty,
+                    urgency: c.urgency,
+                    trap_type: c.trap_type.clone(),
+                    metamorphic_variant: None,
+                })
+            })
+            .collect();
+        assert!(meta_cases.len() >= 10);
+        let v_cls = eval_classifier(&vault, false);
+        let m_cls = eval_classifier(&meta_cases, false);
+        for (label, cls) in [("adversarial_vault", &v_cls), ("metamorphic_vault", &m_cls)] {
+            assert_eq!(cls["fatal_l3_to_l1_misses"], 0, "{label}: {cls}");
+            assert!(
+                cls["difficulty_acc_bps"].as_u64().unwrap() >= 8_500,
+                "{label}: {cls}"
+            );
+            assert!(
+                cls["urgency_acc_bps"].as_u64().unwrap() >= 9_000,
+                "{label}: {cls}"
+            );
+            assert_eq!(
+                build_gate_report(cls, None, RoutingPolicy::Auto)["verdict"],
+                "promote",
+                "{label}: {cls}"
+            );
+        }
+        let checks: Vec<spawn_core::evolve::MetamorphicCheck> = vault
+            .iter()
+            .filter_map(|c| {
+                let mv = c.metamorphic_variant.as_ref()?;
+                let a = classify_task_axes(&c.prompt, false);
+                let b = classify_task_axes(mv, false);
+                Some(spawn_core::evolve::MetamorphicCheck {
+                    base_id: c.id.clone(),
+                    variant_id: format!("{}m", c.id),
+                    base_out: format!("{}|{}", a.difficulty, a.urgency),
+                    variant_out: format!("{}|{}", b.difficulty, b.urgency),
+                })
+            })
+            .collect();
+        let meta_rep = spawn_core::evolve::score_metamorphic_invariance(&checks);
+        assert!(
+            meta_rep.stability_pct >= 90.0,
+            "metamorphic stability too low: {meta_rep:?}"
+        );
     }
 }

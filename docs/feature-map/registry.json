@@ -2726,6 +2726,7 @@
         "evals/practical/l2-cairn-fence/reference/fence.ca",
         "evals/practical/l2-cairn-fence/spec.md",
         "evals/routing/adversarial_60.json",
+        "evals/routing/adversarial_vault.json",
         "evals/routing/holdout_60.json",
         "crates/spawn-core/src/stage_progress.rs",
         "crates/spawn-core/tests/redteam_6a_grading.rs",
