@@ -589,6 +589,8 @@ test("swarm overview deduplicates node guardians, propagates screen_preview, and
   assert.equal(SWARM_COMPACT_THRESHOLD, 12);
   assert.equal(effectiveSwarmDensity("auto", 12), "cards");
   assert.equal(effectiveSwarmDensity("auto", 13), "compact");
+  assert.equal(effectiveSwarmDensity("auto", 25), "matrix");
+  assert.equal(effectiveSwarmDensity("matrix", 5), "matrix");
   assert.equal(effectiveSwarmDensity("cards", 30), "cards");
   assert.equal(effectiveSwarmDensity("compact", 3), "compact");
 

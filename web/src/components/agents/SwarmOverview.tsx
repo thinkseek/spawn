@@ -1,9 +1,9 @@
 import {
   Activity,
   ChevronDown,
-  ChevronRight,
   Cpu,
   DoorOpen,
+  Grid3X3,
   History,
   Layers,
   LayoutGrid,
@@ -61,13 +61,22 @@ import {
 import { AgentPresenceScene, PRESENCE_ACTIVE_KINDS } from "./AgentPresenceScene";
 import { deriveSwarmLoadSummary, formatRssKib } from "./swarmLoad.ts";
 import {
-  SWARM_COMPACT_ANIMATED_PULSE_CAP, SWARM_GUARDIAN_COMPACT_THRESHOLD, SWARM_NODE_SELECT_THRESHOLD,
-  SWARM_PAGE_SIZE, bucketPulseTone, buildSwarmGroups, deriveDistributionSegments, effectiveSwarmGroupMode,
-  paginateWindow, type SwarmGroup, type SwarmGroupMode, type SwarmRoleFilter,
+  CELL_TONE_CLASS,
+  SWARM_COMPACT_ANIMATED_PULSE_CAP,
+  SWARM_GUARDIAN_COMPACT_THRESHOLD,
+  SWARM_MATRIX_THRESHOLD,
+  SWARM_NODE_SELECT_THRESHOLD,
+  adaptiveCellTier,
+  bucketPulseTone,
+  buildSwarmGroups,
+  deriveDistributionSegments,
+  effectiveSwarmGroupMode,
+  type SwarmGroupMode,
+  type SwarmRoleFilter,
 } from "./swarmScale.ts";
 
 export type SwarmStatusFilter = "all" | SwarmPulseBucket;
-export type SwarmDensityMode = "auto" | "cards" | "compact";
+export type SwarmDensityMode = "auto" | "cards" | "compact" | "matrix";
 export type SwarmRoleKind = "supervisor" | "guardian" | "resident" | "worker";
 export type SwarmPulseBucket = "attention" | "working" | "queued" | "idle" | "unknown" | "error";
 export type GuardianCardStatus = "running" | "idle" | "attention" | "recovering" | "offline";
@@ -77,8 +86,9 @@ export const SWARM_COMPACT_THRESHOLD = 12;
 export function effectiveSwarmDensity(
   mode: SwarmDensityMode,
   activeCount: number,
-): "cards" | "compact" {
-  if (mode === "cards" || mode === "compact") return mode;
+): "cards" | "compact" | "matrix" {
+  if (mode === "cards" || mode === "compact" || mode === "matrix") return mode;
+  if (activeCount > SWARM_MATRIX_THRESHOLD) return "matrix";
   return activeCount > SWARM_COMPACT_THRESHOLD ? "compact" : "cards";
 }
 
@@ -978,9 +988,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
 
   const [groupMode, setGroupMode] = useState<SwarmGroupMode>("auto");
   const [roleFilter, setRoleFilter] = useState<SwarmRoleFilter>("all");
-  const [collapsedOverrides, setCollapsedOverrides] = useState<Record<string, boolean>>({});
-  const [windowLimits, setWindowLimits] = useState<Record<string, number>>({});
-  const [guardiansExpanded, setGuardiansExpanded] = useState(false);
+  const [hoveredItem, setHoveredItem] = useState<SwarmAgentItem | null>(null);
 
   const roleOptions = useMemo(() => {
     const counts = new Map<SwarmRoleKind, number>();
@@ -1099,9 +1107,6 @@ export function SwarmOverview(p: SwarmOverviewProps) {
   const agentsFailure = roster.agentsRead.kind === "failed" ? roster.agentsRead : null;
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const hasSecondaryActive = activeNodeFilter !== "all" || activeRoleFilter !== "all" || groupMode !== "auto" || p.showExternal || p.showExited;
-  const isCollapsed = (g: SwarmGroup) => (Object.hasOwn(collapsedOverrides, g.id) ? collapsedOverrides[g.id] : g.defaultCollapsed);
-  const limitFor = (k: string) => windowLimits[k] ?? SWARM_PAGE_SIZE;
-  const bumpLimit = (k: string, next: number) => setWindowLimits((prev) => ({ ...prev, [k]: next }));
 
   const statusChips: Array<{
     id: SwarmStatusFilter;
@@ -1252,6 +1257,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   ["auto", t("自动", "Auto"), Sparkles],
                   ["cards", t("卡片", "Cards"), LayoutGrid],
                   ["compact", t("紧凑", "Dense"), Rows3],
+                  ["matrix", t("矩阵", "Matrix"), Grid3X3],
                 ] as const
               ).map(([mode, label, Icon]) => {
                 const active = p.densityMode === mode;
@@ -1450,162 +1456,62 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           <div className="rounded-card border border-dashed border-surface-border bg-surface/40 px-4 py-4 text-caption text-muted-foreground">
             {t("当前筛选下暂无匹配的节点守护", "No node guardians match this filter")}
           </div>
-        ) : (() => {
-          const busyGuardians = displayGuardians.filter((c) => c.status === "attention" || c.status === "recovering" || c.status === "running");
-          const visibleGuardians = compactGuardians && !guardiansExpanded
-            ? (busyGuardians.length > 0 && busyGuardians.length < displayGuardians.length ? busyGuardians : displayGuardians.slice(0, SWARM_GUARDIAN_COMPACT_THRESHOLD))
-            : displayGuardians;
-          const hiddenGuardians = displayGuardians.length - visibleGuardians.length;
-          return (
-          <div data-guardian-density={compactGuardians ? "compact" : "cards"} className="space-y-2">
-          <div className={compactGuardians ? "grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" : "grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"}>
-            {visibleGuardians.map((card) => {
+        ) : (
+          <div data-guardian-density={compactGuardians ? "compact" : "cards"} className={compactGuardians ? "grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6" : "grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"}>
+            {displayGuardians.map((card) => {
               const summoning = p.summoningNode === card.nodeName;
               const disabled = summoning || (!card.liveAddress && isReadOnly);
               const engineLabel = formatEngineLabel(card.engineHint);
               const coresLabel = formatCoresLabel(card.coresHint, locale);
               const presence = guardianPresence.get(card.nodeName)!;
               const quietNode = presence.kind === "idle" || presence.kind === "offline";
-              const stateCue = card.liveAddress
-                ? card.status === "recovering"
-                  ? t("恢复中", "Recovering")
-                  : card.status === "attention"
-                    ? t("需关注", "Attention")
-                    : t("在线", "Online")
-                : card.nodeOnline
-                  ? t("按需", "On-demand")
-                  : t("离线", "Offline");
-              const poolMeta =
-                card.poolSize !== null && (card.poolSize > 1 || card.fallback || card.status === "recovering")
-                  ? `${card.healthyCandidates ?? 0}/${card.poolSize}`
-                  : null;
+              const stateCue = card.liveAddress ? (card.status === "recovering" ? t("恢复中", "Recovering") : card.status === "attention" ? t("需关注", "Attention") : t("在线", "Online")) : card.nodeOnline ? t("按需", "On-demand") : t("离线", "Offline");
+              const poolMeta = card.poolSize !== null && (card.poolSize > 1 || card.fallback || card.status === "recovering") ? `${card.healthyCandidates ?? 0}/${card.poolSize}` : null;
               const shortModel = card.modelHint ? card.modelHint.split("/").pop() ?? card.modelHint : null;
               const footerMeta = [coresLabel, stateCue, poolMeta].filter(Boolean).join(" · ");
-              const cardTitle = [
-                card.liveAddress ? `${card.nodeName} (${card.liveAddress})` : card.nodeName,
-                card.modelHint
-                  ? card.fallback && card.primaryModel
-                    ? `${card.primaryModel} → ${card.modelHint}`
-                    : card.modelHint
-                  : null,
-                card.fallbackReason ? card.fallbackReason : null,
-                poolMeta ? t(`候选池 ${poolMeta}`, `pool ${poolMeta}`) : null,
-              ]
-                .filter(Boolean)
-                .join(" · ");
+              const cardTitle = [card.liveAddress ? `${card.nodeName} (${card.liveAddress})` : card.nodeName, card.modelHint ? (card.fallback && card.primaryModel ? `${card.primaryModel} → ${card.modelHint}` : card.modelHint) : null, card.fallbackReason, poolMeta ? t(`候选池 ${poolMeta}`, `pool ${poolMeta}`) : null].filter(Boolean).join(" · ");
+              const onPick = () => (card.liveAddress ? p.onSelectTerminal(card.liveAddress) : p.onSummonGuardian(card.nodeName));
+              if (compactGuardians) {
+                const dotCls = card.status === "attention" || card.status === "recovering" ? "bg-wait-mark" : card.status === "running" ? "bg-ok-mark" : card.nodeOnline ? "bg-idle-mark/70" : "bg-fail-mark";
+                return (
+                  <button key={card.nodeName} type="button" data-guardian-card={card.nodeName} data-guardian-status={card.status} data-presence-kind={presence.kind} data-agent-row-address={card.liveAddress ?? undefined} title={cardTitle} disabled={disabled} onClick={onPick} className={cx("sp-press flex min-h-11 min-w-0 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-2 py-1.5 text-left shadow-hairline hover:bg-surface-hover/40 disabled:opacity-65", FOCUS_RING)}>
+                    <span className={cx("size-2 shrink-0 rounded-full", dotCls)} aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate font-mono text-caption font-semibold text-foreground">{card.nodeName}</span>
+                    <span className="shrink-0 text-[10px] text-muted-foreground">{stateCue}</span>
+                  </button>
+                );
+              }
               return (
-                <button
-                  key={card.nodeName}
-                  type="button"
-                  data-guardian-card={card.nodeName}
-                  data-guardian-status={card.status}
-                  data-guardian-fallback={card.fallback ? "true" : undefined}
-                  data-presence-kind={presence.kind}
-                  data-presence-tone={presence.kind}
-                  data-agent-row-address={card.liveAddress ?? undefined}
-                  title={cardTitle}
-                  disabled={disabled}
-                  onClick={() => {
-                    if (card.liveAddress) p.onSelectTerminal(card.liveAddress);
-                    else p.onSummonGuardian(card.nodeName);
-                  }}
-                  className={cx(
-                    "cv-auto-card presence-card sp-press group flex h-full min-w-0 flex-col rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
-                    quietNode ? "gap-1.5" : "gap-2",
-                    "hover:bg-surface-hover/35 disabled:cursor-not-allowed disabled:opacity-65",
-                    FOCUS_RING,
-                  )}
-                >
-                  {/* Card Header: clean node name + capitalized engine badge + right-aligned semantic badge */}
+                <button key={card.nodeName} type="button" data-guardian-card={card.nodeName} data-guardian-status={card.status} data-guardian-fallback={card.fallback ? "true" : undefined} data-presence-kind={presence.kind} data-presence-tone={presence.kind} data-agent-row-address={card.liveAddress ?? undefined} title={cardTitle} disabled={disabled} onClick={onPick} className={cx("cv-auto-card presence-card sp-press group flex h-full min-w-0 flex-col rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline hover:bg-surface-hover/35 disabled:cursor-not-allowed disabled:opacity-65", quietNode ? "gap-1.5" : "gap-2", FOCUS_RING)}>
                   <div className="flex min-w-0 items-center justify-between gap-1">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="shrink-0 text-caption font-semibold text-foreground">
-                        {card.nodeName}
-                      </span>
-                      {engineLabel && (
-                        <span className="min-w-0 truncate rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border">
-                          {engineLabel}
-                        </span>
-                      )}
-                      {card.fallback && (
-                        <span className="shrink-0 rounded bg-wait-tint px-1 py-px text-[10px] font-medium text-warning ring-1 ring-inset ring-warning/25">
-                          {t("兜底", "Fallback")}
-                        </span>
-                      )}
+                      <span className="shrink-0 text-caption font-semibold text-foreground">{card.nodeName}</span>
+                      {engineLabel && <span className="min-w-0 truncate rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border">{engineLabel}</span>}
+                      {card.fallback && <span className="shrink-0 rounded bg-wait-tint px-1 py-px text-[10px] font-medium text-warning ring-1 ring-inset ring-warning/25">{t("兜底", "Fallback")}</span>}
                     </div>
                     <PresenceStatusPill presence={presence} locale={locale} />
                   </div>
-                  {!compactGuardians && shortModel && (
-                    <div className="truncate px-0.5 font-mono text-[10px] text-faint-foreground">
-                      {shortModel}
-                    </div>
-                  )}
-
-                  {/* Body: condensed inline summary on compact/idle/standby nodes; full semantic stage on active/attention cards */}
-                  {compactGuardians || presence.kind === "offline" ? (
-                    <p
-                      title={presence.detail}
-                      className="line-clamp-1 break-words px-0.5 text-[11px] leading-snug text-muted-foreground [text-wrap:pretty]"
-                    >
-                      {presence.detail}
-                    </p>
+                  {shortModel && <div className="truncate px-0.5 font-mono text-[10px] text-faint-foreground">{shortModel}</div>}
+                  {presence.kind === "offline" ? (
+                    <p title={presence.detail} className="line-clamp-1 break-words px-0.5 text-[11px] leading-snug text-muted-foreground">{presence.detail}</p>
                   ) : presence.kind === "idle" ? (
                     <div className="flex min-w-0 items-center gap-2 px-0.5 py-0.5">
                       <AgentPresenceScene kind={presence.kind} size="sm" />
-                      <p
-                        title={presence.detail}
-                        className="line-clamp-2 min-w-0 flex-1 break-words text-[11px] leading-snug text-muted-foreground [text-wrap:pretty]"
-                      >
-                        {presence.detail}
-                      </p>
+                      <p title={presence.detail} className="line-clamp-2 min-w-0 flex-1 break-words text-[11px] leading-snug text-muted-foreground">{presence.detail}</p>
                     </div>
-                  ) : (
-                    <PresenceStage presence={presence} locale={locale} />
-                  )}
-
-                  {/* Footer: localized hardware spec + online cue + subtle terminal affordance */}
+                  ) : <PresenceStage presence={presence} locale={locale} />}
                   <div className="mt-auto flex min-w-0 items-center justify-between gap-1.5 px-0.5 text-micro">
-                    <span className="flex min-w-0 items-center gap-1 text-faint-foreground">
-                      <Cpu size={11} aria-hidden="true" className="shrink-0" />
-                      <span className="tnum truncate">{footerMeta}</span>
-                    </span>
-                    <span
-                      className={cx(
-                        "inline-flex shrink-0 items-center gap-1 text-[11px] font-medium transition-colors",
-                        summoning
-                          ? "text-warning"
-                          : card.liveAddress
-                            ? "text-muted-foreground group-hover:text-foreground"
-                            : card.nodeOnline
-                              ? "text-info group-hover:text-foreground"
-                              : "text-faint-foreground",
-                      )}
-                    >
+                    <span className="flex min-w-0 items-center gap-1 text-faint-foreground"><Cpu size={11} aria-hidden="true" className="shrink-0" /><span className="tnum truncate">{footerMeta}</span></span>
+                    <span className={cx("inline-flex shrink-0 items-center gap-1 text-[11px] font-medium transition-colors", summoning ? "text-warning" : card.liveAddress ? "text-muted-foreground group-hover:text-foreground" : card.nodeOnline ? "text-info group-hover:text-foreground" : "text-faint-foreground")}>
                       {summoning && <Loader2 size={10} className="animate-spin" aria-hidden="true" />}
-                      {summoning
-                        ? t("唤醒中", "Waking")
-                        : card.liveAddress
-                          ? t("打开终端 ↗", "Open Terminal ↗")
-                          : card.nodeOnline
-                            ? t("唤醒上岗 ↗", "Wake Up ↗")
-                            : null}
+                      {summoning ? t("唤醒中", "Waking") : card.liveAddress ? t("打开终端 ↗", "Open Terminal ↗") : card.nodeOnline ? t("唤醒上岗 ↗", "Wake Up ↗") : null}
                     </span>
                   </div>
                 </button>
               );
             })}
           </div>
-          {(hiddenGuardians > 0 || (compactGuardians && guardiansExpanded)) && (
-            <div className="flex items-center justify-between gap-2 px-0.5 text-micro text-muted-foreground">
-              <span className="tnum">{t(`共 ${displayGuardians.length} 个节点守护（活跃/需关注 ${busyGuardians.length}）`, `${displayGuardians.length} guardians (${busyGuardians.length} active)`)}</span>
-              <button type="button" data-testid="guardians-expand-toggle" onClick={() => setGuardiansExpanded((v) => !v)} className={cx("rounded-chip font-medium text-accent-ink hover:underline pointer-coarse:min-h-11", FOCUS_RING)}>
-                {hiddenGuardians > 0 ? t(`展开其余 ${hiddenGuardians} 个待命节点`, `Show ${hiddenGuardians} more guardians`) : t("收起待命节点", "Collapse standby")}
-              </button>
-            </div>
-          )}
-          </div>
-          );
-        })()}
+        )}
       </section>,
 
       /* Tier 1.5 — Per-Mission Project Residents (Continuous Cross-Node Sessions) */
@@ -1651,82 +1557,64 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             className="rounded-card border border-dashed border-surface-border bg-surface/40 py-10"
           />
         ) : (() => {
-          const renderTiles = (list: readonly SwarmAgentItem[], scopeKey: string) => {
-            const limit = limitFor(scopeKey);
-            const { visible, remaining, total } = paginateWindow(list, limit);
+          const openItem = (it: SwarmAgentItem) => (it.terminalAddress ? p.onSelectTerminal(it.terminalAddress) : it.sessionId ? p.onOpenAgent(it.sessionId) : undefined);
+          const cellTierRaw = adaptiveCellTier(filteredSwarm.length);
+          const cellTier = cellTierRaw === "rich" ? "medium" : cellTierRaw;
+          const renderMatrixGroup = (items: readonly SwarmAgentItem[], groupKey: string) => {
+            const sqCls = cellTier === "micro" ? "size-4 rounded-[3px]" : "size-6 rounded-[4px]";
+            const mobSqCls = cellTier === "micro" ? "size-2.5 rounded-[2px]" : "size-3.5 rounded-[3px]";
+            const pickTarget = items.find((i) => i.bucket === "attention" || i.bucket === "error") ?? items[0];
             return (
-              <div className="space-y-2">
-                {density === "compact" ? (
+              <>
+                <div className={cx("hidden sm:flex flex-wrap", cellTier === "medium" ? "gap-1.5" : "gap-1")}>
+                  {items.map((item) => {
+                    const presence = swarmPresence.get(item.key)!;
+                    const title = `${item.name} · ${item.node} · ${item.statusLabel}${presence.detail ? ` — ${presence.detail}` : ""}`;
+                    if (cellTier === "medium") {
+                      return (
+                        <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onClick={() => openItem(item)} className={cx("inline-flex h-7 max-w-48 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
+                          <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[item.bucket])} aria-hidden="true" />
+                          <span className="truncate font-medium text-foreground">{item.name}</span>
+                        </button>
+                      );
+                    }
+                    return (
+                      <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onClick={() => openItem(item)} className={cx(sqCls, CELL_TONE_CLASS[item.bucket], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
+                    );
+                  })}
+                </div>
+                <button type="button" onClick={() => pickTarget && openItem(pickTarget)} aria-label={t(`查看 ${groupKey} 节点 ${items.length} 个代理`, `Inspect ${items.length} agents in ${groupKey}`)} className={cx("flex min-h-11 w-full flex-wrap items-center gap-1 rounded-control bg-inset/60 p-2 text-left sm:hidden", FOCUS_RING)}>
+                  {items.map((item) => <span key={item.key} aria-hidden="true" className={cx(mobSqCls, CELL_TONE_CLASS[item.bucket], "shrink-0")} />)}
+                </button>
+              </>
+            );
+          };
+          const renderTiles = (list: readonly SwarmAgentItem[], scopeKey: string) => {
+            if (density === "matrix") return renderMatrixGroup(list, scopeKey);
+            return density === "compact" ? (
           <div className="flex flex-col gap-1.5">
-            {visible.map((item, idx) => {
+            {list.map((item, idx) => {
               const engineLabel = formatEngineLabel(item.engineHint);
               const presence = swarmPresence.get(item.key)!;
               const idSuffix = item.fullId && item.fullId !== item.name ? ` [${item.fullId}]` : "";
-              const rowTitle = item.terminalAddress
-                ? `${item.name}${idSuffix} · ${item.node} (${item.terminalAddress}) · ${presence.verb} — ${presence.detail}`
-                : `${item.name}${idSuffix} · ${item.node} · ${presence.verb} — ${presence.detail}`;
+              const rowTitle = item.terminalAddress ? `${item.name}${idSuffix} · ${item.node} (${item.terminalAddress}) · ${presence.verb} — ${presence.detail}` : `${item.name}${idSuffix} · ${item.node} · ${presence.verb} — ${presence.detail}`;
               return (
-                <button
-                  key={item.key}
-                  type="button"
-                  data-agent-status={item.bucket}
-                  data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key}
-                  data-agent-row-address={item.terminalAddress ?? undefined}
-                  data-swarm-tile="compact"
-                  data-presence-kind={presence.kind}
-                  data-presence-tone={presence.kind}
-                  onClick={() => {
-                    if (item.terminalAddress) p.onSelectTerminal(item.terminalAddress);
-                    else if (item.sessionId) p.onOpenAgent(item.sessionId);
-                  }}
-                  title={rowTitle}
-                  className={cx(
-                    "cv-auto presence-card sp-press group flex min-w-0 flex-col gap-1 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11 sm:flex-row sm:items-center sm:gap-2",
-                    "hover:bg-surface-hover/40",
-                    FOCUS_RING,
-                  )}
-                >
+                <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} data-swarm-tile="compact" data-presence-kind={presence.kind} data-presence-tone={presence.kind} onClick={() => openItem(item)} title={rowTitle} className={cx("cv-auto presence-card sp-press group flex min-w-0 flex-col gap-1 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11 sm:flex-row sm:items-center sm:gap-2 hover:bg-surface-hover/40", FOCUS_RING)}>
                   <div className="flex w-full min-w-0 items-center gap-2 sm:contents">
-                    <span className="inline-flex shrink-0 items-center sm:order-1">
-                      <PulseDot tone={bucketPulseTone(item.bucket)} animated={item.bucket === "attention" || (item.bucket === "working" && idx < SWARM_COMPACT_ANIMATED_PULSE_CAP)} size="sm" />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground sm:order-2 sm:max-w-[200px] sm:flex-none">
-                      {item.name}
-                    </span>
-                    <span className="inline-flex shrink-0 items-center sm:order-5">
-                      <PresenceStatusPill presence={presence} locale={locale} />
-                    </span>
+                    <span className="inline-flex shrink-0 items-center sm:order-1"><PulseDot tone={bucketPulseTone(item.bucket)} animated={item.bucket === "attention" || (item.bucket === "working" && idx < SWARM_COMPACT_ANIMATED_PULSE_CAP)} size="sm" /></span>
+                    <span className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground sm:order-2 sm:max-w-[200px] sm:flex-none">{item.name}</span>
+                    <span className="inline-flex shrink-0 items-center sm:order-5"><PresenceStatusPill presence={presence} locale={locale} /></span>
                     <span className="shrink-0 text-[11px] font-medium text-muted-foreground sm:hidden" aria-hidden="true">↗</span>
                   </div>
                   <div className="flex w-full min-w-0 items-center gap-1.5 pl-3.5 sm:contents">
-                    <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0 sm:order-3">
-                      {item.roleLabel}
-                    </Badge>
-                    {engineLabel && (
-                      <span className="hidden shrink-0 rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border sm:order-4 sm:inline">
-                        {engineLabel}
-                      </span>
-                    )}
-                    <span className="max-w-24 shrink-0 truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-muted-foreground sm:order-4 sm:max-w-20">
-                      {item.node}
-                    </span>
-                    {item.controlLease && (
-                      <span className="inline-flex shrink-0 items-center sm:order-6">
-                        <SwarmLeaseBadge lease={item.controlLease} locale={locale} />
-                      </span>
-                    )}
+                    <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0 sm:order-3">{item.roleLabel}</Badge>
+                    {engineLabel && <span className="hidden shrink-0 rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border sm:order-4 sm:inline">{engineLabel}</span>}
+                    <span className="max-w-24 shrink-0 truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-muted-foreground sm:order-4 sm:max-w-20">{item.node}</span>
+                    {item.controlLease && <span className="inline-flex shrink-0 items-center sm:order-6"><SwarmLeaseBadge lease={item.controlLease} locale={locale} /></span>}
                     <span className="flex min-w-0 flex-1 items-center overflow-hidden sm:order-7 sm:hidden md:flex">
-                      {presence.target ? (
-                        <span data-presence-target="" className="presence-target-chip inline-block min-w-0 max-w-full truncate rounded border px-1.5 py-px font-mono text-[10px] md:max-w-[260px]">
-                          {presence.target}
-                        </span>
-                      ) : (
-                        <span className="min-w-0 truncate text-micro text-muted-foreground">{presence.detail}</span>
-                      )}
+                      {presence.target ? <span data-presence-target="" className="presence-target-chip inline-block min-w-0 max-w-full truncate rounded border px-1.5 py-px font-mono text-[10px] md:max-w-[260px]">{presence.target}</span> : <span className="min-w-0 truncate text-micro text-muted-foreground">{presence.detail}</span>}
                     </span>
-                    {item.sinceMs !== null && (
-                      <span className="tnum shrink-0 text-[10px] text-faint-foreground sm:order-8 sm:hidden lg:inline">{relativeTime(item.sinceMs, locale)}</span>
-                    )}
+                    {item.sinceMs !== null && <span className="tnum shrink-0 text-[10px] text-faint-foreground sm:order-8 sm:hidden lg:inline">{relativeTime(item.sinceMs, locale)}</span>}
                     <span className="ml-auto hidden shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground sm:order-9 sm:inline">
                       {item.terminalAddress ? (!item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : item.isT3 ? <span className="inline-flex items-center gap-1"><MessageSquare size={11} aria-hidden="true" /><span>{t("打开对话 ↗", "Open Chat ↗")}</span></span> : t("打开终端 ↗", "Open Terminal ↗")) : t("查看 ↗", "Inspect ↗")}
                     </span>
@@ -1737,136 +1625,97 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 2xl:grid-cols-3">
-            {visible.map((item) => {
+            {list.map((item) => {
               const engineLabel = formatEngineLabel(item.engineHint);
               const presence = swarmPresence.get(item.key)!;
               const idSuffix = item.fullId && item.fullId !== item.name ? ` [${item.fullId}]` : "";
-              const cardTitle = item.terminalAddress
-                ? `${item.name}${idSuffix} · ${item.node} (${item.terminalAddress})`
-                : `${item.name}${idSuffix} · ${item.node}`;
+              const cardTitle = item.terminalAddress ? `${item.name}${idSuffix} · ${item.node} (${item.terminalAddress})` : `${item.name}${idSuffix} · ${item.node}`;
               return (
-                <button
-                  key={item.key}
-                  type="button"
-                  data-agent-status={item.bucket}
-                  data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key}
-                  data-agent-row-address={item.terminalAddress ?? undefined}
-                  data-swarm-tile="card"
-                  data-presence-kind={presence.kind}
-                  data-presence-tone={presence.kind}
-                  title={cardTitle}
-                  onClick={() => {
-                    if (item.terminalAddress) p.onSelectTerminal(item.terminalAddress);
-                    else if (item.sessionId) p.onOpenAgent(item.sessionId);
-                  }}
-                  className={cx(
-                    "cv-auto-card presence-card sp-press group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline",
-                    "hover:bg-surface-hover/35",
-                    FOCUS_RING,
-                  )}
-                >
-                  {/* Header: Role + Name + relative time + status pill */}
+                <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} data-swarm-tile="card" data-presence-kind={presence.kind} data-presence-tone={presence.kind} title={cardTitle} onClick={() => openItem(item)} className={cx("cv-auto-card presence-card sp-press group flex min-w-0 flex-col gap-2 rounded-card border border-surface-border bg-surface p-2.5 text-left shadow-hairline hover:bg-surface-hover/35", FOCUS_RING)}>
                   <div className="flex min-w-0 items-center justify-between gap-1.5">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0">
-                        {item.roleLabel}
-                      </Badge>
-                      <span className="min-w-0 truncate text-caption font-semibold text-foreground">
-                        {item.name}
-                      </span>
+                      <Badge tone={ROLE_BADGE_TONE[item.role]} size="sm" className="shrink-0">{item.roleLabel}</Badge>
+                      <span className="min-w-0 truncate text-caption font-semibold text-foreground">{item.name}</span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {item.sinceMs !== null && (
-                        <span className="tnum shrink-0 text-micro text-faint-foreground">
-                          {relativeTime(item.sinceMs, locale)}
-                        </span>
-                      )}
+                      {item.sinceMs !== null && <span className="tnum shrink-0 text-micro text-faint-foreground">{relativeTime(item.sinceMs, locale)}</span>}
                       <PresenceStatusPill presence={presence} locale={locale} />
                     </div>
                   </div>
-
-                  {/* Body: Semantic Presence Stage */}
                   <PresenceStage presence={presence} locale={locale} />
-
-                  {/* Footer: capitalized engine badge + clean node pill + terminal CTA */}
                   <div className="flex min-w-0 items-center justify-between gap-2 px-0.5 text-micro">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      {engineLabel && (
-                        <span className="shrink-0 rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border">
-                          {engineLabel}
-                        </span>
-                      )}
-                      <span className="truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-faint-foreground">
-                        {item.node}
-                      </span>
+                      {engineLabel && <span className="shrink-0 rounded bg-inset px-1.5 py-px text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-surface-border">{engineLabel}</span>}
+                      <span className="truncate rounded bg-inset/70 px-1.5 py-px text-[10px] text-faint-foreground">{item.node}</span>
                       <SwarmLeaseBadge lease={item.controlLease} locale={locale} />
-                      {item.terminalAddress && (!item.interactive || isReadOnly) && (
-                        <span className="shrink-0 rounded bg-inset px-1 py-px text-[10px] text-faint-foreground">
-                          {t("只读", "Read-only")}
-                        </span>
-                      )}
+                      {item.terminalAddress && (!item.interactive || isReadOnly) && <span className="shrink-0 rounded bg-inset px-1 py-px text-[10px] text-faint-foreground">{t("只读", "Read-only")}</span>}
                     </div>
                     <span className="shrink-0 text-[11px] font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                      {item.terminalAddress ? (
-                        !item.interactive || isReadOnly ? (
-                          t("只读查看 ↗", "View only ↗")
-                        ) : item.isT3 ? (
-                          <span className="inline-flex items-center gap-1">
-                            <MessageSquare size={11} aria-hidden="true" />
-                            <span>{t("打开对话 ↗", "Open Chat ↗")}</span>
-                          </span>
-                        ) : (
-                          t("打开终端 ↗", "Open Terminal ↗")
-                        )
-                      ) : (
-                        t("查看详情 ↗", "Inspect ↗")
-                      )}
+                      {item.terminalAddress ? (!item.interactive || isReadOnly ? t("只读查看 ↗", "View only ↗") : item.isT3 ? <span className="inline-flex items-center gap-1"><MessageSquare size={11} aria-hidden="true" /><span>{t("打开对话 ↗", "Open Chat ↗")}</span></span> : t("打开终端 ↗", "Open Terminal ↗")) : t("查看详情 ↗", "Inspect ↗")}
                     </span>
                   </div>
                 </button>
               );
             })}
           </div>
-        )}
-                {remaining > 0 && (
-                  <div data-testid={`swarm-window-more-${scopeKey}`} className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-dashed border-surface-border bg-surface/50 px-3 py-1.5 text-micro text-muted-foreground">
-                    <span className="tnum">{t(`已展示 ${visible.length} / ${total} 个代理`, `Showing ${visible.length} of ${total}`)}</span>
-                    <div className="flex items-center gap-2">
-                      <button type="button" onClick={() => bumpLimit(scopeKey, limit + SWARM_PAGE_SIZE)} className={cx("rounded-chip font-medium text-foreground hover:underline pointer-coarse:min-h-11", FOCUS_RING)}>
-                        {t(`加载更多 (+${Math.min(SWARM_PAGE_SIZE, remaining)})`, `Load +${Math.min(SWARM_PAGE_SIZE, remaining)}`)}
-                      </button>
-                      {remaining > SWARM_PAGE_SIZE && (
-                        <button type="button" onClick={() => bumpLimit(scopeKey, total)} className={cx("rounded-chip text-faint-foreground hover:text-foreground hover:underline pointer-coarse:min-h-11", FOCUS_RING)}>
-                          {t("全部展开", "Show all")}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
+        );
           };
-          if (effectiveGroup === "flat") return renderTiles(filteredSwarm, "flat");
-          return (
-            <div className="space-y-2.5">
+          const pinned = density === "matrix" ? filteredSwarm.filter((it) => it.bucket === "attention" || it.bucket === "error") : [];
+          const body = effectiveGroup === "flat" ? renderTiles(filteredSwarm, "flat") : (
+            <div className="space-y-2">
               {swarmGroups.map((g) => {
-                const collapsed = isCollapsed(g);
                 const summary = effectiveGroup === "node"
                   ? [g.attentionCount > 0 ? t(`${g.attentionCount} 需关注`, `${g.attentionCount} attention`) : null, g.workingCount > 0 ? t(`${g.workingCount} 执行中`, `${g.workingCount} working`) : null, g.idleCount > 0 ? t(`${g.idleCount} 待命`, `${g.idleCount} standby`) : null].filter(Boolean).join(" · ")
                   : g.nodeCount > 1 ? t(`分布在 ${g.nodeCount} 个节点`, `across ${g.nodeCount} nodes`) : g.items[0]?.node ?? null;
                 return (
-                  <div key={g.id} data-swarm-group={g.id} data-swarm-group-collapsed={collapsed ? "true" : "false"} className="rounded-card border border-surface-border/85 bg-surface/55 p-2 shadow-hairline">
-                    <button type="button" aria-expanded={!collapsed} onClick={() => setCollapsedOverrides((prev) => ({ ...prev, [g.id]: !collapsed }))} className={cx("flex w-full min-w-0 items-center gap-2 rounded-control px-1.5 py-1 text-left transition-colors hover:bg-surface-hover/50 pointer-coarse:min-h-11", FOCUS_RING)}>
-                      {collapsed ? <ChevronRight size={13} aria-hidden="true" className="shrink-0 text-faint-foreground" /> : <ChevronDown size={13} aria-hidden="true" className="shrink-0 text-faint-foreground" />}
+                  <div key={g.id} data-swarm-group={g.id} data-swarm-group-collapsed="false" className="rounded-card border border-surface-border/85 bg-surface/55 p-2.5 shadow-hairline">
+                    <div className="mb-2 flex w-full min-w-0 items-center gap-2 px-0.5">
                       <PulseDot tone={g.tone} animated={g.tone === "amber"} size="sm" />
-                      <span className="truncate text-caption font-semibold text-foreground">{g.title}</span>
+                      <span className="truncate font-mono text-caption font-semibold text-foreground">{g.title}</span>
                       <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro font-medium text-muted-foreground">{g.items.length}</span>
                       {summary && <span className="tnum ml-auto truncate text-micro text-faint-foreground">{summary}</span>}
-                    </button>
-                    {!collapsed && <div className="mt-2">{renderTiles(g.items, g.id)}</div>}
+                    </div>
+                    {renderTiles(g.items, g.id)}
                   </div>
                 );
               })}
+            </div>
+          );
+          if (density !== "matrix") return body;
+          return (
+            <div data-testid="swarm-cell-matrix" data-cell-tier={cellTier} className="space-y-2">
+              {pinned.length > 0 && (
+                <div data-testid="swarm-matrix-exceptions" className="flex flex-wrap gap-1.5 rounded-control border border-warning/30 bg-wait-tint/40 p-2">
+                  {pinned.map((it) => (
+                    <button key={`pin:${it.key}`} type="button" onClick={() => openItem(it)} className={cx("inline-flex min-h-11 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-2.5 py-1 text-micro hover:bg-surface-hover sm:min-h-8", FOCUS_RING)}>
+                      <span className={cx("size-2 shrink-0 rounded-full", CELL_TONE_CLASS[it.bucket])} aria-hidden="true" />
+                      <span className="font-mono font-semibold text-foreground">{it.node}</span>
+                      <span className="truncate text-muted-foreground">{it.name}</span>
+                      <span className={cx("font-medium", it.bucket === "error" ? "text-destructive" : "text-warning")}>{it.statusLabel}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 rounded-control bg-inset/70 px-2.5 py-1 text-micro text-muted-foreground">
+                {hoveredItem ? (
+                  <span className="flex min-w-0 items-center gap-1.5 truncate text-foreground">
+                    <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[hoveredItem.bucket])} aria-hidden="true" />
+                    <span className="font-mono font-semibold">{hoveredItem.node}</span>
+                    <span>·</span><span className="truncate font-medium">{hoveredItem.name}</span>
+                    <span>·</span><span>{hoveredItem.statusLabel}</span>
+                    {hoveredItem.activity && <span className="hidden truncate text-muted-foreground sm:inline">· {hoveredItem.activity}</span>}
+                  </span>
+                ) : (
+                  ([["attention", t("需关注", "Attention")], ["error", t("异常", "Error")], ["working", t("执行中", "Working")], ["queued", t("排队", "Queued")], ["idle", t("待命", "Standby")], ...(bucketCounts.unknown > 0 ? [["unknown", t("未知", "Unknown")] as const] : [])] as const).map(([k, lbl]) => (
+                    <span key={k} className="tnum inline-flex items-center gap-1">
+                      <span className={cx("size-2.5 shrink-0 rounded-[2px]", CELL_TONE_CLASS[k])} aria-hidden="true" />
+                      <span>{lbl}</span>
+                      <span className="font-mono text-foreground">{bucketCounts[k]}</span>
+                    </span>
+                  ))
+                )}
+              </div>
+              {body}
             </div>
           );
         })()}
@@ -1889,7 +1738,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <p className="text-caption text-faint-foreground">{t("暂无其他会话", "No other sessions")}</p>
           ) : (
             <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {externalTerminals.slice(0, limitFor("external")).map((term) => {
+              {externalTerminals.map((term) => {
                 const row = terminalSidebarRow(term, locale);
                 return (
                   <button
@@ -1927,7 +1776,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <span className="tnum font-normal text-faint-foreground">({exitedAgents.length + exitedTerminals.length})</span>
           </h2>
           <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {exitedAgents.slice(0, limitFor("exited")).map((entry) => {
+            {exitedAgents.map((entry) => {
               const rawId = entry.agent.agent_id || entry.agent.session_id;
               return (
                 <button
@@ -1952,7 +1801,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 </button>
               );
             })}
-            {exitedTerminals.slice(0, Math.max(0, limitFor("exited") - exitedAgents.length)).map((term) => {
+            {exitedTerminals.map((term) => {
               const row = terminalSidebarRow(term, locale);
               return (
                 <button

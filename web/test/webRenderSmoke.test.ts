@@ -1288,16 +1288,29 @@ test("MissionCompletionCard, AgentsNowCard, RootIntentBar, and FeatureMindMap re
   });
   hasAll(cnHtml, ['data-testid="cluster-slots-total"', "Agent 10/128 · Gate 6/36", 'data-testid="node-slots"', "Agent 6/80 · Gate 4/24", "Agent 4/48 · Gate 2/12"]);
 
-  const manyItems = Array.from({ length: 10 }, (_, idx) => ({
+  const manyItems = Array.from({ length: 30 }, (_, idx) => ({
     session_id: `s-hi-${idx}`, agent_id: `agent_hi_${idx}`, role: { kind: "worker" as const },
-    bucket: "running" as const, since_ms: T0, task: null, doing: { kind: "status" as const }, label: `task ${idx}`,
-    remote: { job_id: `j-${idx}`, node: idx < 7 ? "n252" : "n199", engine: idx < 6 ? "claude" : "agy", model: null, task_id: null, mission_id: null, resident_name: null, since_ms: T0, state: "leased" },
+    bucket: idx === 0 ? ("waiting_human" as const) : ("running" as const), since_ms: T0, task: null, doing: { kind: "status" as const }, label: `task ${idx}`,
+    remote: { job_id: `j-${idx}`, node: idx < 20 ? "n252" : "n199", engine: idx < 18 ? "claude" : "agy", model: null, task_id: null, mission_id: null, resident_name: null, since_ms: T0, state: "leased" },
   }));
   const manyAgHtml = renderAt("en", AgentsNowCard, {
-    model: { running: 10, queued: 0, idle: 0, waiting_human: 0, unreachable: 0, total: 10, items: manyItems },
+    model: { running: 29, queued: 0, idle: 0, waiting_human: 1, unreachable: 0, total: 30, items: manyItems },
     onOpenAgent: noop,
   });
-  hasAll(manyAgHtml, ['data-testid="agents-node-breakdown"', "n252 ×7", "n199 ×3", "claude ×6", "agy ×4"]);
+  hasAll(manyAgHtml, ['data-testid="agents-cell-matrix"', 'data-cell-tier="small"', "n252", "n199"]);
+  lacksAll(manyAgHtml, ["Show ", "more active"]);
+  const ovMissionHtml = renderAt("en", MissionCompletionCard, {
+    model: {
+      ...missionsModel,
+      items: [{
+        ...missionsModel.items[0],
+        in_flight: Array.from({ length: 8 }, (_, i) => ({ task_id: 20 + i, title: `Task ${i}`, state_label: "in work", since_ms: T0, conflicts: 0, earlier_conflicts: 0 })),
+      }],
+    },
+    onShowMissions: noop,
+  });
+  hasAll(ovMissionHtml, ['data-testid="mission-overflow-cells"', "T25", "T26", "T27"]);
+  lacksAll(ovMissionHtml, ["more in flight"]);
 
   const map = normalizeFeatureMap({
     generated_at_ms: T0,
