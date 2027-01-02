@@ -628,6 +628,31 @@ fn mission_halt_fence_settlement_never_strikes_on_host_or_main_red() {
 }
 
 #[test]
+fn remote_required_abort_settles_as_host_fault_without_striking() {
+    use spawn_core::verified::mission_halt_fence::SpawnMissionHaltFenceSettlementKind as SettlementKind;
+    let base_mission: Mission = serde_json::from_value(json!({
+        "id": 1, "gate": "/g", "accept": "gate", "gate_aborts": 2,
+    }))
+    .unwrap();
+    let reason = format!(
+        "{}: node n252 gave no verdict",
+        super::remote::REMOTE_REQUIRED
+    );
+    let remote_req_failure = crate::gate::GateFailure::Aborted {
+        reason: reason.clone(),
+        log: String::new(),
+    };
+    assert_eq!(
+        super::settlement_kind_for_failure(&remote_req_failure),
+        SettlementKind::HostFault
+    );
+    assert_eq!(
+        super::fence_settlement_verdict(&base_mission, "aborted", &json!({"reason": reason})),
+        ("host_fault", 2)
+    );
+}
+
+#[test]
 fn mission_halt_fence_auto_resume_cooldown_and_budget_bounds() {
     // abort_halt_streak parsing remains exact.
     assert_eq!(super::abort_halt_streak("3 gate aborts in a row"), Some(3));

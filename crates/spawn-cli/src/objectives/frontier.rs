@@ -22,7 +22,8 @@ const SNAPSHOT_MAX: usize = 3500;
 const CRITIC_BRIEF: &str = "docs/feature-map/frontier-brief.md";
 const CRITIC_BRIEF_MAX: usize = 1800;
 const CRITIC_TAG: &str = "critic_needed";
-const MAX_AUTONOMOUS_PLANNER_WAVES: usize = 2;
+const SELF_CRITIQUE_AFTER_WAVES: usize = 2;
+const MAX_AUTONOMOUS_PLANNER_WAVES: usize = 5;
 const DRIFT_MAX: usize = 300;
 const ROOT_INTENT_MAX: usize = 900;
 const STUCK_AFTER: usize = 3;
@@ -105,11 +106,13 @@ pub(crate) fn plan_mission(
         return Err(e);
     }
     let drift = delivery_drift(store, &at);
+    let waves = consecutive_autonomous_planner_waves(str_of(&at.mission["sources"][0]));
     let brief = snapshot_with_drift(
         &at,
         &frontier(store, &at, read_map)?,
         &outcomes(store, id)?,
         &drift,
+        waves,
     );
     if dry_run {
         return Ok(
@@ -216,12 +219,16 @@ fn plan_stalled(
         return Ok(false);
     }
     let source = str_of(&at.mission["sources"][0]);
+    let waves = if at.gaps.is_empty() {
+        consecutive_autonomous_planner_waves(source)
+    } else {
+        0
+    };
     if let Some((why, tag)) = if is_stuck {
         Some((format!("stuck at {head}"), head.as_str()))
     } else if let Some(w) = gate_missing(at.mission) {
         Some((w, "gate"))
     } else if at.gaps.is_empty() {
-        let waves = consecutive_autonomous_planner_waves(source);
         (waves >= MAX_AUTONOMOUS_PLANNER_WAVES).then(|| {
             (
                 format!(
@@ -237,7 +244,7 @@ fn plan_stalled(
         return fire_alert(store, id, tag, &why).map(|_| false);
     }
     let drift = delivery_drift(store, at);
-    let brief = snapshot_with_drift(at, &features, &outcomes(store, id)?, &drift);
+    let brief = snapshot_with_drift(at, &features, &outcomes(store, id)?, &drift, waves);
     let task = dispatch(store, at, &brief, cas)?["task"].clone();
     let repair = if at.gaps.is_empty() { "" } else { " (repair)" };
     println!("integrate: frontier planner{repair}: mission {id}: task {task} at {head}");
@@ -535,7 +542,7 @@ fn delivery_drift(store: &PostgresStore, at: &Planned<'_>) -> Vec<IntentDrift> {
 
 #[cfg(test)]
 fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> String {
-    snapshot_with_drift(at, features, outcomes, &[])
+    snapshot_with_drift(at, features, outcomes, &[], 0)
 }
 
 fn critic_brief_section(brief: Option<&str>) -> String {
@@ -554,11 +561,27 @@ fn critic_brief_section(brief: Option<&str>) -> String {
     format!("External product critic brief (authoritative priority):\n{body}\n")
 }
 
+fn critic_section(at: &Planned<'_>, autonomous_waves: usize) -> String {
+    if at.critic_brief.is_some() {
+        return critic_brief_section(at.critic_brief.as_deref());
+    }
+    if at.gaps.is_empty() && autonomous_waves >= SELF_CRITIQUE_AFTER_WAVES {
+        return format!(
+            "Self-critique reflection (wave {autonomous_waves}, no external critic brief): \
+             evaluate the live product as a first-time user before choosing objectives — pick only \
+             the highest-impact visible visual, UX, gameplay, or delivery improvements and skip \
+             low-value micro-guard filler.\n"
+        );
+    }
+    String::new()
+}
+
 fn snapshot_with_drift(
     at: &Planned<'_>,
     features: &[Value],
     outcomes: &[Outcome],
     drifts: &[IntentDrift],
+    autonomous_waves: usize,
 ) -> String {
     let (id, dir, head) = (at.id, &at.backlog, &at.head);
     let next = at
@@ -596,7 +619,7 @@ fn snapshot_with_drift(
         )
     };
     let kind = if at.gaps.is_empty() { "" } else { " (repair)" };
-    let critic = critic_brief_section(at.critic_brief.as_deref());
+    let critic = critic_section(at, autonomous_waves);
     let text = format!(
         "Frontier planner{kind}: mission {id}, main {head}.\n{intent}{anchor}{gate}{broken}Append this domain's next \
          objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after, adt_contract}}). Rules:\n{fix}- ids \
@@ -1359,6 +1382,7 @@ mod tests {
             &undefined_features(300),
             &[],
             &drifts,
+            0,
         );
         assert!(text.len() <= super::SNAPSHOT_MAX, "len={}", text.len());
         assert!(
@@ -1431,6 +1455,27 @@ mod tests {
             bare = fix.commit_main("src/a.rs", &format!("pub fn a() {{ let _ = {i}; }}\n"), msg);
         }
         assert_eq!(super::consecutive_autonomous_planner_waves(&bare), 2);
+        let dry = plan_mission(
+            &fix.store,
+            fix.mission,
+            true,
+            crate::serve::feature_map::read_map,
+        )
+        .expect("dry self-critique");
+        assert!(
+            dry["snapshot"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Self-critique reflection (wave 2")
+        );
+        for w in 3..=5 {
+            bare = fix.commit_main(
+                "src/a.rs",
+                &format!("pub fn a() {{ let _ = {w}; }}\n"),
+                &format!("Frontier planner: mission 1, wave {w}"),
+            );
+        }
+        assert_eq!(super::consecutive_autonomous_planner_waves(&bare), 5);
         assert!(fix.due().is_empty() && fix.due().is_empty() && fix.tasks().is_empty());
         let key = format!("frontier_planner:{}:{}", fix.mission, super::CRITIC_TAG);
         assert_eq!(
@@ -1461,17 +1506,15 @@ mod tests {
         let broken = json!({"id": 1, "title": "Done", "prompt": "p", "feature": "cap-done"});
         let rep = Fixture::new("frontier_critic_repair_allowed", &[("001.json", broken)]);
         crate::grading::init_topdown(&rep.store, false, None).expect("catalog");
-        rep.commit_main(
-            "src/a.rs",
-            "pub fn a() { let _ = 1; }\n",
-            "Frontier planner: m1 w1",
-        );
-        let bare = rep.commit_main(
-            "src/a.rs",
-            "pub fn a() { let _ = 2; }\n",
-            "Frontier planner: m1 w2",
-        );
-        assert_eq!(super::consecutive_autonomous_planner_waves(&bare), 2);
+        let mut bare = String::new();
+        for w in 1..=5 {
+            bare = rep.commit_main(
+                "src/a.rs",
+                &format!("pub fn a() {{ let _ = {w}; }}\n"),
+                &format!("Frontier planner: m1 w{w}"),
+            );
+        }
+        assert_eq!(super::consecutive_autonomous_planner_waves(&bare), 5);
         assert!(rep.pass().expect("repair wave unblocked") && rep.tasks().len() == 1);
     }
 }

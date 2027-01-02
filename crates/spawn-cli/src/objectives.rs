@@ -39,7 +39,7 @@ const STANDING_RULES: &str = "\nWork only inside this workspace. Follow the deli
      (`git add -f .spawn/handoff.json`) before returning; never push, never rewrite shared \
      history, and never commit `.spawn/context/`. Do not edit `rsi/`, `scripts/rsi/`, \
      `scripts/blackbox/` or `scripts/e2e.sh`: the gate refuses any change there. \
-     A crate new in your tree must carry `[lints]` with `workspace = true` (and \
+     In Rust workspaces, a crate new in your tree must carry `[lints]` with `workspace = true` (and \
      nothing else under it) in its Cargo.toml: the gate refuses one without it, and \
      any other change to the lint configuration (`[lints]` tables, clippy.toml, a \
      crate-level `#![allow]`). \
@@ -1245,7 +1245,7 @@ fn verification_policy_note(task: &Task) -> String {
         &task.title,
     );
     format!(
-        "{}\nPreflight: before delivering, run `spawn-gate verify --manifest gate.toml --profile pr --git-base origin/main` and `spawn context preflight --repo-root .` (<50ms L1 check).\n",
+        "{}\nVerification: run the repo's own targeted tests for the files you changed first; when `spawn-gate` + `gate.toml` (or `spawn`) are available in the sandbox, run `spawn-gate verify --manifest gate.toml --profile pr --git-base origin/main` and `spawn context preflight --repo-root .`.\n",
         verification_policy_line(policy)
     )
 }

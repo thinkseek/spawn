@@ -987,8 +987,8 @@ fn verification_policy_renders_all_three_classes() {
     let d = brief(&objective(1, false), None, &[], &[], None);
     assert!(
         d.contains("Verification policy: direct_verify")
+            && d.contains("run the repo's own targeted tests")
             && d.contains("spawn context preflight --repo-root .")
-            && d.contains("(<50ms L1 check)")
     );
     assert!(brief(&objective(2, true), None, &[], &[], None).contains("paired_ab_required"));
     let mut perf = objective(3, false);

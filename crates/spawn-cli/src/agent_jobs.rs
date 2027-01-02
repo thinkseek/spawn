@@ -67,11 +67,11 @@ pub(crate) const HANDOFF_FOOTER: &str = "Your task's contract is `.spawn/context
      {\"type\": \"test\", \"name\": \"...\", \"passed\": true} | {\"type\": \"check\", \"name\": \
      \"...\", \"passed\": true}}], \"artifacts\": [\"<file>\"], \"open\": [<blocker>, ...]}, and \
      check it with `spawn handoff check .spawn/handoff.json --contract <that sha256>` when \
-     `spawn` is on your PATH, and commit it too (`git add -f .spawn/handoff.json`): Spawn seals \
-     it from that commit before any gate, and refuses it unless: \"contract\" is the exact \
-     `digests[\"contract.json\"]` string of \
-     the manifest, `sha256:` prefix included (\"sha256:<64 hex>\"); \"summary\" is at most 2048 \
-     UTF-8 bytes; each \"claim\" at most 300 UTF-8 bytes; and every <blocker> is a tagged object, \
+     `spawn` is on your PATH (optional otherwise), and commit it too (`git add -f \
+     .spawn/handoff.json`): Spawn seals it from that commit before any gate, auto-trims \
+     moderately oversized `summary`/`claim` prose on seal, and refuses it unless: \"contract\" is \
+     the exact `digests[\"contract.json\"]` string of the manifest, `sha256:` prefix included \
+     (\"sha256:<64 hex>\"); and every <blocker> is a tagged object, never a string: \
      never a string: {\"type\": \"decision\", \"question\": \"...\"} / {\"type\": \
      \"environment\", \"what\": \"...\"} / {\"type\": \"dependency\", \"task\": <id>} / \
      {\"type\": \"lease\", \"paths\": [\"<path>\"]} (\"open\": [] when done). Before committing, \
@@ -96,6 +96,7 @@ const FLAGS: [&str; 7] = [
 const BUNDLE: &str = "bundle";
 const NO_REPORT_PLACEHOLDER: &str = "(the remote agent wrote no report)";
 const RETURNS_REF: &str = "refs/spawn/node-returns";
+#[cfg(test)]
 const NOTE_CUT: &str = "\n[... review note truncated to fit remote prompt budget ...]\n";
 const EMPTY_EXIT_TAIL: u64 = 8 * 1024;
 const NO_HOOKS: &str = "core.hooksPath=/dev/null";
@@ -366,6 +367,7 @@ fn prompt_text(brief: &str, footer: Footer) -> String {
     format!("{}\n\n{}", brief.trim_end(), footer.text())
 }
 
+#[cfg(test)]
 pub(crate) fn prompt_with(brief: &str, footer: Footer) -> Result<String, String> {
     let prompt = prompt_text(brief, footer);
     if prompt.len() > MAX_PROMPT_BYTES {
@@ -550,6 +552,7 @@ fn task_prompt(
     task_prompt_with(task, facts, sync, Footer::Report)
 }
 
+#[cfg(test)]
 fn task_prompt_with(
     task: i64,
     facts: &TaskFacts,
@@ -599,6 +602,7 @@ fn task_prompt_full(
     prompt_text(&revise_body(task, &facts.brief, note, &sync_block), footer)
 }
 
+#[cfg(test)]
 fn bounded_note(note: &str, room: usize) -> String {
     if note.len() <= room {
         return note.to_string();
@@ -800,21 +804,12 @@ fn build_remote_prompt(
     reports: Option<Value>,
     intent: Option<&spawn_core::coord::IntentSpec>,
 ) -> (String, Option<String>) {
-    let intent_line = intent.map(|s| spawn_core::coord::render_worker_intent_brief(s, 800));
-    if reports.is_none()
-        && continuity_note.is_none()
-        && let Ok(mut prompt) = task_prompt_with(task, facts, Some(main_sync), footer)
-    {
-        if let Some(ref line) = intent_line {
-            let _ = write!(prompt, "\n\n{line}");
-        }
-        if prompt.len() <= MAX_PROMPT_BYTES {
-            return (prompt, None);
-        }
-    }
     let mut brief = task_prompt_full(task, facts, Some(main_sync), footer);
-    if let Some(line) = intent_line {
+    if let Some(line) = intent.map(|s| spawn_core::coord::render_worker_intent_brief(s, 800)) {
         let _ = write!(brief, "\n\n{line}");
+    }
+    if reports.is_none() && continuity_note.is_none() && brief.len() <= MAX_PROMPT_BYTES {
+        return (brief, None);
     }
     if let Some(note) = continuity_note {
         let _ = write!(brief, "\n\n{note}");
@@ -1164,6 +1159,58 @@ enum EmptyExitCause {
     NoProgress {},
 }
 
+const QUOTA_LOG_SIGNATURES: &[&str] = &[
+    "individual quota reached",
+    "third-party quota reached",
+    "quota_exhausted",
+    "reached your antigravity quota",
+    "quota exceeded",
+];
+
+const RATE_LIMIT_LOG_SIGNATURES: &[&str] = &[
+    "http 429",
+    "status 429",
+    "too many requests",
+    "rate_limit_error",
+    "rate limit exceeded",
+    "resource_exhausted",
+];
+
+fn read_log_tail(dir: &Path) -> String {
+    std::fs::File::open(dir.join("log"))
+        .ok()
+        .and_then(|mut f| {
+            let len = f.metadata().ok()?.len();
+            f.seek(SeekFrom::Start(len.saturating_sub(EMPTY_EXIT_TAIL)))
+                .ok()?;
+            let mut buf = Vec::new();
+            f.take(EMPTY_EXIT_TAIL).read_to_end(&mut buf).ok()?;
+            Some(buf)
+        })
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+fn detect_quota_or_rate_limit_in_log(dir: &Path) -> Option<Failure> {
+    let lower = read_log_tail(dir).to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if QUOTA_LOG_SIGNATURES.iter().any(|s| lower.contains(s)) {
+        return Some(Failure::dead(
+            QUOTA_EXHAUSTED,
+            "the engine log reported account quota exhaustion (quota_exhausted)",
+        ));
+    }
+    if RATE_LIMIT_LOG_SIGNATURES.iter().any(|s| lower.contains(s)) {
+        return Some(Failure::dead(
+            RATE_LIMITED,
+            "the engine log reported HTTP 429 rate limiting (rate_limited)",
+        ));
+    }
+    None
+}
+
 fn empty_exit_cause(
     meta: &ResultMeta,
     returned: &AgentReturn,
@@ -1176,18 +1223,7 @@ fn empty_exit_cause(
     {
         return None;
     }
-    let tail = std::fs::File::open(dir.join("log"))
-        .ok()
-        .and_then(|mut f| {
-            let len = f.metadata().ok()?.len();
-            f.seek(SeekFrom::Start(len.saturating_sub(EMPTY_EXIT_TAIL)))
-                .ok()?;
-            let mut buf = Vec::new();
-            f.take(EMPTY_EXIT_TAIL).read_to_end(&mut buf).ok()?;
-            Some(buf)
-        })
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    let tail = read_log_tail(dir);
     let canonical = format!("{tail}\n{}", returned.report)
         .to_lowercase()
         .replace(['\u{2019}', '\u{2018}'], "'")
@@ -1477,6 +1513,26 @@ pub(crate) fn collect_from_env(store: &PostgresStore, root: &Path) {
     }
 }
 
+fn ending_with_quota_check<'a>(
+    dir: &Path,
+    meta: &'a ResultMeta,
+) -> Result<&'a AgentReturn, Failure> {
+    let returned = ending(meta).map_err(|f| {
+        if f.evidence == "agent_failed_no_work" {
+            detect_quota_or_rate_limit_in_log(dir).unwrap_or(f)
+        } else {
+            f
+        }
+    })?;
+    if returned.head == returned.base
+        && returned.bundle_bytes == 0
+        && let Some(quota) = detect_quota_or_rate_limit_in_log(dir)
+    {
+        return Err(quota);
+    }
+    Ok(returned)
+}
+
 fn collect_one(
     store: &PostgresStore,
     root: &Path,
@@ -1496,14 +1552,16 @@ fn collect_one(
             ));
         }
     };
-    let checked = ending(&meta).map_err(Stop::Fault).and_then(|returned| {
-        let bundle = check_bundle(dir, returned)?;
-        Ok((
-            returned.clone(),
-            bundle,
-            empty_exit_cause(&meta, returned, dir),
-        ))
-    });
+    let checked = ending_with_quota_check(dir, &meta)
+        .map_err(Stop::Fault)
+        .and_then(|returned| {
+            let bundle = check_bundle(dir, returned)?;
+            Ok((
+                returned.clone(),
+                bundle,
+                empty_exit_cause(&meta, returned, dir),
+            ))
+        });
     let (returned, bundle, empty_exit) = match checked {
         Ok(c) => c,
         Err(Stop::Later(why)) => return Collected::Later(why),
