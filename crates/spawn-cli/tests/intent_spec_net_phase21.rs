@@ -865,7 +865,10 @@ fn assert_postgres_hotpath_absent(root: &Path) {
     let dead = schema.split("create or replace function spawn_claim_dead_letter(").nth(1).expect("dead_letter").split("-- Shared core for unsharded").next().expect("dead_letter end");
     assert!(!dead.contains("order by c.id loop") && dead.contains("order by hashtext(c.session_id), c.session_id, c.id"), "dead-letter candidates must be ordered by hashtext session_id");
     let lib = read_normalized(root, "crates/spawn-postgres/src/lib.rs");
-    assert_eq!(lib.matches(".and_then(|()| Self::control_record_task_index(database.client_mut()));").count(), 2, "both migration paths must build the concurrent index");
+    let fp = read_normalized(root, "crates/spawn-postgres/src/migrate_fingerprint.rs");
+    let idx_calls = lib.matches("Self::control_record_task_index(database.client_mut())").count()
+        + fp.matches("PostgresStore::control_record_task_index(db)").count();
+    assert_eq!(idx_calls, 2, "both migration paths must build the concurrent index");
 }
 #[rustfmt::skip]
 #[test]
