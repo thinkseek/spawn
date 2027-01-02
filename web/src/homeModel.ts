@@ -731,6 +731,7 @@ export const diagnosticHref = (kind: string): string =>
 interface OpsAlertGroup {
   id: string;
   key: string;
+  keys: string[];
   kind: string;
   subject: string;
   count: number;
@@ -740,6 +741,7 @@ interface OpsAlertGroup {
 interface OpsHandlingGroup {
   id: string;
   key: string;
+  keys: string[];
   kind: string;
   subject: string;
   count: number;
@@ -762,8 +764,12 @@ export function groupOpsAlerts(reasons: readonly HealthReason[]): OpsAlertGroup[
     for (const a of reason.alerts) {
       const id = opsAlertGroupId(a);
       const prev = byId.get(id);
-      if (prev) prev.count += 1;
-      else byId.set(id, { id, key: a.key, kind: a.kind, subject: a.subject, count: 1, href: diagnosticHref(a.kind) });
+      if (prev) {
+        prev.count += 1;
+        if (!prev.keys.includes(a.key)) prev.keys.push(a.key);
+      } else {
+        byId.set(id, { id, key: a.key, keys: [a.key], kind: a.kind, subject: a.subject, count: 1, href: diagnosticHref(a.kind) });
+      }
     }
   }
   return [...byId.values()];
@@ -774,8 +780,12 @@ export function groupOpsHandling(items: readonly AutoHandledAlert[]): OpsHandlin
   for (const item of items) {
     const id = opsAlertGroupId(item);
     const prev = byId.get(id);
-    if (prev) prev.count += 1;
-    else byId.set(id, { id, key: item.key, kind: item.kind, subject: item.subject, count: 1, handler: item.handler, href: diagnosticHref(item.kind) });
+    if (prev) {
+      prev.count += 1;
+      if (!prev.keys.includes(item.key)) prev.keys.push(item.key);
+    } else {
+      byId.set(id, { id, key: item.key, keys: [item.key], kind: item.kind, subject: item.subject, count: 1, handler: item.handler, href: diagnosticHref(item.kind) });
+    }
   }
   return [...byId.values()];
 }

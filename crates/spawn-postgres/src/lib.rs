@@ -298,6 +298,8 @@ pub const SCHEMA: &str = concat!(
     "\n",
     include_str!("../sql/attention_triage.sql"),
     "\n",
+    include_str!("../sql/alert_resolve.sql"),
+    "\n",
     include_str!("../sql/automations.sql"),
     "\n",
     include_str!("../sql/checkpoints.sql"),

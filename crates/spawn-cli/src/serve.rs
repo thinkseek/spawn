@@ -7,6 +7,7 @@ mod agent_lease_tests;
 pub mod agent_lease_verified;
 pub(crate) mod agent_queue;
 mod agent_status;
+mod alert_resolve;
 mod answers;
 pub(crate) mod approvals;
 pub(crate) mod attach;
@@ -2196,6 +2197,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/master/message"),
     ("POST", "/api/approvals/<session_id>/act"),
     ("POST", "/api/attention/triage"),
+    ("POST", "/api/alerts/resolve"),
     ("POST", "/api/tasks/<n>/checkpoints/action"),
     ("POST", "/api/features/scan"),
     ("POST", "/api/features/associate"),
@@ -2606,6 +2608,7 @@ fn dispatch_pattern_route(
         "/api/attention/triage" => {
             finish(guarded, |r| attention_triage::respond(r, access, shared))
         }
+        "/api/alerts/resolve" => finish(guarded, |r| alert_resolve::respond(r, access, shared)),
         "/api/automations/act" => finish(guarded, |r| automations::respond(r, access, shared)),
         "/api/tasks/<n>/checkpoints/action" => {
             finish(guarded, |r| checkpoints::respond(r, id, access, shared))

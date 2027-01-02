@@ -758,6 +758,13 @@ impl PostgresStore {
         )
     }
 
+    /// Resolve open alert `keys` (and older open duplicates of the same kind+subject)
+    /// through `spawn_alert_resolve` (`spawn_human`, `spawn_supervisor`, or owner).
+    pub fn alert_resolve(&self, keys: &[String], note: Option<&str>) -> Result<Value, StoreError> {
+        let payload = serde_json::json!(keys);
+        self.query_json("select spawn_alert_resolve($1, $2)", &[&payload, &note])
+    }
+
     /// Newest committed frontier watermark and database clock.
     pub fn alert_clock_watermark(&self) -> Result<(crate::CommittedWatermark, i64), StoreError> {
         let row = self.query_one_watermark(CLOCK, &[])?;
