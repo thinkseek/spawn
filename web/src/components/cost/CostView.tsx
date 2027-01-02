@@ -278,8 +278,17 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
             <CostRoiPanel
               snapshot={data.roi_analysis ?? null}
               windowId={picked}
+              costData={data}
               fleetTokens={data.node_usage ? data.node_usage.total.tokens.input + data.node_usage.total.tokens.output + data.node_usage.total.tokens.cache_write + data.node_usage.total.tokens.cache_read : 0}
               fleetNodes={data.node_usage?.by_node.length ?? 0}
+              onOpenOverview={() => switchTab("overview")}
+              onSelectMission={(id) => {
+                setMissionId(id);
+                setTab("overview");
+                const target = `#/cost?mission=${id}`;
+                if (onNavigateHash) onNavigateHash(target);
+                else if (typeof window !== "undefined") window.location.hash = target;
+              }}
             />
           </div>
         ) : (
