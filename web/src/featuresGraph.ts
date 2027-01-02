@@ -57,15 +57,15 @@ export type { CanvasRect } from "./features-graph/canvas.ts";
 
 
 const NODE_DIMENSIONS: Record<MindMapNodeKind, { width: number; height: number }> = {
-  mission: { width: 268, height: 84 },
-  cluster: { width: 252, height: 88 },
+  mission: { width: 256, height: 84 },
+  cluster: { width: 248, height: 88 },
   feature: { width: 292, height: 112 },
 };
 
-const COL_GAP = 92;
-const LEAF_COL_GAP = 64;
-const ROW_GAP = 16;
-const PADDING = 48;
+const COL_GAP = 60;
+const LEAF_COL_GAP = 44;
+const ROW_GAP = 14;
+const PADDING = 24;
 
 function buildHierarchyElbowPath(
   parentAnchorX: number,
