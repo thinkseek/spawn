@@ -118,7 +118,7 @@ function StatusTile(p: {
       <div className={cx("tnum mt-1 truncate text-title-lg font-semibold leading-tight", p.figureTone ?? "text-foreground")}>
         {p.figure}
       </div>
-      <p className="tnum mt-0.5 truncate text-micro text-muted-foreground" title={p.subTitle}>
+      <p className="tnum mt-0.5 line-clamp-2 text-micro leading-snug text-muted-foreground" title={p.subTitle}>
         {p.sub}
       </p>
     </>
@@ -658,21 +658,32 @@ export function SystemStatusHero(p: {
           figure={fleetSlots && fleetSlots.agent_total > 0 ? `${agents.running}/${fleetSlots.agent_total}` : agents.running}
           sub={
             <>
-              {t(`运行中 · 共 ${agents.total} · 空闲 ${agents.idle}`, `working · ${agents.total} total · ${agents.idle} idle`)}
-              {fleetSlots && fleetSlots.gate_total > 0 && <span className="ml-1 text-faint-foreground">· Gate {fleetSlots.gate_used}/{fleetSlots.gate_total}</span>}
-              {!bannerShown && agents.waiting_human > 0 && (
-                <span className="ml-1 font-medium text-warning">
-                  · {t(`等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`)}
-                </span>
-              )}
+              {t(`运行中 · 共 ${agents.total}`, `working · ${agents.total} total`)}
               {agents.unreachable > 0 && (
                 <span className="ml-1 font-medium text-warning">
                   · {t(`失联 ${agents.unreachable}`, `${agents.unreachable} unreachable`)}
                 </span>
               )}
+              {!bannerShown && agents.waiting_human > 0 && (
+                <span className="ml-1 font-medium text-warning">
+                  · {t(`等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`)}
+                </span>
+              )}
+              {agents.idle > 0 && (
+                <span className="ml-1">· {t(`空闲 ${agents.idle}`, `${agents.idle} idle`)}</span>
+              )}
+              {fleetSlots && fleetSlots.gate_total > 0 && (
+                <span className="ml-1 text-faint-foreground">· Gate {fleetSlots.gate_used}/{fleetSlots.gate_total}</span>
+              )}
             </>
           }
-          subTitle={t(`运行中 · 共 ${agents.total} · 空闲 ${agents.idle}`, `working · ${agents.total} total · ${agents.idle} idle`)}
+          subTitle={[
+            t(`运行中 · 共 ${agents.total}`, `working · ${agents.total} total`),
+            agents.unreachable > 0 ? t(`失联 ${agents.unreachable}`, `${agents.unreachable} unreachable`) : null,
+            !bannerShown && agents.waiting_human > 0 ? t(`等你处理 ${agents.waiting_human}`, `${agents.waiting_human} need you`) : null,
+            agents.idle > 0 ? t(`空闲 ${agents.idle}`, `${agents.idle} idle`) : null,
+            fleetSlots && fleetSlots.gate_total > 0 ? `Gate ${fleetSlots.gate_used}/${fleetSlots.gate_total}` : null,
+          ].filter(Boolean).join(" · ")}
         />
         <StatusTile
           onClick={onShowMissions}
