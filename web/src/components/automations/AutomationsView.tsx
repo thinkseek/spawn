@@ -24,7 +24,7 @@ import {
 } from "../../automations";
 import { useStorePoll } from "../../storePoll";
 import { Badge, Button, type BadgeTone } from "../aui/kit";
-import { BTN_PRIMARY, Card, CardHeader, FOCUS_RING, NoticeBanner, StatTile, cx, tr, useLocale, type Locale } from "../ui";
+import { BTN_PRIMARY, Card, CardHeader, FOCUS_RING, NoticeBanner, StatTile, ToneChip, cx, tr, useLocale, type Locale } from "../ui";
 
 export function warmAutomations(): Promise<AutomationsBoard> {
   return fetchAutomations(new AbortController().signal);
@@ -213,7 +213,7 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                 className="flex flex-col items-stretch gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <Badge tone="warning" size="md">
+                  <ToneChip tone="warn" className="h-6 px-2.5 text-caption">
                     {item.category === "draft_awaiting_publish"
                       ? t("草稿待发布", "draft awaiting publish")
                       : item.category === "budget_exceeded"
@@ -221,7 +221,7 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                         : item.category === "auth_revoked"
                           ? t("授权已撤销", "auth revoked")
                           : item.category}
-                  </Badge>
+                  </ToneChip>
                   <span className="min-w-0 break-words">{item.summary}</span>
                 </div>
                 {canMutate && isDraftAwaitingPublishDecision(item) && (
