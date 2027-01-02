@@ -3,11 +3,11 @@
 use spawn_core::control::{EXPERIMENT_LEDGER_SCHEMA, ExperimentLedger, ExperimentVerdict};
 use spawn_core::evolve::{
     ArchiveInsert, BootstrapVerdict, CaseVerdict, ConsensusVerdict, EvolveCandidate,
-    EvolveOperator, JudgeVote, MetamorphicCheck, ParetoArchive, Ucb1Bandit, analyze_source,
-    check_compress_gate, diff_case_verdicts, evolve_ledger_entry, extract_fenced_code,
-    extract_hypothesis, format_case_diff, format_experiment_ledger, generate_code_mutants,
-    normalize_case_key, paired_bootstrap_gate, resolve_consensus, score_metamorphic_invariance,
-    summarize_mutation_audit,
+    EvolveOperator, IslandNiche, IslandTopology, JudgeVote, MetamorphicCheck, ParetoArchive,
+    Ucb1Bandit, analyze_source, behavior_cell_key, check_compress_gate, diff_case_verdicts,
+    evolve_ledger_entry, extract_fenced_code, extract_hypothesis, format_case_diff,
+    format_experiment_ledger, generate_code_mutants, normalize_case_key, paired_bootstrap_gate,
+    resolve_consensus, score_metamorphic_invariance, summarize_mutation_audit,
 };
 
 fn mk_cand(
@@ -118,6 +118,72 @@ fn extracts_fenced_code_and_hypothesis() {
     let raw = "Hypothesis: fold passes into single scan\n```rust\nfn f(x: i32) -> i32 { x }\n```\n";
     assert_eq!(extract_hypothesis(raw), "fold passes into single scan");
     assert_eq!(extract_fenced_code(raw), "fn f(x: i32) -> i32 { x }");
+}
+
+#[test]
+fn multi_island_map_elites_migrates_and_checkpoints_losslessly() {
+    let mut topo = IslandTopology::new(3, 6);
+    assert_eq!(topo.islands()[0].niche, IslandNiche::Primary {});
+    assert_eq!(topo.islands()[1].niche, IslandNiche::Robust {});
+    assert_eq!(topo.islands()[2].niche, IslandNiche::Compact {});
+    assert_eq!(behavior_cell_key(10.0, 90.0), "t0_s3");
+    assert_eq!(behavior_cell_key(85.0, 60.0), "t3_s2");
+
+    let seed = mk_cand(0, 40.0, 30.0, 15, 95.0, "fn seed(x: i32) -> i32 { x }");
+    let v0 = vec![
+        CaseVerdict {
+            id: "A".into(),
+            score: 1.0,
+            detail: String::new(),
+        },
+        CaseVerdict {
+            id: "B".into(),
+            score: 0.0,
+            detail: "miss".into(),
+        },
+    ];
+    topo.seed(&seed, v0);
+
+    let c1 = mk_cand(1, 82.0, 60.0, 30, 88.0, "fn p(x: i32) -> i32 { x * 3 + 7 }");
+    let dup = c1.shingles.clone();
+    assert_eq!(
+        topo.insert(
+            0,
+            c1,
+            vec![CaseVerdict {
+                id: "A".into(),
+                score: 1.0,
+                detail: String::new()
+            }]
+        ),
+        ArchiveInsert::Added {}
+    );
+    assert!(topo.is_global_duplicate(&dup, 0.95));
+
+    let c2 = mk_cand(
+        2,
+        74.0,
+        90.0,
+        28,
+        90.0,
+        "fn r(x: i32) -> i32 { if x > 2 { x } else { 2 } }",
+    );
+    assert_eq!(topo.insert(1, c2, vec![]), ArchiveInsert::Added {});
+
+    let moved = topo.migrate_ring();
+    assert!(moved >= 1);
+    assert_eq!(topo.migrations(), 1);
+    assert_eq!(topo.global_champion().unwrap().cid, 1);
+    assert!(topo.occupied_cells() >= 3);
+
+    let (p, mate) = topo.select_parents(1, 0).unwrap();
+    assert_eq!(p.cid, 2);
+    assert!(mate.is_some());
+
+    let snaps = topo.snapshot();
+    let restored = IslandTopology::from_snapshot(3, 6, snaps);
+    assert_eq!(restored.global_champion().unwrap().cid, 1);
+    assert_eq!(restored.verdicts_of(0).len(), 2);
 }
 
 #[test]

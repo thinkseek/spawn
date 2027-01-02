@@ -1,14 +1,16 @@
 //! Language-agnostic heuristic-learning & evolutionary compilation primitives.
 //!
 //! Shared pure-Rust building blocks for `spawn evolve`: multi-dimensional [`ParetoArchive`],
-//! strict Weng dual-conservation
+//! multi-island 2D MAP-Elites [`IslandTopology`], strict Weng dual-conservation
 //! [`check_compress_gate`], lexical 4-gram Jaccard novelty rejection, [`Ucb1Bandit`]
 //! multi-model routing, 4-layer multi-adversarial verification primitives, and
 //! `spawn.experiment-ledger.v1` projection.
 
 pub mod adversary;
+pub mod islands;
 
 pub use adversary::*;
+pub use islands::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 
