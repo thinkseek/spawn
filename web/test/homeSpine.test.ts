@@ -37,6 +37,7 @@ const { normalizeStorage, normalizeBackups } = await import("../src/resources.ts
 const { SystemStatusHero, StoragePulseStrip } = await import("../src/components/home/Home.tsx");
 const { FleetView } = await import("../src/components/fleet/FleetView.tsx");
 const { InboxView } = await import("../src/components/inbox/InboxView.tsx");
+const { Sidebar } = await import("../src/components/Sidebar.tsx");
 
 const GiB = 1024 ** 3;
 const baseHomeJson = JSON.parse(readFileSync(new URL("./fixtures/home-answer.json", import.meta.url), "utf8"));
@@ -76,6 +77,7 @@ test("SystemStatusHero dedupes ops_alert/outage_alert into one unified bar linki
   const html = renderAt("zh", SystemStatusHero, heroProps);
   testIdsInOrder(html, ["system-reasons", "system-ops-alerts", "home-ops-inbox-link"]);
   assert.ok(html.includes("3 类运维告警") && html.includes("等 3 类") && html.includes("恢复演练失败") && html.includes("另有 2 项运维自愈中") && html.includes("任务阻断"));
+  assert.ok(html.includes('data-testid="ops-handling-toggle"') && html.includes('aria-expanded="false"') && html.includes("lucide-chevron-down"));
   assert.equal((html.match(/data-testid="home-ops-inbox-link"/g) ?? []).length, 1);
   assert.ok(!html.includes("恢复演练失败 · missions</span>") && !html.includes("运维告警 · 恢复演练失败"));
   assert.ok(html.includes('href="#/missions?mission=18"'));
@@ -136,4 +138,12 @@ test("InboxView surfaces deduped ops alerts and self-healing items in one unifie
   const clean = renderAt("zh", InboxView, { items: [], actCount: 0, error: null, home: { ...home, system_status: { ...home.system_status, reasons: [], ops_handling: [] } }, onOpenAgent: noop });
   assert.ok(!clean.includes('data-testid="inbox-ops-section"') && clean.includes("所有待处理事项已清空"));
   i18n.setLocale("en");
+});
+
+test("Sidebar demotes Message Master button weight while Inbox attention count is active", () => {
+  const base = { view: "fleet" as const, transport: { kind: "live" as const, rttMs: 12 }, onNavigate: noop, onOpenMaster: noop };
+  const activeHtml = renderAt("zh", Sidebar, { ...base, attention: { count: 1, error: null } });
+  const calmHtml = renderAt("zh", Sidebar, { ...base, attention: { count: 0, error: null } });
+  assert.ok(activeHtml.includes("bg-primary/10") && activeHtml.includes("text-primary"));
+  assert.ok(calmHtml.includes("bg-primary ") && calmHtml.includes("text-primary-foreground"));
 });

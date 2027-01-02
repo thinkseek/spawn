@@ -306,11 +306,15 @@ function MasterAction(p: {
   readOnly: boolean;
   onOpenMaster?: () => void;
   variant: "desktop" | "compact" | "mobile";
+  demotePrimary?: boolean;
 }) {
   const { t } = useLocale();
   const mobile = p.variant === "mobile";
   const compact = p.variant === "compact";
   if (!p.readOnly && p.onOpenMaster) {
+    const toneCls = p.demotePrimary
+      ? "sp-press inline-flex shrink-0 items-center justify-center rounded-control border border-primary/30 bg-primary/10 px-3 font-semibold text-primary hover:bg-primary/15"
+      : BTN_PRIMARY;
     const btn = (
       <button
         type="button"
@@ -319,7 +323,7 @@ function MasterAction(p: {
         title={t("发消息给主控", "Message Master")}
         aria-label={t("发消息给主控", "Message Master")}
         className={cx(
-          BTN_PRIMARY,
+          toneCls,
           mobile
             ? "h-9 gap-1.5 px-3 text-caption pointer-coarse:h-11"
             : cx("gap-2 pointer-coarse:min-h-11", compact ? "size-9 px-0" : "h-9 w-full text-label"),
@@ -387,6 +391,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           readOnly={p.readOnly ?? false}
           onOpenMaster={p.onOpenMaster}
           variant={compact ? "compact" : "desktop"}
+          demotePrimary={Boolean(p.attention.count && p.attention.count > 0)}
         />
         <SideTabList view={p.view} compact={compact} attention={p.attention} onNavigate={p.onNavigate} />
       </div>
@@ -496,7 +501,12 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
             : navLabel(primaryEntryOf(p.view) ?? p.view, locale)}
         </span>
         <OfflineNote transport={p.transport} compact />
-        <MasterAction readOnly={p.readOnly ?? false} onOpenMaster={p.onOpenMaster} variant="mobile" />
+        <MasterAction
+          readOnly={p.readOnly ?? false}
+          onOpenMaster={p.onOpenMaster}
+          variant="mobile"
+          demotePrimary={Boolean(p.attention.count && p.attention.count > 0)}
+        />
       </header>
 
       {drawerOpen && (
