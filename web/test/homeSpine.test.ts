@@ -144,6 +144,6 @@ test("Sidebar demotes Message Master button weight while Inbox attention count i
   const base = { view: "fleet" as const, transport: { kind: "live" as const, rttMs: 12 }, onNavigate: noop, onOpenMaster: noop };
   const activeHtml = renderAt("zh", Sidebar, { ...base, attention: { count: 1, error: null } });
   const calmHtml = renderAt("zh", Sidebar, { ...base, attention: { count: 0, error: null } });
-  assert.ok(activeHtml.includes("bg-primary/10") && activeHtml.includes("text-primary"));
+  assert.ok(activeHtml.includes("bg-surface") && activeHtml.includes("text-primary") && !activeHtml.includes("text-primary-foreground"));
   assert.ok(calmHtml.includes("bg-primary ") && calmHtml.includes("text-primary-foreground"));
 });
