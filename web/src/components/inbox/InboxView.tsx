@@ -437,6 +437,35 @@ function LinkedTaskContext(p: {
   );
 }
 
+export interface CollapsedToolRow {
+  key: string;
+  label: string;
+  detail: string | null;
+  failed: boolean;
+  state: string;
+  start: number;
+  count: number;
+}
+
+export function collapseRecentToolRows(
+  rows: ReadonlyArray<{ span: { id: string; kind: string; label: string; summary?: string | null; failed: boolean; state: string; start: number } }>,
+): CollapsedToolRow[] {
+  const out: CollapsedToolRow[] = [];
+  for (const { span } of rows) {
+    const rawDetail = span.summary
+      ? (span.kind === "tool" ? shortSummary(span.label, span.summary) : span.summary)
+      : null;
+    const detail = rawDetail && rawDetail !== span.label ? rawDetail : null;
+    const prev = out[out.length - 1];
+    if (prev && prev.label === span.label && prev.detail === detail && prev.failed === span.failed && prev.state === span.state) {
+      prev.count += 1;
+    } else {
+      out.push({ key: span.id, label: span.label, detail, failed: span.failed, state: span.state, start: span.start, count: 1 });
+    }
+  }
+  return out;
+}
+
 function SessionLiveContext(p: {
   sessionId: string;
   fleetAgent: FleetAgent | null;
@@ -607,34 +636,35 @@ function SessionLiveContext(p: {
                 <span>{t("暂停前最近执行的工具", "Recent tool calls before pause")}</span>
               </div>
               <ul className="divide-y divide-surface-border">
-                {toolRows.map((row) => {
-                  const detail = row.span.summary
-                    ? (row.span.kind === "tool" ? shortSummary(row.span.label, row.span.summary) : row.span.summary)
-                    : null;
-                  const showDetail = detail && detail !== row.span.label;
-                  return (
-                  <li key={row.span.id} className="flex items-start gap-2 py-2 first:pt-0 last:pb-0 text-caption">
+                {collapseRecentToolRows(toolRows).map((row) => (
+                  <li key={row.key} className="flex items-start gap-2 py-2 first:pt-0 last:pb-0 text-caption">
                     <span
                       className={cx(
                         "mt-1.5 size-1.5 shrink-0 rounded-full",
-                        row.span.failed ? "bg-fail-mark" : row.span.state === "open" ? "bg-info" : "bg-ok-mark",
+                        row.failed ? "bg-fail-mark" : row.state === "open" ? "bg-info" : "bg-ok-mark",
                       )}
                       aria-hidden="true"
                     />
                     <div className="min-w-0 flex-1">
-                      <span className="font-mono font-medium text-foreground">{row.span.label}</span>
-                      {showDetail && (
-                        <p className="mt-0.5 truncate font-mono text-micro text-muted-foreground" title={detail}>
-                          {detail}
+                      <span className="inline-flex items-center gap-1.5 font-mono font-medium text-foreground">
+                        {row.label}
+                        {row.count > 1 && (
+                          <span className="tnum rounded-chip bg-inset px-1.5 py-px text-micro font-normal text-muted-foreground">
+                            ×{row.count}
+                          </span>
+                        )}
+                      </span>
+                      {row.detail && (
+                        <p className="mt-0.5 truncate font-mono text-micro text-muted-foreground" title={row.detail}>
+                          {row.detail}
                         </p>
                       )}
                     </div>
                     <span className="tnum shrink-0 text-micro text-faint-foreground">
-                      {relativeTime(row.span.start, locale)}
+                      {relativeTime(row.start, locale)}
                     </span>
                   </li>
-                  );
-                })}
+                ))}
               </ul>
             </section>
           )}

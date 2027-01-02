@@ -211,7 +211,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
       </Card>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 [&>*]:min-w-0">
-        <Card data-testid="delivery-wall-card">
+        <Card data-testid="delivery-wall-card" className="flex flex-col">
           <CardHeader
             icon={<Layers size={14} />}
             title={t("轴 1 · 10 相位墙钟守恒", "Axis 1 · 10-phase wall clock")}
@@ -230,7 +230,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
               </>
             }
           />
-          <div className="space-y-3 p-3 sm:p-4">
+          <div className="flex flex-1 flex-col gap-3 p-3 sm:p-4">
             <div className="flex h-2 w-full overflow-hidden rounded-full bg-muted" aria-hidden="true">
               {ov.wall_clock_ms.phases.map((p, idx) => (
                 <div
@@ -276,7 +276,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
                 <span className="tnum font-mono text-foreground">{formatSpan(ov.wall_clock_ms.unaccounted_ms)}</span>
               </li>
             </ul>
-            <p className="tnum border-t border-surface-border pt-2 text-micro text-faint-foreground">
+            <p className="tnum mt-auto border-t border-surface-border pt-2 text-micro text-faint-foreground">
               {t(
                 `Σ10 相位 ${formatSpan(ov.wall_clock_ms.accounted_ms)} + 未归因 ${formatSpan(ov.wall_clock_ms.unaccounted_ms)} = ${formatSpan(ov.wall_clock_ms.total_ms)}`,
                 `Σ10 phases ${formatSpan(ov.wall_clock_ms.accounted_ms)} + unaccounted ${formatSpan(ov.wall_clock_ms.unaccounted_ms)} = ${formatSpan(ov.wall_clock_ms.total_ms)}`,
@@ -285,7 +285,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
           </div>
         </Card>
 
-        <Card data-testid="delivery-events-card">
+        <Card data-testid="delivery-events-card" className="flex flex-col">
           <CardHeader
             icon={<Scale size={14} />}
             title={t("轴 4 · 四责任域事件守恒", "Axis 4 · 4-domain event conservation")}
@@ -299,7 +299,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
               </>
             }
           />
-          <div className="space-y-3 p-3 sm:p-4">
+          <div className="flex flex-1 flex-col gap-3 p-3 sm:p-4">
             <ul className="space-y-2.5">
               {ev.domains.map((d, idx) => (
                 <li key={d.key} data-testid="delivery-domain-row" data-domain={d.key}>
@@ -323,7 +323,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
                 {ev.unclassified_count}
               </span>
             </div>
-            <p className="tnum border-t border-surface-border pt-2 text-micro text-faint-foreground">
+            <p className="tnum mt-auto border-t border-surface-border pt-2 text-micro text-faint-foreground">
               {t(
                 `Σ4 责任域 ${ev.classified_count} + 未分类 ${ev.unclassified_count} = 共 ${ev.total}`,
                 `Σ4 domains ${ev.classified_count} + unclassified ${ev.unclassified_count} = total ${ev.total}`,

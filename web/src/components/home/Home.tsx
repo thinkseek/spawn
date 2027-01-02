@@ -1261,12 +1261,43 @@ type MissionTaskEntry =
   | { kind: "single"; task: MissionsSummary["items"][number]["in_flight"][number] }
   | { kind: "group"; title: string; tasks: MissionsSummary["items"][number]["in_flight"][number][] };
 
-function groupInFlight(inFlight: MissionsSummary["items"][number]["in_flight"]) {
+function agentTaskTitleMap(agents?: AgentsSummary): ReadonlyMap<number, string> {
+  const map = new Map<number, string>();
+  if (!agents) return map;
+  for (const a of agents.items) {
+    const id = a.task?.task_id;
+    if (id === null || id === undefined || map.has(id)) continue;
+    const explicit = a.task?.title?.trim();
+    if (explicit) {
+      map.set(id, explicit);
+      continue;
+    }
+    const raw = (a.label ?? "").trim();
+    if (!raw) continue;
+    const match = /\btask\s+#\d+\s*[·:-]\s*(.+)$/i.exec(raw);
+    map.set(id, (match?.[1] ?? raw).trim());
+  }
+  return map;
+}
+
+function resolveTaskTitle(
+  tk: MissionsSummary["items"][number]["in_flight"][number],
+  fallbackByTask: ReadonlyMap<number, string>,
+): string | null {
+  const explicit = tk.title?.trim();
+  if (explicit) return explicit;
+  return tk.task_id !== null ? (fallbackByTask.get(tk.task_id) ?? null) : null;
+}
+
+function groupInFlight(
+  inFlight: MissionsSummary["items"][number]["in_flight"],
+  fallbackByTask: ReadonlyMap<number, string>,
+) {
   const grouped: MissionTaskEntry[] = [];
   const seenByTitle = new Map<string, number>();
   for (const tk of inFlight) {
     const isReady = REVIEW_STATE_LABELS.has(tk.state_label);
-    const cleanTitle = (tk.title ?? "").trim();
+    const cleanTitle = (resolveTaskTitle(tk, fallbackByTask) ?? "").trim();
     const canGroup = !isReady && !tk.conflicts && !tk.handler && cleanTitle.length > 0;
     const key = canGroup ? `${tk.state_label}::${cleanTitle}` : null;
     const existingIdx = key !== null ? seenByTitle.get(key) : undefined;
@@ -1291,13 +1322,15 @@ function groupInFlight(inFlight: MissionsSummary["items"][number]["in_flight"]) 
 
 export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
   model: MissionsSummary;
+  agents?: AgentsSummary;
   onShowMissions: () => void;
   onOpenMission?: (missionId: number) => void;
   onOpenTask?: (missionId: number, taskId: number) => void;
   onOpenNewTask?: (missionId: number | null) => void;
 }) {
-  const { model, onShowMissions, onOpenMission, onOpenTask, onOpenNewTask } = p;
+  const { model, agents, onShowMissions, onOpenMission, onOpenTask, onOpenNewTask } = p;
   const { locale, t } = useLocale();
+  const fallbackByTask = useMemo(() => agentTaskTitleMap(agents), [agents]);
   const { visibleRows, quiet, readyTasks } = useMemo(() => {
     const vis: Array<{ row: MissionsSummary["items"][number]; shown: MissionTaskEntry[]; overflowTasks: MissionsSummary["items"][number]["in_flight"][number][] }> = [];
     const qt: MissionsSummary["items"][number][] = [];
@@ -1308,7 +1341,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
     }> = [];
     for (const r of model.items) {
       if (r.status.kind === "active" || r.status.kind === "halted" || r.total_tasks > 0) {
-        const { shown, overflowTasks } = groupInFlight(r.in_flight);
+        const { shown, overflowTasks } = groupInFlight(r.in_flight, fallbackByTask);
         vis.push({ row: r, shown, overflowTasks });
         for (const tk of r.in_flight) {
           if (REVIEW_STATE_LABELS.has(tk.state_label)) {
@@ -1320,7 +1353,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
       }
     }
     return { visibleRows: vis, quiet: qt, readyTasks: ready };
-  }, [model.items]);
+  }, [model.items, fallbackByTask]);
 
   const sep = locale === "zh" ? "、" : ", ";
   const pausedSuffix = t("（已暂停）", " (paused)");
@@ -1366,7 +1399,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                 <span className="tnum shrink-0 font-mono text-faint-foreground">
                   {task.task_id !== null ? `T${task.task_id}` : "T?"}
                 </span>
-                <span className="min-w-0 truncate">{task.title ?? mName}</span>
+                <span className="min-w-0 truncate">{resolveTaskTitle(task, fallbackByTask) ?? mName}</span>
                 <span className="shrink-0 font-semibold text-success">{t("验交付", "Verify")} →</span>
               </button>
             ))}
@@ -1485,14 +1518,15 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                         row.id !== null && task.task_id !== null && onOpenTask
                           ? onOpenTask(row.id, task.task_id)
                           : openProject();
+                      const displayTitle = resolveTaskTitle(task, fallbackByTask) ?? t("未命名任务", "untitled");
                       return (
                         <li key={task.task_id ?? task.title}>
                           <button type="button" onClick={openTask} className={TASK_ROW_BTN}>
                             <span className="tnum shrink-0 font-mono text-micro text-faint-foreground">
                               {task.task_id !== null ? `T${task.task_id}` : "T?"}
                             </span>
-                            <span className="min-w-0 flex-1 truncate text-foreground">
-                              {task.title ?? t("未命名任务", "untitled")}
+                            <span className="min-w-0 flex-1 truncate text-foreground" title={displayTitle}>
+                              {displayTitle}
                             </span>
                             {task.handler &&
                               (task.handler.kind === "auto_retry" ? (
@@ -1525,7 +1559,7 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                         <div className="hidden flex-wrap items-center gap-1 px-1 sm:flex">
                           {overflowTasks.map((tk, idx) => {
                             const tone = taskCellTone(tk);
-                            const label = `${tk.task_id !== null ? `T${tk.task_id}` : "T?"} ${tk.title ?? t("未命名任务", "untitled")} · ${taskLabelText(tk.state_label, locale)}`;
+                            const label = `${tk.task_id !== null ? `T${tk.task_id}` : "T?"} ${resolveTaskTitle(tk, fallbackByTask) ?? t("未命名任务", "untitled")} · ${taskLabelText(tk.state_label, locale)}`;
                             const openOverflow = () => (row.id !== null && tk.task_id !== null && onOpenTask ? onOpenTask(row.id, tk.task_id) : openProject());
                             return overflowTasks.length <= 16 ? (
                               <button key={`${tk.task_id ?? idx}`} type="button" onClick={openOverflow} title={label} aria-label={label} className={cx("inline-flex h-5 items-center gap-1 rounded-[4px] border border-surface-border bg-inset px-1.5 font-mono text-[10px] text-foreground hover:bg-surface-hover", FOCUS_RING)}>

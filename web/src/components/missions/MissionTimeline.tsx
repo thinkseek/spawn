@@ -519,8 +519,8 @@ export function MissionTimeline(p: {
               label={t("任务状态", "Task state")}
               value={stateFilter}
               onChange={setStateFilter}
-              className="max-sm:w-full max-sm:flex-nowrap max-sm:overflow-x-auto max-sm:pr-11 max-sm:[mask-image:linear-gradient(to_right,#000_calc(100%-44px),transparent)] max-sm:[scrollbar-width:none] max-sm:[&::-webkit-scrollbar]:hidden"
-              itemClassName="max-w-56 shrink-0 whitespace-nowrap truncate"
+              className="max-sm:w-full max-sm:gap-1"
+              itemClassName="max-w-56 shrink-0 whitespace-nowrap truncate max-sm:px-2"
               options={STATE_FILTERS.map((e) => {
                 const base = locale === "zh" ? STATE_FILTER_ZH[e.id] : e.label;
                 if (e.id !== "review") return { id: e.id, label: base };
@@ -1026,7 +1026,7 @@ function LaneLabel(p: {
         </span>
       )}
       <span
-        className="tnum hidden min-w-0 flex-1 truncate text-caption text-muted-foreground sm:inline"
+        className="tnum min-w-0 flex-1 truncate text-caption text-muted-foreground"
         title={`${today}${day.lastBack?.reason ? `\n\n${titleReason(day.lastBack.reason)}\n` : ""}\n${lifetime}\n${t(`验收方式：${acceptBy}`, `accepted by ${acceptBy}`)}`}
       >
         {today}
