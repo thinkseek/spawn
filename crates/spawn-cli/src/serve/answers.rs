@@ -385,7 +385,16 @@ pub(super) fn accepted_age(cache_control: Option<&str>) -> Duration {
 /// Explicit `no-cache` or `no-store` always yields `Duration::ZERO` and bypasses the kept answer.
 pub(super) fn shared_cache_age(path: &str, cache_control: Option<&str>) -> Duration {
     match (path, cache_control) {
-        ("/api/grading" | "/api/missions", None) => Duration::from_nanos(1),
+        (
+            "/api/grading"
+            | "/api/missions"
+            | "/api/scorecard"
+            | "/api/scorecard/fleet"
+            | "/api/scorecard/delivery"
+            | "/api/cost"
+            | "/api/core-lines",
+            None,
+        ) => Duration::from_nanos(1),
         (_, header) => accepted_age(header),
     }
 }
@@ -404,6 +413,7 @@ pub(super) fn shared(path: &str) -> bool {
             | "/api/features/coverage/projects"
             | "/api/scorecard"
             | "/api/scorecard/fleet"
+            | "/api/scorecard/delivery"
             | "/api/approvals"
             | "/api/alerts"
             | "/api/interventions"
@@ -429,9 +439,11 @@ pub(super) fn valid_for(path: &str) -> Duration {
     match path {
         "/api/home" => Duration::from_secs(15),
         "/api/fleet" | "/api/nodes" => Duration::from_secs(10),
-        "/api/cost" | "/api/scorecard" | "/api/scorecard/fleet" | "/api/core-lines" => {
-            Duration::from_secs(30)
-        }
+        "/api/cost"
+        | "/api/scorecard"
+        | "/api/scorecard/fleet"
+        | "/api/scorecard/delivery"
+        | "/api/core-lines" => Duration::from_secs(30),
         "/api/features"
         | "/api/features/coverage/projects"
         | "/api/objectives"
@@ -473,9 +485,10 @@ pub(super) fn stamp(
         ],
         "/api/missions" => [control, sessions, now_ms / 30_000, 0, 0],
         "/api/cost" => [control, now_ms / 30_000, anchors_ns, 0, 0],
-        "/api/scorecard" | "/api/scorecard/fleet" | "/api/core-lines" => {
-            [control, now_ms / 30_000, 0, 0, 0]
-        }
+        "/api/scorecard"
+        | "/api/scorecard/fleet"
+        | "/api/scorecard/delivery"
+        | "/api/core-lines" => [control, now_ms / 30_000, 0, 0, 0],
         "/api/nodes" => [control, mark.node_state_max_ms / 5_000, 0, 0, 0],
         "/api/overview" | "/api/approvals" => [control, sessions, 0, 0, 0],
         "/api/attention" => [control, sessions, mark.triage_max_ms, 0, 0],
@@ -496,7 +509,7 @@ fn allowed_query_params(path: &str) -> &'static [&'static str] {
         "/api/missions" => &["summary"],
         "/api/objectives/pane" => &["mission"],
         "/api/features" => &["limit", "mission"],
-        "/api/scorecard" => &["mission", "since", "until"],
+        "/api/scorecard" | "/api/scorecard/delivery" => &["mission", "since", "until"],
         "/api/scorecard/fleet" | "/api/interventions" => &["until", "window"],
         "/api/alerts" => &["active", "since", "window"],
         "/api/cost" => &[

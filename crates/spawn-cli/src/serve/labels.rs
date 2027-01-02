@@ -1,6 +1,6 @@
 //! Semantic labels (`mission_name`, `task_title`, `label`) derived on read from existing board records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
@@ -16,7 +16,6 @@ const JOIN: &str = " · ";
 
 #[derive(Debug, Clone)]
 struct Mission {
-    id: i64,
     name: String,
     gated: bool,
     review: bool,
@@ -26,7 +25,6 @@ struct Mission {
 struct Task {
     id: i64,
     mission: i64,
-    session_id: Option<String>,
     state: String,
     objective: Option<u64>,
     title: String,
@@ -35,7 +33,6 @@ struct Task {
 #[derive(Debug, Clone)]
 struct Resident {
     name: String,
-    session_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -47,8 +44,12 @@ struct Input {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Context {
     missions: Vec<Mission>,
+    mission_idx: HashMap<i64, usize>,
     tasks: Vec<Task>,
+    task_idx: HashMap<i64, usize>,
+    tasks_by_session: HashMap<String, Vec<usize>>,
     residents: Vec<Resident>,
+    resident_by_session: HashMap<String, usize>,
     inputs: BTreeMap<String, Input>,
 }
 
@@ -61,8 +62,8 @@ impl Context {
             let Some(id) = mission["id"].as_i64() else {
                 continue;
             };
+            let m_idx = context.missions.len();
             context.missions.push(Mission {
-                id,
                 name: mission_name(
                     id,
                     mission["text"].as_str().unwrap_or_default(),
@@ -71,6 +72,7 @@ impl Context {
                 gated: !mission["gate"].is_null(),
                 review: mission["accept"] == "review",
             });
+            context.mission_idx.entry(id).or_insert(m_idx);
             for task in rows(&mission["tasks"]) {
                 let Some(task_id) = task["id"].as_i64() else {
                     continue;
@@ -79,10 +81,17 @@ impl Context {
                 let fallback = objective
                     .and_then(|n| titles.get(&(id, n)))
                     .map(String::as_str);
+                let t_idx = context.tasks.len();
+                if let Some(sid) = task["session_id"].as_str() {
+                    context
+                        .tasks_by_session
+                        .entry(sid.to_string())
+                        .or_default()
+                        .push(t_idx);
+                }
                 context.tasks.push(Task {
                     id: task_id,
                     mission: id,
-                    session_id: task["session_id"].as_str().map(str::to_string),
                     state: task["state"].as_str().unwrap_or("unknown").to_string(),
                     objective,
                     title: task_title(
@@ -91,16 +100,24 @@ impl Context {
                         fallback,
                     ),
                 });
+                context.task_idx.entry(task_id).or_insert(t_idx);
             }
+        }
+        for indices in context.tasks_by_session.values_mut() {
+            indices.sort_by_key(|&i| std::cmp::Reverse(context.tasks[i].id));
         }
         for resident in rows(&board["residents"]) {
             if let (Some(name), Some(session)) =
                 (resident["name"].as_str(), resident["session_id"].as_str())
             {
+                let r_idx = context.residents.len();
                 context.residents.push(Resident {
                     name: name.to_string(),
-                    session_id: session.to_string(),
                 });
+                context
+                    .resident_by_session
+                    .entry(session.to_string())
+                    .or_insert(r_idx);
             }
         }
         for input in rows(&board["inputs"]) {
@@ -120,11 +137,11 @@ impl Context {
     }
 
     fn mission(&self, id: i64) -> Option<&Mission> {
-        self.missions.iter().find(|m| m.id == id)
+        self.mission_idx.get(&id).map(|&i| &self.missions[i])
     }
 
     fn task_fields(&self, id: i64) -> Option<Value> {
-        let task = self.tasks.iter().find(|t| t.id == id)?;
+        let task = self.task_by_id(id)?;
         let mission = self.mission(task.mission)?;
         Some(json!({
             "label": task_label(mission, task),
@@ -147,7 +164,11 @@ impl Context {
             });
         }
         let mine = self.tasks_of(session_id);
-        if let Some(resident) = self.residents.iter().find(|r| r.session_id == session_id) {
+        if let Some(resident) = self
+            .resident_by_session
+            .get(session_id)
+            .map(|&i| &self.residents[i])
+        {
             if let Some(task) = mine
                 .iter()
                 .find(|t| matches!(t.state.as_str(), "assigned" | "delivered" | "revise"))
@@ -188,17 +209,14 @@ impl Context {
     }
 
     fn tasks_of(&self, session_id: &str) -> Vec<&Task> {
-        let mut mine: Vec<&Task> = self
-            .tasks
-            .iter()
-            .filter(|t| t.session_id.as_deref() == Some(session_id))
-            .collect();
-        mine.sort_by_key(|t| std::cmp::Reverse(t.id));
-        mine
+        self.tasks_by_session
+            .get(session_id)
+            .map(|indices| indices.iter().map(|&i| &self.tasks[i]).collect())
+            .unwrap_or_default()
     }
 
     fn task_by_id(&self, id: i64) -> Option<&Task> {
-        self.tasks.iter().find(|t| t.id == id)
+        self.task_idx.get(&id).map(|&i| &self.tasks[i])
     }
 
     fn gated(&self, task: &Task) -> bool {

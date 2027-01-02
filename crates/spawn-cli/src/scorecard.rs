@@ -214,7 +214,7 @@ fn measure_archive(
     }
     history.clip(prev_since, win.until);
     let mut out = card(&history, win, mission)?;
-    attach_pg_cost(store, &mut out, win, prev_since);
+    attach_pg_cost(store, &mut out, win, prev_since, mission);
     settle(
         &mut out,
         spawn_core::transcripts::settling(&progress, win.until),
@@ -232,31 +232,33 @@ fn measure_archive(
     Ok(out)
 }
 
-fn attach_pg_cost(store: &PostgresStore, card: &mut Value, win: Window, prev_since: i64) {
+fn attach_pg_cost(
+    store: &PostgresStore,
+    card: &mut Value,
+    win: Window,
+    prev_since: i64,
+    mission: Option<i64>,
+) {
+    let Ok(batch) = store.cost_scorecard_batch(prev_since, win.since, win.until, mission) else {
+        return;
+    };
     for scope in card["scopes"].as_array_mut().into_iter().flatten() {
-        let mid = scope["mission"].as_i64();
-        let Ok(cur) = store.cost_summary_for_mission(win.since, win.until, mid) else {
-            continue;
+        let entry = match scope["mission"].as_i64() {
+            None => &batch["fleet"],
+            Some(id) => &batch["missions"][id.to_string()],
         };
-        let usd_total = cur["total"]["usd"].as_f64().unwrap_or(0.0);
-        let t = &cur["total"]["tokens"];
-        let pg_tokens: i64 = ["input", "output", "cache_write", "cache_read"]
-            .iter()
-            .filter_map(|k| t[*k].as_i64())
-            .sum();
-        let unpriced_tokens = cur["total"]["unpriced_tokens"].as_i64().unwrap_or(0);
+        let usd_total = entry["usd_total"].as_f64().unwrap_or(0.0);
+        let pg_tokens = entry["pg_tokens"].as_i64().unwrap_or(0);
+        let unpriced_tokens = entry["unpriced_tokens"].as_i64().unwrap_or(0);
         if usd_total <= 0.0 && pg_tokens == 0 && unpriced_tokens == 0 {
             continue;
         }
         let landed = scope["dimensions"]["cost"]["n"].as_i64().unwrap_or(0);
         #[allow(clippy::cast_precision_loss)]
-        let usd_per_landing = cur["usd_per_landing"]
+        let usd_per_landing = entry["usd_per_landing"]
             .as_f64()
             .or_else(|| (landed > 0 && usd_total > 0.0).then(|| usd_total / landed as f64));
-        let prev_usd = store
-            .cost_summary_for_mission(prev_since, win.since, mid)
-            .ok()
-            .and_then(|p| p["usd_per_landing"].as_f64());
+        let prev_usd = entry["prev_usd_per_landing"].as_f64();
         if let Some(cost) = scope
             .pointer_mut("/dimensions/cost")
             .and_then(Value::as_object_mut)

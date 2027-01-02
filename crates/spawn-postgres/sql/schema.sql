@@ -1795,6 +1795,11 @@ create index if not exists mission_tasks_state_updated on mission_tasks (state, 
 create index if not exists mission_tasks_session on mission_tasks (session_id)
     where session_id is not null;
 create index if not exists mission_tasks_agent_created on mission_tasks (agent_id, created_at_ms desc);
+create index if not exists mission_tasks_created_id on mission_tasks (created_at_ms, id);
+create index if not exists mission_tasks_reissue_of on mission_tasks (reissue_of)
+    where reissue_of is not null;
+create index if not exists mission_tasks_reassign_of on mission_tasks (reassign_of)
+    where reassign_of is not null;
 
 -- Multi-agent coordination (`spawn_core::coord`).
 create table if not exists coord_contracts (

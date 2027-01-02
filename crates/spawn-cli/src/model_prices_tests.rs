@@ -84,6 +84,36 @@ fn coze_2_2_turbo_volcengine_rates_match() {
 }
 
 #[test]
+fn kimi_k3_2_flash_and_active_fleet_aliases_are_priced() {
+    for model in [
+        "kimi-k3-2-flash",
+        "kimi-k3-2-flash-261221",
+        "passthrough/kimi-k3-2-flash-261221",
+        "kimi-k3.2-flash",
+        "ark/kimi-k3.2-flash",
+    ] {
+        assert_rates(model, [0.30, 1.20, 0.30, 0.006]);
+    }
+    for model in ["deepseek-v4.1-flash-1214", "opensource/deepseek_v4_1_flash"] {
+        assert_rates(model, [0.15, 0.60, 0.15, 0.003]);
+    }
+    for model in ["doubao-seed-evolving", "ark/seed-evolving"] {
+        assert_rates(model, [0.4469, 2.2345, 0.4469, 0.0223]);
+    }
+    assert_rates("claude-opus-4-6-thinking", [5.0, 25.0, 6.25, 0.5]);
+    for model in [
+        "gemini-4-helium",
+        "gemini-helium-orchestrator",
+        "gemini-4-hydrogen-orchestrator",
+    ] {
+        assert_rates(model, [1.50, 7.50, 1.50, 0.075]);
+    }
+    for model in ["gemini-4-neon-s", "gemini-neon-high", "gemini-neon-xhigh"] {
+        assert_rates(model, [3.0, 15.0, 3.0, 0.15]);
+    }
+}
+
+#[test]
 fn unknown_model_stays_unpriced() {
     assert_eq!(
         Prices::built_in().usd("nonexistent-model-x", [1_000_000, 0, 0, 0]),

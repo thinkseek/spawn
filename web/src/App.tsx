@@ -148,6 +148,7 @@ const DOMAIN_WARMERS = {
   graft: () => LOADERS.graft().then((m) => m.warmGraftMonitor()),
   grading: () => LOADERS.grading().then((m) => m.warmGrading()),
   hardware: () => LOADERS.hardware().then((m) => m.warmHardware()),
+  scorecard: () => LOADERS.scorecard().then((m) => m.warmScorecard()),
   settings: () => LOADERS.settings().then((m) => m.warmSubscriptions()),
 };
 type DomainWarmer = keyof typeof DOMAIN_WARMERS;
@@ -172,6 +173,7 @@ registerDataWarmers({
   graft: () => warmDomain("graft"),
   grading: () => warmDomain("grading"),
   hardware: () => warmDomain("hardware"),
+  scorecard: () => warmDomain("scorecard"),
   settings: () => warmDomain("settings"),
 });
 
@@ -259,6 +261,7 @@ function warmInitialRouteData(route: Route, signal: AbortSignal): void {
       return;
     case "cost":
     case "grading":
+    case "scorecard":
       void warmDomain(route.view).catch(() => undefined);
       return;
     case "settings":
@@ -268,7 +271,6 @@ function warmInitialRouteData(route: Route, signal: AbortSignal): void {
       warmBootRead("/api/fleet", fetchFleet, signal);
       warmBootRead("/api/attention", fetchAttention, signal);
       return;
-    case "scorecard":
     case "sessions":
       return;
   }

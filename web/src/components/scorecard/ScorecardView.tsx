@@ -16,6 +16,7 @@ import {
   DIMENSION_KEYS,
   WINDOW_PRESETS,
   dimensionParts,
+  fetchDeliveryScorecard,
   fetchScorecard,
   formatValue,
   normalizeScorecard,
@@ -122,6 +123,22 @@ function useEpochState<T>(epoch: number, initial: T): [T, (next: T | ((prev: T) 
   return [value, setValue];
 }
 
+const SCORECARD_WINDOW_STORAGE_KEY = "spawn.scorecard.window";
+
+export async function warmScorecard(): Promise<void> {
+  let since: WindowPreset = "7d";
+  try {
+    const saved = typeof localStorage !== "undefined" ? localStorage.getItem(SCORECARD_WINDOW_STORAGE_KEY) : null;
+    if (saved && (WINDOW_PRESETS as readonly string[]).includes(saved)) since = saved as WindowPreset;
+  } catch { /* ignore */ }
+  const signal = new AbortController().signal;
+  await Promise.allSettled([
+    fetchScorecard({ mission: null, since }, signal),
+    fetchDeliveryScorecard({ mission: null, since }, signal),
+    readApi(`/api/scorecard/fleet?window=${since}`, signal, decisionsFromApi),
+  ]);
+}
+
 export function ScorecardView({
   missions,
   health,
@@ -140,7 +157,7 @@ export function ScorecardView({
   useNow(10_000);
   const { locale, t } = useLocale();
   const [since, chooseSince] = useStoredChoice<WindowPreset>(
-    "spawn.scorecard.window",
+    SCORECARD_WINDOW_STORAGE_KEY,
     WINDOW_PRESETS,
     "7d",
   );
@@ -159,7 +176,7 @@ export function ScorecardView({
     "scorecard-features",
     (signal) => readApi("/api/features", signal, normalizeFeatureRefs),
     POLL_MS,
-    { initial: () => peekApi("/api/features", normalizeFeatureRefs) },
+    { enabled: tab === "ab", initial: () => peekApi("/api/features", normalizeFeatureRefs) },
   );
   const featureLookup = useMemo(() => buildFeatureLookup(featureMap.data ?? []), [featureMap.data]);
 
@@ -185,7 +202,7 @@ export function ScorecardView({
     `scorecard-fleet?window=${since}`,
     (signal) => readApi(`/api/scorecard/fleet?window=${since}`, signal, decisionsFromApi),
     POLL_MS,
-    { initial: () => peekApi(`/api/scorecard/fleet?window=${since}`, decisionsFromApi) },
+    { enabled: tab === "delivery", initial: () => peekApi(`/api/scorecard/fleet?window=${since}`, decisionsFromApi) },
   );
   const decisions = fleetWindow.data ?? (health ? decisionsFromHealth(health) : null);
 

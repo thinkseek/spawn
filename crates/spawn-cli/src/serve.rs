@@ -2167,6 +2167,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/objectives/pane"),
     ("GET", "/api/scorecard"),
     ("GET", "/api/scorecard/fleet"),
+    ("GET", "/api/scorecard/delivery"),
     ("GET", "/api/interventions"),
     ("GET", "/api/alerts"),
     ("GET", "/api/cost"),
@@ -2494,10 +2495,15 @@ fn warm_boards(pools: Option<Arc<ipc::ServePools>>) {
     std::thread::spawn(move || {
         let pool = pools.as_ref().map(|p| &p.reader);
         for (path, query) in [
-            ("/api/home", ""),
             ("/api/missions", "summary=1"),
+            ("/api/home", ""),
             ("/api/features", ""),
             ("/api/objectives", ""),
+            ("/api/scorecard", "since=7d"),
+            ("/api/scorecard/delivery", "since=7d"),
+            ("/api/scorecard/fleet", "window=7d"),
+            ("/api/cost", "window=24h"),
+            ("/api/grading", ""),
         ] {
             let status = shared_answer(path, query, Duration::ZERO, pool, None).status;
             println!("serve: {path} warmed ({status})");
@@ -2735,8 +2741,8 @@ fn handle_api_request(
             answers::respond(r, &answer, if_none_match.as_deref())
         });
     }
-    if path == "/api/hardware" || path == "/api/scorecard/delivery" {
-        return respond_get_answer(guarded, shared, || hardware_or_delivery_answer(path, query));
+    if path == "/api/hardware" {
+        return respond_get_answer(guarded, shared, || hardware::hardware_answer(query));
     }
     if path == "/api/graft/monitor" {
         return graft_monitor::answer(guarded, query, &access, shared);
@@ -3791,6 +3797,7 @@ fn reader_with_bridge<'a>(
         "/api/events" => Box::new(move || events(query)),
         "/api/scorecard" => Box::new(move || scorecard(query)),
         "/api/scorecard/fleet" => Box::new(move || scorecard_fleet(query)),
+        "/api/scorecard/delivery" => Box::new(move || scorecard_delivery(query)),
         "/api/interventions" => Box::new(move || interventions(query)),
         "/api/alerts" => Box::new(move || alerts(query)),
         "/api/cost" => Box::new(move || cost(query)),
@@ -5055,7 +5062,9 @@ fn missions_on(store: &spawn_postgres::PostgresStore, query: &str) -> Result<Val
         with_task_recovery(&mut board, &recoveries);
     }
     with_task_liveness(&mut board, now_ms());
-    checkpoints::with_task_sync_state(store, &mut board, now_ms());
+    if !summary {
+        checkpoints::with_task_sync_state(store, &mut board, now_ms());
+    }
     labels::label_board(&mut board);
     if summary {
         answers::summary_board(&mut board);
@@ -6525,27 +6534,15 @@ fn run_windowed_scorecard<W, S>(
     measure(&store, name, span).map_err(map_scorecard_failure)
 }
 
-fn hardware_or_delivery_answer(path: &str, query: &str) -> answers::Answer {
-    if path == "/api/hardware" {
-        return hardware::hardware_answer(query);
-    }
-    delivery_outcome_answer(query)
-}
-
-pub(in crate::serve) fn delivery_outcome_answer(query: &str) -> answers::Answer {
+fn scorecard_delivery(query: &str) -> Result<Value, String> {
     let q = crate::scorecard::Query {
-        mission: parameter(query, "mission").map(str::to_string),
-        since: parameter(query, "since").map(str::to_string),
-        until: parameter(query, "until").map(str::to_string),
+        mission: decoded_param(query, "mission")?,
+        since: decoded_param(query, "since")?,
+        until: decoded_param(query, "until")?,
     };
-    let read = crate::scorecard::validate_query(&q)
-        .map_err(map_scorecard_failure)
-        .and_then(|()| {
-            let store = open_store()?;
-            crate::scorecard::delivery::measure_json(&store, &q, false)
-                .map_err(map_scorecard_failure)
-        });
-    answers::answer("/api/scorecard/delivery", read, BAD_REQUEST)
+    crate::scorecard::validate_query(&q).map_err(map_scorecard_failure)?;
+    let store = open_store()?;
+    crate::scorecard::delivery::measure_json(&store, &q, false).map_err(map_scorecard_failure)
 }
 
 fn scorecard(query: &str) -> Result<Value, String> {
