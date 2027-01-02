@@ -21,19 +21,12 @@
       type="font/woff2"
       crossorigin="anonymous"
     />
-    <link
-      rel="preload"
-      href="/src/assets/fonts/jetbrains-mono-latin-wght-normal.woff2"
-      as="font"
-      type="font/woff2"
-      crossorigin="anonymous"
-    />
     <noscript>
       <link rel="stylesheet" href="https://dl.chenllm.com/fonts/v1/thinkseek-cjk.css" crossorigin />
     </noscript>
     <title>Spawn · ThinkSeek</title>
     <style>
-      .sp-boot{--b-bg:#121514;--b-side:#161a18;--b-card:#1c211f;--b-line:#2d3532;--b-ink:#eaece9;--b-mut:#8b9891;--b-pill:#232927;display:flex;height:100dvh;width:100%;overflow:hidden;background:var(--b-bg);color:var(--b-ink);font-family:Inter,ui-sans-serif,system-ui,-apple-system,"PingFang SC",sans-serif}
+      .sp-boot{--b-bg:#121514;--b-side:#161a18;--b-card:#1c211f;--b-line:#2d3532;--b-ink:#eaece9;--b-mut:#8b9891;--b-pill:#232927;display:flex;height:100dvh;width:100%;overflow:hidden;background:var(--b-bg);color:var(--b-ink);font-family:"Inter Variable","Inter Fallback",ui-sans-serif,system-ui,-apple-system,"PingFang SC",sans-serif}
       [data-theme="light"] .sp-boot{--b-bg:#f6f7f5;--b-side:#eff1ee;--b-card:#fff;--b-line:#dde2de;--b-ink:#151b18;--b-mut:#54615b;--b-pill:#eef1ee}
       .sp-boot-s{display:none;width:224px;flex:none;border-right:1px solid var(--b-line);background:var(--b-side);padding:12px;flex-direction:column;gap:8px}
       .sp-boot-m{flex:1;min-width:0;display:flex;flex-direction:column}
@@ -69,8 +62,13 @@
           document.head.appendChild(l);
         };
         var schedule = function () {
-          if ("requestIdleCallback" in window) window.requestIdleCallback(loadCjk, { timeout: 2500 });
-          else window.setTimeout(loadCjk, 1200);
+          var idle = function () {
+            if ("requestIdleCallback" in window) window.requestIdleCallback(loadCjk, { timeout: 6000 });
+            else window.setTimeout(loadCjk, 2000);
+          };
+          var afterFonts = function () { window.setTimeout(idle, 2000); };
+          if (document.fonts && document.fonts.ready) document.fonts.ready.then(afterFonts, afterFonts);
+          else window.setTimeout(afterFonts, 2000);
         };
         if (document.readyState === "complete") schedule();
         else window.addEventListener("load", schedule, { once: true });

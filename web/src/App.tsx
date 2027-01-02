@@ -48,6 +48,7 @@ import { isPaletteShortcut } from "./commandPalette";
 import { useAttentionAlerts } from "./attentionAlerts";
 import { actionDestination, isOpsReason, normalizeHome, subjectWords, type HomeActionItem } from "./homeModel";
 import { HOME_URL } from "./homeApi";
+import { appStore } from "./appStore";
 import {
   AUTH_SESSION_SLOW_RETRY_MS, AUTH_SESSION_TIMEOUT_MS, authSessionRetryDelayMs, createSignOutCoordinator,
   isDeviceTokenFormat, isTransientAuthSessionError, sessionRoleForVerifiedSession,
@@ -234,7 +235,6 @@ function warmInitialRouteData(route: Route, signal: AbortSignal): void {
       return;
     case "fleet":
       void warmGlobalAgents();
-      warmBootRead(HOME_URL, (s) => readApi(HOME_URL, s, normalizeHome), signal);
       if (route.detail !== null) {
         warmBootRead("/api/fleet", fetchFleet, signal);
         warmBootRead("/api/attention", fetchAttention, signal);
@@ -462,10 +462,15 @@ export default function App() {
     // Kick off lazy view chunk + likely-authenticated data warming in parallel with probeAuth().
     preloadRouteChunk(initialRoute);
     warmInitialRouteData(initialRoute, warmController.signal);
+    // Warm Home's primary read through appStore in parallel with probeAuth so retain() joins
+    // the in-flight read instead of serializing a second /api/home round trip after auth.
+    const releaseHomeWarm = initialRoute.view === "fleet" ? appStore.retain(HOME_URL) : null;
     void runProbeWithOp(op).then((result) => {
       if (result !== null && result.kind !== "authenticated") warmController.abort();
+      if (result === null || result.kind !== "authenticated") releaseHomeWarm?.();
     });
     return () => {
+      releaseHomeWarm?.();
       warmController.abort();
       op.controller.abort();
       if (activeProbeControllerRef.current === op.controller) activeProbeControllerRef.current = null;
@@ -862,7 +867,7 @@ function DashboardShellBody(p: {
   auth: ShellAuth;
 }) {
   const { hasStoredToken, signingOut, onSignOut } = p;
-  const { authSession, authSessionPending, authSessionError, tokenRole, isReadOnly, readOnlyRef } = p.auth;
+  const { authSession, authSessionError, tokenRole, isReadOnly, readOnlyRef } = p.auth;
   const { locale, t } = useLocale();
   useEffect(() => {
     live.start();
@@ -1373,7 +1378,6 @@ function DashboardShellBody(p: {
                 fleet={fleet}
                 context={context}
                 readOnly={isReadOnly}
-                authPending={authSessionPending}
                 role={tokenRole}
                 onShowMissions={showMissions}
                 onOpenMission={selectMissionInProjects}

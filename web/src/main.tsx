@@ -49,7 +49,14 @@ function installUiTelemetry(): void {
   obs("largest-contentful-paint", (e) => { lcp = Math.round(e.startTime); });
   obs("layout-shift", (e) => { const s = e as PerformanceEntry & { hadRecentInput?: boolean; value?: number }; if (!s.hadRecentInput) cls += s.value || 0; });
   obs("event", (e) => { if (e.duration && (inp === null || e.duration > inp)) inp = Math.round(e.duration); }, { durationThreshold: 40 });
-  document.fonts?.ready?.then(() => { fontMs = Math.round(performance.now()); }).catch(() => {});
+  let fontLoading = false;
+  try {
+    document.fonts?.addEventListener("loading", () => {
+      fontLoading = true;
+      document.fonts.ready.then(() => { fontMs = Math.round(performance.now()); }).catch(() => {});
+    }, { once: true });
+    document.fonts?.ready?.then(() => { if (!fontLoading && fontMs === null) fontMs = Math.round(performance.now()); }).catch(() => {});
+  } catch { /* ignore */ }
   const bumpErr = () => { errs = Math.min(errs + 1, 100); };
   window.addEventListener("error", bumpErr);
   window.addEventListener("unhandledrejection", bumpErr);
