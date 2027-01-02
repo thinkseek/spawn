@@ -113,16 +113,85 @@ pub(super) fn mirror_layout_safe_at<P: Arg>(parent: &OwnedFd, name: P) -> bool {
 fn holds_no_link_at(directory: &OwnedFd) -> bool {
     entry_names(directory).is_ok_and(|names| {
         names.iter().all(|name| {
-            rustix::fs::statat(directory, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
-                |stat| match FileType::from_raw_mode(stat.st_mode) {
+            match rustix::fs::statat(directory, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                // Concurrent `git fetch` / auto-gc can remove transient lock or
+                // pack files between `readdir` and `statat`; a vanished entry is
+                // not a symlink.
+                Err(Errno::NOENT) => true,
+                Err(_) => false,
+                Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
                     FileType::Symlink => false,
                     FileType::Directory => {
-                        rustix::fs::openat(directory, name.as_c_str(), DIR_FLAGS, Mode::empty())
-                            .is_ok_and(|child| holds_no_link_at(&child))
+                        match rustix::fs::openat(
+                            directory,
+                            name.as_c_str(),
+                            DIR_FLAGS,
+                            Mode::empty(),
+                        ) {
+                            Err(Errno::NOENT) => true,
+                            Err(_) => false,
+                            Ok(child) => holds_no_link_at(&child),
+                        }
                     }
                     _ => true,
                 },
-            )
+            }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn make_bare_mirror(dir: &Path) {
+        std::fs::create_dir_all(dir.join("objects/pack")).unwrap();
+        std::fs::create_dir_all(dir.join("refs/heads")).unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    #[test]
+    fn mirror_layout_safe_tolerates_vanishing_entries_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("spawn-pinned-toctou-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mirror = base.join(".sources/repo.git");
+        make_bare_mirror(&mirror);
+
+        let (_, root_fd) = open_canonical_root_dir(&base, false).unwrap();
+        let sources_fd = open_sources_dir_at(&root_fd, false).unwrap();
+        assert!(mirror_layout_safe_at(&sources_fd, "repo.git"));
+
+        // Transient files & dirs disappearing mid-walk (concurrent git fetch/gc) must succeed.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let pack_dir = mirror.join("objects/pack");
+        let churn = std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let f = pack_dir.join(format!("tmp_pack_{i}.lock"));
+                let d = pack_dir.join(format!("tmp_dir_{i}"));
+                let _ = std::fs::write(&f, b"x");
+                let _ = std::fs::create_dir(&d);
+                let _ = std::fs::remove_file(&f);
+                let _ = std::fs::remove_dir(&d);
+                i = i.wrapping_add(1);
+            }
+        });
+        for _ in 0..80 {
+            assert!(
+                mirror_layout_safe_at(&sources_fd, "repo.git"),
+                "transient ENOENT during mirror walk must not reject a clean mirror"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
+
+        // Real symlinks anywhere below the mirror must still be rejected.
+        std::os::unix::fs::symlink("/etc/hosts", mirror.join("objects/evil")).unwrap();
+        assert!(!mirror_layout_safe_at(&sources_fd, "repo.git"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -16,7 +16,8 @@ const WINDOW: &str = concat!(
     "with decided as (select d.tier, count(*) as n from spawn_decisions d where d.at_ms >= $1 and d.at_ms < $2 group by d.tier), \
      judged as (select j.observation from agent_judgements j where j.recorded_at_ms >= $1 and j.recorded_at_ms < $2), \
      spans as (select distinct on (t.task_id) t.task_id, t.mission_id, t.assigned_at_ms, case when t.closed_at_ms < $2 then t.closed_at_ms end as closed_at_ms from spawn_task_spans t where t.assigned_at_ms < $2 order by t.task_id, t.assigned_seq desc), \
-     missions as (select m.mission_id, m.text, m.opened_at_ms, case when m.closed_at_ms < $2 then m.closed_at_ms end as closed_at_ms from spawn_mission_spans m where m.opened_at_ms < $2 and (m.closed_at_ms is null or m.closed_at_ms > $1)) \
+     missions as (select m.mission_id, m.text, m.opened_at_ms, case when m.closed_at_ms < $2 then m.closed_at_ms end as closed_at_ms from spawn_mission_spans m where m.opened_at_ms < $2 and (m.closed_at_ms is null or m.closed_at_ms > $1)), \
+     pause_ev as materialized (select e.id, e.recorded_at_ms, e.kind -> 'detail' -> 'record' ->> 'type' as rec_type, e.kind -> 'detail' -> 'record' ->> 'id' as mission_text_id, e.kind -> 'detail' -> 'record' ->> 'pause_event' as pause_event from spawn_events e where e.session_id = 'session_control' and e.event_name = 'control.recorded' and e.kind -> 'detail' -> 'record' ->> 'type' in ('mission.paused', 'mission.unpaused') and e.recorded_at_ms < $2) \
      select jsonb_build_object(\
        'ladder', (select coalesce(jsonb_object_agg(tier, n), '{}'::jsonb) from decided), \
        'interventions', (select coalesce(jsonb_object_agg(kind, n), '{}'::jsonb) from (select i.kind, count(*) as n from spawn_interventions i where i.at_ms >= $1 and i.at_ms < $2 group by i.kind) t), \
@@ -32,7 +33,7 @@ const WINDOW: &str = concat!(
        'missions', (select coalesce(jsonb_agg(jsonb_build_object('mission', m.mission_id, 'text', left(m.text, 200), 'opened_at_ms', m.opened_at_ms, 'closed_at_ms', m.closed_at_ms, \
          'owner_work', coalesce((select coalesce(jsonb_typeof(coalesce(r.record -> 'objectives', r.record -> 'row' -> 'objectives')), 'null') <> 'object' from spawn_experience_records r where r.at_ms < $2 and (r.type = 'mission.configured' or (r.type = 'legacy.imported' and r.record ->> 'table' = 'mission_missions')) and spawn_experience_int(coalesce(r.record -> 'id', r.record -> 'row' -> 'id')) = m.mission_id order by r.seq desc limit 1), true), \
          'tasks', (select coalesce(jsonb_agg(jsonb_build_array(s.assigned_at_ms, s.closed_at_ms) order by s.assigned_at_ms, s.task_id), '[]'::jsonb) from spans s where s.mission_id = m.mission_id), \
-         'pauses', (select coalesce(jsonb_agg(jsonb_build_array(p.recorded_at_ms, (select min(u.recorded_at_ms) from spawn_events u where u.session_id = 'session_control' and u.event_name = 'control.recorded' and u.kind -> 'detail' -> 'record' ->> 'type' = 'mission.unpaused' and u.kind -> 'detail' -> 'record' ->> 'pause_event' = p.id::text and u.recorded_at_ms < $2)) order by p.id), '[]'::jsonb) from spawn_events p where p.session_id = 'session_control' and p.event_name = 'control.recorded' and p.kind -> 'detail' -> 'record' ->> 'type' = 'mission.paused' and p.kind -> 'detail' -> 'record' ->> 'id' = m.mission_id::text and p.recorded_at_ms < $2)) \
+         'pauses', (select coalesce(jsonb_agg(jsonb_build_array(p.recorded_at_ms, (select min(u.recorded_at_ms) from pause_ev u where u.rec_type = 'mission.unpaused' and u.pause_event = p.id::text)) order by p.id), '[]'::jsonb) from pause_ev p where p.rec_type = 'mission.paused' and p.mission_text_id = m.mission_id::text)) \
          order by m.mission_id), '[]'::jsonb) from missions m))"
 );
 
