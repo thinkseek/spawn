@@ -424,6 +424,9 @@ pub fn extract_fenced_code(raw: &str) -> String {
             buf.push('\n');
         }
     }
+    if inside && !buf.trim().is_empty() {
+        blocks.push(buf.trim().to_string());
+    }
     blocks
         .into_iter()
         .filter(|b| !b.is_empty())
