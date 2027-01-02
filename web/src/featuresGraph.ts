@@ -59,7 +59,7 @@ export type { CanvasRect } from "./features-graph/canvas.ts";
 const NODE_DIMENSIONS: Record<MindMapNodeKind, { width: number; height: number }> = {
   mission: { width: 268, height: 84 },
   cluster: { width: 252, height: 88 },
-  feature: { width: 272, height: 108 },
+  feature: { width: 292, height: 112 },
 };
 
 const COL_GAP = 92;
@@ -222,7 +222,7 @@ export function layoutMindMap(
   const portraitOverview = usePortrait && canUseLeafGrid(root, tree, effectiveExpanded);
   const compactCard = { width: 224, height: 84 };
   const halfGutter = 16;
-  const portraitExpandedSpan = 360;
+  const portraitExpandedSpan = 420;
   const portraitExpandedRight = PADDING + portraitExpandedSpan;
   const totalTreeHeight = usePortrait ? 0 : measure(tree.rootId);
   const positioned: PositionedMindMapNode[] = [];
@@ -274,7 +274,7 @@ export function layoutMindMap(
 
   function placePortrait(nodeId: string, x: number, topY: number, width: number): number {
     const isRoot = nodeId === tree.rootId;
-    const portraitCardH = 74;
+    const portraitCardH = 82;
     const portraitRowGap = 10;
     const h = isRoot ? NODE_DIMENSIONS.mission.height : portraitCardH;
     const { node, expanded } = recordNode(nodeId, x, topY, width, h, !isRoot);

@@ -670,16 +670,9 @@ export function FeatureMapView({
           (poll.error ? (
             <LiveStatus error={poll.error} label={liveUpdatedLabel} />
           ) : (
-            <>
-              <span className="hidden lg:inline-flex">
-                <LiveStatus error={null} label={liveUpdatedLabel} />
-              </span>
-              <span
-                title={liveUpdatedLabel}
-                aria-label={liveUpdatedLabel}
-                className="hidden size-2 shrink-0 rounded-full bg-ok-mark sm:inline-flex lg:hidden"
-              />
-            </>
+            <span className="hidden lg:inline-flex">
+              <LiveStatus error={null} label={liveUpdatedLabel} />
+            </span>
           ))}
       </PageHeader>
 
