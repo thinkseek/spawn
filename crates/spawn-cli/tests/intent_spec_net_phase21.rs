@@ -1251,7 +1251,7 @@ fn assert_ui_eval_vetos_source(root: &Path) {
             r#"["veto", "touch_target_below_28", d.touchVeto.length > 0, d.touchVeto.join(", ")]"#,
             r#"["warn", "touch_target_below_44", d.touchWarn.length > 0, d.touchWarn.join(", ")]"#,
             r#"feel_ergonomics: (!has(allV, "touch_target_below_28") ? 1 : 0) + (!has(allW, "touch_target_below_44") ? 1 : 0)"#,
-            r#"!has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "touch_target_below_28")"#,
+            r#"!has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "crushed_nav_or_tabbar") && !has(mobV, "touch_target_below_28")"#,
         ]),
         ("web/src/components/features/FeatureMapView.tsx", &[
             r#"<div className="relative flex min-w-0 items-center">"#,
