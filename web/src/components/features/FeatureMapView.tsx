@@ -457,7 +457,7 @@ export function FeatureMapView({
                 )
         }
         className={cx(
-          "tnum hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium transition-opacity hover:opacity-85 xl:inline-flex",
+          "sp-touch-hit tnum hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium transition-opacity hover:opacity-85 pointer-coarse:h-7 xl:inline-flex",
           clean ? TONE_CHIP.ok : advisoryOnly ? TONE_CHIP.info : TONE_CHIP.warn,
           FOCUS_RING,
         )}
@@ -492,7 +492,7 @@ export function FeatureMapView({
       {liveTotal > 0 && (
         <span
           className={cx(
-            "hidden rounded-chip px-1.5 py-px text-micro font-medium sm:inline",
+            "hidden rounded-chip px-1.5 py-px text-micro font-medium xl:inline",
             liveReady > 0 ? "bg-ok-tint text-success" : verifiedReady > 0 ? "bg-info-tint text-info" : "bg-muted text-muted-foreground",
           )}
         >
@@ -506,7 +506,7 @@ export function FeatureMapView({
         </span>
       )}
       {mission.unmapped.length > 0 && (
-        <span className="hidden sm:inline text-faint-foreground">
+        <span className="hidden xl:inline text-faint-foreground">
           {t(`· 未映射 ${mission.unmapped.length}`, `· ${mission.unmapped.length} unmapped`)}
         </span>
       )}
@@ -577,17 +577,16 @@ export function FeatureMapView({
       )}
       <PageHeader
         repeatsNav
-        singleRowMobile
         title={
           <h1 className="line-clamp-1 break-words text-title font-semibold tracking-tight text-foreground">
             {tr(locale, "能力地图", "Feature map")}
           </h1>
         }
         leading={
-          <div className="relative flex min-w-0 items-center">
+          <div className="flex max-w-full shrink-0 items-center">
             <div
               data-allow-x-scroll="true"
-              className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto pr-4 [scrollbar-width:none] sm:pr-0"
+              className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] pointer-coarse:py-1.5 pointer-coarse:-my-1.5"
               role="group"
               aria-label={t("能力地图视图模式", "Feature map view mode")}
             >
@@ -603,7 +602,7 @@ export function FeatureMapView({
                   type="button"
                   onClick={() => showMap(mode)}
                   aria-pressed={!coverage && viewMode === mode}
-                  className={cx(chip(!coverage && viewMode === mode), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
+                  className={cx(chip(!coverage && viewMode === mode), "shrink-0 gap-1 px-2 sm:gap-1.5 sm:px-2.5", FOCUS_RING)}
                 >
                   <Icon size={12} className="shrink-0" />
                   {label}
@@ -613,13 +612,12 @@ export function FeatureMapView({
                 type="button"
                 onClick={onOpenCoverage}
                 aria-pressed={coverage}
-                className={cx(chip(coverage), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}
+                className={cx(chip(coverage), "shrink-0 gap-1 px-2 sm:gap-1.5 sm:px-2.5", FOCUS_RING)}
               >
                 <FileSearch size={12} className="shrink-0" />
                 {t("覆盖", "Coverage")}
               </button>
             </div>
-            <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-page-canvas to-transparent sm:hidden" />
           </div>
         }
       >
@@ -634,7 +632,7 @@ export function FeatureMapView({
               setIntentFilter({ kind: "all" });
             }}
             className={cx(
-              "h-7 max-w-[10.5rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline sm:max-w-[14rem]",
+              "h-7 max-w-[11rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline pointer-coarse:h-8 xl:max-w-[14rem]",
               FOCUS_RING,
             )}
           >
@@ -659,7 +657,7 @@ export function FeatureMapView({
               data-testid="cairn-proof-badge"
               title={tip}
               onClick={() => setMapInfoOpen(true)}
-              className={cx("hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium sm:inline-flex", toneClass, FOCUS_RING)}
+              className={cx("sp-touch-hit hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium pointer-coarse:h-7 sm:inline-flex", toneClass, FOCUS_RING)}
             >
               <Icon size={12} aria-hidden="true" />
               {tr(locale, `Cairn ${counts} 内核`, `Cairn ${counts}`)}

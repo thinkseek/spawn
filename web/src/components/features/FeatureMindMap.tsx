@@ -1082,9 +1082,9 @@ export function FeatureMindMap({
         data-mindmap-bottom-hud="true"
         className={cx(
           "flex items-center justify-end gap-2",
-          "max-md:relative max-md:z-10 max-md:shrink-0 max-md:border-t max-md:border-surface-border max-md:bg-surface/95 max-md:px-3 max-md:py-1.5",
-          "md:pointer-events-none md:absolute md:inset-x-3 md:bottom-3 md:z-10 md:items-end",
-          selectedNodeId && "max-md:invisible md:right-[412px]",
+          "max-lg:relative max-lg:z-10 max-lg:shrink-0 max-lg:border-t max-lg:border-surface-border max-lg:bg-surface/95 max-lg:px-3 max-lg:py-1.5",
+          "lg:pointer-events-none lg:absolute lg:inset-x-3 lg:bottom-3 lg:z-10 lg:items-end",
+          selectedNodeId && "max-lg:invisible lg:right-[412px]",
         )}
       >
         {mission.features.length > 0 && (
@@ -1093,7 +1093,7 @@ export function FeatureMindMap({
             data-mindmap-hud="true"
             aria-expanded={legendOpen}
             onClick={() => setLegendOpen((v) => !v)}
-            className={cx(hudButton, glassPill, "pointer-events-auto rounded-card px-2.5 md:hidden", FOCUS_RING)}
+            className={cx(hudButton, glassPill, "pointer-events-auto rounded-card px-2.5 lg:hidden", FOCUS_RING)}
           >
             {t("图例", "Legend")}
           </button>
@@ -1153,11 +1153,11 @@ export function FeatureMindMap({
           aria-label={t("状态图例筛选", "Truth status highlight")}
           className={cx(
             "pointer-events-auto flex flex-wrap items-center gap-1 rounded-card shadow-card backdrop-blur-sm",
-            "max-md:absolute max-md:inset-x-3 max-md:bottom-16 max-md:z-20 max-md:p-2",
-            !legendOpen && "max-md:hidden",
-            "md:absolute md:bottom-3 md:left-3 md:z-10 md:w-fit md:px-2 md:py-1",
+            "max-lg:absolute max-lg:inset-x-3 max-lg:bottom-16 max-lg:z-20 max-lg:p-2",
+            !legendOpen && "max-lg:hidden",
+            "lg:absolute lg:bottom-3 lg:left-3 lg:z-10 lg:w-fit lg:px-2 lg:py-1",
             glassPill,
-            selectedNodeId ? "md:max-w-[calc(100%-412px-14rem)]" : "md:max-w-[calc(100%-14rem)]",
+            selectedNodeId ? "lg:max-w-[calc(100%-412px-17.5rem)]" : "lg:max-w-[calc(100%-17.5rem)]",
           )}
         >
           {FEATURE_TRUTH_KINDS.map((kind) => {

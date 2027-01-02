@@ -211,7 +211,7 @@ export function CoveragePage({ readOnly = true }: { readOnly?: boolean } = {}) {
             value={scope.mission === null ? "" : String(scope.mission)}
             onChange={(e) => selectMission(e.target.value === "" ? null : Number(e.target.value))}
             className={cx(
-              "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline pointer-coarse:h-10",
+              "h-7 max-w-[14rem] min-w-0 truncate rounded-control bg-surface px-2 text-caption text-foreground shadow-hairline pointer-coarse:h-8",
               FOCUS_RING,
             )}
           >
