@@ -155,6 +155,7 @@ mod gateway;
 pub mod gc;
 mod grading;
 mod host;
+mod migrate_fingerprint;
 mod missions;
 mod model_prices;
 mod nodes;
@@ -562,7 +563,7 @@ impl std::fmt::Debug for PostgresStore {
     }
 }
 
-const LOGINS: [&str; 4] = [
+pub(crate) const LOGINS: [&str; 4] = [
     "spawn_supervisor",
     "spawn_reader",
     "spawn_human",
@@ -724,6 +725,7 @@ impl PostgresStore {
             transaction.batch_execute(&migration_lock_timeout_sql())?;
             transaction.batch_execute(SCHEMA)?;
             transaction.batch_execute(ADMISSION_SCHEMA)?;
+            migrate_fingerprint::ensure_table(&mut transaction)?;
             Self::isolated_indexes(&mut transaction)?;
             transaction.commit()
         })
@@ -815,22 +817,21 @@ impl PostgresStore {
     }
 
     fn migrate_locked(&self, maintenance_db: &str) -> Result<(), StoreError> {
+        if migrate_fingerprint::is_current(&self.schema, &mut self.lock(), &self.password)? {
+            return Ok(());
+        }
         let server = server_migration_lock_in(
             self.url.expose_secret(),
             maintenance_db,
             self.options.passfile.as_deref(),
         )?;
         let mut database = DatabaseMigrationLock::take(self)?;
+        let db = database.client_mut();
         let entered = match &self.schema {
-            SchemaScope::Isolated(schema) => enter_schema(database.client_mut(), schema),
+            SchemaScope::Isolated(schema) => enter_schema(db, schema),
             SchemaScope::Default => Ok(()),
         };
-        let migrated = entered
-            .and_then(|()| self.migrate_schema(database.client_mut()))
-            .and_then(|()| Self::node_index(database.client_mut()))
-            .and_then(|()| Self::remote_execution_index(database.client_mut()))
-            .and_then(|()| Self::dispatch_watermark_index(database.client_mut()))
-            .and_then(|()| Self::control_record_task_index(database.client_mut()));
+        let migrated = entered.and_then(|()| migrate_fingerprint::migrate_if_stale(self, db));
         let released = database.release();
         if let ServerMigrationLock::Held(client) = server {
             let _ = client.close();
@@ -838,7 +839,7 @@ impl PostgresStore {
         migrated.and(released)
     }
 
-    fn migrate_schema(&self, client: &mut Client) -> Result<(), StoreError> {
+    pub(crate) fn migrate_schema(&self, client: &mut Client) -> Result<(), StoreError> {
         retry_lost_race(|| self.migrate_once(client)).map_err(|error| backend(&error))
     }
 
@@ -876,6 +877,7 @@ impl PostgresStore {
             }
         }
         remote_jobs::gateway_login_timeouts(&mut transaction)?;
+        migrate_fingerprint::record(&mut transaction, &self.password)?;
         transaction.commit()
     }
 }
@@ -999,7 +1001,7 @@ enum LockAttemptFailure {
     Fatal(String),
 }
 
-fn parallel_map<T: Send, U: Send>(items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
+pub(crate) fn parallel_map<T: Send, U: Send>(items: Vec<T>, f: impl Fn(T) -> U + Sync) -> Vec<U> {
     if items.len() < 2 {
         return items.into_iter().map(f).collect();
     }
@@ -1169,7 +1171,7 @@ fn maintenance_config(url: &str) -> Result<postgres::Config, StoreError> {
     maintenance_config_for_db(url, "postgres", None)
 }
 
-fn db_logins_ready(client: &mut Client, expect_login: bool) -> Result<bool, StoreError> {
+pub(crate) fn db_logins_ready(client: &mut Client, expect_login: bool) -> Result<bool, StoreError> {
     let timeouts = remote_jobs::GATEWAY_TIMEOUTS.map(|(key, value)| format!("{key}={value}"));
     // A fresh schema has no spawn_login_role() yet. Match its naming rule and
     // require direct CONNECT grants (PUBLIC access would mask a missing grant).
@@ -1403,7 +1405,7 @@ fn url_password(url: &str) -> String {
 
 const ROLE_PASSWORD_ROUNDS: u32 = 600_000;
 
-fn role_password(owner_password: &str, salt: &str, role: &str) -> SecretString {
+pub(crate) fn role_password(owner_password: &str, salt: &str, role: &str) -> SecretString {
     use std::collections::HashMap;
     use std::sync::{Arc, OnceLock};
     type Key = (SecretString, String, String);
