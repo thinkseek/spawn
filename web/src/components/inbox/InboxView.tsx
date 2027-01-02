@@ -50,7 +50,7 @@ import type { Mission, Missions, MissionTask } from "../../missions";
 import { hashFor } from "../../navigation";
 import { useShiftGuard } from "../../shiftGuard";
 import { useStorePoll, type PollResult } from "../../storePoll";
-import { recentToolRows, rowText } from "../../trace";
+import { recentToolRows, shortSummary } from "../../trace";
 import { PixelGridLoader, ShimmerLabel } from "../BeautifulPrimitives";
 import { Badge } from "../aui/kit";
 import { CopyCommand, MissionDecisions } from "../missions/MissionActions";
@@ -607,7 +607,12 @@ function SessionLiveContext(p: {
                 <span>{t("暂停前最近执行的工具", "Recent tool calls before pause")}</span>
               </div>
               <ul className="divide-y divide-surface-border">
-                {toolRows.map((row) => (
+                {toolRows.map((row) => {
+                  const detail = row.span.summary
+                    ? (row.span.kind === "tool" ? shortSummary(row.span.label, row.span.summary) : row.span.summary)
+                    : null;
+                  const showDetail = detail && detail !== row.span.label;
+                  return (
                   <li key={row.span.id} className="flex items-start gap-2 py-2 first:pt-0 last:pb-0 text-caption">
                     <span
                       className={cx(
@@ -618,9 +623,9 @@ function SessionLiveContext(p: {
                     />
                     <div className="min-w-0 flex-1">
                       <span className="font-mono font-medium text-foreground">{row.span.label}</span>
-                      {rowText(row.span) && (
-                        <p className="mt-0.5 truncate font-mono text-micro text-muted-foreground" title={rowText(row.span) ?? undefined}>
-                          {rowText(row.span)}
+                      {showDetail && (
+                        <p className="mt-0.5 truncate font-mono text-micro text-muted-foreground" title={detail}>
+                          {detail}
                         </p>
                       )}
                     </div>
@@ -628,7 +633,8 @@ function SessionLiveContext(p: {
                       {relativeTime(row.span.start, locale)}
                     </span>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             </section>
           )}

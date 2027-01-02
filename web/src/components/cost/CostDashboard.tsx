@@ -39,17 +39,17 @@ function Trend(p: { bars: TrendBar[]; peakLabel: string | null; note: string; un
   const allZero = bars.every((bar) => bar.height === 0);
   const activeBuckets = bars.filter((bar) => bar.height > 0).length;
   return (
-    <Card as="section" className="min-w-0">
+    <Card as="section" className="h-full min-w-0">
       <CardHeader titleAs="h2" title={t("支出趋势", "Spend over the window")} description={note} />
-      <div className="min-w-0">
+      <div className="flex min-w-0 flex-1 flex-col">
         {bars.length === 0 ? (
           <p className="text-caption text-faint-foreground">{t("暂无趋势数据。", "No trend in this answer.")}</p>
         ) : (
           <>
-            <div className="flex items-stretch gap-2">
+            <div className="flex min-h-32 flex-1 items-stretch gap-2 sm:min-h-40">
               <div
                 data-cost-trend
-                className={cx("relative flex h-32 min-w-0 flex-1 items-end gap-0.5 sm:h-40", allZero && "border-b border-surface-border")}
+                className={cx("relative flex min-h-32 min-w-0 flex-1 items-end gap-0.5 sm:min-h-40", allZero && "border-b border-surface-border")}
                 role="img"
                 aria-label={`${t("支出", "Spend")}, ${note}`}
               >
@@ -222,7 +222,7 @@ export function CostDashboard({ view }: { view: Dashboard }) {
   return (
     <div className="flex flex-col gap-4">
       <Tiles view={view} />
-      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[3fr_2fr] [&>*]:min-w-0">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[3fr_2fr] [&>*]:min-w-0">
         <Trend
           bars={view.trend}
           peakLabel={view.trend_peak_label}

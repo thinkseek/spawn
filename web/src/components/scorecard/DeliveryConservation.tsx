@@ -172,7 +172,7 @@ export function DeliveryConservationBody({ report }: { report: DeliveryScorecard
               {formatUsd(ov.cost.cancelled_sunk_usd)}
             </div>
             <div className="tnum mt-1 text-micro text-faint-foreground">
-              {t(`落地 $${ov.cost.landed_usd.toFixed(4)} · 在途 ${formatUsd(ov.cost.in_flight_usd)}`, `landed $${ov.cost.landed_usd.toFixed(4)} · in-flight ${formatUsd(ov.cost.in_flight_usd)}`)}
+              {t(`落地 ${formatUsd(ov.cost.landed_usd)} · 在途 ${formatUsd(ov.cost.in_flight_usd)}`, `landed ${formatUsd(ov.cost.landed_usd)} · in-flight ${formatUsd(ov.cost.in_flight_usd)}`)}
             </div>
           </div>
 

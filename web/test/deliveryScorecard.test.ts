@@ -266,6 +266,8 @@ test("DeliveryConservationBody renders 10 phases, 4 domains, and explicit cost/d
     assert.ok(zh.includes(formatSpan(45_000)));
     assert.ok(zh.includes(formatUsd(0.5)));
     assert.ok(zh.includes(formatUsd(0.75)));
+    assert.ok(zh.includes(`落地 ${formatUsd(report.overall.cost.landed_usd)}`));
+    assert.ok(!zh.includes(`$${report.overall.cost.landed_usd.toFixed(4)}`));
     assert.ok(zh.includes("代理质量域") && zh.includes("漂移与停滞"));
     assert.ok(zh.includes("低于目标"));
     assert.ok(zh.includes("未归因时长") && zh.includes("未分类") && zh.includes("偏差 0ms"));
