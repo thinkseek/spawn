@@ -1,6 +1,6 @@
 //! Speculative disjoint merge-train gate scheduling for a single mission/source.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -58,6 +58,70 @@ impl TrainSlot {
     pub(super) fn is_speculative(&self) -> bool {
         matches!(self, Self::Speculative { .. })
     }
+}
+
+/// Live merge-train slot + held contract leases carried on `Ready` and per `Running` gate.
+#[derive(Clone, Debug)]
+pub(super) struct RunningSlot {
+    pub(super) task: i64,
+    pub(super) base: String,
+    pub(super) slot: TrainSlot,
+    pub(super) leases: Vec<FileLockLease>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ActiveTrain {
+    pub(super) tip: String,
+    pub(super) next_slot: usize,
+    pub(super) depth_used: usize,
+    pub(super) leases: Vec<FileLockLease>,
+    pub(super) running_tasks: HashSet<i64>,
+}
+
+/// Resolve the contiguous active train chain rooted at `live_main` (fail-closed).
+pub(super) fn resolve_active_train(
+    live_main: &str,
+    (depth, shares_server): (usize, bool),
+    slots: &[RunningSlot],
+    eq: impl Fn(&str, &str) -> bool,
+) -> Option<ActiveTrain> {
+    if shares_server || depth <= 1 || slots.is_empty() {
+        return None;
+    }
+    let mut rem: Vec<&RunningSlot> = slots.iter().collect();
+    let (mut tip, mut used, mut max_slot) = (live_main.to_string(), 0, 0);
+    let (mut leases, mut running_tasks) = (Vec::new(), HashSet::new());
+    while let Some(i) = rem.iter().position(|s| eq(&s.base, &tip)) {
+        let s = rem.remove(i);
+        tip = s.slot.candidate().to_string();
+        max_slot = max_slot.max(s.slot.slot());
+        used += 1;
+        leases.extend(s.leases.iter().cloned());
+        running_tasks.insert(s.task);
+    }
+    (rem.is_empty() && used < depth).then(|| ActiveTrain {
+        tip,
+        next_slot: (max_slot + 1).max(used),
+        depth_used: used,
+        leases,
+        running_tasks,
+    })
+}
+
+/// Fail-closed admission guard for speculative slots in `start_ready`.
+pub(super) fn speculative_admissible(
+    (task, base): (i64, &str),
+    (shares_server, total_running, gates, depth): (bool, usize, usize, usize),
+    slots: &[RunningSlot],
+    started_bases: &HashSet<String>,
+) -> bool {
+    !shares_server
+        && depth > 1
+        && total_running < gates
+        && !slots.is_empty()
+        && slots.len() < depth
+        && started_bases.contains(base)
+        && !slots.iter().any(|s| s.task == task)
 }
 
 pub(super) fn parse_train_depth(raw: Option<&str>) -> usize {
@@ -225,7 +289,7 @@ impl TrainSource<'_> {
         task: &Task,
         probe: Option<String>,
         candidate: Option<String>,
-        train: Option<TrainSlot>,
+        train: Option<RunningSlot>,
     ) -> Ready {
         let mut gated = self.mission.clone();
         gated.gate = self.scenarios.to_string_lossy().into_owned();
@@ -269,22 +333,26 @@ fn resolve_pushed_branch(
 }
 
 /// Push Slot 0 (plus up to `gate_train_depth() - 1` disjoint speculative
-/// follow-on slots when `!shares_server` and tasks hold disjoint contracts).
+/// follow-on slots when `!shares_server` and tasks hold disjoint contracts),
+/// or stack newly arrived disjoint slots mid-flight onto `active`.
 pub(super) fn collect_ready_train(
     integrator: &super::Integrator,
     ctx: &TrainSource<'_>,
+    active: Option<ActiveTrain>,
     ready: &mut Vec<Ready>,
 ) -> Result<(), String> {
     let bands = mission_task_bands(ctx.mission, Some(ctx.root));
-    let ordered = ctx.mission.ready_in_fairness_order_with_priorities(&bands);
     let depth = if ctx.shares_server {
         1
     } else {
         gate_train_depth()
     };
     let mut eligible = Vec::new();
-    for task in ordered {
-        if integrator.backs_off(ctx.mission, task).is_some() {
+    for task in ctx.mission.ready_in_fairness_order_with_priorities(&bands) {
+        let skip = active
+            .as_ref()
+            .is_some_and(|a| a.running_tasks.contains(&task.id));
+        if skip || integrator.backs_off(ctx.mission, task).is_some() {
             continue;
         }
         let Ok((probe, pushed)) = integrator.red_probe_decision(
@@ -297,6 +365,7 @@ pub(super) fn collect_ready_train(
         ) else {
             continue;
         };
+        let is_probe = probe.is_some();
         if integrator.controller_behind(
             ctx.store,
             ctx.mission,
@@ -305,29 +374,31 @@ pub(super) fn collect_ready_train(
             &ctx.mirror,
             ctx.scenarios,
         )? || integrator.nightly_holds(ctx.mission, task, ctx.source)
+            || (active.is_some() && is_probe)
         {
             return Ok(());
         }
-        let is_probe = probe.is_some();
         eligible.push((task, probe, pushed));
         if depth <= 1 || is_probe {
             break;
         }
     }
+    if let Some(active) = active {
+        append_speculative_slots(ctx, &bands, eligible.into_iter(), active, depth, ready);
+        return Ok(());
+    }
     let Some((t0, p0, b0)) = eligible.first().cloned() else {
         return Ok(());
     };
-    let c0_bundle = if depth > 1 && p0.is_none() && eligible.len() >= 2 {
-        match (
-            ctx.store.task_contract_held(t0.id).se()?,
-            resolve_pushed_branch(ctx, t0, b0.clone()),
-        ) {
-            (Some(h), Some(br)) => build_speculative_candidate(ctx, &ctx.main, t0, &br)
-                .ok()
-                .flatten()
-                .map(|c0| (c0, br, h.contract.leases.into_iter().collect::<Vec<_>>())),
-            _ => None,
-        }
+    let c0_bundle = if depth > 1
+        && p0.is_none()
+        && let Some(h) = ctx.store.task_contract_held(t0.id).se()?
+        && let Some(br) = resolve_pushed_branch(ctx, t0, b0.clone())
+        && let Some(c0) = build_speculative_candidate(ctx, &ctx.main, t0, &br)
+            .ok()
+            .flatten()
+    {
+        Some((c0, br, h.contract.leases.into_iter().collect::<Vec<_>>()))
     } else {
         None
     };
@@ -337,21 +408,35 @@ pub(super) fn collect_ready_train(
     };
     clear_mission_train_refs(&ctx.mirror, ctx.mission.id);
     pin_train_ref(&ctx.mirror, ctx.mission.id, t0.id, &tip);
+    let head_slot = RunningSlot {
+        task: t0.id,
+        base: ctx.main.clone(),
+        slot: TrainSlot::Head {
+            candidate: tip.clone(),
+        },
+        leases: acc_leases.clone(),
+    };
     ready.push(ctx.make_ready(
         &bands,
         ctx.main.clone(),
         t0,
         None,
         Some(b0_resolved),
-        Some(TrainSlot::Head {
-            candidate: tip.clone(),
-        }),
+        Some(head_slot),
     ));
+    let seed = ActiveTrain {
+        tip,
+        next_slot: 1,
+        depth_used: 1,
+        leases: acc_leases,
+        running_tasks: HashSet::new(),
+    };
     append_speculative_slots(
         ctx,
         &bands,
         eligible.into_iter().skip(1),
-        (tip, acc_leases, depth),
+        seed,
+        depth,
         ready,
     );
     Ok(())
@@ -361,46 +446,50 @@ fn append_speculative_slots<'a>(
     ctx: &TrainSource<'_>,
     bands: &HashMap<i64, PriorityBand>,
     rest: impl Iterator<Item = (&'a Task, Option<String>, Option<String>)>,
-    (mut tip, mut acc_leases, depth): (String, Vec<FileLockLease>, usize),
+    mut active: ActiveTrain,
+    depth: usize,
     ready: &mut Vec<Ready>,
 ) {
-    let mut slot = 1usize;
     for (task, probe, pushed) in rest {
-        if slot >= depth {
+        if active.depth_used >= depth {
             break;
         }
-        if probe.is_some() {
-            continue;
-        }
-        let Ok(Some(held)) = ctx.store.task_contract_held(task.id) else {
+        let (None, Ok(Some(held))) = (probe, ctx.store.task_contract_held(task.id)) else {
             continue;
         };
         let wanted: Vec<FileLockLease> = held.contract.leases.into_iter().collect();
-        if !leases_disjoint(&acc_leases, &wanted) {
+        if !leases_disjoint(&active.leases, &wanted) {
             continue;
         }
         let Some(branch) = resolve_pushed_branch(ctx, task, pushed) else {
             continue;
         };
-        let Ok(Some(next_cand)) = build_speculative_candidate(ctx, &tip, task, &branch) else {
+        let Ok(Some(next_cand)) = build_speculative_candidate(ctx, &active.tip, task, &branch)
+        else {
             continue;
         };
         pin_train_ref(&ctx.mirror, ctx.mission.id, task.id, &next_cand);
-        acc_leases.extend(wanted);
+        active.leases.extend(wanted.iter().cloned());
         ready.push(ctx.make_ready(
             bands,
-            tip,
+            active.tip.clone(),
             task,
             None,
             Some(branch),
-            Some(TrainSlot::Speculative {
-                slot,
-                candidate: next_cand.clone(),
-                root_main: ctx.main.clone(),
+            Some(RunningSlot {
+                task: task.id,
+                base: active.tip,
+                slot: TrainSlot::Speculative {
+                    slot: active.next_slot,
+                    candidate: next_cand.clone(),
+                    root_main: ctx.main.clone(),
+                },
+                leases: wanted,
             }),
         ));
-        tip = next_cand;
-        slot += 1;
+        active.tip = next_cand;
+        active.next_slot += 1;
+        active.depth_used += 1;
     }
 }
 

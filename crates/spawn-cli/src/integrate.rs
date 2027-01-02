@@ -2088,6 +2088,7 @@ struct Integrator {
     gates: usize,
     cpu: Option<gate::Cpu>,
     running: RefCell<Vec<Running>>,
+    running_trains: RefCell<HashMap<String, train::RunningSlot>>,
     held: RefCell<Option<Arc<PostgresStore>>>,
     lock_pid: Cell<Option<i32>>,
     stopped: RefCell<Option<String>>,
@@ -2269,7 +2270,7 @@ struct Ready {
     priority_band: spawn_core::feature_priority::PriorityBand,
     probe: Option<String>,
     candidate: Option<String>,
-    train: Option<train::TrainSlot>,
+    train: Option<train::RunningSlot>,
 }
 
 fn remote_gate_priority(mission: &Mission, task: &Task, root: &Path) -> i32 {
@@ -2434,6 +2435,7 @@ impl Integrator {
             gates,
             cpu: None,
             running: RefCell::new(Vec::new()),
+            running_trains: RefCell::new(HashMap::new()),
             held: RefCell::new(None),
             lock_pid: Cell::new(None),
             stopped: RefCell::new(None),
@@ -3030,6 +3032,7 @@ impl Integrator {
     }
 
     fn join(&self, gate: Running) {
+        self.running_trains.borrow_mut().remove(&gate.judging);
         self.last_judged.borrow_mut().insert(gate.mission, now_ms());
         let kind = gate.kind();
         if gate.handle.join().is_err() {
@@ -3044,6 +3047,18 @@ impl Integrator {
                 ),
             }
         }
+    }
+
+    fn train_slots(&self, m: i64, src: &str) -> Option<Vec<train::RunningSlot>> {
+        let (run, trains) = (self.running.borrow(), self.running_trains.borrow());
+        let mut out = Vec::new();
+        for g in run.iter().filter(|g| g.mission == m || g.source == src) {
+            if g.mission != m || g.source != src || g.owner.is_some() || g.shares_server {
+                return None;
+            }
+            out.push(trains.get(&g.judging)?.clone());
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     fn busy(&self, mission: &Mission) -> bool {
@@ -3406,12 +3421,13 @@ impl Integrator {
         store: &Arc<PostgresStore>,
         task_args: (Mission, Task, PathBuf, String, String, u32, Option<usize>),
         shares_server: bool,
-        candidate_pins: (Option<String>, Option<train::TrainSlot>),
+        candidate_pins: (Option<String>, Option<train::RunningSlot>),
         adopted: Option<Adopted>,
         judging_ctx: (judging::Judging, Option<PathBuf>),
     ) -> Result<String, String> {
         let (mission, task, mirror, source, main, count, jobs) = task_args;
-        let (pinned_candidate, train_slot) = candidate_pins;
+        let (pinned_candidate, running_slot) = candidate_pins;
+        let train_slot = running_slot.as_ref().map(|rs| rs.slot.clone());
         let (task_id, mission_id) = (task.id, mission.id);
         let mut judge = self.judge.clone();
         let stop = Arc::new(Stop::default());
@@ -3474,6 +3490,11 @@ impl Integrator {
                 None => judging.run(run),
             },
         )?;
+        if !shares_server && let Some(rs) = running_slot {
+            self.running_trains
+                .borrow_mut()
+                .insert(judging_id.clone(), rs);
+        }
         Ok(judging_id)
     }
 
@@ -3880,6 +3901,69 @@ impl Integrator {
         maybe_auto_resume_abort_halt(store, mission, &mut self.exhausted_halt_logged.borrow_mut())
     }
 
+    fn midflight_train(
+        &self,
+        missions: &[Mission],
+        mission: &Mission,
+        (source, shares_server): (&str, bool),
+        (pending, settled): (&HashMap<String, i64>, &BTreeSet<i64>),
+    ) -> Result<Option<(PathBuf, String, train::ActiveTrain)>, String> {
+        let depth = train::gate_train_depth();
+        let blocked = shares_server
+            || depth <= 1
+            || mission.landing().is_some()
+            || pending.contains_key(source)
+            || mission.hold.is_some()
+            || landing_elsewhere(missions, mission).is_some();
+        if blocked
+            || !mission
+                .tasks
+                .iter()
+                .any(|t| t.state == TaskState::Reported && !settled.contains(&t.id))
+        {
+            return Ok(None);
+        }
+        let Some(slots) = self.train_slots(mission.id, source) else {
+            return Ok(None);
+        };
+        let mirror = sources::ensure_mirror(&self.judge.root, Some(source)).se()?;
+        let Ok((_, main)) = sources::source_head(source) else {
+            return Ok(None);
+        };
+        if mission.red.as_ref().is_some_and(|r| r.main == main) {
+            return Ok(None);
+        }
+        let active = train::resolve_active_train(&main, (depth, false), &slots, |a, b| {
+            train::trees_equal(&mirror, a, b)
+        });
+        Ok(active.map(|a| (mirror, main, a)))
+    }
+
+    fn ready_admissible(
+        &self,
+        c: &Ready,
+        shares_server: bool,
+        depth: usize,
+        bases: &HashSet<String>,
+    ) -> bool {
+        if !c.train.as_ref().is_some_and(|t| t.slot.is_speculative()) {
+            return !self
+                .running
+                .borrow()
+                .iter()
+                .any(|g| g.mission == c.mission || g.source == c.source);
+        }
+        let n = self.running.borrow().len();
+        self.train_slots(c.mission, &c.source).is_some_and(|slots| {
+            train::speculative_admissible(
+                (c.task.id, &c.main),
+                (shares_server, n, self.gates, depth),
+                &slots,
+                bases,
+            )
+        })
+    }
+
     fn mission(
         &self,
         store: &Arc<PostgresStore>,
@@ -3946,11 +4030,20 @@ impl Integrator {
         )? {
             return Ok(true);
         }
-        let Some((mirror, main)) = judgeable else {
+        let shares_server = self.shares_server_here(&scenarios);
+        let (mirror, main, active) = if let Some((mirror, main)) = judgeable {
+            self.parked(store, mission, source, &mirror)?;
+            (mirror, main, None)
+        } else if let Some((mirror, main, active)) = self.midflight_train(
+            missions,
+            mission,
+            (source, shares_server),
+            (pending, &settled),
+        )? {
+            (mirror, main, Some(active))
+        } else {
             return Ok(false);
         };
-        self.parked(store, mission, source, &mirror)?;
-        let shares_server = self.shares_server_here(&scenarios);
         train::collect_ready_train(
             self,
             &train::TrainSource {
@@ -3965,6 +4058,7 @@ impl Integrator {
                 count,
                 shares_server,
             },
+            active,
             ready,
         )?;
         Ok(false)
@@ -3988,7 +4082,7 @@ impl Integrator {
         let check_base = candidate
             .train
             .as_ref()
-            .and_then(train::TrainSlot::root_main)
+            .and_then(|t| t.slot.root_main())
             .unwrap_or(&candidate.main);
         let base_matches_main = match main_moved(&candidate.source, check_base) {
             Ok(Some(moved_to)) => {
@@ -4044,7 +4138,7 @@ impl Integrator {
                 .now_ms
                 .map_or(0, |now| now.saturating_sub(since(c)).max(0));
             (
-                c.train.as_ref().map_or(0, train::TrainSlot::slot),
+                c.train.as_ref().map_or(0, |t| t.slot.slot()),
                 repair,
                 c.priority_band.aged(wait_ms).queue_rank(),
                 since(c),
@@ -4065,27 +4159,18 @@ impl Integrator {
         } else {
             None
         };
-        let mut started_bases: HashSet<String> = HashSet::new();
+        let mut started_bases: HashSet<String> = self
+            .running_trains
+            .borrow()
+            .values()
+            .map(|s| s.slot.candidate().to_string())
+            .collect();
+        let depth = train::gate_train_depth();
         for candidate in ready {
-            if !candidate
-                .train
-                .as_ref()
-                .is_some_and(train::TrainSlot::is_speculative)
-            {
-                if self
-                    .running
-                    .borrow()
-                    .iter()
-                    .any(|g| g.mission == candidate.mission || g.source == candidate.source)
-                {
-                    continue;
-                }
-            } else if !started_bases.contains(&candidate.main)
-                || self.running.borrow().len() >= self.gates
-            {
+            let shares_server = self.shares_server_here(Path::new(&candidate.gated.gate));
+            if !self.ready_admissible(&candidate, shares_server, depth, &started_bases) {
                 continue;
             }
-            let shares_server = self.shares_server_here(Path::new(&candidate.gated.gate));
             let running = self.shared_running();
             if !self.admit_pregate(&candidate, shares_server, running, pregate_nodes.as_deref()) {
                 continue;
@@ -4104,7 +4189,10 @@ impl Integrator {
             };
             self.wait_over(candidate.task.id);
             let mission = candidate.mission;
-            let next_base = candidate.train.as_ref().map(|t| t.candidate().to_string());
+            let next_base = candidate
+                .train
+                .as_ref()
+                .map(|t| t.slot.candidate().to_string());
             match self.start_judging(store, candidate, running, shares_server, jobs) {
                 Ok(()) => {
                     if let Some(b) = next_base {
@@ -4139,8 +4227,8 @@ impl Integrator {
         } = candidate;
         let slot_tag = train
             .as_ref()
-            .filter(|t| t.is_speculative())
-            .map(|t| format!(" [train slot {}]", t.slot()))
+            .filter(|t| t.slot.is_speculative())
+            .map(|t| format!(" [train slot {}]", t.slot.slot()))
             .unwrap_or_default();
         if let Some(red) = probe.as_deref() {
             if let Err(e) = store.integrator_record(&json!({
