@@ -165,7 +165,7 @@ export function PageHeader(p: {
           "flex min-w-0 items-center gap-2",
           p.singleRowMobile
             ? "shrink-0 flex-nowrap md:ml-auto md:flex-wrap"
-            : cx("flex-wrap", p.leading ? "md:ml-auto" : p.repeatsNav ? "flex-1 justify-end md:flex-initial md:ml-auto" : "ml-auto"),
+            : cx("flex-wrap", p.leading ? "md:ml-auto" : p.repeatsNav ? "flex-1 justify-start md:flex-initial md:ml-auto md:justify-end" : "ml-auto"),
         )}
       >
         {p.children}
@@ -871,10 +871,11 @@ export function FilterChips<T extends string | number | null>(p: {
   value: T;
   onChange: (next: T) => void;
   options: ReadonlyArray<{ id: T; label: ReactNode; title?: string }>;
+  className?: string;
   itemClassName?: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={p.label} className="flex min-w-0 flex-wrap items-center gap-1.5">
+    <div role="radiogroup" aria-label={p.label} className={cx("flex min-w-0 flex-wrap items-center gap-1.5", p.className)}>
       {p.options.map((o) => (
         <button
           key={String(o.id)}

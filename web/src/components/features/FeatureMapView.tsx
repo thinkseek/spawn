@@ -432,7 +432,9 @@ export function FeatureMapView({
     const verdict = truthVerdict(trd);
     if (verdict.kind === "unchecked") return null;
     const issues = trd.counts.enforced_violations + trd.purity.counts.error + trd.projection.unowned;
+    const notes = trd.counts.warn + trd.purity.counts.warn;
     const clean = verdict.kind === "match" && trd.purity.clean && trd.projection.unowned === 0;
+    const advisoryOnly = !clean && issues === 0;
     return (
       <button
         type="button"
@@ -444,19 +446,30 @@ export function FeatureMapView({
                 `全量扫描已通过：${trd.graph.files} 个代码文件 / ${trd.graph.edges} 条依赖边 · 0 未归属 · 0 违规 · 纯度干净（点击查看覆盖与依赖真值）`,
                 `Full scan clean: ${trd.graph.files} code files / ${trd.graph.edges} edges · 0 unowned · 0 violations · purity clean (open Coverage)`,
               )
-            : t(
-                `代码接线存在 ${issues} 项问题（违规 ${trd.counts.enforced_violations} / 纯度 ${trd.purity.counts.error} / 未归属 ${trd.projection.unowned}），点击排查`,
-                `${issues} wiring issue(s) (violations ${trd.counts.enforced_violations} / purity ${trd.purity.counts.error} / unowned ${trd.projection.unowned})`,
-              )
+            : advisoryOnly
+              ? t(
+                  `0 阻断接线异常 · ${notes} 项依赖/纯度提示（点击查看详情）`,
+                  `0 blocking wiring issues · ${notes} advisory note(s) (open Coverage)`,
+                )
+              : t(
+                  `代码接线存在 ${issues} 项问题（违规 ${trd.counts.enforced_violations} / 纯度 ${trd.purity.counts.error} / 未归属 ${trd.projection.unowned}），点击排查`,
+                  `${issues} wiring issue(s) (violations ${trd.counts.enforced_violations} / purity ${trd.purity.counts.error} / unowned ${trd.projection.unowned})`,
+                )
         }
         className={cx(
           "tnum hidden h-6 shrink-0 items-center gap-1 rounded-full px-2 text-caption font-medium transition-opacity hover:opacity-85 xl:inline-flex",
-          clean ? TONE_CHIP.ok : TONE_CHIP.warn,
+          clean ? TONE_CHIP.ok : advisoryOnly ? TONE_CHIP.info : TONE_CHIP.warn,
           FOCUS_RING,
         )}
       >
-        {clean ? <ShieldCheck size={12} aria-hidden="true" /> : <OctagonAlert size={12} aria-hidden="true" />}
-        {clean ? t(`接线已验 · ${trd.graph.files} 文件`, `Wired · ${trd.graph.files} files`) : t(`接线异常 ${issues}`, `${issues} link issues`)}
+        {clean || advisoryOnly ? <ShieldCheck size={12} aria-hidden="true" /> : <OctagonAlert size={12} aria-hidden="true" />}
+        {clean
+          ? t(`接线已验 · ${trd.graph.files} 文件`, `Wired · ${trd.graph.files} files`)
+          : advisoryOnly
+            ? notes > 0
+              ? t(`接线提示 ${notes}`, `${notes} wiring notes`)
+              : t(`接线已验 · ${trd.graph.files} 文件`, `Wired · ${trd.graph.files} files`)
+            : t(`接线异常 ${issues}`, `${issues} link issues`)}
       </button>
     );
   })();

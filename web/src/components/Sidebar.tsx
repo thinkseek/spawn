@@ -313,7 +313,7 @@ function MasterAction(p: {
   const compact = p.variant === "compact";
   if (!p.readOnly && p.onOpenMaster) {
     const toneCls = p.demotePrimary
-      ? "sp-press inline-flex shrink-0 items-center justify-center rounded-control border border-primary/30 bg-primary/10 px-3 font-semibold text-primary hover:bg-primary/15"
+      ? "sp-press inline-flex shrink-0 items-center justify-center rounded-control border border-primary/35 bg-surface px-3 font-semibold text-primary hover:bg-primary/10"
       : BTN_PRIMARY;
     const btn = (
       <button

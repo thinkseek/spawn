@@ -116,6 +116,7 @@ const TERMINAL: Record<string, Outcome> = {
 const isLanded = (o: Outcome): boolean => o === "landed" || o === "accepted";
 const LEGACY_PHASE: Record<string, Phase> = {
   assigned: "queued",
+  in_progress: "working",
   delivered: "working",
   revise: "revise",
   landing: "landing",

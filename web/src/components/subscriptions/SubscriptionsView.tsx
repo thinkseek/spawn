@@ -455,10 +455,15 @@ export function SubscriptionsView() {
                         [
                           t("备用与按量", "Standby & PAYG"),
                           `${other.length}`,
-                          t(
-                            `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 非按量 ${qs.other_active_non_pct_count} 活跃`,
-                            `Standby wk ${formatQuotaPct(qs.other_standby_weekly_pct)} · non-pct ${qs.other_active_non_pct_count}`,
-                          ),
+                          qs.other_standby_weekly_pct !== null
+                            ? t(
+                                `备用周余量 ${formatQuotaPct(qs.other_standby_weekly_pct)} · 非按量 ${qs.other_active_non_pct_count} 活跃`,
+                                `Standby wk ${formatQuotaPct(qs.other_standby_weekly_pct)} · non-pct ${qs.other_active_non_pct_count}`,
+                              )
+                            : t(
+                                `非按量 ${qs.other_active_non_pct_count} 活跃`,
+                                `Non-pct ${qs.other_active_non_pct_count} active`,
+                              ),
                         ],
                       ] as const)
                     : ([

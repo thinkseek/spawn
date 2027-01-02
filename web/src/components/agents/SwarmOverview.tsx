@@ -1368,24 +1368,26 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               <span>{t("节点 RSS 密度", "Node RSS density")}</span>
             </span>
             <span className="tnum font-mono text-caption font-semibold text-foreground">
-              {formatRssKib(load.rss_total_kib)}
+              {load.rss_nodes.length > 0 ? formatRssKib(load.rss_total_kib) : "—"}
             </span>
           </div>
           <div className="flex min-w-0 items-center gap-2">
-            <div className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-              {load.rss_nodes.map((n, idx) => {
-                const tones = ["bg-info", "bg-success", "bg-warning", "bg-destructive/70", "bg-muted-foreground/60"] as const;
-                const pct = Math.round(n.share * 100);
-                return (
-                  <div
-                    key={n.node}
-                    className={cx("h-full", tones[idx % tones.length])}
-                    style={{ width: `${n.share * 100}%` }}
-                    title={`${n.node}: ${formatRssKib(n.rss_kib)} (${pct}%)`}
-                  />
-                );
-              })}
-            </div>
+            {load.rss_nodes.length > 0 && (
+              <div className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                {load.rss_nodes.map((n, idx) => {
+                  const tones = ["bg-info", "bg-success", "bg-warning", "bg-destructive/70", "bg-muted-foreground/60"] as const;
+                  const pct = Math.round(n.share * 100);
+                  return (
+                    <div
+                      key={n.node}
+                      className={cx("h-full", tones[idx % tones.length])}
+                      style={{ width: `${n.share * 100}%` }}
+                      title={`${n.node}: ${formatRssKib(n.rss_kib)} (${pct}%)`}
+                    />
+                  );
+                })}
+              </div>
+            )}
             <span className="tnum shrink-0 truncate text-[10px] text-muted-foreground">
               {load.rss_nodes.length > 0
                 ? t(
@@ -1436,7 +1438,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
             <span>{t("节点守护", "Node Guardians")}</span>
             <span className="tnum font-normal text-faint-foreground">({displayGuardians.length})</span>
           </h2>
-          <span className="text-micro text-faint-foreground">
+          <span className="hidden text-micro text-faint-foreground sm:inline">
             {t(
               "实时掌握各节点工作状态，需要排查时点击打开终端",
               "Live node status · click any card to open its terminal",

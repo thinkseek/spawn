@@ -48,7 +48,8 @@ const TASK_STATE_META: Record<string, { zh: string; en: string; tone: Tone }> = 
   reported: { zh: "待验收", en: "Ready to verify", tone: "info" },
   landing: { zh: "待验收", en: "Ready to verify", tone: "info" },
   revise: { zh: "返工中", en: "Revising", tone: "warn" },
-  assigned: { zh: "执行中", en: "In flight", tone: "info" },
+  in_progress: { zh: "执行中", en: "In progress", tone: "info" },
+  assigned: { zh: "已分配", en: "Assigned", tone: "info" },
   cancelled: { zh: "已取消", en: "Cancelled", tone: "idle" },
   unknown: { zh: "未知", en: "Unknown", tone: "idle" },
 };

@@ -38,6 +38,7 @@ export type { TaskRecoveryView } from "./taskRecovery.ts";
 
 export const TASK_STATES = [
   "assigned",
+  "in_progress",
   "delivered",
   "reported",
   "revise",
@@ -51,6 +52,7 @@ export type ResidentState = "proposed" | "approved" | "retired" | "unknown";
 
 const taskState = (value: unknown): TaskState => {
   const key = typeof value === "string" ? value.toLowerCase() : "";
+  if (key === "running") return "in_progress";
   return (TASK_STATES as readonly string[]).includes(key) ? (key as TaskState) : "unknown";
 };
 const residentState = (value: unknown): ResidentState => {
