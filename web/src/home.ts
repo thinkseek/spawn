@@ -354,14 +354,9 @@ export function alertTitle(
 ): string {
   const evidence = (alert.evidence ?? null) as { read_since_typed?: unknown } | null;
   const unread = alert.kind === "message_not_taken" && evidence?.read_since_typed === 0;
-  const pair = unread
-    ? UNREAD_TITLE
-    : isCriticNeededAlert(alert)
-      ? CRITIC_NEEDED_TITLE
-      : Object.hasOwn(ALERT_TITLES, alert.kind)
-        ? ALERT_TITLES[alert.kind]
-        : undefined;
-  return `${pair ? pair[locale === "zh" ? 1 : 0] : alert.kind.replaceAll("_", " ")} · ${named ?? alert.subject}`;
+  const pair = unread ? UNREAD_TITLE : (Object.hasOwn(ALERT_TITLES, alert.kind) ? ALERT_TITLES[alert.kind] : undefined);
+  const titlePair = isCriticNeededAlert(alert) ? CRITIC_NEEDED_TITLE : pair;
+  return `${titlePair ? titlePair[locale === "zh" ? 1 : 0] : alert.kind.replaceAll("_", " ")} · ${named ?? alert.subject}`;
 }
 
 export function conflictText(conflicts: number, earlier = 0, locale: Locale = "en"): string | null {
