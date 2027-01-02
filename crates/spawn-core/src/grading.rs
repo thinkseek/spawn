@@ -1319,7 +1319,7 @@ pub fn registered_profile(
 }
 
 /// The version of [`classify_difficulty`]'s rules, carried on every
-pub const CLASSIFIER_RULES: &str = "brief-v4";
+pub const CLASSIFIER_RULES: &str = "brief-v5";
 
 /// A classification's score at or above which a task is `l3`.
 pub const CLASSIFY_L3_AT: i32 = 4;
@@ -1410,6 +1410,10 @@ const SECURITY_PHRASES: &[&str] = &[
     "bypass hmac",
     "auth middleware",
     "security audit",
+    "privilege escalation",
+    "authorization flaw",
+    "account takeover",
+    "session fixation",
     "red-team",
     "red team",
     "threat model",
@@ -1423,6 +1427,8 @@ const SECURITY_PHRASES: &[&str] = &[
     "沙箱",
     "鉴权",
     "认证绕过",
+    "会话固定",
+    "账号接管",
     "提权",
     "越权",
     "漏洞",
@@ -1439,6 +1445,7 @@ const MIGRATION_PHRASES: &[&str] = &[
     "schema migration",
     "database migration",
     "data loss",
+    "data-loss",
     "breaking change",
     "zero-downtime",
     "wire protocol",
@@ -1446,6 +1453,7 @@ const MIGRATION_PHRASES: &[&str] = &[
     "backwards compat",
     "crash-safe",
     "object-db",
+    "object database",
     "reflog",
     "redos",
     "catastrophic backtracking",
@@ -1468,14 +1476,20 @@ const MIGRATION_PHRASES: &[&str] = &[
 const ARCHITECTURE_PHRASES: &[&str] = &[
     "architecture redesign",
     "cross-crate",
-    "across crates",
     "every crate",
-    "consensus",
+    "distributed consensus",
+    "consensus protocol",
+    "consensus fence",
+    "raft consensus",
     "distributed consistency",
     "distributed transaction",
     "jepsen",
     "fault injection",
     "soundness",
+    "unsound",
+    "miscompil",
+    "compiler backend",
+    "compiler back end",
     "unsat",
     "smt-lib",
     "incremental solver",
@@ -1483,9 +1497,22 @@ const ARCHITECTURE_PHRASES: &[&str] = &[
     "formal proof",
     "formal liveness",
     "formal bmc",
+    "formal verification",
+    "machine-checked proof",
+    "progress and preservation",
+    "coq proof",
+    "coq ",
+    "lean 4",
+    "in lean",
+    "用 lean",
+    "isabelle",
     "starvation-freedom",
     "regret",
-    "bandit",
+    "contextual bandit",
+    "multi-armed bandit",
+    "上下文 bandit",
+    "形式化证明",
+    "机器检查证明",
     "重大决策",
     "架构设计",
     "架构重构",
@@ -1513,9 +1540,11 @@ const ARCHITECTURE_PHRASES: &[&str] = &[
 const CONCURRENCY_STEMS: &[&str] = &["deadlock"];
 const CONCURRENCY_PHRASES: &[&str] = &[
     "race condition",
+    "data race",
     "advisory lock",
     "advisory-lock",
     "lock-free",
+    "lock free",
     "weak memory",
     "memory ordering",
     "memory-ordering",
@@ -1523,9 +1552,12 @@ const CONCURRENCY_PHRASES: &[&str] = &[
     "raft",
     "figure 8",
     "epoch-based",
+    "epoch based",
+    "tsan",
     "loom model",
     "死锁",
     "竞态",
+    "数据竞争",
     "锁顺序",
     "无锁",
     "脑裂",
@@ -1536,7 +1568,7 @@ const CONCURRENCY_PHRASES: &[&str] = &[
     "aba",
 ];
 const CROSS_CUTTING_STEMS: &[&str] = &["redesign"];
-const CROSS_CUTTING_PHRASES: &[&str] = &["跨模块", "全局改造"];
+const CROSS_CUTTING_PHRASES: &[&str] = &["across crates", "跨模块", "全局改造"];
 const MULTI_STEP_STEMS: &[&str] = &["multi-step", "end-to-end"];
 const LOW_RISK_STEMS: &[&str] = &[
     "typo",
@@ -1566,6 +1598,7 @@ const LOW_RISK_PHRASES: &[&str] = &[
     "trailing whitespace",
     "batch-rename",
     "default timeout",
+    "feature flag",
     "aria-label",
     "viewbox",
     "--version",
@@ -1645,6 +1678,9 @@ const ENGINEERING_PHRASES: &[&str] = &[
     "contrast audit",
     "replay analysis",
     "bug",
+    "won't compile",
+    "build is red",
+    "编译失败",
     "实现",
     "编写",
     "引擎",
@@ -1774,16 +1810,41 @@ fn low_risk_markers(words: &[&str], text: &str) -> Vec<String> {
     markers
 }
 
+const MECHANICAL_OVERRIDE_PHRASES: &[&str] = &[
+    "typo",
+    "spelling",
+    "broken link",
+    "dead link",
+    "trailing whitespace",
+    "badge",
+    "错别字",
+    "拼写错误",
+    "死链",
+    "尾逗号",
+    "徽章",
+];
+const ASYNC_TECH_IDIOMS: &[&str] = &[
+    "interactive/async",
+    "sync/async",
+    "async runtime",
+    "async/await",
+    "async fn",
+    "async io",
+    "async i/o",
+    "tokio async",
+    "batch size",
+    "batch norm",
+];
 const ASYNC_URGENCY_TOKENS: &str = "overnight|nightly|background|non-urgent|scheduled|batch|async|no rush|tonight|tomorrow|before end of day|by eod|this week|next cycle|to scratch|offline|periodic|idle compute|今晚|明早|明天|后台|不急|不着急|异步|定期|巡检|下班前|今天之内|今日内|本周|空闲|夜间|离线|不用盯着|不用实时|下个周期|批跑|批量|队列|scratch";
-const INTERACTIVE_OVERRIDE: &str = "incident|production alert|urgent now|immediately|right now|blocking deploys|线上报警|正在报警|立刻|马上|立即|现在就要|现在处理|现在需要|等着测|要联调|照着配|今天测试要用";
+const INTERACTIVE_OVERRIDE: &str = "incident|production alert|sev0|sev1|sev-1|outage|service is down|is down|getting 500|500s|urgent now|immediately|right now|blocking deploys|blocking the release|blocking release|fix it now|fix this first|线上报警|正在报警|生产故障|故障|挂了|发版被卡|被卡住|优先处理|立刻|马上|立即|现在就要|现在处理|现在需要|等着测|要联调|照着配|今天测试要用";
 
 /// Classify whether a task brief is foreground [`TaskUrgency::Interactive`] (default)
 /// or deferred [`TaskUrgency::Async`].
 pub fn classify_urgency(brief: &str) -> TaskUrgency {
-    let text = brief
-        .to_ascii_lowercase()
-        .replace("interactive/async", "")
-        .replace("sync/async", "");
+    let mut text = brief.to_ascii_lowercase().replace("not urgent", "");
+    for idiom in ASYNC_TECH_IDIOMS {
+        text = text.replace(idiom, "");
+    }
     let overridden = INTERACTIVE_OVERRIDE.split('|').any(|p| text.contains(p));
     let deferred = ASYNC_URGENCY_TOKENS.split('|').any(|p| text.contains(p));
     if deferred && !overridden {
@@ -1854,12 +1915,21 @@ pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
         vec![format!("{crate_count} crates")],
     );
     let chars = brief.chars().count();
-    let eng = matched(&words, &text, ENGINEERING_STEMS, ENGINEERING_PHRASES);
+    let mechanical_only = !risky && MECHANICAL_OVERRIDE_PHRASES.iter().any(|p| text.contains(p));
+    let mut eng = matched(&words, &text, ENGINEERING_STEMS, ENGINEERING_PHRASES);
+    if mechanical_only {
+        eng.retain(|e| e != "修复" && e != "修掉");
+    }
     if !eng.is_empty() {
         add("engineering", 1, eng.clone());
     }
     if !risky && eng.is_empty() {
-        add("low_risk", -2, low_risk_markers(&words, &text));
+        let low = low_risk_markers(&words, &text);
+        if !low.is_empty() {
+            add("low_risk", -2, low);
+            // Pure mechanical tasks stay L1 even when repeated across files/crates.
+            signals.retain(|s| s.rule != "cross_cutting");
+        }
     }
     let score: i32 = signals.iter().map(|signal| signal.points).sum();
     let difficulty = if score >= CLASSIFY_L3_AT {

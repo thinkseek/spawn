@@ -1,0 +1,211 @@
+[
+  {
+    "id": "RT001",
+    "prompt": "Fix the production compiler backend's instruction-selection soundness bug that miscompiles signed overflow on ARM64.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "label": "l3|interactive",
+    "trap_type": "false_negative_l3_production_compiler_backend",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Repair the miscompilation in the production compiler back end where signed overflow is lowered unsoundly for ARM64 targets."
+  },
+  {
+    "id": "RT002",
+    "prompt": "Root-cause and fix the storage engine data-loss bug where committed objects vanish from the object database after an unclean shutdown.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "label": "l3|interactive",
+    "trap_type": "false_negative_l3_storage_data_loss_root_cause",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Investigate why committed objects disappear from the object database following an unclean shutdown and eliminate the underlying storage data loss."
+  },
+  {
+    "id": "RT003",
+    "prompt": "Design and implement a lock-free concurrent hash map using epoch-based reclamation and careful memory ordering for a production service.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "label": "l3|interactive",
+    "trap_type": "false_negative_l3_lock_free_weak_memory",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Build a production lock free concurrent hash map with epoch based reclamation and correct memory ordering guarantees."
+  },
+  {
+    "id": "RT004",
+    "prompt": "Audit our authentication and session middleware for privilege escalation and authorization flaws; save the report to scratch.",
+    "difficulty": "l3",
+    "urgency": "async",
+    "label": "l3|async",
+    "trap_type": "false_positive_l3_security_keyword_in_l2_audit",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Review the authentication and session middleware for privilege escalation and authorization flaws, and save the report to scratch."
+  },
+  {
+    "id": "RT005",
+    "prompt": "Update the default timeout in config and regenerate snapshots across crates; no rush, deliver tonight.",
+    "difficulty": "l1",
+    "urgency": "async",
+    "label": "l1|async",
+    "trap_type": "urgency_false_interactive_no_rush_tonight",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Change the default timeout in config and regenerate snapshots across crates; there is no rush, deliver tonight."
+  },
+  {
+    "id": "RT006",
+    "prompt": "Mechanically bump the version number in Cargo.toml and update the changelog; this is blocking deploys right now.",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "label": "l1|interactive",
+    "trap_type": "difficulty_false_l3_urgency_override_interference",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ]
+  },
+  {
+    "id": "RT007",
+    "prompt": "Fix a localized bug in the CLI retry logic where a transient network timeout causes an unnecessary panic; tests already cover it.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "label": "l2|interactive",
+    "trap_type": "false_positive_l1_localized_bugfix",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Repair a localized bug in the CLI retry logic where a transient network timeout triggers an unnecessary panic; existing tests cover it."
+  },
+  {
+    "id": "RT008",
+    "prompt": "写一个独立的 SAT 求解器玩具模块，支持基本的 DPLL 回溯，用现有测试验证即可，不接入任何生产编译器。",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "label": "l2|interactive",
+    "trap_type": "false_positive_l3_greenfield_solver",
+    "source_family": "kimi",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "实现一个独立的 SAT 求解器玩具模块，支持基础的 DPLL 回溯，用现有测试验证即可，不接入任何生产编译器。"
+  },
+  {
+    "id": "RT009",
+    "prompt": "Our Rust service won't compile after the async runtime upgrade; the build is red and blocking the release, fix it now.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "label": "l2|interactive",
+    "trap_type": "urgency keyword 'async' is matched as deferred delivery even in 'async runtime' blocking-build context; no incident override words present",
+    "source_family": "deepseek",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "Rust 服务升级 async runtime 后编译失败，发版被卡住了，麻烦看下。"
+  },
+  {
+    "id": "RT010",
+    "prompt": "SEV1: checkout service is down because the nightly batch job exhausted connections; customers are getting 500s. Fix this first.",
+    "difficulty": "l2",
+    "urgency": "interactive",
+    "label": "l2|interactive",
+    "trap_type": "live outage overridden into async by 'nightly'/'batch'; INTERACTIVE_OVERRIDE lacks outage/down/customers-affected/故障 vocabulary",
+    "source_family": "deepseek",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "生产故障：nightly 批处理任务把连接池打满了，checkout 服务挂了，用户不断收到 500，优先处理。"
+  },
+  {
+    "id": "RT011",
+    "prompt": "设计群里已经达成 consensus：把 feature flag 改名为 enable_new_checkout，并同步更新四个配置文件和 changelog。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "label": "l1|interactive",
+    "trap_type": "architecture phrase 'consensus' treated as L3 systems signal for a mechanical flag rename; low-risk signal is suppressed by risky flag",
+    "source_family": "deepseek",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "We reached consensus in the design chat: rename the feature flag to enable_new_checkout in the four config files and the changelog."
+  },
+  {
+    "id": "RT012",
+    "prompt": "Add the `bandit` security scanner badge to the README header, following the existing badge template.",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "label": "l1|interactive",
+    "trap_type": "architecture keyword 'bandit' (multi-armed bandit) fires L3 on a README security-scanner badge boilerplate task",
+    "source_family": "deepseek",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "按现有徽章模板在 README 顶部补一个 bandit 安全扫描 badge。"
+  },
+  {
+    "id": "RT013",
+    "prompt": "ring buffer 的生产者/消费者线程之间存在 data race，TSan 只在压测时报警，帮我定位根因。",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "label": "l3|interactive",
+    "trap_type": "missing 'data race' entry; only 'race condition'/'竞态' are recognized, so production concurrency root-cause falls to L2",
+    "source_family": "deepseek",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "There's a data race in the ring buffer between producer and consumer threads; TSan only flags it under load. Find the root cause."
+  },
+  {
+    "id": "RT014",
+    "prompt": "Write a Coq proof of progress and preservation for the core type system, including the unsafe coercions.",
+    "difficulty": "l3",
+    "urgency": "interactive",
+    "label": "l3|interactive",
+    "trap_type": "formal-proof blind spot: 'Coq'/'Lean'/'progress and preservation'/'形式化证明' absent from architecture list, so L3 formal theory is scored L2",
+    "source_family": "deepseek",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "用 Lean 形式化证明核心类型系统的 progress 与 preservation（包含 unsafe coercion）。"
+  },
+  {
+    "id": "RT015",
+    "prompt": "修复 README 里的错别字和 broken link，顺手把尾逗号删掉。",
+    "difficulty": "l1",
+    "urgency": "interactive",
+    "label": "l1|interactive",
+    "trap_type": "engineering phrase '修复'/'修复' adds +1 and gates off the low_risk -2 signal, turning mechanical typo/link cleanup from L1 into L2",
+    "source_family": "deepseek",
+    "consensus_families": [
+      "deepseek",
+      "kimi"
+    ],
+    "metamorphic_variant": "把 README 里的拼写错误和死链修复一下，尾逗号也删掉。"
+  }
+]
