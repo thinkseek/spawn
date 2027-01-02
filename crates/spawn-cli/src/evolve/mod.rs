@@ -1,0 +1,754 @@
+//! Native Rust `spawn evolve` subcommand:
+//! - `spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]`
+//! - `spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [options]`
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use spawn_core::control::{
+    EXPERIMENT_LEDGER_SCHEMA, ExperimentEntry, ExperimentLedger, ExperimentVerdict,
+};
+use spawn_core::evolve::{
+    ArchiveInsert, CandidateSnapshot, CaseVerdict, EVOLVE_REPORT_SCHEMA, EvolveCandidate,
+    EvolveOperator, IslandTopology, MetamorphicCheck, Ucb1Bandit, analyze_source,
+    check_compress_gate, diff_case_verdicts, evolve_ledger_entry, extract_fenced_code,
+    extract_hypothesis, format_case_diff, format_experiment_ledger, paired_bootstrap_gate,
+    score_metamorphic_invariance,
+};
+
+use crate::config::{env_value, home_dir, read_token_file};
+
+pub(crate) const USAGE: &str = "usage: spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]\n       \
+    spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--state <json>] [--api-url <url>] [--out <json>]";
+
+const DEFAULT_API_URL: &str = "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
+const SYS_PROMPT: &str = "You are Spawn's native evolutionary compiler. Maximize primary, tail, \
+    and metamorphic robustness while keeping code concise and low-coupling. Output a 1-line \
+    `Hypothesis: ...` followed by a single fenced code block containing the complete updated implementation.";
+
+static LLM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThinkingMode {
+    Disabled {},
+    Strategic {},
+    All {},
+}
+
+impl ThinkingMode {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("disabled" | "off" | "none") => Self::Disabled {},
+            Some("all" | "always") => Self::All {},
+            _ => Self::Strategic {},
+        }
+    }
+    fn enabled_for(self, op: EvolveOperator) -> bool {
+        match self {
+            Self::Disabled {} => false,
+            Self::All {} => true,
+            Self::Strategic {} => !matches!(op, EvolveOperator::ReflectMutate {}),
+        }
+    }
+}
+
+pub(crate) fn command(args: &[String]) -> Result<i32, String> {
+    match args.split_first() {
+        Some((v, rest)) if v == "verify-cairn" => verify_cairn_cmd(rest),
+        Some((v, rest)) if v == "run" => run_evolve_cmd(rest),
+        Some((v, _)) if matches!(v.as_str(), "-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(0)
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            Ok(2)
+        }
+    }
+}
+
+fn flag(args: &[String], name: &str) -> Option<String> {
+    args.windows(2)
+        .find_map(|w| (w[0] == name).then(|| w[1].clone()))
+}
+
+fn read_flag_file(args: &[String], name: &str) -> Result<String, String> {
+    let p = flag(args, name).ok_or_else(|| format!("missing {name} <path>"))?;
+    fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))
+}
+
+fn run_cmd_stdin(cmd: &mut Command, input: &[u8]) -> std::io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    child.wait_with_output()
+}
+
+fn verify_cairn_cmd(args: &[String]) -> Result<i32, String> {
+    let cand = flag(args, "--cand").ok_or("missing --cand <file.ca>")?;
+    let contract = flag(args, "--contract");
+    let cairnc = env_value("SPAWN_CAIRNC").unwrap_or_else(|| "cairnc".into());
+    let work = std::env::temp_dir().join(format!(
+        "spawn-evolve-cairn-{}-{}",
+        std::process::id(),
+        spawn_core::server_error::now_ms()
+    ));
+    let out_dir = work.join("out");
+    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    let out_s = out_dir.to_string_lossy().into_owned();
+    let t0 = Instant::now();
+    let mut cmd = Command::new(&cairnc);
+    cmd.args(["build", &cand, "--out", &out_s])
+        .args(["--emit-rust", "--fast", "--json"]);
+    if let Some(ref spec) = contract {
+        cmd.args(["--contract", spec]);
+    }
+    if !args.iter().any(|a| a == "--no-total-rules") {
+        cmd.arg("--require-total-rules");
+    }
+    let build = cmd.output().map_err(|e| format!("exec {cairnc}: {e}"))?;
+    let build_ms = (t0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+    let rc = build.status.code().unwrap_or(1);
+    let raw = if build.stdout.is_empty() {
+        &build.stderr
+    } else {
+        &build.stdout
+    };
+    let diag: String = String::from_utf8_lossy(raw)
+        .trim()
+        .chars()
+        .take(3200)
+        .collect();
+    let proof_path = out_dir.join("cairn.proof.json");
+    let root = Path::new(&cand)
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let (proof_ok, inductive) = if rc == 0 && proof_path.is_file() {
+        let vp = Command::new(&cairnc)
+            .args(["proof", "verify"])
+            .arg(&proof_path)
+            .args(["--out", &out_s, "--source-root"])
+            .arg(&root)
+            .arg("--json")
+            .output()
+            .ok();
+        let ind = fs::read_to_string(&proof_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["protocols"][0]["inductive"].as_bool());
+        (vp.is_some_and(|o| o.status.success()), ind)
+    } else {
+        (false, None)
+    };
+    let _ = fs::remove_dir_all(&work);
+    let (ok, stage) = (
+        rc == 0 && proof_ok,
+        if rc == 0 && proof_ok {
+            "ok"
+        } else if rc == 3 {
+            "check"
+        } else {
+            "verify"
+        },
+    );
+    if args.iter().any(|a| a == "--json") {
+        let j = json!({"ok": ok, "rc": rc, "stage": stage, "proof_ok": proof_ok, "inductive": inductive, "build_ms": build_ms, "diag": diag});
+        println!("{}", serde_json::to_string_pretty(&j).unwrap_or_default());
+    } else {
+        println!(
+            "verify-cairn: ok={ok} stage={stage} rc={rc} inductive={inductive:?} build_ms={build_ms:.1}"
+        );
+    }
+    Ok(i32::from(!ok))
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct EvalOutput {
+    ok: bool,
+    primary: f64,
+    tail: f64,
+    latency_ms: f64,
+    #[serde(skip_serializing)]
+    diag_rich: Option<String>,
+    #[serde(skip_serializing)]
+    diag: Option<String>,
+    #[serde(skip_serializing)]
+    case_verdicts: Vec<CaseVerdict>,
+    #[serde(skip_serializing)]
+    metamorphic_checks: Vec<MetamorphicCheck>,
+    error: Option<String>,
+}
+
+fn run_eval_cmd(eval_cmd: &str, code: &str, split: &str) -> EvalOutput {
+    let t0 = Instant::now();
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", eval_cmd]).env("SPAWN_EVOLVE_SPLIT", split);
+    let Ok(out) = run_cmd_stdin(&mut cmd, code.as_bytes()) else {
+        return EvalOutput {
+            error: Some("eval-cmd failed".into()),
+            ..Default::default()
+        };
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let Ok(mut ev) = serde_json::from_slice::<EvalOutput>(&out.stdout) else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return EvalOutput {
+            latency_ms: ms,
+            error: Some(format!(
+                "bad JSON (rc={:?}): {}",
+                out.status.code(),
+                err.trim()
+            )),
+            ..Default::default()
+        };
+    };
+    if ev.latency_ms <= 0.0 {
+        ev.latency_ms = ms;
+    }
+    ev
+}
+
+fn call_llm_once(
+    api_url: &str,
+    model: &str,
+    sys: &str,
+    user: &str,
+    thinking: bool,
+) -> Result<String, String> {
+    let key = match env_value("SPAWN_EVOLVE_API_KEY").filter(|s| !s.trim().is_empty()) {
+        Some(v) => zeroize::Zeroizing::new(v.trim().to_string()),
+        None => read_token_file(
+            "SPAWN_EVOLVE_API_KEY",
+            &home_dir()
+                .ok_or("HOME not set")?
+                .join(".config/ark-media/api_key"),
+        )?,
+    };
+    let (max_tok, timeout, think_ty) = if thinking {
+        (16384, 240, "enabled")
+    } else {
+        (4096, 90, "disabled")
+    };
+    let body = serde_json::to_vec(&json!({
+        "model": model, "max_tokens": max_tok, "thinking": {"type": think_ty},
+        "messages": [{"role": "system", "content": sys}, {"role": "user", "content": user}],
+    }))
+    .map_err(|e| format!("encode request: {e}"))?;
+    let seq = LLM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let hdr = std::env::temp_dir().join(format!(
+        "spawn-evolve-hdr-{}-{}-{seq}.cfg",
+        std::process::id(),
+        spawn_core::server_error::now_ms()
+    ));
+    let cfg = format!(
+        "request = \"POST\"\nmax-time = {timeout}\nheader = \"Content-Type: application/json\"\nheader = \"Authorization: Bearer {}\"\n",
+        key.as_str()
+    );
+    fs::write(&hdr, cfg).map_err(|e| format!("write header cfg: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&hdr, fs::Permissions::from_mode(0o600));
+    }
+    let hdr_s = hdr.to_string_lossy().into_owned();
+    let mut req = Command::new("curl");
+    req.args(["-sS", api_url, "-K", &hdr_s, "--data-binary", "@-"]);
+    let res = run_cmd_stdin(&mut req, &body);
+    let _ = fs::remove_file(&hdr);
+    let out = res.map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let doc: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("llm json: {e}"))?;
+    doc["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "llm returned empty content".into())
+}
+
+fn call_llm(
+    api_url: &str,
+    model: &str,
+    sys: &str,
+    user: &str,
+    thinking: bool,
+) -> Result<String, String> {
+    match call_llm_once(api_url, model, sys, user, thinking) {
+        Ok(s) => Ok(s),
+        Err(_) if thinking => call_llm_once(api_url, model, sys, user, false),
+        Err(e) => Err(e),
+    }
+}
+
+fn fmt_parent(label: &str, c: &EvolveCandidate) -> String {
+    format!(
+        "{label} (c{}, primary={:.2}, tail={:.2}, loc={}):\n```\n{}\n```",
+        c.cid, c.primary, c.tail, c.loc, c.code
+    )
+}
+
+struct PlannedTask {
+    cid: u32,
+    island_id: usize,
+    op: EvolveOperator,
+    model: String,
+    thinking: bool,
+    parent: EvolveCandidate,
+    parent_ids: Vec<u32>,
+    prompt: String,
+}
+
+fn plan_island_task(
+    spec: &str,
+    cid: u32,
+    island_id: usize,
+    wave: u32,
+    cfg: &RunConfig,
+    st: &RunState,
+) -> Option<PlannedTask> {
+    let (parent, mate) = st.topology.select_parents(island_id, wave)?;
+    let niche = st.topology.islands()[island_id % st.topology.islands().len()].niche;
+    let model = st.bandit.select()?.to_string();
+    let led = format_experiment_ledger(&st.entries, 8);
+    let p_str = fmt_parent("Parent", &parent);
+    let mut parent_ids = vec![parent.cid];
+    let (op, hdr, body) = if wave > 0
+        && cfg.compress_every > 0
+        && wave.is_multiple_of(cfg.compress_every)
+        && parent.loc > 40
+        && parent.cid != 0
+    {
+        (
+            EvolveOperator::CompressHistory {},
+            format!(
+                "COMPRESS HISTORY (island={island_id} niche={} loc <= {}, simplicity >= {:.1})",
+                niche.label(),
+                parent.loc,
+                parent.simplicity
+            ),
+            format!("{p_str}\n\nDiagnostics:\n{}", parent.diag_summary),
+        )
+    } else if wave.is_multiple_of(2)
+        && let Some(m) = mate
+    {
+        parent_ids.push(m.cid);
+        (
+            EvolveOperator::Crossover {},
+            format!(
+                "CROSSOVER (island={island_id} niche={}: synthesize two diverse MAP-Elites parents)",
+                niche.label()
+            ),
+            format!(
+                "{}\n\n{}\n\nParent A Diagnostics:\n{}",
+                fmt_parent("Parent A", &parent),
+                fmt_parent("Parent B", &m),
+                parent.diag_summary
+            ),
+        )
+    } else {
+        (
+            EvolveOperator::ReflectMutate {},
+            format!(
+                "COUNTEREXAMPLE-GUIDED MUTATION (island={island_id} niche={})",
+                niche.label()
+            ),
+            format!("{p_str}\n\nDiagnostics:\n{}", parent.diag_summary),
+        )
+    };
+    let thinking = cfg.thinking.enabled_for(op);
+    let prompt = format!("{spec}\n\nOPERATION: {hdr}.\n\n{body}\n\nLedger:\n{led}");
+    Some(PlannedTask {
+        cid,
+        island_id,
+        op,
+        model,
+        thinking,
+        parent,
+        parent_ids,
+        prompt,
+    })
+}
+
+fn enrich_diag(ev: &EvalOutput, parent_verdicts: &[CaseVerdict]) -> String {
+    let mut parts = Vec::new();
+    if !ev.case_verdicts.is_empty() && !parent_verdicts.is_empty() {
+        let diff = diff_case_verdicts(parent_verdicts, &ev.case_verdicts);
+        parts.push(format!(
+            "Counterfactual diff vs parent:\n{}",
+            format_case_diff(&diff, 8)
+        ));
+    }
+    if !ev.metamorphic_checks.is_empty() {
+        let m = score_metamorphic_invariance(&ev.metamorphic_checks);
+        parts.push(format!(
+            "Metamorphic stability: {:.1}% ({}/{}) flips={:?}",
+            m.stability_pct,
+            m.invariant_pairs,
+            m.total_pairs,
+            &m.flipped_ids[..m.flipped_ids.len().min(6)]
+        ));
+    }
+    if let Some(d) = ev.diag_rich.as_deref().or(ev.diag.as_deref())
+        && !d.trim().is_empty()
+    {
+        parts.push(d.to_string());
+    }
+    parts.join("\n\n")
+}
+
+fn mk_cand(
+    meta: (u32, EvolveOperator, String, Vec<u32>),
+    code: String,
+    ev: &EvalOutput,
+    diag: String,
+    hypothesis: String,
+) -> EvolveCandidate {
+    let m = analyze_source(&code);
+    EvolveCandidate {
+        cid: meta.0,
+        operator: meta.1,
+        model: meta.2,
+        parent_ids: meta.3,
+        code,
+        loc: m.loc,
+        simplicity: m.simplicity,
+        primary: ev.primary,
+        tail: ev.tail,
+        diag_summary: diag,
+        hypothesis,
+        shingles: m.shingles,
+    }
+}
+
+struct RunConfig {
+    spec: String,
+    eval_cmd: String,
+    api_url: String,
+    budget: u32,
+    islands: usize,
+    concurrency: usize,
+    migrate_every: u32,
+    compress_every: u32,
+    thinking: ThinkingMode,
+    state_path: Option<PathBuf>,
+}
+
+struct RunState {
+    topology: IslandTopology,
+    bandit: Ucb1Bandit,
+    entries: Vec<ExperimentEntry>,
+    seed_code: String,
+    wave: u32,
+    next_cid: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EvolveCheckpoint {
+    wave: u32,
+    next_cid: u32,
+    islands: Vec<(usize, Vec<CandidateSnapshot>)>,
+    entries: Vec<ExperimentEntry>,
+}
+
+enum TaskOutcome {
+    LlmFailed {},
+    PreRejected {
+        reason: String,
+        hyp: String,
+        reward: f64,
+    },
+    Evaluated {
+        code: String,
+        hyp: String,
+        ev: EvalOutput,
+    },
+}
+
+fn execute_planned(task: &PlannedTask, cfg: &RunConfig) -> TaskOutcome {
+    let Ok(raw) = call_llm(
+        &cfg.api_url,
+        &task.model,
+        SYS_PROMPT,
+        &task.prompt,
+        task.thinking,
+    ) else {
+        return TaskOutcome::LlmFailed {};
+    };
+    let (code, hyp) = (extract_fenced_code(&raw), extract_hypothesis(&raw));
+    let m = analyze_source(&code);
+    if matches!(task.op, EvolveOperator::CompressHistory {})
+        && let Err(reason) = check_compress_gate(&task.parent, m.loc, m.simplicity)
+    {
+        return TaskOutcome::PreRejected {
+            reason,
+            hyp,
+            reward: -0.05,
+        };
+    }
+    TaskOutcome::Evaluated {
+        ev: run_eval_cmd(&cfg.eval_cmd, &code, "dev"),
+        code,
+        hyp,
+    }
+}
+
+fn push_discard(
+    st: &mut RunState,
+    model: &str,
+    reward: f64,
+    cid: u32,
+    hyp: String,
+    reason: String,
+) {
+    st.bandit.update(model, reward);
+    st.entries.push(evolve_ledger_entry(
+        cid,
+        hyp,
+        None,
+        ExperimentVerdict::Discard { reason },
+    ));
+}
+
+fn integrate_outcome(task: PlannedTask, out: TaskOutcome, st: &mut RunState) {
+    let (prev_p, prev_t) = st
+        .topology
+        .global_champion()
+        .map_or((0.0, 0.0), |c| (c.primary, c.tail));
+    match out {
+        TaskOutcome::LlmFailed {} => st.bandit.update(&task.model, -0.2),
+        TaskOutcome::PreRejected {
+            reason,
+            hyp,
+            reward,
+        } => push_discard(st, &task.model, reward, task.cid, hyp, reason),
+        TaskOutcome::Evaluated { code, hyp, ev } => {
+            if st
+                .topology
+                .is_global_duplicate(&analyze_source(&code).shingles, 0.96)
+            {
+                return push_discard(
+                    st,
+                    &task.model,
+                    0.0,
+                    task.cid,
+                    hyp,
+                    "novelty_duplicate".into(),
+                );
+            }
+            if !ev.ok {
+                return push_discard(
+                    st,
+                    &task.model,
+                    -0.15,
+                    task.cid,
+                    hyp,
+                    ev.error.unwrap_or_else(|| "eval_failed".into()),
+                );
+            }
+            let p_verdicts = st.topology.verdicts_of(task.parent.cid).to_vec();
+            let diag = enrich_diag(&ev, &p_verdicts);
+            let (ep, et, verdicts) = (ev.primary, ev.tail, ev.case_verdicts.clone());
+            let cand = mk_cand(
+                (task.cid, task.op, task.model.clone(), task.parent_ids),
+                code,
+                &ev,
+                diag,
+                hyp.clone(),
+            );
+            let metric = format!(
+                "isl={} primary={:.2} tail={:.2} loc={}",
+                task.island_id, cand.primary, cand.tail, cand.loc
+            );
+            let (reward, outcome) = match st.topology.insert(task.island_id, cand, verdicts) {
+                ArchiveInsert::Added {} => (
+                    f64::from(u8::from(ep > prev_p + 1e-6))
+                        + 0.5 * f64::from(u8::from(et > prev_t + 1e-6))
+                        + 0.3,
+                    ExperimentVerdict::Keep {},
+                ),
+                ArchiveInsert::Dominated { by_cid } => (
+                    0.0,
+                    ExperimentVerdict::Discard {
+                        reason: format!("dominated_by_c{by_cid}"),
+                    },
+                ),
+            };
+            st.bandit.update(&task.model, reward);
+            st.entries
+                .push(evolve_ledger_entry(task.cid, hyp, Some(metric), outcome));
+        }
+    }
+}
+
+fn parse_run_config(args: &[String]) -> Result<(RunConfig, String, Vec<String>), String> {
+    let (spec, seed) = (
+        read_flag_file(args, "--spec")?,
+        read_flag_file(args, "--seed")?,
+    );
+    let eval_cmd = flag(args, "--eval-cmd").ok_or("missing --eval-cmd <cmd>")?;
+    let parse_u = |k: &str, d: u32| flag(args, k).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let raw_m = flag(args, "--models").unwrap_or_else(|| "deepseek-v4-1-flash-261214".into());
+    let models: Vec<String> = raw_m
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let cfg = RunConfig {
+        spec,
+        eval_cmd,
+        api_url: flag(args, "--api-url").unwrap_or_else(|| DEFAULT_API_URL.into()),
+        budget: parse_u("--budget", 6),
+        islands: (parse_u("--islands", 3) as usize).max(1),
+        concurrency: (parse_u("--concurrency", 3) as usize).clamp(1, 8),
+        migrate_every: parse_u("--migrate-every", 2),
+        compress_every: parse_u("--compress-every", 3),
+        thinking: ThinkingMode::parse(flag(args, "--think").as_deref()),
+        state_path: flag(args, "--state").map(PathBuf::from),
+    };
+    Ok((cfg, seed, models))
+}
+
+fn init_run_state(cfg: &RunConfig, seed: String, models: Vec<String>) -> Result<RunState, String> {
+    if let Some(ref sp) = cfg.state_path
+        && sp.is_file()
+        && let Ok(raw) = fs::read(sp)
+        && let Ok(ck) = serde_json::from_slice::<EvolveCheckpoint>(&raw)
+    {
+        return Ok(RunState {
+            topology: IslandTopology::from_snapshot(cfg.islands, 8, ck.islands),
+            bandit: Ucb1Bandit::new(models),
+            entries: ck.entries,
+            seed_code: seed,
+            wave: ck.wave,
+            next_cid: ck.next_cid,
+        });
+    }
+    let sev = run_eval_cmd(&cfg.eval_cmd, &seed, "dev");
+    if !sev.ok {
+        return Err(format!(
+            "seed dev eval failed: {}",
+            sev.error.unwrap_or_default()
+        ));
+    }
+    let mut topology = IslandTopology::new(cfg.islands, 8);
+    let diag = enrich_diag(&sev, &[]);
+    let verdicts = sev.case_verdicts.clone();
+    let cand = mk_cand(
+        (0, EvolveOperator::Seed {}, "baseline".into(), Vec::new()),
+        seed.clone(),
+        &sev,
+        diag,
+        "baseline seed".into(),
+    );
+    topology.seed(&cand, verdicts);
+    Ok(RunState {
+        topology,
+        bandit: Ucb1Bandit::new(models),
+        entries: Vec::new(),
+        seed_code: seed,
+        wave: 0,
+        next_cid: 1,
+    })
+}
+
+fn run_evolve_cmd(args: &[String]) -> Result<i32, String> {
+    let (cfg, seed, models) = parse_run_config(args)?;
+    let mut st = init_run_state(&cfg, seed, models)?;
+    while st.next_cid <= cfg.budget {
+        st.wave += 1;
+        let rem = (cfg.budget - st.next_cid + 1) as usize;
+        let batch_n = cfg.concurrency.min(rem);
+        let mut tasks = Vec::with_capacity(batch_n);
+        for slot in 0..batch_n {
+            let isl = ((st.wave as usize).saturating_sub(1) * batch_n + slot) % cfg.islands;
+            if let Some(t) = plan_island_task(&cfg.spec, st.next_cid, isl, st.wave, &cfg, &st) {
+                st.next_cid += 1;
+                tasks.push(t);
+            }
+        }
+        let outcomes: Vec<TaskOutcome> = std::thread::scope(|s| {
+            let hs: Vec<_> = tasks
+                .iter()
+                .map(|t| s.spawn(|| execute_planned(t, &cfg)))
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or(TaskOutcome::LlmFailed {}))
+                .collect()
+        });
+        for (task, out) in tasks.into_iter().zip(outcomes) {
+            integrate_outcome(task, out, &mut st);
+        }
+        if cfg.migrate_every > 0 && st.wave.is_multiple_of(cfg.migrate_every) {
+            let _ = st.topology.migrate_ring();
+        }
+        if let Some(ref sp) = cfg.state_path {
+            let ck = EvolveCheckpoint {
+                wave: st.wave,
+                next_cid: st.next_cid,
+                islands: st.topology.snapshot(),
+                entries: st.entries.clone(),
+            };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&ck) {
+                let _ = fs::write(sp, bytes);
+            }
+        }
+    }
+    let champ = st
+        .topology
+        .global_champion()
+        .ok_or("empty archive")?
+        .clone();
+    let (holdout, bootstrap) = match flag(args, "--holdout-cmd") {
+        Some(hc) => {
+            let base_h = run_eval_cmd(&hc, &st.seed_code, "holdout");
+            let champ_h = run_eval_cmd(&hc, &champ.code, "holdout");
+            let bs = if !base_h.case_verdicts.is_empty()
+                && base_h.case_verdicts.len() == champ_h.case_verdicts.len()
+            {
+                let b: Vec<f64> = base_h.case_verdicts.iter().map(|v| v.score).collect();
+                let c: Vec<f64> = champ_h.case_verdicts.iter().map(|v| v.score).collect();
+                Some(paired_bootstrap_gate(&b, &c, 2000, 42))
+            } else {
+                None
+            };
+            (Some(champ_h), bs)
+        }
+        None => (None, None),
+    };
+    let frontier: Vec<&EvolveCandidate> = st
+        .topology
+        .islands()
+        .iter()
+        .flat_map(|i| i.archive.elites())
+        .collect();
+    let text = serde_json::to_string_pretty(&json!({
+        "schema": EVOLVE_REPORT_SCHEMA, "champion": champ, "champion_code": champ.code,
+        "holdout": holdout, "holdout_bootstrap": bootstrap, "pareto_frontier": frontier,
+        "islands": cfg.islands, "occupied_cells": st.topology.occupied_cells(),
+        "migrations": st.topology.migrations(), "bandit": st.bandit.stats(),
+        "experiment_ledger": ExperimentLedger { schema: EXPERIMENT_LEDGER_SCHEMA.into(), mission_id: 0, focus_objective: None, entries: st.entries },
+    }))
+    .map_err(|e| e.to_string())?;
+    match flag(args, "--out") {
+        Some(p) => fs::write(&p, format!("{text}\n")).map_err(|e| format!("write {p}: {e}"))?,
+        None => println!("{text}"),
+    }
+    Ok(0)
+}
