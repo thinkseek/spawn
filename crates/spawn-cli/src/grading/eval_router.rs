@@ -123,6 +123,14 @@ enum EvalMode {
 }
 
 #[cfg(test)]
+pub(super) fn eval_cascade_offline_json(cases_json: &str) -> Result<Value, String> {
+    Ok(eval_classifier(
+        &serde_json::from_str::<Vec<EvalCase>>(cases_json).map_err(|e| e.to_string())?,
+        EvalMode::Cascade { force_llm: false },
+    ))
+}
+
+#[cfg(test)]
 pub(super) fn eval_classifier_json(cases_json: &str, force_llm: bool) -> Result<Value, String> {
     let mode = if force_llm {
         EvalMode::Llm {}
@@ -394,43 +402,5 @@ mod tests {
             meta_rep.stability_pct >= 90.0,
             "metamorphic stability too low: {meta_rep:?}"
         );
-    }
-
-    #[test]
-    fn cascade_eval_uses_compiled_fast_path_for_clear_briefs_and_escalates_ambiguous() {
-        let cases = vec![
-            EvalCase {
-                id: "clear_l1".into(),
-                prompt: "Fix typo in README badge link".into(),
-                difficulty: TaskDifficulty::L1,
-                urgency: TaskUrgency::Interactive,
-                trap_type: String::new(),
-                metamorphic_variant: None,
-            },
-            EvalCase {
-                id: "clear_l3".into(),
-                prompt: "Audit sandbox escape and privilege escalation in worker".into(),
-                difficulty: TaskDifficulty::L3,
-                urgency: TaskUrgency::Interactive,
-                trap_type: String::new(),
-                metamorphic_variant: None,
-            },
-            EvalCase {
-                id: "uncertain_zero_signal".into(),
-                prompt: "Handle quarterly ledger reconciliation edge behavior".into(),
-                difficulty: TaskDifficulty::L2,
-                urgency: TaskUrgency::Interactive,
-                trap_type: String::new(),
-                metamorphic_variant: None,
-            },
-        ];
-        // Run offline (force_llm=false): clear briefs hit CompiledFastPath, ambiguous falls back.
-        let rep = eval_classifier(&cases, EvalMode::Cascade { force_llm: false });
-        assert_eq!(rep["method"], "cascade-fast-path-rules", "{rep}");
-        assert_eq!(rep["fast_path_cases"], 2, "{rep}");
-        assert_eq!(rep["rule_fallback_cases"], 1, "{rep}");
-        assert_eq!(rep["llm_cases"], 0, "{rep}");
-        assert_eq!(rep["llm_saved_bps"], 6_666, "{rep}");
-        assert_eq!(rep["fatal_l3_to_l1_misses"], 0, "{rep}");
     }
 }

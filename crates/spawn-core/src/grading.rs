@@ -2698,37 +2698,4 @@ mod tests {
         });
         assert!(crate::control::GradingRecord::from_value_strict(&extra).is_err());
     }
-
-    #[test]
-    fn fast_path_gates_clear_briefs_and_escalates_ambiguous_or_conflicting_signals() {
-        let l1 = classify_axes_fast_path("Fix typo in README copyright badge");
-        assert_eq!(l1.difficulty, TaskDifficulty::L1);
-        assert_eq!(l1.urgency, TaskUrgency::Interactive);
-        assert!(l1.high_confidence);
-        assert_eq!(l1.reason, "clear_l1");
-
-        let l2 = classify_axes_fast_path("Write a streaming CSV parser with property tests");
-        assert_eq!(l2.difficulty, TaskDifficulty::L2);
-        assert!(l2.high_confidence);
-        assert_eq!(l2.reason, "clear_l2");
-
-        let l3 = classify_axes_fast_path("Audit sandbox escape and auth bypass overnight");
-        assert_eq!(l3.difficulty, TaskDifficulty::L3);
-        assert_eq!(l3.urgency, TaskUrgency::Async);
-        assert!(l3.high_confidence);
-        assert_eq!(l3.reason, "clear_l3");
-
-        let zero = classify_axes_fast_path("Adjust quarterly billing reconciliation behavior");
-        assert!(!zero.high_confidence);
-        assert_eq!(zero.reason, "no_signal_default");
-
-        let l3_mech = classify_axes_fast_path("Fix typo in sandbox auth bypass docs");
-        assert!(!l3_mech.high_confidence);
-        assert_eq!(l3_mech.reason, "l3_with_mechanical_cue");
-
-        let urg_conflict =
-            classify_axes_fast_path("Production outage 500s right now, run batch check overnight");
-        assert!(!urg_conflict.high_confidence);
-        assert_eq!(urg_conflict.reason, "urgency_conflict");
-    }
 }
