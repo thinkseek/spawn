@@ -2,6 +2,7 @@
 //! - `spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]`
 //! - `spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [options]`
 
+mod adversary;
 #[cfg(test)]
 mod tests;
 mod worktree;
@@ -29,9 +30,12 @@ use spawn_core::evolve::{
 use crate::config::{env_value, home_dir, read_token_file};
 
 pub(crate) const USAGE: &str = "usage: spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]\n       \
+    spawn evolve audit-verifier --code <file> --eval-cmd <cmd> [--max-mutants <N>] [--min-kill-pct <P>] [--concurrency <K>] [--workspace <repo> --target <rel>] [--json]\n       \
+    spawn evolve red-team --code <file> --spec <md> --vault <json> [--red-team-model <m>] [--judge-models <csv>] [--count <N>] [--exclude-cases <csv>] [--api-url <url>] [--json]\n       \
     spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--workspace <repo> --target <rel>] [--state <json>] [--api-url <url>] [--out <json>]";
 
-const DEFAULT_API_URL: &str = "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
+pub(super) const DEFAULT_API_URL: &str =
+    "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
 const SYS_PROMPT: &str = "You are Spawn's native evolutionary compiler. Maximize primary, tail, \
     and metamorphic robustness while keeping code concise and low-coupling. Output a 1-line \
     `Hypothesis: ...` followed by a single fenced code block containing the complete updated implementation.";
@@ -65,6 +69,8 @@ impl ThinkingMode {
 pub(crate) fn command(args: &[String]) -> Result<i32, String> {
     match args.split_first() {
         Some((v, rest)) if v == "verify-cairn" => verify_cairn_cmd(rest),
+        Some((v, rest)) if v == "audit-verifier" => adversary::audit_verifier_cmd(rest),
+        Some((v, rest)) if v == "red-team" => adversary::red_team_cmd(rest),
         Some((v, rest)) if v == "run" => run_evolve_cmd(rest),
         Some((v, _)) if matches!(v.as_str(), "-h" | "--help") => {
             println!("{USAGE}");
@@ -77,12 +83,12 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
     }
 }
 
-fn flag(args: &[String], name: &str) -> Option<String> {
+pub(super) fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find_map(|w| (w[0] == name).then(|| w[1].clone()))
 }
 
-fn read_flag_file(args: &[String], name: &str) -> Result<String, String> {
+pub(super) fn read_flag_file(args: &[String], name: &str) -> Result<String, String> {
     let p = flag(args, name).ok_or_else(|| format!("missing {name} <path>"))?;
     fs::read_to_string(&p).map_err(|e| format!("read {p}: {e}"))
 }
@@ -179,20 +185,20 @@ fn verify_cairn_cmd(args: &[String]) -> Result<i32, String> {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct EvalOutput {
-    ok: bool,
-    primary: f64,
-    tail: f64,
-    latency_ms: f64,
+pub(super) struct EvalOutput {
+    pub(super) ok: bool,
+    pub(super) primary: f64,
+    pub(super) tail: f64,
+    pub(super) latency_ms: f64,
     #[serde(skip_serializing)]
-    diag_rich: Option<String>,
+    pub(super) diag_rich: Option<String>,
     #[serde(skip_serializing)]
-    diag: Option<String>,
+    pub(super) diag: Option<String>,
     #[serde(skip_serializing)]
-    case_verdicts: Vec<CaseVerdict>,
+    pub(super) case_verdicts: Vec<CaseVerdict>,
     #[serde(skip_serializing)]
-    metamorphic_checks: Vec<MetamorphicCheck>,
-    error: Option<String>,
+    pub(super) metamorphic_checks: Vec<MetamorphicCheck>,
+    pub(super) error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -201,9 +207,10 @@ pub(super) struct EvalTarget {
     pub(super) workspace: Option<PathBuf>,
     pub(super) target_rel: Option<String>,
     pub(super) worktree_root: PathBuf,
+    pub(super) vault_path: Option<PathBuf>,
 }
 
-fn run_eval(target: &EvalTarget, code: &str, split: &str) -> EvalOutput {
+pub(super) fn run_eval(target: &EvalTarget, code: &str, split: &str) -> EvalOutput {
     let t0 = Instant::now();
     let wt = match &target.workspace {
         Some(repo) => {
@@ -231,6 +238,9 @@ fn run_eval(target: &EvalTarget, code: &str, split: &str) -> EvalOutput {
     let mut cmd = Command::new("sh");
     cmd.args(["-c", &target.eval_cmd])
         .env("SPAWN_EVOLVE_SPLIT", split);
+    if let Some(ref vp) = target.vault_path {
+        cmd.env("SPAWN_EVOLVE_VAULT", vp);
+    }
     if let Some(ref w) = wt {
         cmd.current_dir(w.path());
     }
@@ -321,7 +331,7 @@ fn call_llm_once(
         .ok_or_else(|| "llm returned empty content".into())
 }
 
-fn call_llm(
+pub(super) fn call_llm(
     api_url: &str,
     model: &str,
     sys: &str,
@@ -659,6 +669,7 @@ fn parse_run_config(args: &[String]) -> Result<(RunConfig, String, Vec<String>),
                 || std::env::temp_dir().join("spawn-evolve-wt"),
                 PathBuf::from,
             ),
+            vault_path: flag(args, "--adversarial-vault").map(PathBuf::from),
         },
         api_url: flag(args, "--api-url").unwrap_or_else(|| DEFAULT_API_URL.into()),
         budget: parse_u("--budget", 6),

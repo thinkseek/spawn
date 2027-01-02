@@ -917,6 +917,7 @@
         "crates/spawn-cli/src/commands/mod.rs",
         "crates/spawn-cli/src/commands/queue.rs",
         "crates/spawn-cli/src/commands/swe_dataset.rs",
+        "crates/spawn-cli/src/evolve/adversary.rs",
         "crates/spawn-cli/src/evolve/mod.rs",
         "crates/spawn-cli/src/evolve/tests.rs",
         "crates/spawn-cli/src/evolve/worktree.rs",
