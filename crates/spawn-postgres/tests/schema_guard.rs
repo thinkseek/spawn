@@ -85,6 +85,13 @@ struct FunctionContract {
 /// command-completion functions against live PG 16.
 const LOCKED_FUNCTION_CONTRACTS: &[FunctionContract] = &[
     FunctionContract {
+        name: "spawn_alert_resolve",
+        identity_args: "p_keys jsonb, p_note text",
+        result_type: "jsonb",
+        security_definer: true,
+        pinned_search_path: true,
+    },
+    FunctionContract {
         name: "spawn_control_apply",
         identity_args: "p_record jsonb, p_at bigint, p_event bigint",
         result_type: "void",
@@ -224,6 +231,7 @@ fn human_and_control_function_contracts_match_live_pg_catalog() {
     let (store, schema) = common::store("guard_contracts");
     let mut client = common::admin(&schema);
     let control_names = [
+        "spawn_alert_resolve",
         "spawn_control_record",
         "spawn_control_apply",
         "spawn_control_refold",

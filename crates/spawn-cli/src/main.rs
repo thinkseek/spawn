@@ -100,6 +100,7 @@ const MORE_USAGE: &str = concat!(
      spawn alerts --once [--json] [--since <90s|30m|2h|1d|ms>]\n       \
      spawn alerts --follow [--json] [--since <event id>]\n       \
      spawn alert judge <key> [<key>...] right|false|stale|duplicate\n       \
+     spawn alert resolve <key> [<key>...] [--note <reason>]\n       \
      spawn alert record < <one alert.fired or alert.cleared JSON object>\n       \
      spawn backup dump|bundle|verify [--root <dir>]\n       \
      spawn backup restore-drill [--root <dir>] [--into <dir>] [--keep] [--only missions|controllers|transcripts|sync]\n       \

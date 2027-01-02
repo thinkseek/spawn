@@ -35,7 +35,7 @@ fn routes_match_docs_api_and_architecture_and_ipc_table() {
     assert_eq!(doc_routes, table);
     let gets = super::ROUTES.iter().filter(|(m, _)| *m == "GET").count();
     let posts = super::ROUTES.iter().filter(|(m, _)| *m == "POST").count();
-    assert_eq!((gets, posts), (39, 20));
+    assert_eq!((gets, posts), (39, 21));
     assert!(api_doc.contains(&format!(
         "serves {gets} GET route patterns and {posts} POST routes"
     )));

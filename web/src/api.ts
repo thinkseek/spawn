@@ -705,6 +705,11 @@ export const postApprovalAct = (
 ) => postJson(actUrl(sessionId), body, signal, keyHeader(body));
 export const postAttentionTriage = (set: readonly TriageSet[], signal?: AbortSignal) =>
   postJson("/api/attention/triage", { set }, signal);
+export const postAlertsResolve = (
+  keys: readonly string[],
+  note?: string,
+  signal?: AbortSignal,
+) => postJson("/api/alerts/resolve", note ? { keys, note } : { keys }, signal);
 
 export async function postMaster(
   body: Record<string, unknown>,

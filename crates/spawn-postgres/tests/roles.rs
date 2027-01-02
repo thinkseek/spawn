@@ -669,7 +669,8 @@ fn held(client: &mut Client, role: &str) -> Held {
 }
 
 /// The functions granted to a database's human login (schema.sql).
-const HUMAN_FUNCTIONS: [&str; 14] = [
+const HUMAN_FUNCTIONS: [&str; 15] = [
+    "spawn_alert_resolve(jsonb,text) EXECUTE",
     "spawn_human_agent_events_ingest(text,jsonb) EXECUTE",
     "spawn_human_agent_queue(text,text,jsonb) EXECUTE",
     "spawn_human_attention_triage(jsonb) EXECUTE",
@@ -767,7 +768,8 @@ fn relations_shown_to_the_reader(client: &mut Client) -> Vec<String> {
 }
 
 /// The functions granted to a database's supervisor login (schema.sql).
-const SUPERVISOR_FUNCTIONS: [&str; 24] = [
+const SUPERVISOR_FUNCTIONS: [&str; 25] = [
+    "spawn_alert_resolve(jsonb,text) EXECUTE",
     "spawn_commit_now(text) EXECUTE",
     "spawn_commit_now_rows(text) EXECUTE",
     // The contract-write fold's BUNDLE_HEAD/HANDOFF_PAGE call the open-task

@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { postApprovalAct, postMaster, postTaskMove } from "../../api";
+import { postAlertsResolve, postApprovalAct, postMaster, postTaskMove } from "../../api";
 import { masterBody, masterVerdict } from "../../master";
 import { useSessionContextPoll } from "../../sessionContext";
 import { actVerdict, kindText, probeWritable, textActBody, type ApprovalKind } from "../../approvals";
@@ -716,12 +716,13 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
   const [dispatch, setDispatch] = useState<Map<string, Outcome>>(() => new Map());
   if (alerts.length === 0 && healing.length === 0) return null;
 
-  const askSupervisor = async (key: string, label: string, count: number, href: string) => {
+  const askSupervisor = async (key: string, keys: readonly string[], label: string, count: number, href: string) => {
     if (readOnly || dispatch.get(key)?.state === "sending") return;
     setDispatch((m) => new Map(m).set(key, { state: "sending" }));
+    const keyList = keys.join(" ");
     const text = t(
-      `请排查并处置运维告警「${label}」（共 ${count} 条，诊断入口 ${href}）：核实影响面与根因，推进自愈闭环；如需人类拍板，请在主控会话中给出明确选项。`,
-      `Please investigate and resolve ops alert "${label}" (${count} occurrence(s), diagnostics: ${href}): verify impact and root cause, drive self-healing, and escalate with clear options in the supervisor session only if human judgment is needed.`,
+      `请排查并处置运维告警「${label}」（共 ${count} 条，key: ${keyList}，诊断入口 ${href}）：核实影响面与根因并修复；确认修复后请执行 \`spawn alert resolve ${keyList} --note "<核验结果>"\` 闭环消警，如需人类拍板请在主控会话中给出明确选项。`,
+      `Please investigate and resolve ops alert "${label}" (${count} occurrence(s), keys: ${keyList}, diagnostics: ${href}): verify impact and fix the root cause; once verified fixed, run \`spawn alert resolve ${keyList} --note "<evidence>"\` to clear it, or escalate with clear options only if human judgment is needed.`,
     );
     try {
       const res = await postMaster(masterBody(text, "auto", newKey()));
@@ -735,6 +736,26 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
       if (verdict.state === "sent") refreshHome();
     } catch (cause) {
       setDispatch((m) => new Map(m).set(key, { state: "failed", error: cause instanceof Error ? cause.message : String(cause) }));
+    }
+  };
+
+  const resolveGroup = async (groupId: string, keys: readonly string[]) => {
+    if (readOnly || keys.length === 0 || dispatch.get(groupId)?.state === "sending") return;
+    setDispatch((m) => new Map(m).set(groupId, { state: "sending" }));
+    try {
+      const res = await postAlertsResolve(keys, "Resolved via Inbox");
+      if (res.status === 200) {
+        setDispatch((m) => new Map(m).set(groupId, { state: "done", text: t("已标记处理并消警", "Marked resolved") }));
+        refreshHome();
+      } else {
+        const msg =
+          typeof (res.body as { error?: unknown } | null)?.error === "string"
+            ? (res.body as { error: string }).error
+            : t(`消警失败（HTTP ${res.status ?? "网络错误"}）`, `Resolve failed (HTTP ${res.status ?? "network"})`);
+        setDispatch((m) => new Map(m).set(groupId, { state: "failed", error: msg }));
+      }
+    } catch (cause) {
+      setDispatch((m) => new Map(m).set(groupId, { state: "failed", error: cause instanceof Error ? cause.message : String(cause) }));
     }
   };
 
@@ -779,14 +800,25 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
                     {t("查看详情", "Details")} →
                   </a>
                   {!readOnly && (
-                    <button
-                      type="button"
-                      disabled={out?.state === "sending"}
-                      onClick={() => void askSupervisor(g.id, label, g.count, g.href)}
-                      className={cx(BTN_SUBTLE, "bg-inset text-foreground disabled:opacity-50", FOCUS_RING)}
-                    >
-                      {t("交主控排查", "Hand to supervisor")}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={out?.state === "sending"}
+                        onClick={() => void askSupervisor(g.id, g.keys, label, g.count, g.href)}
+                        className={cx(BTN_SUBTLE, "bg-inset text-foreground disabled:opacity-50", FOCUS_RING)}
+                      >
+                        {t("交主控排查", "Hand to supervisor")}
+                      </button>
+                      <button
+                        type="button"
+                        data-ops-resolve={g.id}
+                        disabled={out?.state === "sending"}
+                        onClick={() => void resolveGroup(g.id, g.keys)}
+                        className={cx(BTN_SUBTLE, "border border-success/35 bg-ok-tint/50 text-success hover:bg-ok-tint disabled:opacity-50", FOCUS_RING)}
+                      >
+                        {t("已处理 / 消警", "Mark resolved")}
+                      </button>
+                    </>
                   )}
                 </div>
                 <OutcomeLine outcome={out} />
@@ -799,15 +831,29 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
         <div className="mt-2.5 border-t border-surface-border/70 pt-2">
           <p className="text-micro font-medium text-muted-foreground">{t(`运维自愈中（${healing.length} 类）`, `Self-healing (${healing.length})`)}</p>
           <ul data-testid="inbox-ops-healing" className="mt-1.5 space-y-1.5">
-            {healing.map((g) => (
-              <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption">
-                <a href={g.href} className={cx("sp-touch-hit inline-flex min-h-6 min-w-0 flex-1 items-center truncate font-medium text-foreground hover:underline pointer-coarse:min-h-7", FOCUS_RING)} title={alertTitle(g, null, locale)}>
-                  {alertTitle(g, null, locale)}
-                </a>
-                {g.count > 1 && <span className="tnum text-micro text-muted-foreground">×{g.count}</span>}
-                <span className={cx("rounded-chip px-1.5 py-px text-micro", TONE_CHIP.info)}>{opsHandlerLabel(g.handler, locale)}</span>
-              </li>
-            ))}
+            {healing.map((g) => {
+              const out = dispatch.get(`heal:${g.id}`);
+              return (
+                <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption">
+                  <a href={g.href} className={cx("sp-touch-hit inline-flex min-h-6 min-w-0 flex-1 items-center truncate font-medium text-foreground hover:underline pointer-coarse:min-h-7", FOCUS_RING)} title={alertTitle(g, null, locale)}>
+                    {alertTitle(g, null, locale)}
+                  </a>
+                  {g.count > 1 && <span className="tnum text-micro text-muted-foreground">×{g.count}</span>}
+                  <span className={cx("rounded-chip px-1.5 py-px text-micro", TONE_CHIP.info)}>{opsHandlerLabel(g.handler, locale)}</span>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      data-ops-resolve={`heal:${g.id}`}
+                      disabled={out?.state === "sending"}
+                      onClick={() => void resolveGroup(`heal:${g.id}`, g.keys)}
+                      className={cx(BTN_SUBTLE, "h-6 border border-surface-border bg-inset px-2 text-micro text-muted-foreground hover:text-foreground disabled:opacity-50", FOCUS_RING)}
+                    >
+                      {t("已处理", "Resolve")}
+                    </button>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         </div>
       )}

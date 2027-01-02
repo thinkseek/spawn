@@ -209,7 +209,9 @@ Operational alerts: factory operational alerts (`source_main_red`, `server_error
 `code_bloat`, `remote_agent_dead_letter`, `remote_agent_unreported`, \
 `remote_queue_admission_blocked`) are routed to you first rather than the owner (with an `[ops:<id>]` \
 firing tag). Triage, self-heal, and re-verify each until the underlying condition clears in \
-DB truth — never ignore, silence, or fake-clear an alert. A `node_gate_host_fault` means one \
+DB truth — once the root cause is verified fixed and cleared on the host/store, run \
+`{spawn} alert resolve <key> --note \"<verification evidence>\"` if the periodic probe has not yet \
+cleared it (never ignore, silence, or fake-clear an unfixed alert). A `node_gate_host_fault` means one \
 node's latest gate failed the same check on both candidate and base (node/environment fault, not \
 a work defect): inspect that node's gate log and health, drain or quarantine the node and \
 arrange maintenance rather than re-dispatching the task. Inspect live task, gate, and remote-job \

@@ -65,6 +65,7 @@ fn attention_triage_human_input_key_master_message_resume_and_intents() {
     let sup = login_store(&schema, "spawn_supervisor");
 
     assert_attention_triage(&human, &reader, &sup);
+    assert_alert_resolve(&owner, &human, &reader, &sup);
 
     // Human input & key SQL boundary (`spawn_human_input`, `spawn_human_key`) enforce human login & idempotency.
     let (ag, ss) = ("agent_supervisor", "session_supervisor");
@@ -228,6 +229,80 @@ fn assert_attention_triage(human: &PostgresStore, reader: &PostgresStore, sup: &
     );
     human.human_attention_triage(&applied.undo).unwrap();
     assert!(reader.attention_triage().unwrap().marks.is_empty());
+}
+
+fn assert_alert_resolve(
+    owner: &PostgresStore,
+    human: &PostgresStore,
+    reader: &PostgresStore,
+    sup: &PostgresStore,
+) {
+    for (key, kind, subject, text) in [
+        (
+            "drill_failed:101",
+            "drill_failed",
+            "missions",
+            "older drill fail",
+        ),
+        (
+            "drill_failed:102",
+            "drill_failed",
+            "missions",
+            "newer drill fail",
+        ),
+        ("backup_budget:201", "backup_budget", "r2", "over budget"),
+    ] {
+        owner
+            .alert_record(&json!({
+                "type": "alert.fired",
+                "key": key,
+                "kind": kind,
+                "subject": subject,
+                "text": text,
+                "evidence": {},
+                "notice": false,
+            }))
+            .unwrap();
+    }
+    // Reader is refused by RBAC; human & supervisor are allowed.
+    assert!(
+        reader
+            .alert_resolve(&["drill_failed:102".into()], None)
+            .is_err()
+    );
+    // Resolving the newest collapsed alert clears older open duplicates of the same kind+subject.
+    let res_human = human
+        .alert_resolve(&["drill_failed:102".into()], Some("verified fixed"))
+        .unwrap();
+    assert_eq!(
+        res_human["cleared"],
+        json!(["drill_failed:101", "drill_failed:102"])
+    );
+    assert_eq!(res_human["already_cleared"], json!([]));
+    assert_eq!(res_human["not_found"], json!([]));
+
+    // Idempotent re-resolve reports already_cleared and flags unknown keys without failing.
+    let res_again = human
+        .alert_resolve(&["drill_failed:102".into(), "missing:999".into()], None)
+        .unwrap();
+    assert_eq!(res_again["cleared"], json!([]));
+    assert_eq!(res_again["already_cleared"], json!(["drill_failed:102"]));
+    assert_eq!(res_again["not_found"], json!(["missing:999"]));
+
+    // Supervisor can resolve operational alerts with verification note; open set drains to 0.
+    let res_sup = sup
+        .alert_resolve(
+            &["backup_budget:201".into()],
+            Some("pruned R2 below threshold"),
+        )
+        .unwrap();
+    assert_eq!(res_sup["cleared"], json!(["backup_budget:201"]));
+    assert!(
+        owner
+            .open_alert_rows_of(&["drill_failed", "backup_budget"])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn assert_halted_resume_and_intents(owner: &PostgresStore, db: &mut Client) {

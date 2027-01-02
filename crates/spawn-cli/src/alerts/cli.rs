@@ -15,6 +15,7 @@ use crate::config::open_store;
 pub(crate) const USAGE: &str = "usage: spawn alerts --once [--json] [--since <90s|30m|2h|1d|ms>]\n       spawn alerts --follow [--json] [--since <event id>]";
 pub(crate) const VERDICTS: [&str; 4] = ["right", "false", "stale", "duplicate"];
 pub(crate) const JUDGE_USAGE: &str = "usage: spawn alert judge <key> [<key>...] right|false|stale|duplicate\n       \
+                           spawn alert resolve <key> [<key>...] [--note <reason>]\n       \
                            spawn alert record < <one alert.fired or alert.cleared JSON object>";
 const RECORD_TAKES: &str =
     "spawn alert record takes one alert.fired or alert.cleared JSON object on stdin";
@@ -148,9 +149,56 @@ pub(crate) fn judge_arguments(arguments: &[String]) -> Result<(Vec<String>, Stri
     Ok((keys.to_vec(), verdict.clone()))
 }
 
+pub(crate) fn resolve_arguments(
+    arguments: &[String],
+) -> Result<(Vec<String>, Option<String>), String> {
+    let mut keys = Vec::new();
+    let mut note: Option<String> = None;
+    let mut i = 1;
+    while i < arguments.len() {
+        let arg = &arguments[i];
+        if arg == "--note" {
+            i += 1;
+            let val = arguments
+                .get(i)
+                .ok_or_else(|| format!("--note needs a value\n{JUDGE_USAGE}"))?;
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                note = Some(trimmed.to_string());
+            }
+        } else if let Some(val) = arg.strip_prefix("--note=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                note = Some(trimmed.to_string());
+            }
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag {arg}\n{JUDGE_USAGE}"));
+        } else if arg.trim().is_empty() {
+            return Err(format!("a key is empty\n{JUDGE_USAGE}"));
+        } else {
+            keys.push(arg.clone());
+        }
+        i += 1;
+    }
+    if keys.is_empty() {
+        return Err(JUDGE_USAGE.to_string());
+    }
+    Ok((keys, note))
+}
+
 pub(crate) fn alert(arguments: &[String]) -> Result<i32, String> {
     if matches!(arguments, [verb] if verb == "record") {
         return record_from_stdin();
+    }
+    if arguments.first().map(String::as_str) == Some("resolve") {
+        let (keys, note) = resolve_arguments(arguments)?;
+        let store = open_store()?;
+        let res = store
+            .alert_resolve(&keys, note.as_deref())
+            .map_err(|e| format!("the alert was not resolved: {e}"))?;
+        println!("{res}");
+        let not_found = res["not_found"].as_array().map_or(0, Vec::len);
+        return Ok(i32::from(not_found > 0));
     }
     let (keys, verdict) = judge_arguments(arguments)?;
     let store = open_store()?;
@@ -247,5 +295,39 @@ fn follow_stream(store: &PostgresStore, after: i64, json: bool) -> Result<i32, S
             let _ = out.flush();
         }
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_arguments_parses_keys_and_note() {
+        let args: Vec<String> = [
+            "resolve",
+            "backup_budget:1",
+            "drill_failed:2",
+            "--note",
+            "pruned R2",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (keys, note) = resolve_arguments(&args).unwrap();
+        assert_eq!(keys, vec!["backup_budget:1", "drill_failed:2"]);
+        assert_eq!(note.as_deref(), Some("pruned R2"));
+
+        let eq_args: Vec<String> = ["resolve", "k1", "--note=verified"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (keys2, note2) = resolve_arguments(&eq_args).unwrap();
+        assert_eq!(keys2, vec!["k1"]);
+        assert_eq!(note2.as_deref(), Some("verified"));
+
+        assert!(resolve_arguments(&["resolve".into()]).is_err());
+        assert!(resolve_arguments(&["resolve".into(), "k1".into(), "--note".into()]).is_err());
+        assert!(resolve_arguments(&["resolve".into(), "--unknown".into()]).is_err());
     }
 }
