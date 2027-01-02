@@ -1770,14 +1770,14 @@ fn external_alert_cleared_and_p0001_sync_known_state_contract() {
             kind: "mission_idle".to_string(),
             subject: "mission #1".to_string(),
             state: "open".to_string(),
-            evidence: json!({"mission": 1, "event_id": 294778}),
-            fired_event_id: 294779,
+            evidence: json!({"mission": 1, "event_id": 294_778}),
+            fired_event_id: 294_779,
             fired_at_ms: 1_000,
         },
     );
     let mut out = Vec::new();
     m.feed(
-        375904,
+        375_904,
         2_000,
         &json!({
             "type": "alert.cleared",

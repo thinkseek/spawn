@@ -426,10 +426,7 @@ fn handle_auth_failure(
     Collected::Faulted { failure, next }
 }
 
-/// Returns `true` when `candidate` belongs to the same quota pool and, for
-/// local-quota engines (`agy`/`codex`), the same model family as `failed`.
-/// Prevents a `claude_gpt` exhaustion from cooling a `gemini` preset that
-/// shares `pool:agy:default`.
+/// Same pool and (for local-quota engines) same model family so `claude_gpt` never cools `gemini`.
 pub(crate) fn preset_matches_cool_scope(
     failed: Option<&GradedPreset>,
     candidate: &GradedPreset,
@@ -439,28 +436,20 @@ pub(crate) fn preset_matches_cool_scope(
     if candidate_pool != failed_pool {
         return false;
     }
-    let Some(failed) = failed else {
+    let Some(f) = failed else {
         return true;
     };
+    let fam = crate::grading::resource_routing::local_quota_family;
     match (
-        crate::grading::resource_routing::local_quota_family(
-            &failed.engine_label,
-            &failed.model_label,
-        ),
-        crate::grading::resource_routing::local_quota_family(
-            &candidate.engine_label,
-            &candidate.model_label,
-        ),
+        fam(&f.engine_label, &f.model_label),
+        fam(&candidate.engine_label, &candidate.model_label),
     ) {
-        (Some(f1), Some(f2)) => f1 == f2,
+        (Some(a), Some(b)) => a == b,
         _ => true,
     }
 }
 
-/// Returns `true` when active, non-drained, non-degraded nodes still advertise
-/// at least one healthy sibling local-quota account for `failed`'s
-/// `(engine, family)` — so a single depleted account must not freeze the whole
-/// multi-account preset pool for hours.
+/// True when active nodes still advertise a healthy sibling local-quota account for `(engine, family)`.
 pub(crate) fn has_healthy_local_quota_peer(
     nodes: &[NodeV1],
     failed: &GradedPreset,
@@ -472,39 +461,30 @@ pub(crate) fn has_healthy_local_quota_peer(
     ) else {
         return false;
     };
-    let failed_profile = failed_profile.map(str::trim).filter(|s| !s.is_empty());
-    let mut matched_failed = false;
-    let mut other_healthy = 0usize;
-    let mut total_healthy = 0usize;
-    let mut total_depleted = 0usize;
-    for node in nodes {
-        if node.status != NodeStatus::Active || node.drained || node.degraded {
-            continue;
+    let fp = failed_profile.map(str::trim).filter(|s| !s.is_empty());
+    let (mut matched, mut other_ok, mut total_ok, mut depleted) = (false, 0usize, 0usize, 0usize);
+    for q in nodes
+        .iter()
+        .filter(|n| n.status == NodeStatus::Active && !n.drained && !n.degraded)
+        .flat_map(|n| &n.local_quotas)
+        .filter(|q| q.engine == failed.engine_label && q.family == family)
+    {
+        let ok = !q.disabled && q.remaining_pct.is_some_and(|p| p > 0);
+        if fp.is_some_and(|p| q.profile == p || q.account_label.as_deref() == Some(p)) {
+            matched = true;
+        } else if ok {
+            other_ok += 1;
         }
-        for q in &node.local_quotas {
-            if q.engine != failed.engine_label || q.family != family {
-                continue;
-            }
-            let is_healthy = !q.disabled && q.remaining_pct.is_some_and(|pct| pct > 0);
-            let is_depleted = q.disabled || q.remaining_pct == Some(0);
-            let is_failed = failed_profile
-                .is_some_and(|fp| q.profile == fp || q.account_label.as_deref() == Some(fp));
-            if is_failed {
-                matched_failed = true;
-            } else if is_healthy {
-                other_healthy += 1;
-            }
-            if is_healthy {
-                total_healthy += 1;
-            } else if is_depleted {
-                total_depleted += 1;
-            }
+        if ok {
+            total_ok += 1;
+        } else if q.disabled || q.remaining_pct == Some(0) {
+            depleted += 1;
         }
     }
-    if matched_failed {
-        other_healthy >= 1
+    if matched {
+        other_ok >= 1
     } else {
-        total_healthy >= 2 || (total_depleted >= 1 && total_healthy >= 1)
+        total_ok >= 2 || (depleted >= 1 && total_ok >= 1)
     }
 }
 

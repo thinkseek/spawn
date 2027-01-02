@@ -3653,7 +3653,7 @@ mod tests {
             .collect()
     }
 
-    fn made_up_r2_settings(seal: Option<&str>) -> Settings {
+    pub(super) fn made_up_r2_settings(seal: Option<&str>) -> Settings {
         Settings {
             root: "/made-up".into(),
             key_file: "/made-up/backup.key.k1".into(),
@@ -4770,79 +4770,6 @@ mod tests {
         assert_eq!(
             (super::last_status(late), super::unsatisfiable_length(late)),
             (Some(416), Some(146_466_171))
-        );
-    }
-
-    #[test]
-    fn backup_budget_counts_only_backup_prefixes_contract() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
-        let mut settings = made_up_r2_settings(None);
-        assert_eq!(
-            super::backup_budget_prefixes(&settings),
-            vec!["postgres/", "bundles/"]
-        );
-        settings.prefix = "scratch/x/".into();
-        assert_eq!(
-            super::backup_budget_prefixes(&settings),
-            vec!["scratch/x/postgres/", "scratch/x/bundles/"]
-        );
-
-        let objects = [
-            ("postgres/hourly/spawn-1.dump.gpg", 120_u64),
-            ("bundles/full/spawn-bundle-1.tar.zst.gpg", 340_u64),
-            ("artifacts/sha256/aa/deadbeef", 99_000_000_000_u64),
-            ("raw-sessions/v1/n252/seg.srw1", 11_000_000_000_u64),
-        ];
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_prefixes = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_bg = Arc::clone(&seen_prefixes);
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first = req.lines().next().unwrap_or("");
-                let target = first.split_whitespace().nth(1).unwrap_or("");
-                let prefix = target
-                    .split('?')
-                    .nth(1)
-                    .and_then(|q| {
-                        q.split('&').find_map(|kv| {
-                            kv.strip_prefix("prefix=").map(|v| v.replace("%2F", "/"))
-                        })
-                    })
-                    .unwrap_or_default();
-                seen_bg.lock().unwrap().push(prefix.clone());
-                let mut xml = String::from("<ListBucketResult>");
-                for (key, size) in objects {
-                    if key.starts_with(&prefix) {
-                        xml.push_str(&format!(
-                            "<Contents><Key>{key}</Key><Size>{size}</Size></Contents>"
-                        ));
-                    }
-                }
-                xml.push_str("<IsTruncated>false</IsTruncated></ListBucketResult>");
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
-                    xml.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-            }
-        });
-
-        let mut root_settings = made_up_r2_settings(None);
-        root_settings.r2.endpoint = format!("http://{addr}");
-        let held = super::held_backup_bytes(&root_settings).unwrap();
-        handle.join().unwrap();
-        assert_eq!(held, 460);
-        assert_eq!(
-            seen_prefixes.lock().unwrap().as_slice(),
-            ["postgres/", "bundles/"]
         );
     }
 
