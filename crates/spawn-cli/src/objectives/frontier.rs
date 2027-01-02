@@ -19,6 +19,10 @@ use crate::feature_inventory::DEFAULT_REGISTRY_REL as REGISTRY;
 
 const AGENT: &str = "agent_worker_planner_";
 const SNAPSHOT_MAX: usize = 3500;
+const CRITIC_BRIEF: &str = "docs/feature-map/frontier-brief.md";
+const CRITIC_BRIEF_MAX: usize = 1800;
+const CRITIC_TAG: &str = "critic_needed";
+const MAX_AUTONOMOUS_PLANNER_WAVES: usize = 2;
 const DRIFT_MAX: usize = 300;
 const ROOT_INTENT_MAX: usize = 900;
 const STUCK_AFTER: usize = 3;
@@ -37,6 +41,7 @@ struct Planned<'a> {
     tasks: Vec<Task>,
     landings: Vec<Landing>,
     intent: Vec<IntentClause>,
+    critic_brief: Option<String>,
     gaps: BTreeMap<u32, String>,
 }
 
@@ -173,6 +178,9 @@ fn ready<'a>(
         .filter_map(|t| Some((t.id, gate_gap(t, reg.as_ref()?, gate)?)))
         .collect();
     let intent = reg.map(|r| r.intent).unwrap_or_default();
+    let critic_brief = crate::sources::main_blob(src_path, CRITIC_BRIEF)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Ok(Planned {
         mission,
         id,
@@ -181,6 +189,7 @@ fn ready<'a>(
         tasks,
         landings,
         intent,
+        critic_brief,
         gaps,
     })
 }
@@ -206,10 +215,24 @@ fn plan_stalled(
     if !stalled {
         return Ok(false);
     }
+    let source = str_of(&at.mission["sources"][0]);
     if let Some((why, tag)) = if is_stuck {
         Some((format!("stuck at {head}"), head.as_str()))
+    } else if let Some(w) = gate_missing(at.mission) {
+        Some((w, "gate"))
+    } else if at.gaps.is_empty() {
+        let waves = consecutive_autonomous_planner_waves(source);
+        (waves >= MAX_AUTONOMOUS_PLANNER_WAVES).then(|| {
+            (
+                format!(
+                    "paused after {waves} consecutive autonomous planner waves without external \
+                     product critic input; refresh {CRITIC_BRIEF} or commit a product wave"
+                ),
+                CRITIC_TAG,
+            )
+        })
     } else {
-        gate_missing(at.mission).map(|w| (w, "gate"))
+        None
     } {
         return fire_alert(store, id, tag, &why).map(|_| false);
     }
@@ -251,6 +274,7 @@ fn fire_alert(store: &PostgresStore, id: i64, tag: &str, why: &str) -> Result<bo
 #[derive(Clone, Copy)]
 enum StuckAlert<'a> {
     Gate,
+    CriticNeeded,
     Head(&'a str),
 }
 
@@ -259,12 +283,44 @@ fn parse_alert_key(key: &str) -> Option<(i64, StuckAlert<'_>)> {
     let id = parts.next()?.parse().ok()?;
     let tag = parts.next().filter(|t| !t.is_empty())?;
     let ok = parts.next().is_none_or(|n| n.parse::<u32>().is_ok()) && parts.next().is_none();
-    let kind = if tag == "gate" {
-        StuckAlert::Gate
-    } else {
-        StuckAlert::Head(tag)
+    let kind = match tag {
+        "gate" => StuckAlert::Gate,
+        CRITIC_TAG => StuckAlert::CriticNeeded,
+        _ => StuckAlert::Head(tag),
     };
     ok.then_some((id, kind))
+}
+
+fn consecutive_autonomous_planner_waves(source: &str) -> usize {
+    let Ok(log) = crate::sources::git_in(
+        source,
+        &[
+            "log",
+            "--first-parent",
+            "-n",
+            "40",
+            "--format=%s%x09%(trailers:key=Spawn-Objective,valueonly,separator=,)",
+            "refs/heads/main",
+        ],
+    ) else {
+        return 0;
+    };
+    let mut waves = 0;
+    for line in log.lines() {
+        let (subject, trailer) = line.split_once('\t').unwrap_or((line, ""));
+        if !trailer.trim().is_empty()
+            || subject.contains("(objective ")
+            || subject.starts_with("Frontier planner (repair):")
+        {
+            continue;
+        }
+        if subject.starts_with("Frontier planner:") {
+            waves += 1;
+        } else {
+            break;
+        }
+    }
+    waves
 }
 
 fn clear_reason(
@@ -280,24 +336,31 @@ fn clear_reason(
     if !is_dom {
         return Some(("not a domain backlog", json!({})));
     }
-    let StuckAlert::Head(alert_head) = kind else {
-        return gate_missing(m)
-            .is_none()
-            .then_some(("gate check present", json!({"gate": &m["gate"]})));
-    };
     let source = str_of(&m["sources"][0]);
-    let cur = crate::dispatch::digest::read_local_main(source).unwrap_or_default();
-    if cur.as_deref().is_some_and(|h| h != alert_head) {
-        return Some(("main moved", json!({"head": cur})));
+    match kind {
+        StuckAlert::Gate => gate_missing(m)
+            .is_none()
+            .then_some(("gate check present", json!({"gate": &m["gate"]}))),
+        StuckAlert::CriticNeeded => {
+            let waves = consecutive_autonomous_planner_waves(source);
+            (waves < MAX_AUTONOMOUS_PLANNER_WAVES)
+                .then_some(("external product commit landed", json!({"waves": waves})))
+        }
+        StuckAlert::Head(alert_head) => {
+            let cur = crate::dispatch::digest::read_local_main(source).unwrap_or_default();
+            if cur.as_deref().is_some_and(|h| h != alert_head) {
+                return Some(("main moved", json!({"head": cur})));
+            }
+            if stuck(m) {
+                return None;
+            }
+            SETTLED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&format!("{source}:{id}:{alert_head}"));
+            Some(("no longer stuck", json!({})))
+        }
     }
-    if stuck(m) {
-        return None;
-    }
-    SETTLED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&format!("{source}:{id}:{alert_head}"));
-    Some(("no longer stuck", json!({})))
 }
 
 fn clear_resolved(store: &PostgresStore, missions: &[Value], log: &mut impl FnMut(String)) {
@@ -475,6 +538,22 @@ fn snapshot(at: &Planned<'_>, features: &[Value], outcomes: &[Outcome]) -> Strin
     snapshot_with_drift(at, features, outcomes, &[])
 }
 
+fn critic_brief_section(brief: Option<&str>) -> String {
+    let Some(raw) = brief.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let body = if raw.chars().count() <= CRITIC_BRIEF_MAX {
+        raw.to_string()
+    } else {
+        let head: String = raw
+            .chars()
+            .take(CRITIC_BRIEF_MAX.saturating_sub(3))
+            .collect();
+        format!("{}...", head.trim_end())
+    };
+    format!("External product critic brief (authoritative priority):\n{body}\n")
+}
+
 fn snapshot_with_drift(
     at: &Planned<'_>,
     features: &[Value],
@@ -517,18 +596,22 @@ fn snapshot_with_drift(
         )
     };
     let kind = if at.gaps.is_empty() { "" } else { " (repair)" };
+    let critic = critic_brief_section(at.critic_brief.as_deref());
     let text = format!(
         "Frontier planner{kind}: mission {id}, main {head}.\n{intent}{anchor}{gate}{broken}Append this domain's next \
          objectives as `{dir}/NNN.json` ({{id, title, prompt, feature, after, adt_contract}}). Rules:\n{fix}- ids \
          are append-only, from {next} on; never remove an objective or change one not broken.\n- at most 5 new \
-         objectives.\n- plan each objective in order: (1) bind it to a `feature`; (2) define the minimal \
+         objectives.\n- every objective must move a concrete user-visible product, visual, gameplay, UX, \
+         architecture, or verified-issue outcome; never plan pure defensive `NaN`/fractional/clamp \
+         micro-guard filler or repetitive unit-test padding on already-hardened files unless driven \
+         by a failing probe/issue or the external critic brief.\n- plan each objective in order: (1) bind it to a `feature`; (2) define the minimal \
          verifiable scope and its `verification.check` first; (3) state the key ADT details in \
          `adt_contract` (`{{summary, types, invariants}}`) for Owner review and worker execution.\n- \
          never add a `domain` node to {REGISTRY}.\n- each `feature` has a \
          `verification` and an existing production file in {REGISTRY} (you may add both).\n- \
          each `verification.check` names a gate check/scenario listed above (or \
          `{{\"kind\":\"test\",\"command\":\"<test>\"}}` when `check-tests` is listed, proven by its \
-         `VERIFIED_TESTS <test>` line); never invent a missing scenario name.\n{derives}- `spawn features check` must pass.\nTruth now: {}",
+         `VERIFIED_TESTS <test>` line); never invent a missing scenario name.\n{derives}- `spawn features check` must pass.\n{critic}Truth now: {}",
         json!(counts)
     );
     let closed: Vec<_> = at
@@ -552,15 +635,16 @@ fn snapshot_with_drift(
             clip(o.reason.as_deref().unwrap_or("-"), 60)
         );
     }
+    let snapshot_cap = SNAPSHOT_MAX + critic.len();
     if !drifts.is_empty() {
-        let cap = DRIFT_MAX.min(SNAPSHOT_MAX.saturating_sub(text.len() + tail.len() + 2));
+        let cap = DRIFT_MAX.min(snapshot_cap.saturating_sub(text.len() + tail.len() + 2));
         if cap > 0 {
             let _ = writeln!(tail, "{}", format_intent_drift_summary(drifts, cap));
         }
     }
     let mut fr: Vec<_> = features.iter().filter(|f| open(f)).collect();
     fr.sort_by_key(|f| (truth(f).to_string(), str_of(&f["id"]).to_string()));
-    let room = SNAPSHOT_MAX.saturating_sub(text.len() + tail.len() + 40);
+    let room = snapshot_cap.saturating_sub(text.len() + tail.len() + 40);
     let mut lines = String::new();
     for (shown, f) in fr.iter().enumerate() {
         let why = f["single_truth"]["reason"]
@@ -830,6 +914,23 @@ mod tests {
                 std::fs::remove_file(check).expect("no check");
             }
         }
+
+        fn commit_main(&self, file: &str, body: &str, msg: &str) -> String {
+            let (seed, bare) = (self.dir.join("seed"), self.dir.join("source.git"));
+            let p = seed.join(file);
+            std::fs::create_dir_all(p.parent().expect("dir")).expect("dir");
+            std::fs::write(&p, body).expect("write");
+            let (seed_s, bare_s) = (seed.display().to_string(), bare.display().to_string());
+            test_git(&["-C", &seed_s, "add", "-A"]).expect("add");
+            test_git(&["-C", &seed_s, "commit", "-q", "-m", msg]).expect("commit");
+            test_git(&["-C", &seed_s, "push", "-q", &bare_s, "main"]).expect("push");
+            let head = test_git(&["-C", &bare_s, "rev-parse", "main"]).expect("head");
+            let snap = spawn_core::coord::Sha256::of(head.trim().as_bytes()).to_string();
+            let _ = self
+                .store
+                .record_snapshot(&snap, head.trim(), &snap, &[], &bare_s, 2_000);
+            bare_s
+        }
     }
 
     fn base_planned(mission: &Value) -> Planned<'_> {
@@ -841,6 +942,7 @@ mod tests {
             tasks: Vec::new(),
             landings: Vec::new(),
             intent: Vec::new(),
+            critic_brief: None,
             gaps: std::collections::BTreeMap::new(),
         }
     }
@@ -1265,5 +1367,111 @@ mod tests {
                 && !text.contains("unclassified_events=6"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn critic_brief_injection_and_anti_churn_rule_contract() {
+        let fix = Fixture::new("frontier_critic_brief", &[]);
+        let long_brief = format!(
+            "# Product Critic Brief\n- Add boss lantern bloom shader\n{}",
+            "x".repeat(2200)
+        );
+        fix.commit_main(super::CRITIC_BRIEF, &long_brief, "docs: add critic brief");
+        let dry = plan_mission(
+            &fix.store,
+            fix.mission,
+            true,
+            crate::serve::feature_map::read_map,
+        )
+        .expect("dry run");
+        let text = dry["snapshot"].as_str().unwrap_or_default();
+        let hdr = "External product critic brief (authoritative priority):\n";
+        let (hp, tp, fp) = (
+            text.find(hdr).expect("critic header"),
+            text.find("Truth now:").expect("truth"),
+            text.find("- undefined cap-open").expect("feature list"),
+        );
+        assert!(hp < tp && tp < fp);
+        let body = text[hp + hdr.len()..tp].trim_end();
+        assert!(
+            body.starts_with("# Product Critic Brief\n- Add boss lantern bloom shader")
+                && body.ends_with("...")
+                && body.chars().count() <= super::CRITIC_BRIEF_MAX
+                && text.contains(
+                    "never plan pure defensive `NaN`/fractional/clamp micro-guard filler"
+                )
+        );
+
+        fix.commit_main(super::CRITIC_BRIEF, "   \n\t\n", "docs: clear brief");
+        let blank = plan_mission(
+            &fix.store,
+            fix.mission,
+            true,
+            crate::serve::feature_map::read_map,
+        )
+        .expect("dry blank");
+        assert!(!blank["snapshot"].as_str().unwrap_or_default().contains(hdr));
+    }
+
+    #[test]
+    fn autonomous_planner_wave_circuit_breaker_and_autoclear_contract() {
+        let fix = Fixture::new("frontier_critic_breaker", &[]);
+        crate::grading::init_topdown(&fix.store, false, None).expect("catalog");
+        let mut bare = String::new();
+        for (i, msg) in [
+            "Frontier planner: mission 1, main aaa (task 10)",
+            "Add bell resonance\n\nSpawn-Objective: 1\n",
+            "Frontier planner (repair): mission 1, main bbb (task 11)",
+            "Frontier planner: mission 1, main ccc (task 12)",
+            "Polish lighting (objective 2, task 13)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bare = fix.commit_main("src/a.rs", &format!("pub fn a() {{ let _ = {i}; }}\n"), msg);
+        }
+        assert_eq!(super::consecutive_autonomous_planner_waves(&bare), 2);
+        assert!(fix.due().is_empty() && fix.due().is_empty() && fix.tasks().is_empty());
+        let key = format!("frontier_planner:{}:{}", fix.mission, super::CRITIC_TAG);
+        assert_eq!(
+            fix.alert_states(),
+            [(key.clone(), "open".into(), Value::Null)]
+        );
+
+        fix.commit_main(
+            super::CRITIC_BRIEF,
+            "## Priority\n- Build chapter 2 boss arena\n",
+            "docs: refresh frontier-brief.md with product critique",
+        );
+        assert_eq!(super::consecutive_autonomous_planner_waves(&bare), 0);
+        assert!(fix.due().is_empty());
+        assert_eq!(
+            fix.alert_states(),
+            [(
+                key,
+                "cleared".into(),
+                json!("external product commit landed")
+            )]
+        );
+        assert_eq!(fix.tasks().len(), 1);
+    }
+
+    #[test]
+    fn repair_wave_not_blocked_by_autonomous_wave_cap() {
+        let broken = json!({"id": 1, "title": "Done", "prompt": "p", "feature": "cap-done"});
+        let rep = Fixture::new("frontier_critic_repair_allowed", &[("001.json", broken)]);
+        crate::grading::init_topdown(&rep.store, false, None).expect("catalog");
+        rep.commit_main(
+            "src/a.rs",
+            "pub fn a() { let _ = 1; }\n",
+            "Frontier planner: m1 w1",
+        );
+        let bare = rep.commit_main(
+            "src/a.rs",
+            "pub fn a() { let _ = 2; }\n",
+            "Frontier planner: m1 w2",
+        );
+        assert_eq!(super::consecutive_autonomous_planner_waves(&bare), 2);
+        assert!(rep.pass().expect("repair wave unblocked") && rep.tasks().len() == 1);
     }
 }
