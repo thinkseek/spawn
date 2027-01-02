@@ -159,7 +159,7 @@ export function PageHeader(p: {
       <div
         className={cx(
           "flex min-w-0 max-w-full flex-wrap items-center gap-2",
-          p.leading ? "md:ml-auto" : p.repeatsNav ? "flex-1 justify-start md:flex-initial md:ml-auto md:justify-end" : "ml-auto",
+          p.leading ? "lg:ml-auto" : p.repeatsNav ? "flex-1 justify-start md:flex-initial md:ml-auto md:justify-end" : "ml-auto",
         )}
       >
         {p.children}
