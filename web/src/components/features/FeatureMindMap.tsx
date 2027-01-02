@@ -349,9 +349,9 @@ export function FeatureMindMap({
       // readable minimum scale and top-align so the opened branch stays crisp.
       const portraitReadableFloor =
         isPortrait && portraitExpandedRef.current
-          ? Math.min(scaleX, 0.64)
+          ? Math.min(scaleX, 0.94)
           : isPortrait
-            ? Math.min(scaleX, 0.50)
+            ? Math.min(scaleX, 0.56)
             : MIND_MAP_MIN_ZOOM;
       const rawScale = Math.min(1.25, scaleX, Math.max(scaleY, portraitReadableFloor));
       const scale = Math.max(MIND_MAP_MIN_ZOOM, rawScale);
@@ -1476,6 +1476,12 @@ const MindMapNodeCard = memo(function MindMapNodeCard({
   const displayTitle = mindMapNodeTitle(node, locale, missionHeading);
   const rawTitle = feature ? feature.title : node.title;
   const hoverTitle = displayTitle === rawTitle ? rawTitle : `${displayTitle}\n${rawTitle}`;
+  const normalizeText = (s: string) => s.trim().replace(/[.。!！]+$/u, "").toLowerCase();
+  const distinctSummary =
+    summaryText && normalizeText(summaryText) !== normalizeText(displayTitle)
+      ? summaryText
+      : null;
+  const subtitle = distinctSummary ?? fallbackSubtitle;
 
   return (
     <div
@@ -1629,20 +1635,21 @@ const MindMapNodeCard = memo(function MindMapNodeCard({
                   "font-semibold text-foreground",
                   positioned.compact && positioned.height < 80
                     ? "truncate text-label leading-snug"
-                    : positioned.compact
-                      ? "line-clamp-2 text-label leading-snug"
-                      : "truncate text-label",
+                    : "line-clamp-2 text-label leading-snug",
                 )}
                 title={hoverTitle}
               >
                 {displayTitle}
               </div>
-              {!positioned.compact && (summaryText || fallbackSubtitle) && (
+              {!positioned.compact && subtitle && (
                 <div
-                  className="mt-0.5 line-clamp-2 text-caption leading-[1.35] text-muted-foreground"
-                  title={summaryText ?? fallbackSubtitle ?? undefined}
+                  className={cx(
+                    "mt-0.5 text-caption leading-[1.35] text-muted-foreground",
+                    displayTitle.length > 26 ? "line-clamp-1" : "line-clamp-2",
+                  )}
+                  title={subtitle}
                 >
-                  {summaryText ?? fallbackSubtitle}
+                  {subtitle}
                 </div>
               )}
             </div>

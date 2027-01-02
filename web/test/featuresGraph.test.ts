@@ -149,8 +149,8 @@ test("layoutMindMap yields finite coordinates, bounded vertical portrait expansi
     portrait: true,
     expandedIds: new Set([tree.rootId, "b-0", "c-0"]),
   });
-  assert.equal(portraitExpanded.bounds.width, 360);
-  assert.ok(portraitExpanded.nodeMap["grandchild-0"]);
+  assert.equal(portraitExpanded.bounds.width, 420);
+  assert.ok(portraitExpanded.nodeMap["grandchild-0"] && portraitExpanded.nodeMap["grandchild-0"].height >= 80);
   for (let i = 0; i < portraitExpanded.nodes.length; i += 1) {
     for (let j = i + 1; j < portraitExpanded.nodes.length; j += 1) {
       const a = portraitExpanded.nodes[i];
@@ -232,8 +232,11 @@ function repoUrl(rel: string): URL {
 test("real registry graph builds without throwing", () => {
   const registry = JSON.parse(readFileSync(repoUrl("docs/feature-map/registry.json"), "utf8"));
   const mission = makeMission(registry.features.slice(0, 40));
-  const layout = layoutMindMap(buildFeatureMindMapTree(mission), { width: 1400, height: 900 });
+  const tree = buildFeatureMindMapTree(mission);
+  const layout = layoutMindMap(tree, { width: 1400, height: 900, expandedIds: new Set([tree.rootId]) });
   assert.ok(layout.nodes.length > 0);
+  const desktopFeature = layout.nodes.find((n) => n.node.nodeKind === "feature");
+  assert.ok(desktopFeature && desktopFeature.width >= 290 && desktopFeature.height >= 110);
 });
 
 test("graph indexes and spine labels ignore Object.prototype keys", () => {

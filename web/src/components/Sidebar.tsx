@@ -360,11 +360,39 @@ function MasterAction(p: {
 export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const { t } = useLocale();
   const [railMode, setRailMode] = useStoredChoice("spawn.sidebar.collapsed", ["expanded", "collapsed"] as const, "expanded");
-  const compact = railMode === "collapsed";
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 1024px)").matches
+      : true,
+  );
+  const [tabletCanvasExpanded, setTabletCanvasExpanded] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const sync = () => setIsDesktop(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  useEffect(() => {
+    if (p.view !== "features") setTabletCanvasExpanded(false);
+  }, [p.view]);
+
+  // Below desktop widths (768–1023px tablet), auto-compact the sidebar on the
+  // #/features mindmap canvas so the 224px rail does not squeeze the canvas.
+  const autoCompactCanvas = !isDesktop && p.view === "features";
+  const compact = autoCompactCanvas ? !tabletCanvasExpanded : railMode === "collapsed";
   const toggleLabel = compact ? t("展开侧栏", "Expand sidebar") : t("收起侧栏", "Collapse sidebar");
+  const handleToggle = () => {
+    if (autoCompactCanvas) setTabletCanvasExpanded((prev) => !prev);
+    else setRailMode(compact ? "expanded" : "collapsed");
+  };
 
   return (
     <aside
+      data-sidebar-compact={compact ? "true" : "false"}
       className={cx(
         "hidden shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width] duration-150 md:flex",
         compact ? "w-14" : "w-56 lg:w-60",
@@ -377,17 +405,32 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         )}
       >
         <Brand compact={compact} />
-        <button
-          type="button"
-          onClick={() => setRailMode(compact ? "expanded" : "collapsed")}
-          title={toggleLabel}
-          aria-label={toggleLabel}
-          className={cx(BTN_ICON, "text-faint-foreground", FOCUS_RING_INSET)}
-        >
-          {compact ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
-        </button>
+        {!compact && (
+          <button
+            type="button"
+            onClick={handleToggle}
+            title={toggleLabel}
+            aria-label={toggleLabel}
+            className={cx(BTN_ICON, "text-faint-foreground", FOCUS_RING_INSET)}
+          >
+            <PanelLeftClose size={14} />
+          </button>
+        )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        {compact && (
+          <div className="flex shrink-0 justify-center pt-2">
+            <button
+              type="button"
+              onClick={handleToggle}
+              title={toggleLabel}
+              aria-label={toggleLabel}
+              className={cx(BTN_ICON, "text-faint-foreground", FOCUS_RING_INSET)}
+            >
+              <PanelLeftOpen size={14} />
+            </button>
+          </div>
+        )}
         <MasterAction
           readOnly={p.readOnly ?? false}
           onOpenMaster={p.onOpenMaster}
