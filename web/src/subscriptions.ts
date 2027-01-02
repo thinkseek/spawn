@@ -124,6 +124,7 @@ const readLocalQuota = wObj({
 });
 const localQuotaOf = (raw: unknown) =>
   isRecord(raw) && readOptionalText(raw.node) !== null && readOptionalText(raw.engine) !== null ? readLocalQuota(raw) : null;
+export type LocalQuota = NonNullable<ReturnType<typeof localQuotaOf>>;
 
 const readChannelFields = wObj({
   id: "s",
@@ -376,3 +377,36 @@ export function formatTokenVolume(tokens: number): string {
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
   return String(Math.round(tokens));
 }
+
+const EXPIRING_SOON_WINDOW_MS = 24 * 3_600_000;
+const EXPIRING_SOON_MIN_PCT = 20;
+
+const soonestUpcomingReset = (resets: readonly (number | null | undefined)[], now: number): number | null =>
+  resets.reduce<number | null>(
+    (best, ms) => (typeof ms === "number" && Number.isFinite(ms) && ms > now && (best === null || ms < best) ? ms : best),
+    null,
+  );
+
+const isWindowExpiringSoon = (pct: number | null, resetAtMs: number | null, now: number): boolean =>
+  pct !== null && Number.isFinite(pct) && pct >= EXPIRING_SOON_MIN_PCT &&
+  resetAtMs !== null && Number.isFinite(resetAtMs) && resetAtMs > now && resetAtMs - now < EXPIRING_SOON_WINDOW_MS;
+
+export const isLocalQuotaExpiringSoon = (q: LocalQuota, now: number): boolean =>
+  !q.disabled &&
+  (isWindowExpiringSoon(q.five_hour_pct ?? q.remaining_pct, q.five_hour_reset_at_ms, now) ||
+    isWindowExpiringSoon(q.weekly_pct ?? q.remaining_pct, q.weekly_reset_at_ms, now) ||
+    isWindowExpiringSoon(q.remaining_pct, q.reset_at_ms, now));
+
+export const isChannelExpiringSoon = (ch: UnifiedChannel, now: number): boolean =>
+  ch.state === "active" &&
+  (isWindowExpiringSoon(ch.five_hour_pct ?? ch.weekly_pct, ch.five_hour_reset_at_ms, now) ||
+    isWindowExpiringSoon(ch.weekly_pct ?? ch.five_hour_pct, ch.weekly_reset_at_ms, now));
+
+const sortBySoonest = <T,>(items: readonly T[], resetOf: (item: T) => number | null): T[] =>
+  items.map((item, idx) => ({ item, idx, at: resetOf(item) ?? Number.POSITIVE_INFINITY })).sort((a, b) => a.at - b.at || a.idx - b.idx).map((e) => e.item);
+
+export const sortLocalQuotasByReset = (quotas: readonly LocalQuota[], now: number): LocalQuota[] =>
+  sortBySoonest(quotas, (q) => soonestUpcomingReset([q.reset_at_ms, q.five_hour_reset_at_ms, q.weekly_reset_at_ms], now));
+
+export const sortChannelsByReset = (channels: readonly UnifiedChannel[], now: number): UnifiedChannel[] =>
+  sortBySoonest(channels, (ch) => soonestUpcomingReset([ch.five_hour_reset_at_ms, ch.weekly_reset_at_ms], now));

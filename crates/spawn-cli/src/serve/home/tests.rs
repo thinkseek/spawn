@@ -840,3 +840,72 @@ fn merge_nodes_with_v1_emits_explicit_guardian_fallback_false() {
     assert_eq!(find("n-switched")["guardian"]["fallback"], json!(true));
     assert_eq!(find("n-absent")["guardian"], Value::Null);
 }
+
+#[test]
+fn home_cluster_projects_live_node_slots_and_omits_revoked_nodes() {
+    use super::NodeSlotUsage;
+
+    let mut n252 = v1_node("n252");
+    n252.capacities = Some(json!({
+        "agent_claude": {"free": 26, "total": 32},
+        "agent_agy": {"free": 32, "total": 32},
+        "agent_codex": {"free": 16, "total": 16},
+        "gate_sandbox": {"free": 20, "total": 24}
+    }));
+    let mut n199 = v1_node("n199");
+    n199.capacities = Some(json!({
+        "agent_session": {"free": 44, "total": 48},
+        "gate_sandbox": {"free": 10, "total": 12}
+    }));
+    let mut lost = v1_node("n-lost");
+    lost.last_beat_ms = Some(1_000_000 - 200_000);
+    lost.capacities = Some(json!({"agent_claude": {"free": 1, "total": 4}}));
+    let mut mac24 = v1_node("mac24");
+    mac24.status = spawn_postgres::NodeStatus::Revoked;
+    mac24.degraded = true;
+    let bare = v1_node("n-bare");
+
+    let merged = super::super::merge_nodes_with_v1(
+        json!([{"name": "orb", "state": "revoked", "status": "revoked"}]),
+        &[n252, n199, lost, mac24, bare],
+        1_000_000,
+        0,
+        spawn_postgres::DEFAULT_NODE_LOST_MS,
+        None,
+    );
+    let c = super::fleet::cluster(Some(&merged), NOW);
+    assert!(c.nodes.iter().all(|n| n.name != "mac24" && n.name != "orb"));
+    let by_name = |name: &str| c.nodes.iter().find(|n| n.name == name).unwrap();
+    assert_eq!(
+        by_name("n252").slots,
+        Some(NodeSlotUsage {
+            agent_used: 6,
+            agent_total: 80,
+            gate_used: 4,
+            gate_total: 24,
+        })
+    );
+    assert_eq!(
+        by_name("n199").slots,
+        Some(NodeSlotUsage {
+            agent_used: 4,
+            agent_total: 48,
+            gate_used: 2,
+            gate_total: 12,
+        })
+    );
+    assert_eq!(by_name("n-bare").slots, None);
+    assert_eq!(by_name("n-lost").slots, None);
+    assert!(
+        serde_json::to_value(by_name("n-bare"))
+            .unwrap()
+            .get("slots")
+            .is_none()
+    );
+    let reasons = super::fleet::node_reasons(&c, false);
+    assert!(
+        !reasons
+            .iter()
+            .any(|r| matches!(r, HealthReason::NodeDegraded { .. }))
+    );
+}

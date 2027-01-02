@@ -679,3 +679,56 @@ pub(super) fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a
         .into_iter()
         .flatten()
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(in crate::serve) struct NodeSlotUsage {
+    pub(in crate::serve) agent_used: u64,
+    pub(in crate::serve) agent_total: u64,
+    pub(in crate::serve) gate_used: u64,
+    pub(in crate::serve) gate_total: u64,
+}
+
+fn pool_used_total(pool: &Value) -> Option<(u64, u64)> {
+    let total = pool.get("total").and_then(Value::as_u64)?;
+    let free = pool.get("free").and_then(Value::as_u64).unwrap_or(total);
+    Some((total.saturating_sub(free), total))
+}
+
+pub(super) fn node_slots(node: &Value) -> Option<NodeSlotUsage> {
+    let caps = node
+        .pointer("/heartbeat/capacities")
+        .and_then(Value::as_object)?;
+    let (gate_used, gate_total) = caps
+        .get("gate_sandbox")
+        .and_then(pool_used_total)
+        .unwrap_or((0, 0));
+    let (mut agent_used, mut agent_total) = caps
+        .iter()
+        .filter(|(k, _)| k.starts_with("agent_") && k.as_str() != "agent_session")
+        .filter_map(|(_, v)| pool_used_total(v))
+        .fold((0u64, 0u64), |(u, t), (du, dt)| {
+            (u.saturating_add(du), t.saturating_add(dt))
+        });
+    if agent_total == 0
+        && let Some((u, t)) = caps.get("agent_session").and_then(pool_used_total)
+    {
+        (agent_used, agent_total) = (u, t);
+    }
+    (agent_total > 0 || gate_total > 0).then_some(NodeSlotUsage {
+        agent_used,
+        agent_total,
+        gate_used,
+        gate_total,
+    })
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `serialize_with` passes the field by reference"
+)]
+pub(super) fn serialize_always_on<S: serde::Serializer>(
+    availability: &crate::nodes::availability::NodeAvailability,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(availability.always_on())
+}

@@ -596,19 +596,10 @@ pub(in crate::serve) struct HomeNodeSummary {
     pub(in crate::serve) kind: NodeKind,
     pub(in crate::serve) state: NodeState,
     pub(in crate::serve) last_seen_ms: Option<i64>,
-    #[serde(rename = "always_on", serialize_with = "serialize_always_on")]
+    #[serde(rename = "always_on", serialize_with = "super::serialize_always_on")]
     pub(in crate::serve) availability: NodeAvailability,
-}
-
-#[allow(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde's `serialize_with` passes the field by reference"
-)]
-fn serialize_always_on<S: serde::Serializer>(
-    availability: &NodeAvailability,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_bool(availability.always_on())
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(in crate::serve) slots: Option<super::NodeSlotUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -645,10 +636,12 @@ fn is_cold_standby(node: &Value) -> bool {
 }
 
 fn worker(node: &Value) -> Option<HomeNodeSummary> {
+    if text(node, "status") == Some("revoked") || text(node, "state") == Some("revoked") {
+        return None;
+    }
     let soft_drained = node["effective_drained"] == true;
     let (state, last_seen_ms) = if text(node, "proto") == Some("node-v1") {
         let state = match text(node, "status") {
-            Some("revoked") => return None,
             Some("active") if is_cold_standby(node) => return None,
             _ if node["lost"] == true => NodeState::Lost,
             Some("active") if v1_takes_grants(node, soft_drained) => NodeState::Live,
@@ -663,12 +656,16 @@ fn worker(node: &Value) -> Option<HomeNodeSummary> {
         };
         (state, int(&node["heartbeat"], "at_ms"))
     };
+    let slots = (state != NodeState::Lost)
+        .then(|| super::node_slots(node))
+        .flatten();
     Some(HomeNodeSummary {
         name: str_or(node, "name"),
         kind: NodeKind::Worker,
         state,
         last_seen_ms,
         availability: NodeAvailability::of_node(node),
+        slots,
     })
 }
 
@@ -679,6 +676,7 @@ pub(in crate::serve) fn cluster(nodes: Option<&Value>, now: i64) -> ClusterNodes
         state: NodeState::Live,
         last_seen_ms: Some(now),
         availability: NodeAvailability::AlwaysOn,
+        slots: None,
     };
     let Some(nodes) = nodes else {
         return ClusterNodesSummary {

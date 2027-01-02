@@ -151,6 +151,43 @@ test("subscriptions masking, normalization and formatting", () => {
   assert.equal(SUB.formatMicroUsd(null), "—");
 });
 
+test("subscriptions soonest-reset sorting and <24h expiring-soon highlight", () => {
+  const now = 1_800_000_000_000;
+  const H = 3_600_000;
+  const mkQuota = (profile: string, remaining_pct: number | null, reset_at_ms: number | null, disabled = false): SUB.LocalQuota => ({
+    node: "n252", engine: "agy", profile, family: "gemini",
+    remaining_pct, five_hour_pct: null, weekly_pct: null, disabled, available: !disabled,
+    reset_at_ms, five_hour_reset_at_ms: null, weekly_reset_at_ms: null,
+    account_fp: null, account_label: null, probed_at_ms: now - 1000,
+  });
+  const sorted = SUB.sortLocalQuotasByReset(
+    [
+      mkQuota("null-reset", 90, null),
+      mkQuota("past-reset", 90, now - H),
+      mkQuota("later-48h", 80, now + 48 * H),
+      mkQuota("soon-5h", 98, now + 5 * H),
+      mkQuota("low-3h", 10, now + 3 * H),
+    ],
+    now,
+  );
+  assert.deepEqual(sorted.map((q) => q.profile), ["low-3h", "soon-5h", "later-48h", "null-reset", "past-reset"]);
+  assert.equal(SUB.isLocalQuotaExpiringSoon(mkQuota("soon-5h", 98, now + 5 * H), now), true);
+  assert.equal(SUB.isLocalQuotaExpiringSoon(mkQuota("low-3h", 19, now + 3 * H), now), false);
+  assert.equal(SUB.isLocalQuotaExpiringSoon(mkQuota("later-48h", 98, now + 48 * H), now), false);
+  assert.equal(SUB.isLocalQuotaExpiringSoon(mkQuota("disabled-5h", 98, now + 5 * H, true), now), false);
+  assert.equal(SUB.isLocalQuotaExpiringSoon(mkQuota("past-5h", 98, now - H), now), false);
+
+  const mkCh = (id: string, weekly_pct: number | null, weekly_reset_at_ms: number | null, state: SUB.ChannelState = "active"): SUB.UnifiedChannel => ({
+    id, group: "frontier_core", billing_tier: "fixed_subscription", state, provider: "google", family: "gemini",
+    label: id, account_fp: null, shared_nodes: ["n252"], counted_once: true, active_schedulable: state === "active",
+    weekly_pct, five_hour_pct: null, weekly_reset_at_ms, five_hour_reset_at_ms: null, last_probed_ms: now - 1000, note: null,
+  });
+  const sortedCh = SUB.sortChannelsByReset([mkCh("none", 90, null), mkCh("d2", 90, now + 48 * H), mkCh("h6", 95, now + 6 * H)], now);
+  assert.deepEqual(sortedCh.map((c) => c.id), ["h6", "d2", "none"]);
+  assert.equal(SUB.isChannelExpiringSoon(mkCh("h6", 95, now + 6 * H), now), true);
+  assert.equal(SUB.isChannelExpiringSoon(mkCh("standby", 95, now + 6 * H, "standby_disabled"), now), false);
+});
+
 test("automations board, trigger and publish payloads", () => {
   const board = AU.normalizeAutomationsBoard({});
   assert.deepEqual(board.automations, []);

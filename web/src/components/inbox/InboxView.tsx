@@ -30,7 +30,7 @@ import { commandSummary } from "../../commands";
 import * as fleetApi from "../../fleet";
 import type { Fleet, FleetAgent } from "../../fleet";
 import { relativeTime } from "../../format";
-import { alertTitle, requestReplyFocus, taskLabelText } from "../../home";
+import { alertActionHint, alertTitle, requestReplyFocus, taskLabelText } from "../../home";
 import {
   actionDestination,
   groupOpsAlerts,
@@ -727,6 +727,7 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
         <ul data-testid="inbox-ops-alerts" className="mt-2 space-y-1.5">
           {alerts.map((g) => {
             const label = alertTitle(g, null, locale);
+            const hint = alertActionHint(g, locale);
             const out = dispatch.get(g.id);
             return (
               <li key={g.id} data-ops-key={g.id} className="rounded-control border border-surface-border/70 bg-surface px-2.5 py-2">
@@ -736,6 +737,7 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
                     <span className="tnum shrink-0 rounded-chip bg-wait-tint px-1.5 py-px text-micro font-semibold text-warning">×{g.count}</span>
                   )}
                 </div>
+                {hint && <p className="mt-1 text-micro text-muted-foreground">{hint}</p>}
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                   <a href={g.href} className={cx(BTN_SUBTLE, "bg-inset text-foreground", FOCUS_RING)}>
                     {t("查看详情", "Details")} →

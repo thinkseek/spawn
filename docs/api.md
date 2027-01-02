@@ -567,7 +567,8 @@ empty and is named in `freshness.incomplete`; it never fails the answer.
               | {"kind": "unknown"},                    // the node list could not be read
     "nodes": [{"name": "control-plane", "kind": "control_plane" | "worker",
                "state": "live" | "degraded" | "lost", "last_seen_ms",
-               "always_on": true | false}]   // false: intermittent (issue #622)
+               "always_on": true | false,              // false: intermittent (issue #622)
+               "slots": {"agent_used", "agent_total", "gate_used", "gate_total"}}] // optional, omitted when zero/unavailable
   },
   "supervisor": {
     "state": {"kind": "active", "session_id", "agent_id", "host", "last_seen_ms", "since_ms", "task_label", "summary"}

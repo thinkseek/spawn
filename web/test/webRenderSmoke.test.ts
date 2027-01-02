@@ -1272,7 +1272,32 @@ test("MissionCompletionCard, AgentsNowCard, RootIntentBar, and FeatureMindMap re
   };
   const agHtml = renderAt("en", AgentsNowCard, { model: agentsModel, excludeSessionId: "s-sup", onOpenAgent: noop });
   hasAll(agHtml, ["worker · Core T11", "n252 · codex/m1", "Idle: ", "resident · ops", "Unreachable: ", "agent_lost"]);
-  lacksAll(agHtml, ["agent_supervisor"]);
+  lacksAll(agHtml, ["agent_supervisor", 'data-testid="agents-node-breakdown"']);
+
+  const { ClusterNodesStrip } = await import("../src/components/home/Home.tsx");
+  const cnHtml = renderAt("en", ClusterNodesStrip, {
+    cluster: {
+      topology: { kind: "cluster", control_plane_online: true, workers_online: 2, workers_degraded: 0, workers_offline: 0, total_nodes: 3 },
+      nodes: [
+        { name: "control-plane", kind: "control_plane", state: "live", last_seen_ms: T0, always_on: true },
+        { name: "n252", kind: "worker", state: "live", last_seen_ms: T0, always_on: true, slots: { agent_used: 6, agent_total: 80, gate_used: 4, gate_total: 24 } },
+        { name: "n199", kind: "worker", state: "live", last_seen_ms: T0, always_on: true, slots: { agent_used: 4, agent_total: 48, gate_used: 2, gate_total: 12 } },
+      ],
+    },
+    onShowHardware: noop,
+  });
+  hasAll(cnHtml, ['data-testid="cluster-slots-total"', "Agent 10/128 · Gate 6/36", 'data-testid="node-slots"', "Agent 6/80 · Gate 4/24", "Agent 4/48 · Gate 2/12"]);
+
+  const manyItems = Array.from({ length: 10 }, (_, idx) => ({
+    session_id: `s-hi-${idx}`, agent_id: `agent_hi_${idx}`, role: { kind: "worker" as const },
+    bucket: "running" as const, since_ms: T0, task: null, doing: { kind: "status" as const }, label: `task ${idx}`,
+    remote: { job_id: `j-${idx}`, node: idx < 7 ? "n252" : "n199", engine: idx < 6 ? "claude" : "agy", model: null, task_id: null, mission_id: null, resident_name: null, since_ms: T0, state: "leased" },
+  }));
+  const manyAgHtml = renderAt("en", AgentsNowCard, {
+    model: { running: 10, queued: 0, idle: 0, waiting_human: 0, unreachable: 0, total: 10, items: manyItems },
+    onOpenAgent: noop,
+  });
+  hasAll(manyAgHtml, ['data-testid="agents-node-breakdown"', "n252 ×7", "n199 ×3", "claude ×6", "agy ×4"]);
 
   const map = normalizeFeatureMap({
     generated_at_ms: T0,

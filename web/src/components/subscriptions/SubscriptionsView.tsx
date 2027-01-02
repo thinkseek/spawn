@@ -10,9 +10,13 @@ import {
   formatMicroUsd,
   formatQuotaPct,
   formatTokenVolume,
+  isChannelExpiringSoon,
+  isLocalQuotaExpiringSoon,
   peekSubscriptions,
   peekSubscriptionTraffic,
   poolsSummary,
+  sortChannelsByReset,
+  sortLocalQuotasByReset,
   type QuotaPool,
   type Subscriptions,
   type SubscriptionTraffic,
@@ -21,7 +25,7 @@ import {
 import { useStorePoll } from "../../storePoll";
 import { relativeTime } from "../../format";
 import {
-  Ago, CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, Field, LiveStatus, NoticeBanner, PageShell, StatTile, cx, tr, useLocale, type Locale,
+  Ago, CAPS_LABEL, Card, CardHeader, EmptyState, FOCUS_RING, Field, LiveStatus, NoticeBanner, PageShell, StatTile, cx, tr, useLocale, useNow, type Locale,
 } from "../ui";
 import { Loading, Skeleton } from "../ui/skeleton";
 
@@ -212,29 +216,35 @@ function KeepTopologyGraph(p: { pools: readonly QuotaPool[] }) {
   );
 }
 
+const EXPIRING_CHIP_CLS = "rounded bg-wait-tint px-1.5 py-0.5 text-micro font-semibold text-warning";
+
 function ChannelGrid(p: {
   title: string;
   subtitle: string;
   channels: readonly UnifiedChannel[];
+  now: number;
   testId: string;
 }) {
   const { locale, t } = useLocale();
+  const sorted = sortChannelsByReset(p.channels, p.now);
+  const expiringCount = sorted.filter((ch) => isChannelExpiringSoon(ch, p.now)).length;
   return (
     <Card data-testid={p.testId}>
       <CardHeader
         icon={<Layers size={14} />}
         title={p.title}
-        meta={<span className="tnum text-micro text-muted-foreground">{p.subtitle}</span>}
+        meta={<span className="flex flex-wrap items-center gap-1.5">{expiringCount > 0 && <span data-testid="quota-expiring-summary" className={cx("tnum", EXPIRING_CHIP_CLS)}>{t(`${expiringCount} 项 <24h 临期`, `${expiringCount} expiring <24h`)}</span>}<span className="tnum text-micro text-muted-foreground">{p.subtitle}</span></span>}
       />
-      {p.channels.length === 0 ? (
+      {sorted.length === 0 ? (
         <p className="px-4 py-3 text-caption text-faint-foreground">
           {t("当前分组暂无渠道记录。", "No channels in this category yet.")}
         </p>
       ) : (
         <div className="grid grid-cols-1 gap-2.5 px-3 py-3 sm:grid-cols-2 sm:px-4 sm:py-3.5 lg:grid-cols-3">
-          {p.channels.map((ch) => {
+          {sorted.map((ch) => {
             const pct = ch.weekly_pct ?? ch.five_hour_pct;
             const low = pct !== null && pct <= 15;
+            const expiringSoon = isChannelExpiringSoon(ch, p.now);
             const tone =
               ch.state === "deprecated" || (ch.state === "active" && low)
                 ? "text-warning"
@@ -251,7 +261,7 @@ function ChannelGrid(p: {
               <div
                 key={ch.id}
                 data-channel-card={ch.id}
-                className="flex min-w-0 flex-col gap-2 rounded-control bg-inset/55 p-3"
+                className={cx("flex min-w-0 flex-col gap-2 rounded-control bg-inset/55 p-3", expiringSoon && "ring-1 ring-inset ring-warning/35")}
               >
                 <div className="flex min-w-0 items-baseline justify-between gap-2 text-caption">
                   <span className="truncate font-mono font-medium text-foreground" title={ch.label}>
@@ -270,6 +280,7 @@ function ChannelGrid(p: {
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-1.5 text-micro">
+                  {expiringSoon && <span data-testid="quota-expiring-chip" className={EXPIRING_CHIP_CLS}>{t("P0 临期优先", "Expiring soon")}</span>}
                   <span className={TAG_CLS}>{billingTierLabel(ch.billing_tier, locale)}</span>
                   <span className={cx("rounded px-1.5 py-0.5 text-micro", ch.state === "active" ? "bg-success/15 text-success" : "bg-inset text-muted-foreground")}>
                     {channelStateLabel(ch.state, locale)}
@@ -320,6 +331,7 @@ function ChannelGrid(p: {
 
 export function SubscriptionsView() {
   const { locale, t } = useLocale();
+  const now = useNow(60_000);
   const poll = useStorePoll<Subscriptions>("subscriptions", fetchSubscriptions, 15_000, {
     initial: peekSubscriptions,
   });
@@ -375,6 +387,8 @@ export function SubscriptionsView() {
             const qs = data.quota_summary;
             const frontier = data.channels.filter((c) => c.group === "frontier_core");
             const other = data.channels.filter((c) => c.group !== "frontier_core");
+            const sortedLocalQuotas = sortLocalQuotasByReset(data.local_quotas, now);
+            const expiringLocalCount = sortedLocalQuotas.filter((q) => isLocalQuotaExpiringSoon(q, now)).length;
             return (
               <>
                 {qs && qs.stale_sources.length > 0 && (
@@ -498,12 +512,14 @@ export function SubscriptionsView() {
                       title={t("核心前沿订阅", "Frontier core")}
                       subtitle={t(`Claude · Codex · AGY · ${frontier.length} 账号`, `Claude · Codex · AGY · ${frontier.length}`)}
                       channels={frontier}
+                      now={now}
                     />
                     <ChannelGrid
                       testId="subscriptions-other-grid"
                       title={t("其他渠道", "Other channels")}
                       subtitle={t(`备用 · 按量 · ${other.length} 个`, `Standby · PAYG · ${other.length}`)}
                       channels={other}
+                      now={now}
                     />
                   </>
                 )}
@@ -587,11 +603,14 @@ export function SubscriptionsView() {
                       <ChevronDown size={14} className="text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
                       {t("运维明细", "Operational diagnostics")}
                     </span>
-                    <span className="tnum text-micro text-muted-foreground">
-                      {t(
-                        `${data.counts.pools} 池 · ${data.local_quotas.length} 探针 · ${data.counts.routable_presets}/${data.counts.presets} 预设`,
-                        `${data.counts.pools} pools · ${data.local_quotas.length} probes · ${data.counts.routable_presets}/${data.counts.presets} presets`,
-                      )}
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      {expiringLocalCount > 0 && <span className={cx("tnum", EXPIRING_CHIP_CLS)}>{t(`${expiringLocalCount} 探针 <24h 临期`, `${expiringLocalCount} probe${expiringLocalCount === 1 ? "" : "s"} <24h`)}</span>}
+                      <span className="tnum text-micro text-muted-foreground">
+                        {t(
+                          `${data.counts.pools} 池 · ${data.local_quotas.length} 探针 · ${data.counts.routable_presets}/${data.counts.presets} 预设`,
+                          `${data.counts.pools} pools · ${data.local_quotas.length} probes · ${data.counts.routable_presets}/${data.counts.presets} presets`,
+                        )}
+                      </span>
                     </span>
                   </summary>
                   <div className="flex flex-col gap-4 border-t border-surface-border p-4">
@@ -683,28 +702,33 @@ export function SubscriptionsView() {
             </Card>
 
             <Card>
-              <CardHeader icon={<Server size={14} />} title={t("各机本机订阅配额（官方实时探针）", "Per-node local subscription quotas")} meta={<span className="tnum text-micro text-muted-foreground">{data.local_quotas.length}</span>} />
-              {data.local_quotas.length === 0 ? (
+              <CardHeader
+                icon={<Server size={14} />}
+                title={t("各机本机订阅配额（官方实时探针）", "Per-node local subscription quotas")}
+                meta={<span className="flex flex-wrap items-center gap-1.5">{expiringLocalCount > 0 && <span className={cx("tnum", EXPIRING_CHIP_CLS)}>{t(`${expiringLocalCount} 项 <24h 临期`, `${expiringLocalCount} expiring <24h`)}</span>}<span className="tnum text-micro text-muted-foreground">{sortedLocalQuotas.length}</span></span>}
+              />
+              {sortedLocalQuotas.length === 0 ? (
                 <p className="px-4 py-3 text-caption text-faint-foreground">{t("等待节点心跳上报本机 CLI 配额探针（每 5 分钟本地刷新，零凭据离机）。", "Waiting for local CLI quota probes on node heartbeats (refreshed every 5m locally).")}</p>
               ) : (
                 <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {data.local_quotas.map((q) => {
+                  {sortedLocalQuotas.map((q) => {
                     const knownPct = q.remaining_pct;
                     const pct = q.disabled ? 0 : (knownPct ?? 0);
-                    const familyLabel =
-                      q.family === "gemini"
-                        ? "Gemini"
-                        : q.family === "claude_gpt"
-                          ? "Claude / GPT"
-                          : q.family?.trim() || null;
+                    const expiringSoon = isLocalQuotaExpiringSoon(q, now);
+                    const familyLabel = q.family === "gemini" ? "Gemini" : q.family === "claude_gpt" ? "Claude / GPT" : q.family?.trim() || null;
                     const engineLabel = q.profile?.trim() ? `${q.engine}:${q.profile}` : q.engine;
                     return (
-                      <div key={`${q.node}-${q.engine}-${q.profile}-${q.family}`} className="min-w-0 space-y-2 rounded-control border border-surface-border bg-surface p-3">
+                      <div key={`${q.node}-${q.engine}-${q.profile}-${q.family}`} className={cx("min-w-0 space-y-2 rounded-control border bg-surface p-3", expiringSoon ? "border-warning/40" : "border-surface-border")}>
                         <div className="flex items-baseline justify-between gap-2 text-caption">
                           <span className="truncate font-mono font-medium text-foreground" title={familyLabel ? `${q.node} · ${familyLabel}` : q.node}>
                             {familyLabel ? `${q.node} · ${familyLabel}` : q.node}
                           </span>
-                          <span className={cx("tnum shrink-0 text-micro font-medium", q.available ? "text-success" : "text-warning")}>{q.disabled ? t("已禁用", "disabled") : knownPct === null ? "—" : `${pct}%`}</span>
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            {expiringSoon && <span data-testid="quota-expiring-chip" className={EXPIRING_CHIP_CLS}>{t("P0 临期优先", "Expiring soon")}</span>}
+                            <span className={cx("tnum text-micro font-medium", q.available ? "text-success" : "text-warning")}>
+                              {q.disabled ? t("已禁用", "disabled") : knownPct === null ? "—" : `${pct}%`}
+                            </span>
+                          </span>
                         </div>
                         <div className="h-1.5 w-full overflow-hidden rounded-full bg-inset"><div className={cx("h-full rounded-full", q.available ? "bg-success" : "bg-warning")} style={{ width: `${knownPct === null ? 0 : Math.max(q.available ? 4 : 0, Math.min(100, pct))}%` }} /></div>
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro text-faint-foreground">

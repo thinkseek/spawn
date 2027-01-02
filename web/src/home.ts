@@ -333,21 +333,30 @@ const ALERT_TITLES: Record<string, readonly [en: string, zh: string]> = {
   core_lines_stale: ["Core telemetry lines are stale", "核心遥测指标已过期"],
 };
 
-const UNREAD_TITLE = [
-  "Spawn has read nothing of a transcript since a message was typed",
-  "输入消息后尚未读取到会话日志",
-] as const;
+const UNREAD_TITLE = ["Spawn has read nothing of a transcript since a message was typed", "输入消息后尚未读取到会话日志"] as const;
+const CRITIC_NEEDED_TITLE = ["Anti-churn pause · awaiting external critic brief", "连续自治熔断 · 等待外部产品验收简报"] as const;
+export const CRITIC_BRIEF_PATH = "docs/feature-map/frontier-brief.md";
+
+export const isCriticNeededAlert = (alert: Pick<Alert, "kind"> & Partial<Pick<Alert, "key">>): boolean =>
+  alert.kind === "frontier_planner_stuck" && typeof alert.key === "string" && alert.key.includes(":critic_needed");
+
+export const alertActionHint = (alert: Pick<Alert, "kind"> & Partial<Pick<Alert, "key">>, locale: Locale = "en"): string | null =>
+  isCriticNeededAlert(alert)
+    ? locale === "zh"
+      ? `请刷新 ${CRITIC_BRIEF_PATH} 或合入外部产品验收波次后自动解除`
+      : `Refresh ${CRITIC_BRIEF_PATH} or land a product wave to resume`
+    : null;
 
 export function alertTitle(
-  alert: Pick<Alert, "kind" | "subject"> & Partial<Pick<Alert, "evidence">>,
+  alert: Pick<Alert, "kind" | "subject"> & Partial<Pick<Alert, "key" | "evidence">>,
   named: string | null = null,
   locale: Locale = "en",
 ): string {
   const evidence = (alert.evidence ?? null) as { read_since_typed?: unknown } | null;
   const unread = alert.kind === "message_not_taken" && evidence?.read_since_typed === 0;
   const pair = unread ? UNREAD_TITLE : (Object.hasOwn(ALERT_TITLES, alert.kind) ? ALERT_TITLES[alert.kind] : undefined);
-  const title = pair ? pair[locale === "zh" ? 1 : 0] : alert.kind.replaceAll("_", " ");
-  return `${title} · ${named ?? alert.subject}`;
+  const titlePair = isCriticNeededAlert(alert) ? CRITIC_NEEDED_TITLE : pair;
+  return `${titlePair ? titlePair[locale === "zh" ? 1 : 0] : alert.kind.replaceAll("_", " ")} · ${named ?? alert.subject}`;
 }
 
 export function conflictText(conflicts: number, earlier = 0, locale: Locale = "en"): string | null {

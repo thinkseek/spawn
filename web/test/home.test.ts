@@ -6,26 +6,33 @@ import { test } from "node:test";
 import {
   MISSION_BADGE,
   bucketWords,
+  clusterSlotTotals,
   clusterWords,
   diagnosticHref,
+  formatNodeSlots,
   gib,
+  groupOpsAlerts,
   homeAgentName,
   normalizeHome,
   reasonTone,
   reasonWords,
   subjectWords,
+  summarizeActiveAgents,
   supervisorBadge,
   supervisorLine,
 } from "../src/homeModel.ts";
 import { handlerDisplay } from "../src/taskRecovery.ts";
 import {
+  CRITIC_BRIEF_PATH,
   ageText,
   agentMatches,
+  alertActionHint,
   alertTitle,
   conflictText,
   currentToolText,
   escalationTitle,
   humanizeEscalationLine,
+  isCriticNeededAlert,
   localizeEscalationLabel,
   oneLine,
   shortAgentId,
@@ -239,4 +246,54 @@ test("diagnosticHref and reasonWords map every route and locale cleanly", () => 
   assert.equal(reasonWords({ kind: "freshness_stale", sources: ["nodes", "missions"] }, "zh").text, "部分数据未读到：节点、任务");
   assert.equal(reasonWords({ kind: "freshness_stale", sources: ["nodes", "missions"] }, "en").text, "Not read now: nodes, missions");
   assert.match(reasonWords({ kind: "low_disk", label: "/data01", free_bytes: 2 * 1024 ** 3, warn_bytes: 10 * 1024 ** 3 }, "en").text, /2\.0 GiB free/);
+});
+
+test("node slot formatting, critic_needed alert copy, and active-agent breakdown", () => {
+  assert.equal(formatNodeSlots(null), null);
+  assert.equal(formatNodeSlots({ agent_used: 0, agent_total: 0, gate_used: 0, gate_total: 0 }), null);
+  assert.equal(formatNodeSlots({ agent_used: 6, agent_total: 80, gate_used: 4, gate_total: 24 }), "Agent 6/80 · Gate 4/24");
+  assert.equal(formatNodeSlots({ agent_used: 2, agent_total: 4, gate_used: 0, gate_total: 0 }), "Agent 2/4");
+  assert.deepEqual(
+    clusterSlotTotals([
+      { state: "live", slots: { agent_used: 6, agent_total: 80, gate_used: 4, gate_total: 24 } },
+      { state: "live", slots: { agent_used: 4, agent_total: 48, gate_used: 2, gate_total: 12 } },
+      { state: "lost", slots: { agent_used: 2, agent_total: 4, gate_used: 1, gate_total: 2 } },
+    ]),
+    { agent_used: 10, agent_total: 128, gate_used: 6, gate_total: 36 },
+  );
+
+  const criticAlert = { key: "frontier_planner:7:critic_needed", kind: "frontier_planner_stuck", subject: "mission #7" };
+  const stuckAlert = { key: "frontier_planner:7:deadbeef", kind: "frontier_planner_stuck", subject: "mission #7" };
+  assert.equal(isCriticNeededAlert(criticAlert), true);
+  assert.equal(isCriticNeededAlert(stuckAlert), false);
+  assert.equal(alertTitle(criticAlert, null, "zh"), "连续自治熔断 · 等待外部产品验收简报 · mission #7");
+  assert.equal(alertTitle(criticAlert, null, "en"), "Anti-churn pause · awaiting external critic brief · mission #7");
+  assert.equal(alertTitle(stuckAlert, null, "zh"), "任务线前沿规划器受阻 · mission #7");
+  assert.ok(alertActionHint(criticAlert, "zh")?.includes(CRITIC_BRIEF_PATH));
+  assert.ok(alertActionHint(criticAlert, "en")?.includes(CRITIC_BRIEF_PATH));
+  assert.equal(alertActionHint(stuckAlert, "en"), null);
+  const grouped = groupOpsAlerts([{ kind: "ops_alert", alerts: [criticAlert, stuckAlert] }]);
+  assert.equal(grouped.length, 2);
+  assert.match(alertTitle(grouped[0]!, null, "en"), /Anti-churn pause/);
+  const sw = subjectWords(
+    {
+      tone: "know",
+      agent_id: null,
+      session_id: null,
+      subject: { kind: "alert", alert_key: criticAlert.key, alert_kind: criticAlert.kind, subject: criticAlert.subject, text: "paused" },
+    },
+    "en",
+    0,
+  );
+  assert.match(sw.title, /Anti-churn pause/);
+  assert.ok(sw.detail?.includes(CRITIC_BRIEF_PATH));
+
+  const breakdown = summarizeActiveAgents([
+    { remote: { job_id: "1", node: "n252", engine: "claude", model: null, task_id: null, mission_id: null, resident_name: null, since_ms: null, state: "leased" } },
+    { remote: { job_id: "2", node: "n252", engine: "agy", model: null, task_id: null, mission_id: null, resident_name: null, since_ms: null, state: "leased" } },
+    { remote: { job_id: "3", node: "n199", engine: "claude", model: null, task_id: null, mission_id: null, resident_name: null, since_ms: null, state: "leased" } },
+    { remote: null },
+  ]);
+  assert.deepEqual(breakdown.nodes, [{ label: "n252", count: 2 }, { label: "n199", count: 1 }]);
+  assert.deepEqual(breakdown.engines, [{ label: "claude", count: 2 }, { label: "agy", count: 1 }]);
 });
