@@ -2142,6 +2142,7 @@
         "crates/spawn-core/src/control/error.rs",
         "crates/spawn-core/src/control/experiment_ledger.rs",
         "crates/spawn-core/src/evolve/adversary.rs",
+        "crates/spawn-core/src/evolve/islands.rs",
         "crates/spawn-core/src/evolve/mod.rs",
         "crates/spawn-core/tests/evolve.rs",
         "crates/spawn-core/src/control/follow_up_records.rs",
