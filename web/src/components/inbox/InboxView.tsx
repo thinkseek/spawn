@@ -302,7 +302,7 @@ function ReplyComposer(p: {
           "Type your decision or reply using the context above… (Enter to send, Shift+Enter for newline)",
         )}
         className={cx(
-          "min-h-[3.25rem] min-w-0 flex-1 resize-y rounded-control border border-surface-border bg-page-canvas px-3 py-2 text-label text-foreground",
+          "min-h-[3.25rem] min-w-0 flex-1 resize-none rounded-control border border-surface-border bg-page-canvas px-3 py-2 text-label text-foreground",
           "placeholder:text-faint-foreground disabled:opacity-60",
           FOCUS_RING,
         )}
@@ -713,7 +713,7 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
           <Wrench size={13} className="text-warning" aria-hidden="true" />
           {t("运维告警与自愈（统一处置）", "Ops alerts & self-healing")}
         </h2>
-        <a href="#/fleet/session_supervisor" className={cx("text-micro font-medium text-info hover:underline", FOCUS_RING)}>
+        <a href="#/fleet/session_supervisor" className={cx("inline-flex items-center rounded-chip text-micro font-medium text-info hover:underline pointer-coarse:min-h-11 pointer-coarse:px-1.5", FOCUS_RING)}>
           {t("主控会话 →", "Supervisor session →")}
         </a>
       </div>
@@ -762,8 +762,8 @@ function OpsAlertCenter({ home, readOnly }: { home: Home | null; readOnly: boole
           <p className="text-micro font-medium text-muted-foreground">{t(`运维自愈中（${healing.length} 类）`, `Self-healing (${healing.length})`)}</p>
           <ul data-testid="inbox-ops-healing" className="mt-1.5 space-y-1.5">
             {healing.map((g) => (
-              <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption">
-                <a href={g.href} className={cx("min-w-0 flex-1 truncate font-medium text-foreground hover:underline", FOCUS_RING)} title={alertTitle(g, null, locale)}>
+              <li key={g.id} className="flex flex-wrap items-center gap-1.5 rounded-control bg-surface px-2.5 py-1.5 text-caption pointer-coarse:py-0.5">
+                <a href={g.href} className={cx("inline-flex min-w-0 flex-1 items-center truncate font-medium text-foreground hover:underline pointer-coarse:min-h-11", FOCUS_RING)} title={alertTitle(g, null, locale)}>
                   {alertTitle(g, null, locale)}
                 </a>
                 {g.count > 1 && <span className="tnum text-micro text-muted-foreground">×{g.count}</span>}
@@ -970,6 +970,9 @@ export function InboxView(p: InboxViewProps) {
   const selectedMissionId = selectedLinked?.missionId;
   const selectedDestination = selectedItem ? actionDestination(selectedItem) : null;
   const { working, snoozed, settled } = attention.sections;
+  const opsAlertCount = useMemo(() => groupOpsAlerts(home?.system_status.reasons ?? []).length, [home?.system_status.reasons]);
+  const opsHealingCount = useMemo(() => groupOpsHandling(home?.system_status.ops_handling ?? []).length, [home?.system_status.ops_handling]);
+  const hasOpsActivity = opsAlertCount > 0 || opsHealingCount > 0;
   const nothingOpen = acts.length === 0 && knows.length === 0 && sent.length === 0;
 
   return (
@@ -1090,6 +1093,13 @@ export function InboxView(p: InboxViewProps) {
                   );
                 })}
               </ul>
+            ) : tab === "act" && hasOpsActivity ? (
+              <p className="rounded-control border border-dashed border-surface-border bg-inset/40 px-3 py-2.5 text-caption text-muted-foreground">
+                {t(
+                  "暂无需要人工拍板的对话事项，可在上方一键交主控排查运维告警。",
+                  "No human approvals waiting — handle open ops alerts above or hand them to the supervisor.",
+                )}
+              </p>
             ) : (
               <div className="rounded-control border border-dashed border-surface-border bg-inset/40 px-4 py-6 text-center">
                 <CheckCircle2 size={20} className="mx-auto text-success" aria-hidden="true" />
@@ -1139,7 +1149,7 @@ export function InboxView(p: InboxViewProps) {
               </div>
 
               {/* Scrollable Rich Context */}
-              <div key={selectedItem.key} className="isolate min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-6 sm:p-5 sm:pb-8">
+              <div key={selectedItem.key} className="isolate min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-8 sm:p-5 sm:pb-10">
                 <div className="mx-auto flex max-w-4xl flex-col gap-4">
                   {sent.length > 0 && (
                     <div
@@ -1249,7 +1259,7 @@ export function InboxView(p: InboxViewProps) {
 
               {/* Sticky Bottom Decision Dock */}
               <div ref={dockRef} data-testid="inbox-action-dock"
-                className="relative z-10 max-h-[45%] shrink-0 overflow-auto border-t border-surface-border bg-surface px-4 py-3 shadow-[0_-4px_12px_-4px_rgba(0,0,0,0.12)] sm:px-6">
+                className="relative z-10 max-h-[45%] shrink-0 overflow-auto border-t border-surface-border bg-surface px-4 py-3 shadow-[0_-8px_20px_-8px_rgba(0,0,0,0.14)] sm:px-6">
                 <div className="mx-auto max-w-4xl">
                   <div className="flex flex-wrap items-center gap-2">
                     {selectedItem.tone === "know" ? (
@@ -1296,26 +1306,40 @@ export function InboxView(p: InboxViewProps) {
             </>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
-              <div className="flex size-12 items-center justify-center rounded-card border border-surface-border bg-surface text-success shadow-card">
-                {nothingOpen ? <CheckCircle2 size={22} /> : <Inbox size={22} />}
+              <div
+                className={cx(
+                  "flex size-12 items-center justify-center rounded-card border border-surface-border bg-surface shadow-card",
+                  nothingOpen && opsAlertCount > 0 ? "text-warning" : "text-success",
+                )}
+              >
+                {nothingOpen && opsAlertCount > 0 ? <Wrench size={22} /> : nothingOpen ? <CheckCircle2 size={22} /> : <Inbox size={22} />}
               </div>
               <h2 className="mt-4 text-title-sm font-semibold text-foreground">
-                {nothingOpen
-                  ? t("所有待处理事项已清空", "Inbox zero — nothing waiting on you")
-                  : t("从左侧选择一项查看完整上下文", "Select an item on the left to inspect full context")}
+                {nothingOpen && opsAlertCount > 0
+                  ? t(`暂无人工拍板事项 · ${opsAlertCount} 类运维告警待处置`, `No human approvals · ${opsAlertCount} ops alert group${opsAlertCount === 1 ? "" : "s"} open`)
+                  : nothingOpen && opsHealingCount > 0
+                    ? t(`暂无人工拍板事项 · ${opsHealingCount} 类运维自愈中`, `No human approvals · ${opsHealingCount} ops item${opsHealingCount === 1 ? "" : "s"} self-healing`)
+                    : nothingOpen
+                      ? t("所有待处理事项已清空", "Inbox zero — nothing waiting on you")
+                      : t("从左侧选择一项查看完整上下文", "Select an item on the left to inspect full context")}
               </h2>
               <p className="mt-1.5 max-w-md text-caption text-muted-foreground">
-                {working.length > 0
+                {nothingOpen && opsAlertCount > 0
                   ? t(
-                      `当前有 ${working.length} 个 Agent 正在自主执行中，无需你介入。`,
-                      `${working.length} agent${working.length === 1 ? "" : "s"} currently working autonomously.`,
+                      "左侧已按告警类型去重聚合，可直接点击「交主控排查」发起自动排查与自愈，或按分类直达硬件与存储诊断。",
+                      "Ops alerts are deduplicated on the left — click Hand to supervisor to drive automated remediation, or open diagnostics directly.",
                     )
-                  : snoozed.length + settled.length > 0
+                  : working.length > 0
                     ? t(
-                        `已延后 ${snoozed.length} 项 · 已知悉 ${settled.length} 项，可在左侧随时唤醒。`,
-                        `${snoozed.length} snoozed · ${settled.length} acknowledged — wake anytime from the left.`,
+                        `当前有 ${working.length} 个 Agent 正在自主执行中，无需你介入。`,
+                        `${working.length} agent${working.length === 1 ? "" : "s"} currently working autonomously.`,
                       )
-                    : t("有需要你决策、审批或回复的事项时，会带着完整上下文出现在这里。", "Decisions, approvals, and agent questions will appear here with full context.")}
+                    : snoozed.length + settled.length > 0
+                      ? t(
+                          `已延后 ${snoozed.length} 项 · 已知悉 ${settled.length} 项，可在左侧随时唤醒。`,
+                          `${snoozed.length} snoozed · ${settled.length} acknowledged — wake anytime from the left.`,
+                        )
+                      : t("有需要你决策、审批或回复的事项时，会带着完整上下文出现在这里。", "Decisions, approvals, and agent questions will appear here with full context.")}
               </p>
               {onBackToHome && (
                 <button

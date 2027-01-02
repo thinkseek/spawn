@@ -204,34 +204,36 @@ export function AttentionEntryBanner(p: {
     <section
       aria-label={t("待处理事项提醒", "Pending actions reminder")}
       data-testid="home-attention-banner"
-      className="flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-card border border-warning/30 bg-wait-tint/70 px-3.5 py-2.5 shadow-card sm:flex-nowrap sm:px-4"
+      className="flex flex-col gap-2 rounded-card border border-warning/30 bg-wait-tint/70 px-3.5 py-2.5 shadow-card sm:flex-row sm:items-center sm:gap-x-2.5 sm:px-4"
     >
-      <span
-        className={cx(
-          "inline-flex shrink-0 items-center gap-1.5 rounded-chip px-2 py-0.5 text-caption font-semibold ring-1 ring-inset ring-warning/25",
-          TONE_CHIP.warn,
-        )}
-      >
-        <CircleAlert size={13} className="shrink-0" aria-hidden="true" />
-        <span className="tnum">
-          {t(`${count} 项待你处理`, `${count} item${count === 1 ? "" : "s"} waiting on you`)}
-        </span>
-      </span>
-      {summary && (
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1.5 sm:flex-nowrap">
         <span
-          className="order-3 block w-full min-w-0 break-words text-body font-medium text-foreground sm:order-none sm:w-auto sm:flex-1 sm:truncate"
-          title={summary}
+          className={cx(
+            "inline-flex shrink-0 items-center gap-1.5 rounded-chip px-2 py-0.5 text-caption font-semibold ring-1 ring-inset ring-warning/25",
+            TONE_CHIP.warn,
+          )}
         >
-          {summary}
+          <CircleAlert size={13} className="shrink-0" aria-hidden="true" />
+          <span className="tnum">
+            {t(`${count} 项待你处理`, `${count} item${count === 1 ? "" : "s"} waiting on you`)}
+          </span>
         </span>
-      )}
+        {summary && (
+          <span
+            className="block w-full min-w-0 break-words text-body font-medium text-foreground sm:w-auto sm:flex-1 sm:truncate"
+            title={summary}
+          >
+            {summary}
+          </span>
+        )}
+      </div>
       <button
         type="button"
         data-testid="home-open-inbox"
         onClick={() => onOpenInbox(lead?.key ?? null)}
         className={cx(
           BTN_PRIMARY,
-          "ml-auto h-8 shrink-0 gap-1.5 px-3 pointer-coarse:h-11",
+          "h-8 w-full shrink-0 gap-1.5 px-3 pointer-coarse:h-11 sm:ml-auto sm:w-auto",
           FOCUS_RING,
         )}
       >
@@ -450,17 +452,19 @@ export function SystemStatusHero(p: {
     );
   }
 
+  const showToneBadge = !(bannerShown && status.tone === "attention" && otherReasons.length === 0 && opsGroups.length === 0);
+
   return (
     <section
       aria-label={t("系统状态总览", "System status overview")}
       data-testid="home-system-hero"
       className="rounded-card border border-surface-border bg-surface p-3.5 shadow-card sm:p-4"
     >
-      <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
         <div className="flex min-w-0 items-center gap-2">
           <Activity size={16} className="shrink-0 text-muted-foreground" aria-hidden="true" />
           <h2 className="text-title font-semibold tracking-tight text-foreground">{t("系统状态", "System Status")}</h2>
-          {!(bannerShown && status.tone === "attention" && otherReasons.length === 0 && opsGroups.length === 0) && (
+          {showToneBadge && (
             <span
               data-testid="system-tone"
               className={cx("inline-flex items-center gap-1 rounded-chip px-2 py-0.5 text-caption font-semibold", toneMeta.pill)}
@@ -470,18 +474,20 @@ export function SystemStatusHero(p: {
             </span>
           )}
         </div>
-        <div className="w-full sm:ml-auto sm:w-auto flex flex-wrap items-center gap-2">
-          {hostSummary && (
-            <a
-              href="#/hardware"
-              title={t("查看硬件与资源", "Open Hardware")}
-              className={cx("tnum inline-flex items-center gap-1 rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2.5", FOCUS_RING)}
-            >
-              <span>{hostSummary}</span>
-              <ArrowRight size={10} className="shrink-0 opacity-60" aria-hidden="true" />
-            </a>
-          )}
-        </div>
+        {hostSummary && (
+          <a
+            href="#/hardware"
+            title={t("查看硬件与资源", "Open Hardware")}
+            className={cx(
+              "tnum inline-flex max-w-full items-center gap-1 rounded-chip bg-inset px-2 py-0.5 text-micro text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2.5",
+              showToneBadge ? "w-full justify-between sm:ml-auto sm:w-auto sm:justify-start" : "ml-auto",
+              FOCUS_RING,
+            )}
+          >
+            <span className="truncate">{hostSummary}</span>
+            <ArrowRight size={10} className="shrink-0 opacity-60" aria-hidden="true" />
+          </a>
+        )}
       </div>
 
       {otherReasons.length > 0 && (
@@ -522,32 +528,32 @@ export function SystemStatusHero(p: {
               opsGroups.length > 0 ? "border-warning/25 bg-wait-tint/40" : "border-surface-border bg-inset/50",
             )}
           >
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1.5 text-caption">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-caption">
               {opsGroups.length > 0 && (
                 <>
                   <span className={cx(PILL, TONE_CHIP.warn, "shrink-0")}>
                     {t(`${opsGroups.length} 类运维告警`, `${opsGroups.length} ops alert${opsGroups.length === 1 ? "" : "s"}`)}
                   </span>
-                  <span className="min-w-0 truncate font-medium text-foreground" title={opsPreviewText(opsGroups, locale)}>
+                  <span className="min-w-0 break-words font-medium text-foreground line-clamp-2 sm:line-clamp-none sm:truncate" title={opsPreviewText(opsGroups, locale)}>
                     {opsPreviewText(opsGroups, locale)}
                   </span>
                 </>
               )}
-              {opsHandling.length > 0 &&
-                opsToggle(
-                  opsGroups.length > 0
-                    ? t(`另有 ${opsHandling.length} 项运维自愈中`, `${opsHandling.length} more auto-handling`)
-                    : t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`),
-                )}
+              {opsGroups.length === 0 && opsHandling.length > 0 &&
+                opsToggle(t(`${opsHandling.length} 项运维自愈中`, `${opsHandling.length} auto-handling`))}
             </div>
-            <a
-              href="#/inbox"
-              data-testid="home-ops-inbox-link"
-              className={cx(BTN_PRIMARY, "h-8 justify-center gap-1 self-start sm:self-auto pointer-coarse:h-11", FOCUS_RING)}
-            >
-              <span>{t("统一查看与处置", "View & handle in Inbox")}</span>
-              <ArrowRight size={12} aria-hidden="true" />
-            </a>
+            <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+              {opsGroups.length > 0 && opsHandling.length > 0 &&
+                opsToggle(t(`另有 ${opsHandling.length} 项运维自愈中`, `${opsHandling.length} more auto-handling`))}
+              <a
+                href="#/inbox"
+                data-testid="home-ops-inbox-link"
+                className={cx(BTN_PRIMARY, "ml-auto h-8 justify-center gap-1 pointer-coarse:h-11 sm:ml-0", FOCUS_RING)}
+              >
+                <span>{t("统一查看与处置", "View & handle in Inbox")}</span>
+                <ArrowRight size={12} aria-hidden="true" />
+              </a>
+            </div>
           </div>
           {opsOpen && opsHandling.length > 0 && <OpsHandlingPanel items={opsHandling} />}
         </div>
