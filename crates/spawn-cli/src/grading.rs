@@ -21,6 +21,7 @@ use crate::{Flags, open_store};
 #[cfg(test)]
 #[path = "grading/canary_routing_tests.rs"]
 mod canary_routing_tests;
+#[rustfmt::skip]
 pub(crate) mod canary_routing_verified;
 pub(crate) mod drift_matrix;
 pub(crate) mod eval_router;
@@ -31,6 +32,7 @@ pub(crate) mod pillars;
 pub(crate) mod resource_routing;
 pub(crate) mod semantic_classifier;
 pub(crate) mod telemetry;
+#[rustfmt::skip]
 pub(crate) mod three_pillar_score_verified;
 
 pub(crate) const USAGE: &str = "usage:
