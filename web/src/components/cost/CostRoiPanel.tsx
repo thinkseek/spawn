@@ -166,7 +166,7 @@ export function CostRoiPanel({
           }
         />
         <div className="space-y-3.5 p-4">
-          <p className="text-body font-medium text-foreground">{win.summary}</p>
+          <p className="max-w-prose text-body font-medium text-foreground">{win.summary}</p>
 
           {/* Two-layer scope bridge: reconciles Cost Overview (fleet ledger) with Thread ROI (n252 PR delivery). */}
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
@@ -196,7 +196,7 @@ export function CostRoiPanel({
                 <button
                   type="button"
                   onClick={onOpenOverview}
-                  className={cx("inline-flex shrink-0 items-center gap-1 text-micro font-medium text-accent-ink hover:underline", FOCUS_RING)}
+                  className={cx("sp-touch-hit inline-flex h-6 shrink-0 items-center gap-1 rounded-control px-1.5 text-micro font-medium text-accent-ink hover:underline pointer-coarse:h-7", FOCUS_RING)}
                 >
                   <span>{t("看分账", "Ledger")}</span>
                   <ArrowUpRight size={12} aria-hidden="true" />
@@ -238,7 +238,7 @@ export function CostRoiPanel({
               leverTile,
               {
                 k: t("可收口浪费热点", "Actionable waste"),
-                v: anomalyCount === 0 ? t("0 项", "0") : t(`${anomalyCount} 项`, `${anomalyCount}`),
+                v: anomalyCount === 0 ? t("0项", "0") : t(`${anomalyCount}项`, `${anomalyCount}`),
                 sub:
                   anomalyCount === 0
                     ? t("无超长上下文或工具刷屏", "No marathons or tool bloat")
@@ -288,17 +288,17 @@ export function CostRoiPanel({
                       ? t(`落地 ${m.landed} 次 · ${formatUsd(m.usd_per_landing ?? null)}/次`, `${m.landed} landed · ${formatUsd(m.usd_per_landing ?? null)}/ea`)
                       : t("本窗暂无落地", "0 landed in window")}
                   </span>
-                  <span className="flex items-center gap-2">
+                  <span className="flex items-center gap-2.5">
                     {onSelectMission && (
                       <button
                         type="button"
                         onClick={() => onSelectMission(m.mission)}
-                        className={cx("font-medium text-accent-ink hover:underline", FOCUS_RING)}
+                        className={cx("sp-touch-hit inline-flex h-6 items-center rounded-control px-1 font-medium text-accent-ink hover:underline pointer-coarse:h-7", FOCUS_RING)}
                       >
                         {t("账本明细", "Ledger")}
                       </button>
                     )}
-                    <a href={`#/missions?mission=${m.mission}`} className={cx("text-muted-foreground hover:text-foreground hover:underline", FOCUS_RING)}>
+                    <a href={`#/missions?mission=${m.mission}`} className={cx("sp-touch-hit inline-flex h-6 items-center rounded-control px-1 text-muted-foreground hover:text-foreground hover:underline pointer-coarse:h-7", FOCUS_RING)}>
                       {t("项目页", "Project")}
                     </a>
                   </span>
@@ -315,14 +315,54 @@ export function CostRoiPanel({
           title={t("业务方向研发投入与 PR 产出（点击展开真实会话）", "Workstream Token Spend vs PR Output (Click Row for Threads)")}
           meta={<span className="tnum text-micro text-faint-foreground">{t(`${win.directions.length} 个方向 · 共 ${win.total_merged_prs} PR/提交`, `${win.directions.length} workstreams · ${win.total_merged_prs} PRs`)}</span>}
         />
-        <div className="overflow-x-auto">
+        <ul className="divide-y divide-border/50 md:hidden">
+          {win.directions.map((d) => {
+            const fp = pct(d.free_cheap_tokens, d.total_tokens);
+            const rt = roiTierMeta(d.roi_tier, t);
+            const open = openDir === d.id;
+            return (
+              <li key={d.id} className="min-w-0">
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  onClick={() => setOpenDir(open ? null : d.id)}
+                  className={cx("flex w-full min-w-0 flex-col gap-1.5 px-4 py-3 text-left transition-colors hover:bg-surface-hover", FOCUS_RING)}
+                >
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium text-foreground">
+                      {open ? <ChevronDown size={13} className="shrink-0 text-muted-foreground" /> : <ChevronRight size={13} className="shrink-0 text-muted-foreground" />}
+                      <span className="min-w-0 truncate" title={d.label}>{d.label}</span>
+                      <span className="tnum shrink-0 font-mono text-micro font-normal text-faint-foreground">({d.threads})</span>
+                    </span>
+                    <Badge tone={rt.tone} className="shrink-0">{rt.text}</Badge>
+                  </div>
+                  <div className="tnum flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-micro">
+                    <span className="flex items-center gap-2 text-foreground">
+                      <span>{compactCount(d.total_tokens)} <span className={fp >= 70 ? "text-success" : fp < 45 ? "text-destructive" : "text-warning"}>({fp}%)</span></span>
+                      <span className="flex h-1.5 w-14 overflow-hidden rounded-full bg-inset">
+                        {fp > 0 && <span className="h-full bg-success" style={{ width: `${fp}%` }} />}
+                        {fp < 100 && <span className="h-full bg-destructive" style={{ width: `${100 - fp}%` }} />}
+                      </span>
+                    </span>
+                    <span className="text-foreground">
+                      {d.merged_prs > 0 ? `${d.merged_prs} PR · ${compactCount(d.tokens_per_pr)}/PR` : <span className="text-faint-foreground">{t("间接产出", "Indirect")}</span>}
+                    </span>
+                  </div>
+                  {d.model_mix && <div className="min-w-0 truncate text-micro text-muted-foreground" title={d.model_mix}>{d.model_mix}</div>}
+                </button>
+                {open && <div className="bg-inset/20 px-4 py-2.5"><CaseList cases={d.top_cases} emptyText={t("无样本", "No threads")} /></div>}
+              </li>
+            );
+          })}
+        </ul>
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full border-collapse text-left text-caption">
             <thead>
               <tr className="border-b border-surface-border text-micro text-faint-foreground">
                 <th className="px-4 py-2 font-medium">{t("业务方向", "Workstream")}</th>
-                <th className="px-3 py-2 font-medium">{t("评价", "Status")}</th>
-                <th className="px-3 py-2 text-right font-medium">{t("消耗 & 低成本占比", "Tokens & Free%")}</th>
-                <th className="px-3 py-2 text-right font-medium">{t("合并产出 / 均耗", "PRs & Tok/PR")}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t("评价", "Status")}</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t("消耗 & 低成本占比", "Tokens & Free%")}</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t("合并产出 / 均耗", "PRs & Tok/PR")}</th>
                 <th className="px-4 py-2 font-medium">{t("主力模型", "Primary Models")}</th>
               </tr>
             </thead>
@@ -341,15 +381,15 @@ export function CostRoiPanel({
                           <span className="tnum font-mono text-micro font-normal text-faint-foreground">({d.threads})</span>
                         </span>
                       </td>
-                      <td className="px-3 py-2"><Badge tone={rt.tone} className="shrink-0">{rt.text}</Badge></td>
-                      <td className="tnum px-3 py-2 text-right font-mono">
+                      <td className="whitespace-nowrap px-3 py-2"><Badge tone={rt.tone} className="shrink-0">{rt.text}</Badge></td>
+                      <td className="tnum whitespace-nowrap px-3 py-2 text-right font-mono">
                         <div className="text-foreground">{compactCount(d.total_tokens)} <span className={fp >= 70 ? "text-success" : fp < 45 ? "text-destructive" : "text-warning"}>({fp}%)</span></div>
                         <div className="ml-auto mt-1 flex h-1.5 w-24 overflow-hidden rounded-full bg-inset">
                           {fp > 0 && <span className="h-full bg-success" style={{ width: `${fp}%` }} />}
                           {fp < 100 && <span className="h-full bg-destructive" style={{ width: `${100 - fp}%` }} />}
                         </div>
                       </td>
-                      <td className="tnum px-3 py-2 text-right font-mono text-foreground">
+                      <td className="tnum whitespace-nowrap px-3 py-2 text-right font-mono text-foreground">
                         {d.merged_prs > 0 ? `${d.merged_prs} PR · ${compactCount(d.tokens_per_pr)}/PR` : <span className="text-faint-foreground">{t("间接产出", "Indirect")}</span>}
                       </td>
                       <td className="max-w-[280px] truncate px-4 py-2 text-muted-foreground" title={d.model_mix}>{d.model_mix}</td>
@@ -377,15 +417,50 @@ export function CostRoiPanel({
             ) : undefined
           }
         />
-        <div className="overflow-x-auto">
+        <ul className="divide-y divide-border/50 md:hidden">
+          {win.models.map((m) => {
+            const mt = modelTierMeta(m.tier, m.multiplier_x10, t);
+            const open = openModel === m.model;
+            return (
+              <li key={m.model} className="min-w-0">
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  onClick={() => setOpenModel(open ? null : m.model)}
+                  className={cx("flex w-full min-w-0 flex-col gap-1.5 px-4 py-3 text-left transition-colors hover:bg-surface-hover", FOCUS_RING)}
+                >
+                  <div className="flex min-w-0 items-center justify-between gap-2">
+                    <span className="flex min-w-0 items-center gap-1.5 text-caption font-medium text-foreground">
+                      {open ? <ChevronDown size={13} className="shrink-0 text-muted-foreground" /> : <ChevronRight size={13} className="shrink-0 text-muted-foreground" />}
+                      <span className="min-w-0 truncate" title={m.model}>{m.model}</span>
+                    </span>
+                    <Badge tone={mt.tone} className="shrink-0">{mt.text}</Badge>
+                  </div>
+                  <div className="tnum flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-micro">
+                    <span className="text-faint-foreground">{m.channel} · <span className="font-mono">{m.threads} / {m.calls}</span></span>
+                    <span className="flex items-center gap-2 font-mono text-foreground">
+                      <span>{compactCount(m.total_tokens)} <span className="text-faint-foreground">({m.share_pct}%)</span></span>
+                      {hasArkQuota && m.ark_weighted_tokens > 0 && (
+                        <span className={m.ark_share_pct >= 40 ? "font-semibold text-destructive" : "text-muted-foreground"}>Ark {m.ark_share_pct}%</span>
+                      )}
+                    </span>
+                  </div>
+                  {m.top_directions && <div className="min-w-0 truncate text-micro text-muted-foreground" title={m.top_directions}>{m.top_directions}</div>}
+                </button>
+                {open && <div className="bg-inset/20 px-4 py-2.5"><CaseList cases={m.top_cases} emptyText={t("无样本", "No threads")} /></div>}
+              </li>
+            );
+          })}
+        </ul>
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full border-collapse text-left text-caption">
             <thead>
               <tr className="border-b border-surface-border text-micro text-faint-foreground">
                 <th className="px-4 py-2 font-medium">{t("模型与通道", "Model & Channel")}</th>
-                <th className="px-3 py-2 font-medium">{t("成本档位", "Tier")}</th>
-                <th className="px-3 py-2 text-right font-medium">{t("用量 (占比)", "Tokens (Share)")}</th>
-                {hasArkQuota && <th className="px-3 py-2 text-right font-medium">{t("Ark 套餐占比", "Ark Quota")}</th>}
-                <th className="px-3 py-2 text-right font-medium">{t("线程 / 调用", "Threads")}</th>
+                <th className="whitespace-nowrap px-3 py-2 font-medium">{t("成本档位", "Tier")}</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t("用量 (占比)", "Tokens (Share)")}</th>
+                {hasArkQuota && <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t("Ark 套餐占比", "Ark Quota")}</th>}
+                <th className="whitespace-nowrap px-3 py-2 text-right font-medium">{t("线程 / 调用", "Threads")}</th>
                 <th className="px-4 py-2 font-medium">{t("主要用在哪些方向", "Primary Workstreams")}</th>
               </tr>
             </thead>
@@ -403,14 +478,14 @@ export function CostRoiPanel({
                           <span className="text-micro font-normal text-faint-foreground">· {m.channel}</span>
                         </span>
                       </td>
-                      <td className="px-3 py-2"><Badge tone={mt.tone} className="shrink-0">{mt.text}</Badge></td>
-                      <td className="tnum px-3 py-2 text-right font-mono text-foreground">{compactCount(m.total_tokens)} <span className="text-faint-foreground">({m.share_pct}%)</span></td>
+                      <td className="whitespace-nowrap px-3 py-2"><Badge tone={mt.tone} className="shrink-0">{mt.text}</Badge></td>
+                      <td className="tnum whitespace-nowrap px-3 py-2 text-right font-mono text-foreground">{compactCount(m.total_tokens)} <span className="text-faint-foreground">({m.share_pct}%)</span></td>
                       {hasArkQuota && (
-                        <td className={cx("tnum px-3 py-2 text-right font-mono", m.ark_share_pct >= 40 ? "font-semibold text-destructive" : "text-muted-foreground")}>
+                        <td className={cx("tnum whitespace-nowrap px-3 py-2 text-right font-mono", m.ark_share_pct >= 40 ? "font-semibold text-destructive" : "text-muted-foreground")}>
                           {m.ark_weighted_tokens > 0 ? `${m.ark_share_pct}%` : "—"}
                         </td>
                       )}
-                      <td className="tnum px-3 py-2 text-right font-mono text-muted-foreground">{m.threads} / {m.calls}</td>
+                      <td className="tnum whitespace-nowrap px-3 py-2 text-right font-mono text-muted-foreground">{m.threads} / {m.calls}</td>
                       <td className="max-w-[320px] truncate px-4 py-2 text-muted-foreground" title={m.top_directions}>{m.top_directions}</td>
                     </tr>
                     {open && (
@@ -429,14 +504,14 @@ export function CostRoiPanel({
           icon={<AlertTriangle size={14} />}
           title={t("可整改浪费热点（超长上下文 / 工具刷屏 / 高倍误用）", "Actionable Waste Hotspots")}
           meta={
-            <div className="flex flex-wrap gap-1" role="group" aria-label={t("筛选异常类型", "Filter hotspots")}>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("筛选异常类型", "Filter hotspots")}>
               {([
                 ["all", t(`全部 (${anomalyCount})`, `All (${anomalyCount})`)],
                 ["marathon", t(`超长上下文 (${win.marathons.length})`, `Marathons (${win.marathons.length})`)],
                 ["bloat", t(`工具刷屏 (${win.tool_bloat.length})`, `Tool bloat (${win.tool_bloat.length})`)],
                 ["gpt62", t(`高倍误用 (${misuseCases.length})`, `Misuse (${misuseCases.length})`)],
               ] as const).map(([id, lbl]) => (
-                <button key={id} type="button" onClick={() => setAnomalyTab(id)} className={cx("tnum rounded-chip border px-2 py-0.5 text-micro transition-colors", FOCUS_RING, anomalyTab === id ? "border-foreground/30 bg-inset font-medium text-foreground" : "border-surface-border text-muted-foreground hover:bg-surface-hover")}>
+                <button key={id} type="button" onClick={() => setAnomalyTab(id)} className={cx("sp-touch-hit tnum inline-flex h-6 items-center rounded-chip border px-2 text-micro transition-colors pointer-coarse:h-7 pointer-coarse:px-2.5", FOCUS_RING, anomalyTab === id ? "border-foreground/30 bg-inset font-medium text-foreground" : "border-surface-border text-muted-foreground hover:bg-surface-hover")}>
                   {lbl}
                 </button>
               ))}
@@ -557,7 +632,7 @@ export function CostRoiPanel({
                 ) : (
                   <table className="w-full border-collapse text-left text-micro">
                     <thead>
-                      <tr className="border-b border-surface-border text-faint-foreground">
+                      <tr className="border-b border-surface-border whitespace-nowrap text-faint-foreground">
                         <th className="py-1.5 pr-2 font-medium">{t("仓库 · 类型", "Repo · Kind")}</th>
                         <th className="py-1.5 pr-2 font-medium">{t("模型", "Model")}</th>
                         <th className="py-1.5 pr-2 text-right font-medium">{t("样本", "n")}</th>
@@ -566,7 +641,7 @@ export function CostRoiPanel({
                         <th className="py-1.5 text-right font-medium">{t("成功率", "Pass")}</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-border/40 font-mono tnum">
+                    <tbody className="divide-y divide-border/40 whitespace-nowrap font-mono tnum">
                       {win.model_bench.map((b, i) => (
                         <tr key={i} className="hover:bg-surface-hover">
                           <td className="py-1.5 pr-2 text-foreground">{b.repo} · {b.task_kind === "coding" ? t("编码", "code") : t("评审", "rev")}</td>
