@@ -439,12 +439,12 @@ export function HardwareView({
           ? t("内存：未上报", "Memory: unreported")
           : data.summary.standby_nodes > 0
             ? t(
-                `内存已上报 ${memReported}/${scopedNodes.length}（含 ${data.summary.standby_nodes} 台冷备）`,
-                `Memory reported ${memReported}/${scopedNodes.length} (${data.summary.standby_nodes} standby)`,
+                `内存已上报 ${memReported}/${scopedNodes.length} · ${data.summary.standby_nodes} 冷备`,
+                `Memory ${memReported}/${scopedNodes.length} · ${data.summary.standby_nodes} standby`,
               )
             : t(
-                `内存已上报 ${memReported}/${scopedNodes.length}（部分节点未上报）`,
-                `Memory reported ${memReported}/${scopedNodes.length} (partial)`,
+                `内存已上报 ${memReported}/${scopedNodes.length}`,
+                `Memory reported ${memReported}/${scopedNodes.length}`,
               )
         : data.summary.standby_nodes > 0
           ? t(

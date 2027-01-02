@@ -352,6 +352,11 @@ function MissionBar(p: {
   );
 
   const titleText = displayMissionName(mission, locale);
+  const summaryCounts = [
+    inFlightCount > 0 ? { key: "active", text: t(`${inFlightCount} 在途`, `${inFlightCount} active`), accent: false } : null,
+    reviewableTasks.length > 0 ? { key: "verify", text: t(`${reviewableTasks.length} 待验收`, `${reviewableTasks.length} to verify`), accent: true } : null,
+    landedTasks.length > 0 ? { key: "delivered", text: t(`${landedTasks.length} 已交付`, `${landedTasks.length} delivered`), accent: false } : null,
+  ].filter((item): item is { key: string; text: string; accent: boolean } => item !== null);
   return (
     <section
       aria-label={t(`项目 ${titleText}`, `Project ${titleText}`)}
@@ -369,15 +374,16 @@ function MissionBar(p: {
             <span aria-hidden="true" className={cx("size-1.5 rounded-full", tone?.dot ?? "bg-faint-foreground")} />
             {tone ? t(tone.zh, tone.en) : t("未知", state)}
           </span>
-          <span className="tnum flex shrink-0 items-center gap-1.5 text-micro font-normal text-faint-foreground">
-            <span>{t(`${inFlightCount} 进行中`, `${inFlightCount} active`)}</span>
-            <span>·</span>
-            <span className={reviewableTasks.length > 0 ? "font-semibold text-success" : undefined}>
-              {t(`${reviewableTasks.length} 待验收`, `${reviewableTasks.length} to verify`)}
+          {summaryCounts.length > 0 && (
+            <span className="tnum flex shrink-0 items-center gap-1.5 text-micro font-normal text-faint-foreground">
+              {summaryCounts.map((item, idx) => (
+                <span key={item.key} className="inline-flex items-center gap-1.5">
+                  {idx > 0 && <span aria-hidden="true">·</span>}
+                  <span className={item.accent ? "font-semibold text-success" : undefined}>{item.text}</span>
+                </span>
+              ))}
             </span>
-            <span>·</span>
-            <span>{t(`${landedTasks.length} 已交付`, `${landedTasks.length} delivered`)}</span>
-          </span>
+          )}
         </h2>
         <div
           data-allow-x-scroll=""

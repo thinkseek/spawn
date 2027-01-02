@@ -337,9 +337,8 @@ export function FeatureMindMap({
       const isPortrait = rect.width < rect.height * 1.35;
       setPortrait(isPortrait);
       const { x: left, y: top, width, height } = layoutSizeRef.current;
-      const topHud = el.querySelector("[data-mindmap-top-hud]")?.clientHeight ?? 0;
+      const topPad = floatingTopHudBottom(el, rect) + 12;
       const bottomHud = floatingBottomHudHeight(el);
-      const topPad = topHud + 12;
       const bottomPad = bottomHud + 20;
       const sidePad = 16;
       const availW = Math.max(120, rect.width - sidePad * 2);
@@ -429,10 +428,9 @@ export function FeatureMindMap({
         ? { x: overlay.left - rect.left, y: overlay.top - rect.top, width: overlay.width, height: overlay.height }
         : null,
     );
-    const topHud = el.querySelector("[data-mindmap-top-hud]")?.clientHeight ?? 0;
+    const topPad = floatingTopHudBottom(el, rect) + 12;
     const bottomCovered = Boolean(overlay && overlay.top < rect.bottom - 10 && overlay.left <= rect.left + 10);
     const bottomHud = bottomCovered ? 0 : floatingBottomHudHeight(el);
-    const topPad = topHud + 12;
     const bottomPad = bottomHud + 12;
     return {
       x: base.x,
@@ -1192,6 +1190,11 @@ export function FeatureMindMap({
       )}
     </div>
   );
+}
+
+function floatingTopHudBottom(el: HTMLElement, rect: DOMRect): number {
+  const hud = el.querySelector("[data-mindmap-top-hud]");
+  return hud ? Math.max(0, hud.getBoundingClientRect().bottom - rect.top) : 0;
 }
 
 function floatingBottomHudHeight(el: HTMLElement): number {
