@@ -1,0 +1,11 @@
+[Unit]
+Description=Spawn: 6-hour standing RSI evolve patrol timer
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

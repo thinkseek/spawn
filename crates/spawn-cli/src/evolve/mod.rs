@@ -3,6 +3,7 @@
 //! - `spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [options]`
 
 mod adversary;
+mod patrol;
 #[cfg(test)]
 mod tests;
 mod worktree;
@@ -32,6 +33,7 @@ use crate::config::{env_value, home_dir, read_token_file};
 pub(crate) const USAGE: &str = "usage: spawn evolve verify-cairn (--cand <file.ca> [--contract <spec.ca>] [--no-total-rules] | --all [--repo <dir>] [--concurrency <K>] [--require-total-rules]) [--json]\n       \
     spawn evolve audit-verifier --code <file> --eval-cmd <cmd> [--max-mutants <N>] [--min-kill-pct <P>] [--concurrency <K>] [--workspace <repo> --target <rel>] [--json]\n       \
     spawn evolve red-team --code <file> --spec <md> --vault <json> [--red-team-model <m>] [--judge-models <csv>] [--count <N>] [--exclude-cases <csv>] [--api-url <url>] [--json]\n       \
+    spawn evolve patrol [--repo <dir>] [--state-dir <dir>] [--red-team-count <N>] [--red-team-every-hours <H>] [--skip-red-team] [--api-url <url>] [--json]\n       \
     spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <auto|N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--red-team-models <csv>] [--judge-models <csv>] [--adversarial-vault <json>] [--red-team-every <R>] [--exclude-cases <csv>] [--workspace <repo> --target <rel>] [--state <json>] [--api-url <url>] [--out <json>]";
 
 pub(super) const DEFAULT_API_URL: &str =
@@ -71,6 +73,7 @@ pub(crate) fn command(args: &[String]) -> Result<i32, String> {
         Some((v, rest)) if v == "verify-cairn" => verify_cairn_cmd(rest),
         Some((v, rest)) if v == "audit-verifier" => adversary::audit_verifier_cmd(rest),
         Some((v, rest)) if v == "red-team" => adversary::red_team_cmd(rest),
+        Some((v, rest)) if v == "patrol" => patrol::patrol_cmd(rest),
         Some((v, rest)) if v == "run" => run_evolve_cmd(rest),
         Some((v, _)) if matches!(v.as_str(), "-h" | "--help") => {
             println!("{USAGE}");
