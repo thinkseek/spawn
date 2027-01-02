@@ -2,6 +2,10 @@
 //! - `spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]`
 //! - `spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [options]`
 
+#[cfg(test)]
+mod tests;
+mod worktree;
+
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -25,7 +29,7 @@ use spawn_core::evolve::{
 use crate::config::{env_value, home_dir, read_token_file};
 
 pub(crate) const USAGE: &str = "usage: spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]\n       \
-    spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--state <json>] [--api-url <url>] [--out <json>]";
+    spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--workspace <repo> --target <rel>] [--state <json>] [--api-url <url>] [--out <json>]";
 
 const DEFAULT_API_URL: &str = "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
 const SYS_PROMPT: &str = "You are Spawn's native evolutionary compiler. Maximize primary, tail, \
@@ -191,10 +195,45 @@ struct EvalOutput {
     error: Option<String>,
 }
 
-fn run_eval_cmd(eval_cmd: &str, code: &str, split: &str) -> EvalOutput {
+#[derive(Clone)]
+pub(super) struct EvalTarget {
+    pub(super) eval_cmd: String,
+    pub(super) workspace: Option<PathBuf>,
+    pub(super) target_rel: Option<String>,
+    pub(super) worktree_root: PathBuf,
+}
+
+fn run_eval(target: &EvalTarget, code: &str, split: &str) -> EvalOutput {
     let t0 = Instant::now();
+    let wt = match &target.workspace {
+        Some(repo) => {
+            let files = match worktree::parse_candidate_files(code, target.target_rel.as_deref()) {
+                Ok(f) => f,
+                Err(e) => {
+                    return EvalOutput {
+                        error: Some(e),
+                        ..Default::default()
+                    };
+                }
+            };
+            match worktree::DisposableWorktree::create(repo, &target.worktree_root, &files) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    return EvalOutput {
+                        error: Some(e),
+                        ..Default::default()
+                    };
+                }
+            }
+        }
+        None => None,
+    };
     let mut cmd = Command::new("sh");
-    cmd.args(["-c", eval_cmd]).env("SPAWN_EVOLVE_SPLIT", split);
+    cmd.args(["-c", &target.eval_cmd])
+        .env("SPAWN_EVOLVE_SPLIT", split);
+    if let Some(ref w) = wt {
+        cmd.current_dir(w.path());
+    }
     let Ok(out) = run_cmd_stdin(&mut cmd, code.as_bytes()) else {
         return EvalOutput {
             error: Some("eval-cmd failed".into()),
@@ -438,7 +477,7 @@ fn mk_cand(
 
 struct RunConfig {
     spec: String,
-    eval_cmd: String,
+    target: EvalTarget,
     api_url: String,
     budget: u32,
     islands: usize,
@@ -502,7 +541,7 @@ fn execute_planned(task: &PlannedTask, cfg: &RunConfig) -> TaskOutcome {
         };
     }
     TaskOutcome::Evaluated {
-        ev: run_eval_cmd(&cfg.eval_cmd, &code, "dev"),
+        ev: run_eval(&cfg.target, &code, "dev"),
         code,
         hyp,
     }
@@ -612,7 +651,15 @@ fn parse_run_config(args: &[String]) -> Result<(RunConfig, String, Vec<String>),
         .collect();
     let cfg = RunConfig {
         spec,
-        eval_cmd,
+        target: EvalTarget {
+            eval_cmd,
+            workspace: flag(args, "--workspace").map(PathBuf::from),
+            target_rel: flag(args, "--target"),
+            worktree_root: flag(args, "--worktree-root").map_or_else(
+                || std::env::temp_dir().join("spawn-evolve-wt"),
+                PathBuf::from,
+            ),
+        },
         api_url: flag(args, "--api-url").unwrap_or_else(|| DEFAULT_API_URL.into()),
         budget: parse_u("--budget", 6),
         islands: (parse_u("--islands", 3) as usize).max(1),
@@ -640,7 +687,7 @@ fn init_run_state(cfg: &RunConfig, seed: String, models: Vec<String>) -> Result<
             next_cid: ck.next_cid,
         });
     }
-    let sev = run_eval_cmd(&cfg.eval_cmd, &seed, "dev");
+    let sev = run_eval(&cfg.target, &seed, "dev");
     if !sev.ok {
         return Err(format!(
             "seed dev eval failed: {}",
@@ -717,8 +764,12 @@ fn run_evolve_cmd(args: &[String]) -> Result<i32, String> {
         .clone();
     let (holdout, bootstrap) = match flag(args, "--holdout-cmd") {
         Some(hc) => {
-            let base_h = run_eval_cmd(&hc, &st.seed_code, "holdout");
-            let champ_h = run_eval_cmd(&hc, &champ.code, "holdout");
+            let ht = EvalTarget {
+                eval_cmd: hc,
+                ..cfg.target.clone()
+            };
+            let base_h = run_eval(&ht, &st.seed_code, "holdout");
+            let champ_h = run_eval(&ht, &champ.code, "holdout");
             let bs = if !base_h.case_verdicts.is_empty()
                 && base_h.case_verdicts.len() == champ_h.case_verdicts.len()
             {

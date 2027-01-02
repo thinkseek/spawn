@@ -918,6 +918,8 @@
         "crates/spawn-cli/src/commands/queue.rs",
         "crates/spawn-cli/src/commands/swe_dataset.rs",
         "crates/spawn-cli/src/evolve/mod.rs",
+        "crates/spawn-cli/src/evolve/tests.rs",
+        "crates/spawn-cli/src/evolve/worktree.rs",
         "crates/spawn-cli/src/commands/swe_dataset_tests.rs",
         "crates/spawn-cli/tests/swe_dataset.rs",
         "crates/spawn-cli/src/config.rs",

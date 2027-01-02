@@ -118,6 +118,11 @@ fn extracts_fenced_code_and_hypothesis() {
     let raw = "Hypothesis: fold passes into single scan\n```rust\nfn f(x: i32) -> i32 { x }\n```\n";
     assert_eq!(extract_hypothesis(raw), "fold passes into single scan");
     assert_eq!(extract_fenced_code(raw), "fn f(x: i32) -> i32 { x }");
+    let unclosed = "Hypothesis: truncated fence\n```rust\nfn g(x: i32) -> i32 { x + 1 }\n";
+    assert_eq!(
+        extract_fenced_code(unclosed),
+        "fn g(x: i32) -> i32 { x + 1 }"
+    );
 }
 
 #[test]
