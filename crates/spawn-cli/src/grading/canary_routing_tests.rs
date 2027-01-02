@@ -7,8 +7,9 @@ use spawn_core::grading::{
 };
 
 use super::canary_routing_verified::{
-    SpawnCanaryRoutingCanaryVerdict as Verdict, spawn_canary_routing_canary_context_allowed,
-    spawn_canary_routing_decide_canary_admissibility,
+    SpawnCanaryRoutingCanaryAdmissibilityInput as CanaryInput,
+    SpawnCanaryRoutingCanaryVerdict as Verdict, SpawnCanaryRoutingPresetReadiness as Readiness,
+    spawn_canary_routing_canary_context_allowed, spawn_canary_routing_decide_canary_admissibility,
 };
 use super::resource_routing::{AsyncCanaryInputs, select_async_canary_preset};
 
@@ -63,26 +64,26 @@ fn canary_routing_verified_kernel_enforces_all_invariants() {
                     for elapsed in [0i64, 999, 1_000, 5_000] {
                         for in_flight in [-1, 0, 1, 2] {
                             for peer_suff in [false, true] {
-                                for (routable, cooling) in
-                                    [(true, false), (false, false), (true, true), (false, true)]
+                                for preset_readiness in
+                                    [Readiness::Ready, Readiness::NotRoutable, Readiness::Cooling]
                                 {
                                     let v = spawn_canary_routing_decide_canary_admissibility(
-                                        target_grade,
-                                        preset_grade,
-                                        urgency_async,
-                                        interval,
-                                        elapsed,
-                                        in_flight,
-                                        peer_suff,
-                                        routable,
-                                        cooling,
+                                        CanaryInput {
+                                            target_grade,
+                                            preset_grade,
+                                            urgency_async,
+                                            reprobe_interval_ms: interval,
+                                            elapsed_ms: elapsed,
+                                            in_flight,
+                                            peer_evidence_sufficient: peer_suff,
+                                            preset_readiness,
+                                        },
                                     );
                                     let expected_allowed = urgency_async
                                         && (1..=2).contains(&target_grade)
                                         && interval > 0
                                         && interval < i64::MAX
-                                        && routable
-                                        && !cooling
+                                        && preset_readiness == Readiness::Ready
                                         && preset_grade == target_grade
                                         && in_flight == 0
                                         && !peer_suff

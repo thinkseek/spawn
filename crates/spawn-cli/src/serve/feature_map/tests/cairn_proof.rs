@@ -225,7 +225,7 @@ fn assert_all_real_ok(summary: &Value) {
     assert_eq!(summary["ops_count"], json!(5));
     assert_eq!(
         summary["ir_sha256"],
-        json!("97f00d5f1d2b358b19cab52e288f450973c898e63a32635bdb7a9246c969226b")
+        json!("80ccbb8bebb114f96af7da5057c47a8b12ada5b74545301cc76b8a7e148acaa4")
     );
     assert_eq!(summary["verified_cases"], json!(1652));
     let names: Vec<&str> = summary["unit_names"]

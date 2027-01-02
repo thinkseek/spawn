@@ -38,7 +38,7 @@ mod follow_up_cli;
 mod follow_up_files;
 mod gate;
 mod gc;
-mod grading;
+pub mod grading;
 mod guardian_judge;
 mod integrate;
 mod judge_watch;

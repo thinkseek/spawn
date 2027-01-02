@@ -39,42 +39,77 @@ impl SpawnCanaryRoutingCanaryVerdict {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SpawnCanaryRoutingPresetReadiness {
+    Ready = 0,
+    NotRoutable = 1,
+    Cooling = 2,
+}
+
+impl SpawnCanaryRoutingPresetReadiness {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
+        match v {
+            0 => ::core::option::Option::Some(Self::Ready),
+            1 => ::core::option::Option::Some(Self::NotRoutable),
+            2 => ::core::option::Option::Some(Self::Cooling),
+            _ => ::core::option::Option::None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnCanaryRoutingCanaryAdmissibilityInput {
+    pub target_grade: i32,
+    pub preset_grade: i32,
+    pub urgency_async: bool,
+    pub reprobe_interval_ms: i64,
+    pub elapsed_ms: i64,
+    pub in_flight: i32,
+    pub peer_evidence_sufficient: bool,
+    pub preset_readiness: SpawnCanaryRoutingPresetReadiness,
+}
+
 pub fn spawn_canary_routing_canary_context_allowed(target_grade: i32, urgency_async: bool, reprobe_interval_ms: i64) -> bool {
     if !urgency_async {
         return false;
     }
-    if target_grade < 1i32 || target_grade > 2i32 {
+    if target_grade <= 0i32 || target_grade >= 3i32 {
         return false;
     }
-    !(reprobe_interval_ms <= 0i64 || reprobe_interval_ms >= 9_223_372_036_854_775_807_i64)
+    !(reprobe_interval_ms <= 0i64 || reprobe_interval_ms == 9_223_372_036_854_775_807_i64)
 }
 
-pub fn spawn_canary_routing_decide_canary_admissibility(target_grade: i32, preset_grade: i32, urgency_async: bool, reprobe_interval_ms: i64, elapsed_ms: i64, in_flight: i32, peer_evidence_sufficient: bool, routable: bool, cooling: bool) -> SpawnCanaryRoutingCanaryVerdict {
-    if !urgency_async {
+pub fn spawn_canary_routing_decide_canary_admissibility(input: SpawnCanaryRoutingCanaryAdmissibilityInput) -> SpawnCanaryRoutingCanaryVerdict {
+    if !input.urgency_async {
         return SpawnCanaryRoutingCanaryVerdict::RejectInteractive;
     }
-    if target_grade < 1i32 || target_grade > 2i32 {
+    if input.target_grade <= 0i32 || input.target_grade >= 3i32 {
         return SpawnCanaryRoutingCanaryVerdict::RejectTargetL3;
     }
-    if reprobe_interval_ms <= 0i64 || reprobe_interval_ms >= 9_223_372_036_854_775_807_i64 {
+    if input.reprobe_interval_ms <= 0i64 || input.reprobe_interval_ms == 9_223_372_036_854_775_807_i64 {
         return SpawnCanaryRoutingCanaryVerdict::RejectIntervalOff;
     }
-    if !routable {
+    if input.preset_readiness == SpawnCanaryRoutingPresetReadiness::NotRoutable {
         return SpawnCanaryRoutingCanaryVerdict::RejectNotRoutable;
     }
-    if cooling {
+    if input.preset_readiness == SpawnCanaryRoutingPresetReadiness::Cooling {
         return SpawnCanaryRoutingCanaryVerdict::RejectCooling;
     }
-    if preset_grade != target_grade {
+    if input.preset_grade != input.target_grade {
         return SpawnCanaryRoutingCanaryVerdict::RejectGradeMismatch;
     }
-    if in_flight != 0i32 {
+    if input.in_flight != 0i32 {
         return SpawnCanaryRoutingCanaryVerdict::RejectInFlight;
     }
-    if peer_evidence_sufficient {
+    if input.peer_evidence_sufficient {
         return SpawnCanaryRoutingCanaryVerdict::RejectEvidenceSufficient;
     }
-    if elapsed_ms < reprobe_interval_ms {
+    if input.elapsed_ms < input.reprobe_interval_ms {
         return SpawnCanaryRoutingCanaryVerdict::RejectIntervalNotElapsed;
     }
     SpawnCanaryRoutingCanaryVerdict::CanaryAllowed
