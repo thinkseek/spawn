@@ -132,6 +132,14 @@ pub(super) fn assign_routed(
             );
         }
         let model = model(flags)?;
+        crate::grading::active_model_policy()
+            .check(
+                direct_engine
+                    .as_deref()
+                    .unwrap_or(spawn_core::driver::DEFAULT),
+                direct_label.as_deref().or(Some(model.as_str())),
+            )
+            .into_result()?;
         let (mission, kind, worker) = target()?;
         let task = place(&Assignment {
             again: flags.switch("again"),
@@ -313,11 +321,15 @@ fn route_explicit(
         }
     }
     let raw_catalog = store.grading_catalog().se()?;
+    let policy = crate::grading::active_model_policy();
+    if let Some(p) = preset.and_then(|id| raw_catalog.iter().find(|p| p.preset_id == id)) {
+        crate::grading::enforce_preset(p, &policy)?;
+    }
     let catalog = if preset.is_none() {
         let nodes = store.nodes_v1().unwrap_or_default();
         crate::grading::resource_routing::filter_catalog_by_live_nodes(raw_catalog, &nodes, now_ms)
     } else {
-        raw_catalog
+        policy.filter_presets(raw_catalog)
     };
     let in_flight = store.grading_in_flight().unwrap_or_default();
     route_preset_balanced_at(
@@ -856,7 +868,8 @@ pub(crate) fn quality_reroute(
         return Ok(None);
     }
     let rejections = u32::try_from(routed.quality_rejections.saturating_add(1)).unwrap_or(1);
-    let catalog = store.grading_catalog().se()?;
+    let catalog =
+        crate::grading::active_model_policy().filter_presets(store.grading_catalog().se()?);
     let now_ms = crate::grading::now_ms();
     if preset_holds(current, routed.difficulty, rejections, &catalog, now_ms) {
         return Ok(None);
@@ -879,7 +892,8 @@ pub(crate) fn continuation_route(
         return Ok(None);
     };
     let rejections = u32::try_from(routed.quality_rejections).unwrap_or(0);
-    let catalog = store.grading_catalog().se()?;
+    let catalog =
+        crate::grading::active_model_policy().filter_presets(store.grading_catalog().se()?);
     let now_ms = crate::grading::now_ms();
     Ok(Some(
         route_preset_at(

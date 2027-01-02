@@ -84,6 +84,20 @@ fn coze_2_2_turbo_volcengine_rates_match() {
 }
 
 #[test]
+fn kimi_k3_2_flash_volcengine_rates_match() {
+    for model in [
+        "kimi-k3-2-flash",
+        "kimi-k3-2-flash-261221",
+        "passthrough/kimi-k3-2-flash-261221",
+        "kimi-k3.2-flash",
+        "passthrough/kimi-k3.2-flash-261221",
+        "ark/kimi-k3.2-flash",
+    ] {
+        assert_rates(model, [0.30, 1.20, 0.30, 0.006]);
+    }
+}
+
+#[test]
 fn unknown_model_stays_unpriced() {
     assert_eq!(
         Prices::built_in().usd("nonexistent-model-x", [1_000_000, 0, 0, 0]),
