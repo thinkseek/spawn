@@ -24,7 +24,7 @@ import {
 } from "../../automations";
 import { useStorePoll } from "../../storePoll";
 import { Badge, Button, type BadgeTone } from "../aui/kit";
-import { Card, CardHeader, NoticeBanner, StatTile, tr, useLocale, type Locale } from "../ui";
+import { BTN_PRIMARY, Card, CardHeader, FOCUS_RING, NoticeBanner, StatTile, cx, tr, useLocale, type Locale } from "../ui";
 
 export function warmAutomations(): Promise<AutomationsBoard> {
   return fetchAutomations(new AbortController().signal);
@@ -210,10 +210,10 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
             {data.summary.decisions_needed.map((item, idx) => (
               <li
                 key={`${item.automation_id}-${item.run_id ?? idx}`}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-3"
+                className="flex flex-col items-stretch gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
               >
-                <div className="flex min-w-0 items-start gap-2">
-                  <Badge tone="warning">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Badge tone="warning" size="md">
                     {item.category === "draft_awaiting_publish"
                       ? t("草稿待发布", "draft awaiting publish")
                       : item.category === "budget_exceeded"
@@ -225,9 +225,9 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                   <span className="min-w-0 break-words">{item.summary}</span>
                 </div>
                 {canMutate && isDraftAwaitingPublishDecision(item) && (
-                  <Button
-                    size="sm"
-                    variant="primary"
+                  <button
+                    type="button"
+                    className={cx(BTN_PRIMARY, FOCUS_RING, "max-sm:w-full")}
                     data-testid={`approve-publish-${item.run_id}`}
                     disabled={busyRunId === item.run_id}
                     onClick={() => void runApprovePublish(item.run_id)}
@@ -235,7 +235,7 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                     {busyRunId === item.run_id
                       ? t("审批中…", "Approving…")
                       : t("批准发布", "Approve publish")}
-                  </Button>
+                  </button>
                 )}
               </li>
             ))}
