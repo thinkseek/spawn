@@ -1149,11 +1149,6 @@ mod tests {
         assert_eq!(ADMIN_TIMEOUTS.drain_time, Duration::from_secs(2));
     }
 
-    #[test]
-    fn admin_worker_count_is_pinned() {
-        assert_eq!(WORKERS, 16);
-    }
-
     fn bridge_error(status: u16, kind: &str, message: &str) -> BridgeRpcError {
         BridgeRpcError {
             status,

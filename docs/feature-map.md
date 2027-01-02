@@ -9,7 +9,7 @@ It is computed on read from existing Spawn records; only the optional capability
 | --- | --- | --- |
 | API | `crates/spawn-cli/src/serve/feature_map/mod.rs` (handler `feature_map/answer.rs`), `GET /api/features` | Derives the map from the records below |
 | UI | `web/src/components/features/FeatureMapView.tsx`, `#/features` | Four columns, evidence and gaps |
-| Read model | `web/src/features.ts`, `web/test/features.test.ts` | Normalization and words only; never derives a state |
+| Read model | `web/src/features.ts`, `web/test/featuresCore.test.ts` | Normalization and words only; never derives a state |
 | Store reads | `crates/spawn-postgres/src/features.rs` | `deploy_facts`, `live_deploy_fact`, `mission_blockers` |
 | Mission setting | `objectives.features` (`spawn mission configure --features <file>`) | The absolute path of a mapping file (or mirror-backed `docs/feature-map/registry.json` at the source's `main` when `objectives.backlog` is source-relative, as provisioned by `spawn project up`) |
 | Mapping file | any JSON file the owner keeps in the project tree | Capability ids, titles and provenance sources |
@@ -159,8 +159,8 @@ recomputes state.
 | Four-state ladder, multi-objective min, ms boundaries, live anchor, unshipped missions, blocked/unowned, mapping | `serve/feature_map/tests/` (14 files) + `feature_map/mod.rs` |
 | Missing backlog error, `mission add --features` (requires `--gate`), `/api/features` route & ETag clock exclusion | `objectives.rs`, `missions.rs`, `serve.rs`, `serve/answers.rs` tests |
 | Bounded deploys, full-log live anchor, halt/pause/red-main blockers, `objectives.features` path | `crates/spawn-postgres/tests/features.rs` |
-| UI normalization, 4 columns, live-without-verified, deploy anchor, backlog banner, keyed truth | `web/test/features.test.ts`, `featureTruth.test.ts`, `check-web.sh` |
-| Release-triple head/digest/card-set/deliverables binding & negatives (106 shell checks) | `main_landings.rs`, `feature_{landings,inventory}.rs`, `features_sync.rs`, `test-fleet-build-manifest.sh` |
+| UI normalization, 4 columns, live-without-verified, deploy anchor, backlog banner, keyed truth | `web/test/featuresCore.test.ts`, `web/test/featureContract.test.ts`, `web/test/featureCoverage.test.ts`, `web/test/featuresGraph.test.ts`, `check-web.sh` |
+| Release-triple head/digest/card-set/deliverables binding & negatives (106 shell checks) | `feature_{landings,inventory}.rs`, `features_sync.rs`, `test-fleet-build-manifest.sh` |
 
 ## 8. Mind Map View & Graph Engine (`#/features`)
 
