@@ -65,6 +65,7 @@ interface SidebarProps {
   onOpenDevices?: () => void;
   deviceLabel?: string | null;
   readOnly?: boolean;
+  demoteMasterPrimary?: boolean;
   onSignOut?: () => void;
 }
 
@@ -178,7 +179,7 @@ function SideTabList(p: {
               title={p.compact ? label : undefined}
               aria-label={p.compact ? label : undefined}
               className={cx(
-                "relative flex h-8 w-full items-center rounded-control text-left text-label transition-colors pointer-coarse:h-11",
+                "sp-touch-hit relative flex h-8 w-full items-center rounded-control text-left text-label transition-colors pointer-coarse:h-9",
                 p.compact ? "justify-center px-0" : "gap-2.5 px-2.5",
                 FOCUS_RING_INSET,
                 active
@@ -213,7 +214,7 @@ function SideTabList(p: {
           title={p.compact ? automationLabel : undefined}
           aria-label={p.compact ? automationLabel : undefined}
           className={cx(
-            "relative flex h-7 w-full items-center rounded-control text-left text-caption transition-colors pointer-coarse:h-11",
+            "sp-touch-hit relative flex h-7 w-full items-center rounded-control text-left text-caption transition-colors pointer-coarse:h-8",
             p.compact ? "justify-center px-0" : "gap-2 pl-8 pr-2.5",
             FOCUS_RING_INSET,
             onAutomation
@@ -246,7 +247,7 @@ function DevicesButton(p: { onOpenDevices: () => void; deviceLabel: string | nul
       className={cx(
         p.compact
           ? BTN_ICON
-          : "flex h-7 w-full items-center gap-1.5 rounded-control px-1.5 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-9",
+          : "sp-touch-hit flex h-7 w-full items-center gap-1.5 rounded-control px-1.5 text-caption font-medium text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-8",
         FOCUS_RING_INSET,
       )}
     >
@@ -313,7 +314,7 @@ function MasterAction(p: {
   const compact = p.variant === "compact";
   if (!p.readOnly && p.onOpenMaster) {
     const toneCls = p.demotePrimary
-      ? "sp-press inline-flex shrink-0 items-center justify-center rounded-control border border-primary/35 bg-surface px-3 font-semibold text-primary hover:bg-primary/10"
+      ? "sp-press sp-touch-hit inline-flex shrink-0 items-center justify-center rounded-control border border-primary/35 bg-surface px-3 font-semibold text-primary hover:bg-primary/10"
       : BTN_PRIMARY;
     const btn = (
       <button
@@ -325,8 +326,8 @@ function MasterAction(p: {
         className={cx(
           toneCls,
           mobile
-            ? "h-9 gap-1.5 px-3 text-caption pointer-coarse:h-11"
-            : cx("gap-2 pointer-coarse:min-h-11", compact ? "size-9 px-0" : "h-9 w-full text-label"),
+            ? "h-8 gap-1.5 px-3 text-caption pointer-coarse:h-9"
+            : cx("gap-2", compact ? "size-8 px-0 pointer-coarse:size-9" : "h-9 w-full text-label pointer-coarse:h-9"),
           FOCUS_RING_INSET,
         )}
       >
@@ -391,7 +392,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           readOnly={p.readOnly ?? false}
           onOpenMaster={p.onOpenMaster}
           variant={compact ? "compact" : "desktop"}
-          demotePrimary={Boolean(p.attention.count && p.attention.count > 0)}
+          demotePrimary={Boolean(p.demoteMasterPrimary || (p.attention.count && p.attention.count > 0))}
         />
         <SideTabList view={p.view} compact={compact} attention={p.attention} onNavigate={p.onNavigate} />
       </div>
@@ -477,7 +478,7 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
 
   return (
     <>
-      <header className="flex min-h-14 shrink-0 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 pt-[env(safe-area-inset-top,0px)] md:hidden">
+      <header className="flex min-h-12 shrink-0 items-center gap-2 border-b border-sidebar-border bg-sidebar px-3 pt-[env(safe-area-inset-top,0px)] md:hidden">
         <button
           ref={triggerRef}
           type="button"
@@ -485,8 +486,8 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
           aria-expanded={drawerOpen}
           aria-label={t("打开侧边导航", "Open side navigation")}
           className={cx(
-            "relative inline-flex size-9 shrink-0 items-center justify-center rounded-control",
-            "text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
+            "sp-touch-hit relative inline-flex size-8 shrink-0 items-center justify-center rounded-control",
+            "text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:size-9",
             FOCUS_RING_INSET,
           )}
         >
@@ -505,7 +506,7 @@ export const MobileNav = memo(function MobileNav(p: SidebarProps) {
           readOnly={p.readOnly ?? false}
           onOpenMaster={p.onOpenMaster}
           variant="mobile"
-          demotePrimary={Boolean(p.attention.count && p.attention.count > 0)}
+          demotePrimary={Boolean(p.demoteMasterPrimary || (p.attention.count && p.attention.count > 0))}
         />
       </header>
 
@@ -587,7 +588,7 @@ export function LocaleSwitch({ compact = false }: { compact?: boolean }) {
           onClick={() => setLocale(opt)}
           title={opt === "zh" ? "切换为中文" : "Switch to English"}
           className={cx(
-            "inline-flex h-5 items-center justify-center rounded-[5px] px-1.5 text-micro font-medium transition-colors pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:px-3",
+            "sp-touch-hit inline-flex h-5 items-center justify-center rounded-[5px] px-1.5 text-micro font-medium transition-colors pointer-coarse:h-7 pointer-coarse:px-2",
             FOCUS_RING_INSET,
             locale === opt
               ? "bg-surface text-foreground shadow-hairline"
@@ -638,8 +639,8 @@ function SignOutButton({
       }
       aria-label={confirming ? t("确认退出登录", "Confirm sign out") : t("退出登录", "Sign out")}
       className={cx(
-        "inline-flex shrink-0 items-center gap-1 rounded-control text-caption font-medium transition-colors",
-        iconOnly ? "size-7 justify-center px-0" : "h-7 px-2 pointer-coarse:h-10",
+        "sp-touch-hit inline-flex shrink-0 items-center gap-1 rounded-control text-caption font-medium transition-colors",
+        iconOnly ? "size-7 justify-center px-0 pointer-coarse:size-8" : "h-7 px-2 pointer-coarse:h-8",
         confirming
           ? "bg-fail-tint text-destructive"
           : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -712,7 +713,7 @@ export function ThemeSwitch({ compact = false }: { compact?: boolean }) {
             aria-label={tip}
             onClick={() => selectTheme(opt)}
             className={cx(
-              "grid size-5 place-items-center rounded-[5px] pointer-coarse:size-11",
+              "sp-touch-hit grid size-5 place-items-center rounded-[5px] pointer-coarse:size-7",
               FOCUS_RING_INSET,
               choice === opt
                 ? "bg-surface-selected text-foreground"

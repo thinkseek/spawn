@@ -1148,7 +1148,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   aria-pressed={active}
                   onClick={() => p.onStatusFilterChange(item.id)}
                   className={cx(
-                    "inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11",
+                    "sp-touch-hit inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-8",
                     active
                       ? "border-foreground/25 bg-surface-selected text-foreground shadow-hairline"
                       : "border-surface-border bg-surface text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -1178,7 +1178,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 placeholder={t("搜索节点或代理…", "Filter nodes or agents…")}
                 aria-label={t("搜索蜂群", "Filter swarm")}
                 className={cx(
-                  "h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 pointer-coarse:h-11",
+                  "h-7 w-full rounded-control border border-surface-border bg-page-canvas pr-2 pl-7 pointer-coarse:h-9",
                   "text-caption text-foreground placeholder:text-faint-foreground",
                   FOCUS_RING_INSET,
                 )}
@@ -1190,7 +1190,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               aria-expanded={moreFiltersOpen || hasSecondaryActive}
               onClick={() => setMoreFiltersOpen((v) => !v)}
               className={cx(
-                "inline-flex h-7 shrink-0 items-center gap-1 rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-11 md:hidden",
+                "sp-touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-control border px-2.5 text-caption font-medium transition-colors pointer-coarse:h-8 md:hidden",
                 moreFiltersOpen || hasSecondaryActive
                   ? "border-foreground/25 bg-surface-selected text-foreground"
                   : "border-surface-border bg-surface text-muted-foreground",
@@ -1212,24 +1212,24 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         >
           <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={t("节点筛选", "Node filter")}>
             {nodeOptions.length > SWARM_NODE_SELECT_THRESHOLD ? (
-              <select data-testid="swarm-node-select" aria-label={t("节点筛选", "Node filter")} value={activeNodeFilter} onChange={(e) => p.onNodeFilterChange(e.target.value)} className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-11", FOCUS_RING_INSET)}>
+              <select data-testid="swarm-node-select" aria-label={t("节点筛选", "Node filter")} value={activeNodeFilter} onChange={(e) => p.onNodeFilterChange(e.target.value)} className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-8", FOCUS_RING_INSET)}>
                 <option value="all">{t(`全部节点 (${nodeOptions.length})`, `All nodes (${nodeOptions.length})`)}</option>
                 {nodeOptions.map((n) => <option key={n.name} value={n.name}>{n.name} ({n.count})</option>)}
               </select>
             ) : (
               <>
-                <button type="button" data-node-filter="all" aria-pressed={activeNodeFilter === "all"} onClick={() => p.onNodeFilterChange("all")} className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}>
+                <button type="button" data-node-filter="all" aria-pressed={activeNodeFilter === "all"} onClick={() => p.onNodeFilterChange("all")} className={cx(chip(activeNodeFilter === "all"), "h-6 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}>
                   {t("全部节点", "All nodes")} ({nodeOptions.length})
                 </button>
                 {nodeOptions.map((n) => (
-                  <button key={n.name} type="button" data-node-filter={n.name} aria-pressed={activeNodeFilter === n.name} onClick={() => p.onNodeFilterChange(n.name)} className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}>
+                  <button key={n.name} type="button" data-node-filter={n.name} aria-pressed={activeNodeFilter === n.name} onClick={() => p.onNodeFilterChange(n.name)} className={cx(chip(activeNodeFilter === n.name), "h-6 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}>
                     {n.name}{n.count > 0 ? ` (${n.count})` : ""}
                   </button>
                 ))}
               </>
             )}
             {roleOptions.length > 1 && (
-              <select data-testid="swarm-role-select" aria-label={t("角色筛选", "Role filter")} value={activeRoleFilter} onChange={(e) => setRoleFilter(e.target.value as SwarmRoleFilter)} className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-11", FOCUS_RING_INSET)}>
+              <select data-testid="swarm-role-select" aria-label={t("角色筛选", "Role filter")} value={activeRoleFilter} onChange={(e) => setRoleFilter(e.target.value as SwarmRoleFilter)} className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-8", FOCUS_RING_INSET)}>
                 <option value="all">{t("全部角色", "All roles")}</option>
                 {roleOptions.map((r) => <option key={r.role} value={r.role}>{r.label} ({r.count})</option>)}
               </select>
@@ -1237,9 +1237,9 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <div data-testid="swarm-group-switch" data-effective-group={effectiveGroup} role="group" aria-label={t("分组视图", "Group by")} className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-11 max-sm:min-h-11">
+            <div data-testid="swarm-group-switch" data-effective-group={effectiveGroup} role="group" aria-label={t("分组视图", "Group by")} className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-8">
               {([["auto", t("自动分组", "Auto")], ["status", t("按状态", "Status")], ["node", t("按节点", "Node")], ["flat", t("平铺", "Flat")]] as const).map(([mode, label]) => (
-                <button key={mode} type="button" data-group-option={mode} aria-pressed={groupMode === mode} onClick={() => setGroupMode(mode)} className={cx("inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-11 max-sm:min-h-11", groupMode === mode ? "bg-surface-selected text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground", FOCUS_RING_INSET)}>
+                <button key={mode} type="button" data-group-option={mode} aria-pressed={groupMode === mode} onClick={() => setGroupMode(mode)} className={cx("sp-touch-hit inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-7", groupMode === mode ? "bg-surface-selected text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground", FOCUS_RING_INSET)}>
                   {mode === "auto" && <Layers size={11} aria-hidden="true" />}<span>{label}</span>
                 </button>
               ))}
@@ -1250,7 +1250,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               data-effective-density={density}
               role="group"
               aria-label={t("密度切换", "Density switch")}
-              className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-11 max-sm:min-h-11"
+              className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-8"
             >
               {(
                 [
@@ -1269,7 +1269,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     aria-pressed={active}
                     onClick={() => p.onDensityModeChange(mode)}
                     className={cx(
-                      "inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-11 max-sm:min-h-11",
+                      "sp-touch-hit inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-7",
                       active
                         ? "bg-surface-selected text-foreground shadow-hairline"
                         : "text-muted-foreground hover:text-foreground",
@@ -1288,13 +1288,13 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 data-toggle-external=""
                 aria-pressed={p.showExternal}
                 onClick={() => p.onShowExternalChange(!p.showExternal)}
-                className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}
+                className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}
               >
                 <Terminal size={11} aria-hidden="true" />
                 <span>{t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`)}</span>
               </button>
             )}
-            <button type="button" data-toggle-exited="" aria-pressed={p.showExited} onClick={() => p.onShowExitedChange(!p.showExited)} className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-11", FOCUS_RING)}>
+            <button type="button" data-toggle-exited="" aria-pressed={p.showExited} onClick={() => p.onShowExitedChange(!p.showExited)} className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}>
               <History size={11} aria-hidden="true" />
               <span>{t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`)}</span>
             </button>
@@ -1599,7 +1599,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
               const idSuffix = item.fullId && item.fullId !== item.name ? ` [${item.fullId}]` : "";
               const rowTitle = item.terminalAddress ? `${item.name}${idSuffix} · ${item.node} (${item.terminalAddress}) · ${presence.verb} — ${presence.detail}` : `${item.name}${idSuffix} · ${item.node} · ${presence.verb} — ${presence.detail}`;
               return (
-                <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} data-swarm-tile="compact" data-presence-kind={presence.kind} data-presence-tone={presence.kind} onClick={() => openItem(item)} title={rowTitle} className={cx("cv-auto presence-card sp-press group flex min-w-0 flex-col gap-1 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-11 sm:flex-row sm:items-center sm:gap-2 hover:bg-surface-hover/40", FOCUS_RING)}>
+                <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} data-swarm-tile="compact" data-presence-kind={presence.kind} data-presence-tone={presence.kind} onClick={() => openItem(item)} title={rowTitle} className={cx("sp-touch-hit cv-auto presence-card sp-press group flex min-w-0 flex-col gap-1 rounded-control border border-surface-border bg-surface px-2.5 py-2 text-left pointer-coarse:min-h-9 sm:flex-row sm:items-center sm:gap-2 hover:bg-surface-hover/40", FOCUS_RING)}>
                   <div className="flex w-full min-w-0 items-center gap-2 sm:contents">
                     <span className="inline-flex shrink-0 items-center sm:order-1"><PulseDot tone={bucketPulseTone(item.bucket)} animated={item.bucket === "attention" || (item.bucket === "working" && idx < SWARM_COMPACT_ANIMATED_PULSE_CAP)} size="sm" /></span>
                     <span className="min-w-0 flex-1 truncate text-caption font-semibold text-foreground sm:order-2 sm:max-w-[200px] sm:flex-none">{item.name}</span>
@@ -1748,7 +1748,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                     title={term.address}
                     onClick={() => p.onSelectTerminal(term.address)}
                     className={cx(
-                      "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface/70 px-2.5 text-left transition-colors hover:bg-surface-hover pointer-coarse:h-11",
+                      "sp-touch-hit flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border bg-surface/70 px-2.5 text-left transition-colors hover:bg-surface-hover",
                       FOCUS_RING,
                     )}
                   >
@@ -1789,7 +1789,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       : p.onOpenAgent(entry.agent.session_id)
                   }
                   className={cx(
-                    "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover pointer-coarse:h-11",
+                    "sp-touch-hit flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover",
                     FOCUS_RING,
                   )}
                 >
@@ -1811,7 +1811,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   title={term.address}
                   onClick={() => p.onSelectTerminal(term.address)}
                   className={cx(
-                    "flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover pointer-coarse:h-11",
+                    "sp-touch-hit flex h-9 min-w-0 items-center gap-2 rounded-control border border-surface-border/70 bg-surface/50 px-2.5 text-left opacity-80 transition-colors hover:opacity-100 hover:bg-surface-hover",
                     FOCUS_RING,
                   )}
                 >

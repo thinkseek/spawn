@@ -13,6 +13,8 @@ const ALL_PROJECTS = ["spawn", "pa", "creator", "graft", "chenllm.com"];
 const VIEWPORTS = [
   { name: "desktop", width: 1440, height: 900, mobile: false, scale: 1 },
   { name: "mobile", width: 390, height: 844, mobile: true, scale: 2 },
+  { name: "foldable", width: 712, height: 1024, mobile: true, scale: 2, routesOnly: ["fleet", "inbox", "graft"] },
+  { name: "tablet", width: 768, height: 1024, mobile: true, scale: 2, routesOnly: ["fleet"] },
 ];
 const CHROME_ARGS = [
   "--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
@@ -405,16 +407,98 @@ function domProbeFn(isMobile) {
     if (cr < 3.0) contrastVeto.push(`${own.slice(0, 18)}(${cr.toFixed(2)})`);
     else if (cr < (fs >= 24 || (fs >= 18.66 && fw >= 700) ? 3.0 : 4.5)) contrastWarn.push(`${own.slice(0, 18)}(${cr.toFixed(2)})`);
   }
-  const touchVeto = [], touchWarn = [];
-  if (isMobile) {
-    for (const el of document.querySelectorAll("button, a, [role=button]")) {
-      if (!vis(el) || el.closest(".sr-only")) continue;
-      const r = el.getBoundingClientRect(), lbl = (el.innerText || el.getAttribute("aria-label") || "").trim().slice(0, 18);
-      if (r.height <= 0 || !lbl || !el.matches("button, [role=button], nav a, header a, .btn, [class*='btn']")) continue;
+  const touchVeto = [], touchWarn = [], bloatedControl = [], rowHeightSkew = [], competingPrimary = [];
+  const effectiveHit = (el) => {
+    const r = el.getBoundingClientRect();
+    let hitW = r.width, hitH = r.height;
+    for (const pseudo of ["::before", "::after"]) {
+      const ps = getComputedStyle(el, pseudo);
+      if (ps && ps.content && ps.content !== "none" && ps.content !== "normal" && ps.pointerEvents !== "none" && (ps.position === "absolute" || ps.position === "fixed")) {
+        const pw = parseFloat(ps.width) || 0, ph = parseFloat(ps.height) || 0;
+        if (pw > hitW) hitW = pw;
+        if (ph > hitH) hitH = ph;
+      }
+    }
+    return { r, hitW, hitH };
+  };
+  const hasPaintedBox = (el) => {
+    const cs = getComputedStyle(el);
+    const bw = Math.max(parseFloat(cs.borderTopWidth) || 0, parseFloat(cs.borderBottomWidth) || 0);
+    if (bw > 0 || (cs.boxShadow && cs.boxShadow !== "none")) return true;
+    const bg = toRgba(cs.backgroundColor);
+    if (bg[3] <= 0.04) return false;
+    const parentBg = el.parentElement ? effBg(el.parentElement) : [255, 255, 255, 1];
+    const shown = over(bg, parentBg);
+    return Math.abs(shown[0] - parentBg[0]) + Math.abs(shown[1] - parentBg[1]) + Math.abs(shown[2] - parentBg[2]) >= 8;
+  };
+  const shallowRowLca = (a, b) => {
+    const anc = [];
+    for (let c = a.parentElement, d = 0; c && d < 5 && c.tagName !== "BODY" && c.tagName !== "MAIN"; c = c.parentElement, d += 1) anc.push(c);
+    for (let c = b.parentElement, d = 0; c && d < 5 && c.tagName !== "BODY" && c.tagName !== "MAIN"; c = c.parentElement, d += 1) {
+      if (anc.includes(c)) {
+        const hr = c.getBoundingClientRect().height;
+        return hr > 0 && hr <= 88 ? c : null;
+      }
+    }
+    return null;
+  };
+  const rowItems = [];
+  const primaryClusters = new Map();
+  for (const el of document.querySelectorAll("button, a, [role=button]")) {
+    if (!vis(el) || el.closest(".sr-only")) continue;
+    const { r, hitW, hitH } = effectiveHit(el);
+    const ownText = (el.innerText || "").trim().replace(/\s+/g, " ");
+    const lbl = (ownText || el.getAttribute("aria-label") || "").trim().slice(0, 18);
+    if (r.height <= 0 || !lbl) continue;
+    const isCtrl = el.matches("button, [role=button], nav a, header a, .btn, [class*='btn'], a[class*='rounded-chip'], a[class*='rounded-control']");
+    const cs = getComputedStyle(el), fs = parseFloat(cs.fontSize) || 14;
+    const isTileOrCard = Boolean(el.closest("[data-mindmap-node]")) || r.height >= 64 || (el.querySelectorAll("div, p").length >= 1 && r.height >= 52);
+    const painted = hasPaintedBox(el);
+    if (isMobile && isCtrl) {
       const inZoomNode = Boolean(el.closest("[data-mindmap-node]"));
-      const warnH = inZoomNode ? el.offsetHeight : r.height;
-      if (r.height < 28 || r.width < 28) touchVeto.push(`${lbl}(${Math.round(r.width)}x${Math.round(r.height)}px)`);
-      else if (warnH < 44) touchWarn.push(`${lbl}(${Math.round(warnH)}px)`);
+      const checkH = inZoomNode ? Math.max(el.offsetHeight, hitH) : hitH;
+      const checkW = inZoomNode ? Math.max(el.offsetWidth, hitW) : hitW;
+      if (checkH < 28 || checkW < 28 || (!inZoomNode && r.height < 18)) touchVeto.push(`${lbl}(${Math.round(checkW)}x${Math.round(checkH)}px)`);
+      else if (checkH < 44) touchWarn.push(`${lbl}(${Math.round(checkH)}px)`);
+      const inSidebar = Boolean(el.closest("aside"));
+      if (!isTileOrCard && !inSidebar && painted && ownText.length > 0 && ((fs <= 11.5 && r.height >= 36 && r.height / fs >= 3.2) || (fs <= 12.2 && r.height >= 42 && r.height / fs >= 3.45)) && bloatedControl.length < 6) {
+        bloatedControl.push(`${lbl}(${Math.round(r.height)}px/${fs.toFixed(0)}px)`);
+      }
+    }
+    if (!isTileOrCard && !el.closest("aside") && painted && isCtrl && r.height >= 18 && r.height <= 52) {
+      rowItems.push({ el, lbl, r, midY: (r.top + r.bottom) / 2, interactive: true });
+    }
+    if (isCtrl && r.top >= 0 && r.bottom <= window.innerHeight && r.width >= 52 && r.height >= 24 && r.height <= 56) {
+      const bg = toRgba(cs.backgroundColor);
+      const chroma = Math.max(bg[0], bg[1], bg[2]) - Math.min(bg[0], bg[1], bg[2]);
+      const isDestructiveRed = bg[0] > bg[1] * 1.6 && bg[0] > bg[2] * 1.6;
+      if (bg[3] >= 0.85 && chroma >= 35 && lum(bg) <= 0.35 && !isDestructiveRed) {
+        const region = el.closest("header, aside, nav, section, article, [data-testid='fleet-ops-banner'], [data-testid='attention-entry-banner']") || el.parentElement;
+        if (region && !primaryClusters.has(region)) primaryClusters.set(region, `${lbl}(${Math.round(r.height)}px)`);
+      }
+    }
+  }
+  if (primaryClusters.size >= 2) competingPrimary.push(...[...primaryClusters.values()].slice(0, 4));
+  for (const pill of document.querySelectorAll("span, div")) {
+    if (!vis(pill) || pill.closest(".sr-only, aside, button, a, [role=button], svg, pre, code") || pill.children.length > 2 || pill.querySelector("div, p, section, ul, table")) continue;
+    const r = pill.getBoundingClientRect();
+    if (r.height < 16 || r.height > 34 || r.width < 24 || r.width > 240) continue;
+    const lbl = (pill.innerText || "").trim().replace(/\s+/g, " ").slice(0, 14);
+    if (lbl.length >= 2 && hasPaintedBox(pill)) {
+      rowItems.push({ el: pill, lbl, r, midY: (r.top + r.bottom) / 2, interactive: false });
+    }
+  }
+  for (let i = 0; i < rowItems.length && rowHeightSkew.length < 6; i += 1) {
+    for (let j = i + 1; j < rowItems.length && rowHeightSkew.length < 6; j += 1) {
+      const a = rowItems[i], b = rowItems[j];
+      if (!a.interactive && !b.interactive) continue;
+      if (Math.abs(a.midY - b.midY) > 10 || a.el.contains(b.el) || b.el.contains(a.el)) continue;
+      if (!shallowRowLca(a.el, b.el)) continue;
+      const hi = Math.max(a.r.height, b.r.height), lo = Math.min(a.r.height, b.r.height);
+      if (hi / lo >= 1.7 && hi - lo >= 14) {
+        const big = a.r.height >= b.r.height ? a : b, sml = big === a ? b : a;
+        rowHeightSkew.push(`${big.lbl}(${Math.round(big.r.height)}px)<>${sml.lbl}(${Math.round(sml.r.height)}px)`);
+      }
     }
   }
   let cls = Number(window.__uiEvalCls || 0);
@@ -431,7 +515,8 @@ function domProbeFn(isMobile) {
     codeOverflow: codeOverflow.slice(0, 5), truncNoTitle: truncNoTitle.slice(0, 5), mobileNavDrop: isMobile && hiddenNav > 0 && !hasMenu,
     autospaceDoc: ds ? gp(ds, "text-autospace") : "", autospaceBody: bs ? gp(bs, "text-autospace") : "", fontSynthWeight: ds ? gp(ds, "font-synthesis-weight") : "",
     codeTaBad: codeTaBad.slice(0, 5), h1Conflict: h1Conflict.slice(0, 3), wideProse, brokenImages, cls: Number(cls.toFixed(4)),
-    contrastVeto: contrastVeto.slice(0, 6), contrastWarn: contrastWarn.slice(0, 6), touchVeto: touchVeto.slice(0, 6), touchWarn: touchWarn.slice(0, 6), leaks, textLen: txt.length,
+    contrastVeto: contrastVeto.slice(0, 6), contrastWarn: contrastWarn.slice(0, 6), touchVeto: touchVeto.slice(0, 6), touchWarn: touchWarn.slice(0, 6),
+    bloatedControl: bloatedControl.slice(0, 6), rowHeightSkew: rowHeightSkew.slice(0, 6), competingPrimary: competingPrimary.slice(0, 4), leaks, textLen: txt.length,
   };
 }
 
@@ -501,6 +586,9 @@ export function evaluateViewL1(view, vpName, d, errors, httpErrors) {
     ["warn", "wide_prose", d.wideProse > 0, `${d.wideProse} paragraph(s) >70ch`], ["warn", "cls_high", d.cls > 0.05, `CLS=${d.cls}`],
     ["warn", "contrast_below_4_5", d.contrastWarn.length > 0, d.contrastWarn.join(", ")], ["warn", "touch_target_below_44", d.touchWarn.length > 0, d.touchWarn.join(", ")],
     ["warn", "narrow_text_collapse", (d.narrowFlex?.length ?? 0) > 0, (d.narrowFlex ?? []).join(", ")], ["warn", "code_flag_wrap", (d.codeHyphenWrap?.length ?? 0) > 0, (d.codeHyphenWrap ?? []).join(", ")],
+    ["warn", "bloated_control_box", (d.bloatedControl?.length ?? 0) > 0, (d.bloatedControl ?? []).join(", ")],
+    ["warn", "row_control_height_skew", (d.rowHeightSkew?.length ?? 0) > 0, (d.rowHeightSkew ?? []).join(", ")],
+    ["warn", "competing_primary_cta", (d.competingPrimary?.length ?? 0) > 0, (d.competingPrimary ?? []).join(" vs ")],
   ];
   for (const [sev, code, failed, detail] of rules) { if (failed) (sev === "veto" ? vetos : warns).push({ code, view, detail }); else pass += 1; }
   return { view, viewport: vpName, vetos, warns, pass, metrics: d, errors, httpErrors };
@@ -556,12 +644,12 @@ export function aggregateProject(project, targetUrl, views, l15, opts = {}) {
   const evaluated_commit = opts.commit ?? resolveCommit(targetUrl, project);
   const { active: l15Active, expired: l15Expired, reason: l15ExpiredReason } = resolveL15(l15, evaluated_commit);
   const allV = views.flatMap((v) => v.vetos), allW = views.flatMap((v) => v.warns), has = (l, c) => l.some((x) => x.code === c);
-  const mob = views.filter((v) => v.viewport === "mobile"), mobV = mob.flatMap((v) => v.vetos), mobW = mob.flatMap((v) => v.warns);
+  const mob = views.filter((v) => v.viewport === "mobile" || v.viewport === "foldable" || v.viewport === "tablet"), mobV = mob.flatMap((v) => v.vetos), mobW = mob.flatMap((v) => v.warns);
   const l1_counts = { veto: allV.length, warn: allW.length, pass: views.reduce((s, v) => s + v.pass, 0) };
   const l1_verdict = l1_counts.veto > 0 ? { kind: "Veto", redline: allV[0].code, view: allV[0].view } : l1_counts.warn > 0 ? { kind: "Warn", count: l1_counts.warn } : { kind: "Pass" };
   const axes = {
-    hierarchy_signal: (views.every((v) => v.metrics.textLen > 40) && !has(allV, "console_or_page_error") && !has(allV, "http_error") ? 1 : 0) + (!has(allV, "raw_jargon_or_protocol_leak") && !has(allV, "overlay_occlusion") && !has(allV, "interactive_overlap") ? 1 : 0) + (!has(allW, "heading_wrap_conflict") && !has(allW, "truncated_no_title") ? 1 : 0),
-    rhythm_optical: (!has(allV, "root_overflow") ? 1 : 0) + (!has(allV, "card_escape") && !has(allV, "clipped_container") && !has(allV, "code_overflow") ? 1 : 0) + (!has(allW, "wide_prose") && !has(allW, "cls_high") && !has(allW, "narrow_text_collapse") ? 1 : 0),
+    hierarchy_signal: (views.every((v) => v.metrics.textLen > 40) && !has(allV, "console_or_page_error") && !has(allV, "http_error") ? 1 : 0) + (!has(allV, "raw_jargon_or_protocol_leak") && !has(allV, "overlay_occlusion") && !has(allV, "interactive_overlap") ? 1 : 0) + (!has(allW, "heading_wrap_conflict") && !has(allW, "truncated_no_title") && !has(allW, "row_control_height_skew") && !has(allW, "competing_primary_cta") ? 1 : 0),
+    rhythm_optical: (!has(allV, "root_overflow") ? 1 : 0) + (!has(allV, "card_escape") && !has(allV, "clipped_container") && !has(allV, "code_overflow") ? 1 : 0) + (!has(allW, "wide_prose") && !has(allW, "cls_high") && !has(allW, "narrow_text_collapse") && !has(allW, "bloated_control_box") ? 1 : 0),
     feel_ergonomics: (!has(allV, "touch_target_below_28") ? 1 : 0) + (!has(allW, "touch_target_below_44") ? 1 : 0) + (!has(allV, "mobile_nav_drop") && !has(allV, "broken_image") ? 1 : 0),
     type_surface: (!has(allV, "text_autospace_doc") && !has(allV, "code_autospace_bad") && !has(allV, "font_synthesis_weight") ? 1 : 0) + (!has(allV, "contrast_below_3") ? 1 : 0) + (!has(allW, "contrast_below_4_5") && !has(allW, "code_flag_wrap") ? 1 : 0),
     mobile_resilience: (mob.length > 0 && !has(mobV, "root_overflow") && !has(mobV, "mobile_nav_drop") ? 1 : 0) + (mob.length > 0 && !has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "touch_target_below_28") ? 1 : 0) + (mob.length > 0 && !has(mobV, "console_or_page_error") && !has(mobV, "http_error") && !has(mobW, "touch_target_below_44") ? 1 : 0),
@@ -651,9 +739,11 @@ async function runProject(browser, project, l15, opts) {
   const cfg = projectConfig(project, opts), cookies = loadEvalCookies(project, cfg.url), views = [], l2Drills = [];
   if (opts.screenshots) fs.mkdirSync(opts.screenshots, { recursive: true });
   for (const vp of VIEWPORTS) {
+    const routes = vp.routesOnly ? cfg.routes.filter((r) => vp.routesOnly.includes(r.id)) : cfg.routes;
+    if (!routes.length) continue;
     const page = await browser.newPage(vp, cfg.initJs, cookies, project);
     try {
-      for (const r of cfg.routes) {
+      for (const r of routes) {
         const url = `${r.base || cfg.url}${r.path}`;
         const capture = async (viewId) => {
           const res = evaluateViewL1(viewId, vp.name, await page.evalJs(domProbeFn, vp.mobile), [...page.errors], [...page.httpErrors]);

@@ -89,7 +89,7 @@ const STREAM_LABELS: Record<AttachConnectionState["kind"], [string, string]> = {
 
 const CHAT_BTN = cx(
   "inline-flex h-7 items-center gap-1.5 rounded-md border border-surface-border bg-surface px-2",
-  "text-caption leading-none whitespace-nowrap text-foreground transition-colors hover:bg-surface-hover max-sm:h-11 max-sm:min-w-[44px] max-sm:justify-center pointer-coarse:h-11",
+  "sp-touch-hit text-caption leading-none whitespace-nowrap text-foreground transition-colors hover:bg-surface-hover pointer-coarse:h-8",
   FOCUS_RING,
 );
 

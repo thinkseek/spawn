@@ -131,7 +131,7 @@ test("InboxView surfaces deduped ops alerts and self-healing items in one unifie
   assert.equal((zh.match(/data-ops-key=/g) ?? []).length, 3);
   assert.ok(zh.includes("交主控排查") && zh.includes("查看详情") && zh.includes('href="#/hardware"') && zh.includes('data-testid="inbox-ops-healing"') && zh.includes("运维常驻自愈") && zh.includes('href="#/fleet/session_supervisor"'));
   assert.ok(zh.includes("暂无人工拍板事项 · 3 类运维告警待处置") && !zh.includes("所有待处理事项已清空"));
-  assert.ok(zh.includes('href="#/fleet/session_supervisor" class="inline-flex items-center rounded-chip text-micro font-medium text-info hover:underline pointer-coarse:min-h-11'));
+  assert.ok(zh.includes('href="#/fleet/session_supervisor" class="sp-touch-hit inline-flex h-6 items-center rounded-control text-micro font-medium text-info hover:underline pointer-coarse:h-7'));
 
   const ro = renderAt("zh", InboxView, { items: [], actCount: 0, error: null, home, readOnly: true, onOpenAgent: noop });
   assert.ok(ro.includes('data-testid="inbox-ops-section"') && !ro.includes("交主控排查</button>"));
@@ -140,15 +140,17 @@ test("InboxView surfaces deduped ops alerts and self-healing items in one unifie
   i18n.setLocale("en");
 });
 
-test("Sidebar demotes Message Master button weight while Inbox attention count is active", () => {
+test("Sidebar demotes Message Master button weight while Inbox attention count or ops banner CTA is active", () => {
   const base = { view: "fleet" as const, transport: { kind: "live" as const, rttMs: 12 }, onNavigate: noop, onOpenMaster: noop };
   const activeHtml = renderAt("zh", Sidebar, { ...base, attention: { count: 1, error: null } });
+  const opsDemotedHtml = renderAt("zh", Sidebar, { ...base, attention: { count: 0, error: null }, demoteMasterPrimary: true });
   const calmHtml = renderAt("zh", Sidebar, { ...base, attention: { count: 0, error: null } });
   assert.ok(activeHtml.includes("bg-surface") && activeHtml.includes("text-primary") && !activeHtml.includes("text-primary-foreground"));
+  assert.ok(opsDemotedHtml.includes("bg-surface") && opsDemotedHtml.includes("text-primary") && !opsDemotedHtml.includes("text-primary-foreground"));
   assert.ok(calmHtml.includes("bg-primary ") && calmHtml.includes("text-primary-foreground"));
   const autoHtml = renderAt("zh", Sidebar, { ...base, view: "automation" as const, attention: { count: 0, error: null } });
   const navHtml = autoHtml.match(/<nav[\s\S]*?<\/nav>/)?.[0] ?? "";
   assert.equal((navHtml.match(/bg-surface-selected/g) ?? []).length, 1);
   assert.equal((navHtml.match(/aria-current="page"/g) ?? []).length, 1);
-  assert.ok(navHtml.includes("pointer-coarse:h-11"));
+  assert.ok(navHtml.includes("sp-touch-hit"));
 });

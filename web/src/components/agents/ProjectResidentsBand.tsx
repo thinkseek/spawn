@@ -153,7 +153,7 @@ export function ProjectResidentsBand(p: {
                     type="button"
                     onClick={() => p.onOpenMission?.(card.missionId!)}
                     className={cx(
-                      "rounded text-[11px] font-medium text-muted-foreground hover:text-foreground pointer-coarse:inline-flex pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px] pointer-coarse:items-center pointer-coarse:justify-center pointer-coarse:px-2",
+                      "sp-touch-hit inline-flex h-6 items-center rounded-control px-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground pointer-coarse:h-7 pointer-coarse:px-2",
                       FOCUS_RING,
                     )}
                   >
@@ -165,7 +165,7 @@ export function ProjectResidentsBand(p: {
                   title={t(`打开常驻会话 (${card.sessionId})`, `Open resident session (${card.sessionId})`)}
                   onClick={() => p.onOpenAgent(card.sessionId)}
                   className={cx(
-                    "rounded text-[11px] font-medium text-info hover:underline pointer-coarse:inline-flex pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px] pointer-coarse:items-center pointer-coarse:justify-center pointer-coarse:px-2",
+                    "sp-touch-hit inline-flex h-6 items-center rounded-control px-1.5 text-[11px] font-medium text-info hover:underline pointer-coarse:h-7 pointer-coarse:px-2",
                     FOCUS_RING,
                   )}
                 >

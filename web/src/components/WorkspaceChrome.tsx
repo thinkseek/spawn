@@ -67,7 +67,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
         data-fade-left={fade.left || undefined}
         data-fade-right={fade.right || undefined}
         style={fadeMask ? { WebkitMaskImage: fadeMask, maskImage: fadeMask } : undefined}
-        className="flex min-w-0 flex-1 flex-nowrap items-center gap-0.5 overflow-x-auto sm:flex-none sm:gap-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex min-w-0 flex-1 flex-nowrap items-center gap-0.5 overflow-x-auto sm:flex-none sm:gap-1 pointer-coarse:py-1.5 pointer-coarse:-my-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
         {p.tabs.map((tab) => (
           <a
@@ -78,7 +78,7 @@ export function WorkspaceSubnav(p: { label: string; tabs: readonly SubnavTab[]; 
             aria-current={tab.active ? "page" : undefined}
             onClick={(e) => handleHashLinkClick(e, tab.href, () => tab.onSelect())}
             className={cx(
-              "sp-press inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2 text-caption font-medium sm:px-2.5 pointer-coarse:h-11 pointer-coarse:min-w-11 pointer-coarse:justify-center",
+              "sp-press sp-touch-hit inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-control px-2.5 text-caption font-medium",
               tab.active
                 ? "bg-surface-selected font-semibold text-foreground shadow-hairline"
                 : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -138,7 +138,7 @@ export function ProjectContextBar(p: {
         href={backHash}
         onClick={(e) => handleHashLinkClick(e, backHash, onNavigateHash)}
         className={cx(
-          "inline-flex items-center gap-1 rounded-chip px-1.5 py-0.5 font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-11",
+          "sp-touch-hit inline-flex h-7 items-center gap-1 rounded-control px-2 font-medium text-foreground hover:bg-surface-hover pointer-coarse:h-8",
           FOCUS_RING,
         )}
       >

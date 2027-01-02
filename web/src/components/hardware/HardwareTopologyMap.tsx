@@ -171,7 +171,7 @@ export function HardwareTopologyMap(p: {
               onPointerEnter={() => { setHoveredHub(hub.id); if (single) onWarm(single.node.name); }}
               onPointerLeave={() => setHoveredHub(null)}
               className={cx(
-                "inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-chip px-2 py-1 text-micro transition-colors pointer-coarse:min-h-11",
+                "sp-touch-hit inline-flex min-h-6 max-w-full items-center gap-1.5 rounded-control px-2 py-1 text-micro transition-colors pointer-coarse:min-h-7",
                 "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                 selected ? "bg-selected text-foreground ring-1 ring-accent" : "bg-inset text-muted-foreground shadow-hairline hover:bg-surface-hover hover:text-foreground",
               )}

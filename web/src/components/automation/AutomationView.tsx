@@ -137,7 +137,7 @@ export function AutomationView(p: {
       }
     >
       <div className="mx-auto flex max-w-[1440px] flex-col gap-5">
-        <div className="pointer-coarse:[&_button]:min-h-11! pointer-coarse:[&_button]:min-w-11!">
+        <div>
           <AutomationsView canMutate={!readOnly} />
         </div>
 
@@ -180,7 +180,7 @@ export function AutomationView(p: {
                 <button
                   type="button"
                   onClick={onOpenNewTask}
-                  className={cx(BTN_PRIMARY, "h-9 px-4 pointer-coarse:h-11", FOCUS_RING)}
+                  className={cx(BTN_PRIMARY, "px-4", FOCUS_RING)}
                 >
                   {t("创建首个任务", "Create first task")}
                 </button>
@@ -188,7 +188,7 @@ export function AutomationView(p: {
               <a
                 href="#/missions"
                 onClick={(e) => handleHashLinkClick(e, "#/missions", onNavigateHash)}
-                className={cx(BTN_SUBTLE, "h-9 bg-inset px-3.5 text-foreground pointer-coarse:h-11", FOCUS_RING)}
+                className={cx(BTN_SUBTLE, "bg-inset px-3.5 text-foreground", FOCUS_RING)}
               >
                 {t("打开项目", "Open Projects")}
               </a>
@@ -230,7 +230,7 @@ export function AutomationView(p: {
                             onClick={(e) => handleHashLinkClick(e, projectHash, onNavigateHash)}
                             title={label}
                             className={cx(
-                              "min-w-0 truncate rounded-chip text-label font-semibold text-foreground hover:underline",
+                              "sp-touch-hit inline-flex min-h-6 min-w-0 items-center truncate rounded-control text-label font-semibold text-foreground hover:underline pointer-coarse:min-h-7",
                               FOCUS_RING,
                             )}
                           >
@@ -257,7 +257,7 @@ export function AutomationView(p: {
                           </p>
                         )}
                       </div>
-                      <div className="flex flex-wrap items-center gap-1.5 pointer-coarse:[&_button]:min-h-11! pointer-coarse:[&_button]:min-w-11!">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <MissionQuickActions mission={m} readOnly={readOnly} />
                         <a
                           href={projectHash}
@@ -315,7 +315,7 @@ export function AutomationView(p: {
                                 href={sessionHash}
                                 onClick={(e) => handleHashLinkClick(e, sessionHash, onNavigateHash)}
                                 className={cx(
-                                  "ml-auto inline-flex items-center gap-1 rounded-chip text-info hover:underline",
+                                  "sp-touch-hit ml-auto inline-flex h-6 items-center gap-1 rounded-control text-info hover:underline pointer-coarse:h-7",
                                   FOCUS_RING,
                                 )}
                               >
@@ -421,7 +421,7 @@ export function AutomationView(p: {
                                 onClick={(e) => handleHashLinkClick(e, taskHash, onNavigateHash)}
                                 title={row.title}
                                 className={cx(
-                                  "min-w-0 truncate rounded-chip text-label font-medium text-foreground hover:underline",
+                                  "sp-touch-hit inline-flex min-h-6 min-w-0 items-center truncate rounded-control text-label font-medium text-foreground hover:underline pointer-coarse:min-h-7",
                                   FOCUS_RING,
                                 )}
                               >
@@ -437,7 +437,7 @@ export function AutomationView(p: {
                               <a
                                 href={sessionHash}
                                 onClick={(e) => handleHashLinkClick(e, sessionHash, onNavigateHash)}
-                                className={cx(LINK_MUTED, "text-muted-foreground", FOCUS_RING)}
+                                className={cx("sp-touch-hit inline-flex h-6 items-center pointer-coarse:h-7", LINK_MUTED, "text-muted-foreground", FOCUS_RING)}
                               >
                                 {t("调用链", "Call chain")}
                               </a>
@@ -446,7 +446,7 @@ export function AutomationView(p: {
                               href={gradingHash}
                               onClick={(e) => handleHashLinkClick(e, gradingHash, onNavigateHash)}
                               className={cx(
-                                "inline-flex items-center gap-0.5 text-muted-foreground",
+                                "sp-touch-hit inline-flex h-6 items-center gap-0.5 text-muted-foreground pointer-coarse:h-7",
                                 LINK_MUTED,
                                 FOCUS_RING,
                               )}

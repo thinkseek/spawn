@@ -175,7 +175,7 @@ export function PageHeader(p: {
 }
 
 const STATUS_BADGE =
-  "inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-caption font-medium ring-1 ring-inset";
+  "inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-caption font-medium ring-1 ring-inset pointer-coarse:h-7";
 
 const STATUS_RING: Record<"ok" | "warn" | "fail", string> = {
   ok: "bg-ok-tint text-success ring-success/25",
@@ -322,7 +322,7 @@ export function Button(
       title={title}
       {...rest}
       className={cx(
-        "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 pointer-coarse:h-11",
+        "sp-touch-hit inline-flex h-7 shrink-0 items-center gap-1.5 rounded-control bg-surface px-2.5 pointer-coarse:h-8",
         "text-caption font-medium text-muted-foreground shadow-hairline",
         "transition-[color,box-shadow,background-color] hover:bg-surface-hover",
         "hover:text-foreground hover:shadow-raised focus-visible:outline-2",
@@ -350,7 +350,7 @@ export function EmptyState(p: {
   );
 }
 
-export const DRAWER_ROW = "flex min-h-8 items-center pointer-coarse:min-h-11";
+export const DRAWER_ROW = "flex min-h-8 items-center pointer-coarse:min-h-9";
 let drawerFramesShowing = 0;
 
 export function Drawer(p: {
@@ -437,7 +437,7 @@ export function Drawer(p: {
               onClick={p.onClose}
               aria-label={t("关闭", "Close")}
               className={cx(
-                "grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-11",
+                "sp-touch-hit grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:size-9",
                 FOCUS_RING,
               )}
             >
@@ -494,7 +494,7 @@ export function PageFrame({ title }: { title: ReactNode }) {
 
 export function chip(on: boolean): string {
   return cx(
-    "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-caption shadow-hairline transition-[color,background-color,box-shadow] pointer-coarse:h-11",
+    "sp-touch-hit inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-caption shadow-hairline transition-[color,background-color,box-shadow] pointer-coarse:h-8",
     on
       ? "bg-surface-selected font-medium text-foreground"
       : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -591,7 +591,7 @@ export function CopyTextButton(p: {
       {...(p.dataAttr ? { [p.dataAttr]: "" } : {})}
       onClick={() => void copyText(p.text).then((ok) => setCopied(ok ? "ok" : "fail"))}
       className={cx(
-        "inline-flex min-h-7 shrink-0 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 py-0.5 text-micro font-medium text-foreground hover:bg-surface-hover pointer-coarse:min-h-11 pointer-coarse:px-3",
+        "sp-touch-hit inline-flex h-6 shrink-0 items-center gap-1 rounded-control border border-surface-border bg-surface px-2 text-micro font-medium text-foreground hover:bg-surface-hover pointer-coarse:h-7 pointer-coarse:px-2.5",
         FOCUS_RING,
       )}
     >
@@ -642,22 +642,27 @@ const TONE_BANNER: Record<Tone, string> = {
   idle: "border-surface-border bg-inset text-muted-foreground",
 };
 
+export const BTN_INLINE = cx(
+  "sp-press sp-touch-hit inline-flex h-6 shrink-0 items-center gap-1 rounded-control bg-surface px-2 pointer-coarse:h-7 pointer-coarse:px-2.5",
+  "text-micro font-medium text-muted-foreground shadow-hairline",
+  "hover:bg-surface-hover hover:text-foreground",
+);
 export const BTN_SUBTLE = cx(
-  "sp-press inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 pointer-coarse:h-11",
+  "sp-press sp-touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-surface px-2.5 pointer-coarse:h-8",
   "text-caption font-medium text-muted-foreground shadow-hairline",
   "hover:bg-surface-hover hover:text-foreground",
 );
 export const BTN_PRIMARY = cx(
-  "sp-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-3",
+  "sp-press sp-touch-hit inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-control bg-primary px-3 pointer-coarse:h-9",
   "text-caption font-semibold text-primary-foreground shadow-btn",
   "hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45",
 );
 export const BTN_ICON = cx(
-  "sp-press grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground pointer-coarse:size-11",
+  "sp-press sp-touch-hit grid size-7 shrink-0 place-items-center rounded-control text-muted-foreground pointer-coarse:size-8",
   "hover:bg-surface-hover hover:text-foreground",
 );
 export const BTN_DANGER = cx(
-  "inline-flex shrink-0 items-center gap-1 rounded-control bg-fail-tint px-2.5",
+  "sp-touch-hit inline-flex h-7 shrink-0 items-center gap-1 rounded-control bg-fail-tint px-2.5 pointer-coarse:h-8",
   "text-caption font-medium text-destructive transition-opacity hover:opacity-90",
   "disabled:opacity-50",
 );
@@ -830,7 +835,7 @@ export const ShowMoreButton = (p: {
     aria-expanded={p.expanded}
     onClick={p.onToggle}
     className={cx(
-      "inline-flex min-h-7 items-center gap-1 text-caption font-medium text-muted-foreground pointer-coarse:min-h-11",
+      "sp-touch-hit inline-flex min-h-7 items-center gap-1 text-caption font-medium text-muted-foreground pointer-coarse:min-h-8",
       "transition-colors hover:text-foreground",
       FOCUS_RING,
       p.className,
@@ -908,7 +913,7 @@ export const SelectFilter = (p: {
       value={p.value}
       onChange={(e) => p.onChange(e.target.value)}
       className={cx(
-        "min-h-8 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground pointer-coarse:min-h-11",
+        "min-h-8 rounded border border-surface-border bg-surface px-2 py-1 text-caption text-foreground pointer-coarse:min-h-9",
         FOCUS_RING,
       )}
     >

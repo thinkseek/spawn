@@ -68,7 +68,7 @@ function RecentSources({ node }: { node: string }) {
       <div className="flex flex-wrap gap-2">
         {visible.map(({ node, source, streams, latest }) => (
           <a key={node + "/" + source} href={"#/sessions?" + new URLSearchParams({ tab: "archive", node, source })}
-            className="cv-auto sp-press inline-flex min-h-10 items-center gap-2 rounded-control border border-surface-border bg-surface px-3 text-caption hover:bg-surface-hover pointer-coarse:min-h-11">
+            className="cv-auto sp-press sp-touch-hit inline-flex h-8 items-center gap-2 rounded-control border border-surface-border bg-surface px-3 text-caption hover:bg-surface-hover pointer-coarse:h-9">
             <span className="font-medium">{node} · {source === "t3_code" ? "T3 Code" : source.replaceAll("_", " ")}</span>
             <span className="tnum text-muted-foreground">{streams} · {relativeTime(latest, locale)} ↗</span>
           </a>

@@ -141,7 +141,7 @@ function MobileTopology({ stage }: { stage: Stage }) {
                 ))}
                 {g.hidden > 0 && (
                   <li>
-                    <button type="button" onClick={() => setShowAllCompute(true)} className="inline-flex min-h-8 items-center rounded-chip border border-surface-border bg-surface px-2.5 py-1 text-micro font-medium text-muted-foreground hover:text-foreground pointer-coarse:min-h-11">
+                    <button type="button" onClick={() => setShowAllCompute(true)} className="sp-touch-hit inline-flex h-6 items-center rounded-control border border-surface-border bg-surface px-2.5 text-micro font-medium text-muted-foreground hover:text-foreground pointer-coarse:h-7">
                       {t(`+${g.hidden} 更多`, `+${g.hidden} more`)}
                     </button>
                   </li>
