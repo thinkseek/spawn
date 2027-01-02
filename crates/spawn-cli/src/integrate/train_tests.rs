@@ -180,3 +180,182 @@ fn select_next_landing_and_live_main_match_exact_and_squashed_trees() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn resolve_active_train_supports_midflight_head_chain_and_tree_equivalent_rollover() {
+    let lease = |p: &str| FileLockLease {
+        path: LeasePath::File(RepoPath::new(p).unwrap()),
+        mode: LeaseMode::Exclusive,
+    };
+    let head = RunningSlot {
+        task: 101,
+        base: "m0".into(),
+        slot: TrainSlot::Head {
+            candidate: "c1".into(),
+        },
+        leases: vec![lease("src/a.rs")],
+    };
+    // Single running Head slot admits mid-flight attachment onto its candidate tip `c1`.
+    let active1 =
+        resolve_active_train("m0", (4, false), std::slice::from_ref(&head), |a, b| a == b)
+            .expect("active train on running Head");
+    assert_eq!(active1.tip, "c1");
+    assert_eq!(active1.next_slot, 1);
+    assert_eq!(active1.depth_used, 1);
+    assert!(active1.running_tasks.contains(&101));
+    assert!(leases_disjoint(&active1.leases, &[lease("src/b.rs")]));
+    assert!(!leases_disjoint(&active1.leases, &[lease("src/a.rs")]));
+
+    // Multi-slot active chain (Head + Spec 1) accumulates both slots' leases and advances tip.
+    let spec1 = RunningSlot {
+        task: 102,
+        base: "c1".into(),
+        slot: TrainSlot::Speculative {
+            slot: 1,
+            candidate: "c2".into(),
+            root_main: "m0".into(),
+        },
+        leases: vec![lease("src/b.rs")],
+    };
+    let active2 = resolve_active_train("m0", (4, false), &[spec1.clone(), head.clone()], |a, b| {
+        a == b
+    })
+    .expect("active train across Head + Spec 1");
+    assert_eq!(active2.tip, "c2");
+    assert_eq!(active2.next_slot, 2);
+    assert_eq!(active2.depth_used, 2);
+    assert!(active2.running_tasks.contains(&101) && active2.running_tasks.contains(&102));
+    assert!(!leases_disjoint(&active2.leases, &[lease("src/a.rs")]));
+    assert!(!leases_disjoint(&active2.leases, &[lease("src/b.rs")]));
+    assert!(leases_disjoint(&active2.leases, &[lease("src/c.rs")]));
+
+    // After Head lands eagerly as tree-equivalent `l1`, live Spec 1 still supports rollover.
+    let rolled = resolve_active_train("l1", (4, false), std::slice::from_ref(&spec1), |a, b| {
+        a == b || (a == "c1" && b == "l1") || (a == "l1" && b == "c1")
+    })
+    .expect("tree-equivalent rollover after Head lands");
+    assert_eq!(rolled.tip, "c2");
+    assert_eq!(rolled.next_slot, 2);
+    assert_eq!(rolled.depth_used, 1);
+}
+
+fn sample_running_pair() -> (RunningSlot, RunningSlot) {
+    let lease = |p: &str| FileLockLease {
+        path: LeasePath::File(RepoPath::new(p).unwrap()),
+        mode: LeaseMode::Exclusive,
+    };
+    let head = RunningSlot {
+        task: 101,
+        base: "m0".into(),
+        slot: TrainSlot::Head {
+            candidate: "c1".into(),
+        },
+        leases: vec![lease("src/a.rs")],
+    };
+    let spec1 = RunningSlot {
+        task: 102,
+        base: "c1".into(),
+        slot: TrainSlot::Speculative {
+            slot: 1,
+            candidate: "c2".into(),
+            root_main: "m0".into(),
+        },
+        leases: vec![lease("src/b.rs")],
+    };
+    (head, spec1)
+}
+
+#[test]
+fn midflight_train_rejects_shares_server_broken_chain_and_depth_cap() {
+    let (head, spec1) = sample_running_pair();
+    assert!(
+        resolve_active_train("m0", (4, true), std::slice::from_ref(&head), |a, b| a == b).is_none(),
+        "shares_server must reject attachment"
+    );
+    assert!(
+        resolve_active_train("m0", (1, false), std::slice::from_ref(&head), |a, b| a == b)
+            .is_none(),
+        "depth=1 must reject attachment"
+    );
+    assert!(
+        resolve_active_train("m0", (2, false), &[head.clone(), spec1.clone()], |a, b| {
+            a == b
+        })
+        .is_none(),
+        "at depth cap must reject attachment"
+    );
+    assert!(
+        resolve_active_train("m0", (4, false), std::slice::from_ref(&spec1), |a, b| a
+            == b)
+        .is_none(),
+        "orphaned Spec 1 after Head failed (main still m0) must reject attachment"
+    );
+    assert!(
+        resolve_active_train("m_ext", (4, false), std::slice::from_ref(&head), |a, b| {
+            a == b
+        })
+        .is_none(),
+        "external main move must reject attachment"
+    );
+    assert!(
+        resolve_active_train("m0", (4, false), &[], |a, b| a == b).is_none(),
+        "empty running slots must return None"
+    );
+}
+
+#[test]
+fn speculative_admissible_rejects_gates_cap_duplicates_and_unseeded_base() {
+    let (head, spec1) = sample_running_pair();
+    let bases = HashSet::from(["c1".to_string()]);
+    assert!(speculative_admissible(
+        (102, "c1"),
+        (false, 1, 4, 4),
+        std::slice::from_ref(&head),
+        &bases,
+    ));
+    assert!(
+        !speculative_admissible(
+            (102, "c1"),
+            (true, 1, 4, 4),
+            std::slice::from_ref(&head),
+            &bases,
+        ),
+        "shares_server must block speculative admission"
+    );
+    assert!(
+        !speculative_admissible(
+            (102, "c1"),
+            (false, 4, 4, 4),
+            std::slice::from_ref(&head),
+            &bases,
+        ),
+        "global gates cap must block speculative admission"
+    );
+    assert!(
+        !speculative_admissible(
+            (103, "c1"),
+            (false, 2, 4, 2),
+            &[head.clone(), spec1],
+            &bases,
+        ),
+        "gate_train_depth cap must block speculative admission"
+    );
+    assert!(
+        !speculative_admissible(
+            (101, "c1"),
+            (false, 1, 4, 4),
+            std::slice::from_ref(&head),
+            &bases,
+        ),
+        "duplicate already-running task must be rejected"
+    );
+    assert!(
+        !speculative_admissible(
+            (102, "c_unseeded"),
+            (false, 1, 4, 4),
+            std::slice::from_ref(&head),
+            &bases,
+        ),
+        "unseeded base must be rejected"
+    );
+}

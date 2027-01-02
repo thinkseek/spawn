@@ -474,3 +474,103 @@ fn speculative_disjoint_train_runs_four_parallel_gates_and_lands_without_regate(
         );
     }
 }
+
+#[test]
+fn midflight_incremental_train_attaches_late_arrivals_up_to_depth_and_lands_without_regate() {
+    let f = TrainFixture::new();
+    // Phase 1: Seed ONLY task w1 so it launches alone as Slot 0 (Head).
+    let t1 = f.seed_task("w1", "a.txt", "v1\n");
+    let log_file = f.base_dir.join("integrate-midflight.log");
+    let _guard = f.spawn_integrator(&log_file);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut started_count = 0usize;
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&f.started_file) {
+            started_count = text.lines().filter(|l| !l.trim().is_empty()).count();
+            if started_count >= 1 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(started_count, 1, "expected lone Head task inside barrier");
+
+    // Phase 2: While Head (w1) is STILL running in the barrier, report 4 more disjoint tasks.
+    // Exactly 3 must attach mid-flight ([train slot 1..=3]), capping at SPAWN_GATE_TRAIN_DEPTH=4.
+    let t2 = f.seed_task("w2", "b.txt", "v2\n");
+    let t3 = f.seed_task("w3", "c.txt", "v3\n");
+    let t4 = f.seed_task("w4", "d.txt", "v4\n");
+    let t5 = f.seed_task("w5", "e.txt", "v5\n");
+    let tids = [t1, t2, t3, t4, t5];
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&f.started_file) {
+            started_count = text.lines().filter(|l| !l.trim().is_empty()).count();
+            if started_count >= 4 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(600));
+    let started_final = fs::read_to_string(&f.started_file)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let log_mid = fs::read_to_string(&log_file).unwrap_or_default();
+    assert_eq!(
+        started_final, 4,
+        "expected exactly 4 parallel gates (Head + 3 mid-flight, 5th capped by depth=4), got {started_final}.\nLog:\n{log_mid}"
+    );
+    for slot in 1..=3 {
+        assert!(
+            log_mid.contains(&format!("[train slot {slot}]")),
+            "missing mid-flight [train slot {slot}] in log:\n{log_mid}"
+        );
+    }
+
+    // Phase 3: Release barrier and verify all 5 tasks land with zero re-gating.
+    fs::write(&f.release_file, "go\n").unwrap();
+    let landed = f.wait_landed(5, Duration::from_secs(45));
+    let log_final = fs::read_to_string(&log_file).unwrap_or_default();
+    for tid in tids {
+        assert!(
+            landed.contains(&tid),
+            "task {tid} did not land ({landed:?}).\nLog:\n{log_final}"
+        );
+    }
+    let mut admin = postgres::Client::connect(&f.db_url, postgres::NoTls).unwrap();
+    for tid in tids {
+        let rows = admin
+            .query(
+                "select kind -> 'detail' -> 'record' ->> 'verdict' from spawn_events \
+                 where session_id = 'session_control' \
+                   and kind -> 'detail' -> 'record' ->> 'type' = 'task.gated' \
+                   and (kind -> 'detail' -> 'record' ->> 'id')::bigint = $1",
+                &[&tid],
+            )
+            .unwrap();
+        let verdicts: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+        assert_eq!(
+            verdicts,
+            vec!["accepted".to_string()],
+            "mid-flight task {tid} must gate once with zero stale/re-gate: {verdicts:?}.\nLog:\n{log_final}"
+        );
+    }
+    let head = git_cmd(&["--git-dir", &f.source, "rev-parse", "refs/heads/main"]);
+    for (file, expected) in [
+        ("a.txt", "v1"),
+        ("b.txt", "v2"),
+        ("c.txt", "v3"),
+        ("d.txt", "v4"),
+        ("e.txt", "v5"),
+    ] {
+        assert_eq!(
+            git_cmd(&["--git-dir", &f.source, "show", &format!("{head}:{file}")]),
+            expected
+        );
+    }
+}
