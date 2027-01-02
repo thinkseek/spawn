@@ -2,11 +2,18 @@ import type { Locale } from "../../i18n.ts";
 import { tr } from "../ui";
 import type { SwarmAgentItem, SwarmPulseBucket, SwarmRoleKind, SwarmStatusFilter } from "./SwarmOverview.tsx";
 
+export {
+  CELL_TONE_CLASS,
+  adaptiveCellTier,
+  buildSlotBlocks,
+  slotSaturationTone,
+  type AdaptiveCellTier,
+  type CellStatusTone,
+} from "../../homeModel.ts";
+
 export type SwarmGroupMode = "auto" | "status" | "node" | "flat";
 export type EffectiveSwarmGroupMode = "status" | "node" | "flat";
 export type SwarmRoleFilter = "all" | SwarmRoleKind;
-export type AdaptiveCellTier = "rich" | "medium" | "small" | "micro";
-export type CellStatusTone = "attention" | "error" | "working" | "queued" | "idle" | "unknown";
 
 export const SWARM_GROUP_AUTO_THRESHOLD = 24;
 export const SWARM_MATRIX_THRESHOLD = 24;
@@ -14,37 +21,6 @@ export const SWARM_GUARDIAN_COMPACT_THRESHOLD = 8;
 export const SWARM_NODE_SELECT_THRESHOLD = 6;
 export const SWARM_RESIDENT_PREVIEW_CAP = 8;
 export const SWARM_COMPACT_ANIMATED_PULSE_CAP = 12;
-
-export function adaptiveCellTier(count: number): AdaptiveCellTier {
-  if (count <= 8) return "rich";
-  if (count <= 24) return "medium";
-  if (count <= 64) return "small";
-  return "micro";
-}
-
-export const CELL_TONE_CLASS: Record<CellStatusTone, string> = {
-  attention: "bg-wait-mark ring-1 ring-warning/60",
-  error: "bg-fail-mark ring-1 ring-destructive/60",
-  working: "bg-ok-mark",
-  queued: "bg-info",
-  idle: "bg-idle-mark/55 ring-1 ring-inset ring-surface-border",
-  unknown: "bg-surface-border/90 ring-1 ring-inset ring-faint-foreground/45",
-};
-
-export function slotSaturationTone(used: number, total: number): "ok" | "warn" | "bad" {
-  if (total <= 0) return "ok";
-  const ratio = used / total;
-  if (ratio >= 0.95) return "bad";
-  if (ratio >= 0.8) return "warn";
-  return "ok";
-}
-
-export function buildSlotBlocks(used: number, total: number, maxBlocks = 20): { totalBlocks: number; filledBlocks: number } {
-  if (total <= 0) return { totalBlocks: 0, filledBlocks: 0 };
-  const totalBlocks = Math.min(total, maxBlocks);
-  const filledBlocks = used <= 0 ? 0 : Math.min(totalBlocks, Math.max(1, Math.round((used / total) * totalBlocks)));
-  return { totalBlocks, filledBlocks };
-}
 
 const BUCKET_ORDER: readonly SwarmPulseBucket[] = ["attention", "working", "queued", "idle", "unknown", "error"];
 

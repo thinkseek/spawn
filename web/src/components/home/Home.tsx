@@ -27,8 +27,11 @@ import { storageBreakdown, type BackupsHealth, type StorageHealth } from "../../
 import { CRITIC_BRIEF_PATH, alertActionHint, alertTitle, conflictText, localizeHaltReason, taskLabelText } from "../../home";
 import { handlerDisplay, recoveryToneClass, type HandlerKind } from "../../taskRecovery";
 import {
+  CELL_TONE_CLASS,
   MISSION_BADGE,
+  adaptiveCellTier,
   bucketWords,
+  buildSlotBlocks,
   clusterSlotTotals,
   clusterWords,
   diagnosticHref,
@@ -43,12 +46,14 @@ import {
   opsPreviewText,
   reasonTone,
   reasonWords,
+  slotSaturationTone,
   subjectWords,
   supervisorBadge,
   supervisorLine,
   type AgentsSummary,
   type AlwaysOnSummary,
   type AutoHandledAlert,
+  type CellStatusTone,
   type ClusterNodesSummary,
   type HomeActionItem,
   type HomeFreshness,
@@ -57,13 +62,6 @@ import {
   type MissionsSummary,
   type SupervisorSummary,
 } from "../../homeModel";
-import {
-  CELL_TONE_CLASS,
-  adaptiveCellTier,
-  buildSlotBlocks,
-  slotSaturationTone,
-  type CellStatusTone,
-} from "../agents/swarmScale";
 import { deriveLinkTone, sanitizeLinkError, SLOW_RTT_MS } from "../../linkHealth";
 import { tr } from "../../i18n";
 import { HomeCard } from "../aui/HomeCard";
