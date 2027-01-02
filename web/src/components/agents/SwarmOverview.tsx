@@ -3,16 +3,11 @@ import {
   ChevronDown,
   Cpu,
   DoorOpen,
-  Grid3X3,
   History,
-  Layers,
-  LayoutGrid,
   Loader2,
   MessageSquare,
-  Rows3,
   Search,
   Server,
-  Sparkles,
   SquareTerminal,
   Terminal,
 } from "lucide-react";
@@ -1237,52 +1232,33 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <div data-testid="swarm-group-switch" data-effective-group={effectiveGroup} role="group" aria-label={t("分组视图", "Group by")} className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-8">
-              {([["auto", t("自动分组", "Auto")], ["status", t("按状态", "Status")], ["node", t("按节点", "Node")], ["flat", t("平铺", "Flat")]] as const).map(([mode, label]) => (
-                <button key={mode} type="button" data-group-option={mode} aria-pressed={groupMode === mode} onClick={() => setGroupMode(mode)} className={cx("sp-touch-hit inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-7", groupMode === mode ? "bg-surface-selected text-foreground shadow-hairline" : "text-muted-foreground hover:text-foreground", FOCUS_RING_INSET)}>
-                  {mode === "auto" && <Layers size={11} aria-hidden="true" />}<span>{label}</span>
-                </button>
-              ))}
-            </div>
-            {/* Adaptive Density Switch */}
-            <div
+            <select
+              data-testid="swarm-group-switch"
+              data-effective-group={effectiveGroup}
+              aria-label={t("分组视图", "Group by")}
+              value={groupMode}
+              onChange={(e) => setGroupMode(e.target.value as SwarmGroupMode)}
+              className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-8", FOCUS_RING_INSET)}
+            >
+              <option value="auto">{t("分组：自动", "Group: Auto")}</option>
+              <option value="status">{t("分组：按状态", "Group: Status")}</option>
+              <option value="node">{t("分组：按节点", "Group: Node")}</option>
+              <option value="flat">{t("分组：平铺", "Group: Flat")}</option>
+            </select>
+            <select
               data-testid="swarm-density-switch"
               data-effective-density={density}
-              role="group"
-              aria-label={t("密度切换", "Density switch")}
-              className="inline-flex min-h-6 items-center rounded-control border border-surface-border bg-page-canvas p-0.5 text-micro pointer-coarse:min-h-8"
+              aria-label={t("密度切换", "View density")}
+              value={p.densityMode}
+              onChange={(e) => p.onDensityModeChange(e.target.value as SwarmDensityMode)}
+              className={cx("h-6 rounded-control border border-surface-border bg-page-canvas px-2 py-0 text-micro font-medium leading-none text-foreground pointer-coarse:h-8", FOCUS_RING_INSET)}
             >
-              {(
-                [
-                  ["auto", t("自动", "Auto"), Sparkles],
-                  ["cards", t("卡片", "Cards"), LayoutGrid],
-                  ["compact", t("紧凑", "Dense"), Rows3],
-                  ["matrix", t("矩阵", "Matrix"), Grid3X3],
-                ] as const
-              ).map(([mode, label, Icon]) => {
-                const active = p.densityMode === mode;
-                return (
-                  <button
-                    key={mode}
-                    type="button"
-                    data-density-option={mode}
-                    aria-pressed={active}
-                    onClick={() => p.onDensityModeChange(mode)}
-                    className={cx(
-                      "sp-touch-hit inline-flex h-full min-h-6 items-center gap-1 rounded-[5px] px-2 font-medium transition-colors pointer-coarse:min-h-7",
-                      active
-                        ? "bg-surface-selected text-foreground shadow-hairline"
-                        : "text-muted-foreground hover:text-foreground",
-                      FOCUS_RING_INSET,
-                    )}
-                  >
-                    <Icon size={11} aria-hidden="true" />
-                    <span>{label}</span>
-                  </button>
-                );
-              })}
-            </div>
-            {!isReadOnly && (
+              <option value="auto">{t("视图：自动", "View: Auto")}</option>
+              <option value="cards">{t("视图：卡片", "View: Cards")}</option>
+              <option value="compact">{t("视图：紧凑", "View: Dense")}</option>
+              <option value="matrix">{t("视图：矩阵", "View: Matrix")}</option>
+            </select>
+            {!isReadOnly && (totalExternalCount > 0 || p.showExternal) && (
               <button
                 type="button"
                 data-toggle-external=""
@@ -1291,20 +1267,25 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                 className={cx(chip(p.showExternal), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}
               >
                 <Terminal size={11} aria-hidden="true" />
-                <span>{t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`)}</span>
+                <span>{totalExternalCount > 0 ? t(`其他会话 (${totalExternalCount})`, `Other (${totalExternalCount})`) : t("其他会话", "Other")}</span>
               </button>
             )}
-            <button type="button" data-toggle-exited="" aria-pressed={p.showExited} onClick={() => p.onShowExitedChange(!p.showExited)} className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}>
-              <History size={11} aria-hidden="true" />
-              <span>{t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`)}</span>
-            </button>
+            {(totalExitedCount > 0 || p.showExited) && (
+              <button type="button" data-toggle-exited="" aria-pressed={p.showExited} onClick={() => p.onShowExitedChange(!p.showExited)} className={cx(chip(p.showExited), "h-6 gap-1 px-2 text-micro pointer-coarse:h-7", FOCUS_RING)}>
+                <History size={11} aria-hidden="true" />
+                <span>{totalExitedCount > 0 ? t(`历史记录 (${totalExitedCount})`, `History (${totalExitedCount})`) : t("历史记录", "History")}</span>
+              </button>
+            )}
           </div>
         </div>
-        {distSegments.length > 0 && (
-          <div data-testid="swarm-distribution-bar" role="img" aria-label={t(`蜂群状态分布：共 ${bucketCounts.all} 个代理`, `Swarm distribution: ${bucketCounts.all} agents`)} className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted/80">
-            {distSegments.map((seg) => (
-              <div key={seg.bucket} data-dist-bucket={seg.bucket} style={{ width: `${seg.pct}%` }} title={`${swarmBucketLabel(seg.bucket, locale)}: ${seg.count} (${Math.round(seg.pct)}%)`} className={cx("h-full transition-[width] duration-300", seg.bucket === "attention" ? "bg-warning" : seg.bucket === "working" ? "bg-success" : seg.bucket === "queued" ? "bg-info" : seg.bucket === "error" ? "bg-destructive" : "bg-muted-foreground/45")} />
-            ))}
+        {distSegments.length > 0 && bucketCounts.all >= 8 && (
+          <div className="flex items-center gap-2 pt-0.5">
+            <span className="shrink-0 text-[10px] font-medium text-faint-foreground">{t("状态分布", "Mix")}</span>
+            <div data-testid="swarm-distribution-bar" role="img" aria-label={t(`蜂群状态分布：共 ${bucketCounts.all} 个代理`, `Swarm distribution: ${bucketCounts.all} agents`)} className="flex h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted/80">
+              {distSegments.map((seg) => (
+                <div key={seg.bucket} data-dist-bucket={seg.bucket} style={{ width: `${seg.pct}%` }} title={`${swarmBucketLabel(seg.bucket, locale)}: ${seg.count} (${Math.round(seg.pct)}%)`} className={cx("h-full transition-[width] duration-300", seg.bucket === "attention" ? "bg-warning" : seg.bucket === "working" ? "bg-success" : seg.bucket === "queued" ? "bg-info" : seg.bucket === "error" ? "bg-destructive" : "bg-muted-foreground/45")} />
+              ))}
+            </div>
           </div>
         )}
       </section>

@@ -165,24 +165,20 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
     );
   }
   const stats = data
-    ? ([
-        [t("总执行", "Total runs"), data.summary.total_runs, <Activity size={12} aria-hidden="true" />],
+    ? [
+        [t("总执行", "Total runs"), data.summary.total_runs, <Activity size={12} aria-hidden="true" />] as const,
         [
           t("总费用", "Total cost"),
           formatUsdMicros(data.summary.total_cost_usd_micros),
           <CircleDollarSign size={12} aria-hidden="true" />,
-        ],
-        [
-          t("交付成果", "Deliverables"),
-          data.summary.deliverables.length,
-          <PackageCheck size={12} aria-hidden="true" />,
-        ],
-        [
-          t("需要决定", "Needs decision"),
-          data.summary.decisions_needed.length,
-          <CircleAlert size={12} aria-hidden="true" />,
-        ],
-      ] as const)
+        ] as const,
+        ...(data.summary.deliverables.length > 0
+          ? [[t("交付成果", "Deliverables"), data.summary.deliverables.length, <PackageCheck size={12} aria-hidden="true" />] as const]
+          : []),
+        ...(data.summary.decisions_needed.length > 0
+          ? [[t("需要决定", "Needs decision"), data.summary.decisions_needed.length, <CircleAlert size={12} aria-hidden="true" />] as const]
+          : []),
+      ]
     : [];
 
   return (
@@ -231,7 +227,7 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                 {canMutate && isDraftAwaitingPublishDecision(item) && (
                   <Button
                     size="sm"
-                    variant="secondary"
+                    variant="primary"
                     data-testid={`approve-publish-${item.run_id}`}
                     disabled={busyRunId === item.run_id}
                     onClick={() => void runApprovePublish(item.run_id)}
@@ -248,9 +244,19 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
       )}
 
       {stats.length > 0 && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 [&>*]:min-w-0">
-          {stats.map(([label, val, icon]) => (
-            <StatTile key={label} icon={icon} label={label} value={val} />
+        <div
+          className={`grid grid-cols-2 gap-3 [&>*]:min-w-0 ${
+            stats.length >= 4 ? "sm:grid-cols-4" : stats.length === 3 ? "sm:grid-cols-3" : "sm:grid-cols-2"
+          }`}
+        >
+          {stats.map(([label, val, icon], idx) => (
+            <StatTile
+              key={label}
+              icon={icon}
+              label={label}
+              value={val}
+              className={stats.length === 3 && idx === 2 ? "col-span-2 sm:col-span-1" : undefined}
+            />
           ))}
         </div>
       )}
@@ -282,15 +288,15 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
             {data.automations.map((item: AutomationItem) => {
               const kind = item.state.kind;
               const actions: ReadonlyArray<
-                readonly ["pause" | "resume" | "cancel" | "revoke_auth", string, "secondary" | "destructive"]
+                readonly ["pause" | "resume" | "cancel" | "revoke_auth", string, "secondary" | "ghost", string?]
               > = [
                 ...(kind === "active" ? [["pause", t("暂停", "Pause"), "secondary"] as const] : []),
                 ...(kind === "paused" ? [["resume", t("恢复", "Resume"), "secondary"] as const] : []),
                 ...(kind !== "cancelled" && kind !== "completed"
-                  ? [["cancel", t("取消", "Cancel"), "secondary"] as const]
+                  ? [["cancel", t("取消", "Cancel"), "ghost"] as const]
                   : []),
                 ...(kind !== "auth_revoked"
-                  ? [["revoke_auth", t("撤销授权", "Revoke auth"), "destructive"] as const]
+                  ? [["revoke_auth", t("撤销授权", "Revoke auth"), "ghost", "text-destructive hover:bg-fail-tint/60 hover:text-destructive"] as const]
                   : []),
               ];
               return (
@@ -329,12 +335,13 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                     </div>
                   </div>
                   {canMutate && (
-                    <div className="flex w-full flex-wrap gap-1.5 sm:w-auto">
-                      {actions.map(([op, label, variant]) => (
+                    <div className="flex w-full flex-wrap items-center gap-1 sm:w-auto">
+                      {actions.map(([op, label, variant, extraCls]) => (
                         <Button
                           key={op}
                           size="sm"
                           variant={variant}
+                          className={extraCls}
                           disabled={busyId === item.id}
                           onClick={() => void runAction(item.id, op)}
                         >
@@ -348,24 +355,17 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
             })}
           </div>
         )}
-      </Card>
-
-      {data && (
-        <Card>
-          <CardHeader
-            icon={<History size={14} />}
-            title={t("执行时间线与成果", "Execution Timeline & Deliverables")}
-            meta={
-              <span className="tnum text-caption text-faint-foreground">
-                {t(`${data.timeline.length} 条记录`, `${data.timeline.length} run${data.timeline.length === 1 ? "" : "s"}`)}
+        {data && data.timeline.length > 0 && (
+          <div className="border-t border-surface-border">
+            <div className="flex items-center justify-between gap-2 bg-inset/45 px-4 py-2 text-micro font-medium text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <History size={12} aria-hidden="true" className="text-faint-foreground" />
+                {t("近期触发记录", "Recent trigger runs")}
               </span>
-            }
-          />
-          {data.timeline.length === 0 ? (
-            <p className="px-4 py-4 text-caption text-muted-foreground">
-              {t("尚无执行记录。", "No executions recorded yet.")}
-            </p>
-          ) : (
+              <span className="tnum text-faint-foreground">
+                {t(`${data.timeline.length} 条`, `${data.timeline.length}`)}
+              </span>
+            </div>
             <div className="divide-y divide-surface-border text-caption">
               {data.timeline.map((run) => (
                 <div key={run.run_id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
@@ -405,9 +405,9 @@ export function AutomationsView({ canMutate }: { canMutate: boolean }) {
                 </div>
               ))}
             </div>
-          )}
-        </Card>
-      )}
+          </div>
+        )}
+      </Card>
     </section>
   );
 }

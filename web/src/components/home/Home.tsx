@@ -434,12 +434,16 @@ export function SystemStatusHero(p: {
             </span>
             <span>{t("运行中", "working")}</span>
           </button>
-          <span className="text-surface-border" aria-hidden="true">·</span>
-          <button type="button" onClick={onShowMissions} className={statBtn}>
-            <span className={cx("font-semibold", missions.tasks.landed_today > 0 ? "text-success" : "text-foreground")}>
-              {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed`)}
-            </span>
-          </button>
+          {missions.tasks.landed_today > 0 && (
+            <>
+              <span className="text-surface-border" aria-hidden="true">·</span>
+              <button type="button" onClick={onShowMissions} className={statBtn}>
+                <span className="font-semibold text-success">
+                  {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed`)}
+                </span>
+              </button>
+            </>
+          )}
           <div className="ml-auto flex flex-wrap items-center gap-2 text-micro text-faint-foreground">
             {hostSummary && (
               <a href="#/hardware" className={cx("tnum hidden rounded-chip bg-inset px-2 py-0.5 text-muted-foreground hover:text-foreground sm:inline-block", FOCUS_RING)}>
@@ -692,10 +696,13 @@ export function SystemStatusHero(p: {
           figure={missions.tasks.in_flight}
           sub={
             <>
-              <span>{t("进行中", "in flight")} · </span>
-              <span className={missions.tasks.landed_today > 0 ? "text-success" : undefined}>
-                {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed today`)}
-              </span>
+              <span>{t("进行中", "in flight")}</span>
+              {missions.tasks.landed_today > 0 && (
+                <span className="text-success">
+                  {" · "}
+                  {t(`今日交付 ${missions.tasks.landed_today}`, `${missions.tasks.landed_today} landed today`)}
+                </span>
+              )}
               {missions.halted > 0 && (
                 <span className="ml-1 font-medium text-destructive">
                   · {t(`${missions.halted} 个阻断`, `${missions.halted} halted`)}
@@ -703,7 +710,11 @@ export function SystemStatusHero(p: {
               )}
             </>
           }
-          subTitle={t(`进行中 · 今日交付 ${missions.tasks.landed_today}`, `in flight · ${missions.tasks.landed_today} landed today`)}
+          subTitle={
+            missions.tasks.landed_today > 0
+              ? t(`进行中 · 今日交付 ${missions.tasks.landed_today}`, `in flight · ${missions.tasks.landed_today} landed today`)
+              : t("进行中", "in flight")
+          }
         />
       </div>
     </section>
@@ -1400,12 +1411,18 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                         {t(`今日 +${row.landed_today}`, `+${row.landed_today} today`)}
                       </span>
                     )}
-                    <span className="tnum text-caption font-semibold text-foreground">
-                      {row.completion_pct !== null ? `${row.completion_pct}%` : "—"}
-                      <span className="ml-1 font-normal text-muted-foreground">
-                        ({row.completed_tasks}/{row.total_tasks})
+                    {row.completed_tasks > 0 || row.completion_pct === null ? (
+                      <span className="tnum text-caption font-semibold text-foreground">
+                        {row.completion_pct !== null ? `${row.completion_pct}%` : "—"}
+                        <span className="ml-1 font-normal text-muted-foreground">
+                          ({row.completed_tasks}/{row.total_tasks})
+                        </span>
                       </span>
-                    </span>
+                    ) : (
+                      <span className="tnum text-caption text-muted-foreground">
+                        {t(`${row.in_flight_tasks || row.total_tasks} 项进行中`, `${row.in_flight_tasks || row.total_tasks} active`)}
+                      </span>
+                    )}
                     {onOpenNewTask && row.id !== null && (
                       <button
                         type="button"
@@ -1417,11 +1434,13 @@ export const MissionCompletionCard = memo(function MissionCompletionCard(p: {
                     )}
                   </div>
                 </div>
-                <ProgressBar
-                  pct={pct}
-                  trackClass="mt-2 h-1.5 bg-inset"
-                  fillClass={row.status.kind === "halted" ? "bg-destructive" : pct === 100 ? "bg-success" : "bg-info"}
-                />
+                {(pct > 0 || row.status.kind === "halted") && (
+                  <ProgressBar
+                    pct={pct}
+                    trackClass="mt-2 h-1.5 bg-inset"
+                    fillClass={row.status.kind === "halted" ? "bg-destructive" : pct === 100 ? "bg-success" : "bg-info"}
+                  />
+                )}
                 {row.status.kind === "halted" && (
                   <p className="mt-1.5 truncate text-caption text-destructive">
                     {localizeHaltReason(row.status.reason, locale)}
