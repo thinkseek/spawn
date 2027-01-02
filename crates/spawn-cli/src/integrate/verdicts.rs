@@ -139,6 +139,28 @@ fn memory_limit_fault_fields(
     f
 }
 
+fn remote_required_fault_fields(
+    reason: &str,
+    log: &str,
+    faults: u32,
+    backoff: Duration,
+    escalate: bool,
+) -> Value {
+    let mut f = fault_base(
+        &format!(
+            "host fault: {reason}; not a verdict on the work, judged again in {}",
+            spoken(backoff)
+        ),
+        log,
+        CANNOT_JUDGE,
+        faults,
+        backoff,
+        escalate,
+    );
+    f["scenario"] = json!("remote-required");
+    f
+}
+
 pub(crate) fn gate_host_fault_fields(
     failure: &GateFailure,
     faults: u32,
@@ -189,6 +211,11 @@ pub(crate) fn gate_host_fault_fields(
         fields["validator_defects"] = json!(defects);
         fields["fact"] = json!({"scenario": scenario, "on": "candidate and base", "runs": runs, "reason": reason});
         return fields;
+    }
+    if let GateFailure::Aborted { reason, log } = failure
+        && is_remote_required_reason(reason)
+    {
+        return remote_required_fault_fields(reason, log, faults, backoff, escalate);
     }
     let GateFailure::HostFault {
         scenario,
@@ -982,6 +1009,17 @@ pub(super) fn rejection(
             Rejection::Record("aborted", record)
         }
     })
+}
+
+pub(super) fn is_remote_required_reason(r: &str) -> bool {
+    r.contains(super::remote::REMOTE_REQUIRED)
+}
+
+pub(super) fn is_remote_required_fields(fields: &Value) -> bool {
+    fields
+        .get("reason")
+        .and_then(Value::as_str)
+        .is_some_and(is_remote_required_reason)
 }
 
 pub(super) fn aborted(failure: &GateFailure) -> Value {

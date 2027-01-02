@@ -195,7 +195,21 @@ pub(crate) fn handle_result_fault(
             SideEffectState::Clean {}
         },
     };
-    let classified = classify_remote_fault(meta, &hints, now_ms)?;
+    let classified = match (
+        failure.evidence.as_str(),
+        classify_remote_fault(meta, &hints, now_ms),
+    ) {
+        (QUOTA_EXHAUSTED, None | Some(RemoteFaultKind::ExitNoCommits { .. })) => {
+            RemoteFaultKind::QuotaExhausted { reset_at_ms: None }
+        }
+        (RATE_LIMITED, None | Some(RemoteFaultKind::ExitNoCommits { .. })) => {
+            RemoteFaultKind::RateLimited {
+                retry_after_ms: None,
+            }
+        }
+        (_, Some(kind)) => kind,
+        (_, None) => return None,
+    };
     let max_retries = max_auto_recovery_retries_from(dest.lookup);
     let ctx = FaultCtx {
         store,

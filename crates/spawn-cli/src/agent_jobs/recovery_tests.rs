@@ -235,3 +235,66 @@ fn pool_success_ramps_one_per_result_up_to_configured_cap() {
         spawn_core::task_recovery::MAX_POOL_ADMISSION_CAP
     );
 }
+
+#[test]
+fn log_quota_and_rate_limit_detection_and_untruncated_revise_brief() {
+    let dir = std::env::temp_dir().join(format!(
+        "spawn-traj-log-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("log"), "⚠ Individual quota reached.\n").expect("quota log");
+    let q = super::detect_quota_or_rate_limit_in_log(&dir).expect("quota detected");
+    assert_eq!(q.evidence, spawn_core::node_proto::result::QUOTA_EXHAUSTED);
+    assert_eq!(q.next, spawn_postgres::FaultNext::DeadLetter);
+    assert!(!q.strike);
+
+    std::fs::write(
+        dir.join("log"),
+        "upstream returned HTTP 429 too many requests\n",
+    )
+    .expect("429 log");
+    let rl = super::detect_quota_or_rate_limit_in_log(&dir).expect("429 detected");
+    assert_eq!(rl.evidence, spawn_core::node_proto::result::RATE_LIMITED);
+    assert_eq!(rl.next, spawn_postgres::FaultNext::DeadLetter);
+
+    std::fs::write(dir.join("log"), "all tests passed\n").expect("clean log");
+    assert!(super::detect_quota_or_rate_limit_in_log(&dir).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let long_note = format!(
+        "gate failed:\n{}",
+        "x".repeat(super::MAX_PROMPT_BYTES + 1024)
+    );
+    let facts = super::TaskFacts {
+        id: 42,
+        mission_id: 1,
+        state: "revise".into(),
+        revisions: 1,
+        review_note: Some(long_note.clone()),
+        draft_only: false,
+        brief: "Fix the bug.".into(),
+        agent_id: "agent_worker_w_42".into(),
+        session_id: "session_worker_w_42".into(),
+        source: None,
+        remote_job: None,
+        contracted: false,
+        node_labels: Vec::new(),
+    };
+    let (inline_prompt, ext_brief) = super::build_remote_prompt(
+        42,
+        &facts,
+        &crate::remote_main_sync::MainSync::UpToDate,
+        super::Footer::Handoff,
+        None,
+        None,
+        None,
+    );
+    let ext = ext_brief.expect("long revise note must use external brief.md");
+    assert!(inline_prompt.contains(".spawn/context/brief.md"));
+    assert!(ext.contains(&long_note));
+}

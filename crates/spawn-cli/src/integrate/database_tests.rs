@@ -1490,19 +1490,20 @@ fn unqueued_remote_refusal_and_aborted_gate_always_record_integer_gate_ms() {
     let (mission, task, agent) = reported_w(&db, &source, &scenarios);
     push_work(&base, &source, &agent, "work.txt");
 
-    pass_settle(&integrator, &db.store).expect("unqueued abort");
+    pass_settle(&integrator, &db.store).expect("unqueued remote_required host_fault");
     let first = db.last_verdict();
     assert_eq!(first["id"], task);
-    assert_eq!(first["verdict"], "aborted", "{first}");
+    assert_eq!(first["verdict"], "host_fault", "{first}");
+    assert_eq!(first["evidence"], "cannot_judge", "{first}");
     assert_eq!(
         first["gate_ms"], 0,
         "unqueued remote refusal must record gate_ms=0: {first}"
     );
 
-    // Clear abort backoff and run locally with a gate that exits 3 (real aborted run).
+    // Clear host-fault backoff and run locally with a gate that exits 3 (real aborted run).
     db.admin()
         .execute(
-            "update mission_missions set gate_abort_due_ms = null where id = $1",
+            "update mission_missions set gate_host_due_ms = null where id = $1",
             &[&mission],
         )
         .unwrap();
