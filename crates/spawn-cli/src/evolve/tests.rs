@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::adversary::{extract_json_array, infer_family, parse_judge_label};
+use super::pick_cross_family_red_team;
 use super::worktree::{DisposableWorktree, parse_candidate_files, sanitize_rel_path};
 
 #[test]
@@ -21,6 +22,27 @@ fn adversary_helpers_infer_family_and_parse_json_payloads() {
     );
     let arr = extract_json_array("```json\n[{\"prompt\":\"hello\"}]\n```").unwrap();
     assert_eq!(arr.len(), 1);
+
+    let rts = vec![
+        "deepseek-v4-1-flash-261214".to_string(),
+        "kimi-k3-2-flash-261221".to_string(),
+    ];
+    assert_eq!(
+        pick_cross_family_red_team(&rts, "deepseek-v4-1-flash-261214", 0),
+        Some("kimi-k3-2-flash-261221")
+    );
+    assert_eq!(
+        pick_cross_family_red_team(&rts, "deepseek-v4-1-flash-261214", 1),
+        Some("deepseek-v4-1-flash-261214")
+    );
+    assert_eq!(
+        pick_cross_family_red_team(&rts, "kimi-k3-2-flash-261221", 0),
+        Some("deepseek-v4-1-flash-261214")
+    );
+    assert_eq!(
+        pick_cross_family_red_team(&rts, "kimi-k3-2-flash-261221", 1),
+        Some("kimi-k3-2-flash-261221")
+    );
 }
 
 #[test]

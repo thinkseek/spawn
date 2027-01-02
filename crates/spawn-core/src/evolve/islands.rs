@@ -49,6 +49,22 @@ impl IslandNiche {
     }
 }
 
+/// Recommend an island count that balances exploration against per-lineage depth.
+/// Explicit `requested > 0` is always honored; `0` (`auto`) scales with `budget` so small
+/// budgets never starve per-island refinement depth.
+#[must_use]
+pub const fn recommended_islands(budget: u32, requested: usize) -> usize {
+    if requested > 0 {
+        requested
+    } else if budget <= 9 {
+        1
+    } else if budget <= 17 {
+        2
+    } else {
+        3
+    }
+}
+
 /// Map `(tail, simplicity)` into a 4x4 MAP-Elites behavior cell key (`"t{0..3}_s{0..3}"`).
 #[must_use]
 pub fn behavior_cell_key(tail: f64, simplicity: f64) -> String {

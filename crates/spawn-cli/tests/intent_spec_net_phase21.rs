@@ -1251,16 +1251,15 @@ fn assert_ui_eval_vetos_source(root: &Path) {
             r#"["veto", "touch_target_below_28", d.touchVeto.length > 0, d.touchVeto.join(", ")]"#,
             r#"["warn", "touch_target_below_44", d.touchWarn.length > 0, d.touchWarn.join(", ")]"#,
             r#"feel_ergonomics: (!has(allV, "touch_target_below_28") ? 1 : 0) + (!has(allW, "touch_target_below_44") ? 1 : 0)"#,
-            r#"!has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "touch_target_below_28")"#,
+            r#"!has(mobV, "card_escape") && !has(mobV, "clipped_container") && !has(mobV, "crushed_nav_or_tabbar") && !has(mobV, "touch_target_below_28")"#,
         ]),
         ("web/src/components/features/FeatureMapView.tsx", &[
-            r#"<div className="relative flex min-w-0 items-center">"#,
+            r#"<div className="flex max-w-full shrink-0 items-center">"#,
             r#"data-allow-x-scroll="true""#,
-            r#"className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto pr-4 [scrollbar-width:none] sm:pr-0""#,
+            r#"className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] pointer-coarse:py-1.5 pointer-coarse:-my-1.5""#,
             r#"role="group" aria-label={t("能力地图视图模式", "Feature map view mode")}"#,
-            r#"className={cx(chip(!coverage && viewMode === mode), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}"#,
-            r#"className={cx(chip(coverage), "shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3", FOCUS_RING)}"#,
-            r#"<span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-gradient-to-l from-page-canvas to-transparent sm:hidden" />"#,
+            r#"className={cx(chip(!coverage && viewMode === mode), "shrink-0 gap-1 px-2 sm:gap-1.5 sm:px-2.5", FOCUS_RING)}"#,
+            r#"className={cx(chip(coverage), "shrink-0 gap-1 px-2 sm:gap-1.5 sm:px-2.5", FOCUS_RING)}"#,
         ]),
     ]);
 }
@@ -1309,11 +1308,10 @@ fn assert_ui_eval_vetos_behavior(root: &Path) {
     let features = read_normalized(root, "web/src/components/features/FeatureMapView.tsx");
     let leading = features.split("leading={").nth(1).expect("leading").split("{!coverage && data").next().expect("leading end");
     let p_group = leading.find("data-allow-x-scroll=\"true\"").expect("scroll group");
-    let p_pr = leading.find("pr-4 [scrollbar-width:none] sm:pr-0").expect("right padding");
-    let p_fade = leading.find("sm:hidden").expect("mobile fade");
-    assert!(p_group < p_pr && p_pr < p_fade, "FeatureMapView mobile scroll and fade order");
-    assert_eq!(leading.matches("shrink-0 gap-1 px-1.5 sm:gap-1.5 sm:px-3").count(), 2, "mapped view-mode chips and coverage chip stay shrink-0");
-    assert!(leading.contains("overflow-x-auto") && leading.contains("pointer-events-none absolute inset-y-0 right-0"), "mobile scroll group and fade overlay");
+    let p_coarse = leading.find("pointer-coarse:py-1.5 pointer-coarse:-my-1.5").expect("coarse touch padding");
+    assert!(p_group < p_coarse, "FeatureMapView mobile scroll and coarse touch padding order");
+    assert_eq!(leading.matches("shrink-0 gap-1 px-2 sm:gap-1.5 sm:px-2.5").count(), 2, "mapped view-mode chips and coverage chip stay shrink-0");
+    assert!(leading.contains("overflow-x-auto") && leading.contains("[scrollbar-width:none]"), "mobile scroll group stays single-row");
 }
 #[rustfmt::skip]
 fn assert_scorecard_friction_absent(root: &Path) {

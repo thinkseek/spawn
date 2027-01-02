@@ -7,7 +7,7 @@ use spawn_core::evolve::{
     Ucb1Bandit, analyze_source, behavior_cell_key, check_compress_gate, diff_case_verdicts,
     evolve_ledger_entry, extract_fenced_code, extract_hypothesis, format_case_diff,
     format_experiment_ledger, generate_code_mutants, normalize_case_key, paired_bootstrap_gate,
-    resolve_consensus, score_metamorphic_invariance, summarize_mutation_audit,
+    recommended_islands, resolve_consensus, score_metamorphic_invariance, summarize_mutation_audit,
 };
 
 fn mk_cand(
@@ -189,6 +189,11 @@ fn multi_island_map_elites_migrates_and_checkpoints_losslessly() {
     let restored = IslandTopology::from_snapshot(3, 6, snaps);
     assert_eq!(restored.global_champion().unwrap().cid, 1);
     assert_eq!(restored.verdicts_of(0).len(), 2);
+
+    assert_eq!(recommended_islands(6, 0), 1);
+    assert_eq!(recommended_islands(12, 0), 2);
+    assert_eq!(recommended_islands(18, 0), 3);
+    assert_eq!(recommended_islands(6, 3), 3);
 }
 
 #[test]

@@ -1570,24 +1570,54 @@ pub(super) fn format_compress_rsi_wake(report: &Value, wakes: &[Value]) -> Strin
     out
 }
 
-fn find_compress_health_script(st: &PostgresStore) -> Option<PathBuf> {
-    for key in ["SPAWN_COMPRESS_RSI_REPO", "SPAWN_REPO"] {
-        if let Some(raw) = env_value(key) {
-            let p = PathBuf::from(raw.trim()).join("scripts/check-code-health.py");
-            if p.is_file() {
-                return Some(p);
-            }
+pub(super) fn resolve_compress_health_target(
+    env_repos: &[PathBuf],
+    mission_source: Option<&Path>,
+    controller_roots: &[PathBuf],
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    for repo in env_repos {
+        let p = repo.join("scripts/check-code-health.py");
+        if p.is_file() {
+            return Some((p, None));
         }
     }
-    if let Ok(Some(m1)) = st.mission_by_id(RSI_REPAIR_MISSION_ID)
-        && let Some(src) = m1["sources"][0].as_str()
-    {
-        let p = Path::new(src).join("scripts/check-code-health.py");
+    if let Some(src) = mission_source {
+        let p = src.join("scripts/check-code-health.py");
         if p.is_file() {
-            return Some(p);
+            return Some((p, None));
+        }
+    }
+    let bare_git = mission_source
+        .filter(|src| src.join("HEAD").is_file() && src.join("objects").is_dir())
+        .map(Path::to_path_buf);
+    for root in controller_roots {
+        let p = root.join("controllers/spawn/scripts/check-code-health.py");
+        if p.is_file() {
+            return Some((p, bare_git));
         }
     }
     None
+}
+
+fn find_compress_health_target(st: &PostgresStore) -> Option<(PathBuf, Option<PathBuf>)> {
+    let env_repos: Vec<PathBuf> = ["SPAWN_COMPRESS_RSI_REPO", "SPAWN_REPO"]
+        .into_iter()
+        .filter_map(env_value)
+        .map(|raw| PathBuf::from(raw.trim()))
+        .collect();
+    let m_src = st
+        .mission_by_id(RSI_REPAIR_MISSION_ID)
+        .ok()
+        .flatten()
+        .and_then(|m1| m1["sources"][0].as_str().map(PathBuf::from));
+    let mut ctrl_roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        ctrl_roots.push(cwd);
+    }
+    if let Some(home) = crate::config::home_dir() {
+        ctrl_roots.push(home.join(".local/share/spawn-rsi"));
+    }
+    resolve_compress_health_target(&env_repos, m_src.as_deref(), &ctrl_roots)
 }
 
 fn step_compress_rsi(
@@ -1611,14 +1641,15 @@ fn step_compress_rsi(
     if !snap_only && now.saturating_sub(last) < iv {
         return "debounced".into();
     }
-    let Some(script) = find_compress_health_script(st) else {
+    let Some((script, git_dir)) = find_compress_health_target(st) else {
         return "no-repo".into();
     };
-    let Ok(out) = Command::new("python3")
-        .arg(&script)
-        .args(["--coupling", "--json"])
-        .output()
-    else {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-I"]).arg(&script).args(["--coupling", "--json"]);
+    if let Some(ref gd) = git_dir {
+        cmd.arg("--git-dir").arg(gd);
+    }
+    let Ok(out) = cmd.output() else {
         return "exec failed".into();
     };
     if !out.status.success() {

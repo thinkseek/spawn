@@ -770,13 +770,16 @@ def _static_rust_coupling(
     }
 
 
-def _git_cochange_commits(root: Path, window: int) -> list[list[str]]:
-    if not (root / ".git").exists():
-        return []
-    proc = subprocess.run(
-        ["git", "-C", str(root), "log", "-n", str(window), "--no-merges", "--name-only", "--pretty=format:COMMIT:%H"],
-        capture_output=True, text=True, check=False,
-    )
+def _git_cochange_commits(root: Path, window: int, git_dir: Path | None = None) -> list[list[str]]:
+    if git_dir is not None:
+        if not git_dir.exists():
+            return []
+        cmd = ["git", "--git-dir", str(git_dir), "log", "-n", str(window), "--no-merges", "--name-only", "--pretty=format:COMMIT:%H"]
+    else:
+        if not (root / ".git").exists():
+            return []
+        cmd = ["git", "-C", str(root), "log", "-n", str(window), "--no-merges", "--name-only", "--pretty=format:COMMIT:%H"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         return []
     commits: list[list[str]] = []
@@ -799,6 +802,7 @@ def analyze_coupling(
     rows: list[dict],
     cache: SourceCache,
     window: int = 100,
+    git_dir: Path | None = None,
 ) -> dict:
     """Measure Coupling Complexity (static fan-in/out + co-change blast radius) and Compress-History triggers."""
     static = _static_rust_coupling(crate_src, test_only, cache)
@@ -807,7 +811,7 @@ def analyze_coupling(
         if (m := _module_key(r["path"])) is not None:
             min_headroom[m] = r["remaining"] if m not in min_headroom else min(min_headroom[m], r["remaining"])
 
-    commits = _git_cochange_commits(root, window)
+    commits = _git_cochange_commits(root, window, git_dir=git_dir)
     touches, radius_sum, test_sum, xcrate_touches = (collections.Counter() for _ in range(4))
     pair_counts: collections.Counter[tuple[str, str]] = collections.Counter()
     cross_crate_commits = 0
@@ -859,7 +863,7 @@ def analyze_coupling(
     }
 
 
-def analyze(root: Path, *, include_coupling: bool = False, coupling_window: int = 100) -> dict:
+def analyze(root: Path, *, include_coupling: bool = False, coupling_window: int = 100, git_dir: Path | None = None) -> dict:
     """Run #380 large-file watch and #386 script risk checks under root."""
     cfg = json.loads((root / "scripts" / "code-health-watch.json").read_text(encoding="utf-8"))
     if not isinstance(cfg, dict): raise ValueError("config must be a JSON object")
@@ -976,7 +980,7 @@ def analyze(root: Path, *, include_coupling: bool = False, coupling_window: int 
     out = {"ok": not blocking, "headroom_lines": headroom, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n}, "acknowledged": ack,
            "rust_ratchets": {s: {"actual": rust[s], "cap": caps.get(s)} for s in RUST_SIGNALS}, "findings": blocking}
     if include_coupling:
-        out["coupling"] = analyze_coupling(root, crate_src, test_only, rows, cache, window=coupling_window)
+        out["coupling"] = analyze_coupling(root, crate_src, test_only, rows, cache, window=coupling_window, git_dir=git_dir)
     return out
 
 
@@ -999,15 +1003,17 @@ def main(argv: list[str] | None = None) -> int:
     for opt in ("--report", "--json", "--enforce", "--ratchet-down", "--coupling"): ap.add_argument(opt, action="store_true")
     ap.add_argument("--coupling-window", type=int, default=100)
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    ap.add_argument("--git-dir", type=Path, default=None)
     args = ap.parse_args(argv)
     if not (1 <= args.coupling_window <= 2000):
         print("code-health config/git error: --coupling-window must be 1..=2000", file=sys.stderr); return 2
-    try: res = analyze(args.root.resolve(), include_coupling=args.coupling, coupling_window=args.coupling_window)
+    gdir = args.git_dir.resolve() if args.git_dir is not None else None
+    try: res = analyze(args.root.resolve(), include_coupling=args.coupling, coupling_window=args.coupling_window, git_dir=gdir)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"code-health config/git error: {exc}", file=sys.stderr); return 2
     if args.ratchet_down:
         print(f"code-health: ratcheted down {ratchet_down(args.root.resolve(), res)} baseline(s)/cap(s)", file=sys.stderr)
-        res = analyze(args.root.resolve(), include_coupling=args.coupling, coupling_window=args.coupling_window)
+        res = analyze(args.root.resolve(), include_coupling=args.coupling, coupling_window=args.coupling_window, git_dir=gdir)
     if args.json: print(json.dumps(res, indent=2))
     else:
         print(f"code-health: watched={res['large_files_watched']} headroom=+{res['headroom_lines']} sh={res['scripts_scanned']['sh']} py={res['scripts_scanned']['py']} ack={res['acknowledged']} blocking={len(res['findings'])}")
