@@ -28,7 +28,7 @@ export function ExecutionSummary(p: { detail: SessionDetail | null; className?: 
   const parts = executionLine(execution, Date.now(), locale);
   return (
     <span
-      className={cx("tnum inline-flex items-center gap-1.5 text-caption text-muted-foreground", p.className)}
+      className={cx("tnum items-center gap-1.5 text-caption text-muted-foreground", p.className ?? "inline-flex")}
       title={`${execution.execution_id} · ${t("开始于", "started")} ${relativeTime(execution.started_at_ms, locale)}`}
     >
       <Terminal size={12} aria-hidden="true" className="shrink-0 text-faint-foreground" />

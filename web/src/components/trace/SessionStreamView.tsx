@@ -620,16 +620,16 @@ export function SessionStreamView(p: {
   const counters: Array<[number, string, string?]> = [
     [s.totalTurns, t("轮次", "turns")],
     [s.totalSteps, t("步骤", "steps")],
-    [s.fileEdits, t("改文件", "edits"), "text-success"],
+    ...(s.fileEdits > 0 ? [[s.fileEdits, t("改文件", "edits"), "text-success"] as [number, string, string]] : []),
     ...(s.fileReads > 0 ? [[s.fileReads, t("读/查", "reads")] as [number, string]] : []),
-    [s.shellRuns, t("命令", "shell")],
+    ...(s.shellRuns > 0 ? [[s.shellRuns, t("命令", "shell")] as [number, string]] : []),
   ];
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div
         data-allow-x-scroll=""
-        className="flex min-h-10 shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-surface-border px-3 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:min-h-11 sm:flex-wrap sm:gap-2 sm:overflow-visible sm:px-5 sm:py-1.5"
+        className="flex min-h-10 shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-surface-border px-3 py-1 max-sm:pr-8 max-sm:[mask-image:linear-gradient(to_right,#000_calc(100%-32px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:min-h-11 sm:flex-wrap sm:gap-2 sm:overflow-visible sm:px-5 sm:py-1.5"
       >
         {header}
         <div role="group" aria-label={t("步骤筛选", "Step filter")} className="flex shrink-0 items-center gap-1 sm:ml-auto">
