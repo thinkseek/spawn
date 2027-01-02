@@ -293,16 +293,6 @@ impl LocalWorkspaceStore {
         WorkspaceBackend::D6
     }
 
-    /// Canonical backend name (`"d6"`).
-    pub const fn backend_name(&self) -> &'static str {
-        self.backend().name()
-    }
-
-    /// Reserved L1 `tmpfs` bytes across mounted branches.
-    pub fn d6_l1_reserved_bytes(&self) -> u64 {
-        self.0.l1_total_reserved_bytes()
-    }
-
     /// Borrow the underlying [`D6Workspace`].
     pub const fn d6_workspace(&self) -> &D6Workspace<DynRefLedger> {
         &self.0

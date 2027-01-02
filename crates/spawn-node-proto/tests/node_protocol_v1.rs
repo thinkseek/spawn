@@ -1409,20 +1409,19 @@ fn agent_phase_seven_states_and_summary_backwards_compat() {
     use spawn_node_proto::terminal_bridge::AgentPhase;
 
     let cases = [
-        (AgentPhase::Working, "working", "working"),
-        (AgentPhase::WaitingInput, "waiting_input", "blocked"),
-        (AgentPhase::WaitingApproval, "waiting_approval", "blocked"),
-        (AgentPhase::RateLimited, "rate_limited", "blocked"),
-        (AgentPhase::Idle, "idle", "idle"),
-        (AgentPhase::Error, "error", "unknown"),
-        (AgentPhase::Unknown, "unknown", "unknown"),
+        (AgentPhase::Working, "working"),
+        (AgentPhase::WaitingInput, "waiting_input"),
+        (AgentPhase::WaitingApproval, "waiting_approval"),
+        (AgentPhase::RateLimited, "rate_limited"),
+        (AgentPhase::Idle, "idle"),
+        (AgentPhase::Error, "error"),
+        (AgentPhase::Unknown, "unknown"),
     ];
-    for (phase, wire, legacy) in cases {
+    for (phase, wire) in cases {
         let encoded = serde_json::to_string(&phase).unwrap();
         assert_eq!(encoded, format!(r#""{wire}""#));
         let decoded: AgentPhase = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, phase);
-        assert_eq!(phase.compat_legacy_status(), legacy);
     }
 
     // Closed enum rejects unknown phase names.

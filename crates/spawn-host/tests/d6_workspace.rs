@@ -198,7 +198,7 @@ fn d6_workspace_lifecycle_runtime_files_merge_and_claim_contract() {
     let scratch = Scratch::new("d6-life");
     let store = seed_store(&scratch.join("root"), "proj-life");
     assert_eq!(
-        (store.backend_name(), store.backend()),
+        (store.backend().name(), store.backend()),
         ("d6", WorkspaceBackend::D6)
     );
     assert!(store.claim().is_ok());

@@ -3343,10 +3343,33 @@ fn parse_ack(bytes: &[u8]) -> Option<u64> {
         .flatten()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseEcho {
+    Waiting,
+    Done,
+}
+
 struct CloseDown {
     since: Instant,
-    wait_echo: bool,
+    echo: CloseEcho,
     extend_on_progress: bool,
+}
+
+enum CloseState {
+    Open,
+    Closing(CloseDown),
+}
+
+impl CloseState {
+    const fn is_closing(&self) -> bool {
+        matches!(self, Self::Closing(_))
+    }
+
+    fn settle_echo(&mut self) {
+        if let Self::Closing(down) = self {
+            down.echo = CloseEcho::Done;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3357,24 +3380,22 @@ enum CloseQueue {
 
 fn begin_close(
     out: &mut WsOut,
-    close_sent: &mut bool,
-    closing: &mut Option<CloseDown>,
+    close: &mut CloseState,
     code: u16,
     reason: &[u8],
     now: Instant,
     queue: CloseQueue,
 ) {
-    if *close_sent {
+    if close.is_closing() {
         return;
     }
-    *close_sent = true;
     if queue == CloseQueue::TruncateToCurrentFrame {
         out.truncate_to_current_frame();
     }
     out.push_terminal_close(code, reason);
-    *closing = Some(CloseDown {
+    *close = CloseState::Closing(CloseDown {
         since: now,
-        wait_echo: true,
+        echo: CloseEcho::Waiting,
         extend_on_progress: queue == CloseQueue::PreserveQueued,
     });
 }
@@ -3394,12 +3415,12 @@ enum CloseCheckpoint {
 
 fn close_checkpoint(
     deadline: StreamDeadline,
-    closing: Option<&CloseDown>,
+    close: &CloseState,
     clocks: Clocks,
 ) -> CloseCheckpoint {
     if stream_window(deadline, clocks) == StreamWindow::Expired {
         CloseCheckpoint::ExpirePrincipal
-    } else if closing.is_some_and(|d| close_grace_elapsed(d, clocks.monotonic)) {
+    } else if matches!(close, CloseState::Closing(d) if close_grace_elapsed(d, clocks.monotonic)) {
         CloseCheckpoint::CloseGrace
     } else {
         CloseCheckpoint::Continue
@@ -3436,14 +3457,14 @@ fn expire_session(client: std::net::TcpStream, herdr: &mut UpstreamAttach) {
     reset_with_linger_zero(client);
 }
 
-fn poll_timeout(deadline: StreamDeadline, closing: Option<&CloseDown>, now: Instant) -> Timespec {
+fn poll_timeout(deadline: StreamDeadline, close: &CloseState, now: Instant) -> Timespec {
     let mut wait = Duration::from_millis(TICK_MILLIS);
     match stream_window(deadline, Clocks::now()) {
         StreamWindow::Unbounded => {}
         StreamWindow::Remaining(rem) => wait = wait.min(rem),
         StreamWindow::Expired => wait = Duration::ZERO,
     }
-    if let Some(down) = closing {
+    if let CloseState::Closing(down) = close {
         let grace_end = down.since.checked_add(CLOSE_GRACE).unwrap_or(down.since);
         wait = wait.min(grace_end.saturating_duration_since(now));
     }
@@ -3506,9 +3527,7 @@ fn session_poll_interest(state: SessionPollState) -> (PollFlags, PollFlags, bool
 struct ClientEventCtx<'a> {
     out: &'a mut WsOut,
     herdr: &'a mut UpstreamAttach,
-    close_sent: &'a mut bool,
-    closing: &'a mut Option<CloseDown>,
-    client_echoed_close: &'a mut bool,
+    close: &'a mut CloseState,
     pending_ack: &'a mut u64,
     ack_stall_since: &'a mut Option<Instant>,
     protocol_failure: &'a mut Option<WsProtocolError>,
@@ -3520,8 +3539,7 @@ impl ClientEventCtx<'_> {
         queue_upstream_close(self.herdr);
         begin_close(
             self.out,
-            self.close_sent,
-            self.closing,
+            self.close,
             code,
             reason,
             Instant::now(),
@@ -3532,16 +3550,14 @@ impl ClientEventCtx<'_> {
     fn fail_upstream_queue(&mut self, error: &GlobalHerdrError) -> bool {
         eprintln!("serve-attach: herdr upstream queue overflow: {error}");
         self.close_with(CLOSE_INTERNAL, b"upstream outbound queue limit");
-        if let Some(down) = self.closing.as_mut() {
-            down.wait_echo = false;
-        }
+        self.close.settle_echo();
         true
     }
 
     fn handle_event(&mut self, event: WsEvent) -> bool {
         match event {
             WsEvent::Text(data) => {
-                if *self.close_sent {
+                if self.close.is_closing() {
                     return false;
                 }
                 match parse_client_control(&data, self.mode) {
@@ -3572,7 +3588,7 @@ impl ClientEventCtx<'_> {
                 }
             }
             WsEvent::Binary(_) => {
-                if !*self.close_sent {
+                if !self.close.is_closing() {
                     self.close_with(
                         CLOSE_POLICY,
                         b"binary frames are not accepted on the attach session",
@@ -3580,7 +3596,7 @@ impl ClientEventCtx<'_> {
                 }
             }
             WsEvent::Ping(payload) => {
-                if *self.close_sent {
+                if self.close.is_closing() {
                     return false;
                 }
                 if !self.out.push_frame(OP_PONG, true, &payload) {
@@ -3590,17 +3606,18 @@ impl ClientEventCtx<'_> {
             }
             WsEvent::Pong(_) => {}
             WsEvent::Close { code } => {
-                *self.client_echoed_close = true;
                 queue_upstream_close(self.herdr);
-                if !*self.close_sent {
-                    *self.close_sent = true;
-                    self.out
-                        .push_terminal_close(code.unwrap_or(CLOSE_NORMAL), &[]);
-                    *self.closing = Some(CloseDown {
-                        since: Instant::now(),
-                        wait_echo: false,
-                        extend_on_progress: true,
-                    });
+                match self.close {
+                    CloseState::Open => {
+                        self.out
+                            .push_terminal_close(code.unwrap_or(CLOSE_NORMAL), &[]);
+                        *self.close = CloseState::Closing(CloseDown {
+                            since: Instant::now(),
+                            echo: CloseEcho::Done,
+                            extend_on_progress: true,
+                        });
+                    }
+                    CloseState::Closing(down) => down.echo = CloseEcho::Done,
                 }
             }
         }
@@ -3664,9 +3681,7 @@ struct SessionState<'a> {
     read_chunk: [u8; CLIENT_READ_CHUNK],
     pending_ack: u64,
     grid: GridState,
-    closing: Option<CloseDown>,
-    close_sent: bool,
-    client_echoed_close: bool,
+    close: CloseState,
     drain: DrainPhase,
     client: ClientPhase,
     ack_stall_since: Option<Instant>,
@@ -3684,19 +3699,11 @@ enum FlushOutcome {
 impl SessionState<'_> {
     fn close_with(&mut self, code: u16, reason: &[u8], now: Instant, queue: CloseQueue) {
         queue_upstream_close(self.herdr.stream);
-        begin_close(
-            &mut self.out,
-            &mut self.close_sent,
-            &mut self.closing,
-            code,
-            reason,
-            now,
-            queue,
-        );
+        begin_close(&mut self.out, &mut self.close, code, reason, now, queue);
     }
 
     fn flush_both(&mut self, client: &mut std::net::TcpStream, label: &str) -> FlushOutcome {
-        match close_checkpoint(self.spec.deadline, self.closing.as_ref(), Clocks::now()) {
+        match close_checkpoint(self.spec.deadline, &self.close, Clocks::now()) {
             CloseCheckpoint::ExpirePrincipal => return FlushOutcome::Expired,
             CloseCheckpoint::CloseGrace => return FlushOutcome::Exit,
             CloseCheckpoint::Continue => {}
@@ -3713,7 +3720,7 @@ impl SessionState<'_> {
                     &mut self.write_stall_since,
                     flush_now,
                 );
-                if let Some(down) = self.closing.as_mut() {
+                if let CloseState::Closing(down) = &mut self.close {
                     note_close_write_progress(down, written, self.out.is_flushed(), flush_now);
                 }
             }
@@ -3728,15 +3735,12 @@ impl SessionState<'_> {
         {
             eprintln!("serve-attach: herdr outbound write{label}: {error}");
             self.herdr.dead = true;
-            queue_upstream_close(self.herdr.stream);
-            if self.closing.is_none() {
-                self.close_with(
-                    CLOSE_INTERNAL,
-                    b"herdr outbound write failed",
-                    Instant::now(),
-                    CloseQueue::TruncateToCurrentFrame,
-                );
-            }
+            self.close_with(
+                CLOSE_INTERNAL,
+                b"herdr outbound write failed",
+                Instant::now(),
+                CloseQueue::TruncateToCurrentFrame,
+            );
         }
         FlushOutcome::Continue
     }
@@ -3745,9 +3749,7 @@ impl SessionState<'_> {
         let mut ctx = ClientEventCtx {
             out: &mut self.out,
             herdr: self.herdr.stream,
-            close_sent: &mut self.close_sent,
-            closing: &mut self.closing,
-            client_echoed_close: &mut self.client_echoed_close,
+            close: &mut self.close,
             pending_ack: &mut self.pending_ack,
             ack_stall_since: &mut self.ack_stall_since,
             protocol_failure: &mut self.protocol_failure,
@@ -3858,7 +3860,10 @@ impl SessionState<'_> {
     }
 
     fn pull_herdr_frames(&mut self) {
-        if self.herdr.dead || self.close_sent || self.out.pending_bytes() >= OUTPUT_HIGH_WATER {
+        if self.herdr.dead
+            || self.close.is_closing()
+            || self.out.pending_bytes() >= OUTPUT_HIGH_WATER
+        {
             return;
         }
         let mut outbound_overflow = false;
@@ -3944,23 +3949,24 @@ impl SessionState<'_> {
     fn check_drain_and_stalls(&mut self, now: Instant) {
         if matches!(self.drain, DrainPhase::Running) && draining() {
             self.drain = DrainPhase::Draining;
-            if self.close_sent {
-                queue_upstream_close(self.herdr.stream);
-                if let Some(down) = self.closing.as_mut()
-                    && down.extend_on_progress
-                {
-                    apply_drain_close_latch(down, now);
+            match &mut self.close {
+                CloseState::Closing(down) => {
+                    queue_upstream_close(self.herdr.stream);
+                    if down.extend_on_progress {
+                        apply_drain_close_latch(down, now);
+                    }
                 }
-            } else {
-                self.close_with(
-                    CLOSE_DRAIN,
-                    b"server draining",
-                    now,
-                    CloseQueue::TruncateToCurrentFrame,
-                );
+                CloseState::Open => {
+                    self.close_with(
+                        CLOSE_DRAIN,
+                        b"server draining",
+                        now,
+                        CloseQueue::TruncateToCurrentFrame,
+                    );
+                }
             }
         }
-        if !self.close_sent {
+        if !self.close.is_closing() {
             for (active, is_ack, label, reason) in [
                 (
                     self.pending_ack > 0,
@@ -3975,7 +3981,7 @@ impl SessionState<'_> {
                     b"observe write stall".as_slice(),
                 ),
             ] {
-                if self.close_sent {
+                if self.close.is_closing() {
                     break;
                 }
                 let since_slot = if is_ack {
@@ -4001,7 +4007,7 @@ impl SessionState<'_> {
                 }
             }
         }
-        if !self.close_sent
+        if !self.close.is_closing()
             && matches!(self.client, ClientPhase::Open)
             && self.out.is_flushed()
             && now.duration_since(self.last_ws_activity) >= WS_PING_INTERVAL
@@ -4012,13 +4018,13 @@ impl SessionState<'_> {
     }
 
     fn check_close_ready(&mut self, client: &mut std::net::TcpStream) -> FlushOutcome {
-        match close_checkpoint(self.spec.deadline, self.closing.as_ref(), Clocks::now()) {
+        match close_checkpoint(self.spec.deadline, &self.close, Clocks::now()) {
             CloseCheckpoint::ExpirePrincipal => FlushOutcome::Expired,
             CloseCheckpoint::CloseGrace => FlushOutcome::Exit,
             CloseCheckpoint::Continue => {
-                if let Some(down) = self.closing.as_ref()
+                if let CloseState::Closing(down) = &self.close
                     && self.out.is_flushed()
-                    && (!down.wait_echo || self.client_echoed_close)
+                    && down.echo == CloseEcho::Done
                 {
                     let ClientPhase::Aborted {
                         write_shutdown,
@@ -4076,7 +4082,7 @@ impl SessionState<'_> {
         let (client_events, herdr_events, push_herdr) = session_poll_interest(SessionPollState {
             client_read,
             client_out_bytes: self.out.pending_bytes(),
-            close_sent: self.close_sent,
+            close_sent: self.close.is_closing(),
             herdr_link,
             herdr_outbound_pending: self.herdr.stream.outbound_pending(),
         });
@@ -4084,7 +4090,7 @@ impl SessionState<'_> {
         if push_herdr {
             fds.push(PollFd::new(self.herdr.stream, herdr_events));
         }
-        let timeout = poll_timeout(self.spec.deadline, self.closing.as_ref(), Instant::now());
+        let timeout = poll_timeout(self.spec.deadline, &self.close, Instant::now());
         match poll(&mut fds[..], Some(&timeout)) {
             Ok(_) => Ok(Some(fds[0].revents())),
             Err(Errno::INTR) => Ok(None),
@@ -4119,9 +4125,7 @@ impl SessionState<'_> {
                 Instant::now(),
                 CloseQueue::TruncateToCurrentFrame,
             );
-            if let Some(down) = self.closing.as_mut() {
-                down.wait_echo = false;
-            }
+            self.close.settle_echo();
         }
         if matches!(
             self.client,
@@ -4146,20 +4150,15 @@ impl SessionState<'_> {
                 }
                 return FlushOutcome::Exit;
             }
-            if self.closing.is_none() {
-                begin_close(
-                    &mut self.out,
-                    &mut self.close_sent,
-                    &mut self.closing,
-                    CLOSE_NORMAL,
-                    b"client closed read side",
-                    Instant::now(),
-                    CloseQueue::PreserveQueued,
-                );
-            }
-            if let Some(down) = self.closing.as_mut() {
-                down.wait_echo = false;
-            }
+            begin_close(
+                &mut self.out,
+                &mut self.close,
+                CLOSE_NORMAL,
+                b"client closed read side",
+                Instant::now(),
+                CloseQueue::PreserveQueued,
+            );
+            self.close.settle_echo();
             return FlushOutcome::Continue;
         }
         self.pull_herdr_frames();
@@ -4196,9 +4195,7 @@ fn run_session_with_mode(
             cols: spec.cols,
             rows: spec.rows,
         },
-        closing: None,
-        close_sent: false,
-        client_echoed_close: false,
+        close: CloseState::Open,
         drain: DrainPhase::Running,
         client: ClientPhase::Open,
         ack_stall_since: None,
@@ -4563,18 +4560,16 @@ mod tests {
         out.sent = 100;
         out.compact();
         assert!(out.mid_frame_at_zero);
-        let mut close_sent = false;
-        let mut closing = None;
+        let mut close = CloseState::Open;
         begin_close(
             &mut out,
-            &mut close_sent,
-            &mut closing,
+            &mut close,
             CLOSE_TOO_BIG,
             b"outbound queue limit",
             Instant::now(),
             CloseQueue::TruncateToCurrentFrame,
         );
-        assert!(close_sent && closing.is_some());
+        assert!(close.is_closing());
         assert_eq!(out.frame_ends.len(), 2);
         assert_eq!(out.frame_ends[0], first_end - 100);
 
@@ -4665,11 +4660,11 @@ mod tests {
         let elapsed_since = now
             .checked_sub(CLOSE_GRACE + Duration::from_millis(5))
             .unwrap();
-        let elapsed_down = CloseDown {
+        let elapsed_close = CloseState::Closing(CloseDown {
             since: elapsed_since,
-            wait_echo: true,
+            echo: CloseEcho::Waiting,
             extend_on_progress: true,
-        };
+        });
         let expired = StreamDeadline::Monotonic {
             closes_at: now.checked_sub(Duration::from_secs(1)).unwrap(),
         };
@@ -4678,21 +4673,21 @@ mod tests {
             wall_ms: Some(1_000),
         };
         assert_eq!(
-            close_checkpoint(StreamDeadline::Unbounded, None, clocks),
+            close_checkpoint(StreamDeadline::Unbounded, &CloseState::Open, clocks),
             CloseCheckpoint::Continue
         );
         assert_eq!(
-            close_checkpoint(StreamDeadline::Unbounded, Some(&elapsed_down), clocks),
+            close_checkpoint(StreamDeadline::Unbounded, &elapsed_close, clocks),
             CloseCheckpoint::CloseGrace
         );
         assert_eq!(
-            close_checkpoint(expired, Some(&elapsed_down), clocks),
+            close_checkpoint(expired, &elapsed_close, clocks),
             CloseCheckpoint::ExpirePrincipal
         );
         assert_eq!(
             close_checkpoint(
                 StreamDeadline::WallClock { expires_at_ms: 999 },
-                None,
+                &CloseState::Open,
                 clocks
             ),
             CloseCheckpoint::ExpirePrincipal
@@ -4700,7 +4695,7 @@ mod tests {
 
         let mut latched = CloseDown {
             since: now,
-            wait_echo: true,
+            echo: CloseEcho::Waiting,
             extend_on_progress: true,
         };
         apply_drain_close_latch(&mut latched, now + Duration::from_millis(100));
@@ -4739,28 +4734,19 @@ mod tests {
             [1, 2, 3, 4],
         ))
         .unwrap();
-        let (
-            mut out,
-            mut close_sent,
-            mut closing,
-            mut echoed,
-            mut pending_ack,
-            mut stall,
-            mut fail,
-        ) = (WsOut::default(), false, None, false, 0u64, None, None);
+        let (mut out, mut close, mut pending_ack, mut stall, mut fail) =
+            (WsOut::default(), CloseState::Open, 0u64, None, None);
         let mut ctx = ClientEventCtx {
             out: &mut out,
             herdr: &mut herdr,
-            close_sent: &mut close_sent,
-            closing: &mut closing,
-            client_echoed_close: &mut echoed,
+            close: &mut close,
             pending_ack: &mut pending_ack,
             ack_stall_since: &mut stall,
             protocol_failure: &mut fail,
             mode: AttachMode::Observe,
         };
         assert!(!ctx.drain(&mut dec));
-        assert!(close_sent);
+        assert!(close.is_closing());
         assert_eq!(&out.bytes[2..4], &CLOSE_POLICY.to_be_bytes());
         drop(herdr);
         obs_mock.join().unwrap();
@@ -5336,28 +5322,19 @@ mod tests {
             [1, 2, 3, 4],
         ))
         .unwrap();
-        let (
-            mut out,
-            mut close_sent,
-            mut closing,
-            mut echoed,
-            mut pending_ack,
-            mut stall,
-            mut fail,
-        ) = (WsOut::default(), false, None, false, 0u64, None, None);
+        let (mut out, mut close, mut pending_ack, mut stall, mut fail) =
+            (WsOut::default(), CloseState::Open, 0u64, None, None);
         let mut ctx = ClientEventCtx {
             out: &mut out,
             herdr: &mut upstream,
-            close_sent: &mut close_sent,
-            closing: &mut closing,
-            client_echoed_close: &mut echoed,
+            close: &mut close,
             pending_ack: &mut pending_ack,
             ack_stall_since: &mut stall,
             protocol_failure: &mut fail,
             mode: AttachMode::Interactive,
         };
         assert!(ctx.drain(&mut dec));
-        assert!(close_sent);
+        assert!(close.is_closing());
         assert_eq!(&out.bytes[2..4], &CLOSE_INTERNAL.to_be_bytes());
     }
 

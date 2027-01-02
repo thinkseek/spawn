@@ -25,8 +25,8 @@ use super::feature_truth_rollup_verified::{
 use super::model::Spec;
 pub(super) use super::runtime_obs::{
     AttestationCache, BaselineLookup, BaselineTtlPolicy, BaselineTtlState, ContentAddressedProof,
-    LiveAnchor, RuntimeProbeObservation, RuntimeSummary, SourceRedEpisode, StaleBaseline,
-    cached_attested_commits, compute_runtime_verdicts, feature_release_evidence,
+    LiveAnchor, LoadedBaseline, RuntimeProbeObservation, RuntimeSummary, SourceRedEpisode,
+    StaleBaseline, cached_attested_commits, compute_runtime_verdicts, feature_release_evidence,
     load_content_addressed_proofs, load_mission_baseline, load_verified_baseline,
     mission_release_evidence, parse_live_anchor, parse_runtime_probes, parse_source_reds,
     summarize_runtime, unproven,
@@ -855,7 +855,10 @@ fn partition_reanchored_tasks<'a>(
         reanchor = base
             .filter(|b| lookup.attested.is_some_and(|set| set.contains(*b)))
             .and_then(|b| {
-                load_verified_baseline(store, missions, Some(b), parsed_anchor, lookup).valid
+                match load_verified_baseline(store, missions, Some(b), parsed_anchor, lookup) {
+                    LoadedBaseline::Verified(baseline) => Some(baseline),
+                    LoadedBaseline::Unverified { .. } => None,
+                }
             });
         reanchor.is_some()
     });
@@ -902,18 +905,19 @@ pub(super) fn verify_mission_tasks_crypto(
         attested: attested.as_ref(),
         cache: env.attestation_cache,
     };
-    let mission_baseline = anchor_head.and(ctx.mission_baseline.clone());
-    let loaded = load_mission_baseline(
+    match load_mission_baseline(
         store,
         &missions,
         target.as_deref(),
-        mission_baseline.as_deref(),
+        anchor_head.as_ref().and(ctx.mission_baseline.as_deref()),
         parsed_anchor.as_ref(),
         lookup,
-    );
-    ctx.baseline = loaded.valid;
-    ctx.baseline_stale = loaded.stale;
-    ctx.baseline_rejected = loaded.rejected;
+    ) {
+        LoadedBaseline::Verified(b) => ctx.baseline = Some(b),
+        LoadedBaseline::Unverified { stale, rejected } => {
+            (ctx.baseline_stale, ctx.baseline_rejected) = (stale, rejected);
+        }
+    }
     ctx.content_addressed_target.clone_from(&target);
     match load_content_addressed_proofs(
         store,

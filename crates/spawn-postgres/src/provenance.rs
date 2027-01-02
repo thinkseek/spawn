@@ -412,14 +412,6 @@ impl PostgresStore {
         self.query_change_opt("where c.id = $1", &[&id])
     }
 
-    /// Changes that touched `path`, oldest first.
-    pub fn prov_changes_for_path(&self, path: &str) -> Result<Vec<ProvChangeRecord>, StoreError> {
-        self.query_changes(
-            "where c.id in (select n.change from prov_entries n where n.path = $1) order by c.at_ms, c.id",
-            &[&path],
-        )
-    }
-
     /// Entries of `change`, by path.
     pub fn prov_entries(&self, change: i64) -> Result<Vec<ProvEntryRecord>, StoreError> {
         self.query_vec(

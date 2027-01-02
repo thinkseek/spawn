@@ -282,11 +282,21 @@ pub(super) struct BaselineLookup<'a> {
     pub(super) cache: Option<&'a AttestationCache>,
 }
 
-#[derive(Default)]
-pub(super) struct LoadedBaseline {
-    pub(super) valid: Option<VerifiedBaseline>,
-    pub(super) stale: Option<StaleBaseline>,
-    pub(super) rejected: Option<String>,
+pub(super) enum LoadedBaseline {
+    Verified(VerifiedBaseline),
+    Unverified {
+        stale: Option<StaleBaseline>,
+        rejected: Option<String>,
+    },
+}
+
+impl LoadedBaseline {
+    const fn empty() -> Self {
+        Self::Unverified {
+            stale: None,
+            rejected: None,
+        }
+    }
 }
 
 pub(super) fn load_mission_baseline(
@@ -298,18 +308,21 @@ pub(super) fn load_mission_baseline(
     lookup: BaselineLookup<'_>,
 ) -> LoadedBaseline {
     let primary = load_verified_baseline(store, missions, target, rollback_anchor, lookup);
-    if primary.valid.is_some() || fallback == target {
+    let LoadedBaseline::Unverified { stale, rejected } = primary else {
         return primary;
+    };
+    if fallback == target {
+        return LoadedBaseline::Unverified { stale, rejected };
     }
-    let secondary = load_verified_baseline(store, missions, fallback, None, lookup);
-    if secondary.valid.is_some() {
-        secondary
-    } else {
-        LoadedBaseline {
-            valid: None,
-            stale: primary.stale.or(secondary.stale),
-            rejected: primary.rejected.or(secondary.rejected),
-        }
+    match load_verified_baseline(store, missions, fallback, None, lookup) {
+        verified @ LoadedBaseline::Verified(_) => verified,
+        LoadedBaseline::Unverified {
+            stale: fallback_stale,
+            rejected: fallback_rejected,
+        } => LoadedBaseline::Unverified {
+            stale: stale.or(fallback_stale),
+            rejected: rejected.or(fallback_rejected),
+        },
     }
 }
 
@@ -456,10 +469,10 @@ pub(super) fn load_verified_baseline(
     lookup: BaselineLookup<'_>,
 ) -> LoadedBaseline {
     let (Some(target), Some(trust)) = (target, lookup.trust) else {
-        return LoadedBaseline::default();
+        return LoadedBaseline::empty();
     };
     if lookup.attested.is_some_and(|set| !set.contains(target)) {
-        return LoadedBaseline::default();
+        return LoadedBaseline::empty();
     }
     let at = short_commit(target);
     let (mut stale, mut rejected) = (None, None);
@@ -485,24 +498,14 @@ pub(super) fn load_verified_baseline(
         }
         if !valid_rows.is_empty() {
             match merge_verified_rows(valid_rows, at) {
-                Ok(baseline) => {
-                    return LoadedBaseline {
-                        valid: Some(baseline),
-                        stale: None,
-                        rejected: None,
-                    };
-                }
+                Ok(baseline) => return LoadedBaseline::Verified(baseline),
                 Err(reason) => {
                     rejected.get_or_insert(reason);
                 }
             }
         }
     }
-    LoadedBaseline {
-        valid: None,
-        stale,
-        rejected,
-    }
+    LoadedBaseline::Unverified { stale, rejected }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

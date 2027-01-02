@@ -183,11 +183,10 @@ pub enum ArchiveInsert {
     },
 }
 
-/// Multi-dimensional Pareto / MAP-Elites archive with novelty shingle tracking.
+/// Multi-dimensional Pareto / MAP-Elites archive.
 #[derive(Debug, Clone)]
 pub struct ParetoArchive {
     elites: Vec<EvolveCandidate>,
-    seen_shingles: Vec<BTreeSet<String>>,
     max_size: usize,
 }
 
@@ -197,7 +196,6 @@ impl ParetoArchive {
     pub fn new(max_size: usize) -> Self {
         Self {
             elites: Vec::new(),
-            seen_shingles: Vec::new(),
             max_size: max_size.max(3),
         }
     }
@@ -208,17 +206,8 @@ impl ParetoArchive {
         &self.elites
     }
 
-    /// Returns `true` when `shingles` meets or exceeds `threshold` Jaccard overlap with any prior candidate.
-    #[must_use]
-    pub fn is_duplicate(&self, shingles: &BTreeSet<String>, threshold: f64) -> bool {
-        self.seen_shingles
-            .iter()
-            .any(|p| jaccard_similarity(shingles, p) >= threshold)
-    }
-
     /// Insert a candidate, pruning dominated elites while preserving primary, tail, and simplicity niches.
     pub fn insert(&mut self, cand: EvolveCandidate) -> ArchiveInsert {
-        self.seen_shingles.push(cand.shingles.clone());
         if let Some(dom) = self.elites.iter().find(|e| e.dominates(&cand)) {
             return ArchiveInsert::Dominated { by_cid: dom.cid };
         }

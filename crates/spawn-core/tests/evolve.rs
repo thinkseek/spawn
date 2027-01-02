@@ -44,12 +44,10 @@ fn strict_compress_gate_rejects_loc_and_complexity_regressions() {
 }
 
 #[test]
-fn pareto_archive_prunes_dominated_and_detects_lexical_duplicates() {
+fn pareto_archive_prunes_dominated_elites() {
     let mut arch = ParetoArchive::new(4);
     let c1 = mk_cand(1, 60.0, 50.0, 20, 95.0, "fn score(x: i32) -> i32 { x + 1 }");
-    let dup_sh = c1.shingles.clone();
     assert_eq!(arch.insert(c1), ArchiveInsert::Added {});
-    assert!(arch.is_duplicate(&dup_sh, 0.96));
 
     let c_dom = mk_cand(
         2,
