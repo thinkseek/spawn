@@ -1127,7 +1127,7 @@ fn to_verified_onboarded_grade(
     grade: Option<SkillGrade>,
 ) -> calibration_verified::SpawnGradingCalibrationOnboardedGrade {
     match grade {
-        None => calibration_verified::SpawnGradingCalibrationOnboardedGrade::None,
+        None => calibration_verified::SpawnGradingCalibrationOnboardedGrade::NoneCairn,
         Some(SkillGrade::L1) => {
             calibration_verified::SpawnGradingCalibrationOnboardedGrade::OnboardedL1
         }
