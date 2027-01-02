@@ -105,7 +105,7 @@ pub(crate) const USAGE: &str = "usage:
   spawn grade diagnose [--json]
       (semantic Model x Harness leaderboard, 4-bucket loss attribution, 6-cell scenario matrix,
        0-100 system score, and machine-readable RSI upgrade diagnostics)
-  spawn grade eval-router [--cases <json>] [--replay-input <json>] [--policy auto|subscription-first|quality-first|speed-first] [--llm-classify] [--skip-replay] [--enforce] [--json]
+  spawn grade eval-router [--cases <json>] [--replay-input <json>] [--policy auto|subscription-first|quality-first|speed-first] [--llm-classify|--cascade] [--skip-replay] [--enforce] [--json]
       (objective RSI regression gate: adversarial two-axis classifier accuracy + empirical-only matched replay delta)";
 
 /// The one in-process episode replay behind `/api/grading`, `/api/episodes` and routing.

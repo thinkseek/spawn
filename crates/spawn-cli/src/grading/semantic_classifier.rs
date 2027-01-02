@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spawn_core::grading::{TaskDifficulty, TaskUrgency, classify_difficulty, classify_urgency};
+use spawn_core::grading::{
+    TaskDifficulty, TaskUrgency, classify_axes_fast_path, classify_difficulty, classify_urgency,
+};
 
 use crate::config::{env_value, read_token_file};
 
@@ -62,13 +64,15 @@ tomorrow, before end of day/within today, this week, next cycle, no rush, save r
 #[cfg(test)]
 pub(super) const PROMPT_TEXT: &str = SYSTEM_PROMPT;
 
-/// Provenance of a two-axis classification (`llm-two-axis` vs local `rule-two-axis`).
+/// Provenance of a two-axis classification (`llm-two-axis`, `compiled-fast-path`, or `rule-two-axis`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "kebab-case")]
 pub(crate) enum ClassifierSource {
     /// Classified via fast unlimited LLM (`SSD`) with fail-open timeout.
     LlmTwoAxis { model: String },
-    /// Classified locally via deterministic bilingual keyword rules.
+    /// High-confidence Layer-0 compiled fast path (`brief-v5`, `<0.02ms`, 0 LLM tokens).
+    CompiledFastPath {},
+    /// Classified locally via deterministic bilingual keyword rules (fallback or `rules` mode).
     RuleTwoAxis {},
 }
 
@@ -567,15 +571,34 @@ fn rule_fallback(brief: &str) -> AxisClassification {
     }
 }
 
-/// Classify a task brief for live dispatch (`rules` | `llm` | unset -> LLM if configured else rules).
+pub(crate) fn classify_rules_only(brief: &str) -> AxisClassification {
+    rule_fallback(brief)
+}
+
+/// Confidence-gated two-tier cascade: high-margin briefs take Layer-0 `CompiledFastPath`
+/// (`<0.02ms`, 0 tokens), while ambiguous/zero-signal/conflicting briefs escalate to Layer-2 LLM.
+pub(crate) fn classify_cascade(brief: &str, force_llm: bool) -> AxisClassification {
+    let fp = classify_axes_fast_path(brief);
+    if fp.high_confidence {
+        return AxisClassification {
+            difficulty: fp.difficulty,
+            urgency: fp.urgency,
+            source: ClassifierSource::CompiledFastPath {},
+        };
+    }
+    classify_task_axes(brief, force_llm)
+}
+
+/// Classify a task brief for live dispatch (`rules` | `cascade` | `llm` | unset/`auto` -> cascade if configured else rules).
 pub(crate) fn classify_for_dispatch(brief: &str) -> AxisClassification {
     match env_value("SPAWN_AXIS_CLASSIFIER_MODE")
         .as_deref()
         .map(str::trim)
     {
         Some("rules") => rule_fallback(brief),
+        Some("cascade") => classify_cascade(brief, true),
         Some("llm") => classify_task_axes(brief, true),
-        _ => classify_task_axes(brief, false),
+        _ => classify_cascade(brief, false),
     }
 }
 
@@ -586,7 +609,7 @@ pub(crate) fn status_snapshot() -> Value {
     let eps = if mode == "rules" {
         vec![]
     } else {
-        load_endpoints(mode == "llm")
+        load_endpoints(matches!(mode, "llm" | "cascade"))
     };
     let keys: Vec<_> = eps
         .iter()
@@ -609,7 +632,8 @@ pub(crate) fn status_snapshot() -> Value {
     let eff = match (eps.len(), cooling) {
         (0, _) => "rule-two-axis",
         (n, c) if c >= n => "degraded_to_rules",
-        _ => "llm-two-axis",
+        _ if mode == "llm" => "llm-two-axis",
+        _ => "cascade-compiled-llm",
     };
     json!({"mode": mode, "effective_method": eff, "configured_endpoints": eps.len(), "cooling_endpoints": cooling, "primary_model": eps.first().map(|e| e.model.as_str())})
 }
