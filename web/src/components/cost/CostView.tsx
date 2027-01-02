@@ -296,12 +296,12 @@ export function CostView(p: { initialMissionId?: number | null; onNavigateHash?:
           {data.roi_analysis && (() => {
             const wRoi = picked === "24h" ? data.roi_analysis.window_24h : data.roi_analysis.window_7d;
             return (
-            <div data-testid="cost-roi-callout" className="flex min-w-0 flex-wrap items-center gap-2 rounded-card border border-surface-border bg-surface px-3.5 py-2 shadow-hairline">
+            <div data-testid="cost-roi-callout" className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-card border border-surface-border bg-surface px-3.5 py-2 shadow-hairline">
               <Badge tone={wRoi.health.kind === "Healthy" ? "success" : wRoi.health.kind === "Watch" ? "warning" : "danger"} className="shrink-0">
                 {t("ROI 常驻分析", "ROI")}
               </Badge>
-              <span className="min-w-0 flex-1 truncate text-caption text-muted-foreground" title={wRoi.summary}>{wRoi.summary}</span>
-              <button type="button" onClick={() => switchTab("roi")} className={cx("shrink-0 text-caption font-medium text-accent-ink hover:underline", FOCUS_RING)}>
+              <span className="order-last w-full line-clamp-2 text-caption text-muted-foreground sm:order-none sm:w-auto sm:min-w-0 sm:flex-1 sm:truncate" title={wRoi.summary}>{wRoi.summary}</span>
+              <button type="button" onClick={() => switchTab("roi")} className={cx("sp-touch-hit ml-auto inline-flex h-6 shrink-0 items-center rounded-control px-1 text-caption font-medium text-accent-ink hover:underline pointer-coarse:h-7 sm:ml-0", FOCUS_RING)}>
                 {t("查看深度拆解 →", "Open ROI tab →")}
               </button>
             </div>

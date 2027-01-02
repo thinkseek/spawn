@@ -498,6 +498,53 @@ function cost(now, window, missionRaw = null) {
       external_key: { tokens: { input: mid === null ? 40_000 : 0, output: mid === null ? 5_000 : 0, cache_write: 0, cache_read: mid === null ? 100_000 : 0 }, messages: mid === null ? 4 : 0, retail_equiv_usd: mid === null ? 6.2 : 0 },
       owner_cash_estimated_usd: mid === null ? 4.85 : 0,
     },
+    ...(mid === null ? {
+      roi_analysis: (() => {
+        const rep = {
+          health: { kind: "Watch", alerts: 1 },
+          summary: "近 24h 研发线程消耗 320M token，产出 18 次 PR/提交，免费/低倍算力占 76%；可优化热点 1 项",
+          matched_tokens: 320_000_000,
+          threads_analyzed: 14,
+          match_rate_pct: 96,
+          total_merged_prs: 18,
+          free_cheap_tokens: 243_200_000,
+          scarce_tokens: 76_800_000,
+          ark_weighted_tokens: 96_000_000,
+          models: [
+            { model: "Ark DS Flash (0.6×)", channel: "Ark Agent Plan", tier: { kind: "CheapPlan" }, multiplier_x10: 6, threads: 9, calls: 240, total_tokens: 220_000_000, ark_weighted_tokens: 80_000_000, share_pct: 69, ark_share_pct: 83, top_directions: "Spawn 平台主线 74% · Graft 26%", top_cases: [{ title: "feat(cost): Cost ROI panel", model: "Ark DS Flash", tokens: 32_000_000, calls: 42, role_tag: "编码", detail: "PR #1370" }] },
+            { model: "Gemini Neon (5h)", channel: "AGY", tier: { kind: "ScarceQuota" }, multiplier_x10: 10, threads: 4, calls: 98, total_tokens: 76_800_000, ark_weighted_tokens: 0, share_pct: 24, ark_share_pct: 0, top_directions: "全站 UI 精修 100%", top_cases: [] },
+            { model: "Kimi K3.2 Flash", channel: "Ark 直连", tier: { kind: "Free" }, multiplier_x10: 0, threads: 1, calls: 24, total_tokens: 23_200_000, ark_weighted_tokens: 0, share_pct: 7, ark_share_pct: 0, top_directions: "运维巡检 100%", top_cases: [] },
+          ],
+          directions: [
+            { id: "spawn", label: "Spawn 平台主线", threads: 9, total_tokens: 220_000_000, free_cheap_tokens: 180_000_000, scarce_tokens: 40_000_000, ark_weighted_tokens: 80_000_000, merged_prs: 14, tokens_per_pr: 15_714_000, roi_tier: { kind: "High" }, model_mix: "Ark DS Flash 82% · Gemini Neon 18%", top_cases: [{ title: "fix(web): Cost ROI mobile", model: "Ark DS Flash", tokens: 24_000_000, calls: 30, role_tag: "编码", detail: "PR" }] },
+            { id: "ui", label: "全站 UI 与视觉精修", threads: 5, total_tokens: 100_000_000, free_cheap_tokens: 63_200_000, scarce_tokens: 36_800_000, ark_weighted_tokens: 16_000_000, merged_prs: 4, tokens_per_pr: 25_000_000, roi_tier: { kind: "Medium" }, model_mix: "Gemini Neon 60% · Kimi K3.2 40%", top_cases: [] },
+          ],
+          archetypes: [
+            { code: "code", label: "功能实现与修复", threads: 10, free_cheap_tokens: 190_000_000, scarce_tokens: 50_000_000, ark_weighted_tokens: 72_000_000, top_case: "Cost ROI" },
+          ],
+          marathons: [
+            { title: "全站 UI 一致性与体验验收守护", direction: "全站 UI 与视觉精修", model: "Gemini Neon (5h)", total_tokens: 68_000_000, calls: 112, avg_ctx_k: 148, pct_over_200k: 24, human_msgs: 2, wake_msgs: 8, node: "n252" },
+          ],
+          gpt62: { total_threads: 0, total_raw_tokens: 0, total_ark_weighted: 0, micro_review_pct: 0, hard_p0_pct: 0, routine_misuse_pct: 0, cases: [] },
+          model_bench: [],
+          tool_bloat: [],
+          actions: ["超长会话按里程碑切新会话，控制单轮上下文在 120k 以内"],
+        };
+        return {
+          generated_at_ms: now - 5 * 60_000,
+          analyzer_version: "cost-roi-v23",
+          sources: ["n252"],
+          health: rep.health,
+          summary: rep.summary,
+          daily_trend: [
+            { day: "2027-01-01", matched_tokens: 280_000_000, free_pct: 72, gpt62_raw_tokens: 0, gpt62_misuse_pct: 0, marathons: 1, tool_bloat: 0, merged_prs: 15 },
+            { day: "2027-01-02", matched_tokens: 320_000_000, free_pct: 76, gpt62_raw_tokens: 0, gpt62_misuse_pct: 0, marathons: 1, tool_bloat: 0, merged_prs: 18 },
+          ],
+          window_24h: rep,
+          window_7d: rep,
+        };
+      })(),
+    } : {}),
   };
 }
 
