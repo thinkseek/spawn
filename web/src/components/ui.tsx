@@ -749,28 +749,39 @@ export const PageShell = (p: {
   children: ReactNode;
   scroll?: "auto" | "none";
   bodyClassName?: string;
-}) => (
-  <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas">
-    {p.hideHeader ? (
-      <div className="sr-only">
-        {typeof p.title === "string" ? <h1>{p.title}</h1> : p.title}
-      </div>
-    ) : (
-      <PageHeader title={p.title} repeatsNav={p.repeatsNav ?? true} leading={p.leading}>
-        {p.actions}
-      </PageHeader>
-    )}
-    <div
+}) => {
+  const scrollWithHeaderMobile =
+    p.scroll !== "none" && !p.hideHeader && !/\boverflow-hidden\b/.test(p.bodyClassName ?? "");
+  return (
+    <main
       className={cx(
-        "min-h-0 flex-1",
-        p.scroll === "none" ? "overflow-hidden" : "overflow-y-auto",
-        p.bodyClassName,
+        "flex min-h-0 min-w-0 flex-1 flex-col bg-page-canvas",
+        scrollWithHeaderMobile && "max-md:overflow-y-auto",
       )}
     >
-      {p.children}
-    </div>
-  </main>
-);
+      {p.hideHeader ? (
+        <div className="sr-only">
+          {typeof p.title === "string" ? <h1>{p.title}</h1> : p.title}
+        </div>
+      ) : (
+        <PageHeader title={p.title} repeatsNav={p.repeatsNav ?? true} leading={p.leading}>
+          {p.actions}
+        </PageHeader>
+      )}
+      <div
+        className={cx(
+          "flex-1",
+          scrollWithHeaderMobile
+            ? "md:min-h-0 md:overflow-y-auto"
+            : cx("min-h-0", p.scroll === "none" ? "overflow-hidden" : "overflow-y-auto"),
+          p.bodyClassName,
+        )}
+      >
+        {p.children}
+      </div>
+    </main>
+  );
+};
 
 export const Field = (p: { label: string; value: ReactNode; mono?: boolean; className?: string }) => (
   <div className={cx("min-w-0", p.className)}>

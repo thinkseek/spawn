@@ -166,7 +166,17 @@ export function CostRoiPanel({
           }
         />
         <div className="space-y-3.5 p-4">
-          <p className="max-w-prose text-body font-medium text-foreground">{win.summary}</p>
+          {(() => {
+            const clauses = win.summary.split(/[；;]\s*/).filter(Boolean);
+            return clauses.length > 1 ? (
+              <div className="flex max-w-prose flex-col gap-1">
+                <p className="text-body font-medium text-pretty text-foreground">{clauses[0]}</p>
+                <p className="text-caption text-pretty text-muted-foreground">{clauses.slice(1).join(" · ")}</p>
+              </div>
+            ) : (
+              <p className="max-w-prose text-body font-medium text-pretty text-foreground">{win.summary}</p>
+            );
+          })()}
 
           {/* Two-layer scope bridge: reconciles Cost Overview (fleet ledger) with Thread ROI (n252 PR delivery). */}
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
@@ -270,7 +280,7 @@ export function CostRoiPanel({
         <Card className="min-w-0" data-testid="cost-roi-missions">
           <CardHeader
             icon={<Target size={14} />}
-            title={t("Spawn 活跃项目投入产出（点击下钻项目账本）", "Spawn Active Projects ROI (Click to Filter Ledger)")}
+            title={t("Spawn 活跃项目投入产出", "Spawn Active Projects ROI")}
             meta={<span className="tnum text-micro text-faint-foreground">{t(`按 ${winLabel} 支出排序`, `Sorted by ${winLabel} spend`)}</span>}
           />
           <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -312,7 +322,7 @@ export function CostRoiPanel({
       <Card className="min-w-0">
         <CardHeader
           icon={<Layers size={14} />}
-          title={t("业务方向研发投入与 PR 产出（点击展开真实会话）", "Workstream Token Spend vs PR Output (Click Row for Threads)")}
+          title={t("业务方向投入与产出", "Workstream Spend vs PRs")}
           meta={<span className="tnum text-micro text-faint-foreground">{t(`${win.directions.length} 个方向 · 共 ${win.total_merged_prs} PR/提交`, `${win.directions.length} workstreams · ${win.total_merged_prs} PRs`)}</span>}
         />
         <ul className="divide-y divide-border/50 md:hidden">
@@ -339,7 +349,7 @@ export function CostRoiPanel({
                   <div className="tnum flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-micro">
                     <span className="flex items-center gap-2 text-foreground">
                       <span>{compactCount(d.total_tokens)} <span className={fp >= 70 ? "text-success" : fp < 45 ? "text-destructive" : "text-warning"}>({fp}%)</span></span>
-                      <span className="flex h-1.5 w-14 overflow-hidden rounded-full bg-inset">
+                      <span className="flex h-2 w-16 overflow-hidden rounded-full bg-inset ring-1 ring-inset ring-surface-border/40">
                         {fp > 0 && <span className="h-full bg-success" style={{ width: `${fp}%` }} />}
                         {fp < 100 && <span className="h-full bg-destructive" style={{ width: `${100 - fp}%` }} />}
                       </span>
@@ -384,7 +394,7 @@ export function CostRoiPanel({
                       <td className="whitespace-nowrap px-3 py-2"><Badge tone={rt.tone} className="shrink-0">{rt.text}</Badge></td>
                       <td className="tnum whitespace-nowrap px-3 py-2 text-right font-mono">
                         <div className="text-foreground">{compactCount(d.total_tokens)} <span className={fp >= 70 ? "text-success" : fp < 45 ? "text-destructive" : "text-warning"}>({fp}%)</span></div>
-                        <div className="ml-auto mt-1 flex h-1.5 w-24 overflow-hidden rounded-full bg-inset">
+                        <div className="ml-auto mt-1 flex h-2 w-28 overflow-hidden rounded-full bg-inset ring-1 ring-inset ring-surface-border/40">
                           {fp > 0 && <span className="h-full bg-success" style={{ width: `${fp}%` }} />}
                           {fp < 100 && <span className="h-full bg-destructive" style={{ width: `${100 - fp}%` }} />}
                         </div>
@@ -408,7 +418,7 @@ export function CostRoiPanel({
       <Card className="min-w-0">
         <CardHeader
           icon={<Cpu size={14} />}
-          title={t("模型分流与通道占比（点击展开代表线程）", "Model Routing & Channel Mix (Click Row for Threads)")}
+          title={t("模型分流与通道占比", "Model Routing & Channel Mix")}
           meta={
             gpt.total_raw_tokens > 0 ? (
               <span className="tnum text-micro text-muted-foreground">
@@ -502,7 +512,7 @@ export function CostRoiPanel({
       <Card className="min-w-0">
         <CardHeader
           icon={<AlertTriangle size={14} />}
-          title={t("可整改浪费热点（超长上下文 / 工具刷屏 / 高倍误用）", "Actionable Waste Hotspots")}
+          title={t("可整改浪费热点", "Actionable Waste Hotspots")}
           meta={
             <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("筛选异常类型", "Filter hotspots")}>
               {([
