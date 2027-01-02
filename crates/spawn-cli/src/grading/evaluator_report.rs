@@ -741,12 +741,18 @@ fn build_rsi_diagnostics(
         let act = ctx
             .classifier_status
             .as_ref()
-            .filter(|cs| cs["effective_method"] == "llm-two-axis")
+            .filter(|cs| {
+                matches!(
+                    cs["effective_method"].as_str(),
+                    Some("llm-two-axis" | "cascade-compiled-llm")
+                )
+            })
             .map_or_else(
                 || "Enable llm-two-axis or refresh active pool evidence".into(),
                 |cs| {
+                    let method = cs["effective_method"].as_str().unwrap_or("llm-two-axis");
                     format!(
-                        "llm-two-axis is active ({}); review historical step-up tasks or calibrate tier thresholds",
+                        "{method} is active ({}); review historical step-up tasks or calibrate tier thresholds",
                         cs["primary_model"].as_str().unwrap_or("configured")
                     )
                 },

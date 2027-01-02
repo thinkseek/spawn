@@ -8,7 +8,9 @@ use spawn_core::grading::resource_router::RoutingPolicy;
 use spawn_core::grading::{TaskDifficulty, TaskUrgency};
 
 use super::resource_routing::{build_sanitized_replay, load_live_routing_inputs};
-use super::semantic_classifier::{ClassifierSource, classify_task_axes};
+use super::semantic_classifier::{
+    AxisClassification, ClassifierSource, classify_cascade, classify_rules_only, classify_task_axes,
+};
 use crate::{Flags, open_store};
 
 const DEFAULT_CASES: &str = "evals/routing/adversarial_60.json";
@@ -52,9 +54,12 @@ where
 }
 
 pub(crate) fn eval_router_command(rest: &[String]) -> Result<(), String> {
-    let sw = &["json", "llm-classify", "enforce", "skip-replay"];
+    let sw = &["json", "llm-classify", "cascade", "enforce", "skip-replay"];
     let flags = Flags::parse_with_switches(rest, sw)?;
     super::only(&flags, &["cases", "replay-input", "policy"])?;
+    if flags.switch("llm-classify") && flags.switch("cascade") {
+        return Err("cannot combine --llm-classify and --cascade".into());
+    }
     let policy = flags.get("policy").map_or(Ok(RoutingPolicy::Auto), |r| {
         RoutingPolicy::parse(&r).ok_or_else(|| format!("unknown --policy {r}"))
     })?;
@@ -79,7 +84,14 @@ pub(crate) fn eval_router_command(rest: &[String]) -> Result<(), String> {
             ))
         },
     )?;
-    let cls = eval_classifier(&cases, flags.switch("llm-classify"));
+    let mode = if flags.switch("cascade") {
+        EvalMode::Cascade { force_llm: true }
+    } else if flags.switch("llm-classify") {
+        EvalMode::Llm {}
+    } else {
+        EvalMode::Rules {}
+    };
+    let cls = eval_classifier(&cases, mode);
     let report = build_gate_report(&cls, recs.as_deref(), policy);
     if flags.switch("json") {
         super::print(&report);
@@ -103,24 +115,69 @@ pub(crate) fn eval_router_command(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum EvalMode {
+    Rules {},
+    Llm {},
+    Cascade { force_llm: bool },
+}
+
 #[cfg(test)]
-pub(super) fn eval_classifier_json(cases_json: &str, force_llm: bool) -> Result<Value, String> {
+pub(super) fn eval_cascade_offline_json(cases_json: &str) -> Result<Value, String> {
     Ok(eval_classifier(
         &serde_json::from_str::<Vec<EvalCase>>(cases_json).map_err(|e| e.to_string())?,
-        force_llm,
+        EvalMode::Cascade { force_llm: false },
     ))
 }
 
-fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
-    let (mut d_ok, mut u_ok, mut j_ok, mut fatal) = (0u64, 0u64, 0u64, 0u64);
-    let (mut llm_cases, mut rule_cases, mut miss) = (0u64, 0u64, Vec::new());
-    let mut meta_checks = Vec::new();
-    for c in cases {
-        let out = classify_task_axes(&c.prompt, force_llm);
-        if matches!(out.source, ClassifierSource::LlmTwoAxis { .. }) {
-            llm_cases += 1;
+#[cfg(test)]
+pub(super) fn eval_classifier_json(cases_json: &str, force_llm: bool) -> Result<Value, String> {
+    let mode = if force_llm {
+        EvalMode::Llm {}
+    } else {
+        EvalMode::Rules {}
+    };
+    Ok(eval_classifier(
+        &serde_json::from_str::<Vec<EvalCase>>(cases_json).map_err(|e| e.to_string())?,
+        mode,
+    ))
+}
+
+fn eval_classifier(cases: &[EvalCase], mode: EvalMode) -> Value {
+    let classify_one = |prompt: &str| match mode {
+        EvalMode::Rules {} => classify_rules_only(prompt),
+        EvalMode::Llm {} => classify_task_axes(prompt, true),
+        EvalMode::Cascade { force_llm } => classify_cascade(prompt, force_llm),
+    };
+    let eval_one = |c: &EvalCase| -> (AxisClassification, Option<AxisClassification>) {
+        let out = classify_one(&c.prompt);
+        let m_out = c.metamorphic_variant.as_deref().map(classify_one);
+        (out, m_out)
+    };
+    let evaluated: Vec<(AxisClassification, Option<AxisClassification>)> =
+        if matches!(mode, EvalMode::Rules {}) || cases.len() <= 1 {
+            cases.iter().map(eval_one).collect()
         } else {
-            rule_cases += 1;
+            let mut acc = Vec::with_capacity(cases.len());
+            for chunk in cases.chunks(6) {
+                let batch: Vec<_> = std::thread::scope(|s| {
+                    let hs: Vec<_> = chunk.iter().map(|c| s.spawn(|| eval_one(c))).collect();
+                    hs.into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| (classify_rules_only(""), None)))
+                        .collect()
+                });
+                acc.extend(batch);
+            }
+            acc
+        };
+    let (mut d_ok, mut u_ok, mut j_ok, mut fatal) = (0u64, 0u64, 0u64, 0u64);
+    let (mut llm_cases, mut fast_cases, mut rule_cases, mut miss) = (0u64, 0u64, 0u64, Vec::new());
+    let mut meta_checks = Vec::new();
+    for (c, (out, m_out)) in cases.iter().zip(evaluated) {
+        match out.source {
+            ClassifierSource::LlmTwoAxis { .. } => llm_cases += 1,
+            ClassifierSource::CompiledFastPath {} => fast_cases += 1,
+            ClassifierSource::RuleTwoAxis {} => rule_cases += 1,
         }
         let (dm, um) = (out.difficulty == c.difficulty, out.urgency == c.urgency);
         d_ok += u64::from(dm);
@@ -132,8 +189,7 @@ fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
         if (!dm || !um) && miss.len() < 10 {
             miss.push(json!({"id":c.id,"expected":[c.difficulty,c.urgency],"got":[out.difficulty,out.urgency],"trap_type":c.trap_type}));
         }
-        if let Some(ref mv) = c.metamorphic_variant {
-            let m_out = classify_task_axes(mv, force_llm);
+        if let Some(m_out) = m_out {
             meta_checks.push(spawn_core::evolve::MetamorphicCheck {
                 base_id: c.id.clone(),
                 variant_id: format!("{}m", c.id),
@@ -142,14 +198,16 @@ fn eval_classifier(cases: &[EvalCase], force_llm: bool) -> Value {
             });
         }
     }
-    let method = if llm_cases > 0 {
-        "llm-two-axis"
-    } else {
-        "rule-two-axis"
+    let method = match (mode, llm_cases, fast_cases, rule_cases) {
+        (EvalMode::Cascade { .. }, l, f, _) if l > 0 && f > 0 => "cascade-compiled-llm",
+        (EvalMode::Cascade { .. }, 0, f, r) if f > 0 && r > 0 => "cascade-fast-path-rules",
+        (_, l, _, _) if l > 0 => "llm-two-axis",
+        (_, _, f, _) if f > 0 => "compiled-fast-path",
+        _ => "rule-two-axis",
     };
     let n = (cases.len() as u64).max(1);
     let meta = spawn_core::evolve::score_metamorphic_invariance(&meta_checks);
-    json!({"total":cases.len(),"method":method,"requested_llm":force_llm,"llm_cases":llm_cases,"rule_fallback_cases":rule_cases,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"metamorphic_pairs":meta.total_pairs,"metamorphic_stability_pct":meta.stability_pct,"metamorphic_flips":meta.flipped_ids,"mismatches":miss})
+    json!({"total":cases.len(),"method":method,"requested_llm":matches!(mode, EvalMode::Llm {}),"llm_cases":llm_cases,"fast_path_cases":fast_cases,"rule_fallback_cases":rule_cases,"llm_saved_bps":fast_cases*10_000/n,"difficulty_acc_bps":d_ok*10_000/n,"urgency_acc_bps":u_ok*10_000/n,"joint_acc_bps":j_ok*10_000/n,"fatal_l3_to_l1_misses":fatal,"metamorphic_pairs":meta.total_pairs,"metamorphic_stability_pct":meta.stability_pct,"metamorphic_flips":meta.flipped_ids,"mismatches":miss})
 }
 
 pub(super) fn build_gate_report(
@@ -242,8 +300,8 @@ mod tests {
             );
         }
         let start = std::time::Instant::now();
-        let dev_cls = eval_classifier(&dev, false);
-        let holdout_cls = eval_classifier(&holdout, false);
+        let dev_cls = eval_classifier(&dev, EvalMode::Rules {});
+        let holdout_cls = eval_classifier(&holdout, EvalMode::Rules {});
         assert!(
             start.elapsed() < std::time::Duration::from_millis(200),
             "120 compiled classifications exceeded 200ms: {:?}",
@@ -307,8 +365,8 @@ mod tests {
             })
             .collect();
         assert!(meta_cases.len() >= 10);
-        let v_cls = eval_classifier(&vault, false);
-        let m_cls = eval_classifier(&meta_cases, false);
+        let v_cls = eval_classifier(&vault, EvalMode::Rules {});
+        let m_cls = eval_classifier(&meta_cases, EvalMode::Rules {});
         for (label, cls) in [("adversarial_vault", &v_cls), ("metamorphic_vault", &m_cls)] {
             assert_eq!(cls["fatal_l3_to_l1_misses"], 0, "{label}: {cls}");
             assert!(

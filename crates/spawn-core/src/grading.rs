@@ -1838,20 +1838,39 @@ const ASYNC_TECH_IDIOMS: &[&str] = &[
 const ASYNC_URGENCY_TOKENS: &str = "overnight|nightly|background|non-urgent|scheduled|batch|async|no rush|tonight|tomorrow|before end of day|by eod|this week|next cycle|to scratch|offline|periodic|idle compute|今晚|明早|明天|后台|不急|不着急|异步|定期|巡检|下班前|今天之内|今日内|本周|空闲|夜间|离线|不用盯着|不用实时|下个周期|批跑|批量|队列|scratch";
 const INTERACTIVE_OVERRIDE: &str = "incident|production alert|sev0|sev1|sev-1|outage|service is down|is down|getting 500|500s|urgent now|immediately|right now|blocking deploys|blocking the release|blocking release|fix it now|fix this first|线上报警|正在报警|生产故障|故障|挂了|发版被卡|被卡住|优先处理|立刻|马上|立即|现在就要|现在处理|现在需要|等着测|要联调|照着配|今天测试要用";
 
-/// Classify whether a task brief is foreground [`TaskUrgency::Interactive`] (default)
-/// or deferred [`TaskUrgency::Async`].
-pub fn classify_urgency(brief: &str) -> TaskUrgency {
+/// Result of deterministic Layer-0 two-axis classification with confidence gating
+/// for Layer-0 -> Layer-2 (`SemanticAxisClassifier` LLM) cascade escalation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastPathAxis {
+    /// Compiled deterministic difficulty prediction (`brief-v5`).
+    pub difficulty: TaskDifficulty,
+    /// Compiled deterministic urgency prediction.
+    pub urgency: TaskUrgency,
+    /// Whether the compiled prediction has high margin and can skip online LLM inference.
+    pub high_confidence: bool,
+    /// Machine-readable reason (`"clear_l1"`, `"clear_l2"`, `"clear_l3"`, or escalation reason).
+    pub reason: &'static str,
+}
+
+fn classify_urgency_signals(brief: &str) -> (TaskUrgency, bool) {
     let mut text = brief.to_ascii_lowercase().replace("not urgent", "");
     for idiom in ASYNC_TECH_IDIOMS {
         text = text.replace(idiom, "");
     }
     let overridden = INTERACTIVE_OVERRIDE.split('|').any(|p| text.contains(p));
     let deferred = ASYNC_URGENCY_TOKENS.split('|').any(|p| text.contains(p));
-    if deferred && !overridden {
+    let urg = if deferred && !overridden {
         TaskUrgency::Async
     } else {
         TaskUrgency::Interactive
-    }
+    };
+    (urg, !(deferred && overridden))
+}
+
+/// Classify whether a task brief is foreground [`TaskUrgency::Interactive`] (default)
+/// or deferred [`TaskUrgency::Async`].
+pub fn classify_urgency(brief: &str) -> TaskUrgency {
+    classify_urgency_signals(brief).0
 }
 
 /// The difficulty a task's brief (and objective, if the caller appends
@@ -1944,6 +1963,57 @@ pub fn classify_difficulty(brief: &str) -> DifficultyClassification {
         score,
         rules: CLASSIFIER_RULES.to_string(),
         signals,
+    }
+}
+
+/// Evaluate compiled Layer-0 rules and decide whether margin is high enough to skip Layer-2 LLM.
+#[must_use]
+pub fn classify_axes_fast_path(brief: &str) -> FastPathAxis {
+    let dc = classify_difficulty(brief);
+    let (urgency, urg_clear) = classify_urgency_signals(brief);
+    if !urg_clear {
+        return FastPathAxis {
+            difficulty: dc.difficulty,
+            urgency,
+            high_confidence: false,
+            reason: "urgency_conflict",
+        };
+    }
+    let has_rule = |r: &str| dc.signals.iter().any(|s| s.rule == r);
+    let (high_confidence, reason) = match dc.difficulty {
+        TaskDifficulty::L3 => {
+            let text = brief.to_ascii_lowercase();
+            let mech_cue = MECHANICAL_OVERRIDE_PHRASES.iter().any(|p| text.contains(p));
+            if dc.score >= CLASSIFY_L3_AT && !mech_cue {
+                (true, "clear_l3")
+            } else {
+                (false, "l3_with_mechanical_cue")
+            }
+        }
+        TaskDifficulty::L1 => {
+            if dc.score <= CLASSIFY_L1_AT && has_rule("low_risk") {
+                (true, "clear_l1")
+            } else {
+                (false, "borderline_l1")
+            }
+        }
+        TaskDifficulty::L2 => {
+            if dc.signals.is_empty() {
+                (false, "no_signal_default")
+            } else if dc.score >= 2 {
+                (false, "borderline_l2_l3")
+            } else if has_rule("engineering") && dc.score == 1 {
+                (true, "clear_l2")
+            } else {
+                (false, "mixed_signals")
+            }
+        }
+    };
+    FastPathAxis {
+        difficulty: dc.difficulty,
+        urgency,
+        high_confidence,
+        reason,
     }
 }
 
