@@ -24,15 +24,15 @@ use spawn_core::evolve::{
     EvolveOperator, IslandTopology, MetamorphicCheck, Ucb1Bandit, analyze_source,
     check_compress_gate, diff_case_verdicts, evolve_ledger_entry, extract_fenced_code,
     extract_hypothesis, format_case_diff, format_experiment_ledger, paired_bootstrap_gate,
-    score_metamorphic_invariance,
+    recommended_islands, score_metamorphic_invariance,
 };
 
 use crate::config::{env_value, home_dir, read_token_file};
 
-pub(crate) const USAGE: &str = "usage: spawn evolve verify-cairn --cand <file.ca> [--contract <spec.ca>] [--no-total-rules] [--json]\n       \
+pub(crate) const USAGE: &str = "usage: spawn evolve verify-cairn (--cand <file.ca> [--contract <spec.ca>] [--no-total-rules] | --all [--repo <dir>] [--concurrency <K>] [--require-total-rules]) [--json]\n       \
     spawn evolve audit-verifier --code <file> --eval-cmd <cmd> [--max-mutants <N>] [--min-kill-pct <P>] [--concurrency <K>] [--workspace <repo> --target <rel>] [--json]\n       \
     spawn evolve red-team --code <file> --spec <md> --vault <json> [--red-team-model <m>] [--judge-models <csv>] [--count <N>] [--exclude-cases <csv>] [--api-url <url>] [--json]\n       \
-    spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--red-team-models <csv>] [--judge-models <csv>] [--adversarial-vault <json>] [--red-team-every <R>] [--exclude-cases <csv>] [--workspace <repo> --target <rel>] [--state <json>] [--api-url <url>] [--out <json>]";
+    spawn evolve run --spec <md> --seed <file> --eval-cmd <cmd> [--holdout-cmd <cmd>] [--budget <N>] [--islands <auto|N>] [--concurrency <K>] [--models <csv>] [--think <disabled|strategic|all>] [--red-team-models <csv>] [--judge-models <csv>] [--adversarial-vault <json>] [--red-team-every <R>] [--exclude-cases <csv>] [--workspace <repo> --target <rel>] [--state <json>] [--api-url <url>] [--out <json>]";
 
 pub(super) const DEFAULT_API_URL: &str =
     "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
@@ -105,26 +105,52 @@ pub(super) fn run_cmd_stdin(cmd: &mut Command, input: &[u8]) -> std::io::Result<
     child.wait_with_output()
 }
 
-fn verify_cairn_cmd(args: &[String]) -> Result<i32, String> {
-    let cand = flag(args, "--cand").ok_or("missing --cand <file.ca>")?;
-    let contract = flag(args, "--contract");
+pub(super) struct CairnVerifyResult {
+    pub(super) kernel: String,
+    pub(super) rc: i32,
+    pub(super) stage: &'static str,
+    pub(super) inductive: Option<bool>,
+    pub(super) build_ms: f64,
+    pub(super) diag: String,
+}
+
+impl CairnVerifyResult {
+    pub(super) const fn ok(&self) -> bool {
+        self.rc == 0 && matches!(self.stage.as_bytes(), b"ok")
+    }
+    pub(super) fn to_json(&self) -> Value {
+        json!({
+            "kernel": self.kernel, "ok": self.ok(), "rc": self.rc, "stage": self.stage,
+            "proof_ok": self.ok(), "inductive": self.inductive,
+            "build_ms": self.build_ms, "diag": self.diag,
+        })
+    }
+}
+
+pub(super) fn verify_single_cairn(
+    cand: &Path,
+    contract: Option<&str>,
+    total_rules: bool,
+) -> Result<CairnVerifyResult, String> {
     let cairnc = env_value("SPAWN_CAIRNC").unwrap_or_else(|| "cairnc".into());
+    let seq = LLM_SEQ.fetch_add(1, Ordering::Relaxed);
     let work = std::env::temp_dir().join(format!(
-        "spawn-evolve-cairn-{}-{}",
+        "spawn-evolve-cairn-{}-{}-{seq}",
         std::process::id(),
         spawn_core::server_error::now_ms()
     ));
     let out_dir = work.join("out");
     fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
     let out_s = out_dir.to_string_lossy().into_owned();
+    let cand_s = cand.to_string_lossy().into_owned();
     let t0 = Instant::now();
     let mut cmd = Command::new(&cairnc);
-    cmd.args(["build", &cand, "--out", &out_s])
+    cmd.args(["build", &cand_s, "--out", &out_s])
         .args(["--emit-rust", "--fast", "--json"]);
-    if let Some(ref spec) = contract {
+    if let Some(spec) = contract {
         cmd.args(["--contract", spec]);
     }
-    if !args.iter().any(|a| a == "--no-total-rules") {
+    if total_rules {
         cmd.arg("--require-total-rules");
     }
     let build = cmd.output().map_err(|e| format!("exec {cairnc}: {e}"))?;
@@ -141,7 +167,7 @@ fn verify_cairn_cmd(args: &[String]) -> Result<i32, String> {
         .take(3200)
         .collect();
     let proof_path = out_dir.join("cairn.proof.json");
-    let root = Path::new(&cand)
+    let root = cand
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let (proof_ok, inductive) = if rc == 0 && proof_path.is_file() {
@@ -162,25 +188,126 @@ fn verify_cairn_cmd(args: &[String]) -> Result<i32, String> {
         (false, None)
     };
     let _ = fs::remove_dir_all(&work);
-    let (ok, stage) = (
-        rc == 0 && proof_ok,
-        if rc == 0 && proof_ok {
-            "ok"
-        } else if rc == 3 {
-            "check"
+    let stage = if rc == 0 && proof_ok {
+        "ok"
+    } else if rc == 3 {
+        "check"
+    } else {
+        "verify"
+    };
+    let kernel = cand
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    Ok(CairnVerifyResult {
+        kernel,
+        rc,
+        stage,
+        inductive,
+        build_ms,
+        diag,
+    })
+}
+
+pub(super) fn verify_cairn_fleet(
+    repo: &Path,
+    total_rules: bool,
+    conc: usize,
+) -> Result<Value, String> {
+    let dir = repo.join("spec/cairn");
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+        .map_err(|e| format!("read {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ca"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("no .ca kernels found under {}", dir.display()));
+    }
+    let t0 = Instant::now();
+    let mut results: Vec<CairnVerifyResult> = Vec::with_capacity(files.len());
+    for chunk in files.chunks(conc.clamp(1, 8)) {
+        let batch: Vec<Result<CairnVerifyResult, String>> = std::thread::scope(|s| {
+            let hs: Vec<_> = chunk
+                .iter()
+                .map(|p| s.spawn(|| verify_single_cairn(p, None, total_rules)))
+                .collect();
+            hs.into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("verify thread panic".into()))
+                })
+                .collect()
+        });
+        for item in batch {
+            results.push(item?);
+        }
+    }
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+    let passed = results.iter().filter(|r| r.ok()).count();
+    let inductive = results.iter().filter(|r| r.inductive == Some(true)).count();
+    let failed: Vec<String> = results
+        .iter()
+        .filter(|r| !r.ok())
+        .map(|r| r.kernel.clone())
+        .collect();
+    let kernels: Vec<Value> = results
+        .iter()
+        .map(|r| {
+            json!({"kernel": r.kernel, "ok": r.ok(), "stage": r.stage, "inductive": r.inductive, "build_ms": r.build_ms})
+        })
+        .collect();
+    Ok(json!({
+        "ok": failed.is_empty(), "total": results.len(), "passed": passed,
+        "inductive": inductive, "failed": failed, "elapsed_ms": elapsed_ms, "kernels": kernels,
+    }))
+}
+
+fn verify_cairn_cmd(args: &[String]) -> Result<i32, String> {
+    let as_json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a == "--all") {
+        let total_rules = args.iter().any(|a| a == "--require-total-rules");
+        let repo = flag(args, "--repo").map_or_else(|| PathBuf::from("."), PathBuf::from);
+        let conc = flag(args, "--concurrency")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let rep = verify_cairn_fleet(&repo, total_rules, conc)?;
+        let ok = rep["ok"].as_bool().unwrap_or(false);
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
         } else {
-            "verify"
-        },
-    );
-    if args.iter().any(|a| a == "--json") {
-        let j = json!({"ok": ok, "rc": rc, "stage": stage, "proof_ok": proof_ok, "inductive": inductive, "build_ms": build_ms, "diag": diag});
-        println!("{}", serde_json::to_string_pretty(&j).unwrap_or_default());
+            println!(
+                "verify-cairn --all: ok={ok} passed={}/{} inductive={} elapsed_ms={}",
+                rep["passed"], rep["total"], rep["inductive"], rep["elapsed_ms"]
+            );
+        }
+        return Ok(i32::from(!ok));
+    }
+    let total_rules = !args.iter().any(|a| a == "--no-total-rules");
+    let cand = flag(args, "--cand").ok_or("missing --cand <file.ca> (or --all)")?;
+    let res = verify_single_cairn(
+        Path::new(&cand),
+        flag(args, "--contract").as_deref(),
+        total_rules,
+    )?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&res.to_json()).unwrap_or_default()
+        );
     } else {
         println!(
-            "verify-cairn: ok={ok} stage={stage} rc={rc} inductive={inductive:?} build_ms={build_ms:.1}"
+            "verify-cairn: ok={} stage={} rc={} inductive={:?} build_ms={:.1}",
+            res.ok(),
+            res.stage,
+            res.rc,
+            res.inductive,
+            res.build_ms
         );
     }
-    Ok(i32::from(!ok))
+    Ok(i32::from(!res.ok()))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -674,7 +801,12 @@ fn parse_run_config(args: &[String]) -> Result<(RunConfig, String, Vec<String>),
     );
     let eval_cmd = flag(args, "--eval-cmd").ok_or("missing --eval-cmd <cmd>")?;
     let parse_u = |k: &str, d: u32| flag(args, k).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let islands = (parse_u("--islands", 3) as usize).max(1);
+    let budget = parse_u("--budget", 6);
+    let req_islands = flag(args, "--islands")
+        .filter(|s| !s.eq_ignore_ascii_case("auto"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let islands = recommended_islands(budget, req_islands);
     let concurrency = (parse_u("--concurrency", 3) as usize).clamp(1, 8);
     let csv = |k: &str| -> Vec<String> {
         flag(args, k)
@@ -720,7 +852,7 @@ fn parse_run_config(args: &[String]) -> Result<(RunConfig, String, Vec<String>),
             ),
             vault_path: flag(args, "--adversarial-vault").map(PathBuf::from),
         },
-        budget: parse_u("--budget", 6),
+        budget,
         islands,
         concurrency,
         migrate_every: parse_u("--migrate-every", 2),
@@ -779,13 +911,26 @@ fn init_run_state(cfg: &RunConfig, seed: String, models: Vec<String>) -> Result<
     })
 }
 
-fn pick_cross_family_red_team<'a>(rt_models: &'a [String], champ_model: &str) -> Option<&'a str> {
+pub(super) fn pick_cross_family_red_team<'a>(
+    rt_models: &'a [String],
+    champ_model: &str,
+    round: usize,
+) -> Option<&'a str> {
+    if rt_models.is_empty() {
+        return None;
+    }
     let champ_fam = adversary::infer_family(champ_model);
-    rt_models
+    let mut ordered: Vec<&str> = rt_models
         .iter()
-        .find(|m| adversary::infer_family(m) != champ_fam)
-        .or_else(|| rt_models.first())
+        .filter(|m| adversary::infer_family(m) != champ_fam)
         .map(String::as_str)
+        .collect();
+    for m in rt_models {
+        if adversary::infer_family(m) == champ_fam {
+            ordered.push(m.as_str());
+        }
+    }
+    Some(ordered[round % ordered.len()])
 }
 
 fn rescore_topology_on_vault(cfg: &RunConfig, st: &mut RunState) {
@@ -849,7 +994,9 @@ fn maybe_run_red_team(
     let Some(champ) = st.topology.global_champion().cloned() else {
         return;
     };
-    let Some(rt_model) = pick_cross_family_red_team(&cfg.red_team_models, &champ.model) else {
+    let Some(rt_model) =
+        pick_cross_family_red_team(&cfg.red_team_models, &champ.model, rt_log.len())
+    else {
         return;
     };
     let rt_cfg = adversary::RedTeamCfg {

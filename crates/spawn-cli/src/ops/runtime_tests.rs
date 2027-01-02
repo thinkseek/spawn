@@ -570,6 +570,27 @@ fn patrol_compress_rsi_plans_cools_down_and_formats_live_schema() {
 }
 
 #[test]
+fn patrol_compress_rsi_falls_back_to_controller_checkout_with_bare_git_dir() {
+    use super::patrol::resolve_compress_health_target;
+
+    let base = std::env::temp_dir().join(format!(
+        "spawn-compress-ctrl-{}-{}",
+        std::process::id(),
+        spawn_core::server_error::now_ms()
+    ));
+    let bare = base.join("missions/spawn.git");
+    let ctrl_script = base.join("controllers/spawn/scripts/check-code-health.py");
+    std::fs::create_dir_all(bare.join("objects")).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(ctrl_script.parent().unwrap()).unwrap();
+    std::fs::write(&ctrl_script, "# stub\n").unwrap();
+
+    let got = resolve_compress_health_target(&[], Some(&bare), std::slice::from_ref(&base));
+    assert_eq!(got, Some((ctrl_script, Some(bare))));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn patrol_grading_rsi_repair_brief_and_open_task_detection() {
     use serde_json::json;
     use spawn_core::control::TaskEpisode;
