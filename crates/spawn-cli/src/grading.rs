@@ -1477,7 +1477,8 @@ mod tests {
         );
         assert!(status_text(&api).contains("system friction: tax 50.0%"));
         let classified = spawn_core::grading::classify_difficulty("Fix the authentication bypass");
-        let dec = spawn_core::grading::route_preset(TaskDifficulty::L2, 0, None, &[l2]).unwrap();
+        let dec =
+            spawn_core::grading::route_preset_at(TaskDifficulty::L2, 0, None, &[l2], 0).unwrap();
         assert_eq!(
             classification_record_with_axis(&classified, &dec, None)["difficulty"],
             json!("l3")

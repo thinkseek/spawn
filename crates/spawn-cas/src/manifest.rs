@@ -362,14 +362,6 @@ impl Store {
             .collect())
     }
 
-    /// Every manifest pinned forever under `pins/prov/<name>`, sorted.
-    pub fn kept_manifests(&self, name: &str) -> Result<Vec<Digest>, CasError> {
-        let pin = self.snapshot_pin(name)?;
-        let mut manifests: BTreeSet<Digest> = pin.manifests.into_iter().collect();
-        manifests.extend(pin.snapshots.into_iter().map(|(s, _)| s));
-        Ok(manifests.into_iter().collect())
-    }
-
     fn snapshot_pin(&self, name: &str) -> Result<SnapshotPin, CasError> {
         check_name("pin name", name)?;
         let path = self.root().join("pins").join(PROV_PIN_OWNER).join(name);

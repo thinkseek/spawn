@@ -1580,7 +1580,10 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.active, spawn_host::WorkspaceBackend::D6);
         assert_eq!(
-            resolved.store(Path::new("/r.git"), &d6_root).backend_name(),
+            resolved
+                .store(Path::new("/r.git"), &d6_root)
+                .backend()
+                .name(),
             "d6"
         );
     }
@@ -1779,7 +1782,7 @@ mod tests {
         let local = settings
             .store_with_pg(Path::new("proj-a"), &root, pg_a)
             .unwrap();
-        assert_eq!(local.backend_name(), "d6");
+        assert_eq!(local.backend().name(), "d6");
         assert!(root.join(".d6/cas/.gc-fence").is_file());
         let err = settings
             .store_with_pg(Path::new("proj-a"), &root, pg_b)

@@ -464,7 +464,7 @@ pub fn resolve_routing_difficulty(
     }
 }
 
-/// Where a task goes ([`route_preset`]).
+/// Where a task goes ([`route_preset_at`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingDecision {
     /// Selected preset identifier.
@@ -554,17 +554,7 @@ pub enum RoutingError {
     },
 }
 
-/// The preset a task of `difficulty`, sent back for its quality
-pub fn route_preset(
-    difficulty: TaskDifficulty,
-    quality_rejections: u32,
-    explicit_preset: Option<&str>,
-    catalog: &[GradedPreset],
-) -> Result<RoutingDecision, RoutingError> {
-    route_preset_at(difficulty, quality_rejections, explicit_preset, catalog, 0)
-}
-
-/// [`route_preset`] at `now_ms`: a preset cooling then
+/// The preset a task of `difficulty`, sent back for its quality rejections, goes to at `now_ms`.
 pub fn route_preset_at(
     difficulty: TaskDifficulty,
     quality_rejections: u32,
@@ -2109,7 +2099,7 @@ pub fn reprobe_plan(
         .collect()
 }
 
-/// [`route_preset`] with in-flight preset load spreading and reprobe.
+/// [`route_preset_at`] with in-flight preset load spreading and reprobe.
 pub fn route_with_reprobe_balanced(
     difficulty: TaskDifficulty,
     catalog: &[GradedPreset],

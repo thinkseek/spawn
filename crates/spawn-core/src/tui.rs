@@ -716,19 +716,6 @@ pub enum AgentPhase {
     Unknown,
 }
 
-impl AgentPhase {
-    /// Map this fine-grained phase onto the legacy 4-state wire status string.
-    #[must_use]
-    pub const fn compat_legacy_status(self) -> &'static str {
-        match self {
-            Self::Working => "working",
-            Self::WaitingInput | Self::WaitingApproval | Self::RateLimited => "blocked",
-            Self::Idle => "idle",
-            Self::Error | Self::Unknown => "unknown",
-        }
-    }
-}
-
 /// Maximum number of selections permitted in one multi-select answer value.
 pub const MAX_RESPOND_ANSWER_ITEMS: usize = 32;
 /// Maximum total Unicode scalar values permitted in one answer value.

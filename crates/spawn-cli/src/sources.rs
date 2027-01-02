@@ -3243,7 +3243,7 @@ mod tests {
         let ws = ws_store.mount_when(&branch, &|| Ok(())).expect("mount");
         assert!(ws_store.is_mounted(&ws) && ws_store.hold(&ws).is_some());
         let routed = ws_store.route(&agent).expect("routed");
-        assert!(routed.store.backend_name() == name && routed.mirror.is_none());
+        assert!(routed.store.backend().name() == name && routed.mirror.is_none());
         let view = PathBuf::from(ws.path());
         std::fs::write(view.join("README.md"), "changed\n").expect("write");
         std::fs::create_dir_all(view.join("target/.transcripts")).expect("target");
@@ -3367,9 +3367,9 @@ mod tests {
         );
         let routed = workspaces.route(branch.as_str()).expect("routed");
         assert!(
-            routed.store.backend_name() == "d6"
+            routed.store.backend().name() == "d6"
                 && routed.store.d6_workspace().l1_policy().is_some()
-                && routed.store.d6_l1_reserved_bytes() > 0
+                && routed.store.d6_workspace().l1_total_reserved_bytes() > 0
                 && !root.join(".sources").exists()
         );
         workspaces.unmount_when(&ws, &|| Ok(())).expect("unmount");

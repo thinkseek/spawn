@@ -773,18 +773,7 @@ begin
 end
 $$;
 
--- Deterministic 64-bit unsigned FNV-1a shard ownership matching Rust's `spawn_core::port::BridgeShard::owns_session` bit-for-bit across.
 drop function if exists spawn_fnv1a_shard_owns(text, integer, integer);
-create or replace function spawn_fnv1a_shard_owns(p_session text, p_index   integer, p_total   integer
-) returns boolean language plpgsql immutable as $$
-begin
-    if p_session is null or p_total is null or p_index is null or p_total < 1 or p_total > 65535 or p_index < 0
-       or p_index >= p_total then
-        raise exception 'invalid shard check (%/% for session %)', p_index, p_total, p_session using errcode = '22023';
-    end if;
-    return spawn_fnv1a_shard_index(p_session, p_total) = p_index;
-end
-$$;
 
 -- Tag inserted commands with the schema's active `(shard_total, shard_index)` so `spawn_commands_open_shard` indexes new commands.
 create or replace function spawn_commands_tag_shard_fn() returns trigger language plpgsql as $$
@@ -1234,7 +1223,6 @@ revoke execute on function spawn_claim_shard(text, bigint, integer, integer, int
 revoke execute on function spawn_lease_renew(bigint, integer, bigint) from public;
 revoke execute on function spawn_claim_dead_letter(integer, integer, integer) from public;
 revoke execute on function spawn_fnv1a_shard_index(text, integer) from public;
-revoke execute on function spawn_fnv1a_shard_owns(text, integer, integer) from public;
 revoke execute on function spawn_commands_tag_shard_fn() from public;
 revoke execute on function spawn_register_bridge_shard(text, integer, integer, integer) from public;
 revoke execute on function spawn_unregister_bridge_shard(text) from public;

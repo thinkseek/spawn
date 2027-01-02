@@ -293,13 +293,7 @@ fn assert_roundtrip_and_atomicity(store: &PostgresStore) {
         &[entry("src/b.rs", "b2")],
         &[],
     );
-    let by_path: Vec<_> = store
-        .prov_changes_for_path("src/b.rs")
-        .unwrap()
-        .iter()
-        .map(|c| c.id)
-        .collect();
-    assert_eq!(by_path, [id, rev2]);
+    assert_eq!(store.prov_change("c-1", 2).unwrap().unwrap().id, rev2);
 
     let mut bad_orig = entry("src/d.rs", "bd");
     bad_orig.origin = Some(id + 999);

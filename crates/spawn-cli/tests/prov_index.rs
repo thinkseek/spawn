@@ -1021,7 +1021,18 @@ fn golden_tree_and_pin_retention_matrix() {
     )]))
     .unwrap();
     let first_d = spawn_cas::Digest::parse(&snaps[0]).unwrap();
-    assert!(cas.has(&first_d) && cas.kept_manifests("model").unwrap().contains(&first_d));
+    let model_pin = std::fs::read_to_string(
+        cas.root()
+            .join("pins")
+            .join(spawn_cas::PROV_PIN_OWNER)
+            .join("model"),
+    )
+    .unwrap();
+    assert!(
+        cas.has(&first_d)
+            && cas.pinned().unwrap().contains(&first_d)
+            && model_pin.lines().any(|l| l.trim() == snaps[0])
+    );
     assert!(
         refused(&spawn(
             &schema,
