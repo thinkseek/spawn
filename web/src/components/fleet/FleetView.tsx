@@ -49,7 +49,6 @@ interface FleetViewProps {
   fleet: PollResult<Fleet>;
   context: FleetContext;
   readOnly?: boolean;
-  authPending?: boolean;
   role?: SessionRole;
   onShowMissions: () => void;
   onOpenMission?: (missionId: number) => void;
@@ -118,7 +117,6 @@ export function FleetView(p: FleetViewProps) {
     fleet,
     context,
     readOnly = true,
-    authPending = false,
     role,
     selectedId,
     onSelect,
@@ -151,7 +149,7 @@ export function FleetView(p: FleetViewProps) {
   const [liveTerminals, setLiveTerminals] = useState<DiscoveredTerminal[] | null>(
     () => peekGlobalAgents()?.agents ?? null,
   );
-  const pollLiveAgents = !authPending && Boolean(data);
+  const pollLiveAgents = Boolean(data);
   useVisiblePoll(
     pollLiveAgents,
     15_000,
@@ -202,7 +200,7 @@ export function FleetView(p: FleetViewProps) {
           </h1>
         }
       >
-        {!data || authPending ? (
+        {!data ? (
           <HomeSkeleton error={safeHomeError} />
         ) : (
           (() => {
