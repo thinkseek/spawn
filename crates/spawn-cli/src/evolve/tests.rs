@@ -1,10 +1,27 @@
-//! Deterministic offline tests for `spawn evolve` worktree patching.
+//! Deterministic offline tests for `spawn evolve` worktree patching and multi-island runner helpers.
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use super::adversary::{extract_json_array, infer_family, parse_judge_label};
 use super::worktree::{DisposableWorktree, parse_candidate_files, sanitize_rel_path};
+
+#[test]
+fn adversary_helpers_infer_family_and_parse_json_payloads() {
+    assert_eq!(infer_family("deepseek-v4-1-flash-261214"), "deepseek");
+    assert_eq!(infer_family("passthrough/kimi-k3-2-flash-261221"), "kimi");
+    assert_eq!(
+        parse_judge_label("{\"difficulty\":\"L3\",\"urgency\":\"Interactive\"}"),
+        Some("l3|interactive".into())
+    );
+    assert_eq!(
+        parse_judge_label("{\"label\":\"  PASS \"}"),
+        Some("pass".into())
+    );
+    let arr = extract_json_array("```json\n[{\"prompt\":\"hello\"}]\n```").unwrap();
+    assert_eq!(arr.len(), 1);
+}
 
 #[test]
 fn sanitize_rel_path_blocks_traversal_absolute_and_git() {
