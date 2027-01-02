@@ -128,9 +128,12 @@ test("InboxView surfaces deduped ops alerts and self-healing items in one unifie
   assert.ok(zh.includes('data-testid="inbox-ops-section"') && zh.includes("运维告警与自愈（统一处置）") && zh.includes("无需逐个手修") && zh.includes("×3") && zh.includes("×2"));
   assert.equal((zh.match(/data-ops-key=/g) ?? []).length, 3);
   assert.ok(zh.includes("交主控排查") && zh.includes("查看详情") && zh.includes('href="#/hardware"') && zh.includes('data-testid="inbox-ops-healing"') && zh.includes("运维常驻自愈") && zh.includes('href="#/fleet/session_supervisor"'));
+  assert.ok(zh.includes("暂无人工拍板事项 · 3 类运维告警待处置") && !zh.includes("所有待处理事项已清空"));
+  assert.ok(zh.includes('href="#/fleet/session_supervisor" class="inline-flex items-center rounded-chip text-micro font-medium text-info hover:underline pointer-coarse:min-h-11'));
 
   const ro = renderAt("zh", InboxView, { items: [], actCount: 0, error: null, home, readOnly: true, onOpenAgent: noop });
   assert.ok(ro.includes('data-testid="inbox-ops-section"') && !ro.includes("交主控排查</button>"));
-  assert.ok(!renderAt("zh", InboxView, { items: [], actCount: 0, error: null, home: { ...home, system_status: { ...home.system_status, reasons: [], ops_handling: [] } }, onOpenAgent: noop }).includes('data-testid="inbox-ops-section"'));
+  const clean = renderAt("zh", InboxView, { items: [], actCount: 0, error: null, home: { ...home, system_status: { ...home.system_status, reasons: [], ops_handling: [] } }, onOpenAgent: noop });
+  assert.ok(!clean.includes('data-testid="inbox-ops-section"') && clean.includes("所有待处理事项已清空"));
   i18n.setLocale("en");
 });

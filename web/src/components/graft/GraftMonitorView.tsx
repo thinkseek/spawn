@@ -268,7 +268,7 @@ export function GraftMonitorView() {
               }
             />
             <StatTile label={t("节点守护", "Node Guardians")} value={`${sum.guardians_live}/${sum.guardians_total}`} sub={t("本地守护就绪", "Guardians ready")} />
-            <StatTile label={t("自愈 / 告警", "Heals / Alerts")} value={`${sum.l1_heals_window} / ${sum.open_alerts}`} sub={`${t("窗口", "Window")} ${win} · ${fmtClock(data.generated_at_ms)}`} />
+            <StatTile className="col-span-2 sm:col-span-1" label={t("自愈 / 告警", "Heals / Alerts")} value={`${sum.l1_heals_window} / ${sum.open_alerts}`} sub={`${t("窗口", "Window")} ${win} · ${fmtClock(data.generated_at_ms)}`} />
           </div>
 
           <Card>
