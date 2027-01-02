@@ -2404,6 +2404,7 @@
         "crates/spawn-cli/src/integrate/upstream/tests.rs",
         "crates/spawn-cli/src/integrate/failure_digest.rs",
         "crates/spawn-cli/src/integrate/gate_pregate_scheduler_verified.rs",
+        "crates/spawn-cli/src/integrate/hygiene.rs",
         "crates/spawn-cli/src/integrate/pregate.rs",
         "crates/spawn-cli/src/integrate/verdicts.rs",
         "crates/spawn-cli/src/integrate/warm.rs",
