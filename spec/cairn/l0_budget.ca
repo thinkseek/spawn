@@ -17,6 +17,7 @@ op usable_tmpfs_mb(grant_mb: i32, headroom_mb: i32) -> i32
   rule   when grant_mb >= 0 && headroom_mb >= 0 => out >= 0 && out <= grant_mb
   rule   when grant_mb > headroom_mb && headroom_mb > 0 => out == grant_mb - headroom_mb && out > 0
   rule   when grant_mb >= 0 && (headroom_mb <= 0 || grant_mb <= headroom_mb) => out == grant_mb
+  rule   when grant_mb < 0 || headroom_mb < 0 => out == grant_mb
 {
   if headroom_mb > 0 && grant_mb > headroom_mb {
     return grant_mb - headroom_mb;
@@ -33,6 +34,7 @@ op grant_for_usable_mb(usable_mb: i32, headroom_mb: i32) -> i32
   rule   when usable_mb >= 0 && headroom_mb >= 0 => out >= usable_mb
   rule   when usable_mb >= 0 && headroom_mb > 0 && usable_mb > headroom_mb && usable_mb <= 2147483647 - headroom_mb => out == usable_mb + headroom_mb && out - headroom_mb == usable_mb
   rule   when usable_mb >= 0 && (headroom_mb <= 0 || usable_mb <= headroom_mb) => out == usable_mb
+  rule   when usable_mb < 0 || headroom_mb < 0 => out == usable_mb
 {
   if headroom_mb <= 0 || usable_mb <= headroom_mb {
     return usable_mb;
@@ -50,6 +52,7 @@ op floor_over_cap(floor_gb: i32, cap_mb: i32) -> bool
   trace  forbid io
   rule   when floor_gb >= 0 && cap_mb >= 0 && floor_gb <= cap_mb / 1024 => !out
   rule   when floor_gb >= 0 && cap_mb >= 0 && floor_gb > cap_mb / 1024 => out
+  rule   when floor_gb < 0 || cap_mb < 0 => out == (floor_gb > cap_mb / 1024)
 {
   return floor_gb > cap_mb / 1024;
 }
@@ -62,6 +65,8 @@ op fitted_min_free_gb(grant_mb: i32, headroom_mb: i32, default_floor_gb: i32) ->
   rule   when grant_mb >= 1024 && headroom_mb >= 0 && default_floor_gb >= 1 => out >= 1 && out <= default_floor_gb
   rule   when headroom_mb > 0 && grant_mb <= 2147483647 && headroom_mb <= 2147482623 && grant_mb >= headroom_mb + 1024 && default_floor_gb >= 1 => out <= (grant_mb - headroom_mb) / 1024
   rule   when grant_mb >= 1024 && (headroom_mb <= 0 || grant_mb <= headroom_mb) && default_floor_gb >= 1 => out <= grant_mb / 1024
+  rule   when default_floor_gb < 1 => out == default_floor_gb
+  rule   when default_floor_gb >= 1 && grant_mb < 1024 => out == 1
 {
   let usable: i32 = usable_tmpfs_mb(grant_mb, headroom_mb);
   let half_gb: i32 = usable / 2048;
@@ -169,6 +174,9 @@ op resolve_l0_budget(has_cost: bool, cost_mb: i32, cap_mb: i32) -> L0BudgetOut
   trace  forbid io
   rule   when has_cost && cost_mb > 0 && cap_mb > 0 => out.charge_mb == cost_mb && out.mount_mb <= cap_mb && out.mount_mb <= out.charge_mb && out.mount_mb > 0
   rule   when (!has_cost || cost_mb <= 0) && cap_mb > 0 && cap_mb <= 2147479551 => out.charge_mb == cap_mb + 4096 && out.mount_mb == cap_mb
+  rule   when has_cost && cost_mb > 0 && cap_mb <= 0 => out.charge_mb == cost_mb && out.mount_mb == cap_mb
+  rule   when (!has_cost || cost_mb <= 0) && cap_mb <= 0 => out.charge_mb == cap_mb + 4096 && out.mount_mb == cap_mb
+  rule   when (!has_cost || cost_mb <= 0) && cap_mb > 2147479551 => out.charge_mb == 2147483647 && out.mount_mb == cap_mb
 {
   if has_cost && cost_mb > 0 {
     let usable: i32 = usable_tmpfs_mb(cost_mb, 4096);

@@ -18,19 +18,19 @@ pub enum SpawnResultOutcomeOutcomeKind {
 }
 
 impl SpawnResultOutcomeOutcomeKind {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::InvalidTimedOutAndSelfFenced),
-            1 => Some(Self::InvalidExitAndSignal),
-            2 => Some(Self::InvalidExitCode),
-            3 => Some(Self::InvalidWrapperError),
-            4 => Some(Self::InvalidNoOutcome),
-            5 => Some(Self::SelfFenced),
-            6 => Some(Self::WrapperError),
-            7 => Some(Self::TimedOut),
-            8 => Some(Self::Signalled),
-            9 => Some(Self::Exited),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::InvalidTimedOutAndSelfFenced),
+            1 => ::core::option::Option::Some(Self::InvalidExitAndSignal),
+            2 => ::core::option::Option::Some(Self::InvalidExitCode),
+            3 => ::core::option::Option::Some(Self::InvalidWrapperError),
+            4 => ::core::option::Option::Some(Self::InvalidNoOutcome),
+            5 => ::core::option::Option::Some(Self::SelfFenced),
+            6 => ::core::option::Option::Some(Self::WrapperError),
+            7 => ::core::option::Option::Some(Self::TimedOut),
+            8 => ::core::option::Option::Some(Self::Signalled),
+            9 => ::core::option::Option::Some(Self::Exited),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -66,30 +66,30 @@ pub enum SpawnResultOutcomeWrapperKind {
 }
 
 impl SpawnResultOutcomeWrapperKind {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::TmpfsBudgetExceeded),
-            1 => Some(Self::ScratchBudgetExceeded),
-            2 => Some(Self::AgentDrained),
-            3 => Some(Self::PaneKilled),
-            4 => Some(Self::FetchFailed),
-            5 => Some(Self::DigestMismatch),
-            6 => Some(Self::InputsMissing),
-            7 => Some(Self::ScenariosMismatch),
-            8 => Some(Self::RequiresNotHeld),
-            9 => Some(Self::FloorOverCap),
-            10 => Some(Self::MountFailed),
-            11 => Some(Self::ForbiddenPathReadable),
-            12 => Some(Self::CapDropFailed),
-            13 => Some(Self::PopulateFailed),
-            14 => Some(Self::SandboxFailed),
-            15 => Some(Self::UnsupportedKind),
-            16 => Some(Self::QuotaExhausted),
-            17 => Some(Self::RateLimited),
-            18 => Some(Self::AuthFailure),
-            19 => Some(Self::AuthRevoked),
-            20 => Some(Self::Unknown),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::TmpfsBudgetExceeded),
+            1 => ::core::option::Option::Some(Self::ScratchBudgetExceeded),
+            2 => ::core::option::Option::Some(Self::AgentDrained),
+            3 => ::core::option::Option::Some(Self::PaneKilled),
+            4 => ::core::option::Option::Some(Self::FetchFailed),
+            5 => ::core::option::Option::Some(Self::DigestMismatch),
+            6 => ::core::option::Option::Some(Self::InputsMissing),
+            7 => ::core::option::Option::Some(Self::ScenariosMismatch),
+            8 => ::core::option::Option::Some(Self::RequiresNotHeld),
+            9 => ::core::option::Option::Some(Self::FloorOverCap),
+            10 => ::core::option::Option::Some(Self::MountFailed),
+            11 => ::core::option::Option::Some(Self::ForbiddenPathReadable),
+            12 => ::core::option::Option::Some(Self::CapDropFailed),
+            13 => ::core::option::Option::Some(Self::PopulateFailed),
+            14 => ::core::option::Option::Some(Self::SandboxFailed),
+            15 => ::core::option::Option::Some(Self::UnsupportedKind),
+            16 => ::core::option::Option::Some(Self::QuotaExhausted),
+            17 => ::core::option::Option::Some(Self::RateLimited),
+            18 => ::core::option::Option::Some(Self::AuthFailure),
+            19 => ::core::option::Option::Some(Self::AuthRevoked),
+            20 => ::core::option::Option::Some(Self::Unknown),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -108,13 +108,13 @@ pub enum SpawnResultOutcomeWrapperDisposition {
 }
 
 impl SpawnResultOutcomeWrapperDisposition {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Requeue),
-            1 => Some(Self::Dead),
-            2 => Some(Self::NodeFault),
-            3 => Some(Self::HandbackRequeue),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Requeue),
+            1 => ::core::option::Option::Some(Self::Dead),
+            2 => ::core::option::Option::Some(Self::NodeFault),
+            3 => ::core::option::Option::Some(Self::HandbackRequeue),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -132,12 +132,12 @@ pub enum SpawnResultOutcomeWrapperField {
 }
 
 impl SpawnResultOutcomeWrapperField {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Absent),
-            1 => Some(Self::Empty),
-            2 => Some(Self::Present),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Absent),
+            1 => ::core::option::Option::Some(Self::Empty),
+            2 => ::core::option::Option::Some(Self::Present),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -156,13 +156,13 @@ pub enum SpawnResultOutcomeProcessStatus {
 }
 
 impl SpawnResultOutcomeProcessStatus {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Neither),
-            1 => Some(Self::Exited),
-            2 => Some(Self::Signalled),
-            3 => Some(Self::Both),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Neither),
+            1 => ::core::option::Option::Some(Self::Exited),
+            2 => ::core::option::Option::Some(Self::Signalled),
+            3 => ::core::option::Option::Some(Self::Both),
+            _ => ::core::option::Option::None,
         }
     }
 

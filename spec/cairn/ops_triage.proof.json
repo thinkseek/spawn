@@ -1,7 +1,7 @@
 {
   "schema": "cairn.proof.v1",
-  "backend": "inproc-eval-smt",
-  "compiler": "inproc-eval-smt-v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
   "sources": [
     {"path": "ops_triage.ca", "sha256": "9d30d8bf3fa3bf6d08f1cbabeef7e4a8fdd4c2054558cfa6aea28d45634ab9b2"}
   ],
@@ -11,6 +11,7 @@
   "header_sha256": "123107e56ddd74d9a9a2bd5e68def1277f38d2d4fccc4af7024ddff28d13071b",
   "emitted_targets": ["rust"],
   "rust_sha256": "fa22db0fb054d2155431aa322adfafa61061b8fdaf7f2b17492ddc9e45cb4e09",
+  "native_archive_sha256": "1082583c0d070ab8cf374159432a6db2a861f55830a242aef1f498b90048495b",
   "verified_cases": 6501,
   "protocols": [{"bound":6,"inductive":true,"invariants":[{"bmc":"unsat","inductive":"unsat","name":"triage_safety"}],"logic":"QF_LIA","name":"OpsTriageProtocol","solver":"z3","unit":"spawn.ops_triage"}],
   "extern_policy": "require_real",

@@ -18,14 +18,14 @@ pub enum SpawnLeaseFenceKillReason {
 }
 
 impl SpawnLeaseFenceKillReason {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::SelfFenced),
-            1 => Some(Self::Fenced),
-            2 => Some(Self::Revoked),
-            3 => Some(Self::DrainTimeout),
-            4 => Some(Self::Unknown),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::SelfFenced),
+            1 => ::core::option::Option::Some(Self::Fenced),
+            2 => ::core::option::Option::Some(Self::Revoked),
+            3 => ::core::option::Option::Some(Self::DrainTimeout),
+            4 => ::core::option::Option::Some(Self::Unknown),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -44,13 +44,13 @@ pub enum SpawnLeaseFenceFailoverPolicyStatus {
 }
 
 impl SpawnLeaseFenceFailoverPolicyStatus {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Valid),
-            1 => Some(Self::InvalidLostMs),
-            2 => Some(Self::InvalidLeaseTtlMs),
-            3 => Some(Self::InvalidGraceMs),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Valid),
+            1 => ::core::option::Option::Some(Self::InvalidLostMs),
+            2 => ::core::option::Option::Some(Self::InvalidLeaseTtlMs),
+            3 => ::core::option::Option::Some(Self::InvalidGraceMs),
+            _ => ::core::option::Option::None,
         }
     }
 

@@ -10,7 +10,7 @@
   "release_llvm_ir_sha256": "05839cf52372eb420ba268860733ef465a0c70f12816530e7aa4f4dbf0ad8f30",
   "header_sha256": "e4fd547e8e00753305e19613512e6f79391fb2a2cb496d09fd216932904df127",
   "emitted_targets": ["rust"],
-  "rust_sha256": "2b875124b5442fb48c8e1da701b05e2d2a35c118825b9321615126bc2c680513",
+  "rust_sha256": "8c863300a6aa8fb67717833415a785bf4d078fdcab8289418aa32cac3c33bf86",
   "native_archive_sha256": "a8cfa487656cdd115e7dfb0c90f23858a4506bc002b9c0289dc45ae478800106",
   "verified_cases": 318969,
   "protocols": [{"bound":8,"inductive":true,"invariants":[{"bmc":"unsat","inductive":"unsat","name":"never_delete_protected"},{"bmc":"unsat","inductive":"unsat","name":"never_delete_under_two_rounds"},{"bmc":"unsat","inductive":"unsat","name":"never_delete_before_state_grace"},{"bmc":"unsat","inductive":"unsat","name":"never_delete_before_mtime_grace"},{"bmc":"unsat","inductive":"unsat","name":"mtime_advance_resets_round"},{"bmc":"unsat","inductive":"unsat","name":"deleted_is_unprotected"},{"bmc":"unsat","inductive":"unsat","name":"clocks_non_negative"},{"bmc":"unsat","inductive":"unsat","name":"rounds_consistent"}],"logic":"QF_LIA","name":"CasGcFenceProtocol","solver":"z3","unit":"spawn.cas_gc_fence"}],

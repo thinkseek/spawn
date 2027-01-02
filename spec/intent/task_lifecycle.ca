@@ -24,6 +24,7 @@ op step(cur: TaskStep, ev: TaskEvent, gate_accepted: bool) -> TaskStep
   rule   when cur != Landed && out == Landed => cur == Landing && ev == LandCommit && gate_accepted == true
   rule   when cur == Landing && ev == LandAbort => out == Revise
   rule   when ev == LandAbort && cur != Landing => out == cur
+  rule   when cur != Landed && cur != Cancelled && ev != Cancel && ev != LandAbort && !(ev == SubmitReport && (cur == Assigned || cur == Revise)) && !(ev == GateAccept && cur == Reported) && !(ev == GateReject && (cur == Reported || cur == Gated)) && !(ev == BeginLand && cur == Gated && gate_accepted == true) && !(ev == LandCommit && cur == Landing && gate_accepted == true) => out == cur
 {
   if cur == Landed || cur == Cancelled {
     return cur;

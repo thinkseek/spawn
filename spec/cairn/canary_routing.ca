@@ -25,9 +25,25 @@ type CanaryVerdict = CanaryAllowed
   | RejectEvidenceSufficient
   | RejectIntervalNotElapsed
 
+// Canonical preset eligibility for canary selection (`NotRoutable` wins before
+// cooldown so callers pass one closed domain value instead of two booleans).
+type PresetReadiness = Ready | NotRoutable | Cooling
+
+// Per-preset canary admissibility input bundle.
+type CanaryAdmissibilityInput = {
+  target_grade: i32,
+  preset_grade: i32,
+  urgency_async: bool,
+  reprobe_interval_ms: i64,
+  elapsed_ms: i64,
+  in_flight: i32,
+  peer_evidence_sufficient: bool,
+  preset_readiness: PresetReadiness
+}
+
 // Context-level gate: async urgency, L1/L2 target grade, and enabled reprobe interval.
 // Fails closed on interactive urgency, L3 or out-of-range target grade, or disabled
-// interval (`<= 0` or `>= i64::MAX`).
+// interval (`<= 0` or `== i64::MAX`).
 op canary_context_allowed(
   target_grade: i32,
   urgency_async: bool,
@@ -36,18 +52,18 @@ op canary_context_allowed(
   budget mem <= 0B, steps <= 12
   trace  forbid io
   rule   when !urgency_async => out == false
-  rule   when target_grade < 1 || target_grade > 2 => out == false
-  rule   when reprobe_interval_ms <= 0i64 || reprobe_interval_ms >= 9223372036854775807i64 => out == false
+  rule   when target_grade <= 0 || target_grade >= 3 => out == false
+  rule   when reprobe_interval_ms <= 0i64 || reprobe_interval_ms == 9223372036854775807i64 => out == false
   rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 => out == true
   rule   when out == true => urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64
 {
   if !urgency_async {
     return false;
   }
-  if target_grade < 1 || target_grade > 2 {
+  if target_grade <= 0 || target_grade >= 3 {
     return false;
   }
-  if reprobe_interval_ms <= 0i64 || reprobe_interval_ms >= 9223372036854775807i64 {
+  if reprobe_interval_ms <= 0i64 || reprobe_interval_ms == 9223372036854775807i64 {
     return false;
   }
   return true;
@@ -57,56 +73,46 @@ op canary_context_allowed(
 // Enforces L3 non-downgrade (`target_grade in {1, 2}` and `preset_grade == target_grade`),
 // `in_flight == 0` bound, routability/cooldown, insufficient peer evidence, and
 // `elapsed_ms >= reprobe_interval_ms`.
-op decide_canary_admissibility(
-  target_grade: i32,
-  preset_grade: i32,
-  urgency_async: bool,
-  reprobe_interval_ms: i64,
-  elapsed_ms: i64,
-  in_flight: i32,
-  peer_evidence_sufficient: bool,
-  routable: bool,
-  cooling: bool
-) -> CanaryVerdict
+op decide_canary_admissibility(input: CanaryAdmissibilityInput) -> CanaryVerdict
   budget mem <= 0B, steps <= 24
   trace  forbid io
-  rule   when !urgency_async => out == CanaryVerdict.RejectInteractive
-  rule   when urgency_async && (target_grade < 1 || target_grade > 2) => out == CanaryVerdict.RejectTargetL3
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && (reprobe_interval_ms <= 0i64 || reprobe_interval_ms >= 9223372036854775807i64) => out == CanaryVerdict.RejectIntervalOff
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && !routable => out == CanaryVerdict.RejectNotRoutable
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && routable && cooling => out == CanaryVerdict.RejectCooling
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && routable && !cooling && preset_grade != target_grade => out == CanaryVerdict.RejectGradeMismatch
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && routable && !cooling && preset_grade == target_grade && in_flight != 0 => out == CanaryVerdict.RejectInFlight
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && routable && !cooling && preset_grade == target_grade && in_flight == 0 && peer_evidence_sufficient => out == CanaryVerdict.RejectEvidenceSufficient
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && routable && !cooling && preset_grade == target_grade && in_flight == 0 && !peer_evidence_sufficient && elapsed_ms < reprobe_interval_ms => out == CanaryVerdict.RejectIntervalNotElapsed
-  rule   when urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && routable && !cooling && preset_grade == target_grade && in_flight == 0 && !peer_evidence_sufficient && elapsed_ms >= reprobe_interval_ms => out == CanaryVerdict.CanaryAllowed
-  rule   when out == CanaryVerdict.CanaryAllowed => urgency_async && (target_grade == 1 || target_grade == 2) && reprobe_interval_ms > 0i64 && reprobe_interval_ms < 9223372036854775807i64 && routable && !cooling && preset_grade == target_grade && in_flight == 0 && !peer_evidence_sufficient && elapsed_ms >= reprobe_interval_ms
+  rule   when !input.urgency_async => out == CanaryVerdict.RejectInteractive
+  rule   when input.urgency_async && (input.target_grade <= 0 || input.target_grade >= 3) => out == CanaryVerdict.RejectTargetL3
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && (input.reprobe_interval_ms <= 0i64 || input.reprobe_interval_ms == 9223372036854775807i64) => out == CanaryVerdict.RejectIntervalOff
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.NotRoutable => out == CanaryVerdict.RejectNotRoutable
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.Cooling => out == CanaryVerdict.RejectCooling
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.Ready && input.preset_grade != input.target_grade => out == CanaryVerdict.RejectGradeMismatch
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.Ready && input.preset_grade == input.target_grade && input.in_flight != 0 => out == CanaryVerdict.RejectInFlight
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.Ready && input.preset_grade == input.target_grade && input.in_flight == 0 && input.peer_evidence_sufficient => out == CanaryVerdict.RejectEvidenceSufficient
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.Ready && input.preset_grade == input.target_grade && input.in_flight == 0 && !input.peer_evidence_sufficient && input.elapsed_ms < input.reprobe_interval_ms => out == CanaryVerdict.RejectIntervalNotElapsed
+  rule   when input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.Ready && input.preset_grade == input.target_grade && input.in_flight == 0 && !input.peer_evidence_sufficient && input.elapsed_ms >= input.reprobe_interval_ms => out == CanaryVerdict.CanaryAllowed
+  rule   when out == CanaryVerdict.CanaryAllowed => input.urgency_async && (input.target_grade == 1 || input.target_grade == 2) && input.reprobe_interval_ms > 0i64 && input.reprobe_interval_ms < 9223372036854775807i64 && input.preset_readiness == PresetReadiness.Ready && input.preset_grade == input.target_grade && input.in_flight == 0 && !input.peer_evidence_sufficient && input.elapsed_ms >= input.reprobe_interval_ms
 {
-  if !urgency_async {
+  if !input.urgency_async {
     return CanaryVerdict.RejectInteractive;
   }
-  if target_grade < 1 || target_grade > 2 {
+  if input.target_grade <= 0 || input.target_grade >= 3 {
     return CanaryVerdict.RejectTargetL3;
   }
-  if reprobe_interval_ms <= 0i64 || reprobe_interval_ms >= 9223372036854775807i64 {
+  if input.reprobe_interval_ms <= 0i64 || input.reprobe_interval_ms == 9223372036854775807i64 {
     return CanaryVerdict.RejectIntervalOff;
   }
-  if !routable {
+  if input.preset_readiness == PresetReadiness.NotRoutable {
     return CanaryVerdict.RejectNotRoutable;
   }
-  if cooling {
+  if input.preset_readiness == PresetReadiness.Cooling {
     return CanaryVerdict.RejectCooling;
   }
-  if preset_grade != target_grade {
+  if input.preset_grade != input.target_grade {
     return CanaryVerdict.RejectGradeMismatch;
   }
-  if in_flight != 0 {
+  if input.in_flight != 0 {
     return CanaryVerdict.RejectInFlight;
   }
-  if peer_evidence_sufficient {
+  if input.peer_evidence_sufficient {
     return CanaryVerdict.RejectEvidenceSufficient;
   }
-  if elapsed_ms < reprobe_interval_ms {
+  if input.elapsed_ms < input.reprobe_interval_ms {
     return CanaryVerdict.RejectIntervalNotElapsed;
   }
   return CanaryVerdict.CanaryAllowed;

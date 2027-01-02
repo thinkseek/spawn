@@ -38,7 +38,7 @@ impl SpawnGradingCalibrationSkillGrade {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum SpawnGradingCalibrationOnboardedGrade {
-    None = 0,
+    NoneCairn = 0,
     OnboardedL1 = 1,
     OnboardedL2 = 2,
     OnboardedL3 = 3,
@@ -47,7 +47,7 @@ pub enum SpawnGradingCalibrationOnboardedGrade {
 impl SpawnGradingCalibrationOnboardedGrade {
     pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => ::core::option::Option::Some(Self::None),
+            0 => ::core::option::Option::Some(Self::NoneCairn),
             1 => ::core::option::Option::Some(Self::OnboardedL1),
             2 => ::core::option::Option::Some(Self::OnboardedL2),
             3 => ::core::option::Option::Some(Self::OnboardedL3),
@@ -211,7 +211,7 @@ pub fn spawn_grading_calibration_classify_eligibility(locked: bool, routable: bo
 
 pub fn spawn_grading_calibration_below_onboarded(calibrated: SpawnGradingCalibrationSkillGrade, onboarded: SpawnGradingCalibrationOnboardedGrade) -> bool {
     match onboarded {
-        SpawnGradingCalibrationOnboardedGrade::None => {
+        SpawnGradingCalibrationOnboardedGrade::NoneCairn => {
             false
         }
         SpawnGradingCalibrationOnboardedGrade::OnboardedL1 => {

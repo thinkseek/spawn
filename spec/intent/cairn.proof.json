@@ -6,9 +6,9 @@
     {"path": "gate_policy.ca", "sha256": "8d641ff52aeb6a1e5521e255dc58a6c608dd768720f82f18e95ceb062d1d831a"},
     {"path": "node_upgrade.ca", "sha256": "3099db53e48a8f96a2cdda76176c96ea2a4fbb04711372b97a97394f7d91f1b1"},
     {"path": "quota_routing.ca", "sha256": "82da0b19de85180c52cfe3f091a8a629efaedddb63ac2a9347227a29616a8b7b"},
-    {"path": "task_lifecycle.ca", "sha256": "675a18b7876dbd226a69f533d30db1a60e71977188cc8972573fa3676dd89f4f"}
+    {"path": "task_lifecycle.ca", "sha256": "3011724d57aae5af3f25cd5b73043ba679367f300e84ad2d072400293a857cfd"}
   ],
-  "canonical_ir_sha256": "97f00d5f1d2b358b19cab52e288f450973c898e63a32635bdb7a9246c969226b",
+  "canonical_ir_sha256": "80ccbb8bebb114f96af7da5057c47a8b12ada5b74545301cc76b8a7e148acaa4",
   "verify_llvm_ir_sha256": "4a846bdd99a3fb0477f6389d2c04df479bab4fa5b641d941f7a6d41466ee202e",
   "release_llvm_ir_sha256": "b93543df4d3127660d421cbd4a170b29c225ad5f8d9210d6e62a36f82ea1a4ac",
   "header_sha256": "da40a63bb3d7442df797d7b8fda95cbf196ee891eaa7dbacea8c93d231f40997",

@@ -505,19 +505,19 @@ fn cairn_cas_gc_fence_proof_and_protocol_invariants_hold() {
     let s = spawn_cas_gc_fence_proto_sweep(s, grace_ms, false, true);
     assert_eq!(
         (s.lifecycle, s.consecutive_rounds, s.violation),
-        (Lifecycle::Live, 1, SafetyViolation::None)
+        (Lifecycle::Live, 1, SafetyViolation::NoneCairn)
     );
     let s = spawn_cas_gc_fence_proto_touch_object(s, 10_000);
     let s = spawn_cas_gc_fence_proto_sweep(s, grace_ms, false, true);
     assert_eq!(
         (s.lifecycle, s.consecutive_rounds, s.violation),
-        (Lifecycle::Live, 1, SafetyViolation::None)
+        (Lifecycle::Live, 1, SafetyViolation::NoneCairn)
     );
     let s = spawn_cas_gc_fence_proto_tick_clock(s, grace_ms);
     let s = spawn_cas_gc_fence_proto_sweep(s, grace_ms, false, true);
     assert_eq!(
         (s.lifecycle, s.violation),
-        (Lifecycle::Deleted, SafetyViolation::None)
+        (Lifecycle::Deleted, SafetyViolation::NoneCairn)
     );
 }
 

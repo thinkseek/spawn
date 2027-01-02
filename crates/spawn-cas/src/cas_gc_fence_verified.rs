@@ -11,12 +11,12 @@ pub enum SpawnCasGcFenceGcAction {
 }
 
 impl SpawnCasGcFenceGcAction {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Keep),
-            1 => Some(Self::Defer),
-            2 => Some(Self::Delete),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Keep),
+            1 => ::core::option::Option::Some(Self::Defer),
+            2 => ::core::option::Option::Some(Self::Delete),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -35,13 +35,13 @@ pub enum SpawnCasGcFenceObjectProtection {
 }
 
 impl SpawnCasGcFenceObjectProtection {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Unprotected),
-            1 => Some(Self::Reachable),
-            2 => Some(Self::Pinned),
-            3 => Some(Self::IndexProtected),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Unprotected),
+            1 => ::core::option::Option::Some(Self::Reachable),
+            2 => ::core::option::Option::Some(Self::Pinned),
+            3 => ::core::option::Option::Some(Self::IndexProtected),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -58,11 +58,11 @@ pub enum SpawnCasGcFenceTrackingState {
 }
 
 impl SpawnCasGcFenceTrackingState {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Untracked),
-            1 => Some(Self::Tracked),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Untracked),
+            1 => ::core::option::Option::Some(Self::Tracked),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -80,12 +80,12 @@ pub enum SpawnCasGcFenceStepDisposition {
 }
 
 impl SpawnCasGcFenceStepDisposition {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Reset),
-            1 => Some(Self::ContinuedDeferred),
-            2 => Some(Self::Eligible),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Reset),
+            1 => ::core::option::Option::Some(Self::ContinuedDeferred),
+            2 => ::core::option::Option::Some(Self::Eligible),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -102,11 +102,11 @@ pub enum SpawnCasGcFenceLifecycle {
 }
 
 impl SpawnCasGcFenceLifecycle {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::Live),
-            1 => Some(Self::Deleted),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::Live),
+            1 => ::core::option::Option::Some(Self::Deleted),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -118,7 +118,7 @@ impl SpawnCasGcFenceLifecycle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum SpawnCasGcFenceSafetyViolation {
-    None = 0,
+    NoneCairn = 0,
     DeletedProtected = 1,
     DeletedUnderTwoRounds = 2,
     DeletedBeforeStateGrace = 3,
@@ -127,15 +127,15 @@ pub enum SpawnCasGcFenceSafetyViolation {
 }
 
 impl SpawnCasGcFenceSafetyViolation {
-    pub const fn from_i32(v: i32) -> Option<Self> {
+    pub const fn from_i32(v: i32) -> ::core::option::Option<Self> {
         match v {
-            0 => Some(Self::None),
-            1 => Some(Self::DeletedProtected),
-            2 => Some(Self::DeletedUnderTwoRounds),
-            3 => Some(Self::DeletedBeforeStateGrace),
-            4 => Some(Self::DeletedBeforeMtimeGrace),
-            5 => Some(Self::MtimeAdvanceMissedReset),
-            _ => None,
+            0 => ::core::option::Option::Some(Self::NoneCairn),
+            1 => ::core::option::Option::Some(Self::DeletedProtected),
+            2 => ::core::option::Option::Some(Self::DeletedUnderTwoRounds),
+            3 => ::core::option::Option::Some(Self::DeletedBeforeStateGrace),
+            4 => ::core::option::Option::Some(Self::DeletedBeforeMtimeGrace),
+            5 => ::core::option::Option::Some(Self::MtimeAdvanceMissedReset),
+            _ => ::core::option::Option::None,
         }
     }
 
@@ -209,7 +209,7 @@ pub fn spawn_cas_gc_fence_decide_gc_action(protection: SpawnCasGcFenceObjectProt
 }
 
 pub fn spawn_cas_gc_fence_proto_init() -> SpawnCasGcFenceCasGcProtoState {
-    SpawnCasGcFenceCasGcProtoState { lifecycle: SpawnCasGcFenceLifecycle::Live, protection: SpawnCasGcFenceObjectProtection::Reachable, tracking: SpawnCasGcFenceTrackingState::Untracked, first_unreachable_ms: 0i64, consecutive_rounds: 0i32, now_ms: 0i64, mtime_ms: 0i64, violation: SpawnCasGcFenceSafetyViolation::None }
+    SpawnCasGcFenceCasGcProtoState { lifecycle: SpawnCasGcFenceLifecycle::Live, protection: SpawnCasGcFenceObjectProtection::Reachable, tracking: SpawnCasGcFenceTrackingState::Untracked, first_unreachable_ms: 0i64, consecutive_rounds: 0i32, now_ms: 0i64, mtime_ms: 0i64, violation: SpawnCasGcFenceSafetyViolation::NoneCairn }
 }
 
 pub fn spawn_cas_gc_fence_proto_tick_clock(s: SpawnCasGcFenceCasGcProtoState, delta_ms: i64) -> SpawnCasGcFenceCasGcProtoState {
@@ -231,7 +231,7 @@ pub fn spawn_cas_gc_fence_proto_update_protection(s: SpawnCasGcFenceCasGcProtoSt
     if s.lifecycle == SpawnCasGcFenceLifecycle::Deleted {
         return s;
     }
-    SpawnCasGcFenceCasGcProtoState { lifecycle: s.lifecycle, protection: protection, tracking: s.tracking, first_unreachable_ms: s.first_unreachable_ms, consecutive_rounds: s.consecutive_rounds, now_ms: s.now_ms, mtime_ms: s.mtime_ms, violation: s.violation }
+    SpawnCasGcFenceCasGcProtoState { lifecycle: s.lifecycle, protection, tracking: s.tracking, first_unreachable_ms: s.first_unreachable_ms, consecutive_rounds: s.consecutive_rounds, now_ms: s.now_ms, mtime_ms: s.mtime_ms, violation: s.violation }
 }
 
 pub fn spawn_cas_gc_fence_proto_sweep(s: SpawnCasGcFenceCasGcProtoState, grace_ms: i64, mtime_ns_advanced: bool, mtime_exact_grace_ok: bool) -> SpawnCasGcFenceCasGcProtoState {
@@ -240,11 +240,11 @@ pub fn spawn_cas_gc_fence_proto_sweep(s: SpawnCasGcFenceCasGcProtoState, grace_m
     }
     let now_ms: i64 = s.now_ms;
     let mtime_ms: i64 = s.mtime_ms;
-    let step: SpawnCasGcFenceUnreachStepOut = spawn_cas_gc_fence_step_unreach(SpawnCasGcFenceUnreachStepInput { tracking: s.tracking, prev_first_ms: s.first_unreachable_ms, prev_rounds: s.consecutive_rounds, mtime_ms: mtime_ms, mtime_ns_advanced: mtime_ns_advanced, now_ms: now_ms, grace_ms: grace_ms });
+    let step: SpawnCasGcFenceUnreachStepOut = spawn_cas_gc_fence_step_unreach(SpawnCasGcFenceUnreachStepInput { tracking: s.tracking, prev_first_ms: s.first_unreachable_ms, prev_rounds: s.consecutive_rounds, mtime_ms, mtime_ns_advanced, now_ms, grace_ms });
     let action: SpawnCasGcFenceGcAction = spawn_cas_gc_fence_decide_gc_action(s.protection, step.disposition, mtime_exact_grace_ok);
     let mtime_advanced: bool = s.tracking == SpawnCasGcFenceTrackingState::Tracked && (mtime_ms > s.first_unreachable_ms || mtime_ns_advanced);
     let mut next_violation: SpawnCasGcFenceSafetyViolation = s.violation;
-    if next_violation == SpawnCasGcFenceSafetyViolation::None && mtime_advanced && (step.disposition != SpawnCasGcFenceStepDisposition::Reset || step.consecutive_rounds != 1i32) {
+    if next_violation == SpawnCasGcFenceSafetyViolation::NoneCairn && mtime_advanced && (step.disposition != SpawnCasGcFenceStepDisposition::Reset || step.consecutive_rounds != 1i32) {
         next_violation = SpawnCasGcFenceSafetyViolation::MtimeAdvanceMissedReset;
     }
     match action {
@@ -255,16 +255,16 @@ pub fn spawn_cas_gc_fence_proto_sweep(s: SpawnCasGcFenceCasGcProtoState, grace_m
             SpawnCasGcFenceCasGcProtoState { lifecycle: SpawnCasGcFenceLifecycle::Live, protection: s.protection, tracking: SpawnCasGcFenceTrackingState::Tracked, first_unreachable_ms: step.first_unreachable_ms, consecutive_rounds: step.consecutive_rounds, now_ms: s.now_ms, mtime_ms: s.mtime_ms, violation: next_violation }
         }
         SpawnCasGcFenceGcAction::Delete => {
-            if next_violation == SpawnCasGcFenceSafetyViolation::None && s.protection != SpawnCasGcFenceObjectProtection::Unprotected {
+            if next_violation == SpawnCasGcFenceSafetyViolation::NoneCairn && s.protection != SpawnCasGcFenceObjectProtection::Unprotected {
                 next_violation = SpawnCasGcFenceSafetyViolation::DeletedProtected;
             }
-            if next_violation == SpawnCasGcFenceSafetyViolation::None && step.consecutive_rounds < 2i32 {
+            if next_violation == SpawnCasGcFenceSafetyViolation::NoneCairn && step.consecutive_rounds < 2i32 {
                 next_violation = SpawnCasGcFenceSafetyViolation::DeletedUnderTwoRounds;
             }
-            if next_violation == SpawnCasGcFenceSafetyViolation::None && (grace_ms < 0i64 || now_ms < step.first_unreachable_ms || now_ms.wrapping_sub(step.first_unreachable_ms) < grace_ms) {
+            if next_violation == SpawnCasGcFenceSafetyViolation::NoneCairn && (grace_ms < 0i64 || now_ms < step.first_unreachable_ms || now_ms.wrapping_sub(step.first_unreachable_ms) < grace_ms) {
                 next_violation = SpawnCasGcFenceSafetyViolation::DeletedBeforeStateGrace;
             }
-            if next_violation == SpawnCasGcFenceSafetyViolation::None && (grace_ms < 0i64 || now_ms < mtime_ms || now_ms.wrapping_sub(mtime_ms) < grace_ms || !mtime_exact_grace_ok) {
+            if next_violation == SpawnCasGcFenceSafetyViolation::NoneCairn && (grace_ms < 0i64 || now_ms < mtime_ms || now_ms.wrapping_sub(mtime_ms) < grace_ms || !mtime_exact_grace_ok) {
                 next_violation = SpawnCasGcFenceSafetyViolation::DeletedBeforeMtimeGrace;
             }
             SpawnCasGcFenceCasGcProtoState { lifecycle: SpawnCasGcFenceLifecycle::Deleted, protection: s.protection, tracking: SpawnCasGcFenceTrackingState::Untracked, first_unreachable_ms: 0i64, consecutive_rounds: 0i32, now_ms: s.now_ms, mtime_ms: s.mtime_ms, violation: next_violation }
