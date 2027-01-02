@@ -1560,30 +1560,30 @@ export function SwarmOverview(p: SwarmOverviewProps) {
           const openItem = (it: SwarmAgentItem) => (it.terminalAddress ? p.onSelectTerminal(it.terminalAddress) : it.sessionId ? p.onOpenAgent(it.sessionId) : undefined);
           const cellTierRaw = adaptiveCellTier(filteredSwarm.length);
           const cellTier = cellTierRaw === "rich" ? "medium" : cellTierRaw;
-          const renderMatrixGroup = (items: readonly SwarmAgentItem[], groupKey: string) => {
+          const renderMatrixGroup = (items: readonly SwarmAgentItem[], scopeLabel: string) => {
             const sqCls = cellTier === "micro" ? "size-4 rounded-[3px]" : "size-6 rounded-[4px]";
             const mobSqCls = cellTier === "micro" ? "size-2.5 rounded-[2px]" : "size-3.5 rounded-[3px]";
             const pickTarget = items.find((i) => i.bucket === "attention" || i.bucket === "error") ?? items[0];
             return (
               <>
-                <div className={cx("hidden sm:flex flex-wrap", cellTier === "medium" ? "gap-1.5" : "gap-1")}>
+                <div onMouseLeave={() => setHoveredItem(null)} className={cx("hidden sm:flex flex-wrap", cellTier === "medium" ? "gap-1.5" : "gap-1")}>
                   {items.map((item) => {
                     const presence = swarmPresence.get(item.key)!;
                     const title = `${item.name} · ${item.node} · ${item.statusLabel}${presence.detail ? ` — ${presence.detail}` : ""}`;
                     if (cellTier === "medium") {
                       return (
-                        <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onClick={() => openItem(item)} className={cx("inline-flex h-7 max-w-48 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
+                        <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onBlur={() => setHoveredItem(null)} onClick={() => openItem(item)} className={cx("inline-flex h-7 max-w-48 items-center gap-1.5 rounded-control border border-surface-border bg-surface px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
                           <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[item.bucket])} aria-hidden="true" />
                           <span className="truncate font-medium text-foreground">{item.name}</span>
                         </button>
                       );
                     }
                     return (
-                      <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onClick={() => openItem(item)} className={cx(sqCls, CELL_TONE_CLASS[item.bucket], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
+                      <button key={item.key} type="button" data-agent-status={item.bucket} data-swarm-tile="matrix" data-swarm-item={item.terminalAddress ?? item.sessionId ?? item.key} data-agent-row-address={item.terminalAddress ?? undefined} title={title} aria-label={title} onMouseEnter={() => setHoveredItem(item)} onFocus={() => setHoveredItem(item)} onBlur={() => setHoveredItem(null)} onClick={() => openItem(item)} className={cx(sqCls, CELL_TONE_CLASS[item.bucket], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
                     );
                   })}
                 </div>
-                <button type="button" onClick={() => pickTarget && openItem(pickTarget)} aria-label={t(`查看 ${groupKey} 节点 ${items.length} 个代理`, `Inspect ${items.length} agents in ${groupKey}`)} className={cx("flex min-h-11 w-full flex-wrap items-center gap-1 rounded-control bg-inset/60 p-2 text-left sm:hidden", FOCUS_RING)}>
+                <button type="button" onClick={() => pickTarget && openItem(pickTarget)} aria-label={t(`查看 ${scopeLabel} 的 ${items.length} 个代理`, `Inspect ${items.length} agents in ${scopeLabel}`)} className={cx("flex min-h-11 w-full flex-wrap items-center gap-1 rounded-control bg-inset/60 p-2 text-left sm:hidden", FOCUS_RING)}>
                   {items.map((item) => <span key={item.key} aria-hidden="true" className={cx(mobSqCls, CELL_TONE_CLASS[item.bucket], "shrink-0")} />)}
                 </button>
               </>
@@ -1661,7 +1661,7 @@ export function SwarmOverview(p: SwarmOverviewProps) {
         );
           };
           const pinned = density === "matrix" ? filteredSwarm.filter((it) => it.bucket === "attention" || it.bucket === "error") : [];
-          const body = effectiveGroup === "flat" ? renderTiles(filteredSwarm, "flat") : (
+          const body = effectiveGroup === "flat" ? renderTiles(filteredSwarm, t("协作代理", "Active Agents")) : (
             <div className="space-y-2">
               {swarmGroups.map((g) => {
                 const summary = effectiveGroup === "node"
@@ -1675,13 +1675,16 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                       <span className="tnum shrink-0 rounded-chip bg-inset px-1.5 py-px font-mono text-micro font-medium text-muted-foreground">{g.items.length}</span>
                       {summary && <span className="tnum ml-auto truncate text-micro text-faint-foreground">{summary}</span>}
                     </div>
-                    {renderTiles(g.items, g.id)}
+                    {renderTiles(g.items, g.title)}
                   </div>
                 );
               })}
             </div>
           );
           if (density !== "matrix") return body;
+          const matrixCounts: Record<SwarmPulseBucket, number> = { attention: 0, error: 0, working: 0, queued: 0, idle: 0, unknown: 0 };
+          for (const it of filteredSwarm) matrixCounts[it.bucket] += 1;
+          const activeHoveredItem = hoveredItem ? filteredSwarm.find((it) => it.key === hoveredItem.key) ?? null : null;
           return (
             <div data-testid="swarm-cell-matrix" data-cell-tier={cellTier} className="space-y-2">
               {pinned.length > 0 && (
@@ -1696,23 +1699,25 @@ export function SwarmOverview(p: SwarmOverviewProps) {
                   ))}
                 </div>
               )}
-              <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 rounded-control bg-inset/70 px-2.5 py-1 text-micro text-muted-foreground">
-                {hoveredItem ? (
+              <div data-testid="swarm-matrix-legend" className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 rounded-control bg-inset/70 px-2.5 py-1 text-micro text-muted-foreground">
+                {activeHoveredItem ? (
                   <span className="flex min-w-0 items-center gap-1.5 truncate text-foreground">
-                    <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[hoveredItem.bucket])} aria-hidden="true" />
-                    <span className="font-mono font-semibold">{hoveredItem.node}</span>
-                    <span>·</span><span className="truncate font-medium">{hoveredItem.name}</span>
-                    <span>·</span><span>{hoveredItem.statusLabel}</span>
-                    {hoveredItem.activity && <span className="hidden truncate text-muted-foreground sm:inline">· {hoveredItem.activity}</span>}
+                    <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[activeHoveredItem.bucket])} aria-hidden="true" />
+                    <span className="font-mono font-semibold">{activeHoveredItem.node}</span>
+                    <span>·</span><span className="truncate font-medium">{activeHoveredItem.name}</span>
+                    <span>·</span><span>{activeHoveredItem.statusLabel}</span>
+                    {activeHoveredItem.activity && <span className="hidden truncate text-muted-foreground sm:inline">· {activeHoveredItem.activity}</span>}
                   </span>
                 ) : (
-                  ([["attention", t("需关注", "Attention")], ["error", t("异常", "Error")], ["working", t("执行中", "Working")], ["queued", t("排队", "Queued")], ["idle", t("待命", "Standby")], ...(bucketCounts.unknown > 0 ? [["unknown", t("未知", "Unknown")] as const] : [])] as const).map(([k, lbl]) => (
-                    <span key={k} className="tnum inline-flex items-center gap-1">
-                      <span className={cx("size-2.5 shrink-0 rounded-[2px]", CELL_TONE_CLASS[k])} aria-hidden="true" />
-                      <span>{lbl}</span>
-                      <span className="font-mono text-foreground">{bucketCounts[k]}</span>
-                    </span>
-                  ))
+                  ([["attention", t("需关注", "Attention")], ["error", t("异常", "Error")], ["working", t("执行中", "Working")], ["queued", t("排队", "Queued")], ["idle", t("待命", "Standby")], ["unknown", t("未知", "Unknown")]] as const)
+                    .filter(([k]) => matrixCounts[k] > 0)
+                    .map(([k, lbl]) => (
+                      <span key={k} className="tnum inline-flex items-center gap-1">
+                        <span className={cx("size-2.5 shrink-0 rounded-[2px]", CELL_TONE_CLASS[k])} aria-hidden="true" />
+                        <span>{lbl}</span>
+                        <span className="font-mono text-foreground">{matrixCounts[k]}</span>
+                      </span>
+                    ))
                 )}
               </div>
               {body}

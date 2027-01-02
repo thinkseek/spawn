@@ -200,6 +200,13 @@ test("large-scale swarm renders uncollapsed adaptive color-cell matrix and non-o
     assert.ok(!html.includes('data-swarm-group-collapsed="true"'));
     assert.ok(!html.includes('swarm-window-more-'));
     assert.equal((html.match(/data-swarm-tile="matrix"/g) ?? []).length, 120);
+    // Matrix legend strictly reflects rendered filteredSwarm (5 attention, 55 working, 60 standby — NOT +10 guardians) and omits zero buckets.
+    const legendHtml = html.match(/data-testid="swarm-matrix-legend"[\s\S]*?<\/div>/)?.[0] ?? "";
+    assert.ok(legendHtml.includes("需关注") && legendHtml.includes(">5<"));
+    assert.ok(legendHtml.includes("执行中") && legendHtml.includes(">55<"));
+    assert.ok(legendHtml.includes("待命") && legendHtml.includes(">60<"));
+    assert.ok(!legendHtml.includes("异常") && !legendHtml.includes("排队"));
+    assert.ok(html.includes('aria-label="查看 node-01 的') && !html.includes('aria-label="查看 node:node-01'));
   } finally {
     setLocale("en");
   }

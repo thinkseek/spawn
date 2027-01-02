@@ -976,11 +976,23 @@ function SlotBlocksRow({ label, used, total, maxBlocks, baseFill }: { label: str
   );
 }
 
+const TASK_ATTENTION_LABELS = new Set(["stuck", "revise", "sent back"]);
+const TASK_QUEUED_LABELS = new Set(["waiting for its worker", "gating", "landing"]);
+const TASK_WORKING_LABELS = new Set(["in work", "in_progress", "delivered", "assigned", "in review", "reported", "accepted"]);
+
 const agentCellTone = (b: AgentsSummary["items"][number]["bucket"]): CellStatusTone =>
   b === "waiting_human" ? "attention" : b === "unreachable" ? "error" : b === "running" ? "working" : b === "queued" ? "queued" : "idle";
 
-const taskCellTone = (tk: MissionsSummary["items"][number]["in_flight"][number]): CellStatusTone =>
-  REVIEW_STATE_LABELS.has(tk.state_label) ? "working" : tk.conflicts > 0 || tk.handler ? "attention" : tk.state_label === "gating" || tk.state_label === "landing" ? "queued" : "idle";
+export const taskCellTone = (tk: MissionsSummary["items"][number]["in_flight"][number]): CellStatusTone =>
+  tk.state_label === "aborted at budget"
+    ? "error"
+    : tk.conflicts > 0 || tk.handler || TASK_ATTENTION_LABELS.has(tk.state_label)
+      ? "attention"
+      : TASK_QUEUED_LABELS.has(tk.state_label)
+        ? "queued"
+        : TASK_WORKING_LABELS.has(tk.state_label)
+          ? "working"
+          : "idle";
 
 export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
   cluster: ClusterNodesSummary;
@@ -1029,7 +1041,16 @@ export const ClusterNodesStrip = memo(function ClusterNodesStrip(p: {
   }, [cluster.nodes]);
   if (cluster.nodes.length === 0) return null;
   const fleetSat = fleetSlots ? slotSaturationTone(fleetSlots.agent_used + fleetSlots.gate_used, fleetSlots.agent_total + fleetSlots.gate_total) : "ok";
-  const gridCls = sortedNodes.length > 8 ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6" : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4";
+  const gridCls =
+    sortedNodes.length === 1
+      ? "grid-cols-1"
+      : sortedNodes.length === 2
+        ? "grid-cols-1 sm:grid-cols-2"
+        : sortedNodes.length === 3
+          ? "grid-cols-1 sm:grid-cols-3"
+          : sortedNodes.length <= 8
+            ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-4"
+            : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6";
 
   return (
     <HomeCard
@@ -1552,6 +1573,7 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
   }, [model.items, excludeSessionId]);
   if (total === 0) return null;
   const tier = adaptiveCellTier(total);
+  const activeHovered = hovered ? model.items.find((a) => a.session_id === hovered.session_id) ?? null : null;
   const exceptions = rows.filter((a) => a.bucket === "waiting_human").concat(unreachable);
   const inlineStrip = (agents: typeof idle, label: string, tone: string, title?: string) => agents.length === 0 ? null : (
     <p className={cx("flex flex-wrap items-center gap-x-1 text-caption", tone, "border-t border-surface-border pt-2")} title={title}>
@@ -1574,7 +1596,7 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
       title={t("运行中的 Agents", "Working now")}
       meta={
         <div className="flex items-center gap-1.5">
-          <Badge tone="neutral" count={model.running} />
+          <Badge tone="neutral" count={counts.running} />
           {counts.attention > 0 && <Badge tone="warning" count={counts.attention} />}
           {counts.error > 0 && <Badge tone="danger" count={counts.error} />}
           {onShowAgents && (
@@ -1644,17 +1666,17 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
                     <span className="font-mono font-semibold text-foreground">{node}</span>
                     <span className="text-faint-foreground">{t(`${run} 活跃 / ${list.length}`, `${run} active / ${list.length}`)}</span>
                   </div>
-                  <div className={cx("hidden flex-wrap sm:flex", tier === "medium" ? "gap-1.5" : "gap-1")}>
+                  <div onMouseLeave={() => setHovered(null)} className={cx("hidden flex-wrap sm:flex", tier === "medium" ? "gap-1.5" : "gap-1")}>
                     {list.map((a) => {
                       const tone = agentCellTone(a.bucket);
                       const label = `${homeAgentName(a, locale)} · ${node} · ${a.bucket === "waiting_human" ? bucketWords(a.bucket, locale) : doingText(a, locale)}`;
                       return tier === "medium" ? (
-                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx("sp-touch-hit inline-flex h-7 max-w-44 items-center gap-1.5 rounded-control border border-surface-border bg-inset/70 px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
+                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onBlur={() => setHovered(null)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx("sp-touch-hit inline-flex h-7 max-w-44 items-center gap-1.5 rounded-control border border-surface-border bg-inset/70 px-2 text-micro hover:bg-surface-hover", FOCUS_RING)}>
                           <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[tone])} aria-hidden="true" />
                           <span className="truncate text-foreground">{homeAgentName(a, locale)}</span>
                         </button>
                       ) : (
-                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx(sqCls, CELL_TONE_CLASS[tone], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
+                        <button key={a.session_id} type="button" onMouseEnter={() => setHovered(a)} onFocus={() => setHovered(a)} onBlur={() => setHovered(null)} onClick={() => onOpenAgent(a.session_id)} title={label} aria-label={label} className={cx(sqCls, CELL_TONE_CLASS[tone], "shrink-0 transition-transform hover:z-10 hover:scale-125 focus-visible:z-10 focus-visible:scale-125", FOCUS_RING)} />
                       );
                     })}
                   </div>
@@ -1666,21 +1688,23 @@ export const AgentsNowCard = memo(function AgentsNowCard(p: {
             })}
           </div>
           <div className="flex min-h-6 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-surface-border pt-2 text-micro text-muted-foreground">
-            {hovered ? (
+            {activeHovered ? (
               <span className="flex min-w-0 items-center gap-1.5 truncate text-foreground">
-                <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[agentCellTone(hovered.bucket)])} aria-hidden="true" />
-                <span className="font-mono font-semibold">{hovered.remote?.node ?? "control"}</span>
-                <span>·</span><span className="truncate font-medium">{homeAgentName(hovered, locale)}</span>
-                <span>·</span><span className="truncate text-muted-foreground">{doingText(hovered, locale)}</span>
+                <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[agentCellTone(activeHovered.bucket)])} aria-hidden="true" />
+                <span className="font-mono font-semibold">{activeHovered.remote?.node ?? "control"}</span>
+                <span>·</span><span className="truncate font-medium">{homeAgentName(activeHovered, locale)}</span>
+                <span>·</span><span className="truncate text-muted-foreground">{doingText(activeHovered, locale)}</span>
               </span>
             ) : (
-              ([["working", t("运行", "Run"), counts.running], ["queued", t("排队", "Q"), counts.queued], ["attention", t("关注", "Attn"), counts.attention], ["error", t("异常", "Err"), counts.error], ["idle", t("空闲", "Idle"), counts.idle]] as const).map(([tone, lbl, n]) => (
-                <span key={tone} className="tnum inline-flex items-center gap-1">
-                  <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[tone])} aria-hidden="true" />
-                  <span>{lbl}</span>
-                  <span className="font-mono text-foreground">{n}</span>
-                </span>
-              ))
+              ([["working", t("运行", "Run"), counts.running], ["queued", t("排队", "Q"), counts.queued], ["attention", t("关注", "Attn"), counts.attention], ["error", t("异常", "Err"), counts.error], ["idle", t("空闲", "Idle"), counts.idle]] as const)
+                .filter(([, , n]) => n > 0)
+                .map(([tone, lbl, n]) => (
+                  <span key={tone} className="tnum inline-flex items-center gap-1">
+                    <span className={cx("size-2 shrink-0 rounded-[2px]", CELL_TONE_CLASS[tone])} aria-hidden="true" />
+                    <span>{lbl}</span>
+                    <span className="font-mono text-foreground">{n}</span>
+                  </span>
+                ))
             )}
           </div>
         </div>
